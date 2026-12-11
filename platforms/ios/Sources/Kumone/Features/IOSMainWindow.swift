@@ -38,6 +38,8 @@ public struct IOSMainWindow: View {
     }
 
     @State private var selectedTab: IOSTab = .home
+    /// 用过一次的 tab 就留在层级里（切回来不重建），没点开过的绝不预构建。
+    @State private var visitedTabs: Set<IOSTab> = [.home]
     /// iPad 双栏：右侧默认常驻唱片架，点左侧功能项才换成对应页面。
     @State private var padShelfActive = true
     /// 左侧功能栏折叠后完全隐藏，播放页占满整窗（可随时展开）。
@@ -107,8 +109,9 @@ public struct IOSMainWindow: View {
                 }
 
             }
-            .onChange(of: selectedTab) { _ in
+            .onChange(of: selectedTab) { newTab in
                 Haptics.tap()
+                visitedTabs.insert(newTab)
                 CrashCatcher.mark("选中 tab \(String(describing: selectedTab))")
             }
             .task(id: padPlaylistKey) {
@@ -250,7 +253,7 @@ public struct IOSMainWindow: View {
         // 收起功能栏即进入全屏唱片区，宽度与版式一起做动画。
         .animation(padLayoutAnimation, value: padSidebarCollapsed)
         .fullScreenCover(isPresented: $showSearch) {
-            searchPresentation
+            searchPresentation(inline: false)
         }
     }
 
@@ -268,12 +271,14 @@ public struct IOSMainWindow: View {
         }
     }
 
-    private var searchPresentation: some View {
-        tabStack(.search) { SearchView(query: "") }
-            .overlay(alignment: .top) {
-                toastOverlay
-            }
-            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: toasts.current)
+    private func searchPresentation(inline: Bool) -> some View {
+        tabStack(.search) {
+            SearchView(query: "", onClose: inline ? closeSearch : nil)
+        }
+        .overlay(alignment: .top) {
+            toastOverlay
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: toasts.current)
     }
 
     @ViewBuilder
@@ -848,15 +853,9 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var tabInterface: some View {
-        // Keep the system Liquid Glass tab bar on iOS 26 and later.
-        // The mini player owns its surface so the entire capsule can slide.
-        Group {
-            if #available(iOS 26.0, *) {
-                iOS26TabInterface
-            } else {
-                customTabInterface
-            }
-        }
+        // 底栏固定走下面这套自定义 dock：搜索球要能长成搜索框、迷你播放器要能
+        // 沉到 tab 那一行里，系统 TabView 的底栏做不了这种收放，所以各版本统一。
+        customTabInterface
         .onChange(of: selectedTab) { newValue in
             if newValue == .search {
                 // 精选页只要内容已经滑下去，搜索小球就只开精选自己的半屏搜索。
@@ -873,9 +872,6 @@ public struct IOSMainWindow: View {
             } else {
                 lastPrimaryTab = newValue
             }
-        }
-        .fullScreenCover(isPresented: $showSearch) {
-            searchPresentation
         }
     }
 
@@ -950,76 +946,82 @@ public struct IOSMainWindow: View {
 
     private var customTabInterface: some View {
         ZStack(alignment: .bottom) {
-            // Construct only the selected page.  The previous ZStack built
-            // all five page trees during launch, including the playlist's LX
-            // source store and the search/FM state, even though the user had
-            // not opened those tabs yet.
-            selectedPage
+            // 页面按需构建、构建过的保活：切 tab 回来滚动位置还在，
+            // 又不会在启动时把五个页面树一起拉起来。
+            pagesLayer
 
-            legacyBottomBar
+            // 搜索页和底栏平级，不盖在底栏上面：搜索框在底栏里，
+            // 底栏始终可见、可输入，跟原来的全屏搜索是同一份页面。
+            if showSearch {
+                searchPresentation(inline: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
+                    .zIndex(1)
+            }
+
+            bottomDock
+                .zIndex(2)
         }
-        .animation(.easeInOut(duration: 0.26), value: bottomCollapse.isCollapsed)
+        .animation(.easeInOut(duration: 0.24), value: showSearch)
         .animation(AppAnimation.standard, value: player.hasCurrentTrack)
     }
 
-    /// 胶囊底栏 + 迷你播放器 dock（仅旧系统走这里；iOS 26 用系统底栏）。
+    /// 每个用过一次的页面留一份，切回来不重建。
     @ViewBuilder
-    private var legacyBottomBar: some View {
+    private var pagesLayer: some View {
+        ZStack {
+            if visitedTabs.contains(.home) {
+                page(.home) { homePage }
+            }
+            if visitedTabs.contains(.explore) {
+                page(.explore) { explorePage }
+            }
+            if visitedTabs.contains(.playlists) {
+                page(.playlists) { playlistsPage }
+            }
+            if visitedTabs.contains(.profile) {
+                page(.profile) { profilePage }
+            }
+            if visitedTabs.contains(.settings) {
+                page(.settings) { settingsPage }
+            }
+            if visitedTabs.contains(.search) {
+                page(.search) { tabStack(.search) { SearchView(query: "") } }
+            }
+        }
+    }
+
+    /// 底栏 + 迷你播放器：搜索球展开、迷你播放器下沉都在这一套里。
+    @ViewBuilder
+    private var bottomDock: some View {
         if workoutChrome.active {
             EmptyView()
-        } else if isExploreSearchDock {
-            VStack(spacing: 8) {
-                if player.hasCurrentTrack {
-                    IOSMiniPlayerBar(presentation: .legacyOverlay)
-                        .nowPlayingTransitionSource(in: nowPlayingTransition)
-                        .padding(.horizontal, 12)
-                        .transition(.opacity)
-                }
-
-                HStack(spacing: 10) {
-                    collapsedTabBall
-                    exploreExpandedSearchBar
-                }
-                .padding(.horizontal, 18)
-            }
-            .padding(.bottom, 6)
-            .transition(.opacity)
-        } else if isBarCollapsed {
-            HStack(spacing: 10) {
-                collapsedTabBall
-
-                if player.hasCurrentTrack {
-                    IOSMiniPlayerBar(presentation: .collapsed)
-                        .frame(maxWidth: .infinity)
-                        .transition(.opacity)
-                } else {
-                    Spacer(minLength: 0)
-                }
-
-                searchBall(size: 52, routeExploreWhenCollapsed: true)
-            }
-            .frame(maxWidth: 560)
-            .padding(.horizontal, 18)
-            .padding(.bottom, 6)
         } else {
-            VStack(spacing: 8) {
-                if player.hasCurrentTrack {
-                    IOSMiniPlayerBar(presentation: .legacyOverlay)
-                        .nowPlayingTransitionSource(in: nowPlayingTransition)
-                        .padding(.horizontal, 12)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                HStack(spacing: 10) {
-                    GlassTabBar(items: barItems, selection: $selectedTab) { tab in
-                        popToRoot(tab)
-                    }
-                    searchBall(size: 52)
-                        .padding(.trailing, 12)
-                }
-            }
-            .padding(.bottom, 6)
+            EchoBottomDock(
+                items: barItems,
+                selection: $selectedTab,
+                searching: $showSearch,
+                transitionNamespace: nowPlayingTransition,
+                onReselect: { tab in popToRoot(tab) },
+                onSearchTap: { openSearch() },
+                onCloseSearch: { closeSearch() }
+            )
         }
+    }
+
+    private func openSearch() {
+        SearchDockStore.shared.query = ""
+        lastPrimaryTab = selectedTab
+        withAnimation(.easeInOut(duration: 0.24)) {
+            showSearch = true
+        }
+    }
+
+    private func closeSearch() {
+        withAnimation(.easeInOut(duration: 0.24)) {
+            showSearch = false
+        }
+        popToRoot(.search)
     }
 
     /// 折叠后的当前页小球（点击展开底栏）
@@ -1113,37 +1115,56 @@ public struct IOSMainWindow: View {
     @ViewBuilder
     private var selectedPage: some View {
         switch selectedTab {
-        case .home:
-            tabStack(.home) {
-                if bilibiliChrome {
-                    BilibiliContentView(locked: .videos, showsPlatformSwitcher: true)
-                } else {
-                    HomeView()
-                }
-            }
-        case .explore:
-            tabStack(.explore) {
-                if bilibiliChrome {
-                    BilibiliContentView(locked: .live, showsPlatformSwitcher: true)
-                } else {
-                    ExploreView()
-                }
-            }
-        case .search:
-            tabStack(.search) { SearchView(query: "") }
-        case .playlists:
-            tabStack(.playlists) {
-                if bilibiliChrome {
-                    BilibiliContentView(locked: .dynamic, showsPlatformSwitcher: true)
-                } else {
-                    LocalPlaylistsView()
-                }
-            }
-        case .profile:
-            tabStack(.profile) { MyProfileView() }
-        case .settings:
-            tabStack(.settings) { SettingsView() }
+        case .home: homePage
+        case .explore: explorePage
+        case .search: tabStack(.search) { SearchView(query: "") }
+        case .playlists: playlistsPage
+        case .profile: profilePage
+        case .settings: settingsPage
         }
+    }
+
+    @ViewBuilder
+    private var homePage: some View {
+        tabStack(.home) {
+            if bilibiliChrome {
+                BilibiliContentView(locked: .videos, showsPlatformSwitcher: true)
+            } else {
+                HomeView()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var explorePage: some View {
+        tabStack(.explore) {
+            if bilibiliChrome {
+                BilibiliContentView(locked: .live, showsPlatformSwitcher: true)
+            } else {
+                ExploreView()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var playlistsPage: some View {
+        tabStack(.playlists) {
+            if bilibiliChrome {
+                BilibiliContentView(locked: .dynamic, showsPlatformSwitcher: true)
+            } else {
+                LocalPlaylistsView()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var profilePage: some View {
+        tabStack(.profile) { MyProfileView() }
+    }
+
+    @ViewBuilder
+    private var settingsPage: some View {
+        tabStack(.settings) { SettingsView() }
     }
 
     private func push(_ destination: Destination) {
@@ -1333,6 +1354,37 @@ struct BeansScrollCollapseScrollModifier: ViewModifier {
     }
 }
 
+/// 放在 ScrollView 内容的最顶上（一行就够）：用全局坐标读出内容被推上去多少，
+/// 再交给 `BottomBarCollapseStore` 决定底栏要不要下沉。
+/// 详情页这类滚动容器不用改结构、也不用 coordinateSpace，插一行就能接上。
+struct BottomDockScrollProbe: ViewModifier {
+    @State private var originY: CGFloat?
+
+    func body(content: Content) -> some View {
+        content.background {
+            GeometryReader { proxy in
+                let y = proxy.frame(in: .global).minY
+                Color.clear
+                    .onAppear {
+                        if originY == nil { originY = y }
+                    }
+                    .onChange(of: y) { newValue in
+                        let base = originY ?? newValue
+                        if originY == nil { originY = newValue }
+                        BottomBarCollapseStore.shared.update(offset: base - newValue)
+                    }
+            }
+        }
+    }
+}
+
+extension View {
+    /// 详情页一行接入：放在 ScrollView 内容最上面即可随滚动驱动底栏。
+    func bottomDockScrollProbe() -> some View {
+        modifier(BottomDockScrollProbe())
+    }
+}
+
 /// Replaces the hard scroll-edge line with a soft blur that fades out.
 private struct SoftScrollEdgeModifier: ViewModifier {
     func body(content: Content) -> some View {
@@ -1416,7 +1468,7 @@ private struct ExploreSearchPill: View {
     }
 }
 
-private extension View {
+extension View {
     @ViewBuilder
     func nowPlayingTransitionSource(in namespace: Namespace.ID) -> some View {
         if #available(iOS 18.0, *) {
@@ -1439,11 +1491,23 @@ struct IOSMiniPlayerBar: View {
         case inlineAccessory
         case legacyOverlay
         case collapsed
+        /// 下沉态：跟底栏 tab 排在同一行里的窄胶囊（封面 + 歌名 + 暂停 + 下一首）。
+        case docked
 
         var isInline: Bool { self == .inlineAccessory }
         /// 折叠态：最精简的迷你播放器（封面 + 歌名 + 播放/暂停）
         var isCompact: Bool { self == .collapsed }
-        var drawsBackground: Bool { self == .legacyOverlay || self == .collapsed }
+        var isDocked: Bool { self == .docked }
+        var drawsBackground: Bool { self == .legacyOverlay || self == .collapsed || self == .docked }
+        /// 一条写死的高度，保证底栏换形态时这一行的总高不变。
+        var fixedHeight: CGFloat? {
+            switch self {
+            case .legacyOverlay: return 52
+            case .docked: return 52
+            case .collapsed: return 44
+            case .bottomAccessory, .inlineAccessory: return nil
+            }
+        }
     }
 
     @EnvironmentObject private var player: PlayerService
@@ -1488,6 +1552,7 @@ struct IOSMiniPlayerBar: View {
     private var playerBarSurface: some View {
         if presentation.drawsBackground {
             content
+                .frame(height: presentation.fixedHeight)
                 .compatGlass(interactive: false, in: Capsule())
                 .overlay {
                     Capsule()
@@ -1500,7 +1565,7 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var content: some View {
-        HStack(spacing: presentation.isInline ? 4 : 2) {
+        HStack(spacing: presentation.isDocked ? 2 : 2) {
             Button(action: showNowPlaying) {
                 trackSummary
             }
@@ -1508,25 +1573,11 @@ struct IOSMiniPlayerBar: View {
             .accessibilityLabel(nowPlayingAccessibilityLabel)
             .accessibilityHint("打开正在播放")
 
-            if !presentation.isInline && !presentation.isCompact {
-                Button(action: player.previous) {
-                    Image(systemName: "backward.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: presentation.isInline || presentation.isCompact ? 44 : 38, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.pressable)
-                .disabled(player.isFMMode)
-                .opacity(player.isFMMode ? 0.35 : 1)
-                .accessibilityLabel("上一首")
-            }
-
             Button(action: player.togglePlayPause) {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.system(size: presentation.isDocked ? 14 : 15, weight: .bold))
                     .foregroundStyle(.primary)
-                    .frame(width: presentation.isInline || presentation.isCompact ? 44 : 38, height: 44)
+                    .frame(width: controlWidth, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.pressable)
@@ -1535,19 +1586,25 @@ struct IOSMiniPlayerBar: View {
             if !presentation.isInline && !presentation.isCompact {
                 Button(action: player.next) {
                     Image(systemName: "forward.fill")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: presentation.isDocked ? 13 : 14, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: presentation.isInline || presentation.isCompact ? 44 : 38, height: 44)
+                        .frame(width: controlWidth, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
                 .accessibilityLabel("下一首")
             }
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 6)
+        .padding(.leading, presentation.isDocked ? 10 : 12)
+        .padding(.trailing, presentation.isDocked ? 2 : 6)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
+    }
+
+    private var controlWidth: CGFloat {
+        if presentation.isDocked { return 28 }
+        if presentation.isInline || presentation.isCompact { return 40 }
+        return 38
     }
 
     /// 迷你播放器第二行：默认歌词，可在设置里改回歌手。
@@ -1567,7 +1624,7 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var trackSummary: some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: presentation.isDocked ? 7 : 8) {
             CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
                 .frame(
                     width: artworkSize,
@@ -1581,13 +1638,13 @@ struct IOSMiniPlayerBar: View {
                     text: player.currentTrack?.name ?? "",
                     font: titleFont,
                     color: .primary,
-                    uiFont: .systemFont(ofSize: presentation.isInline ? 10 : (presentation.isCompact ? 12 : 13), weight: .semibold)
+                    uiFont: titleUIFont
                 )
                 MiniMarqueeLine(
                     text: miniPlayerSecondLine,
                     font: artistFont,
                     color: .secondary,
-                    uiFont: .systemFont(ofSize: presentation.isInline ? 8 : (presentation.isCompact ? 9 : 10))
+                    uiFont: artistUIFont
                 )
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -1596,27 +1653,41 @@ struct IOSMiniPlayerBar: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Collapsed and inline covers stay circular; the expanded bar keeps the rounded square.
+    /// Collapsed, inline and docked covers stay circular; the floating bar keeps the rounded square.
     private var coverShape: AnyShape {
-        presentation.isCompact || presentation.isInline
+        presentation.isCompact || presentation.isInline || presentation.isDocked
             ? AnyShape(Circle())
             : AnyShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
     }
 
     private var artworkSize: CGFloat {
-        presentation.isInline ? 28 : (presentation.isCompact ? 26 : 32)
+        if presentation.isDocked { return 28 }
+        if presentation.isInline { return 28 }
+        return presentation.isCompact ? 26 : 36
+    }
+
+    private var titleUIFont: UIFont {
+        .systemFont(ofSize: presentation.isInline ? 10
+                    : (presentation.isDocked ? 12 : (presentation.isCompact ? 12 : 13.5)),
+                    weight: .semibold)
+    }
+
+    private var artistUIFont: UIFont {
+        .systemFont(ofSize: presentation.isInline ? 8
+                    : (presentation.isDocked ? 9 : (presentation.isCompact ? 9 : 10.5)))
     }
 
     private var titleFont: Font {
-        .system(size: presentation.isInline ? 10 : (presentation.isCompact ? 12 : 13), weight: .semibold)
+        Font(titleUIFont)
     }
 
     private var artistFont: Font {
-        .system(size: presentation.isInline ? 8 : (presentation.isCompact ? 9 : 10))
+        Font(artistUIFont)
     }
 
     private var metadataSpacing: CGFloat {
         if presentation.isInline { return 6 }
+        if presentation.isDocked { return 2 }
         if presentation.isCompact { return 12 }
         return 3
     }

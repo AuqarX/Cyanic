@@ -171,6 +171,7 @@ struct AccountPlaylistTracksView: View {
 
     var body: some View {
         ScrollView {
+            Color.clear.frame(height: 0).bottomDockScrollProbe()
             if isLoading {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 240)
             } else if let errorMessage, tracks.isEmpty {

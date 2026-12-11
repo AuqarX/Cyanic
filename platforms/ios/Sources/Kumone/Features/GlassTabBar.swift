@@ -13,6 +13,9 @@ import SwiftUI
 ///   • **an interactive pill you can drag** across the tabs — the lens tracks
 ///     your finger and switches tabs live, then settles with a spring on
 ///     release; a plain tap slides it there instead.
+///
+/// `compact` is the 下沉态：只留图标、整条更窄，给同一行里的迷你播放器让位。
+/// 两种形态的高度不同（64 / 52），由外部的底栏 dock 负责对齐。
 struct GlassTabBar: View {
     struct Item: Identifiable {
         let tab: IOSTab
@@ -23,6 +26,8 @@ struct GlassTabBar: View {
 
     let items: [Item]
     @Binding var selection: IOSTab
+    /// 收起态：只有图标，没有文字。
+    var compact: Bool = false
     var onReselect: (IOSTab) -> Void = { _ in }
 
     @Environment(\.colorScheme) private var colorScheme
@@ -31,8 +36,9 @@ struct GlassTabBar: View {
     @State private var dragX: CGFloat?
     @State private var isDragging = false
 
-    private let innerInset: CGFloat = 4
-    private let contentHeight: CGFloat = 56
+    private var innerInset: CGFloat { compact ? 2 : 4 }
+    private var contentHeight: CGFloat { compact ? 48 : 56 }
+    private var iconSize: CGFloat { compact ? 20 : 23 }
     private let settle = Animation.spring(response: 0.35, dampingFraction: 0.82)
 
     var body: some View {
@@ -47,7 +53,7 @@ struct GlassTabBar: View {
 
             ZStack(alignment: .leading) {
                 selectionPill
-                    .frame(width: cellW - 8, height: contentHeight)
+                    .frame(width: cellW - (compact ? 4 : 8), height: contentHeight)
                     .position(x: pillX, y: geo.size.height / 2)
 
                 HStack(spacing: 0) {
@@ -69,17 +75,25 @@ struct GlassTabBar: View {
         }
         .clipShape(Capsule())
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 12, y: 4)
-        .padding(.horizontal, 12)
     }
 
+    @ViewBuilder
     private func itemLabel(_ item: GlassTabBar.Item) -> some View {
         let isSelected = selection == item.tab
-        return VStack(spacing: 3) {
-            Image(systemName: item.icon)
-                .font(.system(size: 23, weight: .semibold))
-                .symbolVariant(.fill)
-            Text(verbatim: item.title)
-                .font(.system(size: 10, weight: .semibold))
+        Group {
+            if compact {
+                Image(systemName: item.icon)
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .symbolVariant(.fill)
+            } else {
+                VStack(spacing: 3) {
+                    Image(systemName: item.icon)
+                        .font(.system(size: iconSize, weight: .semibold))
+                        .symbolVariant(.fill)
+                    Text(verbatim: item.title)
+                        .font(.system(size: 10, weight: .semibold))
+                }
+            }
         }
         .foregroundStyle(isSelected
                          ? AnyShapeStyle(Theme.accent)

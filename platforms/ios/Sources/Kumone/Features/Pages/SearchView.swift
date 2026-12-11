@@ -389,16 +389,21 @@ struct SearchView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dismissSearchAction) private var dismissSearchAction
     @State private var searchText: String = ""
+    /// 内嵌在底栏里时（不是全屏盖层），左上角返回改走这条回调。
+    private let onClose: (() -> Void)?
 #if os(iOS)
+    /// 底栏搜索框里的输入；底栏和搜索页共用这一份，谁改都能同步。
+    @ObservedObject private var searchDock = SearchDockStore.shared
     @EnvironmentObject private var bilibili: BilibiliSessionStore
     @EnvironmentObject private var settings: SettingsManager
     @FocusState private var searchFieldFocused: Bool
     @State private var biliSelected = false
     @EnvironmentObject private var player: PlayerService
 #endif
-    init(query: String) {
+    init(query: String, onClose: (() -> Void)? = nil) {
         _model = StateObject(wrappedValue: SearchViewModel(query: query))
         _searchText = State(initialValue: query)
+        self.onClose = onClose
     }
 
     var body: some View {
@@ -423,14 +428,13 @@ struct SearchView: View {
             .padding(.top, 8)
         }
         #if os(iOS)
-        // Native hidden search field: it stays tucked away until the list is
-        // pulled down, and shows the small clear (x) button while typing.
-        .searchable(
+        // 全屏盖层用系统自带搜索框（下拉才出现）；内嵌在底栏里时输入框在底栏上，
+        // 这里就不再叠一个，免得屏幕上下各一个输入框。
+        .modifier(SearchDockFieldModifier(
+            isEnabled: onClose == nil,
             text: $searchText,
-            placement: .navigationBarDrawer(displayMode: .automatic),
-            prompt: "搜索歌曲、歌手、专辑或歌单"
-        )
-        .searchFocused($searchFieldFocused)
+            focused: $searchFieldFocused
+        ))
         .onSubmit(of: .search) {
             submitSearchAfterInputMethodCommits()
         }
@@ -440,8 +444,17 @@ struct SearchView: View {
             submitSearchAfterInputMethodCommits()
         }
         #endif
+        #if os(iOS)
+        .onChange(of: searchDock.query) { newValue in
+            guard newValue != searchText else { return }
+            searchText = newValue
+        }
+        #endif
         .onChange(of: searchText) { newValue in
             model.setQuery(newValue)
+            #if os(iOS)
+            if searchDock.query != newValue { searchDock.query = newValue }
+            #endif
 #if os(iOS)
             // Keep search responsive while allowing Chinese/third-party IMEs
             // to finish composing before the request is sent.
@@ -461,7 +474,9 @@ struct SearchView: View {
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button {
-                    if let dismissSearchAction {
+                    if let onClose {
+                        onClose()
+                    } else if let dismissSearchAction {
                         dismissSearchAction()
                     } else {
                         dismiss()
@@ -928,3 +943,27 @@ private struct SearchSkeletonRow: View {
         .frame(maxWidth: .infinity, minHeight: 50)
     }
 }
+
+#if os(iOS)
+/// 全屏盖层才用系统搜索框；内嵌在底栏里时输入框就在底栏上，
+/// 这里整个跳过，免得屏幕上下各挂一个搜索框。
+private struct SearchDockFieldModifier: ViewModifier {
+    let isEnabled: Bool
+    @Binding var text: String
+    var focused: FocusState<Bool>.Binding
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content
+                .searchable(
+                    text: $text,
+                    placement: .navigationBarDrawer(displayMode: .automatic),
+                    prompt: "搜索歌曲、歌手、专辑或歌单"
+                )
+                .searchFocused(focused)
+        } else {
+            content
+        }
+    }
+}
+#endif

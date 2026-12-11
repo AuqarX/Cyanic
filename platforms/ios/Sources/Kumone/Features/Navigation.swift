@@ -434,7 +434,9 @@ extension View {
 struct PlayerClearanceSpacer: View {
     var body: some View {
         #if os(iOS)
-        Color.clear.frame(height: 80) // mini player bar above the tab bar
+        // 悬浮底栏 64 + 下边距 6，再加底栏上方那条迷你播放器 52 + 间距 8，
+        // 最后一行才不会被挡。收起态高度一样，滚动时内容不会跳。
+        Color.clear.frame(height: 136)
         #else
         Color.clear.frame(height: Theme.Layout.playerChromeClearance + 8)
         #endif

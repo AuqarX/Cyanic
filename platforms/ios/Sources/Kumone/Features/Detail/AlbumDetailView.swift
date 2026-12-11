@@ -26,6 +26,7 @@ struct AlbumDetailView: View {
 
     var body: some View {
         ScrollView {
+            Color.clear.frame(height: 0).bottomDockScrollProbe()
             VStack(alignment: .leading, spacing: isCompact ? 16 : 20) {
                 if let album {
                     if isCompact {
