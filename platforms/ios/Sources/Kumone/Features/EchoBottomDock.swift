@@ -10,15 +10,18 @@ final class SearchDockStore: ObservableObject {
     private init() {}
 }
 
-/// 底栏 + 迷你播放器的一体化 dock，三种形态：
+/// 底栏 + 迷你播放器的一体化 dock，复刻参考视频的三态：
 ///
 ///   1. **展开**：胶囊底栏（四个 tab）+ 右侧搜索球，迷你播放器浮在底栏上方；
-///   2. **下沉**（页面往下滚）：tab 收成纯图标，迷你播放器落下来跟 tab 排在同一行；
-///   3. **搜索**：搜索球向左长成整宽搜索框，tab 收成一颗方形图标（点它退出搜索），
-///      迷你播放器留在这同一行里。
+///   2. **下沉**（页面往下滚）：tab 栏整个收掉，只剩一颗当前 tab 的圆形按钮
+///      （点它重新展开底栏），迷你播放器落下来跟它和搜索球排在同一行，
+///      只有暂停键、没有下一首（左右滑照样切歌）；
+///   3. **搜索**：迷你播放器浮在上面，底下一行是圆形首页按钮（点它退出搜索）
+///      + 整宽搜索框。
 ///
 /// 三种形态的底栏高度完全一致（`rowHeight`），切换时页面内容不会跟着跳；
 /// 名称、图标、每个 tab 点进去的页面都沿用原来的配置。
+/// 搜索页是同级页面（`page(.search)`），不是叠加层；底栏只负责搜索框。
 struct EchoBottomDock: View {
     let items: [GlassTabBar.Item]
     @Binding var selection: IOSTab
@@ -37,12 +40,17 @@ struct EchoBottomDock: View {
 
     private let rowHeight: CGFloat = 64
     private let ballSize: CGFloat = 52
-    private let compactTabWidth: CGFloat = 152
     private let sideInset: CGFloat = 12
 
-    /// 只有正在放歌、且「随滚动收起」开着的时候，迷你播放器才有下沉这一说。
+    /// 底栏是不是收起来了（页面往下滚且「随滚动收起」开着）。
+    private var isCollapsed: Bool {
+        tabBarMinimizes && collapse.isCollapsed
+    }
+
+    /// 只有正在放歌、且底栏收起来的时候，迷你播放器才落到行里。
+    /// 搜索态不算：搜索时迷你播放器始终浮在上面。
     private var isDocked: Bool {
-        tabBarMinimizes && collapse.isCollapsed && player.hasCurrentTrack
+        isCollapsed && player.hasCurrentTrack
     }
 
     private var currentItem: GlassTabBar.Item? {
@@ -51,7 +59,8 @@ struct EchoBottomDock: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            if player.hasCurrentTrack && !isDocked && !searching {
+            // 展开态和搜索态：迷你播放器浮在底栏上方；只有下沉态才落到行里。
+            if player.hasCurrentTrack && (!isDocked || searching) {
                 IOSMiniPlayerBar(presentation: .legacyOverlay)
                     .nowPlayingTransitionSource(in: transitionNamespace)
                     .padding(.horizontal, sideInset)
@@ -78,39 +87,61 @@ struct EchoBottomDock: View {
         }
     }
 
-    /// 一行里放：左边（tab 条 / 搜索态下是方形图标 + 搜索框）、中间迷你播放器、
-    /// 右边搜索球。HStack 本身始终是同一个，靠子视图的增删做转场。
+    /// 一行里放什么由形态定；HStack 本身始终是同一个，靠子视图的增删做转场。
     private var row: some View {
         HStack(spacing: 8) {
             if searching {
-                tabSquare
+                // 搜索态：圆形首页按钮 + 搜索框，迷你播放器在上面浮着。
+                tabCircle(action: onCloseSearch, label: currentItem?.title ?? "返回")
                     .transition(.opacity)
                 searchField
                     // 从右边那颗球的位置往左长出来
                     .transition(.scale(scale: 0.14, anchor: .trailing).combined(with: .opacity))
+            } else if isCollapsed {
+                // 下沉态：tab 栏整个收掉，只留一颗当前 tab 的圆按钮。
+                tabCircle(action: { collapse.expandByUser() },
+                          label: currentItem?.title ?? "展开底栏")
+                    .transition(.opacity)
+                if player.hasCurrentTrack {
+                    IOSMiniPlayerBar(presentation: .docked)
+                        .nowPlayingTransitionSource(in: transitionNamespace)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                } else {
+                    Spacer(minLength: 0)
+                }
+                searchBall
+                    .transition(.opacity)
             } else {
-                GlassTabBar(items: items, selection: $selection, compact: isDocked) { tab in
+                GlassTabBar(items: items, selection: $selection) { tab in
                     onReselect(tab)
                 }
-                .frame(width: isDocked ? compactTabWidth : nil)
                 .transition(.opacity)
-            }
-
-            if player.hasCurrentTrack && (searching || isDocked) {
-                IOSMiniPlayerBar(presentation: .docked)
-                    .frame(maxWidth: searching ? 170 : .infinity)
-                    .nowPlayingTransitionSource(in: transitionNamespace)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-
-            if !searching {
                 searchBall
                     .transition(.opacity)
             }
         }
     }
 
-    /// 展开态的搜索球：点一下长成搜索框。
+    /// 当前 tab 的圆形按钮：搜索态点它退出搜索，下沉态点它重新展开底栏。
+    private func tabCircle(action: @escaping () -> Void, label: String) -> some View {
+        Button {
+            Haptics.tap()
+            action()
+        } label: {
+            Image(systemName: currentItem?.icon ?? "house")
+                .font(.system(size: 20, weight: .semibold))
+                .symbolVariant(.fill)
+                .foregroundStyle(Theme.accent)
+                .frame(width: ballSize, height: ballSize)
+                .liquidGlass(interactive: true, in: Circle())
+                .overlay { Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
+                .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    /// 展开态 / 下沉态的搜索球：点一下切到同级搜索页。
     private var searchBall: some View {
         Button {
             Haptics.tap()
@@ -120,35 +151,12 @@ struct EchoBottomDock: View {
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(Theme.accent)
                 .frame(width: ballSize, height: ballSize)
-                .compatGlass(interactive: true, in: Circle())
+                .liquidGlass(interactive: true, in: Circle())
                 .overlay { Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
                 .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("搜索")
-    }
-
-    /// 搜索态左侧的方形图标：就是当前 tab 的图标，点它退出搜索。
-    private var tabSquare: some View {
-        Button {
-            Haptics.tap()
-            onCloseSearch()
-        } label: {
-            Image(systemName: currentItem?.icon ?? "house")
-                .font(.system(size: 20, weight: .semibold))
-                .symbolVariant(.fill)
-                .foregroundStyle(Theme.accent)
-                .frame(width: ballSize, height: ballSize)
-                .compatGlass(interactive: true,
-                             in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
-                }
-                .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(currentItem?.title ?? "返回")
     }
 
     /// 搜索横条：从搜索球的位置向左展开，圆角始终是高度的一半。
@@ -183,7 +191,7 @@ struct EchoBottomDock: View {
         .padding(.horizontal, 16)
         .frame(maxWidth: .infinity)
         .frame(height: ballSize)
-        .compatGlass(interactive: true, in: Capsule())
+        .liquidGlass(interactive: true, in: Capsule())
         .overlay { Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
         .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
     }

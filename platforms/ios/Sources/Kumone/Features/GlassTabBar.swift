@@ -1,21 +1,29 @@
 #if os(iOS)
 import SwiftUI
 
-/// Floating tab bar for iOS 16–25 (no native Liquid Glass), modelled on
-/// Telegram's `TabBarComponent` / `LiquidLensView`:
-///   • a full-height glass capsule (56pt content + 4pt inset = 64pt), near
-///     full-width;
-///   • a sliding selection **capsule that fills the bar height**, tinted the
-///     way Telegram tints it — a faint darkening (black @ 7.5%) in light /
-///     white @ 10% in dark, not a bright chip;
-///   • items whose 23pt filled icon and 10pt semibold label share one colour:
-///     black @ 80% unselected, accent when selected;
-///   • **an interactive pill you can drag** across the tabs — the lens tracks
-///     your finger and switches tabs live, then settles with a spring on
-///     release; a plain tap slides it there instead.
+extension View {
+    /// 底栏专用液态玻璃：iOS 26+ 用原生 `.glassEffect`；iOS 16–25 回落到材质。
+    ///
+    /// 跟 `Theme.compatGlass` 的区别：那套在壁纸开启时会把玻璃退化成全透明
+    /// （`CompatGlassModifier.flatTint`），底栏在真机上就“不是玻璃”了；
+    /// 液态玻璃本来就该折射身后的壁纸，所以底栏这里不跟那套逻辑。
+    @ViewBuilder
+    func liquidGlass(interactive: Bool = false, in shape: some Shape) -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+        } else {
+            self.background(.regularMaterial, in: shape)
+        }
+    }
+}
+
+/// 悬浮底栏胶囊（四个 tab，图标 + 文字），复刻参考视频的形态：
+/// 选中只变红，没有滑动选中药丸；点按切换 tab。
 ///
-/// `compact` is the 下沉态：只留图标、整条更窄，给同一行里的迷你播放器让位。
-/// 两种形态的高度不同（64 / 52），由外部的底栏 dock 负责对齐。
+///   • 56pt 内容 + 4pt 内边 = 64pt 高，跟底栏行高一致；
+///   • 原生液态玻璃胶囊 + 细边 + 阴影，深色背景上看得出是玻璃；
+///   • 下沉态不再由这条 tab 栏负责：底栏收起时整条收掉，只留一颗当前 tab
+///     圆形按钮（见 `EchoBottomDock`）。
 struct GlassTabBar: View {
     struct Item: Identifiable {
         let tab: IOSTab
@@ -26,116 +34,49 @@ struct GlassTabBar: View {
 
     let items: [Item]
     @Binding var selection: IOSTab
-    /// 收起态：只有图标，没有文字。
-    var compact: Bool = false
     var onReselect: (IOSTab) -> Void = { _ in }
 
     @Environment(\.colorScheme) private var colorScheme
 
-    /// Finger x (in content space) while actively dragging the pill; nil at rest.
-    @State private var dragX: CGFloat?
-    @State private var isDragging = false
-
-    private var innerInset: CGFloat { compact ? 2 : 4 }
-    private var contentHeight: CGFloat { compact ? 48 : 56 }
-    private var iconSize: CGFloat { compact ? 20 : 23 }
+    private let innerInset: CGFloat = 4
+    private let contentHeight: CGFloat = 56
+    private let iconSize: CGFloat = 23
     private let settle = Animation.spring(response: 0.35, dampingFraction: 0.82)
 
     var body: some View {
-        GeometryReader { geo in
-            let count = max(items.count, 1)
-            let cellW = geo.size.width / CGFloat(count)
-            let selectedIndex = items.firstIndex { $0.tab == selection } ?? 0
-            let restX = cellW * (CGFloat(selectedIndex) + 0.5)
-            let pillX = isDragging
-                ? min(max(dragX ?? restX, cellW / 2), geo.size.width - cellW / 2)
-                : restX
-
-            ZStack(alignment: .leading) {
-                selectionPill
-                    .frame(width: cellW - (compact ? 4 : 8), height: contentHeight)
-                    .position(x: pillX, y: geo.size.height / 2)
-
-                HStack(spacing: 0) {
-                    ForEach(items) { item in
-                        itemLabel(item)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        HStack(spacing: 0) {
+            ForEach(items) { item in
+                Button {
+                    if selection == item.tab {
+                        onReselect(item.tab)
+                    } else {
+                        withAnimation(settle) { selection = item.tab }
                     }
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: item.icon)
+                            .font(.system(size: iconSize, weight: .semibold))
+                            .symbolVariant(.fill)
+                        Text(verbatim: item.title)
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(selection == item.tab
+                                     ? AnyShapeStyle(Theme.accent)
+                                     : AnyShapeStyle(Color.primary.opacity(0.8)))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                .buttonStyle(.plain)
             }
-            .contentShape(Rectangle())
-            .gesture(dragGesture(cellW: cellW, count: count))
         }
         .frame(height: contentHeight)
         .padding(innerInset)
-        .background { Capsule().fill(.regularMaterial) }
+        .liquidGlass(in: Capsule())
         .overlay {
-            Capsule().strokeBorder(.white.opacity(colorScheme == .dark ? 0.08 : 0.22),
+            Capsule().strokeBorder(.white.opacity(colorScheme == .dark ? 0.16 : 0.22),
                                    lineWidth: 0.5)
         }
         .clipShape(Capsule())
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 12, y: 4)
-    }
-
-    @ViewBuilder
-    private func itemLabel(_ item: GlassTabBar.Item) -> some View {
-        let isSelected = selection == item.tab
-        Group {
-            if compact {
-                Image(systemName: item.icon)
-                    .font(.system(size: iconSize, weight: .semibold))
-                    .symbolVariant(.fill)
-            } else {
-                VStack(spacing: 3) {
-                    Image(systemName: item.icon)
-                        .font(.system(size: iconSize, weight: .semibold))
-                        .symbolVariant(.fill)
-                    Text(verbatim: item.title)
-                        .font(.system(size: 10, weight: .semibold))
-                }
-            }
-        }
-        .foregroundStyle(isSelected
-                         ? AnyShapeStyle(Theme.accent)
-                         : AnyShapeStyle(Color.primary.opacity(0.8)))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
-    }
-
-    /// The sliding indicator — a bar-height capsule with Telegram's faint tint.
-    private var selectionPill: some View {
-        Capsule(style: .continuous)
-            .fill(colorScheme == .dark
-                  ? Color.white.opacity(0.10)
-                  : Color.black.opacity(0.075))
-    }
-
-    private func index(for x: CGFloat, cellW: CGFloat, count: Int) -> Int {
-        min(max(Int(x / cellW), 0), count - 1)
-    }
-
-    private func dragGesture(cellW: CGFloat, count: Int) -> some Gesture {
-        DragGesture(minimumDistance: 0)
-            .onChanged { value in
-                // Wait for a clear horizontal intent before "lifting" the pill,
-                // so a plain tap slides rather than teleporting to the finger.
-                if !isDragging && abs(value.translation.width) < 8 { return }
-                isDragging = true
-                dragX = value.location.x
-                let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
-                if tab != selection { selection = tab }   // live switch, pill tracks finger
-            }
-            .onEnded { value in
-                let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
-                if isDragging {
-                    withAnimation(settle) { selection = tab; dragX = nil }
-                } else if tab == selection {
-                    onReselect(tab)
-                } else {
-                    withAnimation(settle) { selection = tab }
-                }
-                isDragging = false
-            }
     }
 }
 #endif

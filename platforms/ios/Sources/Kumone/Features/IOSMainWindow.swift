@@ -863,14 +863,17 @@ public struct IOSMainWindow: View {
                 let exploreCollapsedSearch = lastPrimaryTab == .explore
                     && bottomCollapse.hasScrolledDown
                     && !bilibiliChrome
-                selectedTab = lastPrimaryTab
                 if exploreCollapsedSearch {
+                    selectedTab = lastPrimaryTab
                     NotificationCenter.default.post(name: .exploreFocusSearch, object: nil)
                 } else {
+                    // 全站搜索：留在同级搜索页上（pagesLayer 里的 page(.search)，
+                    // 带保活），底栏进搜索态（搜索框形态）。
                     showSearch = true
                 }
             } else {
                 lastPrimaryTab = newValue
+                if showSearch { showSearch = false }
             }
         }
     }
@@ -950,15 +953,9 @@ public struct IOSMainWindow: View {
             // 又不会在启动时把五个页面树一起拉起来。
             pagesLayer
 
-            // 搜索页和底栏平级，不盖在底栏上面：搜索框在底栏里，
-            // 底栏始终可见、可输入，跟原来的全屏搜索是同一份页面。
-            if showSearch {
-                searchPresentation(inline: true)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.opacity)
-                    .zIndex(1)
-            }
-
+            // 搜索页是同级页面（page(.search)），不再叠在页面上面：
+            // 叠加的 NavigationStack 在真机上没正常呈现，点搜索球后
+            // 底栏进了搜索态、搜索页却出不来。底栏始终在最上。
             bottomDock
                 .zIndex(2)
         }
@@ -986,7 +983,9 @@ public struct IOSMainWindow: View {
                 page(.settings) { settingsPage }
             }
             if visitedTabs.contains(.search) {
-                page(.search) { tabStack(.search) { SearchView(query: "") } }
+                // 搜索页是同级页面：左上角返回走 onClose 回到之前的 tab；
+                // onClose 非空时搜索页不再叠系统搜索框，输入框只在底栏上。
+                page(.search) { tabStack(.search) { SearchView(query: "", onClose: closeSearch) } }
             }
         }
     }
@@ -1012,14 +1011,18 @@ public struct IOSMainWindow: View {
     private func openSearch() {
         SearchDockStore.shared.query = ""
         lastPrimaryTab = selectedTab
-        withAnimation(.easeInOut(duration: 0.24)) {
-            showSearch = true
-        }
+        // 切到同级搜索页（pagesLayer 里的 page(.search)，带保活）；
+        // onChange(of: selectedTab) 会把底栏切进搜索态，
+        // 精选页折叠态则弹回原 tab、走精选自己的半屏搜索。
+        selectedTab = .search
     }
 
     private func closeSearch() {
+        // 回到打开搜索前的主 tab；onChange 会把底栏退出搜索态。
+        let target = lastPrimaryTab
         withAnimation(.easeInOut(duration: 0.24)) {
             showSearch = false
+            selectedTab = target
         }
         popToRoot(.search)
     }
@@ -1491,7 +1494,8 @@ struct IOSMiniPlayerBar: View {
         case inlineAccessory
         case legacyOverlay
         case collapsed
-        /// 下沉态：跟底栏 tab 排在同一行里的窄胶囊（封面 + 歌名 + 暂停 + 下一首）。
+        /// 下沉态：跟底栏 tab 排在同一行里的窄胶囊（封面 + 歌名 + 暂停）。
+        /// 参考视频里下沉态没有下一首；左右滑照样切歌。
         case docked
 
         var isInline: Bool { self == .inlineAccessory }
@@ -1553,10 +1557,10 @@ struct IOSMiniPlayerBar: View {
         if presentation.drawsBackground {
             content
                 .frame(height: presentation.fixedHeight)
-                .compatGlass(interactive: false, in: Capsule())
+                .liquidGlass(in: Capsule())
                 .overlay {
                     Capsule()
-                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                        .strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
                 }
                 .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
         } else {
@@ -1583,7 +1587,7 @@ struct IOSMiniPlayerBar: View {
             .buttonStyle(.pressable)
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
-            if !presentation.isInline && !presentation.isCompact {
+            if !presentation.isInline && !presentation.isCompact && !presentation.isDocked {
                 Button(action: player.next) {
                     Image(systemName: "forward.fill")
                         .font(.system(size: presentation.isDocked ? 13 : 14, weight: .semibold))
