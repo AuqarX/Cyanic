@@ -19,6 +19,8 @@ workflows:
         script: |
           cd platforms/ios/ios
           xcodegen generate
+      - name: Download Metal Toolchain
+        script: xcodebuild -downloadComponent MetalToolchain
       - name: Build unsigned
         script: |
           cd platforms/ios/ios
