@@ -1,0 +1,57 @@
+# Codemagic build for Echo-Music (unsigned IPA, no Mac needed).
+# Mirrors the GitHub Actions job "full" in .github/workflows/ios-build.yml:
+# XcodeGen generates the project, xcodebuild builds it unsigned, then the
+# .app is ad-hoc re-signed with the project's own entitlements and packed
+# into an unsigned .ipa. No Apple Developer account, no signing identity.
+# Manual trigger only (no "triggering" section) so free minutes are not
+# burned on every push.
+workflows:
+  ios-full-unsigned:
+    name: iOS full unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 26.6
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate Xcode project
+        script: |
+          cd platforms/ios/ios
+          xcodegen generate
+      - name: Build unsigned
+        script: |
+          cd platforms/ios/ios
+          set -o pipefail
+          xcodebuild \
+            -project KumoneIOS.xcodeproj \
+            -scheme KumoneIOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CURRENT_PROJECT_VERSION="$PROJECT_BUILD_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= \
+            build 2>&1 | tee build.log | tail -n 400
+      - name: Package IPA
+        script: |
+          cd platforms/ios/ios
+          APP_NAME=$(grep -m1 '^PRODUCT_NAME' Config/Shared.xcconfig | sed -E 's/.*= *//')
+          echo "App binary: $APP_NAME"
+          APP_PATH="build/Build/Products/Release-iphoneos/${APP_NAME}.app"
+          if [ -d "$APP_PATH/Frameworks" ]; then
+            find "$APP_PATH/Frameworks" -depth \( -name '*.framework' -o -name '*.dylib' \) -print0 | while IFS= read -r -d '' item; do
+              codesign --force --sign - --generate-entitlement-der --timestamp=none "$item" || true
+            done
+          fi
+          codesign --force --sign - --entitlements EchoMusicWidget/EchoMusicWidget.entitlements --generate-entitlement-der --timestamp=none "$APP_PATH/PlugIns/EchoMusicWidget.appex"
+          # Must use the project's full entitlements: signing with only the
+          # App Group would drop HealthKit from the package.
+          codesign --force --sign - --entitlements Config/KumoneIOS.entitlements --generate-entitlement-der --timestamp=none "$APP_PATH"
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/${APP_NAME}.app
+          plutil -p dist/Payload/${APP_NAME}.app/Info.plist | grep -E "CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion"
+          ditto -c -k --sequesterRsrc --keepParent dist/Payload dist/EchoMusic-full-ios26-unsigned.ipa
+    artifacts:
+      - platforms/ios/ios/dist/*.ipa
+      - platforms/ios/ios/build.log
