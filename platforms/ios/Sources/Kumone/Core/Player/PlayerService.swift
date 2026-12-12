@@ -858,6 +858,10 @@ final class PlayerService: ObservableObject {
                 self.sampleLyricsClock()
                 self.updateLyricsCursor(at: self.livePlaybackTime)
                 self.lyricsCursor.seekRevision &+= 1
+                // After suspension (e.g. LiveContainer) the lock-screen
+                // lyric may lag the engine; rewrite the current line once
+                // from the reanchored cursor.
+                NowPlayingManager.shared.refreshLockScreenMetadata()
             }
         }
 

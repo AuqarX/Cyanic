@@ -11,6 +11,7 @@ final class NowPlayingManager {
     private var artworkTask: Task<Void, Never>?
     private var info: [String: Any] = [:]
     private var baseAlbumTitle = ""
+    private var baseTitle = ""
     private var baseArtist = ""
     private var currentLyric = ""
     private var currentTrack: Track?
@@ -93,7 +94,9 @@ final class NowPlayingManager {
         let center = MPRemoteCommandCenter.shared()
         center.skipForwardCommand.isEnabled = false
         center.skipBackwardCommand.isEnabled = false
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = savedMusicInfo ?? info
+        if let savedMusicInfo { info = savedMusicInfo }
+        applyTitleArtist()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = player?.isPlaying == true ? .playing : .paused
         savedMusicInfo = nil
         refreshLikeState()
@@ -190,6 +193,7 @@ final class NowPlayingManager {
         musicTakesOver()
         currentTrack = track
         baseAlbumTitle = track.album.name
+        baseTitle = track.name
         baseArtist = track.artistNames
         currentLyric = ""
         info = [
@@ -203,6 +207,7 @@ final class NowPlayingManager {
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
+        applyTitleArtist()
         if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
         // Restoring metadata must not pretend that a terminated/paused app is
         // already playing. This keeps Apple's default Play affordance visible
@@ -386,17 +391,71 @@ final class NowPlayingManager {
     #endif
 
     #if os(iOS)
-    /// NetEase displays the current lyric in the system Now Playing artist
-    /// row. Mirror that behavior on iOS while retaining the real artist as a
-    /// fallback whenever lyrics are unavailable or the track changes.
+    /// The lyric line under the cursor changed. Writes only on a real line
+    /// change (same line never rewrites Now Playing info); pausing simply
+    /// stops the cursor, so the current line stays put, and resuming lets
+    /// the next line change continue the scroll. The line is stored even
+    /// while live lyrics are off so flipping the switch mid-song shows the
+    /// current line immediately.
     func updateCurrentLyric(_ lyric: String?) {
         let value = lyric?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard value != currentLyric else { return }
         currentLyric = value
-        info[MPMediaItemPropertyArtist] = value.isEmpty ? baseArtist : value
+        applyTitleArtist()
         if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
     }
     #endif
+
+    /// 「歌名·歌手名」：the system-surface title format. An empty side is
+    /// dropped so the separator never dangles.
+    private static func displayTitle(name: String, artist: String) -> String {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedName.isEmpty { return trimmedArtist }
+        if trimmedArtist.isEmpty { return trimmedName }
+        return trimmedName + "·" + trimmedArtist
+    }
+
+    /// Assembles the title/artist rows shown by the lock screen, Control
+    /// Center and the Dynamic Island (all read this one Now Playing info):
+    /// - live lyrics off (or no lyric line yet): title = 歌名,
+    ///   artist = 歌手名 (the standard two rows, never merged).
+    /// - on + 歌名栏： title = current lyric line, artist = 歌名·歌手名
+    ///   (the merged format is used only in this slot).
+    /// - on + 歌手栏： title = 歌名, artist = current lyric line.
+    /// Album, duration, elapsed and rate are untouched here.
+    private func applyTitleArtist() {
+        #if os(iOS)
+        let settings = SettingsManager.shared
+        if settings.lockScreenLyricsEnabled, !currentLyric.isEmpty {
+            switch settings.lockScreenLyricPosition {
+            case .titleBar:
+                info[MPMediaItemPropertyTitle] = currentLyric
+                info[MPMediaItemPropertyArtist] = Self.displayTitle(name: baseTitle, artist: baseArtist)
+            case .artistBar:
+                info[MPMediaItemPropertyTitle] = baseTitle
+                info[MPMediaItemPropertyArtist] = currentLyric
+            }
+        } else {
+            info[MPMediaItemPropertyTitle] = baseTitle
+            info[MPMediaItemPropertyArtist] = baseArtist
+        }
+        #else
+        info[MPMediaItemPropertyTitle] = baseTitle
+        info[MPMediaItemPropertyArtist] = baseArtist
+        #endif
+    }
+
+    /// Rewrites the title/artist rows from the current track, lyric line
+    /// and settings. Called the moment a lock-screen lyric setting flips
+    /// (so the change is visible mid-playback) and when the app returns
+    /// to the foreground after suspension (LiveContainer), so the system
+    /// surface never keeps a stale line.
+    func refreshLockScreenMetadata() {
+        guard currentTrack != nil else { return }
+        applyTitleArtist()
+        if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
+    }
 
     /// The Control Center uses Apple's standard title/artist/album fields.
     /// Source and resolved quality belong in the in-app player, not in the
@@ -415,6 +474,11 @@ final class NowPlayingManager {
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
+        // Playback-state writes (play/pause/resume after suspension) carry
+        // the current title/artist assembly along, so a resumed session
+        // never shows a stale lyric line. The lyric itself only changes
+        // through updateCurrentLyric's line-change guard.
+        applyTitleArtist()
         if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
         MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
         publishWidgetProgress(elapsed, rate: rate)

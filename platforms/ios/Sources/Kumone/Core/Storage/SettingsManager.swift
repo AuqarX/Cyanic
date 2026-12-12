@@ -361,6 +361,24 @@ enum NowPlayingMode: String, CaseIterable, Identifiable {
         }
     }
 }
+
+/// Where the live lyric line sits on the system Now Playing surface
+/// (lock screen, Control Center, Dynamic Island).
+enum LockScreenLyricPosition: String, CaseIterable, Identifiable {
+    /// Lyric takes the title row; 「歌名·歌手名」 moves to the artist row.
+    case titleBar
+    /// 「歌名·歌手名」 stays in the title row; lyric takes the artist row.
+    case artistBar
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .titleBar: return "歌名栏（推荐，兼容多数车机）"
+        case .artistBar: return "歌手栏（保留原歌名）"
+        }
+    }
+}
 #endif
 
 /// The home page has one recommendation family at a time. The platform used
@@ -444,6 +462,8 @@ final class SettingsManager: ObservableObject {
         static let lockScreenImmersiveArtwork = "settings.lockScreenImmersiveArtwork"
         static let lockScreenAnimatedAutoPlay = "settings.lockScreenAnimatedAutoPlay"
         static let lockScreenAnimatedLowResolution = "settings.lockScreenAnimatedLowResolution"
+        static let lockScreenLyrics = "settings.lockScreenLyrics"
+        static let lockScreenLyricPosition = "settings.lockScreenLyricPosition"
         #endif
         static let showTranslation = "settings.showLyricsTranslation"
         static let showRomaji = "settings.showLyricsRomaji"
@@ -513,6 +533,25 @@ final class SettingsManager: ObservableObject {
             UserDefaults.standard.set(lockScreenAnimatedArtworkLowResolution,
                                       forKey: Keys.lockScreenAnimatedLowResolution)
             NowPlayingManager.shared.applyImmersiveSettingNow()
+        }
+    }
+
+    /// 锁屏与灵动岛实时歌词：开启后当前歌词行随播放滚动写进系统
+    /// Now Playing 信息（锁屏播放器、控制中心、灵动岛同一份数据）。
+    /// 默认开 + 歌手栏，与此前「歌词显示在歌手行」的既有行为一致。
+    @Published var lockScreenLyricsEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(lockScreenLyricsEnabled, forKey: Keys.lockScreenLyrics)
+            NowPlayingManager.shared.refreshLockScreenMetadata()
+        }
+    }
+
+    /// 实时歌词落在歌名栏还是歌手栏；切换后立即重写锁屏信息。
+    @Published var lockScreenLyricPosition: LockScreenLyricPosition {
+        didSet {
+            UserDefaults.standard.set(lockScreenLyricPosition.rawValue,
+                                      forKey: Keys.lockScreenLyricPosition)
+            NowPlayingManager.shared.refreshLockScreenMetadata()
         }
     }
     #endif
@@ -657,6 +696,9 @@ final class SettingsManager: ObservableObject {
         lockScreenImmersiveArtwork = defaults.object(forKey: Keys.lockScreenImmersiveArtwork) as? Bool ?? true
         lockScreenAnimatedArtworkAutoPlay = defaults.object(forKey: Keys.lockScreenAnimatedAutoPlay) as? Bool ?? true
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false
+        lockScreenLyricsEnabled = defaults.object(forKey: Keys.lockScreenLyrics) as? Bool ?? true
+        lockScreenLyricPosition = defaults.string(forKey: Keys.lockScreenLyricPosition)
+            .flatMap(LockScreenLyricPosition.init) ?? .artistBar
         #endif
         showLyricsTranslation = defaults.object(forKey: Keys.showTranslation) as? Bool ?? true
         showLyricsRomaji = defaults.object(forKey: Keys.showRomaji) as? Bool ?? false
@@ -711,6 +753,9 @@ final class SettingsManager: ObservableObject {
         lockScreenImmersiveArtwork = defaults.object(forKey: Keys.lockScreenImmersiveArtwork) as? Bool ?? true
         lockScreenAnimatedArtworkAutoPlay = defaults.object(forKey: Keys.lockScreenAnimatedAutoPlay) as? Bool ?? true
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false
+        lockScreenLyricsEnabled = defaults.object(forKey: Keys.lockScreenLyrics) as? Bool ?? true
+        lockScreenLyricPosition = defaults.string(forKey: Keys.lockScreenLyricPosition)
+            .flatMap(LockScreenLyricPosition.init) ?? .artistBar
 #endif
         showLyricsTranslation = defaults.object(forKey: Keys.showTranslation) as? Bool ?? true
         showLyricsRomaji = defaults.object(forKey: Keys.showRomaji) as? Bool ?? false

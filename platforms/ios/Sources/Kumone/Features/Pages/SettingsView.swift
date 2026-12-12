@@ -1322,6 +1322,21 @@ private struct LockScreenSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            Toggle(isOn: $settings.lockScreenLyricsEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("锁屏与灵动岛实时歌词")
+                    Text("在锁屏播放器、控制中心与灵动岛实时滚动显示当前歌词（兼容 LiveContainer，暂停自动恢复）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Picker("锁屏歌词位置", selection: $settings.lockScreenLyricPosition) {
+                ForEach(LockScreenLyricPosition.allCases) { position in
+                    Text(position.displayName)
+                        .tag(position)
+                }
+            }
             Toggle("锁屏沉浸式封面", isOn: $settings.lockScreenImmersiveArtwork)
             Toggle("锁屏动态效果", isOn: $settings.lockScreenAnimatedArtworkAutoPlay)
             if settings.lockScreenAnimatedArtworkAutoPlay {
