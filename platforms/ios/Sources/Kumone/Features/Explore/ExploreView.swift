@@ -262,7 +262,6 @@ struct ExploreView: View {
     @State private var ballSearchPresented = false
     @FocusState private var searchFocused: Bool
     @FocusState private var ballSearchFocused: Bool
-    @State private var ballSearchDidFocus = false
     @State private var hotKeywords: [String] = []
     @State private var hotKeywordsLoading = false
     @State private var hotKeywordsLoaded = false
@@ -383,12 +382,10 @@ struct ExploreView: View {
         .onReceive(NotificationCenter.default.publisher(for: .exploreFocusSearch)) { _ in
             // 精选页下滑后点搜索小球：打开和顶栏共用查询/结果的独立全屏搜索。
             searchFocused = false
-            ballSearchDidFocus = false
             ballSearchPresented = true
         }
         .fullScreenCover(isPresented: $ballSearchPresented, onDismiss: {
             ballSearchFocused = false
-            ballSearchDidFocus = false
             resignKeyboard()
         }) {
             exploreBallSearch
@@ -495,13 +492,8 @@ struct ExploreView: View {
             .appDestinations()
         }
         .onAppear {
+            // 打开搜索不自动弹键盘，用户点搜索框才聚焦。
             loadHotKeywordsIfNeeded()
-            guard !ballSearchDidFocus else { return }
-            ballSearchDidFocus = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                guard ballSearchPresented else { return }
-                ballSearchFocused = true
-            }
         }
         .onDisappear {
             ballSearchFocused = false

@@ -84,13 +84,8 @@ struct EchoBottomDock: View {
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: isDocked)
         .animation(.spring(response: 0.32, dampingFraction: 0.9), value: searching)
         .onChange(of: searching) { isOn in
-            if isOn {
-                // 先让展开动画跑完再要焦点，否则键盘一弹会把动画打断。
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-                    guard searching else { return }
-                    fieldFocused = true
-                }
-            } else {
+            // 打开搜索页不自动弹键盘，用户点搜索框才聚焦；退出搜索时收键盘。
+            if !isOn {
                 fieldFocused = false
             }
         }
