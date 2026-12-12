@@ -1,8 +1,24 @@
 #if os(iOS)
 import SwiftUI
 
+/// 液态玻璃基底填充（数值抄 Beans Music 的 beansGlassFill）：
+/// `.glassEffect` 配全透明内容时玻璃无内容可采样，会渲染成灰糊块；
+/// 先垫一层半透明基底色，.clear 玻璃才有折射和高光的依托，
+/// 静止时元素也看得清。动态色跟随系统深浅色，不依赖环境值。
+private enum LiquidGlassBase {
+    static let fill = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(white: 0.07, alpha: 0.55)
+            : UIColor(white: 0.96, alpha: 0.55)
+    })
+}
+
 extension View {
-    /// 底栏专用液态玻璃：iOS 26+ 用原生 `.glassEffect`；iOS 16–25 回落到材质。
+    /// 底栏专用液态玻璃，材质配方抄 Beans Music 的 BeansGlass：
+    /// 半透明基底填充打底 + GlassEffectContainer 包裹的 .clear 玻璃
+    /// （interactive 时是 .clear.interactive()，按压/横滑时高光
+    /// 折射跟着手指走）；iOS 16–25 回落到材质。每个元素独立一个
+    /// container（Beans 也是这么做的），相邻元素静止时不融合粘连。
     ///
     /// 跟 `Theme.compatGlass` 的区别：那套在壁纸开启时会把玻璃退化成全透明
     /// （`CompatGlassModifier.flatTint`），底栏在真机上就“不是玻璃”了；
@@ -10,7 +26,11 @@ extension View {
     @ViewBuilder
     func liquidGlass(interactive: Bool = false, in shape: some Shape) -> some View {
         if #available(iOS 26.0, *) {
-            self.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+            GlassEffectContainer {
+                self
+                    .background { shape.fill(LiquidGlassBase.fill) }
+                    .glassEffect(interactive ? .clear.interactive() : .clear, in: shape)
+            }
         } else {
             self.background(.regularMaterial, in: shape)
         }
@@ -64,10 +84,11 @@ struct GlassTabBar: View {
 
             ZStack(alignment: .leading) {
                 // 衬底要能收到触摸，交互液态玻璃的高光/形变才跟得上
-                // 手指；横滑期间微微放大浮起，松手落定恢复原尺寸。
+                // 手指；横滑期间微微放大浮起（原生透镜的幅度，别放
+                // 太大像缩放），松手落定恢复原尺寸。
                 selectionPill
                     .frame(width: cellW - 8, height: contentHeight)
-                    .scaleEffect(isDragging ? 1.08 : 1.0)
+                    .scaleEffect(isDragging ? 1.05 : 1.0)
                     .position(x: pillX, y: geo.size.height / 2)
 
                 HStack(spacing: 0) {
@@ -123,10 +144,11 @@ struct GlassTabBar: View {
         }
     }
 
-    /// 选中项底下的胶囊衬底：浅 tint 填充打底保证静止时看得清是
-    /// 选中态，上面是原生交互液态玻璃（iOS 26+ glassEffect，手指
-    /// 按下横滑时高光折射跟着走；以下版本回落材质），细边 + 柔和
-    /// 阴影保留，是原生底栏选中透镜的那块“阴影”。
+    /// 选中项底下的胶囊衬底：浅 tint 填充保证静止时看得清是选中态，
+    /// 材质走 liquidGlass 的 Beans 配方（基底填充 + container 包裹
+    /// 的 .clear 交互玻璃，手指按下横滑时高光折射跟着走透镜感
+    /// 明显；iOS 26 以下回落材质），细边 + 柔和阴影保留，是原生
+    /// 底栏选中透镜的那块“阴影”。
     private var selectionPill: some View {
         Capsule(style: .continuous)
             .fill(colorScheme == .dark
