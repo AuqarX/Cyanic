@@ -2,19 +2,15 @@ import SwiftUI
 
 // MARK: - Artist page glass surface
 //
-// 歌手页专用的液态玻璃：半透明基底填充打底 + .clear 玻璃（与底栏
-// liquidGlass 同一配方，但那套只在 iOS 编译，歌手页 macOS 也要用，
-// 所以这里写一份跨平台版）。iOS/macOS 26 用真玻璃，旧系统回落材质。
+// 详情页控件的液态玻璃：iOS/macOS 26 用原生 Liquid Glass
+// （.regular 清透玻璃，带边缘高光与折射，与系统控件一致），
+// 旧系统回落材质。顶栏/操作行/Hero 圆钮在 26 上直接用原生
+// .glass / .glassProminent 按钮样式与 GlassEffectContainer 形变，
+// 这个修饰只服务回落路径和零散的玻璃面。
 
 private struct ArtistGlassModifier<S: Shape>: ViewModifier {
     let interactive: Bool
     let shape: S
-
-    // 歌手页始终是照片生成的深色背景，玻璃基底也固定走深色，
-    // 避免浅色模式下控件和背景脱节。
-    private var baseFill: Color {
-        Color(white: 0.08, opacity: 0.42)
-    }
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -22,8 +18,7 @@ private struct ArtistGlassModifier<S: Shape>: ViewModifier {
         if #available(iOS 26.0, *) {
             GlassEffectContainer {
                 content
-                    .background { shape.fill(baseFill) }
-                    .glassEffect(interactive ? .clear.interactive() : .clear, in: shape)
+                    .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
             }
         } else {
             content.background(.regularMaterial, in: shape)
@@ -32,8 +27,7 @@ private struct ArtistGlassModifier<S: Shape>: ViewModifier {
         if #available(macOS 26.0, *) {
             GlassEffectContainer {
                 content
-                    .background { shape.fill(baseFill) }
-                    .glassEffect(interactive ? .clear.interactive() : .clear, in: shape)
+                    .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
             }
         } else {
             content.background(.ultraThinMaterial, in: shape)
@@ -182,11 +176,7 @@ struct ArtistHeroView: View {
                         .font(.system(size: 12))
                         .foregroundColor(.white.opacity(0.64))
                 }
-                HStack(spacing: 18) {
-                    ForEach(buttons) { button in
-                        heroButton(button)
-                    }
-                }
+                heroButtonRow
                 .padding(.top, 10)
             }
             .frame(width: max(0, min(620, width) - 48))
@@ -263,8 +253,71 @@ struct ArtistHeroView: View {
         .accessibilityLabel("查看艺人封面")
     }
 
+    /// 三圆钮行：26 上放进 GlassEffectContainer，三颗原生玻璃
+    /// 按钮彼此协调（按压形变、边缘融合），旧系统走原实现。
+    @ViewBuilder
+    private var heroButtonRow: some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            GlassEffectContainer(spacing: 18) {
+                HStack(spacing: 18) {
+                    ForEach(buttons) { button in
+                        heroButton(button)
+                    }
+                }
+            }
+        } else {
+            HStack(spacing: 18) {
+                ForEach(buttons) { button in
+                    heroButton(button)
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private func heroButton(_ button: ArtistHeroButton) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            nativeHeroButton(button)
+        } else {
+            legacyHeroButton(button)
+        }
+    }
+
+    /// 原生液态玻璃圆钮：播放钮 glassProminent（白色），
+    /// 其余 .glass 清透玻璃。
+    @available(iOS 26.0, macOS 26.0, *)
+    @ViewBuilder
+    private func nativeHeroButton(_ button: ArtistHeroButton) -> some View {
+        if button.isProminent {
+            Button(action: button.action) {
+                Image(systemName: button.systemImage)
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(.black)
+                    .frame(width: 60, height: 60)
+            }
+            .buttonStyle(.glassProminent)
+            .buttonBorderShape(.circle)
+            .tint(.white)
+            .disabled(button.isDisabled)
+            .opacity(button.isDisabled ? 0.45 : 1)
+            .accessibilityLabel(button.accessibilityLabel)
+        } else {
+            Button(action: button.action) {
+                Image(systemName: button.systemImage)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 46, height: 46)
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .disabled(button.isDisabled)
+            .opacity(button.isDisabled ? 0.45 : 1)
+            .accessibilityLabel(button.accessibilityLabel)
+        }
+    }
+
+    @ViewBuilder
+    private func legacyHeroButton(_ button: ArtistHeroButton) -> some View {
         if button.isProminent {
             Button(action: button.action) {
                 Image(systemName: button.systemImage)
@@ -494,12 +547,15 @@ struct ArtistMenuItem: Identifiable {
 }
 
 /// 歌手页顶栏：返回键在左，搜索小球、分享、… 在右，同一水平线、
-/// 同为 44pt。分享与 … 收进一个玻璃胶囊（截图三的形态），
-/// 搜索小球紧挨胶囊左侧。点 … 弹出玻璃拟态菜单卡（截图二形态），
-/// 每一项都接真实逻辑。搜索展开时整行变成全宽玻璃搜索框 +
-/// 右侧圆形 × 关闭钮（同高并齐），键盘随之弹出；点 × 收起并
-/// 清空过滤，恢复返回键 + 三控件。顶栏固定在页面顶部，
-/// 不与迷你播放器/底栏重叠。
+/// 同为 44pt。分享与 … 收进一个玻璃胶囊，搜索小球紧挨胶囊左侧。
+/// 搜索展开时整行变成全宽玻璃搜索框 + 右侧圆形 × 关闭钮
+/// （同高并齐），键盘随之弹出；点 × 收起并清空过滤，恢复
+/// 返回键 + 三控件。顶栏固定在页面顶部，不与迷你播放器/底栏重叠。
+///
+/// iOS/macOS 26 走原生 Liquid Glass：控件是系统玻璃按钮，
+/// … 用系统 Menu，菜单从胶囊液态形变展开（清透玻璃、红色图标）；
+/// 搜索小球与搜索框同一 glassEffectID，在 GlassEffectContainer
+/// 里形变过渡。旧系统回落到自绘玻璃 + 玻璃菜单卡。
 struct ArtistTopBar: View {
     @Binding var searchQuery: String
     @Binding var searchExpanded: Bool
@@ -516,10 +572,186 @@ struct ArtistTopBar: View {
 
     @State private var showMenu = false
     @FocusState private var searchFocused: Bool
+    @Namespace private var glassNamespace
 
     private var spring: Animation { .spring(response: 0.45, dampingFraction: 0.85) }
 
     var body: some View {
+        Group {
+            if #available(iOS 26.0, macOS 26.0, *) {
+                nativeTopBar
+            } else {
+                legacyTopBar
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .environment(\.colorScheme, .dark)
+    }
+
+    // MARK: Native Liquid Glass top bar (iOS/macOS 26)
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private var nativeTopBar: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                if searchExpanded {
+                    nativeSearchField
+                    nativeCloseSearchButton
+                } else {
+                    nativeBackButton
+                    Spacer(minLength: 0)
+                    if showsActions {
+                        nativeSearchBall
+                        nativeShareMenuCapsule
+                    }
+                }
+            }
+            .frame(height: 44)
+        }
+        .animation(spring, value: searchExpanded)
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private var nativeBackButton: some View {
+        Button(action: onBack) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+        }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+        .glassEffectID("detailBack", in: glassNamespace)
+        .accessibilityLabel("返回")
+    }
+
+    /// 搜索小球与展开后的搜索框共用一个 glassEffectID，
+    /// 在 GlassEffectContainer 里液态形变（小球胀成长框、收起缩回）。
+    @available(iOS 26.0, macOS 26.0, *)
+    private var nativeSearchBall: some View {
+        Button {
+            withAnimation(spring) { searchExpanded = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                searchFocused = true
+            }
+        } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Circle())
+        .glassEffectID("detailSearch", in: glassNamespace)
+        .accessibilityLabel("展开搜索")
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private var nativeSearchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.85))
+            TextField(searchPlaceholder, text: $searchQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 15))
+                .foregroundStyle(.white)
+                .tint(.white)
+                .focused($searchFocused)
+                .submitLabel(.search)
+                .onSubmit { searchFocused = false }
+                #if os(iOS)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                #endif
+        }
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity)
+        .frame(height: 44)
+        .glassEffect(.regular.interactive(), in: Capsule())
+        .glassEffectID("detailSearch", in: glassNamespace)
+        .accessibilityLabel(searchAccessibilityLabel)
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private var nativeCloseSearchButton: some View {
+        Button { collapseSearch() } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+        }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+        .glassEffectID("detailSearchClose", in: glassNamespace)
+        .accessibilityLabel("关闭搜索")
+    }
+
+    /// 分享 + … 的原生玻璃胶囊：… 是系统 Menu，点开时菜单
+    /// 从胶囊液态形变展开，收起时缩回胶囊（录屏同款）。
+    @available(iOS 26.0, macOS 26.0, *)
+    private var nativeShareMenuCapsule: some View {
+        HStack(spacing: 0) {
+            nativeShareButton
+            Menu {
+                nativeMenuContent
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多操作")
+        }
+        .frame(width: 88, height: 44)
+        .glassEffect(.regular.interactive(), in: Capsule())
+        .glassEffectID("detailShareMenu", in: glassNamespace)
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private var nativeShareButton: some View {
+        ShareLink(item: shareText) {
+            Image(systemName: "square.and.arrow.up")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(shareAccessibilityLabel)
+    }
+
+    /// 系统 Menu 内容：红色图标 + 白色文字（详情页深色背景），
+    /// 分组用原生分隔线。每项都接真实逻辑；动作稍延迟执行，
+    /// 等菜单形变收起后再呈现 Sheet 等，避免同帧抢呈现。
+    @available(iOS 26.0, macOS 26.0, *)
+    @ViewBuilder
+    private var nativeMenuContent: some View {
+        ForEach(menuItems) { item in
+            if item.showsDividerBefore {
+                Divider()
+            }
+            Button {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    item.action()
+                }
+            } label: {
+                Label {
+                    Text(item.title)
+                } icon: {
+                    Image(systemName: item.systemImage)
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+            .disabled(!item.isEnabled)
+        }
+    }
+
+    // MARK: Legacy top bar (pre-26 fallback)
+
+    private var legacyTopBar: some View {
         ZStack(alignment: .top) {
             if showMenu {
                 Color.black.opacity(0.001)
@@ -539,8 +771,6 @@ struct ArtistTopBar: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .environment(\.colorScheme, .dark)
     }
 
     private var bar: some View {

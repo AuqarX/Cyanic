@@ -188,6 +188,8 @@ struct ToplistHeroView: View {
 }
 
 /// 玻璃操作行：随机播放圆钮 + 播放胶囊（突出样式）+ 收藏圆钮。
+/// iOS/macOS 26 用原生 Liquid Glass 按钮（.glass / .glassProminent，
+/// 放进 GlassEffectContainer 协调形变），旧系统回落自绘玻璃。
 struct DetailActionRow: View {
     let isPlayEnabled: Bool
     let isFavorite: Bool
@@ -199,6 +201,66 @@ struct DetailActionRow: View {
     let onToggleFavorite: () -> Void
 
     var body: some View {
+        Group {
+            if #available(iOS 26.0, macOS 26.0, *) {
+                GlassEffectContainer(spacing: 16) {
+                    nativeRow
+                }
+            } else {
+                legacyRow
+            }
+        }
+        .frame(maxWidth: 430)
+        .padding(.horizontal, 20)
+        .frame(maxWidth: .infinity)
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private var nativeRow: some View {
+        HStack(spacing: 16) {
+            Button(action: onShuffle) {
+                Image(systemName: "shuffle")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 48, height: 48)
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .disabled(!isPlayEnabled)
+            .opacity(isPlayEnabled ? 1 : 0.45)
+            .accessibilityLabel("随机播放")
+
+            Button(action: onPlay) {
+                HStack(spacing: 8) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 16, weight: .bold))
+                    Text("播放")
+                        .font(.system(size: 15, weight: .bold))
+                }
+                .foregroundStyle(.black)
+                .frame(maxWidth: .infinity)
+                .frame(height: 48)
+            }
+            .buttonStyle(.glassProminent)
+            .buttonBorderShape(.capsule)
+            .tint(.white)
+            .disabled(!isPlayEnabled)
+            .opacity(isPlayEnabled ? 1 : 0.45)
+            .accessibilityLabel("播放全部")
+
+            Button(action: onToggleFavorite) {
+                Image(systemName: isFavorite ? favoriteFilledSystemImage : favoriteSystemImage)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 48, height: 48)
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .accessibilityLabel(isFavorite ? "取消\(favoriteLabel)" : favoriteLabel)
+        }
+    }
+
+    private var legacyRow: some View {
         HStack(spacing: 16) {
             Button(action: onShuffle) {
                 Image(systemName: "shuffle")
@@ -245,9 +307,6 @@ struct DetailActionRow: View {
             .buttonStyle(.pressable)
             .accessibilityLabel(isFavorite ? "取消\(favoriteLabel)" : favoriteLabel)
         }
-        .frame(maxWidth: 430)
-        .padding(.horizontal, 20)
-        .frame(maxWidth: .infinity)
     }
 }
 
