@@ -1640,10 +1640,8 @@ struct IOSMiniPlayerBar: View {
     private func lerp(_ from: CGFloat, _ to: CGFloat) -> CGFloat {
         from + (to - from) * morph
     }
-    /// 横滑时整条迷你播放器跟手位移，松手后整框滑出、下一首从另一侧滑入。
+    /// 横滑时整条迷你播放器跟手位移；松手切歌后原地弹簧弹回。
     @State private var dragOffset: CGFloat = 0
-    @State private var containerWidth: CGFloat = 0
-    @State private var isSwitchingTrack = false
     private enum DragAxis { case horizontal, vertical }
     @State private var dragAxis: DragAxis?
     @GestureState private var isDragging = false
@@ -1652,23 +1650,13 @@ struct IOSMiniPlayerBar: View {
         playerBarSurface
             .contentShape(Rectangle())
             .offset(x: dragOffset)
-            .background {
-                GeometryReader { proxy in
-                    Color.clear
-                        .onAppear { containerWidth = proxy.size.width }
-                        .onChange(of: proxy.size.width) { containerWidth = $0 }
-                }
-                .allowsHitTesting(false)
-            }
             // A recognized drag cancels the summary/control buttons' taps.
             .highPriorityGesture(expandGesture)
             .onChange(of: isDragging) { active in
                 if !active {
                     dragAxis = nil
-                    if !isSwitchingTrack {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                            dragOffset = 0
-                        }
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                        dragOffset = 0
                     }
                 }
             }
@@ -1869,7 +1857,7 @@ struct IOSMiniPlayerBar: View {
                     dragAxis = abs(dx) >= abs(dy) ? .horizontal : .vertical
                 }
                 guard dragAxis == .horizontal, swipeTracksEnabled,
-                      !player.isFMMode, !isSwitchingTrack else { return }
+                      !player.isFMMode else { return }
                 dragOffset = dx
             }
             .onEnded { value in
@@ -1877,7 +1865,6 @@ struct IOSMiniPlayerBar: View {
                 let dy = value.translation.height
                 let axis = dragAxis ?? (abs(dx) >= abs(dy) ? .horizontal : .vertical)
                 defer { dragAxis = nil }
-                guard !isSwitchingTrack else { return }
                 if axis == .horizontal {
                     if swipeTracksEnabled,
                        !player.isFMMode,
@@ -1909,30 +1896,16 @@ struct IOSMiniPlayerBar: View {
             }
     }
 
-    /// 整条圆角播放器滑出屏幕，换歌后从反方向滑入，而不是原地瞬间换字。
+    /// 横滑切歌：直接换歌，胶囊原地弹簧弹回，不做整条
+    /// 滑出屏幕再从反方向滑入的飞出效果。
     private func commitSwipe(direction: CGFloat) {
-        guard !isSwitchingTrack else { return }
-        isSwitchingTrack = true
-        let fly = -direction * max(containerWidth + 48, abs(dragOffset) + 48)
-        withAnimation(.easeIn(duration: 0.2)) {
-            dragOffset = fly
+        if direction > 0 {
+            player.next()
+        } else {
+            player.previous()
         }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 210_000_000)
-            if direction > 0 {
-                player.next()
-            } else {
-                player.previous()
-            }
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                dragOffset = -fly
-            }
-            withAnimation(.spring(response: 0.44, dampingFraction: 0.88)) {
-                dragOffset = 0
-            }
-            isSwitchingTrack = false
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            dragOffset = 0
         }
     }
 

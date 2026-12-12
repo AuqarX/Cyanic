@@ -297,7 +297,7 @@ private struct TabBarStage: View, Animatable {
     /// 玻璃 + 图标。
     private var selectionLayer: some View {
         let fade = 1 - smoothstep(0.45, 0.9, progress)
-        selectionPill
+        return selectionPill
             .frame(width: pillWidth, height: contentHeight)
             .opacity(fade)
             .position(x: centerX, y: barHeight / 2)

@@ -429,7 +429,7 @@ final class HomeViewModel: ObservableObject {
             likedSimilarTracks = []
             return
         }
-        let seeds = Array(liked.sorted().prefix(6))
+        let seeds = Array(liked.prefix(6))
         let batches = await withTaskGroup(of: [Track].self) { group in
             for seed in seeds {
                 group.addTask {
@@ -1087,9 +1087,6 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 2) {
             NavigationLink(value: Destination.toplist(chart.id)) {
                 HStack(spacing: 10) {
-                    CachedAsyncImage(url: chart.coverImgUrl?.resizedImageURL(128))
-                        .frame(width: 44, height: 44)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     Text(chart.name)
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(.primary)
@@ -1114,7 +1111,7 @@ struct HomeView: View {
                     id: \.element.playbackKey) { index, track in
                 chartRow(chart: chart, track: track, rank: index + 1)
                 if index < 2 {
-                    Divider().padding(.leading, 96)
+                    Divider().padding(.leading, 82)
                 }
             }
         }
@@ -1126,13 +1123,13 @@ struct HomeView: View {
             playChartTrack(chartID: chart.id, chartName: chart.name, track: track)
         } label: {
             HStack(spacing: 10) {
+                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128))
+                    .frame(width: 44, height: 44)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 Text("\(rank)")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(rank == 1 ? Theme.accent : .secondary)
                     .frame(width: 18)
-                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128))
-                    .frame(width: 44, height: 44)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.name)
                         .font(.system(size: 14, weight: .medium))
