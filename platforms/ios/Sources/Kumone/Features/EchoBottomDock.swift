@@ -197,10 +197,11 @@ struct EchoBottomDock: View {
         .animation(.spring(response: 0.45, dampingFraction: 0.85), value: tabBarMinimizes)
         .onAppear { searchProgress = searching ? 1 : 0 }
         .onChange(of: searching) { isOn in
-            // 搜索球胀开成搜索条 / 缩回圆球：与底栏衬底滑动
-            // 同一根弹簧（带轻微过冲），玻璃形变和迷你播放器
-            // 升回浮动态共用它，同步走。
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
+            // 搜索球胀开成搜索条 / 缩回圆球：临界阻尼弹簧，
+            // 无过冲——收起弹回底栏时 tab 衬底静止不动，
+            // 不跟着弹。玻璃形变和迷你播放器升回浮动态
+            // 共用它，同步走。
+            withAnimation(.spring(response: 0.42, dampingFraction: 1.0)) {
                 searchProgress = isOn ? 1 : 0
             }
             // 打开搜索页不自动弹键盘，用户点搜索框才聚焦；退出搜索时收键盘。
@@ -248,9 +249,6 @@ struct EchoBottomDock: View {
             .accessibilityHidden(layout.morphProgress < 0.05)
         }
         .frame(width: layout.tabRect.width, height: layout.tabRect.height)
-        // 下沉/搜索态的圆按钮按压微放大弹回；展开态的胶囊
-        // 由 GlassTabBar 自己的透镜弹性负责，不叠加。
-        .pressSwell(enabled: layout.morphProgress >= 0.05)
         .position(x: layout.tabRect.midX, y: layout.tabRect.midY)
     }
 
@@ -329,10 +327,6 @@ struct EchoBottomDock: View {
                 Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
             }
         }
-        // 球态按压微放大弹回（与拉长成搜索条的形变弹簧
-        // 叠加：按下先胀、松手触发展开）；搜索态让位给
-        // 输入框，不放大。
-        .pressSwell(enabled: !searching)
         // 阴影随元素高度等比收放，下沉小球不显得更浮。
         .shadow(color: .black.opacity(0.10),
                 radius: 8 * rect.height / ballSize,

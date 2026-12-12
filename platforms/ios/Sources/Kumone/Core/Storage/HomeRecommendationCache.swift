@@ -30,6 +30,10 @@ final class HomeRecommendationCache {
         let lxRecommendPlaylists: [LXPlaylistSummary]
         /// nil in snapshots saved before the official charts existed.
         let lxToplists: [LXPlaylistSummary]?
+        /// 官方排行榜分页区的前 3 首预览，按榜单 id 索引。
+        let chartPreviews: [Int: [Track]]
+        /// 「根据你喜爱的歌曲为你推荐」的相似歌曲。
+        let likedSimilarTracks: [Track]
 
         var hasContent: Bool {
             !recommendPlaylists.isEmpty || !toplists.isEmpty || !newAlbums.isEmpty

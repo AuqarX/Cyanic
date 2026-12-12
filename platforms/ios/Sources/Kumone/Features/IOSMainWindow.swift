@@ -1662,10 +1662,6 @@ struct IOSMiniPlayerBar: View {
             }
             // A recognized drag cancels the summary/control buttons' taps.
             .highPriorityGesture(expandGesture)
-            // 按压微放大弹回，和底栏其他玻璃体同一手感；横条
-            // 幅度收敛到 1.03。simultaneous 只跟踪按压，
-            // 滑切歌的高优先级手势不受影响。
-            .pressSwell(scale: 1.03)
             .onChange(of: isDragging) { active in
                 if !active {
                     dragAxis = nil
