@@ -18,6 +18,8 @@ struct MyProfileView: View {
     @StateObject private var syncStore = ListeningSyncStore.shared
     @StateObject private var moumusicServer = MoumusicServerStore.shared
     @State private var showDownloads = false
+    @State private var moreRoute: ProfileMoreRoute?
+    @State private var showMoreExpanded = false
     @State private var showMoumusicAdminLogin = false
     @State private var showMoumusicAdminUsers = false
     @State private var showQQMusicLogin = false
@@ -39,6 +41,10 @@ struct MyProfileView: View {
     @State private var signedInTarget: SignedInTarget?
     @State private var showAccountPlaylists = false
     private enum SignedInTarget: String, Identifiable { case qq, kugou, bilibili; var id: String { rawValue } }
+    private enum ProfileMoreRoute: String, Identifiable, Hashable {
+        case rank, report, workout, support, devices
+        var id: String { rawValue }
+    }
 
 
     var body: some View {
@@ -165,6 +171,7 @@ struct MyProfileView: View {
             NavigationStack {
                 DownloadsView()
                     .environmentObject(player)
+                    .background(FullScreenPopGestureInstaller())
             }
             .presentationDetents([.large])
         }
@@ -215,6 +222,7 @@ struct MyProfileView: View {
                 }
                 .navigationTitle("汇总")
                 .navigationBarTitleDisplayMode(.inline)
+                .background(FullScreenPopGestureInstaller())
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成") { showAggregate = false }
@@ -428,12 +436,6 @@ struct MyProfileView: View {
                         .lineLimit(2)
                 }
                 Spacer(minLength: 8)
-                NavigationLink(value: Destination.accountSync) {
-                    Image(systemName: account.isLoggedIn ? "checkmark.circle.fill" : "person.badge.plus")
-                        .font(.title2)
-                        .foregroundStyle(account.isLoggedIn ? .green : Theme.accent)
-                }
-                .accessibilityLabel(account.isLoggedIn ? "查看账号同步" : "登录")
             }
         }
     }
@@ -632,12 +634,12 @@ struct MyProfileView: View {
         VStack(alignment: .leading, spacing: 18) {
             compactIdentity
             accountSourcesCard
+            quickLinks
             // 汇总呈现：已登录平台各一区，未登录不出现。
             PlatformPlaylistSection(platform: .wy)
             PlatformPlaylistSection(platform: .tx)
             PlatformPlaylistSection(platform: .kg)
             PlatformPlaylistSection(platform: .sd)
-            quickLinks
             originalProjectCard
         }
     }
@@ -719,11 +721,11 @@ struct MyProfileView: View {
             // 分区歌单与左上角切换解耦：只要平台已登录就列出
             // 该平台的歌单分区，不管当前切换到哪个平台；
             // 未登录平台整区不出现（各区自带登录判断）。
+            quickLinks
             PlatformPlaylistSection(platform: .wy)
             PlatformPlaylistSection(platform: .tx)
             PlatformPlaylistSection(platform: .kg)
             PlatformPlaylistSection(platform: .sd)
-            quickLinks
         }
     }
 
@@ -795,30 +797,6 @@ struct MyProfileView: View {
                             .lineLimit(3)
                     }
 
-                    if let uid = account.profile?.userId {
-                        Text("网易云音乐 · uid \(uid)")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-
-                    HStack(spacing: 12) {
-                        NavigationLink(value: Destination.likedSongs) {
-                            Label("\(account.likedTrackIDs.count) 首红心歌曲", systemImage: "heart.fill")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(Theme.accent)
-                        .padding(.vertical, 6)
-
-                        NavigationLink(value: Destination.accountSync) {
-                            Label(account.isLoggedIn ? "账号与同步" : "登录网易云",
-                                  systemImage: account.isLoggedIn ? "checkmark.circle.fill" : "person.badge.plus")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 7)
-                                .background(.primary.opacity(0.06), in: Capsule())
-                        }
-                        .buttonStyle(.pressable)
-                    }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4)
@@ -1192,81 +1170,137 @@ struct MyProfileView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// 功能入口：四个原生液态玻璃小球，居中排在账号信息与分区歌单之间。
+    /// 顺序：红心歌曲、最近播放、收藏、更多（其余功能收进「更多」展开）。
     private var quickLinks: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
-            profileTile("红心歌曲", icon: "heart.fill", tint: .pink, destination: .likedSongs)
-            profileTile("最近播放", icon: "clock.fill", tint: .orange, destination: .recents)
-            NavigationLink {
-                ListeningRankView()
-            } label: {
-                profileTileLabel("听歌排行", icon: "chart.bar.fill", tint: .purple)
+        VStack(spacing: 12) {
+            HStack(spacing: 0) {
+                profileBall("红心歌曲", icon: "heart.fill", tint: .pink, destination: .likedSongs)
+                Spacer(minLength: 0)
+                profileBall("最近播放", icon: "clock.fill", tint: .orange, destination: .recents)
+                Spacer(minLength: 0)
+                profileBall("收藏", icon: "bookmark.fill", tint: .yellow, destination: .collections)
+                Spacer(minLength: 0)
+                moreBall
             }
-            .buttonStyle(.plain)
-            NavigationLink {
-                ListeningReportView()
-            } label: {
-                profileTileLabel("听歌报告", icon: "waveform.path.ecg", tint: Theme.accent)
+            .frame(maxWidth: 360)
+            .frame(maxWidth: .infinity)
+
+            if showMoreExpanded {
+                moreExpandedCard
             }
-            .buttonStyle(.plain)
-            profileTile("收藏", icon: "bookmark.fill", tint: .yellow, destination: .collections)
-            Button { showDownloads = true } label: {
-                profileTileLabel("下载管理", icon: "arrow.down.circle.fill", tint: .blue)
+        }
+        .navigationDestination(item: $moreRoute) { route in
+            switch route {
+            case .rank: ListeningRankView()
+            case .report: ListeningReportView()
+            case .workout: WorkoutView()
+            case .support: SupportView()
+            case .devices: AudioDevicesView()
             }
-            .buttonStyle(.plain)
-            NavigationLink {
-                WorkoutView()
-            } label: {
-                profileTileLabel("锻炼", icon: "figure.run", tint: .green)
+        }
+    }
+
+    private func profileBall(_ title: String, icon: String, tint: Color, destination: Destination) -> some View {
+        NavigationLink(value: destination) {
+            profileBallLabel(title, tint: tint) {
+                Image(systemName: icon)
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(tint)
             }
-            .buttonStyle(.plain)
-            NavigationLink {
-                SupportView()
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func profileBallLabel<Icon: View>(_ title: String, tint: Color,
+                                              @ViewBuilder icon: () -> Icon) -> some View {
+        VStack(spacing: 6) {
+            icon()
+                .frame(width: 68, height: 68)
+                .artistGlass(interactive: true, in: Circle())
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .contentShape(Rectangle())
+    }
+
+    /// 第四个小球「更多」：iOS 26 上用原生 Menu 从小球液态形变展开
+    /// （与详情页 … 菜单同款）；旧系统点按展开下方玻璃卡。
+    @ViewBuilder
+    private var moreBall: some View {
+        if #available(iOS 26.0, *) {
+            Menu {
+                Button { moreRoute = .rank } label: { Label("听歌排行", systemImage: "chart.bar.fill") }
+                Button { moreRoute = .report } label: { Label("听歌报告", systemImage: "waveform.path.ecg") }
+                Button { showDownloads = true } label: { Label("下载管理", systemImage: "arrow.down.circle.fill") }
+                Button { moreRoute = .workout } label: { Label("锻炼", systemImage: "figure.run") }
+                Button { moreRoute = .support } label: { Label("赞助与支持", systemImage: "heart.fill") }
+                Button { moreRoute = .devices } label: { Label("音频设备", systemImage: "airpods") }
             } label: {
-                profileTileLabel("赞助与支持", icon: "heart.fill", tint: .pink)
+                profileBallLabel("更多", tint: .gray) {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(.primary)
+                }
             }
-            .buttonStyle(.plain)
-            NavigationLink {
-                AudioDevicesView()
+        } else {
+            Button {
+                withAnimation(.easeInOut(duration: 0.22)) { showMoreExpanded.toggle() }
             } label: {
-                profileTileLabel("音频设备", tint: .teal) {
-                    HeadphoneCaseGlyph()
-                        .frame(width: 22, height: 22)
-                        .foregroundStyle(Color.teal)
+                profileBallLabel("更多", tint: .gray) {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(.primary)
                 }
             }
             .buttonStyle(.plain)
         }
     }
 
-    private func profileTile(_ title: String, icon: String, tint: Color, destination: Destination) -> some View {
-        NavigationLink(value: destination) {
-            profileTileLabel(title, icon: icon, tint: tint)
+    private var moreExpandedCard: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
+            moreItem("听歌排行", icon: "chart.bar.fill", tint: .purple) { moreRoute = .rank }
+            moreItem("听歌报告", icon: "waveform.path.ecg", tint: Theme.accent) { moreRoute = .report }
+            moreItem("下载管理", icon: "arrow.down.circle.fill", tint: .blue) { showDownloads = true }
+            moreItem("锻炼", icon: "figure.run", tint: .green) { moreRoute = .workout }
+            moreItem("赞助与支持", icon: "heart.fill", tint: .pink) { moreRoute = .support }
+            moreItem("音频设备", tint: .teal) { moreRoute = .devices } icon: {
+                HeadphoneCaseGlyph()
+                    .frame(width: 22, height: 22)
+                    .foregroundStyle(Color.teal)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(14)
+        .artistGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
-    private func profileTileLabel(_ title: String, icon: String, tint: Color) -> some View {
-        profileTileLabel(title, tint: tint) {
+    private func moreItem(_ title: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+        moreItem(title, tint: tint, action: action) {
             Image(systemName: icon)
-                .font(.system(size: 18, weight: .semibold))
+                .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(tint)
         }
     }
 
-    private func profileTileLabel<Icon: View>(_ title: String, tint: Color,
-                                              @ViewBuilder icon: () -> Icon) -> some View {
-        VStack(spacing: 8) {
-            icon()
-                .frame(width: 36, height: 36)
-                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
+    private func moreItem<Icon: View>(_ title: String, tint: Color, action: @escaping () -> Void,
+                                      @ViewBuilder icon: () -> Icon) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                icon()
+                    .frame(width: 40, height: 40)
+                    .background(tint.opacity(0.14), in: Circle())
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
         }
-        .frame(maxWidth: .infinity, minHeight: 92)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .buttonStyle(.plain)
     }
 
     private var appearanceCard: some View {
@@ -1642,6 +1676,7 @@ private struct ListeningReportView: View {
                 }
                 .navigationTitle("自选区间")
                 .navigationBarTitleDisplayMode(.inline)
+                .background(FullScreenPopGestureInstaller())
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成") { showBlockRange = false }
@@ -1833,6 +1868,7 @@ private struct MoumusicProfileEditorView: View {
             }
             .navigationTitle("编辑个人卡片")
             .navigationBarTitleDisplayMode(.inline)
+            .background(FullScreenPopGestureInstaller())
             .onChange(of: cardItem) { item in
                 guard let item else { return }
                 Task {

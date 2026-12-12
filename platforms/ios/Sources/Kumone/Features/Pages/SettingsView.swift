@@ -224,11 +224,23 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            settingsGroup("账号与同步") {
+                NavigationLink(value: Destination.accountSync) {
+                    Label("网易云账号与同步", systemImage: "person.crop.circle.badge.checkmark")
+                }
+                .frame(minHeight: 44)
+                Text("网易云登录、歌单与播放记录同步都在这里。QQ、酷狗等其他平台的登录在「我的」页账号区。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             settingsGroup("哔哩哔哩") {
                 NavigationLink {
                     NavigationStack {
                         BilibiliSettingsView()
                             .environmentObject(settings)
+                            .background(FullScreenPopGestureInstaller())
                     }
                 } label: {
                     Label("打开 B 站独立设置", systemImage: "slider.horizontal.3")
@@ -809,6 +821,7 @@ struct SettingsView: View {
         .sheet(isPresented: $showSourceManager) {
             NavigationStack {
                 LXSourceManagerView()
+                    .background(FullScreenPopGestureInstaller())
             }
         }
 #endif
@@ -917,6 +930,7 @@ struct SettingsView: View {
         case "壁纸设置": return "photo"
         case "播放器氛围": return "sparkles"
         case "歌词显示": return "quote.bubble"
+        case "账号与同步": return "person.crop.circle.badge.checkmark"
         case "存储与下载": return "internaldrive"
         case "数据备份与恢复": return "arrow.triangle.2.circlepath"
         case "界面与颜色": return "paintpalette"
@@ -1062,7 +1076,7 @@ struct SettingsView: View {
             case .playback:
                 return ["音源与音质", "播放设置", "LX 音源"]
             case .accounts:
-                return ["哔哩哔哩"]
+                return ["账号与同步", "哔哩哔哩"]
             case .about:
                 return ["存储与下载", "数据备份与恢复", "关于与支持"]
             }
