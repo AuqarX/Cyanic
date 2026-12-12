@@ -56,6 +56,8 @@ public struct IOSMainWindow: View {
     @State private var playlistsPath = NavigationPath()
     @State private var profilePath = NavigationPath()
     @State private var settingsPath = NavigationPath()
+    /// 设置改走底部浮出 sheet（MeloX 形态），不再切到设置 tab 页。
+    @State private var showSettingsSheet = false
 
     public init() {}
 
@@ -162,6 +164,9 @@ public struct IOSMainWindow: View {
                 Button("退出应用", role: .destructive) { exit(0) }
             } message: {
                 Text("如有疑问请通过反馈联系开发者。")
+            }
+            .sheet(isPresented: $showSettingsSheet) {
+                SettingsSheetView()
             }
             .task { QualitySupport.normalizeSelection() }
             .overlay(alignment: .top) {
@@ -484,9 +489,8 @@ public struct IOSMainWindow: View {
 
             VStack(spacing: 6) {
                 padNavItem(title: "设置", icon: "gearshape",
-                           active: !padShelfActive && selectedTab == .settings) {
-                    selectedTab = .settings
-                    padShelfActive = false
+                           active: showSettingsSheet) {
+                    showSettingsSheet = true
                 }
                 if player.hasCurrentTrack {
                     IOSMiniPlayerBar(presentation: .collapsed)

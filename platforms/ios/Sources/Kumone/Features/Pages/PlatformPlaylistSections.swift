@@ -7,7 +7,7 @@ import SwiftUI
 /// （仅支持新建歌单的平台）。
 /// 区内横向滑动大封面歌单卡，点卡进歌单详情页。
 /// 未登录平台整区不出现；只要平台已登录就列出其分区，
-/// 与左上角当前切换到哪个平台无关。
+/// 与当前平台是哪一个无关（平台切换入口在发现/推荐页）。
 struct PlatformPlaylistSection: View {
     let platform: LXCatalogPlatform
 
