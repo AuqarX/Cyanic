@@ -27,12 +27,7 @@ public struct IOSMainWindow: View {
     @ObservedObject private var localPlaylists = LocalPlaylistStore.shared
     /// 当前平台（非网易云）的账号歌单，侧栏随平台切换。
     @State private var padPlatformPlaylists: [PadPlaylistItem] = []
-    /// 形变 store 只取引用不观察：进度每帧变化，观察它会让
-    /// 整个主窗口每帧重渲染（形变卡顿与背景重影的主因）。
-    /// 挂载状态单独用 onReceive 同步到 @State，形变相关的
-    /// 逐帧效果都收在 NowPlayingMorph 的修饰符内部观察。
-    private let morph = NowPlayingMorphStore.shared
-    @State private var morphMounted = false
+    @Namespace private var nowPlayingTransition
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -194,7 +189,7 @@ public struct IOSMainWindow: View {
     @ViewBuilder
     private var phoneStyleRoot: some View {
         if #available(iOS 18.0, *) {
-            morphNowPlayingRoot
+            zoomNowPlayingRoot
         } else {
             legacyPresentationRoot
         }
@@ -738,97 +733,18 @@ public struct IOSMainWindow: View {
         .accessibilityLabel(title)
     }
 
-    /// 网易云式连续形变根：背景页（`appContent`，内部页面随
-    /// 进度缩小带圆角、底栏淡出）与形变播放器层同处一个
-    /// ZStack，不再走 fullScreenCover / zoom 转场。
-    /// `player.showNowPlaying` 保留意图/挂载语义：置 true 驱动
-    /// 进度弹簧到 1，收回落定后由形变层置回 false。
     @available(iOS 18.0, *)
-    private var morphNowPlayingRoot: some View {
-        // 不忽略安全区：GeometryReader 拿到真实安全区，appContent
-        // 按安全区尺寸布局（与形变前的 fullScreenCover 路径完全
-        // 一致，底栏与页面位置不变）；全屏尺寸 = 安全区尺寸 +
-        // 四边 inset，形变层以全屏尺寸铺在屏幕原点，播放器内容
-        // 的安全区由它在窗口中的真实 frame 决定，控件不会顶进
-        // 灵动岛。
-        GeometryReader { proxy in
-            let insets = proxy.safeAreaInsets
-            let full = CGSize(
-                width: proxy.size.width + insets.leading + insets.trailing,
-                height: proxy.size.height + insets.top + insets.bottom
-            )
-            ZStack(alignment: .topLeading) {
-                Color.black
-                    .frame(width: full.width, height: full.height)
-
-                appContent
-                    .frame(width: proxy.size.width, height: proxy.size.height)
-                    .offset(x: insets.leading, y: insets.top)
-
-                if morphMounted {
-                    NowPlayingMorphLayer(
-                        screenSize: full,
-                        safeInsets: insets
-                    ) {
-                        nowPlayingPlayerContent
-                    }
-                    .zIndex(3)
-                }
+    private var zoomNowPlayingRoot: some View {
+        appContent
+            .fullScreenCover(isPresented: $player.showNowPlaying) {
+                systemNowPlayingPresentation
+                    .navigationTransition(
+                        .zoom(
+                            sourceID: NowPlayingTransitionID.surface,
+                            in: nowPlayingTransition
+                        )
+                    )
             }
-            .frame(width: full.width, height: full.height, alignment: .topLeading)
-            .position(
-                x: full.width / 2 - insets.leading,
-                y: full.height / 2 - insets.top
-            )
-            .onAppear {
-                morph.setEnabled(true)
-                morph.reduceMotion = reduceMotion
-                morph.reportScreen(size: full, safeInsets: insets)
-                morphMounted = morph.isMounted
-                if player.showNowPlaying { morph.expand() }
-            }
-            .onChange(of: proxy.size) { _ in
-                morph.reportScreen(size: full, safeInsets: insets)
-            }
-            .onChange(of: proxy.safeAreaInsets) { _ in
-                morph.reportScreen(size: full, safeInsets: insets)
-            }
-            .onReceive(morph.$isMounted) { morphMounted = $0 }
-            .onDisappear { morph.setEnabled(false) }
-        }
-        .onChange(of: reduceMotion) { morph.reduceMotion = $0 }
-        .onChange(of: player.showNowPlaying) { show in
-            if show {
-                if !morph.isMounted || morph.progress < 1 { morph.expand() }
-            } else if morph.isMounted && morph.progress > 0 {
-                morph.collapse()
-            }
-        }
-    }
-
-    /// 播放器本体 + 播放失败提示，形变层与 iPad 窄分屏的系统
-    /// 呈现共用同一份内容。
-    private var nowPlayingPlayerContent: some View {
-        ZStack {
-            NowPlayingView()
-                .environmentObject(player)
-                .environmentObject(account)
-                .environmentObject(settings)
-
-            // Playback failures used to be visible only from the main
-            // window. Keep them visible above the song, lyrics, and
-            // immersive now-playing pages as well.
-            if let toast = toasts.current {
-                PlaybackToastOverlay(toast: toast)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .zIndex(1000)
-                    .allowsHitTesting(false)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: toasts.current)
     }
 
     @ViewBuilder
@@ -913,7 +829,26 @@ public struct IOSMainWindow: View {
             usesSystemInteractiveDismissal: usesSystemInteractiveDismissal,
             dismissAnimation: dismissAnimation
         ) {
-            nowPlayingPlayerContent
+            ZStack {
+                NowPlayingView()
+                    .environmentObject(player)
+                    .environmentObject(account)
+                    .environmentObject(settings)
+
+                // Playback failures used to be visible only from the main
+                // window. Keep them visible above the song, lyrics, and
+                // immersive now-playing pages as well.
+                if let toast = toasts.current {
+                    PlaybackToastOverlay(toast: toast)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .zIndex(1000)
+                        .allowsHitTesting(false)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: toasts.current)
         }
     }
 
@@ -954,6 +889,7 @@ public struct IOSMainWindow: View {
                 isActive: player.hasCurrentTrack && selectedTab == tab,
                 isExploreTab: tab == .explore,
                 hidesPlayer: workoutChrome.active,
+                transitionNamespace: nowPlayingTransition,
                 colorScheme: resolvedColorScheme
             ))
     }
@@ -1005,14 +941,10 @@ public struct IOSMainWindow: View {
     }
 
     private var customTabInterface: some View {
-        // 背景缩放与底栏淡出都收在形变修饰符内部观察进度：
-        // 主窗口 body 不随形变帧重渲染，页面与底栏静止态布局
-        // 与形变前一致。窗口黑底由 morphNowPlayingRoot 提供。
-        return ZStack(alignment: .bottom) {
+        ZStack(alignment: .bottom) {
             // 页面按需构建、构建过的保活：切 tab 回来滚动位置还在，
             // 又不会在启动时把五个页面树一起拉起来。
             pagesLayer
-                .nowPlayingMorphBackgroundEffect()
 
             // 搜索页是同级页面（page(.search)），不再叠在页面上面：
             // 叠加的 NavigationStack 在真机上没正常呈现，点搜索球后
@@ -1068,13 +1000,11 @@ public struct IOSMainWindow: View {
                 representativeTab: (showSearch || selectedTab == .search)
                     ? lastPrimaryTab : selectedTab,
                 searching: $showSearch,
+                transitionNamespace: nowPlayingTransition,
                 onReselect: { tab in popToRoot(tab) },
                 onSearchTap: { openSearch() },
                 onCloseSearch: { closeSearch() }
             )
-            // 播放器形变时底栏随进度淡出下移（修饰符内部观察，
-            // 静止态严格归零）；设置页隐藏的位移/透明度与之叠加。
-            .nowPlayingMorphDockFade()
             .offset(y: dockHidden ? 150 : 0)
             .opacity(dockHidden ? 0 : 1)
             .allowsHitTesting(!dockHidden)
@@ -1355,6 +1285,10 @@ extension IOSMainWindow {
     }
 }
 
+private enum NowPlayingTransitionID {
+    static let surface = "now-playing-surface"
+}
+
 // MARK: - 底栏折叠追踪
 
 enum BeansScrollCollapse {
@@ -1594,6 +1528,7 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
     let isActive: Bool
     let isExploreTab: Bool
     let hidesPlayer: Bool
+    let transitionNamespace: Namespace.ID
     let colorScheme: ColorScheme
     @ObservedObject private var bottomCollapse = BottomBarCollapseStore.shared
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
@@ -1610,6 +1545,7 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
                         // 与旧系统折叠态的底部 dock 保持同一套观感。
                         VStack(spacing: 8) {
                             IOSMiniPlayerBar(presentation: .legacyOverlay)
+                                .nowPlayingTransitionSource(in: transitionNamespace)
                                 .environment(\.colorScheme, colorScheme)
                             ExploreSearchPill()
                                 .environment(\.colorScheme, colorScheme)
@@ -1619,6 +1555,7 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                     } else {
                         IOSMiniPlayerBar(presentation: collapsed ? .collapsed : .legacyOverlay)
+                            .nowPlayingTransitionSource(in: transitionNamespace)
                             .environment(\.colorScheme, colorScheme)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
@@ -1656,6 +1593,22 @@ private struct ExploreSearchPill: View {
     }
 }
 
+extension View {
+    @ViewBuilder
+    func nowPlayingTransitionSource(in namespace: Namespace.ID) -> some View {
+        if #available(iOS 18.0, *) {
+            matchedTransitionSource(
+                id: NowPlayingTransitionID.surface,
+                in: namespace
+            )
+        } else {
+            // Pre-18 presents full-screen with a slide transition (see
+            // legacyPresentationRoot); no matched-geometry pairing needed.
+            self
+        }
+    }
+}
+
 /// Renders the complete draggable mini-player capsule, including its glass surface.
 struct IOSMiniPlayerBar: View {
     enum Presentation {
@@ -1685,7 +1638,6 @@ struct IOSMiniPlayerBar: View {
 
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var bottomCollapse = BottomBarCollapseStore.shared
-    @ObservedObject private var morphStore = NowPlayingMorphStore.shared
     @AppStorage("moumusic.miniPlayerSwipeTracks") private var swipeTracksEnabled = true
     let presentation: Presentation
     /// 底栏 dock 形变进度：0 是浮在底栏上方的整宽条，1 是落进
@@ -1702,31 +1654,6 @@ struct IOSMiniPlayerBar: View {
     private func lerp(_ from: CGFloat, _ to: CGFloat) -> CGFloat {
         from + (to - from) * morph
     }
-
-    /// 形变进度（仅形变路径启用时非零）：封面与歌名由 hero
-    /// 接管后本体隐藏，第二行与播放/下一首键在前段先行退场。
-    private var morphProgress: CGFloat {
-        morphStore.isEnabled ? NowPlayingMorphMath.clamp(morphStore.progress) : 0
-    }
-
-    private var heroCoversMini: Bool {
-        morphStore.isEnabled && morphStore.progress > 0.001
-    }
-
-    private var miniSecondLineOpacity: CGFloat {
-        1 - NowPlayingMorphMath.smoothstep(0, 0.25, morphProgress)
-    }
-
-    private var miniControlsOpacity: CGFloat {
-        1 - NowPlayingMorphMath.smoothstep(0, 0.2, morphProgress)
-    }
-
-    /// 封面当前圆角（上报给 hero 做圆角插值起点）。
-    private var artworkCornerRadius: CGFloat {
-        if dockMorphProgress != nil { return lerp(Theme.Radius.small, 15) }
-        return presentation.isCompact || presentation.isInline || presentation.isDocked
-            ? artworkSize / 2 : Theme.Radius.small
-    }
     /// 整胶囊拖移切歌的跟手位移：玻璃胶囊（玻璃 + 封面 +
     /// 文字 + 控件）作为一个整体左右移动，松手过阈值整颗滑出
     /// 再装着新歌从另一侧滑入；不够阈值弹簧滑回原位。
@@ -1742,8 +1669,6 @@ struct IOSMiniPlayerBar: View {
     @State private var commitGeneration = 0
     private enum DragAxis { case horizontal, vertical }
     @State private var dragAxis: DragAxis?
-    /// 纵向展开 scrub 进行中（形变路径）：进度由手指逐帧驱动。
-    @State private var morphScrubActive = false
     /// 本次拖动中途被外部切歌（自动下一首）打断：余下手势
     /// 不再驱动胶囊，等松手统一复位。
     @State private var ignoreCurrentDrag = false
@@ -1788,7 +1713,6 @@ struct IOSMiniPlayerBar: View {
                 commitGeneration += 1
                 isCommittingDrag = false
                 dragAxis = nil
-                morphScrubActive = false
                 ignoreCurrentDrag = false
                 capsuleOffset = 0
                 bottomCollapse.setMorphLocked(false)
@@ -1886,7 +1810,6 @@ struct IOSMiniPlayerBar: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
-                .opacity(miniControlsOpacity)
                 .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
                 if !presentation.isInline && !presentation.isCompact {
@@ -1905,7 +1828,7 @@ struct IOSMiniPlayerBar: View {
                     .accessibilityHidden(morph > 0.5)
                     .frame(width: 40 * (1 - morph), height: 44, alignment: .trailing)
                     .clipped()
-                    .opacity((1 - morph) * miniControlsOpacity)
+                    .opacity(1 - morph)
                     .allowsHitTesting(morph < 0.5)
                 }
             }
@@ -1932,20 +1855,6 @@ struct IOSMiniPlayerBar: View {
                     .frame(width: artworkSize, height: artworkSize)
                     .clipShape(coverShape)
                     .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
-                    // hero 封面接管后本体隐藏（位置由 hero 覆盖，
-                    // 不双影）；全局 frame 上报给形变层做起点。
-                    .opacity(heroCoversMini ? 0 : 1)
-                    .background {
-                        GeometryReader { proxy in
-                            Color.clear
-                                .onAppear {
-                                    reportMiniArtwork(proxy.frame(in: .global))
-                                }
-                                .onChange(of: proxy.frame(in: .global)) {
-                                    reportMiniArtwork($0)
-                                }
-                        }
-                    }
 
                 VStack(alignment: .leading, spacing: metadataSpacing) {
                     MiniMarqueeLine(
@@ -1954,25 +1863,12 @@ struct IOSMiniPlayerBar: View {
                         color: .primary,
                         uiFont: titleUIFont
                     )
-                    .opacity(heroCoversMini ? 0 : 1)
-                    .background {
-                        GeometryReader { proxy in
-                            Color.clear
-                                .onAppear {
-                                    reportMiniTitle(proxy.frame(in: .global))
-                                }
-                                .onChange(of: proxy.frame(in: .global)) {
-                                    reportMiniTitle($0)
-                                }
-                        }
-                    }
                     MiniMarqueeLine(
                         text: miniPlayerSecondLine,
                         font: artistFont,
                         color: .secondary,
                         uiFont: artistUIFont
                     )
-                    .opacity(miniSecondLineOpacity)
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
@@ -2071,10 +1967,6 @@ struct IOSMiniPlayerBar: View {
                     // 形变，胶囊跟手与底栏形变不打架。
                     bottomCollapse.setMorphLocked(true)
                 }
-                if dragAxis == .vertical {
-                    updateMorphExpandScrub(translationY: dy)
-                    return
-                }
                 guard dragAxis == .horizontal, swipeDragEnabled,
                       !isCommittingDrag else { return }
                 capsuleOffset = dampedCapsuleOffset(for: dx)
@@ -2107,16 +1999,6 @@ struct IOSMiniPlayerBar: View {
                         capsuleOffset = 0
                     }
                 }
-                // 形变展开 scrub 松手判定：进度过 0.35 或预测
-                // 上滑过阈值完成展开，否则弹回胶囊。
-                if morphScrubActive {
-                    morphScrubActive = false
-                    finishMorphExpandScrub(
-                        translationY: dy,
-                        predictedY: value.predictedEndTranslation.height
-                    )
-                    return
-                }
                 // 下滑迷你播放器收起底栏：精选页会同时把搜索小球展开成横条。
                 if dy > 26, !bottomCollapse.isCollapsed {
                     Haptics.tap()
@@ -2129,42 +2011,6 @@ struct IOSMiniPlayerBar: View {
                 ) else { return }
                 showNowPlaying()
             }
-    }
-
-    /// 纵向上滑跟手展开：轴锁定纵向后进度 = 上滑距离 /
-    /// （屏高 × 0.45），播放器随手指连续长大。下滑（dy>0）
-    /// 不进形变，松手仍走收起底栏的旧逻辑。
-    private func updateMorphExpandScrub(translationY dy: CGFloat) {
-        guard morphStore.isEnabled, !isCommittingDrag else { return }
-        if dy < 0 {
-            if !morphScrubActive {
-                morphScrubActive = true
-                morphStore.beginDrag(mode: .expand)
-            }
-            let travel = max(morphStore.screenSize.height * 0.45, 1)
-            morphStore.updateDrag(progress: -dy / travel)
-        } else if morphScrubActive {
-            morphStore.updateDrag(progress: 0)
-        }
-    }
-
-    private func finishMorphExpandScrub(translationY dy: CGFloat, predictedY: CGFloat) {
-        let travel = max(morphStore.screenSize.height * 0.45, 1)
-        let predictedProgress = NowPlayingMorphMath.clamp(-predictedY / travel)
-        let complete = morphStore.progress > 0.35
-            || predictedProgress > 0.5
-            || NowPlayingPresentationMetrics.shouldExpandFromMiniPlayer(
-                translation: dy,
-                predictedTranslation: predictedY
-            )
-        if complete {
-            player.showNowPlaying = true
-            morphStore.endDragToExpand(
-                velocity: (predictedProgress - morphStore.progress) * 3
-            )
-        } else {
-            morphStore.cancelExpand()
-        }
     }
 
     /// 整胶囊切歌判定：位移足够（胶囊宽的四分之一）或带
@@ -2237,20 +2083,6 @@ struct IOSMiniPlayerBar: View {
                 bottomCollapse.setMorphLocked(false)
             }
         }
-    }
-
-    /// dock 路径（legacyOverlay + dockMorphProgress）才上报
-    /// 形变起点；accessory 等旧路径不参与形变。
-    private func reportMiniArtwork(_ rect: CGRect) {
-        guard presentation == .legacyOverlay, dockMorphProgress != nil,
-              !morphStore.isActive else { return }
-        morphStore.reportMiniArtwork(rect: rect, cornerRadius: artworkCornerRadius)
-    }
-
-    private func reportMiniTitle(_ rect: CGRect) {
-        guard presentation == .legacyOverlay, dockMorphProgress != nil,
-              !morphStore.isActive else { return }
-        morphStore.reportMiniTitle(rect: rect)
     }
 
     private func showNowPlaying() {

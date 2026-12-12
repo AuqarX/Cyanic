@@ -369,12 +369,6 @@ final class KaraokeLineView: UIView {
     }
 
     fileprivate func step(_ link: CADisplayLink) {
-        // 形变过渡中冻结逐字重绘：静态帧由歌词列的栅格化
-        // 顶住，displaylink 不与形变抢帧。
-        let morph = NowPlayingMorphStore.shared
-        if morph.isMounted, morph.progress > 0.001, morph.progress < 0.999 {
-            return
-        }
         guard let dirty = content.invalidatedRect(at: PlayerService.shared.lyricsCursor.playbackTime) else { return }
         // The renderer works bottom-up.
         let visible = CGRect(x: dirty.minX, y: bounds.height - dirty.maxY,

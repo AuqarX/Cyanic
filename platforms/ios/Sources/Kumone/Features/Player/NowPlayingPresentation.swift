@@ -4,12 +4,6 @@ import SwiftUI
 /// Shared geometry and interaction constants for the iPhone Now Playing
 /// presentation. Keeping these values together makes the relationship between
 /// the drag indicator and the track header explicit and regression-testable.
-///
-/// 呈现机制已迁到 `NowPlayingMorph.swift`（迷你 ↔ 全屏连续形变）：
-/// 旧的直线下移 dragOffset 模型退役，这里只保留指标常量与
-/// 关闭动作环境值。`IOSNowPlayingPresentation` 退化为最小包装，
-/// 只服务 iPad 窄分屏的系统 fullScreenCover 路径（系统交互
-/// 关闭负责下滑收回），手机版式不再走它。
 enum NowPlayingPresentationMetrics {
     /// The compact layout starts at the safe-area edge, which already sits
     /// about 12pt below the Dynamic Island. One additional point produces the
@@ -100,22 +94,38 @@ private struct DismissNowPlayingActionKey: EnvironmentKey {
     static let defaultValue: (() -> Void)? = nil
 }
 
+struct NowPlayingDismissDragAction {
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (CGFloat, CGFloat) -> Void
+}
+
+private struct DismissNowPlayingDragActionKey: EnvironmentKey {
+    static let defaultValue: NowPlayingDismissDragAction? = nil
+}
+
 extension EnvironmentValues {
     var dismissNowPlayingAction: (() -> Void)? {
         get { self[DismissNowPlayingActionKey.self] }
         set { self[DismissNowPlayingActionKey.self] = newValue }
     }
+
+    var dismissNowPlayingDragAction: NowPlayingDismissDragAction? {
+        get { self[DismissNowPlayingDragActionKey.self] }
+        set { self[DismissNowPlayingDragActionKey.self] = newValue }
+    }
 }
 
-/// 最小呈现包装：只给内容垫真全屏黑底、注入关闭动作并在顶部
-/// 显示拖动指示条。下滑收回由系统 fullScreenCover 的交互关闭
-/// 负责（iPad 窄分屏路径）；手机版式的形变收回在
-/// `NowPlayingMorphLayer` 里。
+/// Owns only presentation mechanics for Now Playing: the drag indicator and
+/// interactive dismissal offset. Playback layout and safe areas remain in
+/// `NowPlayingView` and SwiftUI's presentation container.
 struct IOSNowPlayingPresentation<Content: View>: View {
     private let mode: NowPlayingMode
+    private let usesSystemInteractiveDismissal: Bool
+    private let dismissAnimation: Animation?
     private let content: Content
 
     @Binding private var isPresented: Bool
+    @State private var dragOffset: CGFloat = 0
 
     init(
         isPresented: Binding<Bool>,
@@ -126,27 +136,53 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     ) {
         _isPresented = isPresented
         self.mode = mode
+        self.usesSystemInteractiveDismissal = usesSystemInteractiveDismissal
+        self.dismissAnimation = dismissAnimation
         self.content = content()
     }
 
     var body: some View {
         GeometryReader { proxy in
-            let showsIndicator = proxy.size.width < 720 && mode != .classic && mode != .shelf
+            // 唱片架自己处理左右滑动，不能让下滑关闭手势跟它抢。
+            let isInteractive = proxy.size.width < 720 && mode != .classic && mode != .shelf
+            let usesCustomDrag = isInteractive
 
             ZStack(alignment: .top) {
                 content
                     .environment(\.dismissNowPlayingAction, dismiss)
+                    .environment(
+                        \.dismissNowPlayingDragAction,
+                        dismissDragAction(usesCustomDrag: usesCustomDrag)
+                    )
 
-                if showsIndicator {
-                    dragIndicatorSurface
-                        .accessibilityLabel("下拉关闭播放页")
-                        .accessibilityAction(named: Text("关闭播放页"), dismiss)
+                if isInteractive {
+                    dragIndicator
                 }
             }
             // 真全屏：背景铺满整个屏幕（状态栏与底部安全区也
             // 覆盖），内容布局仍按安全区走（指示条位置不变）。
+            // 之前侧滑返回的 clipShape 把播放器背景裁在安全区
+            // 内，上下露出底层页面，看着像卡片；裁剪与缩放已
+            // 随侧滑返回一并删除，这里再垫一层全屏底色兜底。
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { Color.black.ignoresSafeArea() }
+            .offset(y: usesCustomDrag ? dragOffset : 0)
+            .interactiveDismissDisabled(usesCustomDrag)
+        }
+    }
+
+    @ViewBuilder
+    private var dragIndicator: some View {
+        if usesSystemInteractiveDismissal {
+            dragIndicatorSurface
+                .accessibilityLabel("下拉关闭播放页")
+                .accessibilityAction(named: Text("关闭播放页"), dismiss)
+        } else {
+            dragIndicatorSurface
+                .contentShape(Rectangle())
+                .gesture(dismissGesture)
+                .accessibilityLabel("下拉关闭播放页")
+                .accessibilityAction(named: Text("关闭播放页"), dismiss)
         }
     }
 
@@ -169,8 +205,58 @@ struct IOSNowPlayingPresentation<Content: View>: View {
         .accessibilityIdentifier("nowPlayingDismissIndicator")
     }
 
+    private var dismissGesture: some Gesture {
+        // The surface itself moves during the drag. Measuring in global
+        // coordinates keeps the gesture origin fixed and prevents feedback
+        // oscillation between the finger and the moving hit target.
+        DragGesture(minimumDistance: 3, coordinateSpace: .global)
+            .onChanged { value in
+                updateDismissDrag(value.translation.height)
+            }
+            .onEnded { value in
+                finishDismissDrag(
+                    value.translation.height,
+                    value.predictedEndTranslation.height
+                )
+            }
+    }
+
+    private func dismissDragAction(usesCustomDrag: Bool) -> NowPlayingDismissDragAction {
+        NowPlayingDismissDragAction(
+            onChanged: { translation in
+                guard usesCustomDrag else { return }
+                updateDismissDrag(translation)
+            },
+            onEnded: { translation, predicted in
+                guard usesCustomDrag else { return }
+                finishDismissDrag(translation, predicted)
+            }
+        )
+    }
+
+    private func updateDismissDrag(_ translation: CGFloat) {
+        dragOffset = max(translation, 0)
+    }
+
+    private func finishDismissDrag(_ translation: CGFloat, _ predictedTranslation: CGFloat) {
+        if NowPlayingPresentationMetrics.shouldDismiss(
+            translation: translation,
+            predictedTranslation: predictedTranslation
+        ) {
+            dismiss()
+        } else {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                dragOffset = 0
+            }
+        }
+    }
+
     private func dismiss() {
-        withAnimation(NowPlayingPresentationMetrics.presentationAnimation) {
+        if let dismissAnimation {
+            withAnimation(dismissAnimation) {
+                isPresented = false
+            }
+        } else {
             isPresented = false
         }
     }

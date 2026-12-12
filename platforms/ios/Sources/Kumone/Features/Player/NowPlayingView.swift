@@ -43,9 +43,7 @@ struct NowPlayingView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var playerAmbience = PlayerAmbienceStore.shared
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
-    @Environment(\.nowPlayingMorphProgress) private var morphProgress
-    @Environment(\.nowPlayingMorphActive) private var morphActive
-    @Environment(\.nowPlayingMorphDragging) private var morphDragging
+    @Environment(\.dismissNowPlayingDragAction) private var dismissNowPlayingDragAction
     #endif
 
     @State private var artworkImage: PlatformImage?
@@ -85,41 +83,34 @@ struct NowPlayingView: View {
                     backdrop
                 }
 
-                Group {
-                    #if os(iOS)
-                    // 唱片架按实际容器适配方向，兼容旋转和 iPad 分屏。
-                    if settings.nowPlayingMode == .shelf {
-                        shelfLandscapeLayout(size: geo.size)
-                    } else if phoneLandscape {
-                        phoneLandscapeLayout(size: geo.size)
-                    } else if embedded && !fillsWindow {
-                        padPaneLayout(size: geo.size)
-                    } else if isCompact {
-                        compactLayout(size: geo.size)
-                    } else {
-                        wideLayout(size: geo.size)
-                    }
-                    #else
-                    if phoneLandscape {
-                        phoneLandscapeLayout(size: geo.size)
-                    } else if isCompact {
-                        compactLayout(size: geo.size)
-                    } else {
-                        regularLayout(size: geo.size)
-                    }
-                    #endif
+                #if os(iOS)
+                // 唱片架按实际容器适配方向，兼容旋转和 iPad 分屏。
+                if settings.nowPlayingMode == .shelf {
+                    shelfLandscapeLayout(size: geo.size)
+                } else if phoneLandscape {
+                    phoneLandscapeLayout(size: geo.size)
+                } else if embedded && !fillsWindow {
+                    padPaneLayout(size: geo.size)
+                } else if isCompact {
+                    compactLayout(size: geo.size)
+                } else {
+                    wideLayout(size: geo.size)
                 }
-                // 形变：唱片架/黑胶无 hero 落点，内容在后段整体
-                // 淡入；其余模式靠 hero + 控件/歌词各自的淡入。
-                .opacity(morphContentOpacity)
+                #else
+                if phoneLandscape {
+                    phoneLandscapeLayout(size: geo.size)
+                } else if isCompact {
+                    compactLayout(size: geo.size)
+                } else {
+                    regularLayout(size: geo.size)
+                }
+                #endif
             }
             // Pin to the screen width so an intrinsically-wide child can never
             // stretch the ZStack and push the corner overlays off-screen.
             .frame(width: geo.size.width, height: geo.size.height)
             #if os(iOS)
-            // 形变拖动期间冻结全部滚动（歌词列、唱片架），收回
-            // 手势在形变层按起始位置分流，不再全屏抢拖动。
-            .scrollDisabled(morphActive && morphDragging)
+            .simultaneousGesture(playerDismissGesture)
             #endif
             .overlay(alignment: .topLeading) {
                 if !embedded, showsClassicChrome(isCompact: isCompact) || settings.nowPlayingMode == .shelf {
@@ -135,7 +126,6 @@ struct NowPlayingView: View {
                     .buttonStyle(.pressable)
                     .padding(.top, chromeTopPadding)
                     .padding(.leading, 20)
-                    .nowPlayingMorphControlsFade()
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -161,7 +151,6 @@ struct NowPlayingView: View {
                 }
                 .padding(.top, chromeTopPadding)
                 .padding(.trailing, 20)
-                .nowPlayingMorphControlsFade()
             }
             #if os(iOS)
             .overlay {
@@ -179,7 +168,6 @@ struct NowPlayingView: View {
                 if settings.vocalSeparationEnabled, settings.nowPlayingMode != .shelf, !embedded {
                     VocalSeparationControl()
                         .padding(.trailing, 8)
-                        .nowPlayingMorphControlsFade()
                 }
             }
             #endif
@@ -214,11 +202,6 @@ struct NowPlayingView: View {
             if settings.nowPlayingMode == .minimal {
                 showLyricsOnMobile = false
             }
-        }
-        .onChange(of: activeSheet) { _ in reportMorphDismissBlock() }
-        .onChange(of: showQueueOnMobile) { _ in reportMorphDismissBlock() }
-        .onDisappear {
-            NowPlayingMorphStore.shared.setPlayerOverlayBlocksDismiss(false)
         }
         #endif
         #if os(macOS)
@@ -289,34 +272,6 @@ struct NowPlayingView: View {
         if let lyrics = player.lyrics, !lyrics.isEmpty { return true }
         return player.lyrics == nil // still loading — keep layout stable
     }
-
-    /// 形变内容淡入：唱片架整面形变、黑胶转盘在后段淡入
-    /// （hero 落到中心圆后交叉淡化）；其余模式恒 1，靠 hero 与
-    /// 控件/歌词的分组淡入完成形变。
-    private var morphContentOpacity: CGFloat {
-        #if os(iOS)
-        guard morphActive else { return 1 }
-        switch settings.nowPlayingMode {
-        case .shelf, .vinyl:
-            return NowPlayingMorphMath.smoothstep(
-                0.5, 1, NowPlayingMorphMath.clamp(morphProgress)
-            )
-        default:
-            return 1
-        }
-        #else
-        return 1
-        #endif
-    }
-
-    #if os(iOS)
-    /// sheet / 队列 overlay 打开时禁用形变收回手势。
-    private func reportMorphDismissBlock() {
-        NowPlayingMorphStore.shared.setPlayerOverlayBlocksDismiss(
-            activeSheet != nil || showQueueOnMobile
-        )
-    }
-    #endif
 
     private func close() {
         #if os(iOS)
@@ -441,9 +396,6 @@ struct NowPlayingView: View {
         artworkImage = nil
         artworkPlaybackKey = nil
         colors = .fallback
-        #if os(iOS)
-        NowPlayingMorphStore.shared.reportArtworkImage(nil, playbackKey: nil)
-        #endif
         guard let track = player.currentTrack else {
             return
         }
@@ -476,10 +428,6 @@ struct NowPlayingView: View {
             artworkImage = image
             artworkPlaybackKey = playbackKey
             colors = ArtworkPalette.extract(from: image, cacheKey: urlString)
-            #if os(iOS)
-            // hero 封面与本体共用同一份 768 图，形变不闪不糊。
-            NowPlayingMorphStore.shared.reportArtworkImage(image, playbackKey: playbackKey)
-            #endif
         }
     }
 
@@ -527,7 +475,6 @@ struct NowPlayingView: View {
                     .frame(maxWidth: 360)
             }
             .frame(height: controlsHeight)
-            .nowPlayingMorphControlsFade()
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
@@ -669,7 +616,6 @@ struct NowPlayingView: View {
             }
             .padding(.horizontal, horizontalPadding + 4)
             .padding(.bottom, full ? 20 : 8)
-            .nowPlayingMorphControlsFade()
         }
     }
 
@@ -692,7 +638,6 @@ struct NowPlayingView: View {
             IOSMinimalLyricsColumn(fontSize: 30, inactiveFontSize: 20) {}
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, horizontalPadding + (full ? 26 : 8))
-                .nowPlayingMorphLyricsFade()
 
             VStack(spacing: 10) {
                 NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
@@ -700,7 +645,6 @@ struct NowPlayingView: View {
             }
             .padding(.horizontal, horizontalPadding + 4)
             .padding(.bottom, full ? 20 : 8)
-            .nowPlayingMorphControlsFade()
         }
     }
 
@@ -737,12 +681,10 @@ struct NowPlayingView: View {
         switch style {
         case .immersive:
             IOSImmersiveLyricsColumn()
-                .nowPlayingMorphLyricsFade()
         case .minimal:
             IOSMinimalLyricsColumn(fontSize: 26, inactiveFontSize: 24) {
                 showLyricsOnMobile = false
             }
-            .nowPlayingMorphLyricsFade()
         case .amll, .vinyl:
             lyricsColumn
         }
@@ -815,8 +757,6 @@ struct NowPlayingView: View {
                         }
                         .frame(width: 52, height: 52)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .opacity(morphArtworkPlaceholder ? 0 : 1)
-                        .nowPlayingMorphAnchor(.artwork(cornerRadius: 10, visible: true))
                         Text("点击封面返回")
                             .font(.footnote)
                             .foregroundStyle(.white.opacity(0.65))
@@ -856,7 +796,6 @@ struct NowPlayingView: View {
                 CompactTransportControls()
             }
             .padding(.bottom, 12)
-            .nowPlayingMorphControlsFade()
         }
     }
 
@@ -879,13 +818,10 @@ struct NowPlayingView: View {
 
             NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
                 .padding(.horizontal, 20)
-                .nowPlayingMorphControlsFade()
             CompactVolumeControl()
                 .padding(.horizontal, 20)
-                .nowPlayingMorphControlsFade()
             CompactTransportControls()
                 .padding(.bottom, 12)
-                .nowPlayingMorphControlsFade()
         }
         .padding(.horizontal, 16)
     }
@@ -1098,7 +1034,6 @@ struct NowPlayingView: View {
                 }
             }
             .frame(height: controlsHeight, alignment: .top)
-            .nowPlayingMorphControlsFade()
         }
         .padding(.horizontal, 18)
         .padding(.top, 8)
@@ -1264,10 +1199,8 @@ struct NowPlayingView: View {
             .padding(.bottom, 10)
             NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
                 .padding(.horizontal, 16)
-                .nowPlayingMorphControlsFade()
             CompactTransportControls()
                 .padding(.bottom, 12)
-                .nowPlayingMorphControlsFade()
         }
         .padding(.horizontal, 12)
     }
@@ -1318,7 +1251,6 @@ struct NowPlayingView: View {
                     onPreviousTrack: player.previous
                 )
                 .frame(maxWidth: .infinity)
-                .nowPlayingMorphAnchor(.vinyl)
                 MiniLyricsView {
                     withAnimation(AppAnimation.standard) {
                         showLyricsOnMobile = true
@@ -1328,10 +1260,8 @@ struct NowPlayingView: View {
             }
             NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
                 .padding(.horizontal, 20)
-                .nowPlayingMorphControlsFade()
             CompactTransportControls()
                 .padding(.bottom, 12)
-                .nowPlayingMorphControlsFade()
         }
         .padding(.horizontal, 16)
     }
@@ -1358,13 +1288,11 @@ struct NowPlayingView: View {
                 if showQueueOnMobile {
                     CompactQueueContent()
                         .transition(.opacity)
-                        .nowPlayingMorphControlsFade()
                 } else {
                     IOSImmersiveLyricsColumn()
                         .opacity(showLyricsOnMobile ? 1 : 0)
                         .allowsHitTesting(showLyricsOnMobile)
                         .accessibilityHidden(!showLyricsOnMobile)
-                        .nowPlayingMorphLyricsFade()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1392,14 +1320,6 @@ struct NowPlayingView: View {
             }
             .allowsHitTesting(false)
         }
-        // hero 封面复用这套锚点系统：展开/紧凑锚点由占位上报，
-        // 当前目标由 showsExpandedArtwork 决定。
-        .onAppear {
-            NowPlayingMorphStore.shared.reportImmersiveShowsExpanded(showsExpandedArtwork)
-        }
-        .onChange(of: showsExpandedArtwork) { shows in
-            NowPlayingMorphStore.shared.reportImmersiveShowsExpanded(shows)
-        }
     }
 
     private var immersiveControls: some View {
@@ -1418,7 +1338,6 @@ struct NowPlayingView: View {
         .padding(.top, 14)
         .padding(.bottom, 24)
         .accessibilityIdentifier("immersiveControls")
-        .nowPlayingMorphControlsFade()
     }
 
     private func immersiveArtworkContent(artworkDimension: CGFloat) -> some View {
@@ -1430,7 +1349,6 @@ struct NowPlayingView: View {
                     key: ImmersiveArtworkFramePreferenceKey.self,
                     value: .bounds
                 ) { [.expanded: $0] }
-                .nowPlayingMorphAnchor(.immersiveExpanded)
             MiniLyricsView(onOpen: showImmersiveLyrics)
                 .frame(maxWidth: .infinity, maxHeight: 96)
             Spacer(minLength: 0)
@@ -1466,9 +1384,6 @@ struct NowPlayingView: View {
             radius: isExpanded ? 36 : 10,
             y: isExpanded ? 18 : 4
         )
-        // 形变路径下真实封面由 hero 接管（锚点系统照常驱动
-        // hero 落点），本体只留占位几何。
-        .opacity(morphArtworkPlaceholder ? 0 : 1)
     }
 
     private func toggleImmersiveLyrics() {
@@ -1544,7 +1459,6 @@ struct NowPlayingView: View {
                 .opacity(showLyricsOnMobile ? 1 : 0)
                 .allowsHitTesting(showLyricsOnMobile)
                 .accessibilityHidden(!showLyricsOnMobile)
-                .nowPlayingMorphLyricsFade()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .padding(.bottom, 12)
@@ -1555,13 +1469,6 @@ struct NowPlayingView: View {
         .padding(.horizontal, 32)
         .padding(.bottom, 12)
         .animation(.easeInOut(duration: 0.22), value: showLyricsOnMobile)
-        // 简洁模式歌词展开时封面隐藏，hero 同步淡出。
-        .onAppear {
-            NowPlayingMorphStore.shared.setArtworkAnchorVisible(!showLyricsOnMobile)
-        }
-        .onChange(of: showLyricsOnMobile) { shows in
-            NowPlayingMorphStore.shared.setArtworkAnchorVisible(!shows)
-        }
     }
 
     private var compactTitleTopPadding: CGFloat {
@@ -1589,7 +1496,6 @@ struct NowPlayingView: View {
                 .padding(.horizontal, 2)
         }
         .accessibilityIdentifier("immersiveControls")
-        .nowPlayingMorphControlsFade()
     }
 
     private func toggleMinimalLyrics() {
@@ -1597,9 +1503,26 @@ struct NowPlayingView: View {
         showLyricsOnMobile.toggle()
     }
 
-    // 旧的全屏 simultaneous 下滑手势已废：它与歌词区下拖真冲突。
-    // 收回手势改由形变层按起始位置分流（顶部安全区下滑 /
-    // 左边缘侧滑），见 NowPlayingMorphLayer。
+    private var playerDismissGesture: some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .onChanged { value in
+                guard let dismissNowPlayingDragAction else { return }
+                let translation = value.translation
+                let isDownward = translation.height > 0
+                    && abs(translation.height) > abs(translation.width)
+                dismissNowPlayingDragAction.onChanged(isDownward ? translation.height : 0)
+            }
+            .onEnded { value in
+                guard let dismissNowPlayingDragAction else { return }
+                let translation = value.translation
+                let isDownward = translation.height > 0
+                    && abs(translation.height) > abs(translation.width)
+                dismissNowPlayingDragAction.onEnded(
+                    isDownward ? translation.height : 0,
+                    isDownward ? value.predictedEndTranslation.height : 0
+                )
+            }
+    }
     #endif
 
     // MARK: - Views
@@ -1642,18 +1565,6 @@ struct NowPlayingView: View {
         .animation(AppAnimation.bouncy, value: player.isPlaying)
         #if os(iOS)
         .moumusicPlayerLayout(playerLayout.entry(for: .artwork, mode: settings.nowPlayingMode))
-        #endif
-        // 形变路径：真实封面由 hero 常驻接管，这里只留同尺寸
-        // 占位锚点（点按切歌词等手势照常落在这块占位上）。
-        .opacity(morphArtworkPlaceholder ? 0 : 1)
-        .nowPlayingMorphAnchor(.artwork(cornerRadius: 18, visible: true))
-    }
-
-    private var morphArtworkPlaceholder: Bool {
-        #if os(iOS)
-        return morphActive
-        #else
-        return false
         #endif
     }
 
@@ -1883,7 +1794,6 @@ struct NowPlayingView: View {
                     .frame(maxWidth: 380)
                 controls
             }
-            .nowPlayingMorphControlsFade()
 
         }
         .frame(maxHeight: .infinity, alignment: .center)
@@ -1951,13 +1861,8 @@ struct NowPlayingView: View {
 
     // MARK: - Lyrics column
 
-    private var lyricsColumn: some View {
-        lyricsColumnContent
-            .nowPlayingMorphLyricsFade()
-    }
-
     @ViewBuilder
-    private var lyricsColumnContent: some View {
+    private var lyricsColumn: some View {
         if let lyrics = player.lyrics, !lyrics.isEmpty {
             // Coda's Apple Music column owns scrolling, focus cascade,
             // browsing suppression and tap-to-seek (via seek(toLyricLine:)).
@@ -2603,7 +2508,6 @@ private struct CompactTrackHeader: View {
                     key: ImmersiveArtworkFramePreferenceKey.self,
                     value: .bounds
                 ) { [.compact: $0] }
-                .nowPlayingMorphAnchor(.immersiveCompact)
 
             VStack(alignment: .leading, spacing: 4) {
                 PlayerTitleRow(
@@ -2743,17 +2647,10 @@ private struct CompactTrackHeader: View {
                 .buttonStyle(.pressable)
                 .accessibilityLabel("更多操作")
                 .accessibilityIdentifier("immersiveMoreMenu")
-                .nowPlayingMorphControlsFade()
             }
         }
         .accessibilityElement(children: .contain)
         .contentShape(Rectangle())
-        .onChange(of: activeSheet) { sheet in
-            NowPlayingMorphStore.shared.setHeaderSheetBlocksDismiss(sheet != nil)
-        }
-        .onDisappear {
-            NowPlayingMorphStore.shared.setHeaderSheetBlocksDismiss(false)
-        }
         .onLongPressGesture(minimumDuration: 0.45) {
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                 settings.lyricsDisplayStyle.toggle()
@@ -3413,23 +3310,8 @@ private struct MinimalTrackInfoRow: View {
                 DownloadOptionsSheet(tracks: [track])
             }
         }
-        .onChange(of: showAddToPlaylist) { _ in reportInfoRowSheetBlock() }
-        .onChange(of: showComments) { _ in reportInfoRowSheetBlock() }
-        .onChange(of: showLyricsOptions) { _ in reportInfoRowSheetBlock() }
-        .onChange(of: showDownloads) { _ in reportInfoRowSheetBlock() }
-        .onDisappear {
-            NowPlayingMorphStore.shared.setInfoRowSheetBlocksDismiss(false)
-        }
 #endif
     }
-
-    #if os(iOS)
-    private func reportInfoRowSheetBlock() {
-        NowPlayingMorphStore.shared.setInfoRowSheetBlocksDismiss(
-            showAddToPlaylist || showComments || showLyricsOptions || showDownloads
-        )
-    }
-    #endif
 
     private func metadata(
         alignment: HorizontalAlignment,
@@ -4161,7 +4043,7 @@ struct MiniLyricsView: View {
                 Color.clear
             }
         }
-        .nowPlayingMorphLyricsFade()
+
     }
 
     /// The old renderer scaled its 30pt base by the layout store's lyric
@@ -4218,19 +4100,7 @@ private struct PlayerTitleRow: View {
     let titleSize: CGFloat
     var centered = false
 
-    @Environment(\.nowPlayingMorphProgress) private var morphProgress
-    @Environment(\.nowPlayingMorphActive) private var morphActive
-
     private var isVIP: Bool { vipLevel > 0 }
-
-    /// 形变末段与 hero 标题交叉淡化：真实标题行（含 VIP 徽章
-    /// 与跑马灯）在 0.9→1 接管，hero 在 0.92→1 退场。
-    private var morphTitleOpacity: CGFloat {
-        guard morphActive else { return 1 }
-        return NowPlayingMorphMath.smoothstep(
-            0.9, 1, NowPlayingMorphMath.clamp(morphProgress)
-        )
-    }
 
     var body: some View {
         // 短歌名只占文字宽度，VIP 跟在字后面。拉成整行会把徽章顶到右侧按钮旁。
@@ -4287,8 +4157,6 @@ private struct PlayerTitleRow: View {
         }
         .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
         .clipped()
-        .opacity(morphTitleOpacity)
-        .nowPlayingMorphAnchor(.title(fontSize: titleSize, centered: centered))
     }
 }
 
@@ -4376,30 +4244,13 @@ private struct PlayerMarqueeText: View {
 
 struct PlayerArtistLink: View {
     @EnvironmentObject private var player: PlayerService
-    @Environment(\.nowPlayingMorphProgress) private var morphProgress
-    @Environment(\.nowPlayingMorphActive) private var morphActive
     let font: Font
     let opacity: Double
     /// 指定歌手行对应的曲目；不传时用当前播放曲目。
     var track: Track? = nil
     var centered = false
 
-    /// 形变中歌手行在 0.45→0.85 进场（迷你第二行先退场）。
-    private var morphArtistOpacity: CGFloat {
-        guard morphActive else { return 1 }
-        return NowPlayingMorphMath.smoothstep(
-            0.45, 0.85, NowPlayingMorphMath.clamp(morphProgress)
-        )
-    }
-
     var body: some View {
-        artistLinkContent
-            .opacity(morphArtistOpacity)
-            .allowsHitTesting(!morphActive || morphProgress > 0.85)
-    }
-
-    @ViewBuilder
-    private var artistLinkContent: some View {
         if let track = track ?? player.currentTrack, !track.artists.isEmpty {
             let label = PlayerMarqueeText(
                 track.artistNames,
