@@ -2914,6 +2914,7 @@ private struct CompactVolumeControl: View {
                 .font(.caption2)
             MPSystemVolumeSlider()
                 .frame(height: 32)
+                .background(NowPlayingSwipeBackExclusionReporter(id: "volume"))
             Image(systemName: "speaker.wave.3.fill")
                 .font(.caption)
         }
@@ -4137,6 +4138,9 @@ struct NowPlayingScrubber: View {
                 )
             }
             .frame(height: 14)
+            #if os(iOS)
+            .background(NowPlayingSwipeBackExclusionReporter(id: "scrubber"))
+            #endif
             .onHover { hovering in
                 withAnimation(AppAnimation.quick) { isHovering = hovering }
             }
@@ -4378,6 +4382,9 @@ struct VocalSeparationBar: View {
                 .animation(.spring(response: 0.28, dampingFraction: 0.78), value: steps)
             }
             .frame(height: 30)
+            #if os(iOS)
+            .background(NowPlayingSwipeBackExclusionReporter(id: "vocalSlider"))
+            #endif
 
             Text("人声")
                 .font(.system(size: 9, weight: .semibold))
