@@ -134,6 +134,8 @@ struct EchoBottomDock: View {
                 .foregroundStyle(Theme.accent)
                 .frame(width: ballSize, height: ballSize)
                 .liquidGlass(interactive: true, in: Circle())
+                // 整颗球可点：不加的话只有图标字形能点中。
+                .contentShape(Circle())
                 .overlay { Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
                 .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
         }
@@ -152,6 +154,8 @@ struct EchoBottomDock: View {
                 .foregroundStyle(Theme.accent)
                 .frame(width: ballSize, height: ballSize)
                 .liquidGlass(interactive: true, in: Circle())
+                // 整颗球可点：不加的话只有放大镜字形能点中，搜索会点不开。
+                .contentShape(Circle())
                 .overlay { Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
                 .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
         }
@@ -183,6 +187,8 @@ struct EchoBottomDock: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 15))
                         .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清空搜索")
@@ -192,6 +198,7 @@ struct EchoBottomDock: View {
         .frame(maxWidth: .infinity)
         .frame(height: ballSize)
         .liquidGlass(interactive: true, in: Capsule())
+        .contentShape(Capsule())
         .overlay { Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
         .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
     }

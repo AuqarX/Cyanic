@@ -865,7 +865,12 @@ public struct IOSMainWindow: View {
                     && !bilibiliChrome
                 if exploreCollapsedSearch {
                     selectedTab = lastPrimaryTab
-                    NotificationCenter.default.post(name: .exploreFocusSearch, object: nil)
+                    // 延迟一拍再发：selectedTab 刚来回切换过，同一更新
+                    // 周期里让精选页呈现 fullScreenCover 偶尔会被吞，
+                    // 点了没反应。等这次更新落定再触发呈现。
+                    DispatchQueue.main.async {
+                        NotificationCenter.default.post(name: .exploreFocusSearch, object: nil)
+                    }
                 } else {
                     // 全站搜索：留在同级搜索页上（pagesLayer 里的 page(.search)，
                     // 带保活），底栏进搜索态（搜索框形态）。
