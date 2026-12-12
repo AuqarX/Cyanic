@@ -256,7 +256,7 @@ struct SongCommentsSheet: View {
         metadataNotice = nil
         postStatus = nil
         needsWebComment = false
-        canPost = isBilibili ? BilibiliSessionStore.shared.isLoggedIn : NeteaseClient.shared.isLoggedIn
+        canPost = isBilibili ? BilibiliSessionStore.shared.isLoggedIn : MeloXNeteaseDirectClient.shared.isLoggedIn
 
         if isBilibili {
             // Bilibili videos carry Bilibili's own comment area (oid = aid).
@@ -366,7 +366,7 @@ struct SongCommentsSheet: View {
                 ? "网易云拦截了第三方客户端直接发表评论，需要先完成一次设备安全验证。点下面用网页版发表即可。"
                 : message
             postStatusIsError = true
-            canPost = NeteaseClient.shared.isLoggedIn
+            canPost = MeloXNeteaseDirectClient.shared.isLoggedIn
         }
     }
 

@@ -161,6 +161,43 @@ struct Track: Codable, Hashable, Identifiable {
         sourceMetadata = (try? c.decode([String: String].self, forKey: .sourceMetadata)) ?? [:]
     }
 
+    /// Full-field initializer used by the MeloX adapter mapping.
+    init(
+        id: Int,
+        name: String,
+        artists: [ArtistRef],
+        album: AlbumRef,
+        durationMS: Int,
+        alias: [String],
+        transNames: [String],
+        fee: Int,
+        mvID: Int,
+        trackNo: Int,
+        disc: String?,
+        noCopyright: Bool,
+        isCloud: Bool,
+        embeddedPrivilege: TrackPrivilege?,
+        audioAvailability: TrackAudioAvailability
+    ) {
+        self.id = id
+        self.name = name
+        self.artists = artists
+        self.album = album
+        self.durationMS = durationMS
+        self.alias = alias
+        self.transNames = transNames
+        self.fee = fee
+        self.mvID = mvID
+        self.trackNo = trackNo
+        self.disc = disc
+        self.noCopyright = noCopyright
+        self.isCloud = isCloud
+        self.embeddedPrivilege = embeddedPrivilege
+        self.audioAvailability = audioAvailability
+        self.source = nil
+        self.sourceMetadata = [:]
+    }
+
     init(id: Int, name: String, artists: [ArtistRef], album: AlbumRef,
          durationMS: Int, source: String? = nil,
          sourceMetadata: [String: String] = [:],
@@ -296,6 +333,29 @@ struct TrackAudioAvailability: Codable, Hashable {
         immersiveSurround = nil
         ultraClearMaster = nil
         isKnown = false
+    }
+
+    /// Memberwise initializer used by the MeloX adapter mapping.
+    init(
+        standard: TrackAudioResource?,
+        medium: TrackAudioResource?,
+        high: TrackAudioResource?,
+        lossless: TrackAudioResource?,
+        hiResolution: TrackAudioResource?,
+        highDefinitionSurround: TrackAudioResource?,
+        immersiveSurround: TrackAudioResource?,
+        ultraClearMaster: TrackAudioResource?,
+        isKnown: Bool
+    ) {
+        self.standard = standard
+        self.medium = medium
+        self.high = high
+        self.lossless = lossless
+        self.hiResolution = hiResolution
+        self.highDefinitionSurround = highDefinitionSurround
+        self.immersiveSurround = immersiveSurround
+        self.ultraClearMaster = ultraClearMaster
+        self.isKnown = isKnown
     }
 
     init(from decoder: Decoder) throws {

@@ -325,6 +325,47 @@ final class LXUserAPIService: ObservableObject {
 #endif
     }
 
+    /// Download resolution. NetEase tracks go through MeloX's download
+    /// route first (`officialDownloadURL` falls back to the playback
+    /// chain internally); any failure there falls back to the regular
+    /// playback resolver so downloads keep working. Other platforms
+    /// keep the playback resolver unchanged.
+    func resolveDownloadURL(for track: Track, quality: String) async throws -> ResolvedURL {
+        guard (canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? "wy") == "wy" else {
+            return try await resolveMusicURL(for: track, quality: quality)
+        }
+        do {
+            let requested = AudioQuality(rawValue: quality)
+                ?? AudioQuality(lxType: quality)
+                ?? .standard
+            let data = try await NeteaseAPI.officialDownloadURL(for: track, quality: requested)
+            guard let data,
+                  let rawURL = data.url,
+                  let url = URL(string: rawURL.replacingOccurrences(of: "http://", with: "https://")),
+                  let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+                throw LXError.sourceUnavailable("官方账号没有返回可下载地址")
+            }
+            if data.freeTrialInfo != nil {
+                throw LXError.sourceUnavailable("官方账号只返回试听片段")
+            }
+            if data.time > 0, track.duration > 0 {
+                let returnedDuration = TimeInterval(data.time) / 1000
+                let minimumFullLength = max(45, track.duration * 0.65)
+                if returnedDuration < minimumFullLength {
+                    throw LXError.sourceUnavailable("官方账号只返回试听片段")
+                }
+            }
+            return ResolvedURL(
+                url: url,
+                quality: NeteaseAPI.officialQuality(for: data)?.lxType ?? "unknown"
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return try await resolveMusicURL(for: track, quality: quality)
+        }
+    }
+
     /// Resolves through an authenticated provider account when that provider
     /// exposes an official full-track URL. It never bypasses VIP checks or
     /// manufactures a URL when the account is not entitled to play the track.
@@ -435,9 +476,9 @@ final class LXUserAPIService: ObservableObject {
         let requested = AudioQuality(rawValue: quality)
             ?? AudioQuality(lxType: quality)
             ?? .standard
-        // Official account source: walk the tier fallback chain (skipping
-        // tiers the song has no file for) instead of failing on the first
-        // tier the account cannot serve.
+        // Official account source: MeloX's playback chain (requested tier
+        // first, then lower tiers, skipping tiers the song has no file
+        // for; trial-marked answers never count as a source).
         let data = try await NeteaseAPI.officialPlaybackURL(for: track, quality: requested)
         guard let data,
               let rawURL = data.url,
@@ -466,7 +507,7 @@ final class LXUserAPIService: ObservableObject {
         case "tx":
             return QQMusicSessionStore.shared.isLoggedIn && QQMusicSessionStore.shared.cookie != nil
         case "wy":
-            return NeteaseClient.shared.isLoggedIn
+            return MeloXNeteaseDirectClient.shared.isLoggedIn
         case "kg":
             return KugouSessionStore.shared.isLoggedIn && KugouSessionStore.shared.cookie != nil
         case "mg", "kw":
@@ -1357,7 +1398,7 @@ final class LXUserAPIService: ObservableObject {
             return Self.qualityOrder.reversed().filter(songTiers.contains)
         }
         if SettingsManager.shared.playbackSourceMode != .thirdParty {
-            if primaryPlatform == "wy", NeteaseClient.shared.isLoggedIn {
+            if primaryPlatform == "wy", MeloXNeteaseDirectClient.shared.isLoggedIn {
                 await AccountStore.shared.ensureVIPInfo()
                 available.formUnion(await NeteaseAPI.officialQualityNames(
                     for: track.id,

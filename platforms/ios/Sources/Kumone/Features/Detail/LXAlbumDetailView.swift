@@ -79,6 +79,9 @@ struct LXAlbumDetailView: View {
 
     var body: some View {
         GeometryReader { geometry in
+            // 内容层尊重安全区：只有背景（ArtistFusedBackground 内部
+            // ignoresSafeArea）与滚动区帧（detailFullBleedScroll）
+            // 延伸到屏幕边缘，顶栏与内容留在安全区内。
             ZStack(alignment: .top) {
                 ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight)
 
@@ -108,14 +111,16 @@ struct LXAlbumDetailView: View {
                     shareAccessibilityLabel: "分享专辑",
                     shareCopiedToast: "专辑信息已复制"
                 )
-                .padding(.top, geometry.safeAreaInsets.top + 6)
+                // 顶栏锚定安全区顶：ZStack 尊重安全区、其顶边即
+                // 状态栏下方，只留 6pt 间距；不再手动叠加
+                // safeAreaInsets（根视图忽略安全区时该值会被清零，
+                // 控件会被顶进状态栏与时间重叠）。
+                .padding(.top, 6)
                 .padding(.horizontal, 16)
                 .frame(width: geometry.size.width)
                 .zIndex(20)
             }
-            .detailFullBleedRoot()
         }
-        .detailFullBleedRoot()
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()

@@ -89,7 +89,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 self.tasks[key] = nil
             }
             do {
-                let resolved = try await LXUserAPIService.shared.resolveMusicURL(
+                let resolved = try await LXUserAPIService.shared.resolveDownloadURL(
                     for: normalized, quality: requestedQuality.rawValue)
                 let (temporaryURL, response) = try await self.downloadFile(from: resolved.url,
                                                                             key: key)

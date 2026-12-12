@@ -9,17 +9,10 @@ struct LocalPlaylistsView: View {
     @State private var showImport = false
     @State private var showCreate = false
     @State private var newName = ""
-    /// 大标题折叠的滚动 offset（0 = 顶部），只驱动标题与顶栏
-    /// 毛玻璃，底栏收缩仍走 BottomBarCollapseStore。
-    @State private var titleCollapseOffset: CGFloat = 0
 
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
-                EchoLargeTitleHeader(title: "本地歌单",
-                                     offset: titleCollapseOffset,
-                                     leadingPadding: Theme.Layout.contentInset)
-
                 NavigationLink(value: Destination.recents) {
                     recentPlaysRow
                 }
@@ -90,17 +83,14 @@ struct LocalPlaylistsView: View {
             .padding(.top, 14)
             PlayerClearanceSpacer()
             .modifier(BeansScrollCollapseTracker())
-            .echoTitleCollapseContent(offset: $titleCollapseOffset)
         }
         .coordinateSpace(name: BeansScrollCollapse.coordinateSpace)
         .modifier(BeansScrollCollapseScrollModifier())
-        .echoTitleCollapseScroll(offset: $titleCollapseOffset)
-        .echoTitleCollapseBar(title: "本地歌单", offset: titleCollapseOffset)
-        // 大标题改走内容区自绘（滚动折叠），系统标题留空，
-        // 折叠后的小标题由 echoTitleCollapseBar 呈现。
-        .navigationTitle("")
+        // 系统原生大标题：顶部左上大字，滚动折叠成导航栏里
+        // 居中的小标题（灵动岛下方那一行），滚回顶部恢复。
+        .navigationTitle("本地歌单")
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarTitleDisplayMode(.large)
         #endif
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {

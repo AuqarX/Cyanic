@@ -66,9 +66,14 @@ extension View {
 // MARK: - Detail full-bleed layout
 
 extension View {
-    /// 详情页根布局真全屏：布局区延伸到屏幕上下沿（含状态栏区）。
-    /// 顶部忽略全部安全区区域、底部忽略容器安全区（键盘 inset 仍保留），
-    /// 沉浸背景与 Hero 不再被安全区顶下来露白边。
+    /// 详情页滚动区帧真全屏：滚动区帧延伸到屏幕上下沿（含状态栏区），
+    /// Hero 才能顶到屏幕最上沿。顶部忽略全部安全区区域、底部忽略
+    /// 容器安全区（键盘 inset 仍保留）。
+    ///
+    /// 只用于滚动区帧（经 detailFullBleedScroll），不得用于页面
+    /// 根视图：根视图忽略安全区会把顶栏等控件一并顶进状态栏
+    /// 与时间重叠。页面根视图保持尊重安全区、顶栏锚定安全区顶，
+    /// 背景由 ArtistFusedBackground 自行忽略安全区铺满全屏。
     func detailFullBleedRoot() -> some View {
         ignoresSafeArea(.all, edges: .top)
             .ignoresSafeArea(.container, edges: .bottom)
@@ -216,6 +221,8 @@ struct ArtistFusedBackground: View {
             .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
         }
+        // 背景层单独忽略安全区：渐变与模糊照片铺满屏幕四边、
+        // 顶部不留白边；内容层与顶栏不受影响、留在安全区内。
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .animation(.easeInOut(duration: 0.5), value: colors)

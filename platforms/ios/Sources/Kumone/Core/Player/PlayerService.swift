@@ -458,7 +458,7 @@ final class PlayerService: ObservableObject {
             })
         }
         if playbackMode != .thirdParty,
-           NeteaseClient.shared.isLoggedIn,
+           MeloXNeteaseDirectClient.shared.isLoggedIn,
            isNativeNetease {
             let allowNeteasePremium = AccountStore.shared.hasActiveVIP
             qualityTasks.append(Task {
@@ -552,7 +552,7 @@ final class PlayerService: ObservableObject {
             .map(\.id)
             .joined(separator: ",")
         let accountState = [
-            NeteaseClient.shared.isLoggedIn ? "wy1" : "wy0",
+            MeloXNeteaseDirectClient.shared.isLoggedIn ? "wy1" : "wy0",
             AccountStore.shared.hasActiveVIP ? "wyvip1" : "wyvip0",
             QQMusicSessionStore.shared.isLoggedIn ? "tx1" : "tx0",
             KugouSessionStore.shared.isLoggedIn ? "kg1" : "kg0",
@@ -1832,7 +1832,7 @@ final class PlayerService: ObservableObject {
             // a signed-in VIP account unlocks full tracks of protected songs.
             let isQishui = ["sd", "qishui", "soda", "sodamusic", "soda-music"].contains(sourceValue)
             let playbackMode = SettingsManager.shared.playbackSourceMode
-            let hasOfficialAccount = (isNativeNetease && NeteaseClient.shared.isLoggedIn)
+            let hasOfficialAccount = (isNativeNetease && MeloXNeteaseDirectClient.shared.isLoggedIn)
                 || (isQQMusic && QQMusicSessionStore.shared.isLoggedIn)
                 || (isKugou && KugouSessionStore.shared.isLoggedIn)
                 || isMigu
@@ -1984,19 +1984,14 @@ final class PlayerService: ObservableObject {
         }
 #else
         if resolvedURL == nil, !isLXCatalogTrack {
-            // `quality` is an AudioQuality raw value; the official endpoint
-            // wants NetEase level names (jymaster/jyeffect/sky/...).
-            let requestedLevel = AudioQuality(rawValue: quality)?.neteaseLevel ?? quality
-            data = try? await NeteaseAPI.songURL(ids: [track.id], level: requestedLevel).first
-            if data?.url == nil, requestedLevel != AudioQuality.standard.neteaseLevel {
-                data = try? await NeteaseAPI.songURL(ids: [track.id], level: AudioQuality.standard.neteaseLevel).first
-            }
+            // MeloX playback chain: requested tier first, then lower tiers,
+            // skipping tiers the song has no file for; signed-out playback
+            // falls back to the official outer link inside the chain.
+            data = try? await NeteaseAPI.officialPlaybackURL(
+                for: track, quality: requestedQuality
+            )
             if let urlString = data?.url {
                 resolvedURL = URL(string: urlString.replacingOccurrences(of: "http://", with: "https://"))
-            } else if !NeteaseClient.shared.isLoggedIn {
-                // Freely playable songs resolve through the official outer
-                // link even without an account session.
-                resolvedURL = URL(string: "https://music.163.com/song/media/outer/url?id=\(track.id)")
             }
         }
         guard generation == resolveGeneration else { return }
@@ -2357,93 +2352,33 @@ final class PlayerService: ObservableObject {
         }
 
         if source.isEmpty || ["wy", "163", "netease", "neteasecloudmusic", "cloudmusic"].contains(source),
-           NeteaseClient.shared.isLoggedIn {
+           MeloXNeteaseDirectClient.shared.isLoggedIn {
             await AccountStore.shared.ensureVIPInfo()
-            let hasActiveNeteaseVIP = AccountStore.shared.hasActiveVIP
-            // Premium tiers (Hi-Res / Atmos / Master ...) are asked for together, whatever the local
-            // membership flag says (it can be wrong for an SVIP account), but a tier only counts when
-            // NetEase really serves that very level: for a non-member it "answers" with a downgraded
-            // level, which must not pre-empt the third-party sources or the lower official tiers.
-            let neteaseCandidates = requestedCandidates.filter { !$0.requiresNeteaseVIP }
-            // Tiers the song's resource table rules out can only answer
-            // downgraded; do not spend requests probing them.
-            let premiumCandidates = requestedCandidates.filter {
-                $0.requiresNeteaseVIP
-                    && track.audioAvailability.supports(neteaseLevel: $0.neteaseLevel) != false
-            }
-            var failureNotes: [String] = []
-            var obtainedAudio = false
-            defer {
-                if !failureNotes.isEmpty {
-                    let joined = failureNotes.joined(separator: " | ")
-                    lastOfficialFailure = joined
-                    let obtained = obtainedAudio
-                    Task { @MainActor in
-                        DiagnosticLogStore.shared.append(
-                            level: obtained ? .info : .warning, category: "网易云账号音源",
-                            message: obtained ? "《\(track.name)》部分档位网易云未提供，已用较低档位" : "《\(track.name)》未取得完整音频",
-                            detail: "会员=\(hasActiveNeteaseVIP) \(joined)")
-                    }
-                }
-            }
-            if !premiumCandidates.isEmpty {
-                let songID = track.id
-                let replies: [(AudioQuality, SongURLData?)] = await withTaskGroup(
-                    of: (AudioQuality, SongURLData?).self
-                ) { group in
-                    for candidate in premiumCandidates {
-                        group.addTask {
-                            (candidate, (try? await NeteaseAPI.songURL(ids: [songID], level: candidate.neteaseLevel))?.first)
-                        }
-                    }
-                    var collected: [(AudioQuality, SongURLData?)] = []
-                    for await reply in group { collected.append(reply) }
-                    return collected
-                }
-                for candidate in premiumCandidates {
-                    if track.audioAvailability.supports(neteaseLevel: candidate.neteaseLevel) == false {
-                        failureNotes.append("\(candidate.neteaseLevel):歌曲无此档位资源"); continue
-                    }
-                    guard let data = replies.first(where: { $0.0 == candidate })?.1 else {
-                        failureNotes.append("\(candidate.neteaseLevel):接口无返回"); continue
-                    }
-                    guard data.freeTrialInfo == nil, let rawURL = data.url, let url = validAudioURL(rawURL) else {
-                        failureNotes.append("\(candidate.neteaseLevel):无完整地址"); continue
-                    }
-                    guard (data.level ?? "").lowercased() == candidate.neteaseLevel.lowercased() else {
-                        failureNotes.append("\(candidate.neteaseLevel):返回档位=\(data.level ?? "-")"); continue
-                    }
+            // MeloX playback chain: the requested tier first, then lower
+            // tiers, skipping tiers the song's resource table rules out.
+            // A tier counts only with a complete (non-trial) URL, so a
+            // downgraded or preview answer never pre-empts the fallback
+            // sources; the served tier is labeled from the response.
+            do {
+                if let data = try await NeteaseAPI.officialPlaybackURL(
+                    for: track, quality: quality
+                ), let rawURL = data.url, let url = validAudioURL(rawURL) {
                     guard data.time <= 0 || track.duration <= 0
                         || TimeInterval(data.time) / 1000 >= max(45, track.duration * 0.65) else {
-                        failureNotes.append("\(candidate.neteaseLevel):时长不足 \(data.time)ms"); continue
+                        lastOfficialFailure = "官方账号只返回试听片段"
+                        return nil
                     }
-                    obtainedAudio = true
                     return OfficialAudio(
                         url: url,
-                        quality: NeteaseAPI.officialQuality(for: data)?.lxType ?? candidate.lxType,
+                        quality: NeteaseAPI.officialQuality(for: data)?.lxType ?? "unknown",
                         sourceLabel: "网易云官方账号音源"
                     )
                 }
+                lastOfficialFailure = "官方账号没有返回可播放地址"
+            } catch {
+                lastOfficialFailure = error.localizedDescription
             }
-            for candidate in neteaseCandidates {
-                guard let data = (try? await NeteaseAPI.songURL(
-                    ids: [track.id], level: candidate.neteaseLevel
-                ))?.first else { failureNotes.append("\(candidate.neteaseLevel):接口无返回"); continue }
-                guard data.freeTrialInfo == nil else { failureNotes.append("\(candidate.neteaseLevel):仅试听"); continue }
-                guard data.time <= 0 || track.duration <= 0
-                    || TimeInterval(data.time) / 1000 >= max(45, track.duration * 0.65) else {
-                    failureNotes.append("\(candidate.neteaseLevel):时长不足 \(data.time)ms"); continue
-                }
-                guard let rawURL = data.url, let url = validAudioURL(rawURL) else {
-                    failureNotes.append("\(candidate.neteaseLevel):无地址 fee=\(data.fee)"); continue
-                }
-                obtainedAudio = true
-                return OfficialAudio(
-                    url: url,
-                    quality: NeteaseAPI.officialQuality(for: data)?.lxType ?? "unknown",
-                    sourceLabel: "网易云官方账号音源"
-                )
-            }
+            return nil
         }
 
         if ["tx", "qq", "qqmusic", "qq-music"].contains(source),
@@ -3276,12 +3211,20 @@ final class PlayerService: ObservableObject {
         case .playlist:
             let response = try await NeteaseAPI.playlistDetail(id: context.id)
             var tracks = response.playlist.tracks
-            // /v6/playlist/detail only carries the first page of tracks.
-            let remaining = response.playlist.trackIds.map(\.id).dropFirst(tracks.count)
-            for chunk in stride(from: 0, to: remaining.count, by: 500)
-                .map({ Array(remaining.dropFirst($0).prefix(500)) }) {
-                guard let more = try? await NeteaseAPI.songDetails(ids: chunk) else { break }
-                tracks += more.songs
+            // MeloX playlist completion already fills every resolvable
+            // track in trackIds order. Fetch only ids still missing
+            // (entries the detail payload could not resolve) and merge
+            // them back in trackIds order.
+            let have = Set(tracks.map(\.id))
+            let missing = response.playlist.trackIds.map(\.id).filter { !have.contains($0) }
+            if !missing.isEmpty,
+               let more = try? await NeteaseAPI.songDetails(ids: missing) {
+                var byID = Dictionary(
+                    tracks.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                for song in more.songs { byID[song.id] = song }
+                tracks = response.playlist.trackIds.map(\.id).compactMap { byID[$0] }
             }
             return (tracks, .playlist(context.id))
         }

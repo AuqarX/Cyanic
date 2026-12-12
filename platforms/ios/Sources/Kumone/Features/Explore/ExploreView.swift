@@ -252,18 +252,11 @@ final class DiscoverViewModel: ObservableObject {
 struct DiscoverView: View {
     @StateObject private var model = DiscoverViewModel.shared
     @EnvironmentObject private var settings: SettingsManager
-    /// 大标题折叠的滚动 offset（0 = 顶部），只驱动标题与顶栏
-    /// 毛玻璃，底栏收缩仍走 BottomBarCollapseStore。
-    @State private var titleCollapseOffset: CGFloat = 0
 
     var body: some View {
         GeometryReader { geo in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
-                    // 平台切换按钮下方的大标题，规格与推荐页一致；
-                    // 负底距抵掉一部分分区间距，标题不飘。
-                    EchoLargeTitleHeader(title: "发现", offset: titleCollapseOffset)
-                        .padding(.bottom, -10)
                     categoryChips
                     categoryContent(width: geo.size.width)
                     PlayerClearanceSpacer()
@@ -271,16 +264,15 @@ struct DiscoverView: View {
                 .padding(.horizontal, horizontalPadding(width: geo.size.width))
                 .padding(.bottom, 28)
                 .modifier(BeansScrollCollapseTracker())
-                .echoTitleCollapseContent(offset: $titleCollapseOffset)
             }
             .coordinateSpace(name: BeansScrollCollapse.coordinateSpace)
             .modifier(BeansScrollCollapseScrollModifier())
-            .echoTitleCollapseScroll(offset: $titleCollapseOffset)
-            .echoTitleCollapseBar(title: "发现", offset: titleCollapseOffset)
         }
         .refreshable { await model.refresh() }
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
+        // 系统原生大标题：顶部左上大字，滚动折叠成导航栏里
+        // 居中的小标题（灵动岛下方那一行），滚回顶部恢复。
+        .navigationTitle("发现")
+        .navigationBarTitleDisplayMode(.large)
 #if os(iOS)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -321,8 +313,6 @@ struct DiscoverView: View {
                 .accessibilityLabel("切换平台")
             }
             .echoCircleItem()
-            // 居中小标题改由 echoTitleCollapseBar 随滚动淡入，
-            // 顶部时只显示内容区的大标题。
             ToolbarItem(placement: .topBarTrailing) {
                 EchoAvatarButton()
             }
@@ -694,6 +684,7 @@ struct ToplistsView: View {
             }
         }
         .navigationTitle("排行榜")
+        .navigationBarTitleDisplayMode(.inline)
         .task {
             if toplists.isEmpty {
                 toplists = (try? await NeteaseAPI.toplists()) ?? []

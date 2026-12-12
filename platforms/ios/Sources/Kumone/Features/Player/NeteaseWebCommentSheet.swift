@@ -33,7 +33,7 @@ private struct NeteaseSongWebView: UIViewRepresentable {
         let store = configuration.websiteDataStore.httpCookieStore
         let group = DispatchGroup()
         for name in ["MUSIC_U", "__csrf"] {
-            guard let value = NeteaseClient.shared.cookie(named: name),
+            guard let value = MeloXNeteaseDirectClient.shared.cookie(named: name),
                   let cookie = HTTPCookie(properties: [
                     .domain: ".music.163.com", .path: "/", .name: name, .value: value, .secure: "TRUE",
                     .expires: Date().addingTimeInterval(30 * 24 * 3600)

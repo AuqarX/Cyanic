@@ -119,6 +119,7 @@ struct ProviderProfileStatusView: View {
             PlayerClearanceSpacer()
         }
         .navigationTitle("\(platform.displayName)账号资料")
+        .navigationBarTitleDisplayMode(.inline)
         .task { await refresh() }
     }
 
@@ -180,6 +181,7 @@ struct NeteaseSocialListView: View {
             }
         }
         .navigationTitle(kind.title)
+        .navigationBarTitleDisplayMode(.inline)
         .task(id: sessionID) {
             generation = UUID()
             users = []
@@ -270,6 +272,7 @@ struct NeteaseSocialUserView: View {
             }
         }
         .navigationTitle("个人资料")
+        .navigationBarTitleDisplayMode(.inline)
         .task(id: profile.userId) {
             async let profileRequest: Void = loadDetail()
             async let playlistRequest: Void = loadPlaylists()

@@ -45,6 +45,7 @@ struct RecentsView: View {
             }
         }
         .navigationTitle("最近播放")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var recordList: some View {
@@ -113,6 +114,7 @@ struct CloudView: View {
             }
         }
         .navigationTitle("音乐云盘")
+        .navigationBarTitleDisplayMode(.inline)
         .task {
             if items.isEmpty {
                 await load()

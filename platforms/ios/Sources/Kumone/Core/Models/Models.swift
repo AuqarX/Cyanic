@@ -54,7 +54,7 @@ struct UserProfile: Decodable, Hashable {
         )
     }
 
-    private init(
+    init(
         userId: Int,
         nickname: String,
         avatarUrl: String?,
@@ -93,6 +93,12 @@ struct PlaylistCreator: Decodable, Hashable {
     let nickname: String
     let avatarUrl: String?
 
+    init(userId: Int, nickname: String, avatarUrl: String?) {
+        self.userId = userId
+        self.nickname = nickname
+        self.avatarUrl = avatarUrl
+    }
+
     private enum CodingKeys: String, CodingKey {
         case userId, nickname, avatarUrl
     }
@@ -121,6 +127,32 @@ struct PlaylistSummary: Decodable, Hashable, Identifiable {
     /// Server-side playlist revision. NetEase changes this when the playlist
     /// contents are edited; it lets local mirrors skip unnecessary downloads.
     let updateTime: Int
+
+    init(
+        id: Int,
+        name: String,
+        coverURL: String?,
+        playCount: Int,
+        trackCount: Int,
+        copywriter: String?,
+        creator: PlaylistCreator?,
+        specialType: Int,
+        privacy: Int,
+        subscribed: Bool,
+        updateTime: Int
+    ) {
+        self.id = id
+        self.name = name
+        self.coverURL = coverURL
+        self.playCount = playCount
+        self.trackCount = trackCount
+        self.copywriter = copywriter
+        self.creator = creator
+        self.specialType = specialType
+        self.privacy = privacy
+        self.subscribed = subscribed
+        self.updateTime = updateTime
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, picUrl, coverImgUrl, playCount, playcount, trackCount
@@ -194,6 +226,36 @@ struct PlaylistDetail: Decodable, Hashable {
     let specialType: Int
     let updateTime: Int
 
+    init(
+        id: Int,
+        name: String,
+        coverImgUrl: String?,
+        creator: PlaylistCreator?,
+        description: String?,
+        trackCount: Int,
+        playCount: Int,
+        subscribedCount: Int,
+        subscribed: Bool,
+        trackIds: [TrackIDRef],
+        tracks: [Track],
+        specialType: Int,
+        updateTime: Int
+    ) {
+        self.id = id
+        self.name = name
+        self.coverImgUrl = coverImgUrl
+        self.creator = creator
+        self.description = description
+        self.trackCount = trackCount
+        self.playCount = playCount
+        self.subscribedCount = subscribedCount
+        self.subscribed = subscribed
+        self.trackIds = trackIds
+        self.tracks = tracks
+        self.specialType = specialType
+        self.updateTime = updateTime
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id, name, coverImgUrl, picUrl, creator, description, trackCount, playCount
         case subscribedCount, subscribed, trackIds, tracks, specialType, updateTime
@@ -229,6 +291,26 @@ struct AlbumSummary: Decodable, Hashable, Identifiable {
     let size: Int
     let subType: String?
     let alias: [String]
+
+    init(
+        id: Int,
+        name: String,
+        picUrl: String?,
+        artistName: String,
+        publishTime: Int,
+        size: Int,
+        subType: String?,
+        alias: [String]
+    ) {
+        self.id = id
+        self.name = name
+        self.picUrl = picUrl
+        self.artistName = artistName
+        self.publishTime = publishTime
+        self.size = size
+        self.subType = subType
+        self.alias = alias
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, picUrl, blurPicUrl, cover, picId, artist, artists, publishTime, size, subType, alia, alias
@@ -283,6 +365,28 @@ struct AlbumDetail: Decodable, Hashable {
     let size: Int
     let subType: String?
 
+    init(
+        id: Int,
+        name: String,
+        picUrl: String?,
+        artist: ArtistSummary?,
+        publishTime: Int,
+        description: String?,
+        company: String?,
+        size: Int,
+        subType: String?
+    ) {
+        self.id = id
+        self.name = name
+        self.picUrl = picUrl
+        self.artist = artist
+        self.publishTime = publishTime
+        self.description = description
+        self.company = company
+        self.size = size
+        self.subType = subType
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id, name, picUrl, blurPicUrl, artist, artists, publishTime, description, company, size, subType
     }
@@ -312,6 +416,26 @@ struct ArtistSummary: Decodable, Hashable, Identifiable {
     let briefDesc: String?
     let alias: [String]
     let followed: Bool
+
+    init(
+        id: Int,
+        name: String,
+        picUrl: String?,
+        albumSize: Int,
+        musicSize: Int,
+        briefDesc: String?,
+        alias: [String],
+        followed: Bool
+    ) {
+        self.id = id
+        self.name = name
+        self.picUrl = picUrl
+        self.albumSize = albumSize
+        self.musicSize = musicSize
+        self.briefDesc = briefDesc
+        self.alias = alias
+        self.followed = followed
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, picUrl, img1v1Url, cover, avatar, albumSize, musicSize, briefDesc, alias, followed
@@ -344,6 +468,22 @@ struct ToplistItem: Decodable, Hashable, Identifiable {
     let updateFrequency: String?
     let tracks: [ToplistTrackPreview]
     let playCount: Int
+
+    init(
+        id: Int,
+        name: String,
+        coverImgUrl: String?,
+        updateFrequency: String?,
+        tracks: [ToplistTrackPreview],
+        playCount: Int
+    ) {
+        self.id = id
+        self.name = name
+        self.coverImgUrl = coverImgUrl
+        self.updateFrequency = updateFrequency
+        self.tracks = tracks
+        self.playCount = playCount
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, coverImgUrl, picUrl, updateFrequency, tracks, playCount
@@ -459,6 +599,20 @@ struct CloudSongItem: Decodable, Hashable, Identifiable {
 
     var id: Int { songId }
 
+    init(
+        songId: Int,
+        songName: String?,
+        artist: String?,
+        fileSize: Int,
+        simpleSong: Track?
+    ) {
+        self.songId = songId
+        self.songName = songName
+        self.artist = artist
+        self.fileSize = fileSize
+        self.simpleSong = simpleSong
+    }
+
     private enum CodingKeys: String, CodingKey {
         case songId, songName, artist, fileSize, simpleSong, privateCloud
     }
@@ -489,6 +643,12 @@ struct PlayRecordItem: Decodable, Hashable {
     let playCount: Int
     let score: Int
     let song: Track
+
+    init(playCount: Int, score: Int, song: Track) {
+        self.playCount = playCount
+        self.score = score
+        self.song = song
+    }
 
     private enum CodingKeys: String, CodingKey {
         case playCount, score, song

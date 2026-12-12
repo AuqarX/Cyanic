@@ -45,12 +45,36 @@ final class PlaylistDetailViewModel: ObservableObject {
         guard let detail, tracks.count < detail.trackIds.count else { return }
         isLoadingMore = true
         defer { isLoadingMore = false }
-        let remaining = detail.trackIds.map(\.id).dropFirst(tracks.count)
-        for chunk in stride(from: 0, to: remaining.count, by: 500)
-            .map({ Array(remaining.dropFirst($0).prefix(500)) }) {
+        // `playlistDetail` already resolves every track it can, so the
+        // remaining work is exactly the ids still missing — never assume
+        // the loaded tracks are a prefix of `trackIds` (an unresolvable
+        // id in the middle would shift a positional slice).
+        var loadedOccurrences: [Int: Int] = [:]
+        for track in tracks { loadedOccurrences[track.id, default: 0] += 1 }
+        var missing: [Int] = []
+        for ref in detail.trackIds {
+            if let count = loadedOccurrences[ref.id], count > 0 {
+                loadedOccurrences[ref.id] = count - 1
+            } else {
+                missing.append(ref.id)
+            }
+        }
+        guard !missing.isEmpty else { return }
+        var fetched: [Track] = []
+        for chunk in stride(from: 0, to: missing.count, by: 100)
+            .map({ Array(missing.dropFirst($0).prefix(100)) }) {
             guard let response = try? await NeteaseAPI.songDetails(ids: chunk) else { break }
-            tracks += response.songs
+            fetched += response.songs
             merge(privileges: response.privileges)
+        }
+        guard !fetched.isEmpty else { return }
+        var pool: [Int: [Track]] = [:]
+        for track in tracks + fetched { pool[track.id, default: []].append(track) }
+        tracks = detail.trackIds.compactMap { ref in
+            guard var bucket = pool[ref.id], !bucket.isEmpty else { return nil }
+            let track = bucket.removeFirst()
+            pool[ref.id] = bucket
+            return track
         }
     }
 
@@ -108,6 +132,9 @@ struct PlaylistDetailView: View {
 
     var body: some View {
         GeometryReader { geometry in
+            // 内容层尊重安全区：只有背景（ArtistFusedBackground 内部
+            // ignoresSafeArea）与滚动区帧（detailFullBleedScroll）
+            // 延伸到屏幕边缘，顶栏与内容留在安全区内。
             ZStack(alignment: .top) {
                 ArtistFusedBackground(imageURL: model.detail?.coverImgUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
 
@@ -146,14 +173,16 @@ struct PlaylistDetailView: View {
                     shareAccessibilityLabel: "分享歌单",
                     shareCopiedToast: "歌单信息已复制"
                 )
-                .padding(.top, geometry.safeAreaInsets.top + 6)
+                // 顶栏锚定安全区顶：ZStack 尊重安全区、其顶边即
+                // 状态栏下方，只留 6pt 间距；不再手动叠加
+                // safeAreaInsets（根视图忽略安全区时该值会被清零，
+                // 控件会被顶进状态栏与时间重叠）。
+                .padding(.top, 6)
                 .padding(.horizontal, 16)
                 .frame(width: geometry.size.width)
                 .zIndex(20)
             }
-            .detailFullBleedRoot()
         }
-        .detailFullBleedRoot()
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()

@@ -1,86 +1,46 @@
 import Foundation
 
-/// Typed NetEase Cloud Music API surface, mapped to real weapi/eapi endpoints.
+/// NetEase Cloud Music API surface.
+///
+/// Every request runs through the ported MeloX direct client
+/// (`MeloXNeteaseDirectClient`) with MeloX's endpoints, parameters,
+/// transport choices (weapi/eapi, authenticated or not) and response
+/// models. This enum is only the adapter that maps MeloX models onto
+/// Echo's view models so the UI call surface stays unchanged.
+///
+/// A few endpoints MeloX does not have (VIP membership info, FM trash,
+/// similar artists, the web search-suggest shape, comment posting, the
+/// daily recommended-playlist resource) keep their NetEase routes but run
+/// over the MeloX transport with MeloX's weapi → authenticated-eapi
+/// empty-body fallback.
 enum NeteaseAPI {
-    private static var client: NeteaseClient { .shared }
+    private static var client: MeloXNeteaseDirectClient { .shared }
 
-    private static func weapi<T: Decodable>(
-        _ type: T.Type, _ path: String, _ payload: [String: Any] = [:]
-    ) async throws -> T {
-        let data = try await client.weapi(path, payload)
-        return try client.decoded(T.self, from: data)
-    }
-
-    private static func weapiData(_ path: String, _ payload: [String: Any] = [:]) async throws -> Data {
-        try await client.weapi(path, payload)
-    }
-
-    /// `/v1/user/detail/{uid}` over weapi; when the web transport answers
-    /// with an empty body, the versioned authenticated eapi route returns
-    /// the same profile with level / listen counts on the root.
-    private static func userDetailData(uid: Int) async -> Data? {
-        if let data = try? await client.weapi("/v1/user/detail/\(uid)"),
-           hasFollowCounts(data) {
-            return data
+    /// MeloX's `validate(responseCode:message:)`: business codes outside
+    /// 200..<300 are errors (301 keeps Echo's dedicated login error).
+    static func validate(_ code: Int, message: String? = nil) throws {
+        guard (200..<300).contains(code) else {
+            if code == 301 { throw NeteaseAPIError.needLogin }
+            throw NeteaseAPIError.business(code: code, message: message)
         }
-        if let data = try? await client.eapi("/w/v1/user/detail/\(uid)",
-                                             ["all": "true", "userId": uid],
-                                             authenticated: true) {
-            return data
-        }
-        return try? await client.weapi("/v1/user/detail/\(uid)")
     }
 
-    private static func hasFollowCounts(_ data: Data) -> Bool {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return false
-        }
-        let profile = (root["profile"] as? [String: Any]) ?? root
-        let follows = intValue(profile["follows"]) ?? intValue(profile["followCount"]) ?? intValue(root["follows"]) ?? 0
-        let fans = intValue(profile["followeds"]) ?? intValue(profile["fans"]) ?? intValue(root["followeds"]) ?? 0
-        return follows > 0 || fans > 0
-    }
-
-    private static func eapi<T: Decodable>(
-        _ type: T.Type, _ path: String, _ payload: [String: Any] = [:],
-        authenticated: Bool = false
-    ) async throws -> T {
-        let data = try await client.eapi(path, payload, authenticated: authenticated)
-        return try client.decoded(T.self, from: data)
-    }
-
-    /// Routes whose reference implementation uses weapi, but which answer
+    /// MeloX's compatibility pattern for weapi routes that answer
     /// CFNetwork with an HTTP 200 empty body: keep the original route and
     /// parameters, switching only to the authenticated eapi transport.
-    private static func weapiOrEapi<T: Decodable>(
-        _ type: T.Type, _ path: String, _ payload: [String: Any] = [:]
+    private static func weapiOrAuthenticatedEapi<T: Decodable>(
+        _ type: T.Type, _ path: String, _ data: [String: Any] = [:]
     ) async throws -> T {
         do {
-            return try await weapi(type, path, payload)
+            return try await client.weapi(path, data: data)
         } catch is CancellationError {
             throw CancellationError()
         } catch NeteaseAPIError.emptyResponse {
-            return try await eapi(type, path, payload, authenticated: true)
+            return try await client.eapi(path, data: data, authenticated: true)
         }
     }
 
-    /// The reverse pairing, for routes that are stable over eapi but whose
-    /// reference implementation uses weapi.
-    private static func eapiOrWeapi<T: Decodable>(
-        _ type: T.Type, _ path: String, _ payload: [String: Any] = [:]
-    ) async throws -> T {
-        do {
-            return try await eapi(type, path, payload)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch NeteaseAPIError.emptyResponse {
-            return try await weapi(type, path, payload)
-        }
-    }
-
-    struct CodeOnly: Decodable {
-        let code: Int
-    }
+    // MARK: - Social
 
     enum SocialKind: String, Hashable {
         case follows, fans
@@ -93,26 +53,32 @@ enum NeteaseAPI {
     }
 
     static func userSocial(uid: Int, kind: SocialKind, offset: Int, limit: Int = 30) async throws -> SocialPage {
-        let path = kind == .follows ? "/user/getfollows/\(uid)" : "/user/getfolloweds/\(uid)"
-        var payload: [String: Any] = ["userId": uid, "offset": offset, "limit": limit, "order": true]
-        if kind == .fans {
-            payload["time"] = "0"
-            payload["getcounts"] = "true"
+        switch kind {
+        case .follows:
+            // Mirrors MeloX's follows page (user_follows.js parameters).
+            let path = "/api/user/getfollows/\(uid)"
+            let data: [String: Any] = ["offset": offset, "limit": limit, "order": true]
+            let response: MeloXFollowsResponse = try await weapiOrAuthenticatedEapi(
+                MeloXFollowsResponse.self, path, data
+            )
+            try validate(response.code, message: response.message)
+            let users = response.follow.map(MeloXNeteaseAdapter.userProfile(from:))
+            let more = response.more ?? (users.count == limit)
+            return SocialPage(users: users, hasMore: more && !users.isEmpty)
+        case .fans:
+            let path = "/api/user/getfolloweds/\(uid)"
+            let data: [String: Any] = [
+                "offset": offset, "limit": limit, "order": true,
+                "time": "0", "getcounts": "true",
+            ]
+            let response: MeloXFollowedsResponse = try await weapiOrAuthenticatedEapi(
+                MeloXFollowedsResponse.self, path, data
+            )
+            try validate(response.code, message: response.message)
+            let users = response.followeds.map(MeloXNeteaseAdapter.userProfile(from:))
+            let more = response.more ?? (users.count == limit)
+            return SocialPage(users: users, hasMore: more && !users.isEmpty)
         }
-        let data: Data
-        do {
-            data = try await weapiData(path, payload)
-        } catch NeteaseAPIError.emptyResponse {
-            data = try await client.eapi(path, payload, authenticated: true)
-        }
-        _ = try client.decoded(CodeOnly.self, from: data)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rows = root[kind == .follows ? "follow" : "followeds"] as? [[String: Any]] else {
-            throw NeteaseAPIError.business(code: -1, message: "未获取到社交列表")
-        }
-        let users = try JSONDecoder().decode([UserProfile].self, from: JSONSerialization.data(withJSONObject: rows))
-        let more = (root["more"] as? Bool) ?? (root["hasMore"] as? Bool) ?? (users.count == limit)
-        return SocialPage(users: users, hasMore: more && !users.isEmpty)
     }
 
     struct UserDetail {
@@ -125,39 +91,63 @@ enum NeteaseAPI {
         let eventCount: Int?
     }
 
+    /// MeloX's `userDetail`: weapi `/v1/user/detail/{id}`, falling back to
+    /// the versioned authenticated eapi route on an empty body.
+    private static func meloUserDetail(
+        userID: Int
+    ) async throws -> (profile: MeloXAccountProfile, level: Int, listenSongs: Int) {
+        let response: MeloXAccountDetailResponse
+        do {
+            response = try await client.weapi("/api/v1/user/detail/\(userID)")
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch NeteaseAPIError.emptyResponse {
+            response = try await client.eapi(
+                "/api/w/v1/user/detail/\(userID)",
+                data: ["all": "true", "userId": userID],
+                authenticated: true
+            )
+        }
+        try validate(response.code, message: response.message)
+        guard let profile = response.profile else {
+            throw NeteaseAPIError.business(code: -1, message: "未获取到个人资料")
+        }
+        return (profile, response.level ?? 0, response.listenSongs ?? 0)
+    }
+
     static func userDetail(uid: Int) async throws -> UserDetail {
-        guard let data = await userDetailData(uid: uid) else {
-            throw NeteaseAPIError.business(code: -1, message: "未获取到个人资料")
-        }
-        _ = try client.decoded(CodeOnly.self, from: data)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let fields = root["profile"] as? [String: Any] else {
-            throw NeteaseAPIError.business(code: -1, message: "未获取到个人资料")
-        }
-        let profile = try JSONDecoder().decode(UserProfile.self, from: JSONSerialization.data(withJSONObject: fields))
-        guard profile.userId == uid else {
+        let detail = try await meloUserDetail(userID: uid)
+        guard detail.profile.id == uid else {
             throw NeteaseAPIError.business(code: -1, message: "个人资料与用户不匹配")
         }
         return UserDetail(
-            profile: profile,
-            level: intValue(root["level"]) ?? intValue(fields["level"]),
-            follows: intValue(fields["follows"]) ?? intValue(fields["followCount"]) ?? intValue(root["follows"]),
-            fans: intValue(fields["followeds"]) ?? intValue(fields["fans"]) ?? intValue(root["followeds"]),
-            listenSongs: intValue(root["listenSongs"]) ?? intValue(fields["listenSongs"]),
-            playlistCount: intValue(fields["playlistCount"]),
-            eventCount: intValue(fields["eventCount"])
+            profile: MeloXNeteaseAdapter.userProfile(
+                from: detail.profile,
+                level: detail.level,
+                listenSongs: detail.listenSongs
+            ),
+            level: detail.level,
+            follows: detail.profile.follows,
+            fans: detail.profile.followeds,
+            listenSongs: detail.listenSongs,
+            playlistCount: detail.profile.playlistCount,
+            eventCount: detail.profile.eventCount
         )
     }
 
     // MARK: - Auth
 
-    struct QRKeyResponse: Decodable {
+    private struct QRKeyResponse: Decodable {
         let code: Int
         let unikey: String
     }
 
     static func qrKey() async throws -> String {
-        try await weapi(QRKeyResponse.self, "/login/qrcode/unikey", ["type": 1]).unikey
+        let response: QRKeyResponse = try await client.weapi(
+            "/api/login/qrcode/unikey", data: ["type": 1]
+        )
+        try validate(response.code)
+        return response.unikey
     }
 
     static func qrLoginURL(unikey: String) -> String {
@@ -174,93 +164,95 @@ enum NeteaseAPI {
     /// Codes: 800 expired · 801 waiting · 802 scanned · 803 success.
     /// On 803 the auth cookies arrive via Set-Cookie and are absorbed by the client.
     static func qrCheck(unikey: String) async throws -> QRCheckResponse {
-        let data = try await client.weapi("/login/qrcode/client/login", ["key": unikey, "type": 1])
-        return try JSONDecoder().decode(QRCheckResponse.self, from: data)
+        try await client.weapi(
+            "/api/login/qrcode/client/login",
+            data: ["key": unikey, "type": 1]
+        )
     }
 
     /// Sends an SMS verification code for phone-number login
     /// (upstream: `/api/sms/captcha/sent`).
     static func sendSMSCode(phone: String, countryCode: String = "86") async throws {
-        let data = try await client.weapi("/sms/captcha/sent",
-                                          ["ctcode": countryCode, "cellphone": phone,
-                                           "secrete": "music_middleuser_pclogin"])
-        _ = try client.decoded(CodeOnly.self, from: data)
+        let response: MeloXAPIStatusResponse = try await client.weapi(
+            "/api/sms/captcha/sent",
+            data: [
+                "ctcode": countryCode, "cellphone": phone,
+                "secrete": "music_middleuser_pclogin",
+            ]
+        )
+        try validate(response.code, message: response.message)
     }
 
     /// Phone-number login with an SMS code (upstream: `/api/w/login/cellphone`).
     /// Auth cookies arrive via Set-Cookie.
     static func loginCellphone(phone: String, captcha: String, countryCode: String = "86") async throws {
-        let data = try await client.weapi("/w/login/cellphone",
-                                          ["type": "1", "https": "true",
-                                           "phone": phone, "countrycode": countryCode,
-                                           "captcha": captcha, "remember": "true",
-                                           "secureCaptcha": ""])
-        _ = try client.decoded(CodeOnly.self, from: data)
+        let response: MeloXAPIStatusResponse = try await client.weapi(
+            "/api/w/login/cellphone",
+            data: [
+                "type": "1", "https": "true",
+                "phone": phone, "countrycode": countryCode,
+                "captcha": captcha, "remember": "true",
+                "secureCaptcha": "",
+            ]
+        )
+        try validate(response.code, message: response.message)
         guard client.isLoggedIn else {
             throw NeteaseAPIError.business(code: -1, message: String(localized: "登录失败，请重试"))
         }
     }
 
     static func logout() async {
-        _ = try? await client.weapi("/logout")
+        do {
+            let _: MeloXAPIStatusResponse = try await client.weapi("/api/logout")
+        } catch {
+            // Local sign-out proceeds even when the server call fails.
+        }
         client.clearAuthCookies()
     }
 
     static func refreshLogin() async {
-        _ = try? await client.weapi("/login/token/refresh")
-    }
-
-    struct AccountResponse: Decodable {
-        let code: Int
-        let profile: UserProfile?
+        do {
+            let _: MeloXAPIStatusResponse = try await client.weapi("/api/login/token/refresh")
+        } catch {
+            // Best-effort refresh; the next account call reports real expiry.
+        }
     }
 
     static func userAccount() async throws -> UserProfile? {
-        let profile: UserProfile?
+        // MeloX's accountProfile: versioned authenticated route first, then
+        // the original account route for accounts that answer empty there.
+        let profile: MeloXAccountProfile
         do {
-            profile = try await eapi(AccountResponse.self, "/w/nuser/account/get",
-                                     authenticated: true).profile
+            let response: MeloXAccountResponse = try await client.eapi(
+                "/api/w/nuser/account/get", authenticated: true
+            )
+            guard response.code == 200, let found = response.profile else {
+                throw NeteaseAPIError.needLogin
+            }
+            profile = found
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            // Some accounts return an empty profile on the versioned route;
-            // the original account route still answers for them.
-            profile = try await eapi(AccountResponse.self, "/nuser/account/get",
-                                     authenticated: true).profile
+            let response: MeloXAccountResponse = try await client.eapi(
+                "/api/nuser/account/get", authenticated: true
+            )
+            guard response.code == 200, let found = response.profile else {
+                return nil
+            }
+            profile = found
         }
-        guard let profile else {
-            return nil
-        }
-        // The account endpoint often omits level, follows and listen counts.
-        // `/user/detail` carries them; keep the account profile if it fails.
-        let detail = await userDetailData(uid: profile.userId)
-        return mergeUserDetail(detail, into: profile)
-    }
-
-    /// `/user/detail` puts level and listenSongs on the root, and the follow
-    /// counts sometimes arrive as strings. A strict decode used to drop both.
-    private static func mergeUserDetail(_ data: Data?, into account: UserProfile) -> UserProfile {
-        guard let data,
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        let account = MeloXNeteaseAdapter.userProfile(from: profile)
+        // The account endpoint often omits level, follows and listen counts;
+        // MeloX's userDetail carries them. Keep the account profile if it fails.
+        guard let detail = try? await meloUserDetail(userID: profile.id) else {
             return account
         }
-        let profile = (root["profile"] as? [String: Any]) ?? root
         return account.mergingDetail(
-            level: intValue(root["level"]) ?? intValue(profile["level"]) ?? 0,
-            listenSongs: intValue(root["listenSongs"]) ?? intValue(profile["listenSongs"]) ?? 0,
-            follows: intValue(profile["follows"]) ?? intValue(profile["followCount"]) ?? intValue(root["follows"]) ?? 0,
-            followeds: intValue(profile["followeds"]) ?? intValue(profile["fans"]) ?? intValue(root["followeds"]) ?? 0
+            level: detail.level,
+            listenSongs: detail.listenSongs,
+            follows: detail.profile.follows ?? account.follows,
+            followeds: detail.profile.followeds ?? account.followeds
         )
-    }
-
-    private static func intValue(_ value: Any?) -> Int? {
-        switch value {
-        case let number as Int: return number
-        case let number as Double: return Int(number)
-        case let number as NSNumber: return number.intValue
-        case let text as String: return Int(text)
-        default: return nil
-        }
     }
 
     /// Membership as the NetEase client sees it. `/w/nuser/account/get` often reports
@@ -285,8 +277,10 @@ enum NeteaseAPI {
     }
 
     static func vipInfo() async -> VIPInfo? {
-        guard let response = try? await weapi(VIPInfoResponse.self, "/music-vip-membership/client/vip/info"),
-              let body = response.data else { return nil }
+        let response: VIPInfoResponse? = try? await client.weapi(
+            "/api/music-vip-membership/client/vip/info"
+        )
+        guard let body = response?.data else { return nil }
         let now = Int(Date().timeIntervalSince1970 * 1000)
         func active(_ part: VIPInfoResponse.Part?) -> Bool { (part?.expireTime ?? 0) > now }
         if active(body.redplus) { return VIPInfo(isActive: true, label: "黑胶 SVIP") }
@@ -297,60 +291,96 @@ enum NeteaseAPI {
 
     // MARK: - User library
 
-    struct UserPlaylistsResponse: Decodable {
-        let playlist: [PlaylistSummary]
-        let more: Bool?
+    /// MeloX's `userPlaylistPage`: authenticated eapi `/user/playlist`.
+    private static func userPlaylistPage(
+        uid: Int, limit: Int, offset: Int
+    ) async throws -> MeloXUserPlaylistsResponse {
+        let page: MeloXUserPlaylistsResponse = try await client.eapi(
+            "/api/user/playlist",
+            data: ["uid": uid, "limit": limit, "offset": offset, "includeVideo": true],
+            authenticated: true
+        )
+        try validate(page.code)
+        return page
     }
 
     static func userPlaylists(uid: Int, limit: Int = 2000, offset: Int = 0) async throws -> [PlaylistSummary] {
-        try await eapi(UserPlaylistsResponse.self, "/user/playlist",
-                       ["uid": uid, "limit": limit, "offset": offset, "includeVideo": true],
-                       authenticated: true).playlist
-    }
-
-    struct LikelistResponse: Decodable {
-        let ids: [Int]
+        // MeloX asks for at most 2,000 playlists in one request; paging
+        // this route made later empty responses discard a valid first
+        // page, so the page is fetched as asked (callers may still page
+        // explicitly through `offset`).
+        let page = try await userPlaylistPage(
+            uid: uid, limit: min(max(limit, 1), 2_000), offset: offset
+        )
+        return MeloXNeteaseAdapter.playlistSummaries(from: page.playlist)
     }
 
     static func likedTrackIDs(uid: Int) async throws -> [Int] {
-        try await eapi(LikelistResponse.self, "/song/like/get", ["uid": uid],
-                       authenticated: true).ids
+        // MeloX's likedSongIDs: the liked playlist's ordered track ids first,
+        // the like-list endpoint only as a fallback.
+        do {
+            let page = try await userPlaylistPage(uid: uid, limit: 2_000, offset: 0)
+            if let liked = page.playlist.first(where: { $0.specialType == 5 }) {
+                let detail = try await meloPlaylist(id: liked.id, trackLimit: 0)
+                if !detail.playlist.trackIDs.isEmpty || detail.playlist.trackCount == 0 {
+                    return detail.playlist.trackIDs.map(\.id)
+                }
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Fall through to the like-list endpoint below.
+        }
+        let response: MeloXLikedSongsResponse = try await client.eapi(
+            "/api/song/like/get", data: ["uid": uid], authenticated: true
+        )
+        try validate(response.code)
+        return response.ids
     }
 
     static func likeTrack(id: Int, like: Bool) async throws {
-        let resp = try await eapi(CodeOnly.self, "/radio/like",
-                                  ["alg": "itembased", "trackId": id, "like": like, "time": "3"],
-                                  authenticated: true)
-        guard resp.code == 200 else {
-            throw NeteaseAPIError.business(code: resp.code, message: String(localized: "操作失败，专辑下架或版权锁定"))
-        }
-    }
-
-    struct SublistResponse<Item: Decodable>: Decodable {
-        let data: [Item]
-        let count: Int?
-        let hasMore: Bool?
+        let response: MeloXAPIStatusResponse = try await client.eapi(
+            "/api/radio/like",
+            data: ["alg": "itembased", "trackId": id, "like": like, "time": "3"],
+            authenticated: true
+        )
+        try validate(
+            response.code,
+            message: response.message ?? String(localized: "操作失败，专辑下架或版权锁定")
+        )
     }
 
     static func likedAlbums(limit: Int = 500, offset: Int = 0) async throws -> [AlbumSummary] {
-        try await weapiOrEapi(SublistResponse<AlbumSummary>.self, "/album/sublist",
-                        ["limit": limit, "offset": offset, "total": true]).data
+        let response: MeloXSubscribedAlbumsResponse = try await weapiOrAuthenticatedEapi(
+            MeloXSubscribedAlbumsResponse.self,
+            "/api/album/sublist",
+            ["limit": max(limit, 1), "offset": offset, "total": true]
+        )
+        try validate(response.code, message: response.message)
+        return (response.albums ?? []).map(MeloXNeteaseAdapter.albumSummary(from:))
     }
 
     static func likedArtists(limit: Int = 500, offset: Int = 0) async throws -> [ArtistSummary] {
-        try await weapiOrEapi(SublistResponse<ArtistSummary>.self, "/artist/sublist",
-                        ["limit": limit, "offset": offset, "total": true]).data
-    }
-
-    struct PlayRecordResponse: Decodable {
-        let weekData: [PlayRecordItem]?
-        let allData: [PlayRecordItem]?
+        let response: MeloXSubscribedArtistsResponse = try await weapiOrAuthenticatedEapi(
+            MeloXSubscribedArtistsResponse.self,
+            "/api/artist/sublist",
+            ["limit": max(limit, 1), "offset": offset, "total": true]
+        )
+        try validate(response.code, message: response.message)
+        return response.artists.map(MeloXNeteaseAdapter.artistSummary(from:))
     }
 
     static func playRecords(uid: Int, week: Bool) async throws -> [PlayRecordItem] {
-        let resp = try await weapiOrEapi(PlayRecordResponse.self, "/v1/play/record",
-                                   ["uid": uid, "type": week ? 1 : 0])
-        return (week ? resp.weekData : resp.allData) ?? []
+        let response: MeloXUserPlayRecordsResponse = try await weapiOrAuthenticatedEapi(
+            MeloXUserPlayRecordsResponse.self,
+            "/api/v1/play/record",
+            ["uid": uid, "type": week ? 1 : 0]
+        )
+        try validate(response.code, message: response.message)
+        let records = week ? response.weekData : response.allData
+        return records
+            .filter { $0.song.id > 0 }
+            .map(MeloXNeteaseAdapter.playRecordItem(from:))
     }
 
     struct CloudResponse: Decodable {
@@ -359,6 +389,13 @@ enum NeteaseAPI {
         /// Bytes; served as a number or a numeric string depending on account age.
         let size: Int64?
         let maxSize: Int64?
+
+        init(data: [CloudSongItem]?, hasMore: Bool?, size: Int64?, maxSize: Int64?) {
+            self.data = data
+            self.hasMore = hasMore
+            self.size = size
+            self.maxSize = maxSize
+        }
 
         private enum CodingKeys: String, CodingKey {
             case data, hasMore, size, maxSize
@@ -376,28 +413,42 @@ enum NeteaseAPI {
     }
 
     static func cloudSongs(limit: Int = 1000, offset: Int = 0) async throws -> CloudResponse {
-        try await weapiOrEapi(CloudResponse.self, "/v1/cloud/get", ["limit": limit, "offset": offset])
+        let page: MeloXCloudMusicPage = try await weapiOrAuthenticatedEapi(
+            MeloXCloudMusicPage.self,
+            "/api/v1/cloud/get",
+            ["limit": limit, "offset": offset]
+        )
+        try validate(page.code)
+        return CloudResponse(
+            data: page.data.map(MeloXNeteaseAdapter.cloudSongItem(from:)),
+            hasMore: page.hasMore,
+            size: page.size,
+            maxSize: page.maxSize
+        )
     }
 
     static func cloudDelete(id: Int) async throws {
-        _ = try await weapiOrEapi(CodeOnly.self, "/cloud/del", ["songIds": [id]])
+        let response: MeloXAPIStatusResponse = try await weapiOrAuthenticatedEapi(
+            MeloXAPIStatusResponse.self,
+            "/api/cloud/del",
+            ["songIds": [id]]
+        )
+        try validate(response.code, message: response.message)
     }
 
-    /// `startplay` weblog — writes the song into the 最近播放 (recent-plays)
-    /// list. NetEase needs this *and* the `play` weblog; sending only `play`
-    /// (as before) bumped the listening ranking but never wrote 最近播放 (#33).
+    /// MeloX's playback reporting: both `startplay` and `play` weblogs go
+    /// to the client-log endpoint over authenticated eapi with an OSX
+    /// client cookie. `startplay` writes the song into 最近播放; `play`
+    /// carries the elapsed listening time.
     @discardableResult
     static func scrobbleStart(trackID: Int, sourceID: Int) async -> Bool {
-        await sendWeblog([[
-            "action": "startplay",
-            "json": [
-                "id": String(trackID), "type": "song",
-                "mainsite": "1", "mainsiteWeb": "1",
-                // 这里必须是网易云自己的歌曲 id：以前填三方音源 id 会被
-                // 服务端当成别的平台的播放，最近播放写不进去。
-                "content": "id=\(trackID)",
-            ],
-        ]])
+        await submitPlaybackLog(action: "startplay", fields: [
+            "id": String(trackID),
+            "type": "song",
+            "mainsite": "1",
+            "mainsiteWeb": "1",
+            "content": "id=\(sourceID)",
+        ])
     }
 
     /// Sends a `play` weblog with elapsed listening time. Acceptance does not
@@ -405,48 +456,51 @@ enum NeteaseAPI {
     @discardableResult
     static func scrobbleFinish(trackID: Int, sourceID: Int, seconds: Int) async -> Bool {
         guard seconds > 0 else { return false }
-        return await sendWeblog([[
-            "action": "play",
-            "json": [
-                "download": 0, "end": "playend", "id": String(trackID),
-                "sourceId": String(sourceID), "time": String(seconds),
-                "type": "song", "wifi": 0, "source": "list",
-                "mainsite": "1", "mainsiteWeb": "1",
-                "content": "id=\(sourceID)",
-            ],
-        ]])
+        return await submitPlaybackLog(action: "play", fields: [
+            "download": 0,
+            "end": "playend",
+            "id": String(trackID),
+            "sourceId": String(sourceID),
+            "time": String(seconds),
+            "type": "song",
+            "wifi": 0,
+            "source": "list",
+            "mainsite": "1",
+            "mainsiteWeb": "1",
+            "content": "id=\(sourceID)",
+        ])
     }
 
-    /// Routed via eapi with the desktop-client cookie (`os=osx`) to match the
-    /// reference scrobble implementation.
-    private static func sendWeblog(_ log: [[String: Any]]) async -> Bool {
-        guard let data = try? JSONSerialization.data(withJSONObject: log),
-              let logs = String(data: data, encoding: .utf8) else { return false }
-
+    private static func submitPlaybackLog(
+        action: String,
+        fields: [String: Any]
+    ) async -> Bool {
+        let logs: [[String: Any]] = [["action": action, "json": fields]]
+        guard let logsData = try? JSONSerialization.data(withJSONObject: logs),
+              let logsJSON = String(data: logsData, encoding: .utf8) else { return false }
         do {
-            let response = try await client.eapi("/feedback/weblog", ["logs": logs],
-                                                 authenticated: true,
-                                                 domain: "https://clientlog.music.163.com",
-                                                 cookieOS: "osx")
-            // The transport only validates HTTP status. The weblog endpoint
-            // can still return a business error in a 2xx response, so do not
-            // report a local sync until its JSON code explicitly succeeds.
-            let result = try client.decoded(CodeOnly.self, from: response)
+            let response: MeloXAPIStatusResponse = try await client.eapi(
+                "/api/feedback/weblog",
+                data: ["logs": logsJSON],
+                authenticated: true,
+                domain: "https://clientlog.music.163.com",
+                cookieOS: "osx"
+            )
             await MainActor.run {
                 DiagnosticLogStore.shared.append(
-                    level: result.code == 200 ? .info : .warning,
+                    level: response.code == 200 ? .info : .warning,
                     category: "网易云时长",
-                    message: result.code == 200 ? "播放上报已接收" : "播放上报被网易云拒绝",
-                    detail: "code=\(result.code)\n\(logs)"
+                    message: response.code == 200 ? "播放上报已接收" : "播放上报被网易云拒绝",
+                    detail: "code=\(response.code)\n\(logsJSON)"
                 )
             }
-            return result.code == 200
+            return response.code == 200
         } catch {
             await MainActor.run {
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "网易云时长",
                     message: "听歌时长上报失败",
-                    detail: "\(error.localizedDescription)\n\(logs)"
+                    detail: "\(error.localizedDescription)\n\(logsJSON)"
                 )
             }
             return false
@@ -455,38 +509,35 @@ enum NeteaseAPI {
 
     // MARK: - Playlists
 
-    struct PersonalizedResponse: Decodable {
-        let result: [PlaylistSummary]
-    }
-
     static func personalizedPlaylists(limit: Int = 30) async throws -> [PlaylistSummary] {
-        try await eapi(PersonalizedResponse.self, "/personalized/playlist",
-                        ["limit": limit, "total": true, "n": 1000]).result
-    }
-
-    struct RecommendResourceResponse: Decodable {
-        let recommend: [PlaylistSummary]
+        let response: MeloXPersonalizedResponse = try await client.eapi(
+            "/api/personalized/playlist",
+            data: ["limit": limit, "total": true, "n": 1_000]
+        )
+        return MeloXNeteaseAdapter.playlistSummaries(from: response.result)
     }
 
     /// Logged-in daily recommended playlists.
     static func recommendResource() async throws -> [PlaylistSummary] {
-        try await weapiOrEapi(RecommendResourceResponse.self, "/v1/discovery/recommend/resource").recommend
-    }
-
-    struct RecommendSongsResponse: Decodable {
-        struct Body: Decodable {
-            let dailySongs: [Track]?
-        }
-
-        // New accounts with no listening history get `"data": null`.
-        let data: Body?
+        let response: MeloXRecommendResourceResponse = try await weapiOrAuthenticatedEapi(
+            MeloXRecommendResourceResponse.self,
+            "/api/v1/discovery/recommend/resource"
+        )
+        return MeloXNeteaseAdapter.playlistSummaries(from: response.recommend)
     }
 
     static func dailyRecommendSongs(afresh: Bool = false) async throws -> [Track] {
-        let payload: [String: Any] = afresh ? ["afresh": true] : [:]
-        let resp = try await eapiOrWeapi(RecommendSongsResponse.self,
-                                         "/v3/discovery/recommend/songs", payload)
-        return resp.data?.dailySongs ?? []
+        let path = "/api/v3/discovery/recommend/songs"
+        let data: [String: Any] = afresh ? ["afresh": true] : [:]
+        let response: MeloXDailySongsResponse
+        do {
+            response = try await client.eapi(path, data: data)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch NeteaseAPIError.emptyResponse {
+            response = try await client.weapi(path, data: data)
+        }
+        return MeloXNeteaseAdapter.tracks(from: response.data?.dailySongs ?? [])
     }
 
     struct PlaylistDetailResponse: Decodable {
@@ -499,47 +550,113 @@ enum NeteaseAPI {
         }
     }
 
+    /// MeloX's `playlist(id:trackLimit:)`: eapi `/v6/playlist/detail` with
+    /// `n` capped at 100 embedded tracks, then the ordered `trackIds` are
+    /// completed through `songDetailsCollection` — only the ids the detail
+    /// payload did not already embed are fetched, in batches of 100, and
+    /// the result is re-ordered by `trackIds`. There is no total-count cap:
+    /// `trackLimit: nil` completes the whole playlist.
+    private static func meloPlaylist(
+        id: Int,
+        trackLimit: Int?
+    ) async throws -> (playlist: MeloXPlaylist, privileges: [MeloXTrackPrivilege]) {
+        let embeddedTrackCount = min(max(trackLimit ?? 100, 0), 100)
+        let response: MeloXPlaylistDetailResponse = try await client.eapi(
+            "/api/v6/playlist/detail",
+            data: ["id": id, "n": embeddedTrackCount, "s": 8]
+        )
+        var playlist = response.playlist
+        var privileges = response.privileges ?? []
+        guard !playlist.trackIDs.isEmpty else {
+            if let trackLimit, playlist.tracks.count > trackLimit {
+                playlist.tracks = Array(playlist.tracks.prefix(max(trackLimit, 0)))
+            }
+            return (playlist, privileges)
+        }
+
+        let requestedTrackIDs: [Int]
+        if let trackLimit {
+            requestedTrackIDs = Array(playlist.trackIDs.prefix(max(trackLimit, 0)).map(\.id))
+        } else {
+            requestedTrackIDs = playlist.trackIDs.map(\.id)
+        }
+        let filled = try await meloSongDetailsCollection(
+            ids: requestedTrackIDs,
+            prefetched: playlist.tracks
+        )
+        playlist.tracks = filled.songs
+        privileges.append(contentsOf: filled.privileges)
+        return (playlist, privileges)
+    }
+
+    /// MeloX's `songDetailsCollection`: prefetched songs are reused, only
+    /// missing ids are fetched (batches of 100), order follows `ids`.
+    private static func meloSongDetailsCollection(
+        ids: [Int],
+        prefetched: [MeloXSong] = []
+    ) async throws -> (songs: [MeloXSong], privileges: [MeloXTrackPrivilege]) {
+        guard !ids.isEmpty else { return ([], []) }
+
+        var detailsByID = Dictionary(
+            prefetched.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var privilegesByID: [Int: MeloXTrackPrivilege] = [:]
+        let missingIDs = ids.filter { detailsByID[$0] == nil }
+
+        for start in stride(from: 0, to: missingIDs.count, by: 100) {
+            try Task.checkCancellation()
+            let end = min(start + 100, missingIDs.count)
+            let batch = try await meloSongDetails(
+                ids: Array(missingIDs[start..<end])
+            )
+            for song in batch.songs {
+                detailsByID[song.id] = song
+            }
+            for privilege in batch.privileges ?? [] where privilege.id > 0 {
+                privilegesByID[privilege.id] = privilege
+            }
+        }
+
+        return (
+            ids.compactMap { detailsByID[$0] },
+            ids.compactMap { privilegesByID[$0] }
+        )
+    }
+
+    /// MeloX's `songDetails`: weapi `/v3/song/detail` with the `c` id list,
+    /// switching to the same route over eapi on an empty body.
+    private static func meloSongDetails(ids: [Int]) async throws -> MeloXSongDetailResponse {
+        let songs = ids.map { ["id": $0] }
+        let songsData = try JSONSerialization.data(withJSONObject: songs)
+        guard let songsJSON = String(data: songsData, encoding: .utf8) else {
+            throw NeteaseAPIError.decoding("song detail request encoding")
+        }
+        let path = "/api/v3/song/detail"
+        do {
+            return try await client.weapi(path, data: ["c": songsJSON])
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch NeteaseAPIError.emptyResponse {
+            return try await client.eapi(path, data: ["c": songsJSON])
+        }
+    }
+
     static func playlistDetail(id: Int) async throws -> PlaylistDetailResponse {
-        // The detail route embeds at most ~100 tracks; the full ordered id
-        // list arrives in `trackIds`. Fill the track list from song details
-        // (chunked, order-preserving) so callers always see real songs, not
-        // just ids. Very large playlists keep the embedded prefix and let
-        // the caller page the remainder in progressively.
-        var response = try await eapi(PlaylistDetailResponse.self, "/v6/playlist/detail",
-                                      ["id": id, "n": 100, "s": 8])
-        let trackIDs = response.playlist.trackIds.map(\.id)
-        guard trackIDs.count > response.playlist.tracks.count,
-              trackIDs.count <= 600 else {
-            return response
-        }
-        let filled = try await songDetails(ids: trackIDs)
-        if !filled.songs.isEmpty {
-            response.playlist.tracks = filled.songs
-        }
-        if let privileges = filled.privileges, !privileges.isEmpty {
-            var merged = response.privileges ?? []
-            let known = Set(merged.map(\.id))
-            merged.append(contentsOf: privileges.filter { !known.contains($0.id) })
-            response = PlaylistDetailResponse(playlist: response.playlist, privileges: merged)
-        }
-        return response
+        let result = try await meloPlaylist(id: id, trackLimit: nil)
+        return PlaylistDetailResponse(
+            playlist: MeloXNeteaseAdapter.playlistDetail(from: result.playlist),
+            privileges: MeloXNeteaseAdapter.trackPrivileges(from: result.privileges)
+        )
     }
 
     /// A few songs from a chart, enough for rotating cover art. Avoids the full
     /// playlist payload used by playback.
     static func playlistPreview(id: Int, limit: Int = 8) async throws -> [Track] {
-        let detail = try await eapi(PlaylistDetailResponse.self, "/v6/playlist/detail",
-                                    ["id": id, "n": min(max(limit, 0), 100), "s": 8])
-        var tracks = Array(detail.playlist.tracks.prefix(limit))
-        if tracks.count < limit {
-            let have = Set(tracks.map(\.id))
-            let missing = detail.playlist.trackIds.map(\.id).filter { !have.contains($0) }
-            if !missing.isEmpty {
-                let extra = (try? await songDetails(ids: Array(missing.prefix(limit - tracks.count))))?.songs ?? []
-                tracks.append(contentsOf: extra)
-            }
-        }
-        return Array(tracks.prefix(limit))
+        let result = try await meloPlaylist(id: id, trackLimit: limit)
+        return Array(
+            MeloXNeteaseAdapter.tracks(from: result.playlist.tracks).prefix(limit)
+        )
     }
 
     struct PlaylistBrief: Decodable {
@@ -555,7 +672,12 @@ enum NeteaseAPI {
     /// Lightweight name + cover fetch (used for the personalized radar playlists,
     /// whose title/artwork are generated per account).
     static func playlistBrief(id: Int) async throws -> PlaylistBrief.Body {
-        try await eapi(PlaylistBrief.self, "/v6/playlist/detail", ["id": id, "n": 1, "s": 8]).playlist
+        let result = try await meloPlaylist(id: id, trackLimit: 0)
+        return PlaylistBrief.Body(
+            id: result.playlist.id,
+            name: result.playlist.name,
+            coverImgUrl: result.playlist.coverURLString
+        )
     }
 
     struct SongDetailResponse: Decodable {
@@ -565,32 +687,11 @@ enum NeteaseAPI {
 
     static func songDetails(ids: [Int]) async throws -> SongDetailResponse {
         guard !ids.isEmpty else { return SongDetailResponse(songs: [], privileges: []) }
-        var songsByID: [Int: Track] = [:]
-        var privilegesByID: [Int: TrackPrivilege] = [:]
-        // The detail route is reliable in batches of 100; larger single
-        // requests are what made big playlists come back empty.
-        for start in stride(from: 0, to: ids.count, by: 100) {
-            try Task.checkCancellation()
-            let chunk = Array(ids[start..<min(start + 100, ids.count)])
-            let chunkResponse = try await songDetailsChunk(ids: chunk)
-            for song in chunkResponse.songs { songsByID[song.id] = song }
-            for privilege in chunkResponse.privileges ?? [] {
-                privilegesByID[privilege.id] = privilege
-            }
-        }
+        let filled = try await meloSongDetailsCollection(ids: ids)
         return SongDetailResponse(
-            songs: ids.compactMap { songsByID[$0] },
-            privileges: ids.compactMap { privilegesByID[$0] }
+            songs: MeloXNeteaseAdapter.tracks(from: filled.songs),
+            privileges: MeloXNeteaseAdapter.trackPrivileges(from: filled.privileges)
         )
-    }
-
-    private static func songDetailsChunk(ids: [Int]) async throws -> SongDetailResponse {
-        let objects = ids.map { ["id": $0] }
-        let data = try JSONSerialization.data(withJSONObject: objects)
-        guard let c = String(data: data, encoding: .utf8) else {
-            throw NeteaseAPIError.decoding("song detail request encoding")
-        }
-        return try await weapiOrEapi(SongDetailResponse.self, "/v3/song/detail", ["c": c])
     }
 
     struct TopPlaylistResponse: Decodable {
@@ -601,8 +702,18 @@ enum NeteaseAPI {
 
     static func topPlaylists(category: String, order: String = "hot",
                              limit: Int = 50, offset: Int = 0) async throws -> TopPlaylistResponse {
-        try await eapi(TopPlaylistResponse.self, "/playlist/list",
-                        ["cat": category, "order": order, "limit": limit, "offset": offset, "total": true])
+        let response: MeloXTopPlaylistsResponse = try await client.eapi(
+            "/api/playlist/list",
+            data: [
+                "cat": category, "order": order,
+                "offset": offset, "limit": limit, "total": true,
+            ]
+        )
+        return TopPlaylistResponse(
+            playlists: MeloXNeteaseAdapter.playlistSummaries(from: response.playlists),
+            total: response.total,
+            more: response.more
+        )
     }
 
     struct HighQualityResponse: Decodable {
@@ -613,150 +724,223 @@ enum NeteaseAPI {
 
     static func highQualityPlaylists(category: String = "全部", limit: Int = 50,
                                      before: Int = 0) async throws -> HighQualityResponse {
-        try await eapi(HighQualityResponse.self, "/playlist/highquality/list",
-                        ["cat": category, "limit": limit, "lasttime": before, "total": true])
-    }
-
-    struct ToplistResponse: Decodable {
-        let list: [ToplistItem]
+        let response: MeloXTopPlaylistsResponse = try await client.eapi(
+            "/api/playlist/highquality/list",
+            data: ["cat": category, "limit": limit, "lasttime": before, "total": true]
+        )
+        return HighQualityResponse(
+            playlists: MeloXNeteaseAdapter.playlistSummaries(from: response.playlists),
+            lasttime: response.lasttime,
+            more: response.more
+        )
     }
 
     static func toplists() async throws -> [ToplistItem] {
-        try await eapi(ToplistResponse.self, "/toplist").list
-    }
-
-    struct PlaylistCreateResponse: Decodable {
-        struct Created: Decodable {
-            let id: Int
-        }
-
-        let code: Int
-        let id: Int?
-        let playlist: Created?
+        let response: MeloXToplistsResponse = try await client.eapi("/api/toplist")
+        return response.list.map(MeloXNeteaseAdapter.toplistItem(from:))
     }
 
     @discardableResult
     static func createPlaylist(name: String, isPrivate: Bool) async throws -> Int? {
-        let response = try await weapi(PlaylistCreateResponse.self, "/playlist/create",
-                                       ["name": name, "privacy": isPrivate ? "10" : "0", "type": "NORMAL"])
+        let response: MeloXPlaylistCreationResponse = try await client.weapi(
+            "/api/playlist/create",
+            data: ["name": name, "privacy": isPrivate ? "10" : "0", "type": "NORMAL"]
+        )
+        try validate(response.code, message: response.message)
         return response.playlist?.id ?? response.id
     }
 
     static func deletePlaylist(id: Int) async throws {
-        _ = try await weapi(CodeOnly.self, "/playlist/remove", ["ids": "[\(id)]"])
+        let response: MeloXAPIStatusResponse = try await client.weapi(
+            "/api/playlist/remove", data: ["ids": "[\(id)]"]
+        )
+        try validate(response.code, message: response.message)
     }
 
     static func subscribePlaylist(id: Int, subscribe: Bool) async throws {
-        _ = try await weapi(CodeOnly.self, "/playlist/\(subscribe ? "subscribe" : "unsubscribe")", ["id": id])
-    }
-
-    struct ManipulateResponse: Decodable {
-        let code: Int?
+        let path = subscribe ? "/api/playlist/subscribe" : "/api/playlist/unsubscribe"
+        let response: MeloXAPIStatusResponse = try await client.weapi(
+            path, data: ["id": id], retryEmptyResponse: false
+        )
+        try validate(response.code, message: response.message)
     }
 
     static func playlistTracks(op: String, playlistID: Int, trackIDs: [Int]) async throws {
-        func idsJSON(_ ids: [Int]) -> String {
-            "[" + ids.map { "\"\($0)\"" }.joined(separator: ",") + "]"
-        }
-        func manipulate(_ ids: [Int]) async throws -> [String: Any]? {
-            let data = try await client.eapi("/v1/playlist/manipulate/tracks",
-                                             ["op": op, "pid": playlistID,
-                                              "trackIds": idsJSON(ids), "imme": "true"],
-                                             authenticated: true)
-            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        }
-        guard let obj = try await manipulate(trackIDs) else {
-            throw NeteaseAPIError.business(code: -1, message: nil)
-        }
-        if let code = obj["code"] as? Int, code != 200 {
-            // 512: already-in-playlist quirk — retry with doubled ids like the reference impl
-            if code == 512, op == "add" {
-                _ = try await manipulate(trackIDs + trackIDs)
-                return
-            }
-            throw NeteaseAPIError.business(code: code, message: obj["message"] as? String)
+        // MeloX manipulates one track per request; run the batch in order.
+        for trackID in trackIDs {
+            try Task.checkCancellation()
+            try await manipulatePlaylistTrack(
+                id: trackID, playlistID: playlistID, operation: op
+            )
         }
     }
 
-    struct IntelligenceResponse: Decodable {
-        struct Item: Decodable {
-            let songInfo: Track?
-            let id: Int?
+    /// MeloX's `manipulatePlaylistTrack`: authenticated eapi
+    /// `/v1/playlist/manipulate/tracks`, retrying with the id doubled on
+    /// the 512 already-in-playlist response.
+    private static func manipulatePlaylistTrack(
+        id: Int, playlistID: Int, operation: String
+    ) async throws {
+        let path = "/api/v1/playlist/manipulate/tracks"
+        let trackID = String(id)
+        var response: MeloXAPIStatusResponse = try await client.eapi(
+            path,
+            data: ["op": operation, "pid": playlistID, "trackIds": "[\"\(trackID)\"]", "imme": "true"],
+            authenticated: true
+        )
+        if response.code == 512 {
+            response = try await client.eapi(
+                path,
+                data: ["op": operation, "pid": playlistID, "trackIds": "[\"\(trackID)\",\"\(trackID)\"]", "imme": "true"],
+                authenticated: true
+            )
         }
-
-        let data: [Item]?
+        try validate(response.code, message: response.message)
     }
 
     /// 心动模式 — generates a heartbeat-mode queue from a seed song in a playlist.
     static func intelligenceList(songID: Int, playlistID: Int) async throws -> [Track] {
-        let resp = try await eapi(IntelligenceResponse.self, "/playmode/intelligence/list",
-                                  ["songId": songID, "type": "fromPlayOne",
-                                   "playlistId": playlistID, "startMusicId": songID, "count": 1],
-                                  authenticated: true)
-        let items = resp.data ?? []
-        let ids = items.compactMap { $0.id ?? $0.songInfo?.id }.filter { $0 > 0 }
-        if !ids.isEmpty, let details = try? await songDetails(ids: ids), !details.songs.isEmpty {
-            return details.songs
+        let response: MeloXIntelligenceModeResponse = try await client.eapi(
+            "/api/playmode/intelligence/list",
+            data: [
+                "songId": songID, "type": "fromPlayOne",
+                "playlistId": playlistID, "startMusicId": songID, "count": 1,
+            ],
+            authenticated: true
+        )
+        try validate(response.code, message: response.message)
+        let songIDs = response.data.map(\.id).filter { $0 > 0 }
+        guard !songIDs.isEmpty else {
+            throw NeteaseAPIError.business(
+                code: -1,
+                message: String(localized: "心动模式暂无可用歌曲")
+            )
         }
-        return items.compactMap(\.songInfo)
+        let filled = try await meloSongDetailsCollection(ids: songIDs)
+        guard !filled.songs.isEmpty else {
+            throw NeteaseAPIError.business(
+                code: -1,
+                message: String(localized: "心动模式暂无可用歌曲")
+            )
+        }
+        return MeloXNeteaseAdapter.tracks(from: filled.songs)
     }
 
-    // MARK: - Tracks
+    // MARK: - Playback source (MeloX playbackSource)
 
-    /// The desktop target still has its historical native player. iOS is
-    /// allowed to use the same endpoint only when the user explicitly signs
-    /// in and selects automatic or official account playback.
-    struct SongURLResponse: Decodable {
-        let data: [SongURLData]
+    /// Echo's tier → MeloX's `MusicQuality`. Dolby has no MeloX tier; it is
+    /// handled as a lone extra candidate in `meloCandidateLevels`.
+    static func meloQuality(for quality: AudioQuality) -> MeloXMusicQuality? {
+        switch quality {
+        case .master: return .ultraClearMaster
+        case .atmos: return .highDefinitionSurround
+        case .surround: return .immersiveSurround
+        case .hires: return .hiResolution
+        case .lossless: return .lossless
+        case .exhigh, .higher: return .high
+        case .standard: return .standard
+        case .dolby: return nil
+        }
     }
 
-    static func songURL(ids: [Int], level: String) async throws -> [SongURLData] {
-        let idString = "[" + ids.map(String.init).joined(separator: ",") + "]"
-        var payload: [String: Any] = ["ids": idString, "level": level, "encodeType": "flac"]
-        if level == "sky" { payload["immerseType"] = "c51" }
-        let first = try await eapi(SongURLResponse.self, "/song/enhance/player/url/v1", payload).data
-        // Dolby Atmos is not always served as FLAC: when the plain request does not come back as the dolby
-        // level, ask again for the MP4 container it is delivered in.
-        if level == "dolby", first.first?.level?.lowercased() != "dolby" || first.first?.url == nil {
-            payload["encodeType"] = "mp4"
-            if let retry = try? await eapi(SongURLResponse.self, "/song/enhance/player/url/v1", payload).data,
-               retry.first?.level?.lowercased() == "dolby", retry.first?.url != nil {
-                return retry
+    /// MeloX's `playbackCandidates`: the tier's fallback chain with tiers
+    /// the song's resource table (`l/m/h/sq/hr/je/sk/jm`) rules out removed,
+    /// so a request is never spent on a tier the song does not have.
+    private static func meloCandidateLevels(
+        for quality: AudioQuality,
+        availability: TrackAudioAvailability
+    ) -> [String] {
+        if quality == .dolby {
+            return ["dolby", "lossless", "exhigh", "standard"].filter {
+                availability.supports(neteaseLevel: $0) != false
             }
         }
-        return first
+        guard let melo = meloQuality(for: quality) else { return ["standard"] }
+        return melo.playbackFallbacks.map(\.apiLevel).filter {
+            availability.supports(neteaseLevel: $0) != false
+        }
     }
 
-    /// Official account playback source, following the reference player's
-    /// candidate chain: try the requested tier first, then fall back through
-    /// lower tiers, skipping tiers the song's own resource table says it
-    /// does not have. A tier only counts when it returns a complete
-    /// (non-trial) URL. When signed out and every tier fails, the official
-    /// outer link is the last resort for freely playable songs.
+    /// MeloX's `requestPlaybackSource` request shape: eapi
+    /// `/song/enhance/player/url/v1` with `ids` / `level` / `encodeType`
+    /// (plus `immerseType` for the sky tier), over the unauthenticated iOS
+    /// eapi header profile with the login cookie injected by the client.
+    static func songURL(ids: [Int], level: String) async throws -> [SongURLData] {
+        var data: [String: Any] = [
+            "ids": "[" + ids.map(String.init).joined(separator: ",") + "]",
+            "level": level,
+            "encodeType": "flac",
+        ]
+        if level == "sky" { data["immerseType"] = "c51" }
+        let response: MeloXSongURLResponse = try await client.eapi(
+            "/api/song/enhance/player/url/v1", data: data
+        )
+        return response.data.map(MeloXNeteaseAdapter.songURLData(from:))
+    }
+
+    /// MeloX's `securePlaybackURL`: upgrade the stream URL to HTTPS.
+    private static func securePlaybackURL(from source: String) -> URL? {
+        guard var components = URLComponents(string: source) else { return nil }
+        if components.scheme?.lowercased() == "http" {
+            components.scheme = "https"
+        }
+        guard let scheme = components.scheme?.lowercased(),
+              ["http", "https"].contains(scheme) else { return nil }
+        return components.url
+    }
+
+    /// One candidate tier of MeloX's playback chain. A tier only counts
+    /// when it returns a complete URL: a `freeTrialInfo` preview marker
+    /// means the account has no official source at this tier.
+    private static func requestPlaybackSource(
+        id: Int, level: String
+    ) async throws -> SongURLData? {
+        let data = try await songURL(ids: [id], level: level)
+            .first(where: { $0.id == id })
+        guard let data, data.freeTrialInfo == nil,
+              let raw = data.url, let url = securePlaybackURL(from: raw) else {
+            return nil
+        }
+        return SongURLData(
+            id: data.id, url: url.absoluteString, br: data.br, size: data.size,
+            type: data.type, level: data.level, fee: data.fee,
+            freeTrialInfo: nil, time: data.time, payed: data.payed
+        )
+    }
+
+    /// Official account playback source, following MeloX's candidate
+    /// chain: try the requested tier first, then fall back through lower
+    /// tiers, skipping tiers the song's own resource table says it does
+    /// not have. When signed out and every tier fails, the official outer
+    /// link is the last resort for freely playable songs.
     static func officialPlaybackURL(
         for track: Track, quality: AudioQuality
     ) async throws -> SongURLData? {
-        let candidates = quality.neteaseFallbacks.filter {
-            track.audioAvailability.supports(neteaseLevel: $0.neteaseLevel) != false
-        }
-        var lastError: Error?
-        for candidate in candidates {
-            do {
-                let data = try await songURL(ids: [track.id], level: candidate.neteaseLevel)
-                    .first(where: { $0.id == track.id })
-                if let data, data.freeTrialInfo == nil,
-                   let raw = data.url, !raw.isEmpty {
+        do {
+            for level in meloCandidateLevels(
+                for: quality, availability: track.audioAvailability
+            ) {
+                // MeloX continues only on "no playable source" (a nil
+                // here); transport or business errors abort the chain.
+                if let data = try await requestPlaybackSource(id: track.id, level: level) {
                     return data
                 }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                lastError = error
             }
-        }
-        if !client.isLoggedIn {
-            // Freely playable songs still resolve through the official
-            // outer link without an account session.
+            // Every candidate tier came back without a playable source.
+            guard !client.isLoggedIn else { return nil }
+            return SongURLData(
+                id: track.id,
+                url: "https://music.163.com/song/media/outer/url?id=\(track.id)",
+                br: 0, size: 0, type: "mp3", level: "standard",
+                fee: track.fee, freeTrialInfo: nil, time: track.durationMS
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Signed out, freely playable songs still resolve through the
+            // official outer link; signed in, the failure surfaces so the
+            // caller can fall back to third-party sources.
+            guard !client.isLoggedIn else { throw error }
             return SongURLData(
                 id: track.id,
                 url: "https://music.163.com/song/media/outer/url?id=\(track.id)",
@@ -764,8 +948,52 @@ enum NeteaseAPI {
                 fee: track.fee, freeTrialInfo: nil, time: track.durationMS
             )
         }
-        if let lastError { throw lastError }
-        return nil
+    }
+
+    /// MeloX's `requestDownloadSource`: the dedicated download route
+    /// `/song/enhance/download/url/v1`, with the same trial rejection.
+    private static func requestDownloadSource(
+        id: Int, level: String
+    ) async throws -> SongURLData? {
+        var data: [String: Any] = ["id": id, "level": level]
+        if level == "sky" { data["immerseType"] = "c51" }
+        let response: MeloXSongDownloadURLResponse = try await client.eapi(
+            "/api/song/enhance/download/url/v1", data: data
+        )
+        guard let source = response.data, source.id == id,
+              source.freeTrialInfo == nil,
+              let raw = source.url, let url = securePlaybackURL(from: raw) else {
+            return nil
+        }
+        let mapped = MeloXNeteaseAdapter.songURLData(from: source)
+        return SongURLData(
+            id: mapped.id, url: url.absoluteString, br: mapped.br, size: mapped.size,
+            type: mapped.type, level: mapped.level, fee: mapped.fee,
+            freeTrialInfo: nil, time: mapped.time, payed: mapped.payed
+        )
+    }
+
+    /// MeloX's `downloadSource`: the download-route candidate chain,
+    /// falling back to the playback chain when the download route cannot
+    /// serve the song.
+    static func officialDownloadURL(
+        for track: Track, quality: AudioQuality
+    ) async throws -> SongURLData? {
+        do {
+            for level in meloCandidateLevels(
+                for: quality, availability: track.audioAvailability
+            ) {
+                if let data = try await requestDownloadSource(id: track.id, level: level) {
+                    return data
+                }
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // The download route can require account privileges; MeloX
+            // falls back to the playback chain on any failure.
+        }
+        return try await officialPlaybackURL(for: track, quality: quality)
     }
 
     /// Quality availability is advisory UI data. Keep a slow or unavailable
@@ -782,9 +1010,9 @@ enum NeteaseAPI {
         }
     }
 
-    /// Probes the authenticated account endpoint and returns only quality
-    /// tiers for which this song actually has a non-preview URL. The player
-    /// uses this instead of advertising every quality label in the UI.
+    /// Probes the account endpoint (MeloX request shape) and returns only
+    /// quality tiers for which this song actually has a non-preview URL.
+    /// The player uses this instead of advertising every quality label.
     static func officialQualityNames(for id: Int, duration: TimeInterval? = nil,
                                      allowPremium: Bool = false,
                                      availability: TrackAudioAvailability = .unknown) async -> [String] {
@@ -880,28 +1108,37 @@ enum NeteaseAPI {
         return nil
     }
 
+    // MARK: - Lyrics and comments
+
+    /// MeloX's `neteaseLyrics`: `/song/lyric/v1` (verbatim `yrc` included),
+    /// falling back to the line-synced route when the newer one fails.
     static func lyric(id: Int) async throws -> LyricResponse {
-        // `/song/lyric/v1` also returns verbatim (word-by-word) `yrc`.
         do {
-            let verbatim = try await eapi(LyricResponse.self, "/song/lyric/v1",
-                ["id": id, "cp": false, "tv": 0, "lv": 0, "rv": 0, "kv": 0,
-                 "yv": 0, "ytv": 0, "yrv": 0])
-            if (verbatim.yrc?.lyric?.isEmpty == false) || (verbatim.lrc?.lyric?.isEmpty == false) {
-                return verbatim
-            }
-            throw NeteaseAPIError.business(code: -1, message: nil)
+            let response: MeloXLyricResponse = try await client.eapi(
+                "/api/song/lyric/v1",
+                data: [
+                    "id": id, "cp": false, "tv": 0, "lv": 0, "rv": 0, "kv": 0,
+                    "yv": 0, "ytv": 0, "yrv": 0,
+                ]
+            )
+            return MeloXNeteaseAdapter.lyricResponse(from: response)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            // Keep line-synced lyrics available when the newer YRC route is
-            // temporarily unavailable for a region or catalog item.
-            return try await eapi(LyricResponse.self, "/song/lyric",
-                                  ["id": id, "tv": -1, "lv": -1, "rv": -1, "kv": -1, "_nmclfl": 1])
+            let response: MeloXLyricResponse = try await client.eapi(
+                "/api/song/lyric",
+                data: ["id": id, "tv": -1, "lv": -1, "rv": -1, "kv": -1, "_nmclfl": 1]
+            )
+            return MeloXNeteaseAdapter.lyricResponse(from: response)
         }
     }
 
     struct CommentUser: Decodable {
         let nickname: String?
+
+        init(nickname: String?) {
+            self.nickname = nickname
+        }
 
         private enum CodingKeys: String, CodingKey {
             case nickname, name
@@ -920,6 +1157,14 @@ enum NeteaseAPI {
         let likedCount: Int
         let user: CommentUser?
         let time: Int64?
+
+        init(id: Int, content: String, likedCount: Int, user: CommentUser?, time: Int64?) {
+            self.id = id
+            self.content = content
+            self.likedCount = likedCount
+            self.user = user
+            self.time = time
+        }
 
         private enum CodingKeys: String, CodingKey {
             case id, commentId, content, likedCount, user, time, timestamp, timeStr
@@ -971,6 +1216,18 @@ enum NeteaseAPI {
         let hotComments: [CommentItem]
         let topComments: [CommentItem]
         let total: Int?
+
+        init(
+            comments: [CommentItem],
+            hotComments: [CommentItem],
+            topComments: [CommentItem],
+            total: Int?
+        ) {
+            self.comments = comments
+            self.hotComments = hotComments
+            self.topComments = topComments
+            self.total = total
+        }
 
         private struct CommentData: Decodable {
             let comments: [CommentItem]?
@@ -1032,14 +1289,27 @@ enum NeteaseAPI {
         case latest = 2
     }
 
+    /// MeloX's `songComments`: weapi `/v1/resource/comments/R_SO_4_{id}`
+    /// with `rid` / `limit` / `offset` / `beforeTime`, switching to the
+    /// same route over eapi on an empty body. `orderType` carries Echo's
+    /// hot/latest switch, which MeloX's single-mode UI does not need.
     static func comments(for songID: Int, limit: Int = 50, offset: Int = 0,
                          order: CommentOrder = .hot) async throws -> CommentResponse {
-        let threadID = "R_SO_4_\(songID)"
-        let payload: [String: Any] = ["rid": songID, "threadId": threadID,
-                                      "limit": limit, "offset": offset,
-                                      "beforeTime": 0, "orderType": order.rawValue]
-        return try await weapiOrEapi(CommentResponse.self,
-                                     "/v1/resource/comments/\(threadID)", payload)
+        let path = "/api/v1/resource/comments/R_SO_4_\(songID)"
+        let data: [String: Any] = [
+            "rid": songID, "limit": limit, "offset": offset,
+            "beforeTime": 0, "orderType": order.rawValue,
+        ]
+        let response: MeloXSongCommentsResponse
+        do {
+            response = try await client.weapi(path, data: data)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch NeteaseAPIError.emptyResponse {
+            response = try await client.eapi(path, data: data)
+        }
+        try validate(response.code)
+        return MeloXNeteaseAdapter.commentResponse(from: response)
     }
 
     /// Publishes a top-level comment to a NetEase song thread.
@@ -1054,19 +1324,19 @@ enum NeteaseAPI {
         // The client-style route first (`threadId` + `content`), then the two older ones.
         // (path, payload, mobile-client eapi?) — the client-style eapi route goes first.
         let routes: [(String, [String: Any], Bool)] = [
-            ("/resource/comments/add", ["threadId": threadID, "content": trimmed], true),
-            ("/resource/comments/add", ["threadId": threadID, "content": trimmed], false),
-            ("/comment/add", ["type": 0, "id": songID, "threadId": threadID, "content": trimmed,
-                              "commentId": 0, "at": "", "atUserIds": ""], false),
-            ("/v1/resource/comments/add", ["threadId": threadID, "content": trimmed], false)
+            ("/api/resource/comments/add", ["threadId": threadID, "content": trimmed], true),
+            ("/api/resource/comments/add", ["threadId": threadID, "content": trimmed], false),
+            ("/api/comment/add", ["type": 0, "id": songID, "threadId": threadID, "content": trimmed,
+                                  "commentId": 0, "at": "", "atUserIds": ""], false),
+            ("/api/v1/resource/comments/add", ["threadId": threadID, "content": trimmed], false)
         ]
         var lastError: Error?
         var deviceRejections = 0
         for (path, payload, viaEAPI) in routes {
             do {
-                let response = viaEAPI
-                    ? try await eapi(CodeOnly.self, path, payload)
-                    : try await weapi(CodeOnly.self, path, payload)
+                let response: MeloXAPIStatusResponse = viaEAPI
+                    ? try await client.eapi(path, data: payload)
+                    : try await client.weapi(path, data: payload)
                 if response.code == 200 { return }
                 let message = "code=\(response.code)"
                 Task { @MainActor in
@@ -1107,42 +1377,49 @@ enum NeteaseAPI {
             || message.contains("安全验证")
     }
 
-    struct FMResponse: Decodable {
-        let data: [Track]?
-    }
-
     static func personalFM() async throws -> [Track] {
-        try await eapi(FMResponse.self, "/v1/radio/get",
-                       ["mode": "EXPLORE", "limit": 30], authenticated: true).data ?? []
+        let response: MeloXPersonalFMResponse = try await client.eapi(
+            "/api/v1/radio/get",
+            data: ["mode": "EXPLORE", "limit": 30],
+            authenticated: true
+        )
+        try validate(response.code, message: response.message)
+        return MeloXNeteaseAdapter.tracks(from: response.data.filter { $0.id > 0 })
     }
 
     static func fmTrash(id: Int) async throws {
-        _ = try await weapiOrEapi(CodeOnly.self, "/radio/trash/add?alg=RT&songId=\(id)&time=25",
-                            ["songId": id])
-    }
-
-    struct SimiSongResponse: Decodable {
-        let songs: [Track]
+        let response: MeloXAPIStatusResponse = try await weapiOrAuthenticatedEapi(
+            MeloXAPIStatusResponse.self,
+            "/api/radio/trash/add?alg=RT&songId=\(id)&time=25",
+            ["songId": id]
+        )
+        try validate(response.code, message: response.message)
     }
 
     static func similarSongs(id: Int, limit: Int = 30) async throws -> [Track] {
-        try await weapiOrEapi(SimiSongResponse.self, "/v1/discovery/simiSong",
-                        ["songid": id, "limit": limit, "offset": 0]).songs
+        let response: MeloXSimilarSongsResponse = try await client.weapi(
+            "/api/v1/discovery/simiSong",
+            data: ["songid": id, "limit": limit, "offset": 0]
+        )
+        return MeloXNeteaseAdapter.tracks(from: response.songs)
     }
 
     // MARK: - Albums
 
     static func album(id: Int) async throws -> AlbumDetailResponse {
-        try await eapi(AlbumDetailResponse.self, "/v1/album/\(id)")
-    }
-
-    struct NewAlbumsResponse: Decodable {
-        let albums: [AlbumSummary]
+        let response: MeloXAlbumDetailResponse = try await client.eapi("/api/v1/album/\(id)")
+        return AlbumDetailResponse(
+            album: MeloXNeteaseAdapter.albumDetail(from: response.album),
+            songs: MeloXNeteaseAdapter.tracks(from: response.songs)
+        )
     }
 
     static func newAlbums(area: String = "ALL", limit: Int = 30, offset: Int = 0) async throws -> [AlbumSummary] {
-        try await eapi(NewAlbumsResponse.self, "/album/new",
-                        ["area": area, "limit": limit, "offset": offset, "total": true]).albums
+        let response: MeloXNewAlbumsResponse = try await client.eapi(
+            "/api/album/new",
+            data: ["area": area, "limit": limit, "offset": offset, "total": true]
+        )
+        return response.albums.map(MeloXNeteaseAdapter.albumSummary(from:))
     }
 
     struct AlbumDynamicResponse: Decodable {
@@ -1151,11 +1428,19 @@ enum NeteaseAPI {
     }
 
     static func albumDynamic(id: Int) async throws -> AlbumDynamicResponse {
-        try await weapiOrEapi(AlbumDynamicResponse.self, "/album/detail/dynamic", ["id": id])
+        let response: MeloXAlbumDynamicResponse = try await client.weapi(
+            "/api/album/detail/dynamic", data: ["id": id]
+        )
+        try validate(response.code)
+        return AlbumDynamicResponse(isSub: response.isSub, subCount: response.subCount)
     }
 
     static func subscribeAlbum(id: Int, subscribe: Bool) async throws {
-        _ = try await weapiOrEapi(CodeOnly.self, "/album/\(subscribe ? "sub" : "unsub")", ["id": id])
+        let path = subscribe ? "/api/album/sub" : "/api/album/unsub"
+        let response: MeloXAPIStatusResponse = try await client.weapi(
+            path, data: ["id": id]
+        )
+        try validate(response.code, message: response.message)
     }
 
     // MARK: - Artists
@@ -1166,7 +1451,11 @@ enum NeteaseAPI {
     }
 
     static func artist(id: Int) async throws -> ArtistResponse {
-        try await eapi(ArtistResponse.self, "/v1/artist/\(id)")
+        let response: MeloXArtistDetailResponse = try await client.eapi("/api/v1/artist/\(id)")
+        return ArtistResponse(
+            artist: MeloXNeteaseAdapter.artistSummary(from: response.artist),
+            hotSongs: MeloXNeteaseAdapter.tracks(from: response.hotSongs)
+        )
     }
 
     struct ArtistAlbumsResponse: Decodable {
@@ -1175,35 +1464,39 @@ enum NeteaseAPI {
     }
 
     static func artistAlbums(id: Int, limit: Int = 100, offset: Int = 0) async throws -> ArtistAlbumsResponse {
-        try await eapi(ArtistAlbumsResponse.self, "/artist/albums/\(id)",
-                        ["limit": limit, "offset": offset, "total": true])
+        let response: MeloXArtistAlbumsResponse = try await client.eapi(
+            "/api/artist/albums/\(id)",
+            data: ["limit": limit, "offset": offset, "total": true]
+        )
+        return ArtistAlbumsResponse(
+            hotAlbums: response.hotAlbums.map(MeloXNeteaseAdapter.albumSummary(from:)),
+            more: response.more
+        )
     }
 
     static func subscribeArtist(id: Int, subscribe: Bool) async throws {
-        // The reference route sends both the single id and the id list.
-        _ = try await weapiOrEapi(CodeOnly.self, "/artist/\(subscribe ? "sub" : "unsub")",
-                                  ["artistId": id, "artistIds": "[\(id)]"])
-    }
-
-    struct ToplistArtistResponse: Decodable {
-        struct Body: Decodable {
-            let artists: [ArtistSummary]
-        }
-
-        let list: Body
+        let path = subscribe ? "/api/artist/sub" : "/api/artist/unsub"
+        let response: MeloXAPIStatusResponse = try await weapiOrAuthenticatedEapi(
+            MeloXAPIStatusResponse.self,
+            path,
+            ["artistId": id, "artistIds": "[\(id)]"]
+        )
+        try validate(response.code, message: response.message)
     }
 
     static func topArtists(limit: Int = 100) async throws -> [ArtistSummary] {
-        let artists = try await eapi(ToplistArtistResponse.self, "/toplist/artist").list.artists
+        let response: MeloXArtistToplistResponse = try await client.eapi("/api/toplist/artist")
+        let artists = response.list.artists.map(MeloXNeteaseAdapter.artistSummary(from:))
         return Array(artists.prefix(max(limit, 0)))
     }
 
-    struct SimiArtistResponse: Decodable {
-        let artists: [ArtistSummary]
-    }
-
     static func similarArtists(id: Int) async throws -> [ArtistSummary] {
-        try await weapiOrEapi(SimiArtistResponse.self, "/discovery/simiArtist", ["artistid": id]).artists
+        let response: MeloXSimilarArtistsResponse = try await weapiOrAuthenticatedEapi(
+            MeloXSimilarArtistsResponse.self,
+            "/api/discovery/simiArtist",
+            ["artistid": id]
+        )
+        return response.artists.map(MeloXNeteaseAdapter.artistSummary(from:))
     }
 
     // MARK: - Search
@@ -1226,24 +1519,13 @@ enum NeteaseAPI {
         let playlistCount: Int?
     }
 
-    struct SearchResponse: Decodable {
-        let result: SearchResult?
-    }
-
     static func search(_ keywords: String, type: SearchType,
                        limit: Int = 30, offset: Int = 0) async throws -> SearchResult {
-        let params: [String: Any] = ["s": keywords, "type": type.rawValue,
-                                     "limit": limit, "offset": offset]
-        let response: SearchResponse
-        do {
-            response = try await eapi(SearchResponse.self, "/search/get", params)
-        } catch NeteaseAPIError.emptyResponse {
-            // One retry for the occasional empty eapi body before giving up.
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            response = try await eapi(SearchResponse.self, "/search/get", params)
-        }
-        return response.result ?? SearchResult(songs: nil, albums: nil, artists: nil, playlists: nil,
-                                               songCount: nil, albumCount: nil, artistCount: nil, playlistCount: nil)
+        let response: MeloXSearchResponse = try await client.eapi(
+            "/api/search/get",
+            data: ["s": keywords, "type": type.rawValue, "limit": limit, "offset": offset]
+        )
+        return MeloXNeteaseAdapter.searchResult(from: response.result)
     }
 
     /// Finds the NetEase metadata record for a song returned by an LX source.
@@ -1293,10 +1575,15 @@ enum NeteaseAPI {
     }
 
     static func searchSuggest(_ keywords: String) async throws -> SearchSuggestResponse.Body? {
-        try await weapiOrEapi(SearchSuggestResponse.self, "/search/suggest/web", ["s": keywords]).result
+        let response: SearchSuggestResponse = try await weapiOrAuthenticatedEapi(
+            SearchSuggestResponse.self,
+            "/api/search/suggest/web",
+            ["s": keywords]
+        )
+        return response.result
     }
 
-    struct SearchDefaultResponse: Decodable {
+    private struct SearchDefaultResponse: Decodable {
         struct Body: Decodable {
             let showKeyword: String?
             let realkeyword: String?
@@ -1306,26 +1593,23 @@ enum NeteaseAPI {
     }
 
     static func searchDefaultKeyword() async throws -> String? {
-        try await eapi(SearchDefaultResponse.self, "/search/defaultkeyword/get").data?.showKeyword
+        let response: SearchDefaultResponse = try await client.eapi(
+            "/api/search/defaultkeyword/get"
+        )
+        return response.data?.showKeyword
     }
 
     // MARK: - Personalized extras
 
-    /// The public hot-song chart is a live catalogue feed. The detail
-    /// endpoint often returns only a ten-song preview, so fill the remainder
-    /// from its track id list before handing the result to the UI.
+    /// The public hot-song chart is a live catalogue feed. MeloX's playlist
+    /// completion fills the whole chart from its track id list.
     static func hotSongs(limit: Int = 30) async throws -> [Track] {
         do {
             let response = try await playlistDetail(id: 3_778_678)
-            var tracks = response.playlist.tracks
-            if tracks.count < limit {
-                let remainingIDs = response.playlist.trackIds.map(\.id).dropFirst(tracks.count)
-                if !remainingIDs.isEmpty,
-                   let more = try? await songDetails(ids: Array(remainingIDs.prefix(limit - tracks.count))) {
-                    tracks += more.songs
-                }
-            }
+            let tracks = response.playlist.tracks
             if !tracks.isEmpty { return Array(tracks.prefix(limit)) }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             // Fall through to the live new-song feed when the hot chart is
             // temporarily rate-limited or unavailable in the current region.
@@ -1333,39 +1617,28 @@ enum NeteaseAPI {
         return try await personalizedNewSongs(limit: limit)
     }
 
-    struct PersonalizedNewsongResponse: Decodable {
-        struct Item: Decodable {
-            let id: Int
-            let name: String?
-            let song: Track?
-        }
-
-        let result: [Item]
-    }
-
     static func personalizedNewSongs(limit: Int = 10) async throws -> [Track] {
-        let resp = try await weapiOrEapi(PersonalizedNewsongResponse.self, "/personalized/newsong",
-                                   ["type": "recommend", "limit": limit, "areaId": 0])
-        return resp.result.compactMap(\.song)
+        let response: MeloXHomePersonalizedNewSongsResponse = try await weapiOrAuthenticatedEapi(
+            MeloXHomePersonalizedNewSongsResponse.self,
+            "/api/personalized/newsong",
+            ["type": "recommend", "limit": min(max(limit, 1), 100), "areaId": 0]
+        )
+        try validate(response.code, message: response.message)
+        let songs = response.result.compactMap(\.song).filter { $0.id > 0 }
+        return MeloXNeteaseAdapter.tracks(from: songs)
     }
 }
 
-
 extension AudioQuality {
     /// Official NetEase tiers to try, highest first, starting from this
-    /// tier. Mirrors the reference player's fallback chain: a tier the
+    /// tier. Mirrors MeloX's `MusicQuality.playbackFallbacks`: a tier the
     /// account or song cannot serve falls through to the next lower one
     /// instead of failing playback.
     var neteaseFallbacks: [AudioQuality] {
-        switch self {
-        case .master: return [.master, .hires, .lossless, .exhigh, .standard]
-        case .atmos: return [.atmos, .lossless, .exhigh, .standard]
-        case .dolby: return [.dolby, .lossless, .exhigh, .standard]
-        case .surround: return [.surround, .atmos, .lossless, .exhigh, .standard]
-        case .hires: return [.hires, .lossless, .exhigh, .standard]
-        case .lossless: return [.lossless, .exhigh, .standard]
-        case .exhigh, .higher: return [.exhigh, .standard]
-        case .standard: return [.standard]
+        if self == .dolby {
+            return [.dolby, .lossless, .exhigh, .standard]
         }
+        guard let melo = NeteaseAPI.meloQuality(for: self) else { return [.standard] }
+        return melo.playbackFallbacks.compactMap { AudioQuality(neteaseLevel: $0.apiLevel) }
     }
 }

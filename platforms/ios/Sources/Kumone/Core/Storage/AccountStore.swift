@@ -29,8 +29,8 @@ final class AccountStore: ObservableObject {
         var changedCount: Int { inserted + updated }
     }
 
-    var isLoggedIn: Bool { NeteaseClient.shared.isLoggedIn && profile != nil }
-    var hasAuthCookie: Bool { NeteaseClient.shared.isLoggedIn }
+    var isLoggedIn: Bool { MeloXNeteaseDirectClient.shared.isLoggedIn && profile != nil }
+    var hasAuthCookie: Bool { MeloXNeteaseDirectClient.shared.isLoggedIn }
     /// Profile `vipType`, raised to a VIP value when the membership endpoint says it is active
     /// (the profile field is 0 for some SVIP accounts, which blocked VIP songs).
     var vipType: Int { max(profile?.vipType ?? 0, (vipInfo?.isActive ?? false) ? 11 : 0) }
@@ -373,11 +373,34 @@ final class AccountStore: ObservableObject {
         let allIDs = response.playlist.trackIds.map(\.id)
 
         if tracks.count < allIDs.count {
-            let remaining = Array(allIDs.dropFirst(tracks.count))
-            for start in stride(from: 0, to: remaining.count, by: 500) {
-                let chunk = Array(remaining.dropFirst(start).prefix(500))
+            // `playlistDetail` resolves every track it can; complete the
+            // rest by missing id, never by positional slice (an
+            // unresolvable id in the middle would shift the remainder).
+            var loadedOccurrences: [Int: Int] = [:]
+            for track in tracks { loadedOccurrences[track.id, default: 0] += 1 }
+            var missing: [Int] = []
+            for id in allIDs {
+                if let count = loadedOccurrences[id], count > 0 {
+                    loadedOccurrences[id] = count - 1
+                } else {
+                    missing.append(id)
+                }
+            }
+            var fetched: [Track] = []
+            for start in stride(from: 0, to: missing.count, by: 100) {
+                let chunk = Array(missing.dropFirst(start).prefix(100))
                 guard let details = try? await NeteaseAPI.songDetails(ids: chunk) else { continue }
-                tracks.append(contentsOf: details.songs)
+                fetched.append(contentsOf: details.songs)
+            }
+            if !fetched.isEmpty {
+                var pool: [Int: [Track]] = [:]
+                for track in tracks + fetched { pool[track.id, default: []].append(track) }
+                tracks = allIDs.compactMap { id in
+                    guard var bucket = pool[id], !bucket.isEmpty else { return nil }
+                    let track = bucket.removeFirst()
+                    pool[id] = bucket
+                    return track
+                }
             }
         }
         return tracks.map { $0.normalizedForLXPlayback() }
