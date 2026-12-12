@@ -1672,10 +1672,10 @@ struct IOSMiniPlayerBar: View {
     private var playerBarSurface: some View {
         if presentation.drawsBackground {
             content
-                // dock 形变时高度 52→60 连续长高，下沉后和圆按钮/
-                // 搜索球同高同线，不再矮一截。
+                // dock 形变时浮动态与下沉态同为 52pt 高，
+                // 下沉后和 52pt 圆按钮/搜索球同高同线。
                 .frame(height: dockMorphProgress != nil
-                       ? lerp(52, 60)
+                       ? 52
                        : presentation.fixedHeight)
                 .liquidGlass(in: Capsule())
                 .overlay {
@@ -1702,6 +1702,9 @@ struct IOSMiniPlayerBar: View {
             Button(action: player.togglePlayPause) {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 15, weight: .bold))
+                    // 下沉时图标等比缩到约 13.5pt；用 transform
+                    // 而不是逐帧改字号，避免形变期重排。
+                    .scaleEffect(lerp(1, 0.9))
                     .foregroundStyle(.primary)
                     .frame(width: controlWidth, height: 44)
                     .contentShape(Rectangle())
@@ -1729,15 +1732,15 @@ struct IOSMiniPlayerBar: View {
                 .allowsHitTesting(morph < 0.5)
             }
         }
-        .padding(.leading, lerp(12, 10))
-        .padding(.trailing, lerp(6, 4))
+        .padding(.leading, lerp(12, 9))
+        .padding(.trailing, lerp(6, 3))
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
     }
 
     private var controlWidth: CGFloat {
         if presentation.isInline || presentation.isCompact { return 40 }
-        return lerp(38, 32)
+        return lerp(38, 30)
     }
 
     /// 迷你播放器第二行：默认歌词，可在设置里改回歌手。
@@ -1757,7 +1760,7 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var trackSummary: some View {
-        HStack(alignment: .top, spacing: lerp(8, 7)) {
+        HStack(alignment: .top, spacing: lerp(8, 6)) {
             CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
                 .frame(
                     width: artworkSize,
@@ -1791,7 +1794,7 @@ struct IOSMiniPlayerBar: View {
     private var coverShape: AnyShape {
         if dockMorphProgress != nil {
             return AnyShape(RoundedRectangle(
-                cornerRadius: lerp(Theme.Radius.small, 16),
+                cornerRadius: lerp(Theme.Radius.small, 15),
                 style: .continuous
             ))
         }
@@ -1803,11 +1806,11 @@ struct IOSMiniPlayerBar: View {
     private var artworkSize: CGFloat {
         if presentation.isInline { return 28 }
         if presentation.isCompact { return 26 }
-        return lerp(36, 32)
+        return lerp(36, 30)
     }
 
     // 字号不随形变插值：逐帧改字号会让两行文字（含跑马灯测量）
-    // 每帧重排，是收缩动画卡顿的来源之一；下沉后胶囊高 60pt，
+    // 每帧重排，是收缩动画卡顿的来源之一；下沉后胶囊高 52pt，
     // 浮动态字号放得下，固定字号观感也更稳。
     private var titleUIFont: UIFont {
         .systemFont(ofSize: presentation.isInline ? 10

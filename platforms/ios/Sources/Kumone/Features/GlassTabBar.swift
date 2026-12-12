@@ -62,14 +62,21 @@ struct GlassTabBar: View {
     var focusTab: IOSTab? = nil
     var onReselect: (IOSTab) -> Void = { _ in }
     /// 收缩形变进度：0 是展开的四 tab 胶囊，1 是左侧圆按钮。
-    /// 父级按这个进度插值本视图的 frame（宽→60、高 64→60），
-    /// 这里负责内部：四个标签的中心连续聚拢到容器中央，非代表
-    /// 标签在容器内部缩小淡出，代表图标全程可见、最后停在圆心；
+    /// 父级按这个进度插值本视图的 frame（宽→52/60、
+    /// 高 64→52/60，下沉 52、搜索 60），这里负责内部：
+    /// 四个标签的中心连续聚拢到容器中央，非代表标签在容器
+    /// 内部缩小淡出，代表图标全程可见、最后停在圆心；
     /// 选中衬底随之收成圆并在末段淡出，圆按钮只剩玻璃 + 图标。
     var collapseProgress: CGFloat = 0
     /// 展开态胶囊宽度（父级算好的上限宽），标签展开位置按它排，
     /// 形变中容器变窄时标签位置才有稳定的出发点。
     var expandedWidth: CGFloat = 348
+    /// 父级当前给本容器的高度。内部内容高始终是它减去上下
+    /// 内边距，下沉 52pt / 搜索 60pt 都严丝合缝，不溢出。
+    var containerHeight: CGFloat = 64
+    /// 形变完成时代表图标的尺寸：下沉圆按钮 18pt，搜索
+    /// 圆按钮 20pt，由父级按两种进度算好传进来。
+    var collapsedIconSize: CGFloat = 20
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -81,10 +88,14 @@ struct GlassTabBar: View {
     private let settle = Animation.spring(response: 0.35, dampingFraction: 0.82)
 
     private var progress: CGFloat { min(max(collapseProgress, 0), 1) }
-    private var contentHeight: CGFloat { 56 - 4 * progress }
-    /// 展开 23pt，缩成圆按钮时 20pt：和 27pt 放大镜并排时
-    /// 视觉分量接近，不显得圆按钮大一圈。
-    private var iconSize: CGFloat { 23 - 3 * progress }
+    private var contentHeight: CGFloat {
+        max(containerHeight - innerInset * 2, 0)
+    }
+    /// 展开 23pt，缩成圆按钮时按父级给的目标尺寸收：
+    /// 下沉 18pt 配 23pt 放大镜，搜索 20pt 保持原样。
+    private var iconSize: CGFloat {
+        23 + (collapsedIconSize - 23) * progress
+    }
 
     private func smoothstep(_ from: CGFloat, _ to: CGFloat, _ value: CGFloat) -> CGFloat {
         let t = min(max((value - from) / max(to - from, 0.001), 0), 1)
@@ -108,7 +119,8 @@ struct GlassTabBar: View {
             let pillX = isDragging
                 ? min(max(dragX ?? restX, cellW / 2), max(geo.size.width, cellW) - cellW / 2)
                 : restX
-            let pillWidth = (cellW - 8) + (52 - (cellW - 8)) * progress
+            let pillTargetWidth = max(containerHeight - innerInset * 2, 0)
+            let pillWidth = (cellW - 8) + (pillTargetWidth - (cellW - 8)) * progress
 
             ZStack(alignment: .leading) {
                 // 阴影型衬底：不浮起、不放大，滑动时贴着底栏跟随
@@ -148,11 +160,13 @@ struct GlassTabBar: View {
                                    lineWidth: 0.5)
         }
         .clipShape(Capsule())
-        // 阴影随收缩收敛到和搜索球一致（半径 8、y 3、黑 0.10），
-        // 下沉态三个元素投影一致，圆按钮不显得更大更浮。
+        // 阴影随收缩收敛并按容器高度等比收放：搜索圆按钮与
+        // 搜索球一致（半径 8、y 3、黑 0.10），下沉小圆按钮
+        // 再小一圈，不显得更大更浮。
         .shadow(color: .black.opacity(colorScheme == .dark
                                       ? 0.28 - 0.18 * progress : 0.10),
-                radius: 12 - 4 * progress, y: 4 - progress)
+                radius: (12 - 4 * progress) * min(containerHeight / 60, 1),
+                y: (4 - progress) * min(containerHeight / 60, 1))
     }
 
     private func itemLabel(_ item: GlassTabBar.Item) -> some View {
