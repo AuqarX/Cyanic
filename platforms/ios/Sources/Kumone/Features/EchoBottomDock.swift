@@ -19,7 +19,8 @@ final class SearchDockStore: ObservableObject {
 ///      三个元素同高 52pt、间距均匀；往回滚保持下沉，滚回顶部
 ///      才展开；
 ///   3. **搜索**：迷你播放器浮在上面，底下一行是当前 tab 的圆形
-///      按钮（点它退出搜索）+ 整宽搜索框，搜索球连续拉长成搜索条。
+///      按钮（点它退出搜索）+ 整宽搜索框，搜索球连续拉长成搜索条；
+///      圆按钮与搜索条同为 52pt，与下沉态一致。
 ///
 /// 形变不是视图增删 + 渐隐：迷你播放器、tab 胶囊、搜索球从头到尾
 /// 都是同一个视图实例，frame（位置/宽/高）由连续进度插值——
@@ -50,13 +51,13 @@ struct EchoBottomDock: View {
     @State private var searchProgress: CGFloat = 0
 
     private let rowHeight: CGFloat = 64
-    /// 展开态搜索球 / 搜索态圆按钮与搜索条的直径：60pt 给搜索
-    /// 图标存在感，行高 64pt 里垂直居中。展开态保持构建 #10
-    /// 的尺寸，不随下沉态一起缩小。
+    /// 展开态搜索球直径：60pt 给搜索图标存在感，行高 64pt 里
+    /// 垂直居中。展开态保持构建 #10 的尺寸，不随下沉态一起缩小。
     private let ballSize: CGFloat = 60
-    /// 下沉态三元素的统一高度/直径。比展开态小一圈，但仍有
-    /// 舒适的点击区域；三者底边与展开态搜索球对齐，收缩时
-    /// 像整体落低一截，而不是悬在行中间。
+    /// 下沉态三元素与搜索态圆按钮/搜索条的统一高度/直径。
+    /// 比展开态小一圈，但仍有舒适的点击区域；底边与展开态
+    /// 搜索球对齐，收缩或展开搜索时像整体落低一截，而不是
+    /// 悬在行中间。
     private let dockedSize: CGFloat = 52
     /// tab 栏胶囊的上限宽度。展开态整行（胶囊 + 间距 + 搜索球）
     /// 与浮动态迷你播放器等宽、左右边缘齐平：手机宽度上胶囊
@@ -117,29 +118,29 @@ struct EchoBottomDock: View {
         // rowY + 10，底边同为 rowY + 62。
         let dockedY = rowY + rowHeight - 2 - dockedSize
 
-        // tab 胶囊：展开时占整组左侧；下沉时缩到 52pt 圆按钮，
-        // 搜索时则保持 60pt 圆按钮。从下沉态点搜索时，圆按钮
-        // 随搜索进度平滑长回 60pt，不跳变。
+        // tab 胶囊：展开时占整组左侧；下沉与搜索时都缩到
+        // 52pt 圆按钮。从下沉态点搜索时圆按钮尺寸不变，
+        // 从展开态点搜索时随搜索进度平滑收至 52pt。
         let tabExpanded = CGRect(x: groupX, y: rowY,
                                  width: expandedTabWidth, height: rowHeight)
         let tabDocked = CGRect(x: groupX, y: dockedY,
                                width: dockedSize, height: dockedSize)
-        let tabSearchCircle = CGRect(x: groupX, y: rowY + 2,
-                                     width: ballSize, height: ballSize)
+        let tabSearchCircle = tabDocked
         let tabNonSearch = lerp(tabExpanded, tabDocked, collapseProgress)
         let morphProgress = max(collapseProgress, searchProgress)
 
         // 搜索球：展开时 60pt 贴整组右边缘，下沉时缩到 52pt
-        // 仍贴右边缘；搜索时从当前尺寸往左拉长成 60pt 高的
-        // 搜索条，圆按钮留在左侧。
+        // 仍贴右边缘；搜索时从当前尺寸往左拉长成 52pt 高的
+        // 搜索条，52pt 圆按钮留在左侧。整行总宽不变，圆按钮
+        // 缩小腾出的宽度全部由搜索条吸收。
         let ballExpanded = CGRect(x: groupX + groupWidth - ballSize, y: rowY + 2,
                                   width: ballSize, height: ballSize)
         let ballDocked = CGRect(x: groupX + groupWidth - dockedSize, y: dockedY,
                                 width: dockedSize, height: dockedSize)
         let ballNonSearch = lerp(ballExpanded, ballDocked, collapseProgress)
-        let fieldWidth = max(groupWidth - ballSize - spacing, 0)
-        let fieldRect = CGRect(x: groupX + ballSize + spacing, y: rowY + 2,
-                               width: fieldWidth, height: ballSize)
+        let fieldWidth = max(groupWidth - dockedSize - spacing, 0)
+        let fieldRect = CGRect(x: groupX + dockedSize + spacing, y: dockedY,
+                               width: fieldWidth, height: dockedSize)
 
         // 迷你播放器：浮动态与底栏行等宽在上方，下沉态落进行内、
         // 圆按钮与搜索球之间，高度收至 52pt 与两者同高同线。
@@ -209,10 +210,10 @@ struct EchoBottomDock: View {
                 collapseProgress: layout.morphProgress,
                 expandedWidth: layout.expandedTabWidth,
                 containerHeight: layout.tabRect.height,
-                // 下沉圆按钮图标 18pt，搜索圆按钮保持 20pt；
-                // 从下沉进搜索时随搜索进度平滑长回。
+                // 下沉与搜索圆按钮同为 52pt，图标都收至 18pt；
+                // 从展开态进搜索时随形变平滑缩小，不跳变。
                 collapsedIconSize: lerp(lerp(20, 18, collapseProgress),
-                                        20, searchProgress)
+                                        18, searchProgress)
             )
             .allowsHitTesting(layout.morphProgress < 0.05)
             .accessibilityHidden(layout.morphProgress > 0.5)
@@ -252,10 +253,10 @@ struct EchoBottomDock: View {
     private func searchElement(_ layout: DockLayout) -> some View {
         let rect = layout.searchRect
         // 放大镜随球一起缩小：展开 27pt、下沉 23pt，拉长成
-        // 搜索条时再收到 16pt；从下沉进搜索全程连续。
+        // 52pt 搜索条时再等比收到 15pt；从下沉进搜索全程连续。
         let ballIconSize = lerp(27, 23, collapseProgress)
-        let iconSize = lerp(ballIconSize, 16, searchProgress)
-        let iconX = lerp(rect.width / 2, 24, searchProgress)
+        let iconSize = lerp(ballIconSize, 15, searchProgress)
+        let iconX = lerp(rect.width / 2, 23, searchProgress)
         return ZStack(alignment: .topLeading) {
             HStack(spacing: 8) {
                 // 放大镜的位置占位，图标本身在上层单独形变。
@@ -263,7 +264,7 @@ struct EchoBottomDock: View {
 
                 TextField("搜索音乐", text: $dock.query)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 15))
+                    .font(.system(size: 14))
                     .submitLabel(.search)
                     .focused($fieldFocused)
                     .textInputAutocapitalization(.never)
@@ -276,25 +277,25 @@ struct EchoBottomDock: View {
                         fieldFocused = true
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 15))
+                            .font(.system(size: 14))
                             .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 32)
+                            .frame(width: 30, height: 30)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("清空搜索")
                 }
             }
-            .padding(.horizontal, 16)
-            .frame(width: layout.searchFieldWidth, height: ballSize)
-            // 搜索条内部保持 60pt 布局，只随容器高度居中，
-            // 从 52pt 下沉球长回时文字不逐帧重排。
-            .offset(y: (rect.height - ballSize) / 2)
+            .padding(.horizontal, 15)
+            .frame(width: layout.searchFieldWidth, height: dockedSize)
+            // 搜索条内部保持 52pt 布局，只随容器高度居中；
+            // 从展开态 60pt 球收至搜索条时文字不逐帧重排。
+            .offset(y: (rect.height - dockedSize) / 2)
             .opacity(searchProgress)
             .allowsHitTesting(searching)
 
             // 放大镜：展开球态 27pt、下沉球态 23pt 红色居中，
-            // 条态 16pt 灰色靠左，尺寸/位置连续插值，颜色
+            // 条态 15pt 灰色靠左，尺寸/位置连续插值，颜色
             // 双层交叉淡化。
             ZStack {
                 Image(systemName: "magnifyingglass")
