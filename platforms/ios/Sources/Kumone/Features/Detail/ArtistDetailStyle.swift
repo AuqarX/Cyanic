@@ -613,14 +613,19 @@ struct ArtistTopBar: View {
 
     @available(iOS 26.0, macOS 26.0, *)
     private var nativeBackButton: some View {
+        // 不用 .buttonStyle(.glass)：系统玻璃按钮自带内边距，
+        // 会把 44pt 的图标框撑大一圈，和搜索小球/胶囊对不齐。
+        // 与搜索小球同一做法（plain + glassEffect 钉 44pt 圆），
+        // 顶栏所有控件同为 44pt。
         Button(action: onBack) {
             Image(systemName: "chevron.left")
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
+                .contentShape(Circle())
         }
-        .buttonStyle(.glass)
-        .buttonBorderShape(.circle)
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Circle())
         .glassEffectID("detailBack", in: glassNamespace)
         .accessibilityLabel("返回")
     }
@@ -676,14 +681,17 @@ struct ArtistTopBar: View {
 
     @available(iOS 26.0, macOS 26.0, *)
     private var nativeCloseSearchButton: some View {
+        // 同返回键：plain + glassEffect 钉 44pt 圆，与搜索框同高，
+        // 不用自带内边距的 .glass 按钮样式。
         Button { collapseSearch() } label: {
             Image(systemName: "xmark")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
+                .contentShape(Circle())
         }
-        .buttonStyle(.glass)
-        .buttonBorderShape(.circle)
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Circle())
         .glassEffectID("detailSearchClose", in: glassNamespace)
         .accessibilityLabel("关闭搜索")
     }

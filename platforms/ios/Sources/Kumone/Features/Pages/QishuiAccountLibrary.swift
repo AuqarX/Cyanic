@@ -1,7 +1,8 @@
 #if os(iOS)
 import SwiftUI
 
-/// 汽水账号在「我的」页的内容：我喜欢的音乐、最近播放、自建歌单与收藏歌单。
+/// 汽水账号在「我的」页的收藏内容：最近播放、收藏专辑与收藏歌手。
+/// 账号歌单改由平台分区（PlatformPlaylistSection）呈现，这里不再重复列歌单。
 /// 车机协议里账号歌单来自 `/me/playlist/`（自建）与 `/me/collection/mixed/`（收藏）。
 struct QishuiAccountLibrary: View {
     @ObservedObject private var session = QishuiSessionStore.shared
@@ -11,10 +12,6 @@ struct QishuiAccountLibrary: View {
     @State private var artists: [QishuiCatalogService.ArtistSummary] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
-
-    private var liked: QishuiCatalogService.PlaylistSummary? {
-        playlists.first(where: \.isLiked)
-    }
 
     private var owned: [QishuiCatalogService.PlaylistSummary] {
         playlists.filter { $0.isOwned && !$0.isLiked }
@@ -34,7 +31,7 @@ struct QishuiAccountLibrary: View {
             }
 
             if !session.isLoggedIn {
-                Text("登录汽水音乐后，这里会显示我喜欢的音乐、最近播放、我的歌单、收藏歌单、收藏专辑和收藏歌手。")
+                Text("登录汽水音乐后，这里会显示最近播放、收藏专辑和收藏歌手。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -49,19 +46,6 @@ struct QishuiAccountLibrary: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(spacing: 12) {
-                    if let liked {
-                        shortcutRow(title: "我喜欢的音乐",
-                                    subtitle: liked.trackCount > 0 ? "\(liked.trackCount) 首" : "红心歌曲",
-                                    cover: liked.coverURL,
-                                    systemImage: "heart.fill",
-                                    tint: .pink) {
-                            AccountPlaylistTracksView(title: "我喜欢的音乐") {
-                                let credential = await MainActor.run { QishuiSessionStore.shared.credential }
-                                return try await QishuiCatalogService.likedTracks(limit: 300,
-                                                                                 credential: credential)
-                            }
-                        }
-                    }
                     if !recentTracks.isEmpty {
                         shortcutRow(title: "最近播放",
                                     subtitle: "\(recentTracks.count) 首",
@@ -75,12 +59,6 @@ struct QishuiAccountLibrary: View {
                     }
                 }
 
-                if !owned.isEmpty {
-                    group("我的歌单", Array(owned.prefix(10)))
-                }
-                if !collected.isEmpty {
-                    group("收藏的歌单", Array(collected.prefix(10)))
-                }
                 if !albums.isEmpty {
                     albumGroup(Array(albums.prefix(10)))
                 }
@@ -96,17 +74,6 @@ struct QishuiAccountLibrary: View {
             }
         }
         .task(id: session.sessionRevision) { await load() }
-    }
-
-    private func group(_ title: String, _ items: [QishuiCatalogService.PlaylistSummary]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-            ForEach(items) { item in
-                playlistRow(item)
-            }
-        }
     }
 
     private func albumGroup(_ items: [QishuiCatalogService.AlbumSummary]) -> some View {
@@ -178,37 +145,6 @@ struct QishuiAccountLibrary: View {
                 .padding(.vertical, 2)
             }
         }
-    }
-
-    private func playlistRow(_ item: QishuiCatalogService.PlaylistSummary) -> some View {
-        NavigationLink {
-            AccountPlaylistTracksView(title: item.name) {
-                let credential = await MainActor.run { QishuiSessionStore.shared.credential }
-                return try await QishuiCatalogService.playlistDetail(
-                    id: item.id, ownerId: item.ownerId, limit: 1000,
-                    credential: credential
-                ).tracks
-            }
-        } label: {
-            HStack(spacing: 12) {
-                CachedAsyncImage(url: item.coverURL?.resizedImageURL(160)) {
-                    RoundedRectangle(cornerRadius: 8).fill(.secondary.opacity(0.18))
-                }
-                .frame(width: 44, height: 44)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text(item.trackCount > 0 ? "\(item.trackCount) 首"
-                                             : (item.isOwned ? "我的歌单" : "收藏歌单"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     private func shortcutRow<Destination: View>(

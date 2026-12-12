@@ -632,6 +632,11 @@ struct MyProfileView: View {
         VStack(alignment: .leading, spacing: 18) {
             compactIdentity
             accountSourcesCard
+            // 汇总呈现：已登录平台各一区，未登录不出现。
+            PlatformPlaylistSection(platform: .wy)
+            PlatformPlaylistSection(platform: .tx)
+            PlatformPlaylistSection(platform: .kg)
+            PlatformPlaylistSection(platform: .sd)
             quickLinks
             originalProjectCard
         }
@@ -680,7 +685,7 @@ struct MyProfileView: View {
                     stats: platformStats(level: kugou.level, playlists: nil, hearts: nil, listens: nil, follows: kugou.follows, fans: kugou.fans)
                 ) { showKugouLogin = true }
                 if kugou.isLoggedIn {
-                    PlatformAccountPlaylists(platform: .kg)
+                    PlatformPlaylistSection(platform: .kg)
                 }
             case .tx:
                 sessionProfile(
@@ -693,7 +698,7 @@ struct MyProfileView: View {
                     stats: platformStats(level: qqMusic.level, playlists: nil, hearts: nil, listens: nil, follows: qqMusic.follows, fans: qqMusic.fans)
                 ) { showQQMusicLogin = true }
                 if qqMusic.isLoggedIn {
-                    PlatformAccountPlaylists(platform: .tx)
+                    PlatformPlaylistSection(platform: .tx)
                 }
             case .sd:
                 sessionProfile(
@@ -706,9 +711,8 @@ struct MyProfileView: View {
                     stats: platformStats(level: 0, playlists: nil, hearts: nil, listens: nil, follows: 0, fans: 0)
                 ) { showQishuiLogin = true }
                 if qishui.isLoggedIn {
-                    playlistSectionCard {
-                        QishuiAccountLibrary()
-                    }
+                    PlatformPlaylistSection(platform: .sd)
+                    QishuiAccountLibrary()
                 }
             case .mg:
                 miguProfile
@@ -822,16 +826,7 @@ struct MyProfileView: View {
                 .editableProfileCardBackground("netease")
             }
             if account.isLoggedIn {
-                let favorites = account.userPlaylists.filter(\.isLikedSongsList)
-                playlistSectionCard {
-                    playlistGroup("我喜欢的音乐", favorites)
-                }
-                playlistSectionCard {
-                    playlistGroup("我创建的歌单", Array(account.createdPlaylists.prefix(8)))
-                }
-                playlistSectionCard {
-                    playlistGroup("收藏的歌单", Array(account.subscribedPlaylists.prefix(8)))
-                }
+                PlatformPlaylistSection(platform: .wy)
             }
         }
         .task {
@@ -1146,44 +1141,6 @@ struct MyProfileView: View {
             }
             .buttonStyle(.plain)
         }
-    }
-
-    @ViewBuilder
-    private func playlistGroup(_ title: String, _ playlists: [PlaylistSummary]) -> some View {
-        if !playlists.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(title)
-                    .font(.headline.weight(.semibold))
-                ForEach(playlists) { playlist in
-                    NavigationLink(value: Destination.playlist(playlist.id)) {
-                        HStack(spacing: 12) {
-                            CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(160)) {
-                                RoundedRectangle(cornerRadius: 8).fill(.secondary.opacity(0.2))
-                            }
-                            .frame(width: 48, height: 48)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(playlist.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                Text("\(playlist.trackCount) 首").font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
-    private func playlistSectionCard<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        content()
-            .padding(14)
-            .background(.ultraThinMaterial,
-                        in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private struct ProfileStat: Identifiable {
