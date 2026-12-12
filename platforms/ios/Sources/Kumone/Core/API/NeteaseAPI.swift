@@ -950,52 +950,6 @@ enum NeteaseAPI {
         }
     }
 
-    /// MeloX's `requestDownloadSource`: the dedicated download route
-    /// `/song/enhance/download/url/v1`, with the same trial rejection.
-    private static func requestDownloadSource(
-        id: Int, level: String
-    ) async throws -> SongURLData? {
-        var data: [String: Any] = ["id": id, "level": level]
-        if level == "sky" { data["immerseType"] = "c51" }
-        let response: MeloXSongDownloadURLResponse = try await client.eapi(
-            "/api/song/enhance/download/url/v1", data: data
-        )
-        guard let source = response.data, source.id == id,
-              source.freeTrialInfo == nil,
-              let raw = source.url, let url = securePlaybackURL(from: raw) else {
-            return nil
-        }
-        let mapped = MeloXNeteaseAdapter.songURLData(from: source)
-        return SongURLData(
-            id: mapped.id, url: url.absoluteString, br: mapped.br, size: mapped.size,
-            type: mapped.type, level: mapped.level, fee: mapped.fee,
-            freeTrialInfo: nil, time: mapped.time, payed: mapped.payed
-        )
-    }
-
-    /// MeloX's `downloadSource`: the download-route candidate chain,
-    /// falling back to the playback chain when the download route cannot
-    /// serve the song.
-    static func officialDownloadURL(
-        for track: Track, quality: AudioQuality
-    ) async throws -> SongURLData? {
-        do {
-            for level in meloCandidateLevels(
-                for: quality, availability: track.audioAvailability
-            ) {
-                if let data = try await requestDownloadSource(id: track.id, level: level) {
-                    return data
-                }
-            }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            // The download route can require account privileges; MeloX
-            // falls back to the playback chain on any failure.
-        }
-        return try await officialPlaybackURL(for: track, quality: quality)
-    }
-
     /// Quality availability is advisory UI data. Keep a slow or unavailable
     /// account endpoint from making the picker wait for the normal API timeout.
     /// URLSession cancellation is propagated when the timeout task wins.

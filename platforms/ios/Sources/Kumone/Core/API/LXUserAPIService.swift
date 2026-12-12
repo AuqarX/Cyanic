@@ -325,45 +325,14 @@ final class LXUserAPIService: ObservableObject {
 #endif
     }
 
-    /// Download resolution. NetEase tracks go through MeloX's download
-    /// route first (`officialDownloadURL` falls back to the playback
-    /// chain internally); any failure there falls back to the regular
-    /// playback resolver so downloads keep working. Other platforms
-    /// keep the playback resolver unchanged.
+    /// Download resolution follows the imported LX sources only, for
+    /// every platform including NetEase: the user's selected source
+    /// resolves first, backup sources only when it produced no URL.
+    /// Downloads never fall back to an official account chain; when
+    /// every imported source fails, the download fails with the same
+    /// error the playback resolver would surface.
     func resolveDownloadURL(for track: Track, quality: String) async throws -> ResolvedURL {
-        guard (canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? "wy") == "wy" else {
-            return try await resolveMusicURL(for: track, quality: quality)
-        }
-        do {
-            let requested = AudioQuality(rawValue: quality)
-                ?? AudioQuality(lxType: quality)
-                ?? .standard
-            let data = try await NeteaseAPI.officialDownloadURL(for: track, quality: requested)
-            guard let data,
-                  let rawURL = data.url,
-                  let url = URL(string: rawURL.replacingOccurrences(of: "http://", with: "https://")),
-                  let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-                throw LXError.sourceUnavailable("官方账号没有返回可下载地址")
-            }
-            if data.freeTrialInfo != nil {
-                throw LXError.sourceUnavailable("官方账号只返回试听片段")
-            }
-            if data.time > 0, track.duration > 0 {
-                let returnedDuration = TimeInterval(data.time) / 1000
-                let minimumFullLength = max(45, track.duration * 0.65)
-                if returnedDuration < minimumFullLength {
-                    throw LXError.sourceUnavailable("官方账号只返回试听片段")
-                }
-            }
-            return ResolvedURL(
-                url: url,
-                quality: NeteaseAPI.officialQuality(for: data)?.lxType ?? "unknown"
-            )
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return try await resolveMusicURL(for: track, quality: quality)
-        }
+        try await resolveMusicURLAcrossSources(for: track, quality: quality, excludingURLs: [])
     }
 
     /// Resolves through an authenticated provider account when that provider

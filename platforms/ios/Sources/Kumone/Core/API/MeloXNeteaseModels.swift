@@ -655,10 +655,6 @@ struct MeloXSongURLResponse: Decodable {
     let data: [MeloXSongURL]
 }
 
-struct MeloXSongDownloadURLResponse: Decodable {
-    let data: MeloXSongURL?
-}
-
 struct MeloXSongURL: Decodable {
     let id: Int
     let url: String?
