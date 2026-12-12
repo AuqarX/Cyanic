@@ -56,7 +56,6 @@ struct SettingsView: View {
     /// Expanded groups live only in this visit. Leaving Settings collapses them again.
     @State private var expandedSettings = Set<String>()
 
-    @AppStorage("moumusic.miniPlayerSecondLine") private var miniPlayerSecondLine = "lyric"
     @State private var settingsQuery = ""
     @State private var settingsPage: SettingsCategory?
 
@@ -412,18 +411,6 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("迷你播放器第二行")
-                        .font(.subheadline.weight(.semibold))
-                    Text("折叠时，歌名下面显示歌词还是歌手。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Picker("迷你播放器第二行", selection: $miniPlayerSecondLine) {
-                        Text("歌词").tag("lyric")
-                        Text("歌手").tag("artist")
-                    }
-                }
-
                 Picker("歌词样式", selection: $settings.lyricsDisplayStyle) {
                     ForEach(LyricsDisplayStyle.allCases) { style in
                         Text(style.displayName).tag(style)

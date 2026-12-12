@@ -1993,10 +1993,9 @@ struct IOSMiniPlayerBar: View {
         return lerp(38, 30)
     }
 
-    /// 迷你播放器第二行：默认歌词，可在设置里改回歌手。
+    /// 迷你播放器第二行：固定显示当前歌词行，无歌词时回退歌手名。
     private var miniPlayerSecondLine: String {
-        let mode = UserDefaults.standard.string(forKey: "moumusic.miniPlayerSecondLine") ?? "lyric"
-        if mode != "artist", let line = player.currentLyricLine {
+        if let line = player.currentLyricLine {
             let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { return text }
         }
