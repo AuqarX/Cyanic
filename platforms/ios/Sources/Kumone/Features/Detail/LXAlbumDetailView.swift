@@ -49,6 +49,7 @@ struct LXAlbumDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var filter = ""
     @State private var searchExpanded = false
+    @State private var immersiveIsLight = false
     @State private var previewImage: PreviewImage?
     #if os(iOS)
     @State private var showBatchDownload = false
@@ -78,7 +79,7 @@ struct LXAlbumDetailView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: backgroundURL)
+                ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight)
 
                 ScrollView {
                     Color.clear.frame(height: 0).bottomDockScrollProbe()
@@ -111,7 +112,8 @@ struct LXAlbumDetailView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
         .task(id: "\(source.rawValue)-\(albumID ?? "")-\(albumName)-\(artistName)") {
             await model.load(source: source, albumID: albumID,
@@ -163,7 +165,6 @@ struct LXAlbumDetailView: View {
                 }
             }
             .frame(minHeight: 300)
-            .environment(\.colorScheme, .dark)
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 DetailTracksHeader(count: filteredTracks.count)
@@ -174,7 +175,6 @@ struct LXAlbumDetailView: View {
                         title: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "此专辑暂时没有歌曲" : "没有找到相关歌曲"
                     )
                     .frame(minHeight: 220)
-                    .environment(\.colorScheme, .dark)
                 } else {
                     TrackListView(
                         tracks: filteredTracks,
@@ -185,7 +185,6 @@ struct LXAlbumDetailView: View {
                     .padding(.horizontal, 6)
                 }
             }
-            .environment(\.colorScheme, .dark)
         }
     }
 

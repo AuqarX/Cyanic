@@ -6,6 +6,13 @@ import SwiftUI
 struct ArtworkColors: Equatable {
     var primary: Color
     var secondary: Color
+    /// 封面原始平均亮度（0–1，未钳制），沉浸背景据此判断明暗。
+    var brightness: Double = 0.18
+    var hue: Double = 0
+    var saturation: Double = 0
+
+    /// 浅色封面：文字转深色。
+    var isLight: Bool { brightness > 0.60 }
 
     static let fallback = ArtworkColors(
         primary: Color(red: 0.16, green: 0.16, blue: 0.20),
@@ -90,14 +97,17 @@ enum ArtworkPalette {
         // Dominant hue = weighted circular mean.
         var sinSum: CGFloat = 0, cosSum: CGFloat = 0, weightSum: CGFloat = 0
         var satSum: CGFloat = 0, brightSum: CGFloat = 0
+        var rawBrightSum: CGFloat = 0
         for sample in samples {
             let angle = sample.h * 2 * .pi
             sinSum += sin(angle) * sample.weight
             cosSum += cos(angle) * sample.weight
             satSum += sample.s * sample.weight
             brightSum += sample.b * sample.weight
+            rawBrightSum += sample.b
             weightSum += sample.weight
         }
+        let rawBrightness = rawBrightSum / CGFloat(samples.count)
         var hue = atan2(sinSum, cosSum) / (2 * .pi)
         if hue < 0 { hue += 1 }
         let saturation = min(satSum / weightSum * 1.15, 0.72)
@@ -108,6 +118,8 @@ enum ArtworkPalette {
         let secondary = Color(hue: (hue + 0.06).truncatingRemainder(dividingBy: 1),
                               saturation: min(saturation * 1.1, 0.8),
                               brightness: min(max(brightness * 0.5, 0.12), 0.26))
-        return ArtworkColors(primary: primary, secondary: secondary)
+        return ArtworkColors(primary: primary, secondary: secondary,
+                             brightness: Double(rawBrightness),
+                             hue: Double(hue), saturation: Double(saturation))
     }
 }

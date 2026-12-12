@@ -11,6 +11,8 @@ import SwiftUI
 /// 居中大封面 Hero：封面（屏宽约 68%、最大 300pt、圆角 12、投影）+
 /// 居中标题 + 创建者/歌手行 + 元数据行。歌单页与专辑页共用。
 struct DetailCoverHero: View {
+    @Environment(\.detailInk) private var ink
+
     let coverURL: URL?
     /// 页面确切宽度（由页面 GeometryReader 给出）。
     let pageWidth: CGFloat
@@ -44,7 +46,7 @@ struct DetailCoverHero: View {
                 if let metadataLine, !metadataLine.isEmpty {
                     Text(metadataLine)
                         .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.66))
+                        .foregroundColor(ink.opacity(0.66))
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
                 }
@@ -52,8 +54,7 @@ struct DetailCoverHero: View {
             .frame(width: max(0, min(620, pageWidth) - 48))
         }
         .frame(width: pageWidth)
-        .foregroundStyle(.white)
-        .environment(\.colorScheme, .dark)
+        .foregroundStyle(ink)
     }
 
     private var cover: some View {
@@ -74,7 +75,7 @@ struct DetailCoverHero: View {
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8)
+                    .strokeBorder(ink.opacity(0.14), lineWidth: 0.8)
             )
             .shadow(color: .black.opacity(0.42), radius: 22, y: 16)
     }
@@ -86,11 +87,11 @@ struct DetailCoverHero: View {
                 CachedAsyncImage(url: creatorAvatarURL, animated: false)
                     .frame(width: 20, height: 20)
                     .clipShape(Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6))
+                    .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.6))
             }
             Text(name)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundColor(.white.opacity(0.85))
+                .foregroundColor(ink.opacity(0.85))
                 .lineLimit(1)
         }
         if let onTapCreator {
@@ -106,6 +107,8 @@ struct DetailCoverHero: View {
 /// 排行榜 Hero 变体：全宽方形封面、圆角 0、顶到顶栏下，
 /// 底部渐变融入背景，榜名与元数据压在渐变上。
 struct ToplistHeroView: View {
+    @Environment(\.detailInk) private var ink
+
     let coverURL: URL?
     let pageWidth: CGFloat
     let title: String
@@ -125,7 +128,7 @@ struct ToplistHeroView: View {
                 if let metadataLine, !metadataLine.isEmpty {
                     Text(metadataLine)
                         .font(.system(size: 12.5))
-                        .foregroundColor(.white.opacity(0.72))
+                        .foregroundColor(ink.opacity(0.72))
                         .lineLimit(2)
                 }
             }
@@ -134,8 +137,7 @@ struct ToplistHeroView: View {
             .frame(width: max(0, pageWidth - 40), alignment: .leading)
         }
         .frame(width: pageWidth, height: coverHeight)
-        .foregroundStyle(.white)
-        .environment(\.colorScheme, .dark)
+        .foregroundStyle(ink)
     }
 
     private var cover: some View {
@@ -157,25 +159,13 @@ struct ToplistHeroView: View {
             }
             .frame(width: pageWidth, height: coverHeight)
             .clipped()
-            .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.72),
-                        .init(color: .black.opacity(0.5), location: 0.9),
-                        .init(color: .clear, location: 1)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
 
             LinearGradient(
                 stops: [
                     .init(color: .black.opacity(0.34), location: 0),
                     .init(color: .clear, location: 0.32),
                     .init(color: .clear, location: 0.52),
-                    .init(color: .black.opacity(0.62), location: 1)
+                    .init(color: .black.opacity(0.50), location: 1)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -183,6 +173,19 @@ struct ToplistHeroView: View {
         }
         .frame(width: pageWidth, height: coverHeight)
         .clipped()
+        // 封面与压暗渐变整组渐隐，底边不留分界线。
+        .mask {
+            LinearGradient(
+                stops: [
+                    .init(color: .black, location: 0),
+                    .init(color: .black, location: 0.62),
+                    .init(color: .black.opacity(0.4), location: 0.85),
+                    .init(color: .clear, location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
         .contentShape(Rectangle())
     }
 }
@@ -191,6 +194,8 @@ struct ToplistHeroView: View {
 /// iOS/macOS 26 用原生 Liquid Glass 按钮（.glass / .glassProminent，
 /// 放进 GlassEffectContainer 协调形变），旧系统回落自绘玻璃。
 struct DetailActionRow: View {
+    @Environment(\.detailInk) private var ink
+
     let isPlayEnabled: Bool
     let isFavorite: Bool
     var favoriteSystemImage: String = "star"
@@ -221,7 +226,7 @@ struct DetailActionRow: View {
             Button(action: onShuffle) {
                 Image(systemName: "shuffle")
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ink)
                     .frame(width: 48, height: 48)
             }
             .buttonStyle(.glass)
@@ -243,7 +248,7 @@ struct DetailActionRow: View {
             }
             .buttonStyle(.glassProminent)
             .buttonBorderShape(.capsule)
-            .tint(.white)
+            .tint(ink)
             .disabled(!isPlayEnabled)
             .opacity(isPlayEnabled ? 1 : 0.45)
             .accessibilityLabel("播放全部")
@@ -251,7 +256,7 @@ struct DetailActionRow: View {
             Button(action: onToggleFavorite) {
                 Image(systemName: isFavorite ? favoriteFilledSystemImage : favoriteSystemImage)
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ink)
                     .frame(width: 48, height: 48)
             }
             .buttonStyle(.glass)
@@ -265,10 +270,10 @@ struct DetailActionRow: View {
             Button(action: onShuffle) {
                 Image(systemName: "shuffle")
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(ink)
                     .frame(width: 48, height: 48)
                     .artistGlass(interactive: true, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                    .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
                     .contentShape(Circle())
             }
             .buttonStyle(.pressable)
@@ -298,10 +303,10 @@ struct DetailActionRow: View {
             Button(action: onToggleFavorite) {
                 Image(systemName: isFavorite ? favoriteFilledSystemImage : favoriteSystemImage)
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(ink)
                     .frame(width: 48, height: 48)
                     .artistGlass(interactive: true, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                    .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
                     .contentShape(Circle())
             }
             .buttonStyle(.pressable)
@@ -312,6 +317,8 @@ struct DetailActionRow: View {
 
 /// 可展开简介：默认两行，点开看全文，再点收起。
 struct DetailExpandableDescription: View {
+    @Environment(\.detailInk) private var ink
+
     let text: String
     @State private var expanded = false
 
@@ -324,13 +331,13 @@ struct DetailExpandableDescription: View {
             VStack(spacing: 5) {
                 Text(text.replacingOccurrences(of: "\n", with: expanded ? "\n" : " "))
                     .font(.system(size: 12.5))
-                    .foregroundColor(.white.opacity(0.7))
+                    .foregroundColor(ink.opacity(0.7))
                     .lineSpacing(3)
                     .lineLimit(expanded ? nil : 2)
                     .multilineTextAlignment(.center)
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.45))
+                    .foregroundColor(ink.opacity(0.45))
             }
             .padding(.horizontal, 28)
             .contentShape(Rectangle())
@@ -342,16 +349,18 @@ struct DetailExpandableDescription: View {
 
 /// 详情页歌曲区标题行：「歌曲」+ 数量。
 struct DetailTracksHeader: View {
+    @Environment(\.detailInk) private var ink
+
     let count: Int
 
     var body: some View {
         HStack(spacing: 8) {
             Text("歌曲")
                 .font(.system(size: 20, weight: .bold))
-                .foregroundColor(.white)
+                .foregroundColor(ink)
             Text("\(count)")
                 .font(.system(size: 13))
-                .foregroundColor(.white.opacity(0.55))
+                .foregroundColor(ink.opacity(0.55))
             Spacer()
         }
         .padding(.horizontal, 16)
@@ -360,17 +369,18 @@ struct DetailTracksHeader: View {
 
 /// 详情页载入态（与歌手页一致的深色底 + 转圈）。
 struct DetailLoadingState: View {
+    @Environment(\.detailInk) private var ink
+
     var text: String = "正在载入"
 
     var body: some View {
         VStack(spacing: 14) {
             ProgressView()
-                .tint(.white)
+                .tint(ink)
             Text(text)
                 .font(.system(size: 14, weight: .medium))
-                .foregroundColor(.white.opacity(0.72))
+                .foregroundColor(ink.opacity(0.72))
         }
         .frame(maxWidth: .infinity, minHeight: 520)
-        .environment(\.colorScheme, .dark)
     }
 }

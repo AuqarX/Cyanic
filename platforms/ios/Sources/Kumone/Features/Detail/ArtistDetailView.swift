@@ -16,6 +16,8 @@ struct ArtistDetailView: View {
     @State private var pageWidth: CGFloat = 0
     @State private var searchQuery = ""
     @State private var searchExpanded = false
+    @State private var immersiveIsLight = false
+    @Environment(\.detailInk) private var ink
     @State private var showInfo = false
     @State private var subpage: ArtistSubpage?
 
@@ -74,7 +76,7 @@ struct ArtistDetailView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512))
+                ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
 
                 ScrollView {
                     Color.clear.frame(height: 0).bottomDockScrollProbe()
@@ -88,7 +90,6 @@ struct ArtistDetailView: View {
                                 Task { await load() }
                             }
                             .frame(minHeight: 520)
-                            .environment(\.colorScheme, .dark)
                         }
 
                         PlayerClearanceSpacer()
@@ -117,7 +118,8 @@ struct ArtistDetailView: View {
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { pageWidth = $0 }
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
         .task(id: artistID) {
             await load()
@@ -253,7 +255,6 @@ struct ArtistDetailView: View {
         if songs.isEmpty && matchedAlbums.isEmpty && matchedEPs.isEmpty {
             EmptyStateView(icon: "magnifyingglass", title: "没有找到相关内容")
                 .frame(minHeight: 260)
-                .environment(\.colorScheme, .dark)
         } else {
             if !songs.isEmpty, let artist {
                 hotSongsSection(artist, tracks: songs, showsChevron: false)
@@ -321,7 +322,6 @@ struct ArtistDetailView: View {
             }
             .padding(.horizontal, 6)
         }
-        .environment(\.colorScheme, .dark)
     }
 
     private func albumSection(title: String, albums list: [AlbumSummary]) -> some View {
@@ -340,7 +340,6 @@ struct ArtistDetailView: View {
                 .padding(.horizontal, 16)
             }
         }
-        .environment(\.colorScheme, .dark)
     }
 
     private var similarSection: some View {
@@ -356,10 +355,10 @@ struct ArtistDetailView: View {
                                 CachedAsyncImage(url: sim.picUrl?.resizedImageURL(256))
                                     .frame(width: 88, height: 88)
                                     .clipShape(Circle())
-                                    .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8))
+                                    .overlay(Circle().strokeBorder(ink.opacity(0.12), lineWidth: 0.8))
                                 Text(sim.name)
                                     .font(.system(size: 13, weight: .medium))
-                                    .foregroundColor(.white)
+                                    .foregroundColor(ink)
                                     .lineLimit(1)
                             }
                             .frame(width: 88)
@@ -371,7 +370,6 @@ struct ArtistDetailView: View {
                 .padding(.horizontal, 16)
             }
         }
-        .environment(\.colorScheme, .dark)
     }
 
     private func playHot(shuffled: Bool) {
@@ -435,12 +433,11 @@ struct ArtistDetailView: View {
     private var loadingState: some View {
         VStack(spacing: 14) {
             ProgressView()
-                .tint(.white)
+                .tint(ink)
             Text("正在载入歌手")
                 .font(.system(size: 14, weight: .medium))
-                .foregroundColor(.white.opacity(0.72))
+                .foregroundColor(ink.opacity(0.72))
         }
         .frame(maxWidth: .infinity, minHeight: 580)
-        .environment(\.colorScheme, .dark)
     }
 }

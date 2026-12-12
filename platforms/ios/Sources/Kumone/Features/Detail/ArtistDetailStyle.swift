@@ -63,6 +63,22 @@ extension View {
     }
 }
 
+// MARK: - Detail ink (immersive background foreground)
+
+/// 沉浸背景上的前景色：浅色封面为黑、深色封面为白，
+/// 由各详情页按取色亮度注入，共享组件统一读它，
+/// 不再各处写死白色。
+private struct DetailInkKey: EnvironmentKey {
+    static let defaultValue: Color = .white
+}
+
+extension EnvironmentValues {
+    var detailInk: Color {
+        get { self[DetailInkKey.self] }
+        set { self[DetailInkKey.self] = newValue }
+    }
+}
+
 // MARK: - Photo-fused page background
 
 /// 所有歌手详情页共用的背景：由当前歌手照片生成。
@@ -72,16 +88,45 @@ extension View {
 /// 都走这里，入口不同、背景规则一致。
 struct ArtistFusedBackground: View {
     let imageURL: URL?
+    /// 背景明暗回报给页面：浅色封面为 true，
+    /// 页面据此切 colorScheme 与 detailInk。
+    @Binding var isLight: Bool
 
     @State private var colors: ArtworkColors = .fallback
+
+    init(imageURL: URL?, isLight: Binding<Bool> = .constant(false)) {
+        self.imageURL = imageURL
+        self._isLight = isLight
+    }
+
+    /// 全页一条连续渐变：顶部封面色浓、向下渐淡融入，
+    /// 但全页保持封面色调，不切回纯黑/纯灰，也没有色阶断层。
+    private var gradientStops: [Gradient.Stop] {
+        let h = colors.hue
+        let sat = colors.saturation
+        if colors.isLight {
+            let top = min(max(colors.brightness, 0.72), 0.94)
+            return [
+                .init(color: Color(hue: h, saturation: sat * 0.9, brightness: top), location: 0),
+                .init(color: Color(hue: h, saturation: sat * 0.5, brightness: 0.96), location: 0.55),
+                .init(color: Color(hue: h, saturation: sat * 0.22, brightness: 0.985), location: 1)
+            ]
+        }
+        let top = min(max(colors.brightness, 0.30), 0.50)
+        return [
+            .init(color: Color(hue: h, saturation: min(sat * 1.1, 0.9), brightness: top), location: 0),
+            .init(color: Color(hue: h, saturation: sat * 0.8, brightness: top * 0.72), location: 0.5),
+            .init(color: Color(hue: h, saturation: sat * 0.55, brightness: top * 0.45), location: 1)
+        ]
+    }
 
     var body: some View {
         GeometryReader { geometry in
             ZStack {
                 LinearGradient(
-                    colors: [colors.primary, colors.secondary],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
+                    stops: gradientStops,
+                    startPoint: .top,
+                    endPoint: .bottom
                 )
 
                 if let imageURL {
@@ -90,21 +135,21 @@ struct ArtistFusedBackground: View {
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
                     .clipped()
-                    .blur(radius: 64)
-                    .opacity(0.42)
-                    .scaleEffect(1.2)
+                    .blur(radius: 90)
+                    .saturation(1.15)
+                    .opacity(0.5)
+                    .scaleEffect(1.3)
                 }
 
-                // 把取色压到深色融合区：背景色跟着照片走，
-                // 但亮度收住，白色文字在任何照片上都可读。
-                Color.black.opacity(0.58)
-
+                // 只留一层极轻的融合罩，不再压黑：
+                // 浅色封面罩白、深色封面罩黑，整页均匀，
+                // 不产生任何横向分界。
                 LinearGradient(
-                    stops: [
-                        .init(color: .black.opacity(0.20), location: 0),
-                        .init(color: .clear, location: 0.34),
-                        .init(color: .black.opacity(0.34), location: 1)
-                    ],
+                    stops: colors.isLight
+                        ? [.init(color: .white.opacity(0.10), location: 0),
+                           .init(color: .white.opacity(0.04), location: 1)]
+                        : [.init(color: .black.opacity(0.20), location: 0),
+                           .init(color: .black.opacity(0.10), location: 1)],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -117,11 +162,15 @@ struct ArtistFusedBackground: View {
         .animation(.easeInOut(duration: 0.5), value: colors)
         .task(id: imageURL) {
             colors = .fallback
+            isLight = false
             guard let imageURL,
                   let image = await ImageCache.shared.image(for: imageURL),
                   !Task.isCancelled else { return }
             let palette = ArtworkPalette.extract(from: image, cacheKey: imageURL.absoluteString)
-            withAnimation(.easeInOut(duration: 0.5)) { colors = palette }
+            withAnimation(.easeInOut(duration: 0.5)) {
+                colors = palette
+                isLight = palette.isLight
+            }
         }
     }
 }
@@ -154,6 +203,8 @@ struct ArtistHeroView: View {
     var isCompact: Bool = true
     var onTapPhoto: (() -> Void)?
 
+    @Environment(\.detailInk) private var ink
+
     private var photoHeight: CGFloat { isCompact ? 580 : 560 }
 
     var body: some View {
@@ -168,13 +219,13 @@ struct ArtistHeroView: View {
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(.white.opacity(0.78))
+                        .foregroundColor(ink.opacity(0.78))
                         .lineLimit(1)
                 }
                 if let detailLine, !detailLine.isEmpty {
                     Text(detailLine)
                         .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.64))
+                        .foregroundColor(ink.opacity(0.64))
                 }
                 heroButtonRow
                 .padding(.top, 10)
@@ -184,8 +235,7 @@ struct ArtistHeroView: View {
             .padding(.bottom, 30)
         }
         .frame(width: width, height: photoHeight)
-        .foregroundStyle(.white)
-        .environment(\.colorScheme, .dark)
+        .foregroundStyle(ink)
     }
 
     private var photo: some View {
@@ -196,7 +246,7 @@ struct ArtistHeroView: View {
                 if imageURL == nil {
                     Image(systemName: "music.note")
                         .font(.system(size: 72, weight: .light))
-                        .foregroundColor(.white.opacity(0.45))
+                        .foregroundColor(ink.opacity(0.45))
                         .offset(y: -70)
                 }
 
@@ -207,18 +257,6 @@ struct ArtistHeroView: View {
                 }
                 .frame(width: width, height: photoHeight)
                 .clipped()
-                .mask {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .black, location: 0),
-                            .init(color: .black, location: 0.66),
-                            .init(color: .black.opacity(0.55), location: 0.86),
-                            .init(color: .clear, location: 1)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
 
                 // 顶部压暗保证状态栏/顶栏可读，底部再压一层
                 // 让大名和玻璃圆钮从照片里浮出来。
@@ -227,7 +265,7 @@ struct ArtistHeroView: View {
                         .init(color: .black.opacity(0.34), location: 0),
                         .init(color: .clear, location: 0.30),
                         .init(color: .clear, location: 0.54),
-                        .init(color: .black.opacity(0.58), location: 1)
+                        .init(color: .black.opacity(0.50), location: 1)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
@@ -247,6 +285,21 @@ struct ArtistHeroView: View {
             }
             .frame(width: width, height: photoHeight)
             .clipped()
+            // 照片与压暗渐变整组一起渐隐：任何一层单独
+            // 留下硬下边缘，都会在 Hero 与内容区之间
+            // 形成一条看得见的分界线。
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.55),
+                        .init(color: .black.opacity(0.45), location: 0.78),
+                        .init(color: .clear, location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -305,7 +358,7 @@ struct ArtistHeroView: View {
             Button(action: button.action) {
                 Image(systemName: button.systemImage)
                     .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ink)
                     .frame(width: 46, height: 46)
             }
             .buttonStyle(.glass)
@@ -336,10 +389,10 @@ struct ArtistHeroView: View {
             Button(action: button.action) {
                 Image(systemName: button.systemImage)
                     .font(.system(size: 19, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(ink)
                     .frame(width: 46, height: 46)
                     .artistGlass(interactive: true, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                    .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
                     .contentShape(Circle())
             }
             .buttonStyle(.pressable)
@@ -353,6 +406,8 @@ struct ArtistHeroView: View {
 // MARK: - Section title
 
 struct ArtistSectionTitle: View {
+    @Environment(\.detailInk) private var ink
+
     let title: String
     var action: (() -> Void)?
 
@@ -363,10 +418,10 @@ struct ArtistSectionTitle: View {
                     HStack(spacing: 4) {
                         Text(title)
                             .font(.system(size: 22, weight: .bold))
-                            .foregroundColor(.white)
+                            .foregroundColor(ink)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.white.opacity(0.45))
+                            .foregroundColor(ink.opacity(0.45))
                     }
                     .contentShape(Rectangle())
                 }
@@ -374,7 +429,7 @@ struct ArtistSectionTitle: View {
             } else {
                 Text(title)
                     .font(.system(size: 22, weight: .bold))
-                    .foregroundColor(.white)
+                    .foregroundColor(ink)
             }
             Spacer()
         }
@@ -384,6 +439,8 @@ struct ArtistSectionTitle: View {
 // MARK: - Latest release card
 
 struct ArtistLatestReleaseCard: View {
+    @Environment(\.detailInk) private var ink
+
     let album: AlbumSummary
 
     var body: some View {
@@ -394,38 +451,38 @@ struct ArtistLatestReleaseCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
+                            .strokeBorder(ink.opacity(0.12), lineWidth: 0.8)
                     )
                 VStack(alignment: .leading, spacing: 4) {
                     Text("最新发行")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.62))
+                        .foregroundColor(ink.opacity(0.62))
                     if album.publishTime > 0 {
                         Text(Formatters.date(fromMS: album.publishTime))
                             .font(.system(size: 12))
-                            .foregroundColor(.white.opacity(0.62))
+                            .foregroundColor(ink.opacity(0.62))
                     }
                     Text(album.name)
                         .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(.white)
+                        .foregroundColor(ink)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     if album.size > 0 {
                         Text("\(album.size) 首歌曲")
                             .font(.system(size: 12))
-                            .foregroundColor(.white.opacity(0.62))
+                            .foregroundColor(ink.opacity(0.62))
                     }
                 }
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.45))
+                    .foregroundColor(ink.opacity(0.45))
             }
             .padding(14)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(ink.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.8)
+                    .strokeBorder(ink.opacity(0.08), lineWidth: 0.8)
             )
             .contentShape(Rectangle())
         }
@@ -436,6 +493,8 @@ struct ArtistLatestReleaseCard: View {
 // MARK: - Album shelf card
 
 struct ArtistAlbumShelfCard: View {
+    @Environment(\.detailInk) private var ink
+
     let album: AlbumSummary
     var size: CGFloat = 152
 
@@ -447,18 +506,18 @@ struct ArtistAlbumShelfCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.8)
+                            .strokeBorder(ink.opacity(0.10), lineWidth: 0.8)
                     )
                     .shadow(color: .black.opacity(0.25), radius: 10, y: 6)
                 Text(album.name)
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(.white)
+                    .foregroundColor(ink)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                 if !album.publishYear.isEmpty {
                     Text(album.publishYear)
                         .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.58))
+                        .foregroundColor(ink.opacity(0.58))
                 }
             }
             .frame(width: size, alignment: .leading)
@@ -557,6 +616,8 @@ struct ArtistMenuItem: Identifiable {
 /// 搜索小球与搜索框同一 glassEffectID，在 GlassEffectContainer
 /// 里形变过渡。旧系统回落到自绘玻璃 + 玻璃菜单卡。
 struct ArtistTopBar: View {
+    @Environment(\.detailInk) private var ink
+
     @Binding var searchQuery: String
     @Binding var searchExpanded: Bool
     let pageWidth: CGFloat
@@ -585,7 +646,6 @@ struct ArtistTopBar: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .environment(\.colorScheme, .dark)
     }
 
     // MARK: Native Liquid Glass top bar (iOS/macOS 26)
@@ -620,7 +680,7 @@ struct ArtistTopBar: View {
         Button(action: onBack) {
             Image(systemName: "chevron.left")
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(ink)
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
@@ -642,7 +702,7 @@ struct ArtistTopBar: View {
         } label: {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(ink)
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
@@ -657,12 +717,12 @@ struct ArtistTopBar: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(ink.opacity(0.85))
             TextField(searchPlaceholder, text: $searchQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 15))
-                .foregroundStyle(.white)
-                .tint(.white)
+                .foregroundStyle(ink)
+                .tint(ink)
                 .focused($searchFocused)
                 .submitLabel(.search)
                 .onSubmit { searchFocused = false }
@@ -686,7 +746,7 @@ struct ArtistTopBar: View {
         Button { collapseSearch() } label: {
             Image(systemName: "xmark")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(ink)
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
@@ -707,7 +767,7 @@ struct ArtistTopBar: View {
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ink)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -723,7 +783,7 @@ struct ArtistTopBar: View {
         ShareLink(item: shareText) {
             Image(systemName: "square.and.arrow.up")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(ink)
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
@@ -805,10 +865,10 @@ struct ArtistTopBar: View {
         Button { collapseSearch() } label: {
             Image(systemName: "xmark")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(.white)
+                .foregroundColor(ink)
                 .frame(width: 44, height: 44)
                 .artistGlass(interactive: true, in: Circle())
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -819,10 +879,10 @@ struct ArtistTopBar: View {
         Button(action: onBack) {
             Image(systemName: "chevron.left")
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundColor(.white)
+                .foregroundColor(ink)
                 .frame(width: 44, height: 44)
                 .artistGlass(interactive: true, in: Circle())
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -839,10 +899,10 @@ struct ArtistTopBar: View {
         } label: {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundColor(.white)
+                .foregroundColor(ink)
                 .frame(width: 44, height: 44)
                 .artistGlass(interactive: true, in: Circle())
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -853,12 +913,12 @@ struct ArtistTopBar: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(.white.opacity(0.85))
+                .foregroundColor(ink.opacity(0.85))
             TextField(searchPlaceholder, text: $searchQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 15))
-                .foregroundColor(.white)
-                .tint(.white)
+                .foregroundColor(ink)
+                .tint(ink)
                 .focused($searchFocused)
                 .submitLabel(.search)
                 .onSubmit { searchFocused = false }
@@ -872,7 +932,7 @@ struct ArtistTopBar: View {
         .frame(maxWidth: .infinity)
         .frame(height: 44)
         .artistGlass(interactive: true, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+        .overlay(Capsule().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
         .contentShape(Capsule())
         .accessibilityLabel(searchAccessibilityLabel)
     }
@@ -887,7 +947,7 @@ struct ArtistTopBar: View {
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(ink)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -896,7 +956,7 @@ struct ArtistTopBar: View {
         }
         .frame(width: 88, height: 44)
         .artistGlass(interactive: true, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+        .overlay(Capsule().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
     }
 
     @ViewBuilder
@@ -905,7 +965,7 @@ struct ArtistTopBar: View {
             ShareLink(item: shareText) {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(ink)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -918,7 +978,7 @@ struct ArtistTopBar: View {
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(ink)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -932,7 +992,7 @@ struct ArtistTopBar: View {
             ForEach(menuItems) { item in
                 if item.showsDividerBefore {
                     Divider()
-                        .overlay(Color.white.opacity(0.14))
+                        .overlay(ink.opacity(0.14))
                         .padding(.horizontal, 22)
                         .padding(.vertical, 6)
                 }
@@ -950,7 +1010,7 @@ struct ArtistTopBar: View {
                             .frame(width: 26)
                         Text(item.title)
                             .font(.system(size: 17))
-                            .foregroundColor(.white)
+                            .foregroundColor(ink)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 22)
@@ -966,12 +1026,12 @@ struct ArtistTopBar: View {
         .frame(width: min(320, max(240, pageWidth - 32)))
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
         .background(
-            Color.black.opacity(0.34),
+            ink.opacity(0.06),
             in: RoundedRectangle(cornerRadius: 28, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8)
+                .strokeBorder(ink.opacity(0.14), lineWidth: 0.8)
         )
         .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
     }
@@ -993,6 +1053,7 @@ struct ArtistTopBar: View {
 // MARK: - Full song list / album grid subpages
 
 struct ArtistAllSongsView: View {
+    @State private var immersiveIsLight = false
     let title: String
     let tracks: [Track]
     var source: PlaySource = .none
@@ -1022,9 +1083,10 @@ struct ArtistAllSongsView: View {
                 .padding(.top, 8)
                 .frame(maxWidth: .infinity)
             }
-            .background { ArtistFusedBackground(imageURL: backgroundURL) }
+            .background { ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight) }
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .navigationTitle(title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -1033,6 +1095,7 @@ struct ArtistAllSongsView: View {
 }
 
 struct ArtistAlbumGridView: View {
+    @State private var immersiveIsLight = false
     let title: String
     let albums: [AlbumSummary]
     var backgroundURL: URL?
@@ -1053,9 +1116,10 @@ struct ArtistAlbumGridView: View {
                 .frame(maxWidth: .infinity)
                 PlayerClearanceSpacer()
             }
-            .background { ArtistFusedBackground(imageURL: backgroundURL) }
+            .background { ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight) }
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .navigationTitle(title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

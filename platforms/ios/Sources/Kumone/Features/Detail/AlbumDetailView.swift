@@ -13,6 +13,7 @@ struct AlbumDetailView: View {
     @State private var errorMessage: String?
     @State private var filter = ""
     @State private var searchExpanded = false
+    @State private var immersiveIsLight = false
     @State private var previewImage: PreviewImage?
     @State private var artistRoute: ArtistRoute?
 
@@ -44,7 +45,7 @@ struct AlbumDetailView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: album?.picUrl?.resizedImageURL(512))
+                ArtistFusedBackground(imageURL: album?.picUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
 
                 ScrollView {
                     Color.clear.frame(height: 0).bottomDockScrollProbe()
@@ -59,7 +60,6 @@ struct AlbumDetailView: View {
                                 Task { await load() }
                             }
                             .frame(minHeight: 520)
-                            .environment(\.colorScheme, .dark)
                         }
                         PlayerClearanceSpacer()
                     }
@@ -87,7 +87,8 @@ struct AlbumDetailView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
         .navigationDestination(item: $artistRoute) { route in
             ArtistDetailView(artistID: route.id)
@@ -145,7 +146,6 @@ struct AlbumDetailView: View {
                     title: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "此专辑暂时没有歌曲" : "没有找到相关歌曲"
                 )
                 .frame(minHeight: 220)
-                .environment(\.colorScheme, .dark)
             } else {
                 TrackListView(
                     tracks: filteredTracks,
@@ -158,7 +158,6 @@ struct AlbumDetailView: View {
                 .padding(.horizontal, 6)
             }
         }
-        .environment(\.colorScheme, .dark)
 
         if !otherAlbums.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
@@ -174,7 +173,6 @@ struct AlbumDetailView: View {
                     .padding(.horizontal, 16)
                 }
             }
-            .environment(\.colorScheme, .dark)
         }
     }
 

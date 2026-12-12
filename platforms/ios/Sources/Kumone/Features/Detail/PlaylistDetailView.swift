@@ -80,6 +80,7 @@ struct PlaylistDetailView: View {
     @State private var isUpdatingSubscription = false
     @State private var previewImage: PreviewImage?
     @State private var searchExpanded = false
+    @State private var immersiveIsLight = false
     #if os(iOS)
     @State private var showBatchDownload = false
     #endif
@@ -107,7 +108,7 @@ struct PlaylistDetailView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: model.detail?.coverImgUrl?.resizedImageURL(512))
+                ArtistFusedBackground(imageURL: model.detail?.coverImgUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
 
                 ScrollView {
                     Color.clear.frame(height: 0).bottomDockScrollProbe()
@@ -122,7 +123,6 @@ struct PlaylistDetailView: View {
                                 Task { await model.load() }
                             }
                             .frame(minHeight: 520)
-                            .environment(\.colorScheme, .dark)
                         }
                         PlayerClearanceSpacer()
                     }
@@ -150,7 +150,8 @@ struct PlaylistDetailView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
         .task(id: playlistID) {
             await model.load()
@@ -222,7 +223,6 @@ struct PlaylistDetailView: View {
                     title: trimmedFilter.isEmpty ? "歌单暂无歌曲" : "没有找到相关歌曲"
                 )
                 .frame(minHeight: 220)
-                .environment(\.colorScheme, .dark)
             } else {
                 TrackListView(
                     tracks: model.filteredTracks,
@@ -241,13 +241,12 @@ struct PlaylistDetailView: View {
             if model.isLoadingMore {
                 HStack {
                     Spacer()
-                    ProgressView().controlSize(.small).tint(.white)
+                    ProgressView().controlSize(.small).tint(.primary)
                     Spacer()
                 }
                 .padding(.vertical, 12)
             }
         }
-        .environment(\.colorScheme, .dark)
     }
 
     // MARK: - … menu (glass card items, all wired to real actions)

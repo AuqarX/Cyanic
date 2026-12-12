@@ -79,6 +79,7 @@ struct LXArtistDetailView: View {
     @State private var pageWidth: CGFloat = 0
     @State private var searchQuery = ""
     @State private var searchExpanded = false
+    @State private var immersiveIsLight = false
     @State private var showInfo = false
     @State private var showAllSongs = false
 
@@ -129,7 +130,7 @@ struct LXArtistDetailView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: resolvedImageURL)
+                ArtistFusedBackground(imageURL: resolvedImageURL, isLight: $immersiveIsLight)
 
                 ScrollView {
                     Color.clear.frame(height: 0).bottomDockScrollProbe()
@@ -138,22 +139,19 @@ struct LXArtistDetailView: View {
 
                         if model.isLoading && !model.hasLoaded {
                             ProgressView()
-                                .tint(.white)
+                                .tint(.primary)
                                 .frame(maxWidth: .infinity, minHeight: 280)
                         } else if let errorMessage = model.errorMessage, model.tracks.isEmpty {
                             ErrorStateView(message: errorMessage) {
                                 Task { await model.load(source: source, artistName: artistName, artistID: artistID) }
                             }
                             .frame(minHeight: 280)
-                            .environment(\.colorScheme, .dark)
                         } else if model.tracks.isEmpty {
                             EmptyStateView(icon: "person.crop.circle", title: "该音源没有返回此歌手的歌曲")
                                 .frame(minHeight: 280)
-                                .environment(\.colorScheme, .dark)
                         } else if isSearching && filteredTracks.isEmpty {
                             EmptyStateView(icon: "magnifyingglass", title: "没有找到相关内容")
                                 .frame(minHeight: 260)
-                                .environment(\.colorScheme, .dark)
                         } else {
                             songsSection
                         }
@@ -184,7 +182,8 @@ struct LXArtistDetailView: View {
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { pageWidth = $0 }
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
         .task(id: "\(source.rawValue)-\(artistID ?? artistName)") {
             await model.load(source: source, artistName: artistName, artistID: artistID)
@@ -306,6 +305,5 @@ struct LXArtistDetailView: View {
             }
             .padding(.horizontal, 6)
         }
-        .environment(\.colorScheme, .dark)
     }
 }

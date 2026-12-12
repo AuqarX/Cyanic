@@ -48,6 +48,7 @@ struct LXPlaylistDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var filter = ""
     @State private var searchExpanded = false
+    @State private var immersiveIsLight = false
     @State private var previewImage: PreviewImage?
     #if os(iOS)
     @State private var showBatchDownload = false
@@ -71,7 +72,7 @@ struct LXPlaylistDetailView: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: model.detail?.coverURL?.resizedImageURL(512))
+                ArtistFusedBackground(imageURL: model.detail?.coverURL?.resizedImageURL(512), isLight: $immersiveIsLight)
 
                 ScrollView {
                     Color.clear.frame(height: 0).bottomDockScrollProbe()
@@ -86,7 +87,6 @@ struct LXPlaylistDetailView: View {
                                 Task { await model.load(source: source, playlistID: playlistID, force: true) }
                             }
                             .frame(minHeight: 520)
-                            .environment(\.colorScheme, .dark)
                         }
                         PlayerClearanceSpacer()
                     }
@@ -114,7 +114,8 @@ struct LXPlaylistDetailView: View {
             }
             .ignoresSafeArea(.container, edges: .top)
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
         .task {
             await model.load(source: source, playlistID: playlistID)
@@ -166,7 +167,6 @@ struct LXPlaylistDetailView: View {
                     title: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "歌单暂无歌曲" : "没有找到相关歌曲"
                 )
                 .frame(minHeight: 220)
-                .environment(\.colorScheme, .dark)
             } else {
                 TrackListView(
                     tracks: filteredTracks,
@@ -177,7 +177,6 @@ struct LXPlaylistDetailView: View {
                 .padding(.horizontal, 6)
             }
         }
-        .environment(\.colorScheme, .dark)
     }
 
     private func metadataLine(_ detail: LXPlaylistDetail) -> String {
