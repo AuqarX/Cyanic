@@ -44,6 +44,11 @@ struct EchoBottomDock: View {
     /// 转场用的 nowPlayingTransitionSource）。
     @Namespace private var miniPlayerNamespace
 
+    /// 底栏行内元素的几何配对：搜索球和搜索条是同一个 id，点搜索时
+    /// 右侧圆球连续拉长成整宽搜索条，退出时连续缩回圆球；tab 圆按钮
+    /// 跨下沉/搜索两态也是同一个 id，原地保持不闪烁。
+    @Namespace private var dockMorphNamespace
+
     private let rowHeight: CGFloat = 64
     private let ballSize: CGFloat = 52
     private let sideInset: CGFloat = 12
@@ -82,7 +87,9 @@ struct EchoBottomDock: View {
         }
         .padding(.bottom, 6)
         .animation(.spring(response: 0.38, dampingFraction: 0.86), value: isDocked)
-        .animation(.spring(response: 0.32, dampingFraction: 0.9), value: searching)
+        // 搜索展开/收回放慢一点：搜索球拉长成搜索条的行程要看得清、
+        // 明显。迷你播放器在搜索态的上移/落回共用这根弹簧，同步走。
+        .animation(.spring(response: 0.45, dampingFraction: 0.85), value: searching)
         .onChange(of: searching) { isOn in
             // 打开搜索页不自动弹键盘，用户点搜索框才聚焦；退出搜索时收键盘。
             if !isOn {
@@ -92,20 +99,26 @@ struct EchoBottomDock: View {
     }
 
     /// 一行里放什么由形态定；HStack 本身始终是同一个，靠子视图的增删做转场。
+    /// 搜索球和搜索条用 matchedGeometryEffect 配对（id "search"）：点搜索时
+    /// 右侧圆球连续拉长成整宽搜索条，退出时连续缩回，不做缩放/渐隐转场。
+    /// tab 圆按钮跨下沉/搜索两态配对（id "tabCircle"）原地保持；tab 栏
+    /// 内容是四格标签，形变会挤压变形，只做快速渐隐，不跟搜索形变打架。
     private var row: some View {
         HStack(spacing: 8) {
             if searching {
                 // 搜索态：圆形首页按钮 + 搜索框，迷你播放器在上面浮着。
                 tabCircle(action: onCloseSearch, label: currentItem?.title ?? "返回")
-                    .transition(.opacity)
+                    .matchedGeometryEffect(id: "tabCircle", in: dockMorphNamespace)
+                    .transition(.opacity.animation(.easeOut(duration: 0.2)))
                 searchField
-                    // 从右边那颗球的位置往左长出来
-                    .transition(.scale(scale: 0.14, anchor: .trailing).combined(with: .opacity))
+                    .matchedGeometryEffect(id: "search", in: dockMorphNamespace)
+                    .transition(.identity)
             } else if isCollapsed {
                 // 下沉态：tab 栏整个收掉，只留一颗当前 tab 的圆按钮。
                 tabCircle(action: { collapse.expandByUser() },
                           label: currentItem?.title ?? "展开底栏")
-                    .transition(.opacity)
+                    .matchedGeometryEffect(id: "tabCircle", in: dockMorphNamespace)
+                    .transition(.opacity.animation(.easeOut(duration: 0.2)))
                 if player.hasCurrentTrack {
                     IOSMiniPlayerBar(presentation: .docked)
                         .nowPlayingTransitionSource(in: transitionNamespace)
@@ -114,16 +127,20 @@ struct EchoBottomDock: View {
                 } else {
                     Spacer(minLength: 0)
                 }
-                // 搜索球在展开/下沉两态位置尺寸不变，不做渐隐，原地保持。
+                // 搜索球在展开/下沉两态位置尺寸不变，配对后原地保持；
+                // 点搜索时从这里连续拉长成搜索条。
                 searchBall
+                    .matchedGeometryEffect(id: "search", in: dockMorphNamespace)
                     .transition(.identity)
             } else {
                 GlassTabBar(items: items, selection: $selection) { tab in
                     onReselect(tab)
                 }
-                .transition(.opacity)
-                // 搜索球在展开/下沉两态位置尺寸不变，不做渐隐，原地保持。
+                .transition(.opacity.animation(.easeOut(duration: 0.2)))
+                // 搜索球在展开/下沉两态位置尺寸不变，配对后原地保持；
+                // 点搜索时从这里连续拉长成搜索条。
                 searchBall
+                    .matchedGeometryEffect(id: "search", in: dockMorphNamespace)
                     .transition(.identity)
             }
         }
@@ -172,7 +189,9 @@ struct EchoBottomDock: View {
         .accessibilityLabel("搜索")
     }
 
-    /// 搜索横条：从搜索球的位置向左展开，圆角始终是高度的一半。
+    /// 搜索横条：和搜索球几何配对，点搜索时从右侧圆球连续拉长成整宽
+    /// 胶囊。内部始终按最终尺寸布局，靠胶囊裁剪让 placeholder 在拉长
+    /// 过程中逐步露出，放大镜随框左边缘滑到左端，内容不被缩放变形。
     private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
@@ -207,6 +226,9 @@ struct EchoBottomDock: View {
         .frame(maxWidth: .infinity)
         .frame(height: ballSize)
         .liquidGlass(interactive: true, in: Capsule())
+        // 形变拉长时把内容裁在胶囊里：placeholder 逐步露出，
+        // 不溢出、不跟着框缩放变形。
+        .clipShape(Capsule())
         .contentShape(Capsule())
         .overlay { Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
         .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
