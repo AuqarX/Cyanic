@@ -47,6 +47,9 @@ struct EchoBottomDock: View {
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
 
     @FocusState private var fieldFocused: Bool
+    /// 搜索球↔搜索条的玻璃形变身份：同一容器内同一
+    /// glassEffectID，小球胀开成搜索条、收起缩回小球。
+    @Namespace private var searchGlassNamespace
     /// 搜索形变进度 0...1：0 是搜索球，1 是整宽搜索条，弹簧驱动。
     @State private var searchProgress: CGFloat = 0
 
@@ -194,9 +197,10 @@ struct EchoBottomDock: View {
         .animation(.spring(response: 0.45, dampingFraction: 0.85), value: tabBarMinimizes)
         .onAppear { searchProgress = searching ? 1 : 0 }
         .onChange(of: searching) { isOn in
-            // 搜索球拉长成搜索条 / 缩回圆球，行程放慢到看得清；
-            // 迷你播放器升回浮动态共用这根弹簧，同步走。
-            withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) {
+            // 搜索球胀开成搜索条 / 缩回圆球：与底栏衬底滑动
+            // 同一根弹簧（带轻微过冲），玻璃形变和迷你播放器
+            // 升回浮动态共用它，同步走。
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
                 searchProgress = isOn ? 1 : 0
             }
             // 打开搜索页不自动弹键盘，用户点搜索框才聚焦；退出搜索时收键盘。
@@ -285,18 +289,7 @@ struct EchoBottomDock: View {
                     .onSubmit { fieldFocused = false }
 
                 if !dock.query.isEmpty {
-                    Button {
-                        dock.query = ""
-                        fieldFocused = true
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 14))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 30, height: 30)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清空搜索")
+                    clearButton
                 }
             }
             .padding(.horizontal, 15)
@@ -325,7 +318,7 @@ struct EchoBottomDock: View {
             .allowsHitTesting(false)
         }
         .frame(width: rect.width, height: rect.height, alignment: .topLeading)
-        .liquidGlass(interactive: true, in: Capsule())
+        .modifier(SearchGlassModifier(namespace: searchGlassNamespace))
         // 拉长时把输入框裁在胶囊里逐步露出，不溢出。
         .clipShape(Capsule())
         .contentShape(Capsule())
@@ -358,6 +351,60 @@ struct EchoBottomDock: View {
             .accessibilityHidden(searching)
         }
         .position(x: rect.midX, y: rect.midY)
+    }
+
+    /// 搜索条里的 × 清空钮：iOS 26 用原生玻璃圆钮（.glass
+    /// 按钮样式，圆形边框），旧系统回落到原来的填充圆钮。
+    @ViewBuilder
+    private var clearButton: some View {
+        if #available(iOS 26.0, *) {
+            Button {
+                dock.query = ""
+                fieldFocused = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .frame(width: 26, height: 26)
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .accessibilityLabel("清空搜索")
+        } else {
+            Button {
+                dock.query = ""
+                fieldFocused = true
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("清空搜索")
+        }
+    }
+}
+
+/// 搜索元素玻璃：搜索球与搜索条是同一个玻璃元素，同一
+/// GlassEffectContainer 内带同一 glassEffectID，frame 随
+/// 搜索进度弹簧插值时玻璃液态胀开/缩回。条体用 `.regular`
+/// 玻璃保证输入文字清晰（.clear 太透、文字压不住）；
+/// interactive 让按压高光跟手。旧系统回落材质。
+private struct SearchGlassModifier: ViewModifier {
+    let namespace: Namespace.ID
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer {
+                content
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .glassEffectID("searchDock", in: namespace)
+            }
+        } else {
+            content.background(.regularMaterial, in: Capsule())
+        }
     }
 }
 #endif
