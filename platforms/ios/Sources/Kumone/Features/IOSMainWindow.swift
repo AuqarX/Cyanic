@@ -1285,43 +1285,134 @@ private enum NowPlayingTransitionID {
 
 enum BeansScrollCollapse {
     static let coordinateSpace = "beans.bottomBarScroll"
-    /// 内容向上滚过多少点后收起底栏
+    /// 内容确实滑下去一截的判定线（精选搜索走哪套界面看这个）。
     static let triggerOffset: CGFloat = 14
+    /// 跟手收缩的滚动行程：累积滚动 72pt，底栏从完全展开
+    /// 连续形变到完全收起；反向滚动按同一比例立刻反向。
+    static let scrubDistance: CGFloat = 72
 }
 
+/// 底栏收缩状态。核心是连续的 `collapseProgress`（0 展开、1 收起）：
+/// 滚动观察把偏移增量喂进来，进度按增量累积并 clamp，底栏所有
+/// frame 都由这个进度插值，所以手指推多少、形变多少，反向滚立刻
+/// 反向。滚动停在中间时用弹簧落定到最近的一端，不卡半成品形态。
+/// `isCollapsed` 只表示落定后的状态，给搜索路由等布尔判断用。
 final class BottomBarCollapseStore: ObservableObject {
     static let shared = BottomBarCollapseStore()
 
     @Published private(set) var isCollapsed = false
+    /// 连续收缩进度 0...1，滚动 scrub 直接驱动它（不带动画，
+    /// 跟手）；落定/手动展开收起时才用弹簧动画它。
+    @Published private(set) var collapseProgress: CGFloat = 0
     /// 内容确实滑过一截。手动展开底栏时它仍为真，用来判断精选搜索小球该走哪套界面。
     @Published private(set) var hasScrolledDown = false
-    /// 用户点小球手动展开后，滚回顶部前不再自动收起
+    /// 用户点小球手动展开后，切换到别的已滚动页面时先保持展开；
+    /// 同一页面再往下滚则解除，重新跟手收起（和原生一致）。
     private var userExpanded = false
+    /// 上一次上报偏移的滚动源和它的偏移：增量只在同一源内算，
+    /// 换页面/进详情时按新源的绝对偏移同步状态，避免把两个
+    /// 页面的偏移差误算成一次大滚动。
+    private var lastSource: UUID?
+    private var lastOffset: CGFloat?
+    /// 手指还按在滚动视图上时不落定，形变停在手指停的位置。
+    private var isScrollInteracting = false
+    private var settleWorkItem: DispatchWorkItem?
 
-    func update(offset: CGFloat) {
+    func update(offset: CGFloat, source: UUID? = nil) {
+        guard offset.isFinite else { return }
         let down = offset > BeansScrollCollapse.triggerOffset
-        if !down { userExpanded = false }
         if hasScrolledDown != down { hasScrolledDown = down }
-        if down, userExpanded { return }
-        setCollapsed(down)
+        if !down { userExpanded = false }
+
+        let sourceChanged = source != nil && source != lastSource
+        if sourceChanged || lastOffset == nil {
+            // 换了滚动源（切 tab、进/出详情页）：按新源的绝对位置
+            // 同步落定状态，弹簧过渡，不把偏移差当滚动增量。
+            lastSource = source
+            lastOffset = offset
+            cancelSettle()
+            let target: CGFloat = (down && !userExpanded) ? 1 : 0
+            animateProgress(to: target)
+            return
+        }
+
+        let delta = offset - (lastOffset ?? offset)
+        lastOffset = offset
+        guard delta != 0 else { return }
+        // 回到顶部（含下拉过冲）必然完全展开，不留半成品进度。
+        if offset <= 0 {
+            cancelSettle()
+            setProgress(0)
+            return
+        }
+        // 手动展开后同一页面再往下滚：解除保持，重新跟手收起。
+        if delta > 0 { userExpanded = false }
+        // 跟手 scrub：进度按滚动增量累积，不带动画，手指停哪
+        // 形变停哪；快速来回滑也只是进度来回走，不卡中间态。
+        setProgress(collapseProgress + delta / BeansScrollCollapse.scrubDistance)
+        scheduleSettle()
+    }
+
+    /// iOS 18 滚动阶段：手指跟踪/按住时不落定，松手进入
+    /// 减速/静止后再落定。探针式观察没有阶段，靠停更防抖。
+    func updateScrollInteraction(_ active: Bool) {
+        isScrollInteracting = active
+        if active {
+            cancelSettle()
+        } else {
+            scheduleSettle(delay: 0.08)
+        }
     }
 
     func expandByUser() {
         userExpanded = true
-        setCollapsed(false)
+        cancelSettle()
+        animateProgress(to: 0)
     }
 
-    /// 下滑迷你播放器：直接收起底栏。滚回顶部时 update(offset:) 会再展开。
+    /// 下滑迷你播放器：直接收起底栏。之后往回滚会跟手展开。
     func collapseByUser() {
         userExpanded = false
-        setCollapsed(true)
+        cancelSettle()
+        animateProgress(to: 1)
     }
 
-    private func setCollapsed(_ value: Bool) {
-        guard value != isCollapsed else { return }
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-            isCollapsed = value
+    private func setProgress(_ value: CGFloat) {
+        let clamped = min(max(value, 0), 1)
+        if clamped != collapseProgress { collapseProgress = clamped }
+        if clamped >= 0.999 {
+            if !isCollapsed { isCollapsed = true }
+        } else if clamped <= 0.001 {
+            if isCollapsed { isCollapsed = false }
         }
+    }
+
+    private func animateProgress(to target: CGFloat) {
+        let collapsed = target >= 0.5
+        guard target != collapseProgress || collapsed != isCollapsed else { return }
+        withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) {
+            collapseProgress = target
+            isCollapsed = collapsed
+        }
+    }
+
+    /// 滚动停更一小段时间后落定到最近的一端（过半收起、
+    /// 未过半展开）。手指还按着时不落定。
+    private func scheduleSettle(delay: TimeInterval = 0.18) {
+        cancelSettle()
+        guard collapseProgress > 0.001, collapseProgress < 0.999,
+              !isScrollInteracting else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isScrollInteracting else { return }
+            self.animateProgress(to: self.collapseProgress >= 0.5 ? 1 : 0)
+        }
+        settleWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelSettle() {
+        settleWorkItem?.cancel()
+        settleWorkItem = nil
     }
 }
 
@@ -1329,6 +1420,8 @@ final class BottomBarCollapseStore: ObservableObject {
 /// iOS 18 起改用 `onScrollGeometryChange`（见 `BeansScrollCollapseScrollModifier`），
 /// 因为 LazyVStack 的 background 几何在滚动中并不可靠，精选页会永远停在展开态。
 struct BeansScrollCollapseTracker: ViewModifier {
+    @State private var sourceID = UUID()
+
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content
@@ -1337,9 +1430,11 @@ struct BeansScrollCollapseTracker: ViewModifier {
                 GeometryReader { proxy in
                     let minY = proxy.frame(in: .named(BeansScrollCollapse.coordinateSpace)).minY
                     Color.clear
-                        .onAppear { BottomBarCollapseStore.shared.update(offset: -minY) }
+                        .onAppear {
+                            BottomBarCollapseStore.shared.update(offset: -minY, source: sourceID)
+                        }
                         .onChange(of: minY) { value in
-                            BottomBarCollapseStore.shared.update(offset: -value)
+                            BottomBarCollapseStore.shared.update(offset: -value, source: sourceID)
                         }
                 }
             }
@@ -1347,15 +1442,24 @@ struct BeansScrollCollapseTracker: ViewModifier {
     }
 }
 
-/// 挂在 ScrollView 本身，用系统滚动几何驱动底栏折叠（iOS 18+）。
+/// 挂在 ScrollView 本身，用系统滚动几何驱动底栏折叠（iOS 18+）：
+/// 偏移增量驱动跟手 scrub，滚动阶段决定何时落定。
 struct BeansScrollCollapseScrollModifier: ViewModifier {
+    @State private var sourceID = UUID()
+
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
-            content.onScrollGeometryChange(for: CGFloat.self) { geometry in
-                geometry.contentOffset.y + geometry.contentInsets.top
-            } action: { _, offset in
-                BottomBarCollapseStore.shared.update(offset: offset)
-            }
+            content
+                .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                    geometry.contentOffset.y + geometry.contentInsets.top
+                } action: { _, offset in
+                    BottomBarCollapseStore.shared.update(offset: offset, source: sourceID)
+                }
+                .onScrollPhaseChange { _, phase in
+                    BottomBarCollapseStore.shared.updateScrollInteraction(
+                        phase == .interacting || phase == .tracking
+                    )
+                }
         } else {
             content
         }
@@ -1367,6 +1471,7 @@ struct BeansScrollCollapseScrollModifier: ViewModifier {
 /// 详情页这类滚动容器不用改结构、也不用 coordinateSpace，插一行就能接上。
 struct BottomDockScrollProbe: ViewModifier {
     @State private var originY: CGFloat?
+    @State private var sourceID = UUID()
 
     func body(content: Content) -> some View {
         content.background {
@@ -1379,7 +1484,10 @@ struct BottomDockScrollProbe: ViewModifier {
                     .onChange(of: y) { newValue in
                         let base = originY ?? newValue
                         if originY == nil { originY = newValue }
-                        BottomBarCollapseStore.shared.update(offset: base - newValue)
+                        BottomBarCollapseStore.shared.update(
+                            offset: base - newValue,
+                            source: sourceID
+                        )
                     }
             }
         }
@@ -1523,6 +1631,20 @@ struct IOSMiniPlayerBar: View {
     @ObservedObject private var bottomCollapse = BottomBarCollapseStore.shared
     @AppStorage("moumusic.miniPlayerSwipeTracks") private var swipeTracksEnabled = true
     let presentation: Presentation
+    /// 底栏 dock 形变进度：0 是浮在底栏上方的整宽条，1 是落进
+    /// 底栏行的窄胶囊。非空时内部布局（封面尺寸/圆角、字号、
+    /// 下一首按钮宽度）全部随进度连续插值，同一个视图实例从头
+    /// 到尾，内容不换一套、不淡出；为空时沿用 presentation 的
+    /// 固定形态（系统 accessory 等旧路径）。
+    var dockMorphProgress: CGFloat? = nil
+
+    private var morph: CGFloat {
+        min(max(dockMorphProgress ?? (presentation.isDocked ? 1 : 0), 0), 1)
+    }
+
+    private func lerp(_ from: CGFloat, _ to: CGFloat) -> CGFloat {
+        from + (to - from) * morph
+    }
     /// 横滑时整条迷你播放器跟手位移，松手后整框滑出、下一首从另一侧滑入。
     @State private var dragOffset: CGFloat = 0
     @State private var containerWidth: CGFloat = 0
@@ -1574,7 +1696,7 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var content: some View {
-        HStack(spacing: presentation.isDocked ? 2 : 2) {
+        HStack(spacing: 0) {
             Button(action: showNowPlaying) {
                 trackSummary
             }
@@ -1582,9 +1704,11 @@ struct IOSMiniPlayerBar: View {
             .accessibilityLabel(nowPlayingAccessibilityLabel)
             .accessibilityHint("打开正在播放")
 
+            Color.clear.frame(width: 2, height: 1)
+
             Button(action: player.togglePlayPause) {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: presentation.isDocked ? 14 : 15, weight: .bold))
+                    .font(.system(size: lerp(15, 14), weight: .bold))
                     .foregroundStyle(.primary)
                     .frame(width: controlWidth, height: 44)
                     .contentShape(Rectangle())
@@ -1592,28 +1716,35 @@ struct IOSMiniPlayerBar: View {
             .buttonStyle(.pressable)
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
-            if !presentation.isInline && !presentation.isCompact && !presentation.isDocked {
+            if !presentation.isInline && !presentation.isCompact {
+                // 下一首不整颗消失：宽度随形变连续收窄到 0 并裁剪，
+                // 容器变窄时它被挤出去，而不是中途淡出换布局。
+                // 宽度里含原来它与暂停键之间的 2pt 间距。
                 Button(action: player.next) {
                     Image(systemName: "forward.fill")
-                        .font(.system(size: presentation.isDocked ? 13 : 14, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: controlWidth, height: 44)
+                        .frame(width: 38, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
                 .accessibilityLabel("下一首")
+                .accessibilityHidden(morph > 0.5)
+                .frame(width: 40 * (1 - morph), height: 44, alignment: .trailing)
+                .clipped()
+                .opacity(1 - morph)
+                .allowsHitTesting(morph < 0.5)
             }
         }
-        .padding(.leading, presentation.isDocked ? 10 : 12)
-        .padding(.trailing, presentation.isDocked ? 2 : 6)
+        .padding(.leading, lerp(12, 10))
+        .padding(.trailing, lerp(6, 2))
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
     }
 
     private var controlWidth: CGFloat {
-        if presentation.isDocked { return 28 }
         if presentation.isInline || presentation.isCompact { return 40 }
-        return 38
+        return lerp(38, 28)
     }
 
     /// 迷你播放器第二行：默认歌词，可在设置里改回歌手。
@@ -1633,7 +1764,7 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var trackSummary: some View {
-        HStack(alignment: .top, spacing: presentation.isDocked ? 7 : 8) {
+        HStack(alignment: .top, spacing: lerp(8, 7)) {
             CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
                 .frame(
                     width: artworkSize,
@@ -1663,27 +1794,34 @@ struct IOSMiniPlayerBar: View {
     }
 
     /// Collapsed, inline and docked covers stay circular; the floating bar keeps the rounded square.
+    /// dock 形变时圆角随进度连续长大到正圆，不瞬间换形状。
     private var coverShape: AnyShape {
-        presentation.isCompact || presentation.isInline || presentation.isDocked
+        if dockMorphProgress != nil {
+            return AnyShape(RoundedRectangle(
+                cornerRadius: lerp(Theme.Radius.small, 14),
+                style: .continuous
+            ))
+        }
+        return presentation.isCompact || presentation.isInline || presentation.isDocked
             ? AnyShape(Circle())
             : AnyShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
     }
 
     private var artworkSize: CGFloat {
-        if presentation.isDocked { return 28 }
         if presentation.isInline { return 28 }
-        return presentation.isCompact ? 26 : 36
+        if presentation.isCompact { return 26 }
+        return lerp(36, 28)
     }
 
     private var titleUIFont: UIFont {
         .systemFont(ofSize: presentation.isInline ? 10
-                    : (presentation.isDocked ? 12 : (presentation.isCompact ? 12 : 13.5)),
+                    : (presentation.isCompact ? 12 : lerp(13.5, 12)),
                     weight: .semibold)
     }
 
     private var artistUIFont: UIFont {
         .systemFont(ofSize: presentation.isInline ? 8
-                    : (presentation.isDocked ? 9 : (presentation.isCompact ? 9 : 10.5)))
+                    : (presentation.isCompact ? 9 : lerp(10.5, 9)))
     }
 
     private var titleFont: Font {
@@ -1696,9 +1834,8 @@ struct IOSMiniPlayerBar: View {
 
     private var metadataSpacing: CGFloat {
         if presentation.isInline { return 6 }
-        if presentation.isDocked { return 2 }
         if presentation.isCompact { return 12 }
-        return 3
+        return lerp(3, 2)
     }
 
     private var nowPlayingAccessibilityLabel: String {

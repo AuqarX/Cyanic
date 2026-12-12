@@ -10,18 +10,21 @@ final class SearchDockStore: ObservableObject {
     private init() {}
 }
 
-/// 底栏 + 迷你播放器的一体化 dock，复刻参考视频的三态：
+/// 底栏 + 迷你播放器的一体化 dock，复刻 Apple Music 的三态形变：
 ///
 ///   1. **展开**：胶囊底栏（四个 tab）+ 右侧搜索球，迷你播放器浮在底栏上方；
-///   2. **下沉**（页面往下滚）：tab 栏整个收掉，只剩一颗当前 tab 的圆形按钮
-///      （点它重新展开底栏），迷你播放器落下来跟它和搜索球排在同一行，
-///      只有暂停键、没有下一首（左右滑照样切歌）；
+///   2. **下沉**（页面往下滚）：tab 胶囊连续缩成左侧圆按钮，迷你播放器
+///      明显往下掉、变窄，落进圆按钮与搜索球之间同一行；
 ///   3. **搜索**：迷你播放器浮在上面，底下一行是圆形首页按钮（点它退出搜索）
-///      + 整宽搜索框。
+///      + 整宽搜索框，搜索球连续拉长成搜索条。
 ///
-/// 三种形态的底栏高度完全一致（`rowHeight`），切换时页面内容不会跟着跳；
-/// 名称、图标、每个 tab 点进去的页面都沿用原来的配置。
-/// 搜索页是同级页面（`page(.search)`），不是叠加层；底栏只负责搜索框。
+/// 形变不是视图增删 + 渐隐：迷你播放器、tab 胶囊、搜索球从头到尾
+/// 都是同一个视图实例，frame（位置/宽/高）由连续进度插值——
+/// 收缩进度来自滚动增量 scrub（见 `BottomBarCollapseStore`），
+/// 手指推多少形变多少、反向滚立刻反向；搜索进度由弹簧驱动。
+/// 容器 opacity 恒为 1，内部次要元素（tab 文字、下一首）才在
+/// 容器内部收窄/淡出。名称、图标、每个 tab 的页面沿用原配置；
+/// 搜索页是同级页面（`page(.search)`），不是叠加层。
 struct EchoBottomDock: View {
     let items: [GlassTabBar.Item]
     @Binding var selection: IOSTab
@@ -37,66 +40,125 @@ struct EchoBottomDock: View {
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
 
     @FocusState private var fieldFocused: Bool
-
-    /// 迷你播放器浮动形态和下沉形态之间的几何配对：下沉/展开时
-    /// 同一个框连续移动+缩放进出底栏行，而不是两个视图渐隐渐显。
-    /// 专用 namespace，不复用 transitionNamespace（那是全屏播放器
-    /// 转场用的 nowPlayingTransitionSource）。
-    @Namespace private var miniPlayerNamespace
-
-    /// 底栏行内元素的几何配对：搜索球和搜索条是同一个 id，点搜索时
-    /// 右侧圆球连续拉长成整宽搜索条，退出时连续缩回圆球；tab 圆按钮
-    /// 跨下沉/搜索两态也是同一个 id，原地保持不闪烁。
-    @Namespace private var dockMorphNamespace
+    /// 搜索形变进度 0...1：0 是搜索球，1 是整宽搜索条，弹簧驱动。
+    @State private var searchProgress: CGFloat = 0
 
     private let rowHeight: CGFloat = 64
     /// 搜索球 / tab 圆按钮 / 搜索条的直径（搜索条同高）：放大到
     /// 60pt 给搜索图标存在感，行高 64pt 里垂直居中。
     private let ballSize: CGFloat = 60
     /// tab 栏胶囊的上限宽度：不再占满剩余宽度，每格约 76pt，
-    /// 给搜索球腾空间；整行（tab 栏 + 间距 + 搜索球）作为一组
-    /// 居中，左右边距均衡。窄屏上胶囊会自动再收窄，球尺寸不变。
+    /// 给搜索球腾空间；展开态整行（tab 栏 + 间距 + 搜索球）作为
+    /// 一组居中。窄屏上胶囊会自动再收窄，球尺寸不变。
     private let tabBarMaxWidth: CGFloat = 312
     private let sideInset: CGFloat = 12
+    private let spacing: CGFloat = 8
+    private let miniHeight: CGFloat = 52
 
-    /// 底栏是不是收起来了（页面往下滚且「随滚动收起」开着）。
-    private var isCollapsed: Bool {
-        tabBarMinimizes && collapse.isCollapsed
-    }
-
-    /// 只有正在放歌、且底栏收起来的时候，迷你播放器才落到行里。
-    /// 搜索态不算：搜索时迷你播放器始终浮在上面。
-    private var isDocked: Bool {
-        isCollapsed && player.hasCurrentTrack
+    /// 有效收缩进度：「随滚动收起」关掉时恒为展开。
+    private var collapseProgress: CGFloat {
+        tabBarMinimizes ? collapse.collapseProgress : 0
     }
 
     private var currentItem: GlassTabBar.Item? {
         items.first { $0.tab == selection } ?? items.first
     }
 
-    var body: some View {
-        VStack(spacing: 8) {
-            // 展开态和搜索态：迷你播放器浮在底栏上方；只有下沉态才落到行里。
-            // 两种形态用 matchedGeometryEffect 配对，靠 isDocked / searching
-            // 的弹簧动画让框连续移动+缩放，不做渐隐转场。
-            if player.hasCurrentTrack && (!isDocked || searching) {
-                IOSMiniPlayerBar(presentation: .legacyOverlay)
-                    .nowPlayingTransitionSource(in: transitionNamespace)
-                    .matchedGeometryEffect(id: "miniPlayer", in: miniPlayerNamespace)
-                    .padding(.horizontal, sideInset)
-                    .transition(.identity)
-            }
+    /// 一帧的完整布局：三个容器的 frame 全部由进度插值算出。
+    private struct DockLayout {
+        var tabRect: CGRect
+        var searchRect: CGRect
+        var miniRect: CGRect
+        var expandedTabWidth: CGFloat
+        var searchFieldWidth: CGFloat
+        /// tab 胶囊→圆按钮的形变进度（收缩或搜索任一触发）。
+        var morphProgress: CGFloat
+        /// 迷你播放器下沉进度（搜索时回到浮动态）。
+        var miniProgress: CGFloat
+    }
 
-            row
-                .frame(height: rowHeight)
-                .padding(.horizontal, sideInset)
+    private func lerp(_ from: CGFloat, _ to: CGFloat, _ progress: CGFloat) -> CGFloat {
+        from + (to - from) * progress
+    }
+
+    private func lerp(_ from: CGRect, _ to: CGRect, _ progress: CGFloat) -> CGRect {
+        CGRect(
+            x: lerp(from.origin.x, to.origin.x, progress),
+            y: lerp(from.origin.y, to.origin.y, progress),
+            width: lerp(from.width, to.width, progress),
+            height: lerp(from.height, to.height, progress)
+        )
+    }
+
+    private func makeLayout(width: CGFloat) -> DockLayout {
+        let available = max(width - sideInset * 2, 0)
+        let expandedTabWidth = min(tabBarMaxWidth, max(available - ballSize - spacing, 0))
+        let rowY: CGFloat = player.hasCurrentTrack ? miniHeight + spacing : 0
+
+        // tab 胶囊：展开时与搜索球一组居中，收缩/搜索时缩到左侧圆按钮。
+        let expandedTabX = (width - (expandedTabWidth + spacing + ballSize)) / 2
+        let tabExpanded = CGRect(x: expandedTabX, y: rowY,
+                                 width: expandedTabWidth, height: rowHeight)
+        let tabCircle = CGRect(x: sideInset, y: rowY + 2,
+                               width: ballSize, height: ballSize)
+        let morphProgress = max(collapseProgress, searchProgress)
+
+        // 搜索球：展开时贴着胶囊右侧（整组居中），下沉时滑到右边缘，
+        // 位置随收缩进度连续漂移，不跳变；搜索时再拉长成搜索条。
+        let ballX = lerp(expandedTabX + expandedTabWidth + spacing,
+                         width - sideInset - ballSize,
+                         collapseProgress)
+        let ballRect = CGRect(x: ballX, y: rowY + 2, width: ballSize, height: ballSize)
+        let fieldWidth = max(available - ballSize - spacing, 0)
+        let fieldRect = CGRect(x: sideInset + ballSize + spacing, y: rowY + 2,
+                               width: fieldWidth, height: ballSize)
+
+        // 迷你播放器：浮动态整宽在底栏上方，下沉态落进行内、
+        // 圆按钮与搜索球之间。同一实例 frame 插值，明显看到它
+        // 往下掉并变窄。搜索时进度归零，升回浮动态。
+        let miniProgress = collapseProgress * (1 - searchProgress)
+        let miniFloating = CGRect(x: sideInset, y: 0, width: available, height: miniHeight)
+        let miniDocked = CGRect(x: sideInset + ballSize + spacing,
+                                y: rowY + (rowHeight - miniHeight) / 2,
+                                width: max(available - (ballSize + spacing) * 2, 0),
+                                height: miniHeight)
+
+        return DockLayout(
+            tabRect: lerp(tabExpanded, tabCircle, morphProgress),
+            searchRect: lerp(ballRect, fieldRect, searchProgress),
+            miniRect: lerp(miniFloating, miniDocked, miniProgress),
+            expandedTabWidth: expandedTabWidth,
+            searchFieldWidth: fieldWidth,
+            morphProgress: morphProgress,
+            miniProgress: miniProgress
+        )
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let layout = makeLayout(width: geo.size.width)
+            ZStack(alignment: .topLeading) {
+                tabContainer(layout)
+                searchElement(layout)
+                if player.hasCurrentTrack {
+                    miniPlayer(layout)
+                }
+            }
         }
+        // 有歌时预留迷你播放器那一行高度：下沉时它落进底栏行，
+        // 上方留空（透明，不挡页面触摸），容器运动行程完整可见，
+        // 页面内容不跟着跳。
+        .frame(height: player.hasCurrentTrack ? miniHeight + spacing + rowHeight : rowHeight)
         .padding(.bottom, 6)
-        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: isDocked)
-        // 搜索展开/收回放慢一点：搜索球拉长成搜索条的行程要看得清、
-        // 明显。迷你播放器在搜索态的上移/落回共用这根弹簧，同步走。
-        .animation(.spring(response: 0.45, dampingFraction: 0.85), value: searching)
+        // 「随滚动收起」开关切换时几何弹簧过渡，不瞬跳。
+        .animation(.spring(response: 0.45, dampingFraction: 0.85), value: tabBarMinimizes)
+        .onAppear { searchProgress = searching ? 1 : 0 }
         .onChange(of: searching) { isOn in
+            // 搜索球拉长成搜索条 / 缩回圆球，行程放慢到看得清；
+            // 迷你播放器升回浮动态共用这根弹簧，同步走。
+            withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) {
+                searchProgress = isOn ? 1 : 0
+            }
             // 打开搜索页不自动弹键盘，用户点搜索框才聚焦；退出搜索时收键盘。
             if !isOn {
                 fieldFocused = false
@@ -104,141 +166,129 @@ struct EchoBottomDock: View {
         }
     }
 
-    /// 一行里放什么由形态定；HStack 本身始终是同一个，靠子视图的增删做转场。
-    /// 搜索球和搜索条用 matchedGeometryEffect 配对（id "search"）：点搜索时
-    /// 右侧圆球连续拉长成整宽搜索条，退出时连续缩回，不做缩放/渐隐转场。
-    /// tab 圆按钮跨下沉/搜索两态配对（id "tabCircle"）原地保持；tab 栏
-    /// 内容是四格标签，形变会挤压变形，只做快速渐隐，不跟搜索形变打架。
-    private var row: some View {
-        HStack(spacing: 8) {
-            if searching {
-                // 搜索态：圆形首页按钮 + 搜索框，迷你播放器在上面浮着。
-                tabCircle(action: onCloseSearch, label: currentItem?.title ?? "返回")
-                    .matchedGeometryEffect(id: "tabCircle", in: dockMorphNamespace)
-                    .transition(.opacity.animation(.easeOut(duration: 0.2)))
-                searchField
-                    .matchedGeometryEffect(id: "search", in: dockMorphNamespace)
-                    .transition(.identity)
-            } else if isCollapsed {
-                // 下沉态：tab 栏整个收掉，只留一颗当前 tab 的圆按钮。
-                tabCircle(action: { collapse.expandByUser() },
-                          label: currentItem?.title ?? "展开底栏")
-                    .matchedGeometryEffect(id: "tabCircle", in: dockMorphNamespace)
-                    .transition(.opacity.animation(.easeOut(duration: 0.2)))
-                if player.hasCurrentTrack {
-                    IOSMiniPlayerBar(presentation: .docked)
-                        .nowPlayingTransitionSource(in: transitionNamespace)
-                        .matchedGeometryEffect(id: "miniPlayer", in: miniPlayerNamespace)
-                        .transition(.identity)
-                } else {
-                    Spacer(minLength: 0)
+    /// tab 胶囊容器：frame 随形变进度缩成左侧圆按钮，内部标签
+    /// 聚拢、选中图标停在圆心（见 GlassTabBar）。接近展开态时
+    /// 整格点按/横滑切 tab；一旦开始收缩，点它展开底栏（搜索态
+    /// 点它退出搜索），和原生点已收起的底栏一致。
+    private func tabContainer(_ layout: DockLayout) -> some View {
+        ZStack {
+            GlassTabBar(
+                items: items,
+                selection: $selection,
+                onReselect: { tab in onReselect(tab) },
+                collapseProgress: layout.morphProgress,
+                expandedWidth: layout.expandedTabWidth
+            )
+            .allowsHitTesting(layout.morphProgress < 0.05)
+            .accessibilityHidden(layout.morphProgress > 0.5)
+
+            Button {
+                Haptics.tap()
+                if searching {
+                    onCloseSearch()
+                } else if collapse.collapseProgress > 0.05 {
+                    collapse.expandByUser()
                 }
-                // 搜索球在展开/下沉两态位置尺寸不变，配对后原地保持；
-                // 点搜索时从这里连续拉长成搜索条。
-                searchBall
-                    .matchedGeometryEffect(id: "search", in: dockMorphNamespace)
-                    .transition(.identity)
-            } else {
-                GlassTabBar(items: items, selection: $selection) { tab in
-                    onReselect(tab)
-                }
-                .frame(maxWidth: tabBarMaxWidth)
-                .transition(.opacity.animation(.easeOut(duration: 0.2)))
-                // 搜索球在展开/下沉两态位置尺寸不变，配对后原地保持；
-                // 点搜索时从这里连续拉长成搜索条。
-                searchBall
-                    .matchedGeometryEffect(id: "search", in: dockMorphNamespace)
-                    .transition(.identity)
+            } label: {
+                Color.clear.contentShape(Capsule())
             }
+            .buttonStyle(.plain)
+            .allowsHitTesting(layout.morphProgress >= 0.05)
+            .accessibilityLabel(currentItem?.title ?? "展开底栏")
+            .accessibilityHidden(layout.morphProgress < 0.05)
         }
+        .frame(width: layout.tabRect.width, height: layout.tabRect.height)
+        .position(x: layout.tabRect.midX, y: layout.tabRect.midY)
     }
 
-    /// 当前 tab 的圆形按钮：搜索态点它退出搜索，下沉态点它重新展开底栏。
-    private func tabCircle(action: @escaping () -> Void, label: String) -> some View {
-        Button {
-            Haptics.tap()
-            action()
-        } label: {
-            Image(systemName: currentItem?.icon ?? "house")
-                .font(.system(size: 22, weight: .semibold))
-                .symbolVariant(.fill)
-                .foregroundStyle(Theme.accent)
-                .frame(width: ballSize, height: ballSize)
-                .liquidGlass(interactive: true, in: Circle())
-                // 整颗球可点：不加的话只有图标字形能点中。
-                .contentShape(Circle())
-                .overlay { Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
-                .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
+    /// 迷你播放器：同一个实例，frame 在浮动态与下沉态之间插值，
+    /// 内部布局随 miniProgress 连续形变（见 IOSMiniPlayerBar）。
+    private func miniPlayer(_ layout: DockLayout) -> some View {
+        IOSMiniPlayerBar(presentation: .legacyOverlay,
+                         dockMorphProgress: layout.miniProgress)
+            .nowPlayingTransitionSource(in: transitionNamespace)
+            .frame(width: layout.miniRect.width, height: layout.miniRect.height)
+            .position(x: layout.miniRect.midX, y: layout.miniRect.midY)
     }
 
-    /// 展开态 / 下沉态的搜索球：点一下切到同级搜索页。
-    private var searchBall: some View {
-        Button {
-            Haptics.tap()
-            onSearchTap()
-        } label: {
-            Image(systemName: "magnifyingglass")
-                // 放大镜是描边字形，同 pt 数比 tab 的填充图标（23pt）显小；
-                // 球放大到 60pt 后图标给到 27pt，存在感才够。
-                .font(.system(size: 27, weight: .semibold))
-                .foregroundStyle(Theme.accent)
-                .frame(width: ballSize, height: ballSize)
-                .liquidGlass(interactive: true, in: Circle())
-                // 整颗球可点：不加的话只有放大镜字形能点中，搜索会点不开。
-                .contentShape(Circle())
-                .overlay { Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
-                .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("搜索")
-    }
+    /// 搜索元素：同一个容器，frame 从搜索球连续拉长成搜索条。
+    /// 放大镜随框左边缘滑到左端并缩小，输入框在裁剪内逐步露出，
+    /// 内容不被缩放变形；退出搜索时反向缩回圆球。
+    private func searchElement(_ layout: DockLayout) -> some View {
+        let rect = layout.searchRect
+        let iconSize = lerp(27, 16, searchProgress)
+        let iconX = lerp(rect.width / 2, 24, searchProgress)
+        return ZStack(alignment: .topLeading) {
+            HStack(spacing: 8) {
+                // 放大镜的位置占位，图标本身在上层单独形变。
+                Color.clear.frame(width: 16, height: 16)
 
-    /// 搜索横条：和搜索球几何配对，点搜索时从右侧圆球连续拉长成整宽
-    /// 胶囊。内部始终按最终尺寸布局，靠胶囊裁剪让 placeholder 在拉长
-    /// 过程中逐步露出，放大镜随框左边缘滑到左端，内容不被缩放变形。
-    private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.secondary)
+                TextField("搜索音乐", text: $dock.query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15))
+                    .submitLabel(.search)
+                    .focused($fieldFocused)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onSubmit { fieldFocused = false }
 
-            TextField("搜索音乐", text: $dock.query)
-                .textFieldStyle(.plain)
-                .font(.system(size: 15))
-                .submitLabel(.search)
-                .focused($fieldFocused)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .onSubmit { fieldFocused = false }
-
-            if !dock.query.isEmpty {
-                Button {
-                    dock.query = ""
-                    fieldFocused = true
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
+                if !dock.query.isEmpty {
+                    Button {
+                        dock.query = ""
+                        fieldFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("清空搜索")
             }
+            .padding(.horizontal, 16)
+            .frame(width: layout.searchFieldWidth, height: ballSize)
+            .opacity(searchProgress)
+            .allowsHitTesting(searching)
+
+            // 放大镜：球态 27pt 红色居中，条态 16pt 灰色靠左，
+            // 尺寸/位置连续插值，颜色双层交叉淡化。
+            ZStack {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .opacity(1 - searchProgress)
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .opacity(searchProgress)
+            }
+            .frame(width: 32, height: 32)
+            .position(x: iconX, y: ballSize / 2)
+            .allowsHitTesting(false)
         }
-        .padding(.horizontal, 16)
-        .frame(maxWidth: .infinity)
-        .frame(height: ballSize)
+        .frame(width: rect.width, height: rect.height, alignment: .topLeading)
         .liquidGlass(interactive: true, in: Capsule())
-        // 形变拉长时把内容裁在胶囊里：placeholder 逐步露出，
-        // 不溢出、不跟着框缩放变形。
+        // 拉长时把输入框裁在胶囊里逐步露出，不溢出。
         .clipShape(Capsule())
         .contentShape(Capsule())
         .overlay { Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
-        .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+        .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
+        .overlay {
+            // 球态整颗可点切到同级搜索页；搜索态让位给输入框。
+            Button {
+                Haptics.tap()
+                onSearchTap()
+            } label: {
+                Color.clear.contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .allowsHitTesting(!searching)
+            .accessibilityLabel("搜索")
+            .accessibilityHidden(searching)
+        }
+        .position(x: rect.midX, y: rect.midY)
     }
 }
 #endif
