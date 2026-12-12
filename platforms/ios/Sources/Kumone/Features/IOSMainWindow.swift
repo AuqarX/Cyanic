@@ -857,26 +857,13 @@ public struct IOSMainWindow: View {
         // 底栏固定走下面这套自定义 dock：搜索球要能长成搜索框、迷你播放器要能
         // 沉到 tab 那一行里，系统 TabView 的底栏做不了这种收放，所以各版本统一。
         customTabInterface
+        .background { openSearchRequest }
         .onChange(of: selectedTab) { newValue in
             if newValue == .search {
-                // 精选页只要内容已经滑下去，搜索小球就只开精选自己的半屏搜索。
-                // 不依赖底栏动画是否已经记成收起，避免偶尔落到全站搜索。
-                let exploreCollapsedSearch = lastPrimaryTab == .explore
-                    && bottomCollapse.hasScrolledDown
-                    && !bilibiliChrome
-                if exploreCollapsedSearch {
-                    selectedTab = lastPrimaryTab
-                    // 延迟一拍再发：selectedTab 刚来回切换过，同一更新
-                    // 周期里让精选页呈现 fullScreenCover 偶尔会被吞，
-                    // 点了没反应。等这次更新落定再触发呈现。
-                    DispatchQueue.main.async {
-                        NotificationCenter.default.post(name: .exploreFocusSearch, object: nil)
-                    }
-                } else {
-                    // 全站搜索：留在同级搜索页上（pagesLayer 里的 page(.search)，
-                    // 带保活），底栏进搜索态（搜索框形态）。
-                    showSearch = true
-                }
+                // 全站搜索：留在同级搜索页上（pagesLayer 里的 page(.search)，
+                // 带保活），底栏进搜索态（搜索框形态）。发现页不再
+                // 有自己的半屏搜索，所有 tab 统一走全站搜索。
+                showSearch = true
             } else {
                 lastPrimaryTab = newValue
                 if showSearch { showSearch = false }
@@ -920,12 +907,12 @@ public struct IOSMainWindow: View {
                 }
             }
 
-            Tab(bilibiliChrome ? "直播" : "精选", systemImage: bilibiliChrome ? "dot.radiowaves.left.and.right" : "square.grid.2x2", value: .explore) {
+            Tab(bilibiliChrome ? "直播" : "发现", systemImage: bilibiliChrome ? "dot.radiowaves.left.and.right" : "safari", value: .explore) {
                 iOS26PlayerTab(.explore) {
                     if bilibiliChrome {
                         BilibiliContentView(locked: .live, showsPlatformSwitcher: true)
                     } else {
-                        ExploreView()
+                        DiscoverView()
                     }
                 }
             }
@@ -944,7 +931,7 @@ public struct IOSMainWindow: View {
                 iOS26PlayerTab(.profile) { MyProfileView() }
             }
 
-            // 搜索小球：精选页收起时换成精选搜索，其余情况仍是全站搜索。
+            // 搜索小球：全站搜索（发现页与其它 tab 一致）。
             Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
                 Color.clear
             }
@@ -1031,12 +1018,20 @@ public struct IOSMainWindow: View {
         }
     }
 
+    /// 搜索横条（独立视图）请求打开全站搜索的通知入口。
+    private var openSearchRequest: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onReceive(NotificationCenter.default.publisher(for: .echoOpenSearch)) { _ in
+                openSearch()
+            }
+    }
+
     private func openSearch() {
         SearchDockStore.shared.query = ""
         lastPrimaryTab = selectedTab
         // 切到同级搜索页（pagesLayer 里的 page(.search)，带保活）；
-        // onChange(of: selectedTab) 会把底栏切进搜索态，
-        // 精选页折叠态则弹回原 tab、走精选自己的半屏搜索。
+        // onChange(of: selectedTab) 会把底栏切进搜索态。
         selectedTab = .search
     }
 
@@ -1074,14 +1069,7 @@ public struct IOSMainWindow: View {
     private func searchBall(size: CGFloat, routeExploreWhenCollapsed: Bool = false) -> some View {
         Button {
             Haptics.tap()
-            if routeExploreWhenCollapsed,
-               selectedTab == .explore,
-               bottomCollapse.isCollapsed,
-               !bilibiliChrome {
-                NotificationCenter.default.post(name: .exploreFocusSearch, object: nil)
-            } else {
-                showSearch = true
-            }
+            showSearch = true
         } label: {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: size > 52 ? 20 : 18, weight: .semibold))
@@ -1100,7 +1088,7 @@ public struct IOSMainWindow: View {
     private var exploreExpandedSearchBar: some View {
         Button {
             Haptics.tap()
-            NotificationCenter.default.post(name: .exploreFocusSearch, object: nil)
+            openSearch()
         } label: {
             HStack(spacing: 9) {
                 Image(systemName: "magnifyingglass")
@@ -1119,7 +1107,7 @@ public struct IOSMainWindow: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("搜索精选音乐")
+        .accessibilityLabel("搜索音乐")
     }
 
     private var currentTabIcon: String {
@@ -1167,7 +1155,7 @@ public struct IOSMainWindow: View {
             if bilibiliChrome {
                 BilibiliContentView(locked: .live, showsPlatformSwitcher: true)
             } else {
-                ExploreView()
+                DiscoverView()
             }
         }
     }
@@ -1278,7 +1266,7 @@ private enum PadSidebarPalette {
 extension IOSMainWindow {
     static let tabItems: [GlassTabBar.Item] = [
         .init(tab: .home, title: "推荐", icon: "house"),
-        .init(tab: .explore, title: "精选", icon: "square.grid.2x2"),
+        .init(tab: .explore, title: "发现", icon: "safari"),
         .init(tab: .playlists, title: "歌单", icon: "music.note.list"),
         .init(tab: .profile, title: "我的", icon: "person.crop.circle"),
     ]
@@ -1394,7 +1382,7 @@ final class BottomBarCollapseStore: ObservableObject {
     private func animateProgress(to target: CGFloat) {
         let collapsed = target >= 0.5
         guard target != collapseProgress || collapsed != isCollapsed else { return }
-        withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) {
+        withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) {
             collapseProgress = target
             isCollapsed = collapsed
         }
@@ -1406,6 +1394,11 @@ final class BottomBarCollapseStore: ObservableObject {
 /// 我的页回到根部来置位复位；设置的子页面不复位，整个设置栈
 /// 都隐藏。主窗口再按 selectedTab 把关，程序化切 tab 不会把
 /// 隐藏状态带到别的页面。
+extension Notification.Name {
+    /// 底栏搜索横条 → 请求主窗口打开全站搜索。
+    static let echoOpenSearch = Notification.Name("echo.openSearch")
+}
+
 final class BottomDockVisibilityStore: ObservableObject {
     static let shared = BottomDockVisibilityStore()
 
@@ -1551,12 +1544,12 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
     }
 }
 
-/// iOS 26 精选页收起后的搜索横条。点击进入精选自己的半屏搜索。
+/// iOS 26 发现页收起后的搜索横条。点击打开全站搜索。
 private struct ExploreSearchPill: View {
     var body: some View {
         Button {
             Haptics.tap()
-            NotificationCenter.default.post(name: .exploreFocusSearch, object: nil)
+            NotificationCenter.default.post(name: .echoOpenSearch, object: nil)
         } label: {
             HStack(spacing: 9) {
                 Image(systemName: "magnifyingglass")
@@ -1575,7 +1568,7 @@ private struct ExploreSearchPill: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("搜索精选音乐")
+        .accessibilityLabel("搜索音乐")
     }
 }
 
@@ -1640,8 +1633,13 @@ struct IOSMiniPlayerBar: View {
     private func lerp(_ from: CGFloat, _ to: CGFloat) -> CGFloat {
         from + (to - from) * morph
     }
-    /// 横滑时整条迷你播放器跟手位移；松手切歌后原地弹簧弹回。
+    /// 分页切歌的跟手位移：三条内容带（上一首/当前/下一首）
+    /// 整排跟手移动，松手过阈值整排滑到邻条落定再切歌。
     @State private var dragOffset: CGFloat = 0
+    /// 切歌落定动画进行中：期间忽略新拖动，避免排位错乱。
+    @State private var isCommittingSwipe = false
+    /// 内容带宽度（分页视口实测），切歌阈值与落定距离按它算。
+    @State private var pagingStripWidth: CGFloat = 0
     private enum DragAxis { case horizontal, vertical }
     @State private var dragAxis: DragAxis?
     @GestureState private var isDragging = false
@@ -1649,16 +1647,21 @@ struct IOSMiniPlayerBar: View {
     var body: some View {
         playerBarSurface
             .contentShape(Rectangle())
-            .offset(x: dragOffset)
             // A recognized drag cancels the summary/control buttons' taps.
             .highPriorityGesture(expandGesture)
             .onChange(of: isDragging) { active in
                 if !active {
                     dragAxis = nil
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                        dragOffset = 0
+                    if !isCommittingSwipe {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+                            dragOffset = 0
+                        }
                     }
                 }
+            }
+            // 自动切歌/外部切歌时排位复位，避免停在邻条位置。
+            .onChange(of: player.currentTrack?.playbackKey) { _ in
+                if !isCommittingSwipe { dragOffset = 0 }
             }
     }
 
@@ -1686,54 +1689,178 @@ struct IOSMiniPlayerBar: View {
         }
     }
 
+    /// 播放/下一首控件占的总宽（含与内容带之间的 2pt 间距）。
+    private var controlsWidth: CGFloat {
+        var width = controlWidth + 2
+        if !presentation.isInline && !presentation.isCompact {
+            width += 40 * (1 - morph)
+        }
+        return width
+    }
+
+    /// 分页内容带宽度：胶囊内宽减去控件区。当前条居中，
+    /// 上一首/下一首在两侧整排跟手移动。
+    private func stripWidth(totalWidth: CGFloat) -> CGFloat {
+        max(totalWidth - controlsWidth, 1)
+    }
+
+    /// 上一首预览：队列里当前条的前一条；列表循环时首条的
+    /// 上一首绕回末条。随机播放时上一首的实际去向是播放
+    /// 历史，预览对不上就不给（拖动走阻尼回弹）。
+    private var previousTrackPreview: Track? {
+        guard !player.shuffleEnabled else { return nil }
+        let queue = player.activeQueue
+        guard !queue.isEmpty else { return nil }
+        let index = player.currentIndex
+        if queue.indices.contains(index - 1) { return queue[index - 1] }
+        if player.repeatMode == .all, index == 0 { return queue.last }
+        return nil
+    }
+
+    /// 下一首预览：随机播放认待播队列的第一首（next() 的
+    /// 实际去向），顺序播放认队列下一条；列表循环时末条
+    /// 绕回首条。
+    private var nextTrackPreview: Track? {
+        if player.shuffleEnabled { return player.upcomingTracks.first }
+        let queue = player.activeQueue
+        guard !queue.isEmpty else { return nil }
+        let index = player.currentIndex
+        if queue.indices.contains(index + 1) { return queue[index + 1] }
+        if player.repeatMode == .all, index == queue.count - 1 { return queue.first }
+        return nil
+    }
+
+    private var pagingEnabled: Bool {
+        swipeTracksEnabled && !player.isFMMode
+    }
+
+    /// 拖动位移加边界阻尼：没有邻条的方向只跟手三成半，
+    /// 松手滑回，不切歌。
+    private var effectiveDragOffset: CGFloat {
+        if dragOffset > 0, previousTrackPreview == nil { return dragOffset * 0.35 }
+        if dragOffset < 0, nextTrackPreview == nil { return dragOffset * 0.35 }
+        return dragOffset
+    }
+
     private var content: some View {
-        HStack(spacing: 0) {
-            Button(action: showNowPlaying) {
-                trackSummary
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(nowPlayingAccessibilityLabel)
-            .accessibilityHint("打开正在播放")
+        GeometryReader { geo in
+            let strip = stripWidth(totalWidth: geo.size.width)
+            HStack(spacing: 0) {
+                pagingViewport(stripWidth: strip)
 
-            Color.clear.frame(width: 2, height: 1)
+                Color.clear.frame(width: 2, height: 1)
 
-            Button(action: player.togglePlayPause) {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 15, weight: .bold))
-                    // 下沉时图标等比缩到约 13.5pt；用 transform
-                    // 而不是逐帧改字号，避免形变期重排。
-                    .scaleEffect(lerp(1, 0.9))
-                    .foregroundStyle(.primary)
-                    .frame(width: controlWidth, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.pressable)
-            .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
-
-            if !presentation.isInline && !presentation.isCompact {
-                // 下一首不整颗消失：宽度随形变连续收窄到 0 并裁剪，
-                // 容器变窄时它被挤出去，而不是中途淡出换布局。
-                // 宽度里含原来它与暂停键之间的 2pt 间距。
-                Button(action: player.next) {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 38, height: 44)
+                Button(action: player.togglePlayPause) {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 15, weight: .bold))
+                        // 下沉时图标等比缩到约 13.5pt；用 transform
+                        // 而不是逐帧改字号，避免形变期重排。
+                        .scaleEffect(lerp(1, 0.9))
+                        .foregroundStyle(.primary)
+                        .frame(width: controlWidth, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
-                .accessibilityLabel("下一首")
-                .accessibilityHidden(morph > 0.5)
-                .frame(width: 40 * (1 - morph), height: 44, alignment: .trailing)
-                .clipped()
-                .opacity(1 - morph)
-                .allowsHitTesting(morph < 0.5)
+                .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+
+                if !presentation.isInline && !presentation.isCompact {
+                    // 下一首不整颗消失：宽度随形变连续收窄到 0 并裁剪，
+                    // 容器变窄时它被挤出去，而不是中途淡出换布局。
+                    // 宽度里含原来它与暂停键之间的 2pt 间距。
+                    Button(action: player.next) {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 38, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.pressable)
+                    .accessibilityLabel("下一首")
+                    .accessibilityHidden(morph > 0.5)
+                    .frame(width: 40 * (1 - morph), height: 44, alignment: .trailing)
+                    .clipped()
+                    .opacity(1 - morph)
+                    .allowsHitTesting(morph < 0.5)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear { pagingStripWidth = strip }
+            .onChange(of: strip) { pagingStripWidth = $0 }
         }
         .padding(.leading, lerp(12, 9))
         .padding(.trailing, lerp(6, 3))
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
+    }
+
+    /// 分页视口：三条内容带并排，整排偏移 -stripWidth +
+    /// 跟手位移，当前条居中；视口裁剪，邻条从侧边连续
+    /// 露出来，没有空档、不飞出胶囊。条的身份按槽位
+    /// （上一首/当前/下一首）固定，切歌落定瞬间内容与
+    /// 邻条逐字相同，不闪、不重影。
+    private func pagingViewport(stripWidth: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            summaryStrip(track: previousTrackPreview, isCurrent: false)
+                .frame(width: stripWidth, height: 44)
+            summaryStrip(track: player.currentTrack, isCurrent: true)
+                .frame(width: stripWidth, height: 44)
+            summaryStrip(track: nextTrackPreview, isCurrent: false)
+                .frame(width: stripWidth, height: 44)
+        }
+        .offset(x: -stripWidth + effectiveDragOffset)
+        .frame(width: stripWidth, height: 44, alignment: .leading)
+        .clipped()
+    }
+
+    /// 一条内容带：封面 + 歌名/第二行。当前条第二行是
+    /// 歌词（设置可改歌手）且整条可点进播放页；邻条第二行
+    /// 是歌手，纯预览不可点。
+    @ViewBuilder
+    private func summaryStrip(track: Track?, isCurrent: Bool) -> some View {
+        let strip = HStack(alignment: .top, spacing: lerp(8, 6)) {
+            CachedAsyncImage(url: track?.album.picUrl?.resizedImageURL(128))
+                .frame(width: artworkSize, height: artworkSize)
+                .clipShape(coverShape)
+                .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
+
+            VStack(alignment: .leading, spacing: metadataSpacing) {
+                if isCurrent {
+                    MiniMarqueeLine(
+                        text: track?.name ?? "",
+                        font: titleFont,
+                        color: .primary,
+                        uiFont: titleUIFont
+                    )
+                    MiniMarqueeLine(
+                        text: miniPlayerSecondLine,
+                        font: artistFont,
+                        color: .secondary,
+                        uiFont: artistUIFont
+                    )
+                } else {
+                    Text(track?.name ?? "")
+                        .font(titleFont)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(track?.artistNames ?? "")
+                        .font(artistFont)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .contentShape(Rectangle())
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        if isCurrent {
+            Button(action: showNowPlaying) { strip }
+                .buttonStyle(.plain)
+                .accessibilityLabel(nowPlayingAccessibilityLabel)
+                .accessibilityHint("打开正在播放")
+        } else {
+            strip
+        }
     }
 
     private var controlWidth: CGFloat {
@@ -1755,36 +1882,6 @@ struct IOSMiniPlayerBar: View {
             if !text.isEmpty { return text }
         }
         return player.currentTrack?.artistNames ?? ""
-    }
-
-    private var trackSummary: some View {
-        HStack(alignment: .top, spacing: lerp(8, 6)) {
-            CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
-                .frame(
-                    width: artworkSize,
-                    height: artworkSize
-                )
-                .clipShape(coverShape)
-                .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
-
-            VStack(alignment: .leading, spacing: metadataSpacing) {
-                MiniMarqueeLine(
-                    text: player.currentTrack?.name ?? "",
-                    font: titleFont,
-                    color: .primary,
-                    uiFont: titleUIFont
-                )
-                MiniMarqueeLine(
-                    text: miniPlayerSecondLine,
-                    font: artistFont,
-                    color: .secondary,
-                    uiFont: artistUIFont
-                )
-            }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-        }
-        .contentShape(Rectangle())
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// Collapsed, inline and docked covers stay circular; the floating bar keeps the rounded square.
@@ -1856,8 +1953,8 @@ struct IOSMiniPlayerBar: View {
                 if dragAxis == nil {
                     dragAxis = abs(dx) >= abs(dy) ? .horizontal : .vertical
                 }
-                guard dragAxis == .horizontal, swipeTracksEnabled,
-                      !player.isFMMode else { return }
+                guard dragAxis == .horizontal, pagingEnabled,
+                      !isCommittingSwipe else { return }
                 dragOffset = dx
             }
             .onEnded { value in
@@ -1866,19 +1963,16 @@ struct IOSMiniPlayerBar: View {
                 let axis = dragAxis ?? (abs(dx) >= abs(dy) ? .horizontal : .vertical)
                 defer { dragAxis = nil }
                 if axis == .horizontal {
-                    if swipeTracksEnabled,
-                       !player.isFMMode,
-                       abs(dx) > 52 || abs(value.predictedEndTranslation.width) > 140 {
-                        commitSwipe(direction: dx < 0 ? 1 : -1)
-                        return
-                    }
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                        dragOffset = 0
+                    if pagingEnabled, !isCommittingSwipe {
+                        commitPagingSwipe(
+                            translation: dx,
+                            predicted: value.predictedEndTranslation.width
+                        )
                     }
                     return
                 }
                 if dragOffset != 0 {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
                         dragOffset = 0
                     }
                 }
@@ -1896,16 +1990,40 @@ struct IOSMiniPlayerBar: View {
             }
     }
 
-    /// 横滑切歌：直接换歌，胶囊原地弹簧弹回，不做整条
-    /// 滑出屏幕再从反方向滑入的飞出效果。
-    private func commitSwipe(direction: CGFloat) {
-        if direction > 0 {
-            player.next()
-        } else {
-            player.previous()
+    /// 分页切歌落定：过阈值（位移或预测位移）整排滑到
+    /// 邻条，落定瞬间提交切歌并把排位无动画复位——新当前
+    /// 条与刚滑到的邻条逐字相同，画面连续不闪；不够阈值
+    /// 整排滑回当前条。没有邻条的方向不提交。
+    private func commitPagingSwipe(translation: CGFloat, predicted: CGFloat) {
+        let strip = max(pagingStripWidth, 1)
+        let goNext = translation < 0
+        let hasNeighbor = goNext ? nextTrackPreview != nil : previousTrackPreview != nil
+        let passed = abs(translation) > max(strip * 0.32, 40)
+            || abs(predicted) > strip * 0.55
+
+        guard hasNeighbor, passed else {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+                dragOffset = 0
+            }
+            return
         }
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-            dragOffset = 0
+
+        isCommittingSwipe = true
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+            dragOffset = goNext ? -strip : strip
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) {
+            if goNext {
+                player.next()
+            } else {
+                player.previous()
+            }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                dragOffset = 0
+            }
+            isCommittingSwipe = false
         }
     }
 

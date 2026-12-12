@@ -77,15 +77,13 @@ struct GlassTabBar: View {
     /// 选中衬底的行进弹簧：临界阻尼、无过冲——点按切换时
     /// 衬底平滑滑到新 tab 落定，松手落定同理，全程不弹。
     private let slideSpring = Animation.spring(response: 0.38, dampingFraction: 1.0)
+    /// 收缩/搜索形变弹簧：与底栏收缩、搜索展开共用同一条
+    /// 曲线，三处形变同步顺滑（略欠阻尼、时长够，不闪跳）。
+    private let morphSpring = Animation.spring(response: 0.45, dampingFraction: 0.9)
 
     private var progress: CGFloat { min(max(collapseProgress, 0), 1) }
     private var contentHeight: CGFloat {
         max(containerHeight - innerInset * 2, 0)
-    }
-    /// 展开 23pt，缩成圆按钮时按父级给的目标尺寸收：
-    /// 下沉与搜索同为 18pt。
-    private var iconSize: CGFloat {
-        23 + (collapsedIconSize - 23) * progress
     }
 
     var body: some View {
@@ -107,8 +105,6 @@ struct GlassTabBar: View {
             // 渲染实际中心，点按切换时平滑滑过去。
             let dragCenter = min(max(dragX ?? restX, cellW / 2), max(geo.size.width, cellW) - cellW / 2)
             let targetCenter = isDragging ? dragCenter : restX
-            let pillTargetWidth = max(containerHeight - innerInset * 2, 0)
-            let pillWidth = (cellW - 8) + (pillTargetWidth - (cellW - 8)) * progress
 
             TabBarStage(
                 items: items,
@@ -119,9 +115,9 @@ struct GlassTabBar: View {
                 barWidth: geo.size.width,
                 barHeight: geo.size.height,
                 contentHeight: contentHeight,
-                pillWidth: pillWidth,
+                containerHeight: containerHeight,
+                collapsedIconSize: collapsedIconSize,
                 progress: progress,
-                iconSize: iconSize,
                 isDragging: isDragging,
                 targetX: targetCenter,
                 centerX: targetCenter,
@@ -135,10 +131,13 @@ struct GlassTabBar: View {
             )
             .frame(width: geo.size.width, height: geo.size.height)
             // 点按切换/松手落定：衬底中心平滑滑向目标 tab
-            // （临界阻尼、无过冲）；横滑跟手与收缩形变期间
-            // 直跟，不叠加弹簧。
-            .animation(isDragging || progress > 0.02 ? nil : slideSpring,
+            // （临界阻尼、无过冲）；收缩/搜索形变期间衬底中心
+            // 与形变进度一起走形变弹簧逐帧插值（进度是舞台的
+            // animatableData 之一），标签聚拢、衬底收圆全程
+            // 跟随，不先跳终点；横滑跟手直跟，不叠加弹簧。
+            .animation(isDragging ? nil : (progress > 0.02 ? morphSpring : slideSpring),
                        value: targetCenter)
+            .animation(isDragging ? nil : morphSpring, value: progress)
             // 整条底栏一个手势管点按 + 横滑：点哪切哪（整格可点，
             // 灵敏度跟上一轮修好的一致），滑到哪切到哪。不能保留
             // Button 再叠拖动手势——松手时 Button 的点按还会触发，
@@ -237,9 +236,12 @@ private struct TabBarStage: View, Animatable {
     let barWidth: CGFloat
     let barHeight: CGFloat
     let contentHeight: CGFloat
-    let pillWidth: CGFloat
-    let progress: CGFloat
-    let iconSize: CGFloat
+    let containerHeight: CGFloat
+    let collapsedIconSize: CGFloat
+    /// 收缩形变进度 0...1，可插值的动画值：形变时与衬底
+    /// 中心一起逐帧插值，标签聚拢/淡出/衬底收圆全程跟随
+    /// 同一条弹簧，不会先跳到终点再补动画（那是闪跳的病因）。
+    var progress: CGFloat
     let isDragging: Bool
     /// 衬底最终要落定的中心（目标 tab 格心或横滑中的手指位）。
     let targetX: CGFloat
@@ -247,9 +249,24 @@ private struct TabBarStage: View, Animatable {
     var centerX: CGFloat
     let onAccessibilitySelect: (IOSTab) -> Void
 
-    var animatableData: CGFloat {
-        get { centerX }
-        set { centerX = newValue }
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(centerX, progress) }
+        set {
+            centerX = newValue.first
+            progress = newValue.second
+        }
+    }
+
+    /// 展开 23pt，缩成圆按钮时按父级给的目标尺寸收（18pt）。
+    private var iconSize: CGFloat {
+        23 + (collapsedIconSize - 23) * progress
+    }
+
+    /// 衬底宽度随形变进度收成圆：展开时格宽减 8，收起时
+    /// 等于内容高（正圆）。
+    private var pillWidth: CGFloat {
+        let target = max(containerHeight - 8, 0)
+        return (cellW - 8) + (target - (cellW - 8)) * progress
     }
 
     @Environment(\.colorScheme) private var colorScheme

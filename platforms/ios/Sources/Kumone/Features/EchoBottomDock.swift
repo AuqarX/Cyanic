@@ -197,11 +197,11 @@ struct EchoBottomDock: View {
         .animation(.spring(response: 0.45, dampingFraction: 0.85), value: tabBarMinimizes)
         .onAppear { searchProgress = searching ? 1 : 0 }
         .onChange(of: searching) { isOn in
-            // 搜索球胀开成搜索条 / 缩回圆球：临界阻尼弹簧，
-            // 无过冲——收起弹回底栏时 tab 衬底静止不动，
-            // 不跟着弹。玻璃形变和迷你播放器升回浮动态
-            // 共用它，同步走。
-            withAnimation(.spring(response: 0.42, dampingFraction: 1.0)) {
+            // 搜索球胀开成搜索条 / 缩回圆球：与底栏收缩同一条
+            // 形变弹簧（略欠阻尼、时长够），tab 胶囊收圆、
+            // 玻璃胀开、迷你播放器升回浮动态全程同步顺滑，
+            // 不闪跳；衬底本身不放大不弹跳。
+            withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) {
                 searchProgress = isOn ? 1 : 0
             }
             // 打开搜索页不自动弹键盘，用户点搜索框才聚焦；退出搜索时收键盘。

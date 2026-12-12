@@ -48,10 +48,6 @@ enum NowPlayingPresentationMetrics {
 
     static let dismissDistance: CGFloat = 110
     static let dismissPrediction: CGFloat = 190
-    /// Horizontal swipe-back thresholds, mirroring the vertical pair but a
-    /// little more deliberate: the page has the full width to travel.
-    static let swipeBackDismissDistance: CGFloat = 120
-    static let swipeBackDismissPrediction: CGFloat = 240
     static let miniPlayerExpandDistance: CGFloat = 28
     static let miniPlayerExpandPrediction: CGFloat = 72
     static let presentationAnimation = Animation.spring(
@@ -73,14 +69,6 @@ enum NowPlayingPresentationMetrics {
         predictedTranslation: CGFloat
     ) -> Bool {
         translation > dismissDistance || predictedTranslation > dismissPrediction
-    }
-
-    static func shouldSwipeBackDismiss(
-        translation: CGFloat,
-        predictedTranslation: CGFloat
-    ) -> Bool {
-        translation > swipeBackDismissDistance
-            || predictedTranslation > swipeBackDismissPrediction
     }
 
     static func shouldExpandFromMiniPlayer(
@@ -127,54 +115,6 @@ extension EnvironmentValues {
     }
 }
 
-/// Global frames of horizontal controls inside the player (progress
-/// scrubber, volume, vocal slider) that must never start a swipe-back.
-/// Controls register their window-space frame; the swipe-back gesture
-/// checks its start location against these before engaging.
-final class NowPlayingSwipeBackExclusionStore {
-    static let shared = NowPlayingSwipeBackExclusionStore()
-
-    private var frames: [String: CGRect] = [:]
-
-    private init() {}
-
-    func setFrame(_ rect: CGRect, for id: String) {
-        frames[id] = rect
-    }
-
-    func removeFrame(for id: String) {
-        frames[id] = nil
-    }
-
-    func contains(_ point: CGPoint) -> Bool {
-        frames.values.contains { $0.insetBy(dx: -10, dy: -14).contains(point) }
-    }
-}
-
-/// Attach as a background to a horizontal control so swipe-back ignores
-/// touches that start on it.
-struct NowPlayingSwipeBackExclusionReporter: View {
-    let id: String
-
-    var body: some View {
-        GeometryReader { proxy in
-            Color.clear
-                .onAppear {
-                    NowPlayingSwipeBackExclusionStore.shared.setFrame(
-                        proxy.frame(in: .global),
-                        for: id
-                    )
-                }
-                .onChange(of: proxy.frame(in: .global)) { rect in
-                    NowPlayingSwipeBackExclusionStore.shared.setFrame(rect, for: id)
-                }
-                .onDisappear {
-                    NowPlayingSwipeBackExclusionStore.shared.removeFrame(for: id)
-                }
-        }
-    }
-}
-
 /// Owns only presentation mechanics for Now Playing: the drag indicator and
 /// interactive dismissal offset. Playback layout and safe areas remain in
 /// `NowPlayingView` and SwiftUI's presentation container.
@@ -186,10 +126,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
 
     @Binding private var isPresented: Bool
     @State private var dragOffset: CGFloat = 0
-    @State private var swipeOffsetX: CGFloat = 0
-    /// nil = axis undecided, true = horizontal swipe-back engaged,
-    /// false = this drag belongs to something else (scroll, scrub, …).
-    @State private var swipeAxisEngaged: Bool?
 
     init(
         isPresented: Binding<Bool>,
@@ -210,10 +146,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             // 唱片架自己处理左右滑动，不能让下滑关闭手势跟它抢。
             let isInteractive = proxy.size.width < 720 && mode != .classic && mode != .shelf
             let usesCustomDrag = isInteractive
-            let swipeProgress = min(
-                max(swipeOffsetX / max(proxy.size.width, 1), 0),
-                1
-            )
 
             ZStack(alignment: .top) {
                 content
@@ -227,34 +159,15 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                     dragIndicator
                 }
             }
+            // 真全屏：背景铺满整个屏幕（状态栏与底部安全区也
+            // 覆盖），内容布局仍按安全区走（指示条位置不变）。
+            // 之前侧滑返回的 clipShape 把播放器背景裁在安全区
+            // 内，上下露出底层页面，看着像卡片；裁剪与缩放已
+            // 随侧滑返回一并删除，这里再垫一层全屏底色兜底。
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .scaleEffect(1 - 0.04 * swipeProgress)
-            .clipShape(
-                RoundedRectangle(
-                    cornerRadius: 28 * swipeProgress,
-                    style: .continuous
-                )
-            )
-            .shadow(
-                color: .black.opacity(0.25 * Double(swipeProgress)),
-                radius: 24,
-                x: -8,
-                y: 0
-            )
-            .offset(
-                x: usesCustomDrag ? swipeOffsetX : 0,
-                y: usesCustomDrag ? dragOffset : 0
-            )
-            .simultaneousGesture(
-                swipeBackGesture(enabled: isInteractive, width: proxy.size.width)
-            )
+            .background { Color.black.ignoresSafeArea() }
+            .offset(y: usesCustomDrag ? dragOffset : 0)
             .interactiveDismissDisabled(usesCustomDrag)
-            .onChange(of: isPresented) { presented in
-                if !presented {
-                    swipeOffsetX = 0
-                    swipeAxisEngaged = nil
-                }
-            }
         }
     }
 
@@ -321,67 +234,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
         )
     }
 
-    /// Anywhere rightward swipe: the page follows the finger, then either
-    /// slides out (enough distance or velocity) or springs back. Engages
-    /// only on a clearly horizontal drag, never from a registered
-    /// horizontal control, and never while the vertical dismissal drag is
-    /// already moving the page — the two axis rules are mutually exclusive.
-    private func swipeBackGesture(enabled: Bool, width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .global)
-            .onChanged { value in
-                guard enabled else { return }
-                if swipeAxisEngaged == nil {
-                    if NowPlayingSwipeBackExclusionStore.shared.contains(value.startLocation)
-                        || dragOffset > 0 {
-                        swipeAxisEngaged = false
-                    } else if abs(value.translation.width) > abs(value.translation.height) * 1.2 {
-                        swipeAxisEngaged = true
-                    } else if abs(value.translation.height) > abs(value.translation.width) {
-                        swipeAxisEngaged = false
-                    }
-                }
-                guard swipeAxisEngaged == true else { return }
-                swipeOffsetX = max(value.translation.width, 0)
-            }
-            .onEnded { value in
-                let engaged = swipeAxisEngaged == true
-                swipeAxisEngaged = nil
-                guard enabled, engaged else { return }
-                finishSwipeBack(
-                    translation: value.translation.width,
-                    predicted: value.predictedEndTranslation.width,
-                    width: width
-                )
-            }
-    }
-
-    private func finishSwipeBack(translation: CGFloat, predicted: CGFloat, width: CGFloat) {
-        if NowPlayingPresentationMetrics.shouldSwipeBackDismiss(
-            translation: translation,
-            predictedTranslation: predicted
-        ) {
-            // Slide out under our own spring first, then drop the
-            // presentation without animation so the system zoom/slide
-            // dismissal does not replay on top of the swipe.
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                swipeOffsetX = width
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    isPresented = false
-                }
-            }
-        } else {
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
-                swipeOffsetX = 0
-            }
-        }
-    }
-
     private func updateDismissDrag(_ translation: CGFloat) {
-        guard swipeOffsetX == 0 else { return }
         dragOffset = max(translation, 0)
     }
 
