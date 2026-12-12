@@ -13,7 +13,6 @@ struct ArtistDetailView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var previewImage: PreviewImage?
-    @State private var headerHeight: CGFloat = 480
     @State private var pageWidth: CGFloat = 0
     @State private var searchQuery = ""
     @State private var searchExpanded = false
@@ -22,6 +21,7 @@ struct ArtistDetailView: View {
 
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private enum ArtistSubpage: Identifiable, Hashable {
@@ -73,48 +73,48 @@ struct ArtistDetailView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .top) {
+                ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512))
+
                 ScrollView {
                     Color.clear.frame(height: 0).bottomDockScrollProbe()
-                    VStack(alignment: .leading, spacing: 28) {
+                    VStack(alignment: .leading, spacing: 26) {
                         if let artist {
                             content(artist)
                         } else if isLoading {
-                            loadingHeader
+                            loadingState
                         } else if let errorMessage {
                             ErrorStateView(message: errorMessage) {
                                 Task { await load() }
                             }
-                            .frame(minHeight: 400)
+                            .frame(minHeight: 520)
+                            .environment(\.colorScheme, .dark)
                         }
 
                         PlayerClearanceSpacer()
                     }
                 }
-                .background {
-                    DetailArtworkBackground(
-                        url: artist?.picUrl?.resizedImageURL(512),
-                        headerHeight: headerHeight,
-                        viewportHeight: geometry.size.height,
-                        topInset: geometry.safeAreaInsets.top
-                    )
-                }
+                .ignoresSafeArea(.container, edges: .top)
 
-                if artist != nil {
-                    topControls(pageWidth: geometry.size.width)
-                        .padding(.top, geometry.safeAreaInsets.top + 2)
-                        .padding(.trailing, 16)
-                }
+                ArtistTopBar(
+                    searchQuery: $searchQuery,
+                    searchExpanded: $searchExpanded,
+                    pageWidth: geometry.size.width,
+                    showsActions: artist != nil,
+                    shareText: artist.map { "\($0.name) - 网易云音乐" } ?? "网易云音乐",
+                    menuItems: menuItems,
+                    onBack: { dismiss() }
+                )
+                .padding(.top, geometry.safeAreaInsets.top + 6)
+                .padding(.horizontal, 16)
+                .zIndex(20)
             }
+            .ignoresSafeArea(.container, edges: .top)
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { pageWidth = $0 }
         }
-        .onPreferenceChange(DetailHeaderHeightKey.self) { headerHeight = $0 }
-        #if os(macOS)
-        .navigationTitle(artist?.name ?? String(localized: "歌手"))
-        #else
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
+        .environment(\.colorScheme, .dark)
+        .artistNavigationChromeHidden()
         .task(id: artistID) {
             await load()
         }
@@ -133,7 +133,7 @@ struct ArtistDetailView: View {
             switch page {
             case .allSongs:
                 ArtistAllSongsView(
-                    title: "热门歌曲",
+                    title: "歌曲排行",
                     tracks: hotSongs,
                     source: .artist(artistID),
                     context: artist.map { .artist(id: artistID, name: $0.name) },
@@ -154,90 +154,58 @@ struct ArtistDetailView: View {
         #endif
     }
 
-    // MARK: - Top-right controls (search ball / share / menu)
+    // MARK: - … menu (glass card items, all wired to real actions)
 
-    @ViewBuilder
-    private func topControls(pageWidth: CGFloat) -> some View {
-        HStack(spacing: 10) {
-            ArtistSearchControl(
-                query: $searchQuery,
-                isExpanded: $searchExpanded,
-                expandedWidth: max(200, min(330, pageWidth - 150))
-            )
-
-            if !searchExpanded {
-                shareButton
-                moreMenu
-            }
-        }
-        .animation(.spring(response: 0.45, dampingFraction: 0.85), value: searchExpanded)
-    }
-
-    @ViewBuilder
-    private var shareButton: some View {
-        if let artist {
-            if #available(iOS 16.0, macOS 13.0, *) {
-                ArtistGlassIconButton(systemImage: "square.and.arrow.up", accessibilityLabel: "分享歌手") {
-                    ShareLink(item: "\(artist.name) - 网易云音乐") {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    .buttonStyle(.plain)
+    private var menuItems: [ArtistMenuItem] {
+        [
+            ArtistMenuItem(id: "info", title: "艺人简介", systemImage: "info.circle") {
+                showInfo = true
+            },
+            ArtistMenuItem(
+                id: "follow",
+                title: isFollowed ? "取消关注" : "关注",
+                systemImage: isFollowed ? "star.fill" : "star"
+            ) {
+                if isUpdatingFollow {
+                    ToastCenter.shared.show(String(localized: "正在更新关注状态"))
+                } else if account.isLoggedIn {
+                    toggleFollow()
+                } else {
+                    ToastCenter.shared.show(String(localized: "登录后可关注歌手"))
                 }
-            } else {
-                ArtistGlassIconButton(systemImage: "square.and.arrow.up", accessibilityLabel: "分享歌手") {
-                    Button {
-                        Platform.copyToPasteboard(string: "\(artist.name) - 网易云音乐")
-                        ToastCenter.shared.show(String(localized: "歌手信息已复制"))
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
-    private var moreMenu: some View {
-        ArtistGlassIconButton(systemImage: "ellipsis", accessibilityLabel: "更多操作") {
-            Menu {
-                Button {
-                    showInfo = true
-                } label: {
-                    Label("歌手信息", systemImage: "info.circle")
-                }
-                if account.isLoggedIn {
-                    Button {
-                        toggleFollow()
-                    } label: {
-                        Label(isFollowed ? "取消关注" : "关注歌手",
-                              systemImage: isFollowed ? "star.fill" : "star")
-                    }
-                    .disabled(isUpdatingFollow)
-                }
-                Divider()
-                Button {
+            },
+            ArtistMenuItem(
+                id: "playHot",
+                title: "播放热门歌曲",
+                systemImage: "play.fill",
+                showsDividerBefore: true
+            ) {
+                if hotSongs.isEmpty {
+                    ToastCenter.shared.show(String(localized: "暂无热门歌曲"))
+                } else {
                     playHot(shuffled: false)
-                } label: {
-                    Label("播放热门", systemImage: "play.fill")
                 }
-                .disabled(hotSongs.isEmpty)
-                Button {
+            },
+            ArtistMenuItem(
+                id: "shuffle",
+                title: "随机播放",
+                systemImage: "shuffle"
+            ) {
+                if hotSongs.isEmpty {
+                    ToastCenter.shared.show(String(localized: "暂无热门歌曲"))
+                } else {
                     playHot(shuffled: true)
-                } label: {
-                    Label("随机播放", systemImage: "shuffle")
                 }
-                .disabled(hotSongs.isEmpty)
-                Divider()
-                Button {
-                    Task { await load() }
-                } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
+            },
+            ArtistMenuItem(
+                id: "refresh",
+                title: "刷新",
+                systemImage: "arrow.clockwise",
+                showsDividerBefore: true
+            ) {
+                Task { await load() }
             }
-            .buttonStyle(.plain)
-        }
+        ]
     }
 
     // MARK: - Content
@@ -245,11 +213,6 @@ struct ArtistDetailView: View {
     @ViewBuilder
     private func content(_ artist: ArtistSummary) -> some View {
         hero(artist)
-            .background {
-                GeometryReader { geometry in
-                    Color.clear.preference(key: DetailHeaderHeightKey.self, value: geometry.size.height)
-                }
-            }
 
         if isSearching {
             searchResults
@@ -307,11 +270,11 @@ struct ArtistDetailView: View {
             subtitle: artist.alias.isEmpty ? nil : artist.alias.joined(separator: " / "),
             detailLine: "\(artist.musicSize) 首歌曲 · \(artist.albumSize) 张专辑",
             buttons: [
-                ArtistHeroButton(id: "info", systemImage: "info", accessibilityLabel: "歌手信息") {
+                ArtistHeroButton(id: "info", systemImage: "info", accessibilityLabel: "艺人简介") {
                     showInfo = true
                 },
                 ArtistHeroButton(id: "play", systemImage: "play.fill", isProminent: true,
-                                 isDisabled: hotSongs.isEmpty, accessibilityLabel: "播放热门") {
+                                 isDisabled: hotSongs.isEmpty, accessibilityLabel: "播放热门歌曲") {
                     playHot(shuffled: false)
                 },
                 ArtistHeroButton(id: "follow", systemImage: isFollowed ? "star.fill" : "star",
@@ -334,7 +297,7 @@ struct ArtistDetailView: View {
 
     private func hotSongsSection(_ artist: ArtistSummary, tracks: [Track], showsChevron: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            ArtistSectionTitle(title: "热门歌曲", action: showsChevron ? { subpage = .allSongs } : nil)
+            ArtistSectionTitle(title: "歌曲排行", action: showsChevron ? { subpage = .allSongs } : nil)
                 .padding(.horizontal, 16)
 
             LazyVStack(spacing: 0) {
@@ -391,6 +354,7 @@ struct ArtistDetailView: View {
                                     .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8))
                                 Text(sim.name)
                                     .font(.system(size: 13, weight: .medium))
+                                    .foregroundColor(.white)
                                     .lineLimit(1)
                             }
                             .frame(width: 88)
@@ -463,18 +427,15 @@ struct ArtistDetailView: View {
         }
     }
 
-    private var loadingHeader: some View {
-        HStack(spacing: 24) {
-            Circle()
-                .fill(.primary.opacity(0.05))
-                .frame(width: isCompact ? 100 : 180, height: isCompact ? 100 : 180)
-            VStack(alignment: .leading, spacing: 10) {
-                RoundedRectangle(cornerRadius: 6).fill(.primary.opacity(0.1)).frame(width: 160, height: 26)
-                RoundedRectangle(cornerRadius: 4).fill(.primary.opacity(0.06)).frame(width: 110, height: 14)
-            }
-            Spacer()
+    private var loadingState: some View {
+        VStack(spacing: 14) {
+            ProgressView()
+                .tint(.white)
+            Text("正在载入歌手")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(.white.opacity(0.72))
         }
-        .padding(.horizontal, isCompact ? 16 : Theme.Layout.contentInset)
-        .padding(.top, 16)
+        .frame(maxWidth: .infinity, minHeight: 580)
+        .environment(\.colorScheme, .dark)
     }
 }

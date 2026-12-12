@@ -74,8 +74,8 @@ struct LXArtistDetailView: View {
     @StateObject private var model = LXArtistDetailViewModel()
     @EnvironmentObject private var player: PlayerService
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dismiss) private var dismiss
 
-    @State private var headerHeight: CGFloat = 0
     @State private var pageWidth: CGFloat = 0
     @State private var searchQuery = ""
     @State private var searchExpanded = false
@@ -98,6 +98,26 @@ struct LXArtistDetailView: View {
         searchExpanded && !trimmedQuery.isEmpty
     }
 
+    /// 背景与 Hero 共用的歌手照片：入口头像优先，
+    /// 没有时从歌曲的歌手图、再退到专辑封面里取，
+    /// 保证所有平台入口的背景都跟着照片走。
+    private var resolvedImageURL: URL? {
+        if let avatarURL, !avatarURL.isEmpty {
+            return avatarURL.resizedImageURL(1024)
+        }
+        let target = artistName.lowercased()
+        for track in model.tracks {
+            for artist in track.artists {
+                let name = artist.name.lowercased()
+                if name == target || name.contains(target) || target.contains(name),
+                   let pic = artist.picUrl, !pic.isEmpty {
+                    return pic.resizedImageURL(1024)
+                }
+            }
+        }
+        return model.tracks.first?.album.picUrl?.resizedImageURL(1024)
+    }
+
     private var filteredTracks: [Track] {
         guard isSearching else { return model.tracks }
         return model.tracks.filter {
@@ -108,25 +128,24 @@ struct LXArtistDetailView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .top) {
+                ArtistFusedBackground(imageURL: resolvedImageURL)
+
                 ScrollView {
                     Color.clear.frame(height: 0).bottomDockScrollProbe()
-                    LazyVStack(alignment: .leading, spacing: 28) {
+                    LazyVStack(alignment: .leading, spacing: 26) {
                         hero
-                            .background {
-                                GeometryReader { header in
-                                    Color.clear.preference(key: DetailHeaderHeightKey.self, value: header.size.height)
-                                }
-                            }
 
                         if model.isLoading && !model.hasLoaded {
                             ProgressView()
+                                .tint(.white)
                                 .frame(maxWidth: .infinity, minHeight: 280)
                         } else if let errorMessage = model.errorMessage, model.tracks.isEmpty {
                             ErrorStateView(message: errorMessage) {
                                 Task { await model.load(source: source, artistName: artistName, artistID: artistID) }
                             }
                             .frame(minHeight: 280)
+                            .environment(\.colorScheme, .dark)
                         } else if model.tracks.isEmpty {
                             EmptyStateView(icon: "person.crop.circle", title: "该音源没有返回此歌手的歌曲")
                                 .frame(minHeight: 280)
@@ -143,32 +162,33 @@ struct LXArtistDetailView: View {
                     }
                     .padding(.bottom, Theme.Layout.contentInset)
                 }
-                .background(alignment: .top) {
-                    DetailArtworkBackground(
-                        url: avatarURL.flatMap { URL(string: $0) },
-                        headerHeight: headerHeight,
-                        viewportHeight: geometry.size.height,
-                        topInset: geometry.safeAreaInsets.top
-                    )
-                }
+                .ignoresSafeArea(.container, edges: .top)
 
-                topControls(pageWidth: geometry.size.width)
-                    .padding(.top, geometry.safeAreaInsets.top + 2)
-                    .padding(.trailing, 16)
+                ArtistTopBar(
+                    searchQuery: $searchQuery,
+                    searchExpanded: $searchExpanded,
+                    pageWidth: geometry.size.width,
+                    shareText: "\(artistName) - \(source.displayName)",
+                    menuItems: menuItems,
+                    onBack: { dismiss() }
+                )
+                .padding(.top, geometry.safeAreaInsets.top + 6)
+                .padding(.horizontal, 16)
+                .zIndex(20)
             }
+            .ignoresSafeArea(.container, edges: .top)
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { pageWidth = $0 }
         }
-        .onPreferenceChange(DetailHeaderHeightKey.self) { headerHeight = $0 }
-        .navigationTitle(artistName)
-        .navigationBarTitleDisplayMode(.inline)
+        .environment(\.colorScheme, .dark)
+        .artistNavigationChromeHidden()
         .task(id: "\(source.rawValue)-\(artistID ?? artistName)") {
             await model.load(source: source, artistName: artistName, artistID: artistID)
         }
         .sheet(isPresented: $showInfo) {
             ArtistInfoSheet(
                 name: artistName,
-                imageURL: avatarURL?.resizedImageURL(512),
+                imageURL: resolvedImageURL,
                 alias: source.displayName,
                 detailLine: model.tracks.isEmpty ? nil : "\(model.tracks.count) 首歌曲",
                 brief: nil
@@ -176,103 +196,73 @@ struct LXArtistDetailView: View {
         }
         .navigationDestination(isPresented: $showAllSongs) {
             ArtistAllSongsView(
-                title: "热门歌曲",
+                title: "歌曲排行",
                 tracks: model.tracks,
                 source: .none,
-                backgroundURL: avatarURL.flatMap { URL(string: $0) }
+                backgroundURL: resolvedImageURL
             )
         }
     }
 
-    // MARK: - Top-right controls
+    // MARK: - … menu (glass card items, all wired to real actions)
 
-    @ViewBuilder
-    private func topControls(pageWidth: CGFloat) -> some View {
-        HStack(spacing: 10) {
-            ArtistSearchControl(
-                query: $searchQuery,
-                isExpanded: $searchExpanded,
-                expandedWidth: max(200, min(330, pageWidth - 150))
-            )
-
-            if !searchExpanded {
-                shareButton
-                moreMenu
-            }
-        }
-        .animation(.spring(response: 0.45, dampingFraction: 0.85), value: searchExpanded)
-    }
-
-    @ViewBuilder
-    private var shareButton: some View {
-        if #available(iOS 16.0, macOS 13.0, *) {
-            ArtistGlassIconButton(systemImage: "square.and.arrow.up", accessibilityLabel: "分享歌手") {
-                ShareLink(item: "\(artistName) - \(source.displayName)") {
-                    Image(systemName: "square.and.arrow.up")
-                }
-                .buttonStyle(.plain)
-            }
-        } else {
-            ArtistGlassIconButton(systemImage: "square.and.arrow.up", accessibilityLabel: "分享歌手") {
-                Button {
-                    Platform.copyToPasteboard(string: "\(artistName) - \(source.displayName)")
-                    ToastCenter.shared.show(String(localized: "歌手信息已复制"))
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private var moreMenu: some View {
-        ArtistGlassIconButton(systemImage: "ellipsis", accessibilityLabel: "更多操作") {
-            Menu {
-                Button {
-                    showInfo = true
-                } label: {
-                    Label("歌手信息", systemImage: "info.circle")
-                }
-                Divider()
-                Button {
+    private var menuItems: [ArtistMenuItem] {
+        [
+            ArtistMenuItem(id: "info", title: "艺人简介", systemImage: "info.circle") {
+                showInfo = true
+            },
+            ArtistMenuItem(
+                id: "playHot",
+                title: "播放热门歌曲",
+                systemImage: "play.fill",
+                showsDividerBefore: true
+            ) {
+                if model.tracks.isEmpty {
+                    ToastCenter.shared.show(String(localized: "暂无热门歌曲"))
+                } else {
                     player.play(tracks: model.tracks, source: .none)
-                } label: {
-                    Label("播放全部", systemImage: "play.fill")
                 }
-                .disabled(model.tracks.isEmpty)
-                Button {
+            },
+            ArtistMenuItem(
+                id: "shuffle",
+                title: "随机播放",
+                systemImage: "shuffle"
+            ) {
+                if model.tracks.isEmpty {
+                    ToastCenter.shared.show(String(localized: "暂无热门歌曲"))
+                } else {
                     player.play(tracks: model.tracks.shuffled(), source: .none)
-                } label: {
-                    Label("随机播放", systemImage: "shuffle")
                 }
-                .disabled(model.tracks.isEmpty)
-                Divider()
-                Button {
+            },
+            ArtistMenuItem(
+                id: "refresh",
+                title: "刷新",
+                systemImage: "arrow.clockwise",
+                showsDividerBefore: true
+            ) {
+                if model.isLoading {
+                    ToastCenter.shared.show(String(localized: "正在刷新"))
+                } else {
                     Task { await model.load(source: source, artistName: artistName, artistID: artistID) }
-                } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
                 }
-            } label: {
-                Image(systemName: "ellipsis")
             }
-            .buttonStyle(.plain)
-        }
+        ]
     }
 
     // MARK: - Hero / songs
 
     private var hero: some View {
         ArtistHeroView(
-            imageURL: avatarURL?.resizedImageURL(1024),
+            imageURL: resolvedImageURL,
             name: artistName,
             subtitle: source.displayName,
             detailLine: model.tracks.isEmpty ? nil : "\(model.tracks.count) 首歌曲",
             buttons: [
-                ArtistHeroButton(id: "info", systemImage: "info", accessibilityLabel: "歌手信息") {
+                ArtistHeroButton(id: "info", systemImage: "info", accessibilityLabel: "艺人简介") {
                     showInfo = true
                 },
                 ArtistHeroButton(id: "play", systemImage: "play.fill", isProminent: true,
-                                 isDisabled: model.tracks.isEmpty, accessibilityLabel: "播放全部") {
+                                 isDisabled: model.tracks.isEmpty, accessibilityLabel: "播放热门歌曲") {
                     player.play(tracks: model.tracks, source: .none)
                 },
                 ArtistHeroButton(id: "shuffle", systemImage: "shuffle",
@@ -291,7 +281,7 @@ struct LXArtistDetailView: View {
         let tracks = isSearching ? filteredTracks : Array(model.tracks.prefix(8))
         return VStack(alignment: .leading, spacing: 6) {
             ArtistSectionTitle(
-                title: "热门歌曲",
+                title: "歌曲排行",
                 action: (!isSearching && model.tracks.count > 8) ? { showAllSongs = true } : nil
             )
             .padding(.horizontal, 16)

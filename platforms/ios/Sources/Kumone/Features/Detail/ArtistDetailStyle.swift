@@ -9,12 +9,11 @@ import SwiftUI
 private struct ArtistGlassModifier<S: Shape>: ViewModifier {
     let interactive: Bool
     let shape: S
-    @Environment(\.colorScheme) private var colorScheme
 
+    // 歌手页始终是照片生成的深色背景，玻璃基底也固定走深色，
+    // 避免浅色模式下控件和背景脱节。
     private var baseFill: Color {
-        colorScheme == .dark
-            ? Color(white: 0.07, opacity: 0.55)
-            : Color(white: 0.96, opacity: 0.55)
+        Color(white: 0.08, opacity: 0.42)
     }
 
     @ViewBuilder
@@ -49,6 +48,88 @@ extension View {
     func artistGlass(interactive: Bool = false, in shape: some Shape) -> some View {
         modifier(ArtistGlassModifier(interactive: interactive, shape: shape))
     }
+
+    /// 歌手页用自绘顶栏（返回键与右侧控件同一行），系统导航栏整条隐藏，
+    /// 照片才能铺到状态栏下面并和背景融为一体。
+    @ViewBuilder
+    func artistNavigationChromeHidden() -> some View {
+        #if os(iOS)
+        if #available(iOS 16.0, *) {
+            self
+                .navigationBarBackButtonHidden(true)
+                .toolbar(.hidden, for: .navigationBar)
+        } else {
+            self
+                .navigationBarBackButtonHidden(true)
+                .navigationBarHidden(true)
+        }
+        #else
+        self
+        #endif
+    }
+}
+
+// MARK: - Photo-fused page background
+
+/// 所有歌手详情页共用的背景：由当前歌手照片生成。
+/// 照片模糊铺满整页给页面染色，取色渐变垫底，再压一层深色融合，
+/// Hero 里的清晰照片底部渐隐到这层背景上，没有矩形边界、
+/// 没有固定色背景。网易版与 LX 版（QQ/酷狗/酷我/咪咕/汽水等）
+/// 都走这里，入口不同、背景规则一致。
+struct ArtistFusedBackground: View {
+    let imageURL: URL?
+
+    @State private var colors: ArtworkColors = .fallback
+
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack {
+                LinearGradient(
+                    colors: [colors.primary, colors.secondary],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+
+                if let imageURL {
+                    CachedAsyncImage(url: imageURL, animated: false) {
+                        Color.clear
+                    }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .clipped()
+                    .blur(radius: 64)
+                    .opacity(0.42)
+                    .scaleEffect(1.2)
+                }
+
+                // 把取色压到深色融合区：背景色跟着照片走，
+                // 但亮度收住，白色文字在任何照片上都可读。
+                Color.black.opacity(0.58)
+
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(0.20), location: 0),
+                        .init(color: .clear, location: 0.34),
+                        .init(color: .black.opacity(0.34), location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipped()
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.5), value: colors)
+        .task(id: imageURL) {
+            colors = .fallback
+            guard let imageURL,
+                  let image = await ImageCache.shared.image(for: imageURL),
+                  !Task.isCancelled else { return }
+            let palette = ArtworkPalette.extract(from: image, cacheKey: imageURL.absoluteString)
+            withAnimation(.easeInOut(duration: 0.5)) { colors = palette }
+        }
+    }
 }
 
 // MARK: - Hero
@@ -74,7 +155,7 @@ struct ArtistHeroView: View {
     var isCompact: Bool = true
     var onTapPhoto: (() -> Void)?
 
-    private var photoHeight: CGFloat { isCompact ? 456 : 500 }
+    private var photoHeight: CGFloat { isCompact ? 580 : 560 }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -104,11 +185,10 @@ struct ArtistHeroView: View {
                 .padding(.top, 10)
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, 24)
+            .padding(.bottom, 30)
             .frame(maxWidth: 620)
         }
-        .frame(maxWidth: isCompact ? .infinity : 820)
-        .clipShape(RoundedRectangle(cornerRadius: isCompact ? 0 : 24, style: .continuous))
+        .frame(maxWidth: isCompact ? .infinity : 920)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
     }
@@ -118,27 +198,56 @@ struct ArtistHeroView: View {
             onTapPhoto?()
         } label: {
             ZStack {
-                LinearGradient(
-                    colors: [Color(red: 0.20, green: 0.25, blue: 0.29), Color.black.opacity(0.35)],
-                    startPoint: .top, endPoint: .bottom
-                )
-                Image(systemName: "music.note")
-                    .font(.system(size: 72, weight: .light))
-                    .foregroundColor(.white.opacity(0.5))
-                    .offset(y: -60)
+                if imageURL == nil {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 72, weight: .light))
+                        .foregroundColor(.white.opacity(0.45))
+                        .offset(y: -70)
+                }
+
+                // 清晰照片全幅铺开，底部用 alpha 渐隐融进
+                // ArtistFusedBackground，不留矩形下边缘。
                 CachedAsyncImage(url: imageURL, animated: false) {
                     Color.clear
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black, location: 0.66),
+                            .init(color: .black.opacity(0.55), location: 0.86),
+                            .init(color: .clear, location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+
+                // 顶部压暗保证状态栏/顶栏可读，底部再压一层
+                // 让大名和玻璃圆钮从照片里浮出来。
                 LinearGradient(
                     stops: [
-                        .init(color: .black.opacity(0.28), location: 0),
-                        .init(color: .clear, location: 0.3),
-                        .init(color: .clear, location: 0.52),
-                        .init(color: .black.opacity(0.62), location: 1)
+                        .init(color: .black.opacity(0.34), location: 0),
+                        .init(color: .clear, location: 0.30),
+                        .init(color: .clear, location: 0.54),
+                        .init(color: .black.opacity(0.58), location: 1)
                     ],
-                    startPoint: .top, endPoint: .bottom
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                // 左右边缘轻微压暗，照片两侧也和背景融合。
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(0.22), location: 0),
+                        .init(color: .clear, location: 0.16),
+                        .init(color: .clear, location: 0.84),
+                        .init(color: .black.opacity(0.22), location: 1)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
                 )
             }
             .frame(height: photoHeight)
@@ -195,9 +304,10 @@ struct ArtistSectionTitle: View {
                     HStack(spacing: 4) {
                         Text(title)
                             .font(.system(size: 22, weight: .bold))
+                            .foregroundColor(.white)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(.tertiary)
+                            .foregroundColor(.white.opacity(0.45))
                     }
                     .contentShape(Rectangle())
                 }
@@ -205,6 +315,7 @@ struct ArtistSectionTitle: View {
             } else {
                 Text(title)
                     .font(.system(size: 22, weight: .bold))
+                    .foregroundColor(.white)
             }
             Spacer()
         }
@@ -229,26 +340,27 @@ struct ArtistLatestReleaseCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("最新发行")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundColor(.white.opacity(0.62))
                     if album.publishTime > 0 {
                         Text(Formatters.date(fromMS: album.publishTime))
                             .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.white.opacity(0.62))
                     }
                     Text(album.name)
                         .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(.white)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     if album.size > 0 {
                         Text("\(album.size) 首歌曲")
                             .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.white.opacity(0.62))
                     }
                 }
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundColor(.white.opacity(0.45))
             }
             .padding(14)
             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -281,12 +393,13 @@ struct ArtistAlbumShelfCard: View {
                     .shadow(color: .black.opacity(0.25), radius: 10, y: 6)
                 Text(album.name)
                     .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.white)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                 if !album.publishYear.isEmpty {
                     Text(album.publishYear)
                         .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .foregroundColor(.white.opacity(0.58))
                 }
             }
             .frame(width: size, alignment: .leading)
@@ -331,14 +444,14 @@ struct ArtistInfoSheet: View {
                     }
                     Divider()
                         .padding(.vertical, 4)
-                    Text(brief?.isEmpty == false ? brief! : String(localized: "暂无歌手简介"))
+                    Text(brief?.isEmpty == false ? brief! : String(localized: "暂无艺人简介"))
                         .font(.system(size: 15))
                         .lineSpacing(5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(24)
             }
-            .navigationTitle("歌手信息")
+            .navigationTitle("艺人简介")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -363,104 +476,268 @@ private extension View {
     }
 }
 
-// MARK: - Expanding search ball
+// MARK: - Top bar (back / search ball / share / glass menu card)
 
-/// 右上角液态玻璃搜索小球：点按形变展开成搜索框（同一胶囊容器
-/// 拉长，弹簧与底栏搜索展开同一条），取消/× 收起回小球。
-/// 进页面不聚焦，展开后才聚焦输入。
-struct ArtistSearchControl: View {
-    @Binding var query: String
-    @Binding var isExpanded: Bool
-    var expandedWidth: CGFloat = 300
+struct ArtistMenuItem: Identifiable {
+    let id: String
+    let title: String
+    let systemImage: String
+    var isEnabled: Bool = true
+    var showsDividerBefore: Bool = false
+    let action: () -> Void
+}
 
-    @FocusState private var isFocused: Bool
+/// 歌手页顶栏：返回键在左，搜索小球、分享、… 在右，同一水平线、
+/// 同为 44pt。分享与 … 收进一个玻璃胶囊（截图三的形态），
+/// 搜索小球紧挨胶囊左侧。点 … 弹出玻璃拟态菜单卡（截图二形态），
+/// 每一项都接真实逻辑。搜索展开时整行变成全宽玻璃搜索框 +
+/// 右侧圆形 × 关闭钮（同高并齐），键盘随之弹出；点 × 收起并
+/// 清空过滤，恢复返回键 + 三控件。顶栏固定在页面顶部，
+/// 不与迷你播放器/底栏重叠。
+struct ArtistTopBar: View {
+    @Binding var searchQuery: String
+    @Binding var searchExpanded: Bool
+    let pageWidth: CGFloat
+    var showsActions: Bool = true
+    let shareText: String
+    let menuItems: [ArtistMenuItem]
+    let onBack: () -> Void
+
+    @State private var showMenu = false
+    @FocusState private var searchFocused: Bool
 
     private var spring: Animation { .spring(response: 0.45, dampingFraction: 0.85) }
 
     var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(.white)
-                if isExpanded {
-                    TextField("搜索歌曲、专辑", text: $query)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 15))
-                        .foregroundColor(.white)
-                        .tint(.white)
-                        .focused($isFocused)
-                        .submitLabel(.search)
-                        .onSubmit { isFocused = false }
-                        #if os(iOS)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        #endif
-                    if !query.isEmpty {
-                        Button {
-                            query = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 16))
-                                .foregroundColor(.white.opacity(0.55))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清空搜索")
-                    }
+        ZStack(alignment: .top) {
+            if showMenu {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture { closeMenu() }
+            }
+
+            VStack(alignment: .trailing, spacing: 10) {
+                bar
+                if showMenu {
+                    menuCard
+                        .transition(
+                            .opacity.combined(
+                                with: .scale(scale: 0.92, anchor: .topTrailing)
+                            )
+                        )
                 }
             }
-            .padding(.horizontal, isExpanded ? 14 : 0)
-            .frame(width: isExpanded ? expandedWidth : 44, height: 44)
-            .artistGlass(interactive: true, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
-            .contentShape(Capsule())
-            .onTapGesture {
-                if !isExpanded { expand() }
-            }
-            .accessibilityLabel(isExpanded ? "搜索歌手页内容" : "展开搜索")
-
-            if isExpanded {
-                Button("取消") { collapse() }
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(.white)
-                    .buttonStyle(.plain)
-                    .transition(.opacity)
-            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .environment(\.colorScheme, .dark)
     }
 
-    private func expand() {
-        withAnimation(spring) { isExpanded = true }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            isFocused = true
+    private var bar: some View {
+        HStack(spacing: 10) {
+            if searchExpanded {
+                searchField
+                closeSearchButton
+                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
+            } else {
+                backButton
+                Spacer(minLength: 0)
+                if showsActions {
+                    searchBall
+                    shareAndMenuCapsule
+                }
+            }
+        }
+        .frame(height: 44)
+        .animation(spring, value: searchExpanded)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showMenu)
+    }
+
+    private var closeSearchButton: some View {
+        Button { collapseSearch() } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 44, height: 44)
+                .artistGlass(interactive: true, in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("关闭搜索")
+    }
+
+    private var backButton: some View {
+        Button(action: onBack) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 44, height: 44)
+                .artistGlass(interactive: true, in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("返回")
+    }
+
+    private var searchBall: some View {
+        Button {
+            closeMenu()
+            withAnimation(spring) { searchExpanded = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                searchFocused = true
+            }
+        } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 44, height: 44)
+                .artistGlass(interactive: true, in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("展开搜索")
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(.white.opacity(0.85))
+            TextField("在歌手页中搜索", text: $searchQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 15))
+                .foregroundColor(.white)
+                .tint(.white)
+                .focused($searchFocused)
+                .submitLabel(.search)
+                .onSubmit { searchFocused = false }
+                #if os(iOS)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                #endif
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 14)
+        .frame(maxWidth: .infinity)
+        .frame(height: 44)
+        .artistGlass(interactive: true, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+        .contentShape(Capsule())
+        .accessibilityLabel("搜索歌手页内容")
+    }
+
+    private var shareAndMenuCapsule: some View {
+        HStack(spacing: 0) {
+            shareButton
+            Button {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                    showMenu.toggle()
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("更多操作")
+        }
+        .frame(width: 88, height: 44)
+        .artistGlass(interactive: true, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+    }
+
+    @ViewBuilder
+    private var shareButton: some View {
+        if #available(iOS 16.0, macOS 13.0, *) {
+            ShareLink(item: shareText) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("分享歌手")
+        } else {
+            Button {
+                Platform.copyToPasteboard(string: shareText)
+                ToastCenter.shared.show(String(localized: "歌手信息已复制"))
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("分享歌手")
         }
     }
 
-    private func collapse() {
-        isFocused = false
-        query = ""
-        withAnimation(spring) { isExpanded = false }
+    private var menuCard: some View {
+        VStack(spacing: 0) {
+            ForEach(menuItems) { item in
+                if item.showsDividerBefore {
+                    Divider()
+                        .overlay(Color.white.opacity(0.14))
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 6)
+                }
+                Button {
+                    closeMenu()
+                    // 先收菜单再执行，避免简介 Sheet 与菜单同帧抢呈现。
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                        item.action()
+                    }
+                } label: {
+                    HStack(spacing: 16) {
+                        Image(systemName: item.systemImage)
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundColor(Theme.accent)
+                            .frame(width: 26)
+                        Text(item.title)
+                            .font(.system(size: 17))
+                            .foregroundColor(.white)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 22)
+                    .frame(height: 54)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!item.isEnabled)
+                .opacity(item.isEnabled ? 1 : 0.45)
+            }
+        }
+        .padding(.vertical, 10)
+        .frame(width: min(320, max(240, pageWidth - 32)))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .background(
+            Color.black.opacity(0.34),
+            in: RoundedRectangle(cornerRadius: 28, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
     }
-}
 
-// MARK: - Top-right glass icon button (share / menu)
+    private func closeMenu() {
+        guard showMenu else { return }
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            showMenu = false
+        }
+    }
 
-struct ArtistGlassIconButton<Content: View>: View {
-    let systemImage: String
-    let accessibilityLabel: String
-    @ViewBuilder var content: () -> Content
-
-    var body: some View {
-        content()
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundColor(.white)
-            .frame(width: 44, height: 44)
-            .artistGlass(interactive: true, in: Circle())
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
-            .contentShape(Circle())
-            .accessibilityLabel(accessibilityLabel)
-            .environment(\.colorScheme, .dark)
+    private func collapseSearch() {
+        searchFocused = false
+        searchQuery = ""
+        withAnimation(spring) { searchExpanded = false }
     }
 }
 
@@ -476,7 +753,7 @@ struct ArtistAllSongsView: View {
     @EnvironmentObject private var player: PlayerService
 
     var body: some View {
-        GeometryReader { geometry in
+        ZStack {
             ScrollView {
                 Color.clear.frame(height: 0).bottomDockScrollProbe()
                 LazyVStack(spacing: 0) {
@@ -495,14 +772,7 @@ struct ArtistAllSongsView: View {
                 .padding(.horizontal, 6)
                 .padding(.top, 8)
             }
-            .background {
-                DetailArtworkBackground(
-                    url: backgroundURL,
-                    headerHeight: 0,
-                    viewportHeight: geometry.size.height,
-                    topInset: geometry.safeAreaInsets.top
-                )
-            }
+            .background { ArtistFusedBackground(imageURL: backgroundURL) }
         }
         .environment(\.colorScheme, .dark)
         .navigationTitle(title)
@@ -520,7 +790,7 @@ struct ArtistAlbumGridView: View {
     private let columns = [GridItem(.adaptive(minimum: 152), spacing: 18)]
 
     var body: some View {
-        GeometryReader { geometry in
+        ZStack {
             ScrollView {
                 Color.clear.frame(height: 0).bottomDockScrollProbe()
                 LazyVGrid(columns: columns, spacing: 22) {
@@ -532,14 +802,7 @@ struct ArtistAlbumGridView: View {
                 .padding(.top, 16)
                 PlayerClearanceSpacer()
             }
-            .background {
-                DetailArtworkBackground(
-                    url: backgroundURL,
-                    headerHeight: 0,
-                    viewportHeight: geometry.size.height,
-                    topInset: geometry.safeAreaInsets.top
-                )
-            }
+            .background { ArtistFusedBackground(imageURL: backgroundURL) }
         }
         .environment(\.colorScheme, .dark)
         .navigationTitle(title)
