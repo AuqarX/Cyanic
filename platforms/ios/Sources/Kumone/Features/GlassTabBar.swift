@@ -27,27 +27,26 @@ extension View {
     /// 原生玻璃按压弹性：手指按下瞬间玻璃体 scale 微放大
     /// （弹簧带轻微过冲），按住维持，松手弹回原尺寸。用
     /// simultaneous 手势只跟踪按压、不消费触摸，原有按钮/
-    /// 拖动手势照常工作；`enabled` 关掉时不挂手势也不放大
-    /// （搜索态的输入框、展开态的 tab 胶囊各有自己的反馈）。
-    /// 旧系统同样生效，给等效的 scale 弹簧反馈。
-    @ViewBuilder
+    /// 拖动手势照常工作。`enabled` 只门控放大效果、不切换
+    /// 视图身份：搜索球点按展开搜索条时 enabled 由真变假，
+    /// 放大平滑收回、形变弹簧不受打断（身份切换会重建
+    /// 子树、吞掉形变动画，是搜索球展开的硬伤）。旧系统
+    /// 同样生效，给等效的 scale 弹簧反馈。
     func pressSwell(scale: CGFloat = 1.06, enabled: Bool = true) -> some View {
-        if enabled {
-            modifier(PressSwellModifier(swellScale: scale))
-        } else {
-            self
-        }
+        modifier(PressSwellModifier(swellScale: scale, enabled: enabled))
     }
 }
 
 private struct PressSwellModifier: ViewModifier {
     var swellScale: CGFloat
+    var enabled: Bool
     @GestureState private var pressed = false
 
     func body(content: Content) -> some View {
         content
-            .scaleEffect(pressed ? swellScale : 1.0)
+            .scaleEffect(enabled && pressed ? swellScale : 1.0)
             .animation(.spring(response: 0.32, dampingFraction: 0.7), value: pressed)
+            .animation(.spring(response: 0.32, dampingFraction: 0.7), value: enabled)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 0)
                     .updating($pressed) { _, state, _ in state = true }
