@@ -229,7 +229,6 @@ struct SettingsView: View {
                     NavigationStack {
                         BilibiliSettingsView()
                             .environmentObject(settings)
-                            .background(FullScreenPopGestureInstaller())
                     }
                 } label: {
                     Label("打开 B 站独立设置", systemImage: "slider.horizontal.3")
@@ -810,7 +809,6 @@ struct SettingsView: View {
         .sheet(isPresented: $showSourceManager) {
             NavigationStack {
                 LXSourceManagerView()
-                    .background(FullScreenPopGestureInstaller())
             }
         }
 #endif

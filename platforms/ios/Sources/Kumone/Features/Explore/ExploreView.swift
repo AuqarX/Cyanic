@@ -490,7 +490,6 @@ struct ExploreView: View {
                 }
             }
             .appDestinations()
-            .background(FullScreenPopGestureInstaller())
         }
         .onAppear {
             // 打开搜索不自动弹键盘，用户点搜索框才聚焦。

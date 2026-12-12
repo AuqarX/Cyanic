@@ -165,7 +165,6 @@ struct MyProfileView: View {
             NavigationStack {
                 DownloadsView()
                     .environmentObject(player)
-                    .background(FullScreenPopGestureInstaller())
             }
             .presentationDetents([.large])
         }
@@ -216,7 +215,6 @@ struct MyProfileView: View {
                 }
                 .navigationTitle("汇总")
                 .navigationBarTitleDisplayMode(.inline)
-                .background(FullScreenPopGestureInstaller())
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成") { showAggregate = false }
@@ -1644,7 +1642,6 @@ private struct ListeningReportView: View {
                 }
                 .navigationTitle("自选区间")
                 .navigationBarTitleDisplayMode(.inline)
-                .background(FullScreenPopGestureInstaller())
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成") { showBlockRange = false }
@@ -1836,7 +1833,6 @@ private struct MoumusicProfileEditorView: View {
             }
             .navigationTitle("编辑个人卡片")
             .navigationBarTitleDisplayMode(.inline)
-            .background(FullScreenPopGestureInstaller())
             .onChange(of: cardItem) { item in
                 guard let item else { return }
                 Task {

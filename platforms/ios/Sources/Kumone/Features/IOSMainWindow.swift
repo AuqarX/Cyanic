@@ -1218,7 +1218,6 @@ public struct IOSMainWindow: View {
         NavigationStack(path: binding(for: tab)) {
             content()
                 .appDestinations()
-                .background(FullScreenPopGestureInstaller())
                 .containerBackground(for: .navigation) {
                     wallpaperLayer
                         .ignoresSafeArea()
@@ -2160,7 +2159,6 @@ struct IOSLibraryView: View {
         .sheet(isPresented: $showSourceManager) {
             NavigationStack {
                 LXSourceManagerView()
-                    .background(FullScreenPopGestureInstaller())
             }
         }
         .alert("新建歌单", isPresented: $showNewPlaylist) {
