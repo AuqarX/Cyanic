@@ -22,6 +22,10 @@ struct AccountSyncView: View {
     @State private var records: [PlayRecordItem] = []
     @State private var recordsError: String?
     @State private var showPlaylistPicker = false
+#if os(iOS)
+    @State private var showDeviceCode = false
+    @State private var showCustomize = false
+#endif
 
     var body: some View {
         ScrollView {
@@ -35,6 +39,11 @@ struct AccountSyncView: View {
 
                 sectionHeading("平台账号", detail: "各平台独立登录与管理")
                 platformAccountsCard
+
+#if os(iOS)
+                sectionHeading("个人资料", detail: "设备码与资料卡外观")
+                personalProfileCard
+#endif
 
                 sectionHeading("同步选项", detail: "按需选择歌单，自动记录有效收听")
                 if account.isLoggedIn {
@@ -92,6 +101,14 @@ struct AccountSyncView: View {
         .sheet(isPresented: $showBilibiliLogin) {
             BilibiliLoginSheet()
                 .environmentObject(bilibili)
+        }
+#endif
+#if os(iOS)
+        .sheet(isPresented: $showDeviceCode) {
+            DeviceCodeSheet()
+        }
+        .sheet(isPresented: $showCustomize) {
+            ProfileCustomizeSheet()
         }
 #endif
         .sheet(isPresented: $showPlaylistPicker) {
@@ -162,6 +179,45 @@ struct AccountSyncView: View {
                 .strokeBorder(.white.opacity(0.12), lineWidth: 1)
         }
     }
+
+#if os(iOS)
+    /// 设备码与资料卡自定义：原「我的」页汇总页的两个入口，汇总页删除后挪到这里。
+    private var personalProfileCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Label("个人资料", systemImage: "person.crop.rectangle")
+                .font(.headline)
+                .foregroundStyle(Theme.accent)
+                .padding(.bottom, 6)
+
+            Text("设备码决定本机用户 ID；头像、昵称与背景图只保存在本机。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 8)
+
+            platformRow(
+                title: "设备码",
+                subtitle: "查看、复制或恢复本机用户 ID",
+                icon: "number.square",
+                isLoggedIn: false
+            ) { showDeviceCode = true }
+            Divider().padding(.leading, 52)
+            platformRow(
+                title: "自定义头像和背景",
+                subtitle: "资料卡昵称、头像与背景图",
+                icon: "slider.horizontal.3",
+                isLoggedIn: false
+            ) { showCustomize = true }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+        }
+    }
+#endif
 
     private var platformSyncCapabilitiesCard: some View {
         VStack(alignment: .leading, spacing: 10) {
