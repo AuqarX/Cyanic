@@ -180,6 +180,16 @@ struct EchoBottomDock: View {
         // 页面内容不跟着跳。
         .frame(height: player.hasCurrentTrack ? miniHeight + spacing + rowHeight : rowHeight)
         .padding(.bottom, 6)
+        // 把 dock 的实际 frame（窗口坐标）上报给全屏返回手势，
+        // 让它排除这块区域：展开态含迷你播放器行、下沉/搜索态
+        // 同一 frame 覆盖整行，三态都以布局实测为准。
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { BottomDockFrameStore.shared.frame = proxy.frame(in: .global) }
+                    .onChange(of: proxy.frame(in: .global)) { BottomDockFrameStore.shared.frame = $0 }
+            }
+        }
         // 「随滚动收起」开关切换时几何弹簧过渡，不瞬跳。
         .animation(.spring(response: 0.45, dampingFraction: 0.85), value: tabBarMinimizes)
         .onAppear { searchProgress = searching ? 1 : 0 }
@@ -234,6 +244,9 @@ struct EchoBottomDock: View {
             .accessibilityHidden(layout.morphProgress < 0.05)
         }
         .frame(width: layout.tabRect.width, height: layout.tabRect.height)
+        // 下沉/搜索态的圆按钮按压微放大弹回；展开态的胶囊
+        // 由 GlassTabBar 自己的透镜弹性负责，不叠加。
+        .pressSwell(enabled: layout.morphProgress >= 0.05)
         .position(x: layout.tabRect.midX, y: layout.tabRect.midY)
     }
 
@@ -316,7 +329,17 @@ struct EchoBottomDock: View {
         // 拉长时把输入框裁在胶囊里逐步露出，不溢出。
         .clipShape(Capsule())
         .contentShape(Capsule())
-        .overlay { Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
+        // iOS 26 原生玻璃自带边缘高光，不叠自绘描边；旧系统
+        // 材质留一圈细边分清边界。
+        .overlay {
+            if #unavailable(iOS 26.0) {
+                Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
+            }
+        }
+        // 球态按压微放大弹回（与拉长成搜索条的形变弹簧
+        // 叠加：按下先胀、松手触发展开）；搜索态让位给
+        // 输入框，不放大。
+        .pressSwell(enabled: !searching)
         // 阴影随元素高度等比收放，下沉小球不显得更浮。
         .shadow(color: .black.opacity(0.10),
                 radius: 8 * rect.height / ballSize,

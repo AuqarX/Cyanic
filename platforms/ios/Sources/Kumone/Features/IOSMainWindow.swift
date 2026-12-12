@@ -1023,6 +1023,11 @@ public struct IOSMainWindow: View {
             .allowsHitTesting(!dockHidden)
             .accessibilityHidden(dockHidden)
             .animation(.spring(response: 0.38, dampingFraction: 0.9), value: dockHidden)
+            // dock 隐藏时全屏返回手势不再排除底部区域（设置页
+            // 里没有迷你播放器要保护，返回手势全屏有效）。
+            .onAppear { BottomDockFrameStore.shared.isVisible = !dockHidden }
+            .onChange(of: dockHidden) { BottomDockFrameStore.shared.isVisible = !$0 }
+            .onDisappear { BottomDockFrameStore.shared.isVisible = false }
         }
     }
 
@@ -1657,6 +1662,10 @@ struct IOSMiniPlayerBar: View {
             }
             // A recognized drag cancels the summary/control buttons' taps.
             .highPriorityGesture(expandGesture)
+            // 按压微放大弹回，和底栏其他玻璃体同一手感；横条
+            // 幅度收敛到 1.03。simultaneous 只跟踪按压，
+            // 滑切歌的高优先级手势不受影响。
+            .pressSwell(scale: 1.03)
             .onChange(of: isDragging) { active in
                 if !active {
                     dragAxis = nil
@@ -1679,9 +1688,13 @@ struct IOSMiniPlayerBar: View {
                        ? 52
                        : presentation.fixedHeight)
                 .liquidGlass(in: Capsule())
+                // iOS 26 原生玻璃自带边缘高光，不叠自绘描边；
+                // 旧系统材质留一圈细边分清边界。
                 .overlay {
-                    Capsule()
-                        .strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
+                    if #unavailable(iOS 26.0) {
+                        Capsule()
+                            .strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
+                    }
                 }
                 .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
         } else {
