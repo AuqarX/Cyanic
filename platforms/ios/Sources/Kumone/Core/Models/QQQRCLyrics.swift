@@ -49,10 +49,17 @@ enum QQQRCLyrics {
             }
             let trimmed = text.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty, !words.isEmpty else { continue }
-            lines.append(LyricLine(id: index, time: lineStart, text: trimmed, words: words))
+            // 行时间与逐字时间同一基准：首字早于行头时以首字为准。
+            let lineTime = min(lineStart, words.map(\.start).min() ?? lineStart)
+            lines.append(LyricLine(id: index, time: lineTime, text: trimmed, words: words))
             index += 1
         }
-        return lines
+        // activeIndex 用二分查找，要求按时间升序且 id 与下标一致。
+        return lines.sorted { $0.time < $1.time }.enumerated().map { offset, line in
+            LyricLine(id: offset, time: line.time, text: line.text,
+                      translation: line.translation, romaji: line.romaji,
+                      furigana: line.furigana, words: line.words)
+        }
     }
 
     private static func firstCapture(_ pattern: String, in text: String) -> String? {

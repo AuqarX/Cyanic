@@ -62,8 +62,17 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         config.timeoutIntervalForRequest = 15
         session = URLSession(configuration: config)
 
-        syntheticDeviceID = Self.randomString(length: 52, characters: "0123456789ABCDEF")
-        syntheticWNMCID = "\(Self.randomString(length: 6, characters: "abcdefghijklmnopqrstuvwxyz")).\(Self.timestampMilliseconds).01.0"
+        // Persist the synthetic device identity across launches. MeloX
+        // regenerates it per launch; a device id that changes on every
+        // cold start is itself a risk-control signal, so Echo keeps one
+        // stable value (a deviceId already present in the cookie jar
+        // still wins via `setDefault`).
+        syntheticDeviceID = Self.persistedSyntheticValue(key: "netease.syntheticDeviceID") {
+            Self.randomString(length: 52, characters: "0123456789ABCDEF")
+        }
+        syntheticWNMCID = Self.persistedSyntheticValue(key: "netease.syntheticWNMCID") {
+            "\(Self.randomString(length: 6, characters: "abcdefghijklmnopqrstuvwxyz")).\(Self.timestampMilliseconds).01.0"
+        }
 
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Kumone", isDirectory: true)
@@ -446,6 +455,18 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
                 channel: "netease"
             )
         }
+    }
+
+    private static func persistedSyntheticValue(
+        key: String,
+        generate: () -> String
+    ) -> String {
+        if let stored = UserDefaults.standard.string(forKey: key), !stored.isEmpty {
+            return stored
+        }
+        let value = generate()
+        UserDefaults.standard.set(value, forKey: key)
+        return value
     }
 
     private static func randomString(length: Int, characters: String) -> String {

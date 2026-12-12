@@ -1479,11 +1479,20 @@ enum NeteaseAPI {
         let playlistCount: Int?
     }
 
+    /// MeloX's search is a single eapi request: no weapi confirmation of
+    /// an empty result and no transport switch on a business rejection.
+    /// Echo's earlier eapi→weapi fallback doubled every search and, once
+    /// the server started answering 405 (操作频繁), each fallback landed
+    /// inside the rate-limit window and kept it alive. A 405 therefore
+    /// surfaces immediately and arms `SearchRateLimitGate`, which holds
+    /// later searches back for a few seconds instead of letting them
+    /// pile onto the limited window.
     static func search(_ keywords: String, type: SearchType,
                        limit: Int = 30, offset: Int = 0) async throws -> SearchResult {
         let data: [String: Any] = [
             "s": keywords, "type": type.rawValue, "limit": limit, "offset": offset,
         ]
+        try await SearchRateLimitGate.shared.waitIfNeeded()
         do {
             let response: MeloXSearchResponse = try await client.eapi(
                 "/api/search/get",
@@ -1492,44 +1501,54 @@ enum NeteaseAPI {
             if let code = response.code {
                 try validate(code, message: response.serverMessage)
             }
-            let result = MeloXNeteaseAdapter.searchResult(from: response.result)
-            if !isEmptySearchResult(result) { return result }
-            // A code-200 payload with no items at all can be a genuine
-            // no-match, but it is also how a rejected eapi profile
-            // answers. Confirm once over weapi (processed browser
-            // cookies, built-in empty-body retries) before reporting
-            // "no results".
-            return try await searchViaWeapi(data: data)
-        } catch is CancellationError {
-            throw CancellationError()
+            return MeloXNeteaseAdapter.searchResult(from: response.result)
         } catch {
-            // MeloX's transport-switch pattern: an eapi empty body or
-            // business rejection retries the same route and parameters
-            // over weapi instead of surfacing as an empty page.
-            return try await searchViaWeapi(data: data)
+            if isRateLimited(error) {
+                SearchRateLimitGate.shared.noteRateLimited()
+            }
+            throw error
         }
     }
 
-    private static func searchViaWeapi(data: [String: Any]) async throws -> SearchResult {
-        let response: MeloXSearchResponse = try await client.weapi(
-            "/api/search/get",
-            data: data
-        )
-        if let code = response.code {
-            try validate(code, message: response.serverMessage)
+    /// NetEase answers a rate-limited search with business code 405
+    /// (操作频繁，请稍候再试); the HTTP layer can surface the same
+    /// condition as a bare 405 status.
+    static func isRateLimited(_ error: Error) -> Bool {
+        switch error {
+        case NeteaseAPIError.business(let code, _), NeteaseAPIError.http(let code):
+            return code == 405
+        default:
+            return false
         }
-        return MeloXNeteaseAdapter.searchResult(from: response.result)
     }
 
-    private static func isEmptySearchResult(_ result: SearchResult) -> Bool {
-        (result.songs?.isEmpty ?? true)
-            && (result.albums?.isEmpty ?? true)
-            && (result.artists?.isEmpty ?? true)
-            && (result.playlists?.isEmpty ?? true)
-            && (result.songCount ?? 0) == 0
-            && (result.albumCount ?? 0) == 0
-            && (result.artistCount ?? 0) == 0
-            && (result.playlistCount ?? 0) == 0
+    /// Shared cooldown after a 405: searches issued inside the window
+    /// wait it out (a few seconds) instead of adding more requests to
+    /// the rate-limited burst. Waiting never retries by itself — the
+    /// caller's single send happens once the window has passed.
+    private final class SearchRateLimitGate: @unchecked Sendable {
+        static let shared = SearchRateLimitGate()
+
+        private let lock = NSLock()
+        private var limitedUntil: Date?
+
+        private init() {}
+
+        func noteRateLimited() {
+            lock.lock()
+            limitedUntil = Date().addingTimeInterval(4)
+            lock.unlock()
+        }
+
+        func waitIfNeeded() async throws {
+            lock.lock()
+            let until = limitedUntil
+            lock.unlock()
+            guard let until else { return }
+            let remaining = until.timeIntervalSinceNow
+            guard remaining > 0 else { return }
+            try await Task.sleep(for: .milliseconds(Int(remaining * 1_000)))
+        }
     }
 
     /// Finds the NetEase metadata record for a song returned by an LX source.

@@ -606,7 +606,13 @@ final class PlayerService: ObservableObject {
     /// seek 尚未落地时停在目标，避免旧位置把高亮拉回去。
     var karaokeTime: TimeInterval {
         if isScrubbing { return progress.isFinite ? max(progress, 0) : 0 }
-        if let target = pendingLyricSeek, seekInFlight { return max(target, 0) }
+        // seek 落地前停在目标；续播窗口同理。超过兜底时限仍未落地时
+        // 交还引擎，避免一次卡住的 seek 把高亮钉死在目标上。
+        if let target = pendingLyricSeek,
+           (seekInFlight || isRestoringSeek),
+           Date() <= pendingLyricSeekDeadline {
+            return max(target, 0)
+        }
         return lyricDisplayTime
     }
 
@@ -814,7 +820,12 @@ final class PlayerService: ObservableObject {
                 guard let self else { return }
                 self.sleepTimer.fireIfDue()
                 self.updateListeningTime()
-                guard !self.isScrubbing else { return }
+                if self.isScrubbing {
+                    // 拖动手势被打断时 onEnded 可能不来：预览停滞超过 5 秒
+                    // 视为拖动已结束，交还引擎，避免歌词时钟冻结在拖动位置。
+                    guard Date().timeIntervalSince(self.lastScrubPreviewAt) > 5 else { return }
+                    self.isScrubbing = false
+                }
                 // 回调可能在主队列排队；用执行时的媒体时间重新锚定，
                 // 避免把旧采样误当成当前时间，导致逐字高亮持续落后。
                 let seconds = self.engine.currentTime().seconds
@@ -827,9 +838,16 @@ final class PlayerService: ObservableObject {
                     // while a seek is in flight. Only release the target after
                     // the seek completion (or its timeout), never merely because
                     // the old sample happens to be within one second of it.
-                    if !self.seekInFlight,
-                       abs(seconds - target) <= 0.35 || Date() > self.pendingLyricSeekDeadline {
+                    if (!self.seekInFlight && abs(seconds - target) <= 0.35)
+                        || Date() > self.pendingLyricSeekDeadline {
                         self.clearPendingLyricSeek()
+                        if self.seekInFlight {
+                            // seek 长时间未回调：作废这次 seek 的回调，
+                            // 交还引擎位置，并继续处理排队中的目标。
+                            self.seekGeneration &+= 1
+                            self.seekInFlight = false
+                            self.drainSeek()
+                        }
                     } else {
                         lyricSample = target
                     }
@@ -843,6 +861,9 @@ final class PlayerService: ObservableObject {
                     if !self.isPlaying, self.engine.timeControlStatus != .paused {
                         self.engine.pause()
                         self.engine.volume = 1
+                        // 暂停落定后以引擎实际位置冻结歌词，避免停在淡出前的位置。
+                        self.progress = self.livePlaybackTime
+                        self.syncLyrics(at: self.livePlaybackTime)
                     } else if self.isPlaying, self.engine.volume < 0.99 {
                         self.engine.volume = 1
                     }
@@ -904,6 +925,8 @@ final class PlayerService: ObservableObject {
 
     /// Set while the user drags the seek bar so the time observer doesn't fight the thumb.
     var isScrubbing = false
+    /// 最近一次拖动预览的时间：手势被打断时靠它识别残留的 isScrubbing。
+    private var lastScrubPreviewAt = Date.distantPast
 
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
@@ -1108,6 +1131,10 @@ final class PlayerService: ObservableObject {
             guard let self, !self.isPlaying else { return }
             self.engine.pause()
             self.engine.volume = 1
+            // 淡出期间引擎还在走：暂停落定后以实际位置冻结歌词与进度，
+            // 否则暂停状态下高亮停在淡出开始前的位置。
+            self.progress = self.livePlaybackTime
+            self.syncLyrics(at: self.livePlaybackTime)
         }
     }
 
@@ -1199,6 +1226,7 @@ final class PlayerService: ObservableObject {
     /// position. Preview the target in both the line cursor and glyph clock.
     func updateScrubPreview(_ seconds: TimeInterval) {
         guard seconds.isFinite, seconds >= 0 else { return }
+        lastScrubPreviewAt = Date()
         let target = min(seconds, duration > 0 ? duration : seconds)
         progress = target
         updateLyricsCursor(at: target)
@@ -1287,6 +1315,9 @@ final class PlayerService: ObservableObject {
     }
 
     private var seekInFlight = false
+    /// 作废过期 seek 回调：看门狗或切歌后，旧回调不得再改状态。
+    private var seekGeneration = 0
+    private var seekRetryCount = 0
     private var lastSeekRequestAt = Date.distantPast
     private var queuedSeekTarget: TimeInterval?
     private var queuedSeekCompletions: [@MainActor () -> Void] = []
@@ -1308,6 +1339,15 @@ final class PlayerService: ObservableObject {
             seconds,
             rate: isPlaying ? Double(playbackRate) : 0
         )
+        seekRetryCount = 0
+        guard engine.currentItem != nil else {
+            // 音源还在解析、引擎尚无条目：记下目标，条目就绪时由
+            // resolveAndLoad 的续播定位执行，避免这次 seek 被吞掉；
+            // 回调也排队，条目就绪放声时一并执行。
+            pendingSeek = seconds
+            if let completion { queuedSeekCompletions.append(completion) }
+            return
+        }
         queuedSeekTarget = seconds
         lastSeekRequestAt = Date()
         if let completion { queuedSeekCompletions.append(completion) }
@@ -1320,21 +1360,35 @@ final class PlayerService: ObservableObject {
         seekInFlight = true
         let trackKey = currentTrack?.playbackKey
         let isLocalFile = (engine.currentItem?.asset as? AVURLAsset)?.url.isFileURL ?? false
-        // Exact seeks only for local files; streamed ones accept a small tolerance (exact seeks need a
-        // full index and can stall for seconds).
-        // Dragging the slider chases loosely; the final (or a lyric-tap) seek is exact so lyrics stay in sync.
-        let tolerance = (isLocalFile || !isScrubbing) ? CMTime.zero : CMTime(seconds: 0.4, preferredTimescale: 600)
+        // 本地文件零容差精确落点；流媒体给 0.2s 小容差换取快速落地
+        // （零容差在流上要等范围请求与解码就位，可卡数秒，期间歌词
+        // 停在目标、声音还在旧位置）。落地后以下方读回的引擎位置
+        // 为准重新锚定歌词，不按请求目标硬算。
+        let tolerance = isLocalFile ? CMTime.zero : CMTime(seconds: 0.2, preferredTimescale: 600)
+        seekGeneration &+= 1
+        let generation = seekGeneration
         engine.seek(to: CMTime(seconds: target, preferredTimescale: 600),
-                    toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
+                    toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
             Task { @MainActor in
-                guard let self, self.currentTrack?.playbackKey == trackKey else { return }
+                guard let self, self.currentTrack?.playbackKey == trackKey,
+                      generation == self.seekGeneration else { return }
                 self.seekInFlight = false
+                if !finished, self.queuedSeekTarget == nil, self.seekRetryCount < 1 {
+                    // seek 被打断且没有更新的目标排队：重发一次，
+                    // 避免歌词停在目标、声音停在原地。
+                    self.seekRetryCount += 1
+                    self.queuedSeekTarget = target
+                    self.drainSeek()
+                    return
+                }
+                self.seekRetryCount = 0
                 if self.queuedSeekTarget == nil {
                     // 与 Moumusic 相同：seek 完成后当前行落回引擎实时位置。
                     if let target = self.pendingLyricSeek {
                         let landed = self.engine.currentTime().seconds
                         let resolved = landed.isFinite ? landed : target
                         self.clearPendingLyricSeek()
+                        self.progress = resolved
                         self.updateLyricsCursor(at: resolved)
                         self.lyricsCursor.markNeedsRedraw()
                     }
@@ -1704,7 +1758,13 @@ final class PlayerService: ObservableObject {
         // Seek completions belong to the previous AVItem/track. Do not let a
         // late completion unlock or consume a target for the new song.
         queuedSeekTarget = nil
+        // 上一首未落地的 seek 回调也要执行完（多为 UI 状态复位），
+        // 否则调用方的抑制标志会卡住。
+        let staleSeekCompletions = queuedSeekCompletions
         queuedSeekCompletions = []
+        staleSeekCompletions.forEach { $0() }
+        seekGeneration &+= 1
+        seekRetryCount = 0
         seekInFlight = false
         isScrubbing = false
         servedQuality = nil
@@ -1747,6 +1807,23 @@ final class PlayerService: ObservableObject {
                 await self.loadLyrics(for: track, generation: generation)
             }
         }
+    }
+
+    /// MP3（尤其 VBR）没有样本表：不做精确扫描时 AVPlayer 按字节估算
+    /// seek 落点，落点误差会一直留在上报时间里，歌词随之与声音偏掉，
+    /// 且每次 seek 偏得不一样。第三方音源的 URL 常常不带 .mp3 后缀
+    /// （无扩展名或藏在查询串里），只看 pathExtension 会漏掉这类 MP3。
+    private static func needsPreciseTiming(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if ext == "mp3" { return true }
+        let knownContainers: Set<String> = ["m4a", "mp4", "aac", "flac", "ogg", "opus",
+                                            "wav", "aiff", "m3u8", "m4s", "ts"]
+        if knownContainers.contains(ext) { return false }
+        let text = url.absoluteString.lowercased()
+        if text.contains(".mp3") { return true }
+        guard ext.isEmpty else { return false }
+        // 无扩展名且串里也没有已知容器后缀：按可能的 MP3 处理。
+        return !knownContainers.contains { text.contains(".\($0)") }
     }
 
     private func resolveAndLoad(_ track: Track, generation: Int,
@@ -2069,7 +2146,7 @@ final class PlayerService: ObservableObject {
             // Precise timing only for MP3 (VBR seeks otherwise land on an estimated byte offset and the
             // lyrics drift); on other remote formats it makes AVPlayer scan the stream first, which froze
             // loading and fast scrubbing.
-            if url.pathExtension.lowercased() == "mp3" {
+            if Self.needsPreciseTiming(url) {
                 asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
             } else {
                 asset = AVURLAsset(url: url)
@@ -2114,31 +2191,43 @@ final class PlayerService: ObservableObject {
             // 续播/切音质后需要从保存的位置继续。先定位、后放声：如果先
             // playImmediately，在线流会先从 0 秒出声再跳到续播位置，歌词就会
             // 先跟着开头走再跳行，看起来正是「歌词和声音对不上」。
-            // 定位用宽松容差，避免精确 seek 在未就绪的流上卡住。
+            // 定位用 0.5s 容差快速落地；落地后以引擎实际位置为准
+            // 重新锚定歌词（无限容差的落点可与请求位置差数秒，
+            // 按请求位置算歌词会整段偏掉）。
             engine.automaticallyWaitsToMinimizeStalling = false
             isRestoringSeek = true
             // 续播：引擎在 seek 生效前一直报 0 秒，先把歌词锚在恢复位置。
             beginLyricSeek(to: seekPosition)
             let gate = PlaybackStartGate()
-            let startPlayback: @MainActor () -> Void = { [weak self] in
+            let startPlayback: @MainActor (Bool) -> Void = { [weak self] seekLanded in
                 guard let self, gate.take(),
                       generation == self.resolveGeneration,
                       self.engine.currentItem === item else { return }
                 self.isRestoringSeek = false
-                let restored = self.pendingLyricSeek ?? self.progress
                 self.engine.playImmediately(atRate: self.playbackRate)
-                // 放声后立即以恢复位置起算，不等下一次进度回调。
-                self.syncLyrics(at: restored)
+                if seekLanded {
+                    let landed = self.engine.currentTime().seconds
+                    if landed.isFinite {
+                        self.clearPendingLyricSeek()
+                        self.progress = landed
+                        self.syncLyrics(at: landed)
+                        self.lyricsCursor.markNeedsRedraw()
+                        return
+                    }
+                }
+                // 兜底放声时 seek 可能还没落地：先锚在恢复位置，
+                // 周期回调会在引擎走近目标（或兜底时限）后交还。
+                self.syncLyrics(at: self.pendingLyricSeek ?? self.progress)
             }
             engine.seek(to: CMTime(seconds: seekPosition, preferredTimescale: 600),
-                        toleranceBefore: .positiveInfinity,
-                        toleranceAfter: .positiveInfinity) { _ in
-                Task { @MainActor in startPlayback() }
+                        toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
+                        toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600)) { finished in
+                Task { @MainActor in startPlayback(finished) }
             }
             // 流尚未就绪时 seek 回调可能迟迟不来：到点兜底照常放声。
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
-                startPlayback()
+                startPlayback(false)
             }
         } else {
             // Pure online streaming: start as soon as the first data arrives instead of
@@ -2150,6 +2239,13 @@ final class PlayerService: ObservableObject {
             fadeVolume(to: 1, duration: 0.6)
         }
         isPlaying = true
+        // 条目就绪前排队的 seek 回调（无条目时 seek 记下的）在放声时执行完，
+        // 避免调用方的抑制状态一直挂着。
+        if !queuedSeekCompletions.isEmpty {
+            let completions = queuedSeekCompletions
+            queuedSeekCompletions = []
+            completions.forEach { $0() }
+        }
         observePlaybackFailure(track: track, item: item, url: url, generation: generation)
 
         let providerQualitySnapshot = servedByLXQuality

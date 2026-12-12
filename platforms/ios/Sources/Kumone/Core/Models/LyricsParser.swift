@@ -265,10 +265,24 @@ enum LyricsParser {
             }
             let trimmed = text.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty, !words.isEmpty else { continue }
-            lines.append(LyricLine(id: idx, time: lineStart, text: trimmed, words: words))
+            // 行时间与逐字时间同一基准：首字早于行头时以首字为准，
+            // 否则当前行点亮晚于首字起唱，高亮看起来慢半拍。
+            let lineTime = min(lineStart, words.map(\.start).min() ?? lineStart)
+            lines.append(LyricLine(id: idx, time: lineTime, text: trimmed, words: words))
             idx += 1
         }
-        return lines
+        return sortedWithSequentialIDs(lines)
+    }
+
+    /// `activeIndex` 用二分查找，要求按时间升序；视图用 `id` 滚动并与
+    /// activeIndex 比较，要求 id 与下标一致。逐字载荷不保证有序
+    /// （署名行、乱序行），统一在此收口。
+    private static func sortedWithSequentialIDs(_ lines: [LyricLine]) -> [LyricLine] {
+        lines.sorted { $0.time < $1.time }.enumerated().map { index, line in
+            LyricLine(id: index, time: line.time, text: line.text,
+                      translation: line.translation, romaji: line.romaji,
+                      furigana: line.furigana, words: line.words)
+        }
     }
 
     /// Parses LX Music's native `lxlyric` format:
@@ -316,10 +330,11 @@ enum LyricsParser {
 
             let trimmed = text.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty, !words.isEmpty else { continue }
-            lines.append(LyricLine(id: idx, time: lineStart, text: trimmed, words: words))
+            let lineTime = min(lineStart, words.map(\.start).min() ?? lineStart)
+            lines.append(LyricLine(id: idx, time: lineTime, text: trimmed, words: words))
             idx += 1
         }
-        return lines
+        return sortedWithSequentialIDs(lines)
     }
 
     static func parse(_ response: LyricResponse, includeVerbatim: Bool = true) -> ParsedLyrics {

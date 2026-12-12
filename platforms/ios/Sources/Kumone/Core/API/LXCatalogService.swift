@@ -133,7 +133,12 @@ enum LXCatalogService {
         // details at the catalogue boundary so every caller (songs, artists,
         // albums and cross-source matching) gets the same reliable behavior.
         let requestLimit = max(1, min(limit, platform == .tx ? 50 : 100))
-        let attempts = platform == .tx || platform == .kg ? 3 : 2
+        // NetEase rate-limits search aggressively (405): a blind second
+        // attempt doubles every empty result and re-fires into the limit
+        // window. NeteaseAPI.search is single-shot like MeloX, with its
+        // own 405 cooldown gate; recovery is the search UI's single
+        // delayed retry, not this wrapper.
+        let attempts = platform == .tx || platform == .kg ? 3 : (platform == .wy ? 1 : 2)
         var lastError: Error?
 
         for attempt in 0..<attempts {

@@ -67,12 +67,11 @@ final class SearchViewModel: ObservableObject {
     }
 
     var query: String
-    @Published var tab: Tab = .all {
-        didSet {
-            guard oldValue != tab else { return }
-            invalidatePendingResults()
-        }
-    }
+    // Switching tabs must not invalidate results: each tab loads lazily
+    // on first visit and is then served from `loadedTabs` (MeloX's
+    // per-keyword, per-kind result cache), so tab round-trips send no
+    // new requests.
+    @Published var tab: Tab = .all
     @Published var songs: [Track] = []
     @Published var artists: [ArtistResult] = []
     @Published var albums: [AlbumResult] = []
@@ -83,16 +82,26 @@ final class SearchViewModel: ObservableObject {
     @Published var loadedTabs: Set<Tab> = []
     @Published var platform: LXCatalogPlatform = .aggregate
     @Published private(set) var hotKeywords: [String] = []
-    private var artistAvatarCache: [String: String] = [:]
     private var requestGeneration = 0
+    /// Song-result depth already fetched for the current query+platform,
+    /// so the artist/album tabs can reuse it instead of re-searching.
+    private var loadedSongLimit = 0
+    /// Loads currently in flight, keyed by platform|query|tab, so the
+    /// debounced task and an explicit submit cannot double-send.
+    private var inFlightKeys: Set<String> = []
+    private var hotKeywordsLoaded = false
+    /// Generation that already spent its single post-405 auto-retry.
+    private var rateLimitRetriedGeneration = -1
 
     init(query: String) {
         self.query = query
     }
 
     func setQuery(_ newQuery: String) {
-        guard newQuery != query else { return }
+        let trimmedNew = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOld = query.trimmingCharacters(in: .whitespacesAndNewlines)
         query = newQuery
+        guard trimmedNew != trimmedOld else { return }
         invalidatePendingResults()
     }
 
@@ -105,6 +114,9 @@ final class SearchViewModel: ObservableObject {
     /// Hot searches always come from NetEase, whichever platform the search itself targets
     /// (the default search platform is the aggregate one).
     func loadHotKeywords() async {
+        // Fetched once per search session; clearing the text back to
+        // empty must not re-issue the hot-keyword requests.
+        guard !hotKeywordsLoaded else { return }
         var keywords = (try? await LXCatalogService.hotKeywords(platform: .wy)) ?? []
         if keywords.count < 6 {
             keywords.append(contentsOf: (try? await NeteaseAPI.hotSongs(limit: 12))?.map(\.name) ?? [])
@@ -116,16 +128,17 @@ final class SearchViewModel: ObservableObject {
             .filter { !$0.isEmpty && seen.insert($0.localizedLowercase).inserted }
             .prefix(12)
             .map { $0 }
+        if !hotKeywords.isEmpty { hotKeywordsLoaded = true }
     }
 
     private func invalidatePendingResults() {
         requestGeneration += 1
         loadedTabs.removeAll()
+        loadedSongLimit = 0
         songs = []
         artists = []
         albums = []
         playlists = []
-        hotKeywords = []
         isLoading = false
         hasAttemptedSearch = false
         errorMessage = nil
@@ -134,13 +147,20 @@ final class SearchViewModel: ObservableObject {
     func load(tab: Tab, force: Bool = false) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, force || !loadedTabs.contains(tab) else { return }
+        let key = "\(platform.rawValue)|\(trimmed)|\(tab.rawValue)"
+        guard !inFlightKeys.contains(key) else { return }
+        inFlightKeys.insert(key)
+        defer { inFlightKeys.remove(key) }
 
         let generation = requestGeneration
         hasAttemptedSearch = true
         errorMessage = nil
         isLoading = true
         defer {
-            if generation == requestGeneration { isLoading = false }
+            // A superseded load (tab switch cancels the view task
+            // without bumping the generation) must not clear the
+            // loading state of the load that replaced it.
+            if generation == requestGeneration, inFlightKeys.count <= 1 { isLoading = false }
         }
 
         func isCurrentRequest() -> Bool {
@@ -148,110 +168,102 @@ final class SearchViewModel: ObservableObject {
         }
 
         var didLoad = false
-        var didFail = false
         var lastError: Error?
-        switch tab {
-        case .all:
-            async let playlistsTask: [LXPlaylistSummary]? = try? await LXCatalogService.searchSonglists(
-                trimmed, platform: platform, limit: 12
-            )
-            do {
-                let result = try await LXCatalogService.search(
-                    trimmed, platform: platform, limit: 12
-                )
-                guard isCurrentRequest() else { return }
-                songs = result
-                rebuildMetadata(from: result)
-                await enrichArtistAvatars(generation: generation)
-                guard isCurrentRequest() else { return }
+        do {
+            switch tab {
+            case .all:
+                // MeloX shape: the combined tab searches songs only.
+                // Artists/albums derive locally from song metadata and
+                // playlists load lazily on their own tab, instead of
+                // firing every type concurrently for one keyword.
+                try await loadSongs(trimmed: trimmed, limit: 12, force: force)
                 didLoad = true
-            } catch {
-                lastError = error
-                didFail = true
-            }
-            if let result = await playlistsTask {
-                guard isCurrentRequest() else { return }
-                playlists = result
+            case .songs:
+                try await loadSongs(trimmed: trimmed, limit: 100, force: force)
                 didLoad = true
-            } else {
-                didFail = true
-            }
-        case .songs:
-            do {
-                let result = try await LXCatalogService.search(trimmed, platform: platform, limit: 100)
-                guard isCurrentRequest() else { return }
-                songs = result
-                rebuildMetadata(from: result)
-                await enrichArtistAvatars(generation: generation)
-                guard isCurrentRequest() else { return }
-                didLoad = true
-            } catch {
-                lastError = error
-                didFail = true
-            }
-        case .artists:
-            if platform == .wy {
-                do {
+            case .artists:
+                if platform == .wy {
                     let result = try await NeteaseAPI.search(trimmed, type: .artists, limit: 100)
                     guard isCurrentRequest() else { return }
                     artists = (result.artists ?? []).map {
                         ArtistResult(id: "wy-\($0.id)", name: $0.name,
                                      neteaseID: $0.id, source: .wy, avatarURL: $0.picUrl)
                     }
-                    didLoad = true
-                } catch {
-                    lastError = error
-                    didFail = true
+                } else {
+                    try await loadSongs(trimmed: trimmed, limit: 100, force: force)
                 }
-            } else {
-                do {
-                    let result = try await LXCatalogService.search(trimmed, platform: platform, limit: 100)
-                    guard isCurrentRequest() else { return }
-                    songs = result
-                    rebuildMetadata(from: songs)
-                    await enrichArtistAvatars(generation: generation)
-                    guard isCurrentRequest() else { return }
-                    didLoad = true
-                } catch {
-                    lastError = error
-                    didFail = true
-                }
-            }
-        case .albums:
-            do {
-                let result = try await LXCatalogService.search(trimmed, platform: platform, limit: 100)
-                guard isCurrentRequest() else { return }
-                songs = result
-                rebuildMetadata(from: songs)
-                await enrichArtistAvatars(generation: generation)
-                guard isCurrentRequest() else { return }
                 didLoad = true
-            } catch {
-                lastError = error
-                didFail = true
-            }
-        case .playlists:
-            do {
+            case .albums:
+                try await loadSongs(trimmed: trimmed, limit: 100, force: force)
+                didLoad = true
+            case .playlists:
                 let result = try await LXCatalogService.searchSonglists(trimmed, platform: platform, limit: 100)
                 guard isCurrentRequest() else { return }
                 playlists = result
                 didLoad = true
-            } catch {
-                lastError = error
-                didFail = true
             }
+        } catch is CancellationError {
+            return
+        } catch {
+            lastError = error
         }
 
-        if didLoad, isCurrentRequest() { loadedTabs.insert(tab) }
-        if didFail, isCurrentRequest(), !hasResults(for: tab) {
-            // Surface the server's code/message (e.g. 接口错误 (-460))
-            // instead of a generic failure, so a rejected request is
-            // never mistaken for a genuine "no results".
-            if let lastError {
-                errorMessage = "搜索失败：" + lastError.localizedDescription
-            } else {
-                errorMessage = String(localized: "搜索服务暂时不可用，请稍后重试")
-            }
+        guard isCurrentRequest() else { return }
+        if didLoad { loadedTabs.insert(tab) }
+        // Surface the server's code/message (e.g. 接口错误 (-460))
+        // instead of a generic failure, so a rejected request is
+        // never mistaken for a genuine "no results".
+        guard let lastError, !hasResults(for: tab) else { return }
+        if isRateLimitError(lastError) {
+            // Keep the server's own wording (操作频繁，请稍候再试)
+            // and retry exactly once after a backoff; a second 405
+            // waits for the manual retry instead of looping requests
+            // into the rate-limit window.
+            var message = "搜索失败：" + lastError.localizedDescription
+            if !message.contains("稍候") { message += "，稍候重试" }
+            errorMessage = message
+            scheduleRateLimitRetry(tab: tab, generation: generation)
+        } else {
+            errorMessage = "搜索失败：" + lastError.localizedDescription
+        }
+    }
+
+    /// Fetches songs once per depth: a deeper fetch already in hand
+    /// (e.g. the 单曲 tab's 100) serves the shallower tabs, and the
+    /// artist/album tabs reuse it rather than re-searching.
+    private func loadSongs(trimmed: String, limit: Int, force: Bool) async throws {
+        if !force, loadedSongLimit >= limit, !songs.isEmpty {
+            rebuildMetadata(from: songs)
+            return
+        }
+        // A forced refresh keeps the deepest depth already fetched, so
+        // re-submitting on the combined tab cannot shrink the 单曲
+        // tab's 100 results back to 12.
+        let effectiveLimit = max(limit, loadedSongLimit)
+        let generation = requestGeneration
+        let result = try await LXCatalogService.search(trimmed, platform: platform, limit: effectiveLimit)
+        guard generation == requestGeneration else { return }
+        songs = result
+        loadedSongLimit = effectiveLimit
+        rebuildMetadata(from: result)
+        if effectiveLimit >= 100 { loadedTabs.insert(.songs) }
+    }
+
+    private func isRateLimitError(_ error: Error) -> Bool {
+        if NeteaseAPI.isRateLimited(error) { return true }
+        // The LX layer may wrap the transport error; fall back to the
+        // surfaced text so a wrapped 405 still backs off.
+        let text = error.localizedDescription
+        return text.contains("405") && (text.contains("频繁") || text.contains("接口错误"))
+    }
+
+    private func scheduleRateLimitRetry(tab: Tab, generation: Int) {
+        guard rateLimitRetriedGeneration != generation else { return }
+        rateLimitRetriedGeneration = generation
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, generation == self.requestGeneration, self.tab == tab else { return }
+            await self.load(tab: tab, force: true)
         }
     }
 
@@ -320,68 +332,18 @@ final class SearchViewModel: ObservableObject {
             ))
         }
 
-        artists = artistResults
+        // On NetEase the artists tab holds real artist-search results;
+        // song-derived cards must not overwrite them.
+        if !(platform == .wy && loadedTabs.contains(.artists)) {
+            artists = artistResults
+        }
         albums = albumResults
     }
 
-    /// LX search results do not consistently include artist artwork. Enrich
-    /// only the visible artist cards with public NetEase artist metadata. The
-    /// selected catalogue still owns the actual song and playback results.
-    private func enrichArtistAvatars(generation: Int) async {
-        let targets = artists.compactMap { artist -> (id: String, name: String, neteaseID: Int?)? in
-            guard artist.avatarURL == nil, artistAvatarCache[artist.id] == nil else { return nil }
-            return (artist.id, artist.name, artist.neteaseID)
-        }
-        guard !targets.isEmpty else {
-            guard generation == requestGeneration else { return }
-            applyCachedArtistAvatars()
-            return
-        }
-
-        let responses = await withTaskGroup(of: (String, String?).self, returning: [(String, String?)].self) { group in
-            for target in targets.prefix(8) {
-                group.addTask {
-                    if let neteaseID = target.neteaseID, neteaseID > 0 {
-                        let response = try? await NeteaseAPI.artist(id: neteaseID)
-                        return (target.id, response?.artist.picUrl)
-                    }
-
-                    // Non-NetEase LX sources expose artist names but often
-                    // omit a portrait. Resolve only the metadata card, never
-                    // the track itself, so the chosen source remains intact.
-                    let result = try? await NeteaseAPI.search(target.name, type: .artists, limit: 5)
-                    let match = result?.artists?.first {
-                        $0.name.localizedCaseInsensitiveCompare(target.name) == .orderedSame
-                    } ?? result?.artists?.first
-                    return (target.id, match?.picUrl)
-                }
-            }
-
-            var values: [(String, String?)] = []
-            for await value in group {
-                values.append(value)
-            }
-            return values
-        }
-
-        guard generation == requestGeneration else { return }
-        for (key, avatarURL) in responses {
-            if let avatarURL, !avatarURL.isEmpty {
-                artistAvatarCache[key] = avatarURL
-            }
-        }
-        applyCachedArtistAvatars()
-    }
-
-    private func applyCachedArtistAvatars() {
-        artists = artists.map { artist in
-            var updated = artist
-            if let avatarURL = artistAvatarCache[artist.id] {
-                updated.avatarURL = avatarURL
-            }
-            return updated
-        }
-    }
+    // Artist cards use the artwork carried by the search payload
+    // itself (MeloX does the same). The earlier per-artist enrichment
+    // fired up to eight extra NetEase requests behind every search —
+    // the burst that pushed search into the 405 rate limit.
 }
 
 /// 搜索作为 TabView 的一个 tab 呈现时没有可 dismiss 的浮层，
@@ -469,19 +431,6 @@ struct SearchView: View {
             #if os(iOS)
             if searchDock.query != newValue { searchDock.query = newValue }
             #endif
-#if os(iOS)
-            // Keep search responsive while allowing Chinese/third-party IMEs
-            // to finish composing before the request is sent.
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(400))
-                guard searchText == newValue else { return }
-                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    await model.loadHotKeywords()
-                } else {
-                    await model.load(tab: model.tab)
-                }
-            }
-            #endif
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -502,10 +451,16 @@ struct SearchView: View {
                 .accessibilityLabel("返回")
             }
         }
-        .task(id: "\(model.tab.rawValue)-\(model.platform.rawValue)-\(searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)") {
+        // One cancellable trigger for query, tab and platform (MeloX's
+        // `.task(id:)` shape): each change cancels the previous task,
+        // the 350 ms sleep debounces typing and lets Chinese/third-party
+        // IMEs finish composing, and a cancelled task sends nothing.
+        .task(id: "\(model.tab.rawValue)-\(model.platform.rawValue)-\(searchText)") {
             if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 await model.loadHotKeywords()
             } else {
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else { return }
                 await model.load(tab: model.tab)
             }
         }

@@ -1952,6 +1952,24 @@ struct NowPlayingView: View {
                         proxy.scrollTo(index, anchor: UnitPoint(x: 0.5, y: 0.36))
                     }
                 }
+                .onChange(of: lyricsCursor.syncRevision) { _ in
+                    // 显式 seek（拖进度条松手、点歌词行、远程命令）后必须
+                    // 立即滚回当前行：浏览歌词的抑制状态不能把 seek 后的
+                    // 滚动吞掉，否则高亮行停在屏幕外，看起来像不同步。
+                    let wasBrowsing = isUserScrolling
+                    isUserScrolling = false
+                    resumeTask?.cancel()
+                    let index = lyricsCursor.activeIndex
+                    let target = index ?? lyrics.lines.first?.id
+                    guard let target, wasBrowsing || target != activeIndex else {
+                        activeIndex = index
+                        return
+                    }
+                    activeIndex = index
+                    withAnimation(CodaLyricsTiming.animation(to: index)) {
+                        proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: 0.36))
+                    }
+                }
                 .onAppear {
                     // The cursor only fires on a line change, which can be many
                     // seconds away — on re-entering the page, adopt where the
@@ -2465,6 +2483,24 @@ private struct IOSImmersiveLyricsColumn: View {
                             proxy.scrollTo(index, anchor: UnitPoint(x: 0.5, y: 0.36))
                         }
                     }
+                    .onChange(of: lyricsCursor.syncRevision) { _ in
+                        // 显式 seek 后立即滚回当前行，不受浏览抑制影响
+                        // （与标准歌词列同一规则）。
+                        let wasBrowsing = isUserScrolling
+                        isUserScrolling = false
+                        resumeTask?.cancel()
+                        resumeTask = nil
+                        let index = lyricsCursor.activeIndex
+                        let target = index ?? lyrics.lines.first?.id
+                        guard let target, wasBrowsing || target != activeIndex else {
+                            activeIndex = index
+                            return
+                        }
+                        activeIndex = index
+                        withAnimation(CodaLyricsTiming.animation(to: index)) {
+                            proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: 0.36))
+                        }
+                    }
                     .onAppear {
                         adoptCursor(proxy: proxy)
                     }
@@ -2523,6 +2559,10 @@ private struct IOSImmersiveLyricsColumn: View {
         }
         .onDisappear {
             resumeTask?.cancel()
+            resumeTask = nil
+            // 浏览抑制不能跨消失残留：拖动 onEnded 没来时它会永久
+            // 挡住自动滚动。
+            isUserScrolling = false
         }
     }
 
@@ -3534,7 +3574,14 @@ private struct IOSMinimalLyricsColumn: View {
         }
         .onDisappear {
             scrollSettleTask?.cancel()
+            scrollSettleTask = nil
             selectionTimeoutTask?.cancel()
+            selectionTimeoutTask = nil
+            // 拖动/选择/抑制状态不能跨消失残留，否则回来后自动滚动被永久挡住。
+            isDragging = false
+            suppressesAutoScroll = false
+            selectedIndex = nil
+            nearestIndex = nil
         }
     }
 
@@ -4139,6 +4186,14 @@ struct NowPlayingScrubber: View {
             .frame(height: 14)
             .onHover { hovering in
                 withAnimation(AppAnimation.quick) { isHovering = hovering }
+            }
+            .onDisappear {
+                // 拖动中途视图被移除时 onEnded 不会来：按松手处理，
+                // 否则 isScrubbing 残留会冻结歌词时钟。
+                if isDragging {
+                    isDragging = false
+                    player.seek(to: dragProgress)
+                }
             }
 
             HStack(alignment: .center, spacing: 8) {
