@@ -44,11 +44,24 @@ struct AlbumRef: Codable, Hashable, Identifiable {
         self.picUrl = picUrl
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, name, picUrl, blurPicUrl, picId
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = (try? c.decode(Int.self, forKey: .id)) ?? 0
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        picUrl = try? c.decode(String.self, forKey: .picUrl)
+        picUrl = (try? c.decode(String.self, forKey: .picUrl))
+            ?? (try? c.decode(String.self, forKey: .blurPicUrl))
+            ?? neteaseArtworkURLString(picID: (try? c.decode(Int64.self, forKey: .picId)))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(picUrl, forKey: .picUrl)
     }
 }
 
@@ -71,6 +84,10 @@ struct Track: Codable, Hashable, Identifiable {
     let isCloud: Bool
     /// Some endpoints (cloudsearch, FM) embed the privilege in the track itself.
     let embeddedPrivilege: TrackPrivilege?
+    /// Per-tier audio resources (`l`/`m`/`h`/`sq`/`hr`/`je`/`sk`/`jm`) the
+    /// catalogue reports for this song. Drives which official quality tiers
+    /// are worth requesting at all.
+    let audioAvailability: TrackAudioAvailability
     /// LX Music keeps source-specific identifiers next to the unified song
     /// fields.  Keeping them here means a result can be played by the same
     /// queue as a NetEase result without losing its original source key.
@@ -139,13 +156,15 @@ struct Track: Codable, Hashable, Identifiable {
             && (try? c.decodeNil(forKey: .noCopyrightRcmd)) == false
         isCloud = c.contains(.pc) && (try? c.decodeNil(forKey: .pc)) == false
         embeddedPrivilege = try? c.decode(TrackPrivilege.self, forKey: .privilege)
+        audioAvailability = (try? TrackAudioAvailability(from: decoder)) ?? .unknown
         source = try? c.decode(String.self, forKey: .source)
         sourceMetadata = (try? c.decode([String: String].self, forKey: .sourceMetadata)) ?? [:]
     }
 
     init(id: Int, name: String, artists: [ArtistRef], album: AlbumRef,
          durationMS: Int, source: String? = nil,
-         sourceMetadata: [String: String] = [:]) {
+         sourceMetadata: [String: String] = [:],
+         audioAvailability: TrackAudioAvailability = .unknown) {
         self.id = id
         self.name = name
         self.artists = artists
@@ -160,6 +179,7 @@ struct Track: Codable, Hashable, Identifiable {
         self.noCopyright = false
         self.isCloud = false
         self.embeddedPrivilege = nil
+        self.audioAvailability = audioAvailability
         self.source = source
         self.sourceMetadata = sourceMetadata
     }
@@ -220,9 +240,110 @@ struct Track: Codable, Hashable, Identifiable {
         try c.encode(mvID, forKey: .mv)
         try c.encode(trackNo, forKey: .no)
         try c.encodeIfPresent(disc, forKey: .cd)
+        try audioAvailability.encode(to: encoder)
         try c.encodeIfPresent(source, forKey: .source)
         if !sourceMetadata.isEmpty {
             try c.encode(sourceMetadata, forKey: .sourceMetadata)
+        }
+    }
+}
+
+/// One audio resource tier of a song, as reported in the `l`/`m`/`h`/`sq`/
+/// `hr`/`je`/`sk`/`jm` fields of song-detail responses.
+struct TrackAudioResource: Codable, Hashable {
+    let br: Int?
+    let fid: Int64?
+    let size: Int64?
+    let vd: Double?
+    let sr: Int?
+}
+
+/// Which official quality tiers a song actually has files for. `isKnown`
+/// is false when the response carried no resource fields at all (legacy
+/// search shape), in which case tier filtering must not rule anything out.
+struct TrackAudioAvailability: Codable, Hashable {
+    static let unknown = TrackAudioAvailability()
+
+    let standard: TrackAudioResource?
+    let medium: TrackAudioResource?
+    let high: TrackAudioResource?
+    let lossless: TrackAudioResource?
+    let hiResolution: TrackAudioResource?
+    let highDefinitionSurround: TrackAudioResource?
+    let immersiveSurround: TrackAudioResource?
+    let ultraClearMaster: TrackAudioResource?
+    let isKnown: Bool
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case standard = "l"
+        case medium = "m"
+        case high = "h"
+        case lossless = "sq"
+        case hiResolution = "hr"
+        case highDefinitionSurround = "je"
+        case immersiveSurround = "sk"
+        case ultraClearMaster = "jm"
+        case isKnown = "_echoAudioAvailabilityKnown"
+    }
+
+    private init() {
+        standard = nil
+        medium = nil
+        high = nil
+        lossless = nil
+        hiResolution = nil
+        highDefinitionSurround = nil
+        immersiveSurround = nil
+        ultraClearMaster = nil
+        isKnown = false
+    }
+
+    init(from decoder: Decoder) throws {
+        guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
+            self = .unknown
+            return
+        }
+        standard = try? container.decodeIfPresent(TrackAudioResource.self, forKey: .standard) ?? nil
+        medium = try? container.decodeIfPresent(TrackAudioResource.self, forKey: .medium) ?? nil
+        high = try? container.decodeIfPresent(TrackAudioResource.self, forKey: .high) ?? nil
+        lossless = try? container.decodeIfPresent(TrackAudioResource.self, forKey: .lossless) ?? nil
+        hiResolution = try? container.decodeIfPresent(TrackAudioResource.self, forKey: .hiResolution) ?? nil
+        highDefinitionSurround = try? container.decodeIfPresent(TrackAudioResource.self, forKey: .highDefinitionSurround) ?? nil
+        immersiveSurround = try? container.decodeIfPresent(TrackAudioResource.self, forKey: .immersiveSurround) ?? nil
+        ultraClearMaster = try? container.decodeIfPresent(TrackAudioResource.self, forKey: .ultraClearMaster) ?? nil
+        let flagged = (try? container.decodeIfPresent(Bool.self, forKey: .isKnown)) ?? nil
+        isKnown = flagged ?? CodingKeys.allCases
+            .filter { $0 != .isKnown }
+            .contains { container.contains($0) }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        guard isKnown else { return }
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(standard, forKey: .standard)
+        try container.encodeIfPresent(medium, forKey: .medium)
+        try container.encodeIfPresent(high, forKey: .high)
+        try container.encodeIfPresent(lossless, forKey: .lossless)
+        try container.encodeIfPresent(hiResolution, forKey: .hiResolution)
+        try container.encodeIfPresent(highDefinitionSurround, forKey: .highDefinitionSurround)
+        try container.encodeIfPresent(immersiveSurround, forKey: .immersiveSurround)
+        try container.encodeIfPresent(ultraClearMaster, forKey: .ultraClearMaster)
+        try container.encode(true, forKey: .isKnown)
+    }
+
+    /// nil when availability is unknown or the level has no resource field
+    /// (Dolby), so callers only skip tiers that are positively ruled out.
+    func supports(neteaseLevel: String) -> Bool? {
+        guard isKnown else { return nil }
+        switch neteaseLevel.lowercased() {
+        case "standard": return standard != nil
+        case "exhigh": return high != nil
+        case "lossless": return lossless != nil
+        case "hires": return hiResolution != nil
+        case "jyeffect": return highDefinitionSurround != nil
+        case "sky": return immersiveSurround != nil
+        case "jymaster": return ultraClearMaster != nil
+        default: return nil
         }
     }
 }
@@ -235,6 +356,23 @@ struct TrackPrivilege: Codable, Hashable {
     let st: Int?
     let cs: Bool?
     let maxbr: Int?
+    let payed: Int?
+    let subp: Int?
+    let fl: Int?
+
+    init(id: Int, fee: Int? = nil, pl: Int? = nil, st: Int? = nil,
+         cs: Bool? = nil, maxbr: Int? = nil, payed: Int? = nil,
+         subp: Int? = nil, fl: Int? = nil) {
+        self.id = id
+        self.fee = fee
+        self.pl = pl
+        self.st = st
+        self.cs = cs
+        self.maxbr = maxbr
+        self.payed = payed
+        self.subp = subp
+        self.fl = fl
+    }
 }
 
 enum TrackPlayability: Hashable {

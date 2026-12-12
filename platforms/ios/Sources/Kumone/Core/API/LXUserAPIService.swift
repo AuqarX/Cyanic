@@ -435,7 +435,10 @@ final class LXUserAPIService: ObservableObject {
         let requested = AudioQuality(rawValue: quality)
             ?? AudioQuality(lxType: quality)
             ?? .standard
-        let data = try await NeteaseAPI.songURL(ids: [track.id], level: requested.neteaseLevel).first
+        // Official account source: walk the tier fallback chain (skipping
+        // tiers the song has no file for) instead of failing on the first
+        // tier the account cannot serve.
+        let data = try await NeteaseAPI.officialPlaybackURL(for: track, quality: requested)
         guard let data,
               let rawURL = data.url,
               let url = URL(string: rawURL.replacingOccurrences(of: "http://", with: "https://")),
@@ -1359,7 +1362,8 @@ final class LXUserAPIService: ObservableObject {
                 available.formUnion(await NeteaseAPI.officialQualityNames(
                     for: track.id,
                     duration: track.duration,
-                    allowPremium: AccountStore.shared.hasActiveVIP
+                    allowPremium: AccountStore.shared.hasActiveVIP,
+                    availability: track.audioAvailability
                 ))
             } else if primaryPlatform == "tx", QQMusicSessionStore.shared.isLoggedIn {
                 available.formUnion(await officialQualityNames(for: track, platform: "tx"))

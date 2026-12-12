@@ -17,6 +17,7 @@ struct ArtistDetailView: View {
     @State private var searchQuery = ""
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
+    @State private var scrollTopInset: CGFloat = 0
     @Environment(\.detailInk) private var ink
     @State private var showInfo = false
     @State private var subpage: ArtistSubpage?
@@ -97,8 +98,10 @@ struct ArtistDetailView: View {
                     // 内容宽度钉死为页面宽，任何子视图的固有尺寸
                     // 都不能把画布撑出屏幕。
                     .frame(width: geometry.size.width)
+                    // 补偿滚动区顶部内容 inset，Hero 顶到屏幕最上沿。
+                    .padding(.top, -scrollTopInset)
                 }
-                .ignoresSafeArea(.container, edges: .top)
+                .detailFullBleedScroll(topInset: $scrollTopInset)
 
                 ArtistTopBar(
                     searchQuery: $searchQuery,
@@ -114,10 +117,11 @@ struct ArtistDetailView: View {
                 .frame(width: geometry.size.width)
                 .zIndex(20)
             }
-            .ignoresSafeArea(.container, edges: .top)
+            .detailFullBleedRoot()
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { pageWidth = $0 }
         }
+        .detailFullBleedRoot()
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()

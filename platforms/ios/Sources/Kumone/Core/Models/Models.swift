@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - User
@@ -189,12 +190,12 @@ struct PlaylistDetail: Decodable, Hashable {
     let subscribedCount: Int
     var subscribed: Bool
     let trackIds: [TrackIDRef]
-    let tracks: [Track]
+    var tracks: [Track]
     let specialType: Int
     let updateTime: Int
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, coverImgUrl, creator, description, trackCount, playCount
+        case id, name, coverImgUrl, picUrl, creator, description, trackCount, playCount
         case subscribedCount, subscribed, trackIds, tracks, specialType, updateTime
     }
 
@@ -202,7 +203,8 @@ struct PlaylistDetail: Decodable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        coverImgUrl = try? c.decode(String.self, forKey: .coverImgUrl)
+        coverImgUrl = (try? c.decode(String.self, forKey: .coverImgUrl))
+            ?? (try? c.decode(String.self, forKey: .picUrl))
         creator = try? c.decode(PlaylistCreator.self, forKey: .creator)
         description = try? c.decode(String.self, forKey: .description)
         trackCount = (try? c.decode(Int.self, forKey: .trackCount)) ?? 0
@@ -229,7 +231,7 @@ struct AlbumSummary: Decodable, Hashable, Identifiable {
     let alias: [String]
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, picUrl, cover, artist, artists, publishTime, size, subType, alia, alias
+        case id, name, picUrl, blurPicUrl, cover, picId, artist, artists, publishTime, size, subType, alia, alias
     }
 
     private struct ArtistName: Codable {
@@ -241,7 +243,9 @@ struct AlbumSummary: Decodable, Hashable, Identifiable {
         id = try c.decode(Int.self, forKey: .id)
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         picUrl = (try? c.decode(String.self, forKey: .picUrl))
+            ?? (try? c.decode(String.self, forKey: .blurPicUrl))
             ?? (try? c.decode(String.self, forKey: .cover))
+            ?? neteaseArtworkURLString(picID: (try? c.decode(Int64.self, forKey: .picId)))
         if let artist = try? c.decode(ArtistName.self, forKey: .artist), let n = artist.name {
             artistName = n
         } else if let list = try? c.decode([ArtistName].self, forKey: .artists) {
@@ -280,15 +284,17 @@ struct AlbumDetail: Decodable, Hashable {
     let subType: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, picUrl, artist, publishTime, description, company, size, subType
+        case id, name, picUrl, blurPicUrl, artist, artists, publishTime, description, company, size, subType
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        picUrl = try? c.decode(String.self, forKey: .picUrl)
-        artist = try? c.decode(ArtistSummary.self, forKey: .artist)
+        picUrl = (try? c.decode(String.self, forKey: .picUrl))
+            ?? (try? c.decode(String.self, forKey: .blurPicUrl))
+        artist = (try? c.decode(ArtistSummary.self, forKey: .artist))
+            ?? (try? c.decode([ArtistSummary].self, forKey: .artists))?.first
         publishTime = (try? c.decode(Int.self, forKey: .publishTime)) ?? 0
         description = try? c.decode(String.self, forKey: .description)
         company = try? c.decode(String.self, forKey: .company)
@@ -315,10 +321,12 @@ struct ArtistSummary: Decodable, Hashable, Identifiable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        picUrl = (try? c.decode(String.self, forKey: .picUrl))
+        // The square img1v1Url is the reliable avatar; picUrl is sometimes a
+        // landscape cover or a dead legacy address.
+        picUrl = (try? c.decode(String.self, forKey: .img1v1Url))
+            ?? (try? c.decode(String.self, forKey: .picUrl))
             ?? (try? c.decode(String.self, forKey: .cover))
             ?? (try? c.decode(String.self, forKey: .avatar))
-            ?? (try? c.decode(String.self, forKey: .img1v1Url))
         albumSize = (try? c.decode(Int.self, forKey: .albumSize)) ?? 0
         musicSize = (try? c.decode(Int.self, forKey: .musicSize)) ?? 0
         briefDesc = try? c.decode(String.self, forKey: .briefDesc)
@@ -338,14 +346,15 @@ struct ToplistItem: Decodable, Hashable, Identifiable {
     let playCount: Int
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, coverImgUrl, updateFrequency, tracks, playCount
+        case id, name, coverImgUrl, picUrl, updateFrequency, tracks, playCount
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        coverImgUrl = try? c.decode(String.self, forKey: .coverImgUrl)
+        coverImgUrl = (try? c.decode(String.self, forKey: .coverImgUrl))
+            ?? (try? c.decode(String.self, forKey: .picUrl))
         updateFrequency = try? c.decode(String.self, forKey: .updateFrequency)
         tracks = (try? c.decode([ToplistTrackPreview].self, forKey: .tracks)) ?? []
         playCount = Int((try? c.decode(Double.self, forKey: .playCount)) ?? 0)
@@ -376,6 +385,7 @@ struct LyricResponse: Decodable {
     let transUser: LyricContributor?
     let nolyric: Bool?
     let uncollected: Bool?
+    let pureMusic: Bool?
 }
 
 struct LyricContributor: Decodable {
@@ -394,9 +404,25 @@ struct SongURLData: Decodable, Hashable, Sendable {
     let fee: Int
     let freeTrialInfo: FreeTrialInfo?
     let time: Int
+    /// Whether the account has paid for this track (paid albums).
+    let payed: Bool?
 
     private enum CodingKeys: String, CodingKey {
-        case id, url, br, size, type, level, fee, freeTrialInfo, time
+        case id, url, br, size, type, level, fee, freeTrialInfo, time, payed
+    }
+
+    init(id: Int, url: String?, br: Int, size: Int, type: String?, level: String?,
+         fee: Int, freeTrialInfo: FreeTrialInfo?, time: Int, payed: Bool? = nil) {
+        self.id = id
+        self.url = url
+        self.br = br
+        self.size = size
+        self.type = type
+        self.level = level
+        self.fee = fee
+        self.freeTrialInfo = freeTrialInfo
+        self.time = time
+        self.payed = payed
     }
 
     init(from decoder: Decoder) throws {
@@ -410,6 +436,7 @@ struct SongURLData: Decodable, Hashable, Sendable {
         fee = (try? c.decode(Int.self, forKey: .fee)) ?? 0
         freeTrialInfo = try? c.decode(FreeTrialInfo.self, forKey: .freeTrialInfo)
         time = (try? c.decode(Int.self, forKey: .time)) ?? 0
+        payed = try? c.decode(Bool.self, forKey: .payed)
     }
 }
 
@@ -539,4 +566,22 @@ extension String {
         }
         return URL(string: s)
     }
+}
+
+
+/// Builds a NetEase artwork URL from a numeric picture id, for responses
+/// that carry `picId` without a ready `picUrl`. The id is XORed with a
+/// fixed magic string, MD5-hashed and base64url-encoded into the CDN path.
+func neteaseArtworkURLString(picID: Int64?) -> String? {
+    guard let picID, picID > 0 else { return nil }
+    let source = Array(String(picID).utf8)
+    let magic = Array("3go8&$8*3*3h0k(2)2".utf8)
+    let encrypted = Data(source.enumerated().map { index, byte in
+        byte ^ magic[index % magic.count]
+    })
+    let digest = Data(Insecure.MD5.hash(data: encrypted))
+    let encodedID = digest.base64EncodedString()
+        .replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "+", with: "-")
+    return "https://p1.music.126.net/\(encodedID)/\(picID).jpg"
 }

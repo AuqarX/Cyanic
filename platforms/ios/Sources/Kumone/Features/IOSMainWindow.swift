@@ -1325,11 +1325,27 @@ final class BottomBarCollapseStore: ObservableObject {
     /// 的绝对偏移同步状态，避免把两个页面的偏移差误判成滚动。
     private var lastSource: UUID?
     private var lastOffset: CGFloat?
+    /// 迷你播放器拖移期间的三态锁定：滚动上报只记位置、
+    /// 不触发收缩/展开形变，避免胶囊跟手时底栏同时形变打架；
+    /// 用户显式展开/收起（点圆按钮、下滑胶囊）不受锁定影响。
+    private(set) var isMorphLocked = false
+
+    func setMorphLocked(_ locked: Bool) {
+        if isMorphLocked != locked { isMorphLocked = locked }
+    }
 
     func update(offset: CGFloat, source: UUID? = nil) {
         guard offset.isFinite else { return }
         let down = offset > BeansScrollCollapse.triggerOffset
         if hasScrolledDown != down { hasScrolledDown = down }
+
+        if isMorphLocked {
+            // 拖移期间只同步滚动位置，解锁后按最新位置判定，
+            // 不补触发一次形变。
+            if let source { lastSource = source }
+            lastOffset = offset
+            return
+        }
 
         let sourceChanged = source != nil && source != lastSource
         if sourceChanged || lastOffset == nil {
@@ -1368,6 +1384,8 @@ final class BottomBarCollapseStore: ObservableObject {
     }
 
     func expandByUser() {
+        // 显式用户操作优先于拖移锁定。
+        isMorphLocked = false
         userExpanded = true
         expandAnchorOffset = lastOffset ?? 0
         animateProgress(to: 0)
@@ -1375,6 +1393,8 @@ final class BottomBarCollapseStore: ObservableObject {
 
     /// 下滑迷你播放器：直接收起底栏。之后滚回顶部或点圆按钮展开。
     func collapseByUser() {
+        // 显式用户操作优先于拖移锁定。
+        isMorphLocked = false
         userExpanded = false
         animateProgress(to: 1)
     }
@@ -1486,6 +1506,190 @@ extension View {
     /// 详情页一行接入：放在 ScrollView 内容最上面即可随滚动驱动底栏。
     func bottomDockScrollProbe() -> some View {
         modifier(BottomDockScrollProbe())
+    }
+}
+
+// MARK: - 大标题滚动折叠
+
+/// 三个主页签共用的大标题折叠（推荐 / 发现 / 我的）：
+/// 大标题在滚动内容顶部左对齐大字显示，顶栏透明；向上滚动时
+/// 大标题随进度连续上移、缩小、淡出，顶栏居中小标题与毛玻璃
+/// 背景（材质 + 底边线）同步淡入，内容从顶栏下方穿过；
+/// 滚回顶部全部恢复。进度只由本页滚动 offset 推导、只写本页
+/// 状态，不碰 `BottomBarCollapseStore`：底栏收缩仍走原阈值
+/// 弹簧，两者共用同一滚动上报来源但互不触发、不打架。
+enum EchoTitleCollapse {
+    /// 大标题完全折叠所需的滚动距离（约等于大标题块高）。
+    static let distance: CGFloat = 52
+    /// 大标题块最小高度：折叠只做变换不改布局，内容不跳动。
+    static let headerMinHeight: CGFloat = 54
+    /// 导航栏高度：毛玻璃条 = 顶部安全区（状态栏 + 导航栏），
+    /// 小标题居中于其底部这一段。
+    static let barHeight: CGFloat = 44
+
+    static func progress(offset: CGFloat) -> CGFloat {
+        guard offset.isFinite else { return 0 }
+        return min(max(offset / distance, 0), 1)
+    }
+
+    /// 在 [start, end] 区间内平滑插值到 0...1（smoothstep），
+    /// 让淡入淡出跟随滚动进度连续变化、起止不突兀。
+    static func ramp(_ progress: CGFloat, from start: CGFloat, to end: CGFloat) -> CGFloat {
+        guard end > start else { return progress >= end ? 1 : 0 }
+        let t = min(max((progress - start) / (end - start), 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+}
+
+/// 滚动内容顶部的大标题，字号字重与系统大标题一致
+/// （largeTitle + bold，即原「推荐」大标题的规格）。
+/// 块高不随进度变化，折叠靠 opacity / 位移 / 缩放插值，
+/// 再叠加滚动本身的上移，内容不会突然上跳。
+struct EchoLargeTitleHeader: View {
+    let title: String
+    var offset: CGFloat = 0
+    var leadingPadding: CGFloat = 0
+
+    var body: some View {
+        let progress = EchoTitleCollapse.progress(offset: offset)
+        let fade = EchoTitleCollapse.ramp(progress, from: 0, to: 0.72)
+        Text(title)
+            .font(.largeTitle.bold())
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .scaleEffect(1 - 0.18 * fade, anchor: .leading)
+            .offset(y: -10 * fade)
+            .opacity(1 - fade)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minHeight: EchoTitleCollapse.headerMinHeight, alignment: .bottomLeading)
+            .padding(.leading, leadingPadding)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// 顶栏折叠层：毛玻璃背景 + 底边线 + 居中小标题，透明度与
+/// 小标题位移全部由滚动进度插值。整层不拦截触摸，平台切换、
+/// 头像等系统 toolbar 元素保持原位可点；在顶部时整层完全
+/// 透明，毛玻璃只在滚动态出现。
+struct EchoTitleCollapseBarModifier: ViewModifier {
+    let title: String
+    var offset: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .top) {
+            EchoTitleCollapseBar(title: title, offset: offset)
+        }
+    }
+}
+
+private struct EchoTitleCollapseBar: View {
+    let title: String
+    var offset: CGFloat = 0
+
+    var body: some View {
+        let progress = EchoTitleCollapse.progress(offset: offset)
+        let glass = EchoTitleCollapse.ramp(progress, from: 0.12, to: 0.85)
+        let small = EchoTitleCollapse.ramp(progress, from: 0.3, to: 1)
+        GeometryReader { proxy in
+            // 忽略顶部安全区后，safeAreaInsets.top 即状态栏 +
+            // 导航栏的总高，毛玻璃条正好盖住整条顶栏。
+            let barHeight = max(proxy.safeAreaInsets.top, EchoTitleCollapse.barHeight)
+            ZStack(alignment: .top) {
+                Rectangle()
+                    .fill(.bar)
+                    .opacity(glass)
+                VStack(spacing: 0) {
+                    Color.clear
+                        .frame(height: max(barHeight - EchoTitleCollapse.barHeight, 0))
+                    Text(title)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: EchoTitleCollapse.barHeight)
+                        .offset(y: 6 * (1 - small))
+                        .opacity(small)
+                        .accessibilityHidden(true)
+                    Spacer(minLength: 0)
+                }
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.12))
+                        .frame(height: 0.5)
+                        .opacity(glass)
+                }
+            }
+            .frame(height: barHeight)
+        }
+        .ignoresSafeArea(edges: .top)
+        .allowsHitTesting(false)
+    }
+}
+
+/// iOS 18+：用系统滚动几何把本页 offset 写回页面状态，
+/// 与底栏的 `BeansScrollCollapseScrollModifier` 并行上报、
+/// 互不干扰（底栏只读自己的 store，本修饰符只写标题状态）。
+struct EchoTitleCollapseScrollModifier: ViewModifier {
+    @Binding var offset: CGFloat
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                    geometry.contentOffset.y + geometry.contentInsets.top
+                } action: { _, newValue in
+                    // 半个点以内的抖动不写状态，少触发一轮渲染。
+                    if abs(offset - newValue) > 0.5 {
+                        offset = newValue
+                    }
+                }
+        } else {
+            content
+        }
+    }
+}
+
+/// iOS 18 以下回落：量内容顶部在命名坐标系里的位置，
+/// 与 `BeansScrollCollapseTracker` 同一口径（0 = 顶部），
+/// 折叠插值照样连续跟随。
+struct EchoTitleCollapseContentModifier: ViewModifier {
+    @Binding var offset: CGFloat
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+        } else {
+            content.background {
+                GeometryReader { proxy in
+                    let minY = proxy.frame(in: .named(BeansScrollCollapse.coordinateSpace)).minY
+                    Color.clear
+                        .onAppear { offset = -minY }
+                        .onChange(of: minY) { value in
+                            if abs(offset + value) > 0.5 {
+                                offset = -value
+                            }
+                        }
+                }
+            }
+        }
+    }
+}
+
+extension View {
+    /// 顶栏折叠层（毛玻璃 + 小标题）：挂在页面 ScrollView 上。
+    func echoTitleCollapseBar(title: String, offset: CGFloat) -> some View {
+        modifier(EchoTitleCollapseBarModifier(title: title, offset: offset))
+    }
+
+    /// 标题折叠的滚动上报（iOS 18+）：挂在 ScrollView 本身。
+    func echoTitleCollapseScroll(offset: Binding<CGFloat>) -> some View {
+        modifier(EchoTitleCollapseScrollModifier(offset: offset))
+    }
+
+    /// 标题折叠的滚动上报（iOS 18 以下回落）：挂在滚动内容上。
+    func echoTitleCollapseContent(offset: Binding<CGFloat>) -> some View {
+        modifier(EchoTitleCollapseContentModifier(offset: offset))
     }
 }
 
@@ -1633,35 +1837,68 @@ struct IOSMiniPlayerBar: View {
     private func lerp(_ from: CGFloat, _ to: CGFloat) -> CGFloat {
         from + (to - from) * morph
     }
-    /// 分页切歌的跟手位移：三条内容带（上一首/当前/下一首）
-    /// 整排跟手移动，松手过阈值整排滑到邻条落定再切歌。
-    @State private var dragOffset: CGFloat = 0
-    /// 切歌落定动画进行中：期间忽略新拖动，避免排位错乱。
-    @State private var isCommittingSwipe = false
-    /// 内容带宽度（分页视口实测），切歌阈值与落定距离按它算。
-    @State private var pagingStripWidth: CGFloat = 0
+    /// 整胶囊拖移切歌的跟手位移：玻璃胶囊（玻璃 + 封面 +
+    /// 文字 + 控件）作为一个整体左右移动，松手过阈值整颗滑出
+    /// 再装着新歌从另一侧滑入；不够阈值弹簧滑回原位。
+    @State private var capsuleOffset: CGFloat = 0
+    /// 切歌滑出/滑入进行中：期间忽略新拖动与控件点按，避免
+    /// 排位错乱；底栏三态同时锁定，落定后解锁。
+    @State private var isCommittingDrag = false
+    /// 胶囊实测宽度（内容区 + 水平内边距），切歌阈值与滑出
+    /// 距离按它算；浮动态整宽与下沉态窄胶囊各按自身宽度走。
+    @State private var capsuleWidth: CGFloat = 0
+    /// 切歌序列代次：视图消失或新一轮切歌时递增，迟到的
+    /// 异步回调凭它失效，不会把已复位的状态再改乱。
+    @State private var commitGeneration = 0
     private enum DragAxis { case horizontal, vertical }
     @State private var dragAxis: DragAxis?
+    /// 本次拖动中途被外部切歌（自动下一首）打断：余下手势
+    /// 不再驱动胶囊，等松手统一复位。
+    @State private var ignoreCurrentDrag = false
     @GestureState private var isDragging = false
 
     var body: some View {
         playerBarSurface
+            // 整颗胶囊跟手移动：offset 作用在玻璃表面整体上，
+            // 封面、文字、控件随胶囊一起走，不是胶囊内内容移动。
+            .offset(x: capsuleOffset)
             .contentShape(Rectangle())
             // A recognized drag cancels the summary/control buttons' taps.
             .highPriorityGesture(expandGesture)
             .onChange(of: isDragging) { active in
                 if !active {
                     dragAxis = nil
-                    if !isCommittingSwipe {
+                    ignoreCurrentDrag = false
+                    if !isCommittingDrag {
+                        bottomCollapse.setMorphLocked(false)
                         withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
-                            dragOffset = 0
+                            capsuleOffset = 0
                         }
                     }
                 }
             }
-            // 自动切歌/外部切歌时排位复位，避免停在邻条位置。
+            // 自动切歌/外部切歌：不做滑出滑入，胶囊直接换内容、
+            // 排位复位；自己提交的切歌由滑出/滑入序列接管。
             .onChange(of: player.currentTrack?.playbackKey) { _ in
-                if !isCommittingSwipe { dragOffset = 0 }
+                guard !isCommittingDrag else { return }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    capsuleOffset = 0
+                }
+                if isDragging {
+                    ignoreCurrentDrag = true
+                } else {
+                    bottomCollapse.setMorphLocked(false)
+                }
+            }
+            .onDisappear {
+                commitGeneration += 1
+                isCommittingDrag = false
+                dragAxis = nil
+                ignoreCurrentDrag = false
+                capsuleOffset = 0
+                bottomCollapse.setMorphLocked(false)
             }
     }
 
@@ -1689,64 +1926,59 @@ struct IOSMiniPlayerBar: View {
         }
     }
 
-    /// 播放/下一首控件占的总宽（含与内容带之间的 2pt 间距）。
-    private var controlsWidth: CGFloat {
-        var width = controlWidth + 2
-        if !presentation.isInline && !presentation.isCompact {
-            width += 40 * (1 - morph)
-        }
-        return width
-    }
-
-    /// 分页内容带宽度：胶囊内宽减去控件区。当前条居中，
-    /// 上一首/下一首在两侧整排跟手移动。
-    private func stripWidth(totalWidth: CGFloat) -> CGFloat {
-        max(totalWidth - controlsWidth, 1)
-    }
-
-    /// 上一首预览：队列里当前条的前一条；列表循环时首条的
-    /// 上一首绕回末条。随机播放时上一首的实际去向是播放
-    /// 历史，预览对不上就不给（拖动走阻尼回弹）。
-    private var previousTrackPreview: Track? {
-        guard !player.shuffleEnabled else { return nil }
+    /// 是否有上一首可切：顺序播放认队列前一条，列表循环时
+    /// 首条绕回末条；随机播放的上一首走播放历史、无法预判，
+    /// 直接交给 previous() 决定（滑出后以实际切到的歌为准）。
+    private var canGoPrevious: Bool {
+        if player.shuffleEnabled { return true }
         let queue = player.activeQueue
-        guard !queue.isEmpty else { return nil }
+        guard !queue.isEmpty else { return false }
         let index = player.currentIndex
-        if queue.indices.contains(index - 1) { return queue[index - 1] }
-        if player.repeatMode == .all, index == 0 { return queue.last }
-        return nil
+        if queue.indices.contains(index - 1) { return true }
+        return player.repeatMode == .all && index == 0 && queue.count > 1
     }
 
-    /// 下一首预览：随机播放认待播队列的第一首（next() 的
-    /// 实际去向），顺序播放认队列下一条；列表循环时末条
-    /// 绕回首条。
-    private var nextTrackPreview: Track? {
-        if player.shuffleEnabled { return player.upcomingTracks.first }
+    /// 是否有下一首可切：随机播放认待播队列（next() 的实际
+    /// 去向），顺序播放认队列下一条，列表循环时末条绕回首条。
+    private var canGoNext: Bool {
+        if player.shuffleEnabled { return !player.upcomingTracks.isEmpty }
         let queue = player.activeQueue
-        guard !queue.isEmpty else { return nil }
+        guard !queue.isEmpty else { return false }
         let index = player.currentIndex
-        if queue.indices.contains(index + 1) { return queue[index + 1] }
-        if player.repeatMode == .all, index == queue.count - 1 { return queue.first }
-        return nil
+        if queue.indices.contains(index + 1) { return true }
+        return player.repeatMode == .all && index == queue.count - 1 && queue.count > 1
     }
 
-    private var pagingEnabled: Bool {
+    /// 横滑拖移切歌开关：「横滑切歌」设置开且非 FM 模式。
+    private var swipeDragEnabled: Bool {
         swipeTracksEnabled && !player.isFMMode
     }
 
-    /// 拖动位移加边界阻尼：没有邻条的方向只跟手三成半，
-    /// 松手滑回，不切歌。
-    private var effectiveDragOffset: CGFloat {
-        if dragOffset > 0, previousTrackPreview == nil { return dragOffset * 0.35 }
-        if dragOffset < 0, nextTrackPreview == nil { return dragOffset * 0.35 }
-        return dragOffset
+    /// 原始拖动位移换算成胶囊实际位移：有邻条的方向 1:1
+    /// 跟手，没有邻条的方向橡皮筋阻尼（只跟手一部分、越拖
+    /// 越沉），松手滑回、不切歌。阻尼在写入时就套上，松手
+    /// 弹簧回位从实际位置连续滑回，不跳变。
+    private func dampedCapsuleOffset(for translation: CGFloat) -> CGFloat {
+        if translation > 0, !canGoPrevious { return rubberBanded(translation) }
+        if translation < 0, !canGoNext { return -rubberBanded(-translation) }
+        return translation
+    }
+
+    private func rubberBanded(_ distance: CGFloat) -> CGFloat {
+        let limit: CGFloat = 100
+        let scaled = distance * 0.35
+        return limit * scaled / (limit + scaled)
+    }
+
+    /// 胶囊水平内边距合计：实测宽度加上它才是整颗胶囊的宽。
+    private var horizontalPadding: CGFloat {
+        lerp(12, 9) + lerp(6, 3)
     }
 
     private var content: some View {
         GeometryReader { geo in
-            let strip = stripWidth(totalWidth: geo.size.width)
             HStack(spacing: 0) {
-                pagingViewport(stripWidth: strip)
+                summaryButton
 
                 Color.clear.frame(width: 2, height: 1)
 
@@ -1784,49 +2016,32 @@ struct IOSMiniPlayerBar: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onAppear { pagingStripWidth = strip }
-            .onChange(of: strip) { pagingStripWidth = $0 }
+            .onAppear { capsuleWidth = geo.size.width + horizontalPadding }
+            .onChange(of: geo.size.width) { capsuleWidth = $0 + horizontalPadding }
         }
         .padding(.leading, lerp(12, 9))
         .padding(.trailing, lerp(6, 3))
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
+        // 切歌滑出/滑入期间控件不响应点按，落定后恢复；
+        // 外层拖动手势不受影响（仍可识别但被提交状态挡住）。
+        .allowsHitTesting(!isCommittingDrag)
     }
 
-    /// 分页视口：三条内容带并排，整排偏移 -stripWidth +
-    /// 跟手位移，当前条居中；视口裁剪，邻条从侧边连续
-    /// 露出来，没有空档、不飞出胶囊。条的身份按槽位
-    /// （上一首/当前/下一首）固定，切歌落定瞬间内容与
-    /// 邻条逐字相同，不闪、不重影。
-    private func pagingViewport(stripWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            summaryStrip(track: previousTrackPreview, isCurrent: false)
-                .frame(width: stripWidth, height: 44)
-            summaryStrip(track: player.currentTrack, isCurrent: true)
-                .frame(width: stripWidth, height: 44)
-            summaryStrip(track: nextTrackPreview, isCurrent: false)
-                .frame(width: stripWidth, height: 44)
-        }
-        .offset(x: -stripWidth + effectiveDragOffset)
-        .frame(width: stripWidth, height: 44, alignment: .leading)
-        .clipped()
-    }
+    /// 胶囊左侧的歌曲摘要（封面 + 歌名/第二行，第二行是
+    /// 歌词、设置可改歌手），整块可点进播放页。整胶囊拖移
+    /// 时随胶囊一起移动，胶囊内不再分页预览邻条。
+    private var summaryButton: some View {
+        Button(action: showNowPlaying) {
+            HStack(alignment: .top, spacing: lerp(8, 6)) {
+                CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
+                    .frame(width: artworkSize, height: artworkSize)
+                    .clipShape(coverShape)
+                    .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
 
-    /// 一条内容带：封面 + 歌名/第二行。当前条第二行是
-    /// 歌词（设置可改歌手）且整条可点进播放页；邻条第二行
-    /// 是歌手，纯预览不可点。
-    @ViewBuilder
-    private func summaryStrip(track: Track?, isCurrent: Bool) -> some View {
-        let strip = HStack(alignment: .top, spacing: lerp(8, 6)) {
-            CachedAsyncImage(url: track?.album.picUrl?.resizedImageURL(128))
-                .frame(width: artworkSize, height: artworkSize)
-                .clipShape(coverShape)
-                .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
-
-            VStack(alignment: .leading, spacing: metadataSpacing) {
-                if isCurrent {
+                VStack(alignment: .leading, spacing: metadataSpacing) {
                     MiniMarqueeLine(
-                        text: track?.name ?? "",
+                        text: player.currentTrack?.name ?? "",
                         font: titleFont,
                         color: .primary,
                         uiFont: titleUIFont
@@ -1837,30 +2052,19 @@ struct IOSMiniPlayerBar: View {
                         color: .secondary,
                         uiFont: artistUIFont
                     )
-                } else {
-                    Text(track?.name ?? "")
-                        .font(titleFont)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(track?.artistNames ?? "")
-                        .font(artistFont)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .contentShape(Rectangle())
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .contentShape(Rectangle())
-        .frame(maxWidth: .infinity, alignment: .leading)
-
-        if isCurrent {
-            Button(action: showNowPlaying) { strip }
-                .buttonStyle(.plain)
-                .accessibilityLabel(nowPlayingAccessibilityLabel)
-                .accessibilityHint("打开正在播放")
-        } else {
-            strip
-        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+        .frame(height: 44)
+        .accessibilityLabel(nowPlayingAccessibilityLabel)
+        .accessibilityHint("打开正在播放")
+        .accessibilityAction(named: Text("上一首")) { slideToTrack(goNext: false) }
+        .accessibilityAction(named: Text("下一首")) { slideToTrack(goNext: true) }
     }
 
     private var controlWidth: CGFloat {
@@ -1946,34 +2150,47 @@ struct IOSMiniPlayerBar: View {
                 active = true
             }
             .onChanged { value in
+                guard !ignoreCurrentDrag else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
                 // Lock intent once; a horizontal swipe must never become an
                 // upward expansion when the finger curves before release.
                 if dragAxis == nil {
                     dragAxis = abs(dx) >= abs(dy) ? .horizontal : .vertical
+                    // 拖动期间锁定底栏三态：滚动不再触发下沉/展开
+                    // 形变，胶囊跟手与底栏形变不打架。
+                    bottomCollapse.setMorphLocked(true)
                 }
-                guard dragAxis == .horizontal, pagingEnabled,
-                      !isCommittingSwipe else { return }
-                dragOffset = dx
+                guard dragAxis == .horizontal, swipeDragEnabled,
+                      !isCommittingDrag else { return }
+                capsuleOffset = dampedCapsuleOffset(for: dx)
             }
             .onEnded { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
                 let axis = dragAxis ?? (abs(dx) >= abs(dy) ? .horizontal : .vertical)
                 defer { dragAxis = nil }
+                if ignoreCurrentDrag {
+                    ignoreCurrentDrag = false
+                    bottomCollapse.setMorphLocked(false)
+                    return
+                }
                 if axis == .horizontal {
-                    if pagingEnabled, !isCommittingSwipe {
-                        commitPagingSwipe(
+                    if swipeDragEnabled, !isCommittingDrag {
+                        commitCapsuleDrag(
                             translation: dx,
                             predicted: value.predictedEndTranslation.width
                         )
+                    } else if !isCommittingDrag {
+                        bottomCollapse.setMorphLocked(false)
                     }
                     return
                 }
-                if dragOffset != 0 {
+                // 纵向手势先解锁三态，下滑收起/上滑展开照常触发。
+                bottomCollapse.setMorphLocked(false)
+                if capsuleOffset != 0 {
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
-                        dragOffset = 0
+                        capsuleOffset = 0
                     }
                 }
                 // 下滑迷你播放器收起底栏：精选页会同时把搜索小球展开成横条。
@@ -1990,40 +2207,75 @@ struct IOSMiniPlayerBar: View {
             }
     }
 
-    /// 分页切歌落定：过阈值（位移或预测位移）整排滑到
-    /// 邻条，落定瞬间提交切歌并把排位无动画复位——新当前
-    /// 条与刚滑到的邻条逐字相同，画面连续不闪；不够阈值
-    /// 整排滑回当前条。没有邻条的方向不提交。
-    private func commitPagingSwipe(translation: CGFloat, predicted: CGFloat) {
-        let strip = max(pagingStripWidth, 1)
-        let goNext = translation < 0
-        let hasNeighbor = goNext ? nextTrackPreview != nil : previousTrackPreview != nil
-        let passed = abs(translation) > max(strip * 0.32, 40)
-            || abs(predicted) > strip * 0.55
+    /// 整胶囊切歌判定：位移足够（胶囊宽的四分之一）或带
+    /// 速度（预测位移过半宽且同向）且该方向有邻条，才提交
+    /// 切歌；否则弹簧滑回原位。判定用原始位移，阻尼只影响
+    /// 跟手观感，不影响阈值。
+    private func commitCapsuleDrag(translation: CGFloat, predicted: CGFloat) {
+        let width = max(capsuleWidth, 1)
+        let direction = translation != 0 ? translation : predicted
+        let goNext = direction < 0
+        let hasNeighbor = goNext ? canGoNext : canGoPrevious
+        let passedDistance = abs(translation) >= max(width * 0.25, 48)
+        let passedFling = abs(predicted) >= max(width * 0.5, 140)
+            && (predicted < 0) == goNext
 
-        guard hasNeighbor, passed else {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
-                dragOffset = 0
-            }
+        guard hasNeighbor, passedDistance || passedFling else {
+            springBackToRest()
             return
         }
+        slideToTrack(goNext: goNext)
+    }
 
-        isCommittingSwipe = true
+    private func springBackToRest() {
+        bottomCollapse.setMorphLocked(false)
         withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
-            dragOffset = goNext ? -strip : strip
+            capsuleOffset = 0
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) {
+    }
+
+    /// 整颗胶囊滑出 -> 切歌 -> 新胶囊从另一侧滑入落定。
+    /// 滑出与滑入同方向（左滑切下一首：旧胶囊向左滑出、
+    /// 新胶囊从右侧向左滑入），衔接连续；换内容全程在
+    /// 屏外完成，落定瞬间不闪。全程锁定底栏三态，落定解锁。
+    private func slideToTrack(goNext: Bool) {
+        let hasNeighbor = goNext ? canGoNext : canGoPrevious
+        guard swipeDragEnabled, !isCommittingDrag, hasNeighbor else { return }
+        isCommittingDrag = true
+        commitGeneration += 1
+        let generation = commitGeneration
+        bottomCollapse.setMorphLocked(true)
+        Haptics.tap()
+
+        // 滑出距离：胶囊自身宽度再加一段行程，整颗离开
+        // dock 行（浮动态即滑出屏幕）；新胶囊从对侧同距离
+        // 滑入，浮动态整宽与下沉态窄胶囊各按自身宽度走。
+        let exitDistance = max(capsuleWidth, 1) + 88
+        let exitOffset = goNext ? -exitDistance : exitDistance
+        withAnimation(.easeIn(duration: 0.2)) {
+            capsuleOffset = exitOffset
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.21) {
+            guard generation == commitGeneration else { return }
             if goNext {
                 player.next()
             } else {
                 player.previous()
             }
+            // 胶囊在屏外换内容并瞬移到对侧，再弹簧滑入落定。
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {
-                dragOffset = 0
+                capsuleOffset = -exitOffset
             }
-            isCommittingSwipe = false
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
+                capsuleOffset = 0
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+                guard generation == commitGeneration else { return }
+                isCommittingDrag = false
+                bottomCollapse.setMorphLocked(false)
+            }
         }
     }
 

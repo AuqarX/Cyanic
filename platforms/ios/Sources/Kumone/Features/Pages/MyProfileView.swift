@@ -40,6 +40,9 @@ struct MyProfileView: View {
     @ObservedObject private var stats = ListeningStatsStore.shared
     @State private var signedInTarget: SignedInTarget?
     @State private var showAccountPlaylists = false
+    /// 大标题折叠的滚动 offset（0 = 顶部），只驱动标题与顶栏
+    /// 毛玻璃，底栏收缩仍走 BottomBarCollapseStore。
+    @State private var titleCollapseOffset: CGFloat = 0
     private enum SignedInTarget: String, Identifiable { case qq, kugou, bilibili; var id: String { rawValue } }
     private enum ProfileMoreRoute: String, Identifiable, Hashable {
         case rank, report, workout, support, devices
@@ -56,17 +59,23 @@ struct MyProfileView: View {
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
+                            EchoLargeTitleHeader(title: "我的", offset: titleCollapseOffset)
                             bilibiliProfile
                             PlayerClearanceSpacer()
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
+                        .echoTitleCollapseContent(offset: $titleCollapseOffset)
                     }
+                    .coordinateSpace(name: BeansScrollCollapse.coordinateSpace)
+                    .echoTitleCollapseScroll(offset: $titleCollapseOffset)
                     .scrollIndicators(.hidden)
                 }
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
+                        // 账号信息上方的大标题，规格与推荐页一致。
+                        EchoLargeTitleHeader(title: "我的", offset: titleCollapseOffset)
                         if aggregateOnHome {
                             aggregateSections
                         } else {
@@ -80,11 +89,19 @@ struct MyProfileView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 10)
                     .modifier(BeansScrollCollapseTracker())
+                    .echoTitleCollapseContent(offset: $titleCollapseOffset)
                 }
                 .coordinateSpace(name: BeansScrollCollapse.coordinateSpace)
                 .modifier(BeansScrollCollapseScrollModifier())
+                .echoTitleCollapseScroll(offset: $titleCollapseOffset)
                 .scrollIndicators(.hidden)
             }
+        }
+        // 顶栏折叠层挂在整页上：哔哩哔哩已登录分支没有滚动
+        // 上报，offset 归零后整层透明，不遮它自己的页面。
+        .echoTitleCollapseBar(title: "我的", offset: titleCollapseOffset)
+        .onChange(of: bilibiliActive) { _ in
+            titleCollapseOffset = 0
         }
         .task {
             _ = await moumusicServer.start()
@@ -97,7 +114,9 @@ struct MyProfileView: View {
         .fullScreenCover(item: $previewImage) { image in
             ImagePreviewViewer(image: image)
         }
-        .navigationTitle("我的")
+        // 大标题改走内容区自绘（滚动折叠），系统标题留空，
+        // 折叠后的小标题由 echoTitleCollapseBar 呈现。
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {

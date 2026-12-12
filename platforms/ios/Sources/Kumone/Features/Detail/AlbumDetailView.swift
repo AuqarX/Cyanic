@@ -14,6 +14,7 @@ struct AlbumDetailView: View {
     @State private var filter = ""
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
+    @State private var scrollTopInset: CGFloat = 0
     @State private var previewImage: PreviewImage?
     @State private var artistRoute: ArtistRoute?
 
@@ -64,8 +65,10 @@ struct AlbumDetailView: View {
                         PlayerClearanceSpacer()
                     }
                     .frame(width: geometry.size.width)
+                    // 补偿滚动区顶部内容 inset，Hero 顶到屏幕最上沿。
+                    .padding(.top, -scrollTopInset)
                 }
-                .ignoresSafeArea(.container, edges: .top)
+                .detailFullBleedScroll(topInset: $scrollTopInset)
 
                 ArtistTopBar(
                     searchQuery: $filter,
@@ -85,8 +88,9 @@ struct AlbumDetailView: View {
                 .frame(width: geometry.size.width)
                 .zIndex(20)
             }
-            .ignoresSafeArea(.container, edges: .top)
+            .detailFullBleedRoot()
         }
+        .detailFullBleedRoot()
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()

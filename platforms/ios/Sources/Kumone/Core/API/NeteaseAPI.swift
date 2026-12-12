@@ -15,33 +15,20 @@ enum NeteaseAPI {
         try await client.weapi(path, payload)
     }
 
-    /// `/user/detail` via the plain API keeps follow counts. The encrypted route
-    /// has returned a profile without follows / fans for this client.
+    /// `/v1/user/detail/{uid}` over weapi; when the web transport answers
+    /// with an empty body, the versioned authenticated eapi route returns
+    /// the same profile with level / listen counts on the root.
     private static func userDetailData(uid: Int) async -> Data? {
-        let query = "uid=\(uid)"
-        if let data = try? await client.authedGet("/user/detail?\(query)"),
+        if let data = try? await client.weapi("/v1/user/detail/\(uid)"),
            hasFollowCounts(data) {
             return data
         }
-        if let data = try? await client.publicGet("/user/detail?\(query)"),
-           hasFollowCounts(data) {
+        if let data = try? await client.eapi("/w/v1/user/detail/\(uid)",
+                                             ["all": "true", "userId": uid],
+                                             authenticated: true) {
             return data
         }
-        if let data = try? await client.publicGet("/v1/user/detail/\(uid)"),
-           hasFollowCounts(data) {
-            return data
-        }
-        if let data = try? await client.weapi("/user/detail", ["uid": uid]),
-           hasFollowCounts(data) {
-            return data
-        }
-        if let data = try? await client.eapi("/user/detail", ["uid": uid]) {
-            return data
-        }
-        if let data = try? await client.weapi("/user/detail", ["uid": uid]) {
-            return data
-        }
-        return try? await client.publicGet("/user/detail?\(query)")
+        return try? await client.weapi("/v1/user/detail/\(uid)")
     }
 
     private static func hasFollowCounts(_ data: Data) -> Bool {
@@ -55,10 +42,40 @@ enum NeteaseAPI {
     }
 
     private static func eapi<T: Decodable>(
+        _ type: T.Type, _ path: String, _ payload: [String: Any] = [:],
+        authenticated: Bool = false
+    ) async throws -> T {
+        let data = try await client.eapi(path, payload, authenticated: authenticated)
+        return try client.decoded(T.self, from: data)
+    }
+
+    /// Routes whose reference implementation uses weapi, but which answer
+    /// CFNetwork with an HTTP 200 empty body: keep the original route and
+    /// parameters, switching only to the authenticated eapi transport.
+    private static func weapiOrEapi<T: Decodable>(
         _ type: T.Type, _ path: String, _ payload: [String: Any] = [:]
     ) async throws -> T {
-        let data = try await client.eapi(path, payload)
-        return try client.decoded(T.self, from: data)
+        do {
+            return try await weapi(type, path, payload)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch NeteaseAPIError.emptyResponse {
+            return try await eapi(type, path, payload, authenticated: true)
+        }
+    }
+
+    /// The reverse pairing, for routes that are stable over eapi but whose
+    /// reference implementation uses weapi.
+    private static func eapiOrWeapi<T: Decodable>(
+        _ type: T.Type, _ path: String, _ payload: [String: Any] = [:]
+    ) async throws -> T {
+        do {
+            return try await eapi(type, path, payload)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch NeteaseAPIError.emptyResponse {
+            return try await weapi(type, path, payload)
+        }
     }
 
     struct CodeOnly: Decodable {
@@ -82,7 +99,12 @@ enum NeteaseAPI {
             payload["time"] = "0"
             payload["getcounts"] = "true"
         }
-        let data = try await weapiData(path, payload)
+        let data: Data
+        do {
+            data = try await weapiData(path, payload)
+        } catch NeteaseAPIError.emptyResponse {
+            data = try await client.eapi(path, payload, authenticated: true)
+        }
         _ = try client.decoded(CodeOnly.self, from: data)
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rows = root[kind == .follows ? "follow" : "followeds"] as? [[String: Any]] else {
@@ -194,7 +216,19 @@ enum NeteaseAPI {
     }
 
     static func userAccount() async throws -> UserProfile? {
-        guard let profile = try await weapi(AccountResponse.self, "/w/nuser/account/get").profile else {
+        let profile: UserProfile?
+        do {
+            profile = try await eapi(AccountResponse.self, "/w/nuser/account/get",
+                                     authenticated: true).profile
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Some accounts return an empty profile on the versioned route;
+            // the original account route still answers for them.
+            profile = try await eapi(AccountResponse.self, "/nuser/account/get",
+                                     authenticated: true).profile
+        }
+        guard let profile else {
             return nil
         }
         // The account endpoint often omits level, follows and listen counts.
@@ -269,8 +303,9 @@ enum NeteaseAPI {
     }
 
     static func userPlaylists(uid: Int, limit: Int = 2000, offset: Int = 0) async throws -> [PlaylistSummary] {
-        try await weapi(UserPlaylistsResponse.self, "/user/playlist",
-                        ["uid": uid, "limit": limit, "offset": offset, "includeVideo": true]).playlist
+        try await eapi(UserPlaylistsResponse.self, "/user/playlist",
+                       ["uid": uid, "limit": limit, "offset": offset, "includeVideo": true],
+                       authenticated: true).playlist
     }
 
     struct LikelistResponse: Decodable {
@@ -278,12 +313,14 @@ enum NeteaseAPI {
     }
 
     static func likedTrackIDs(uid: Int) async throws -> [Int] {
-        try await weapi(LikelistResponse.self, "/song/like/get", ["uid": uid]).ids
+        try await eapi(LikelistResponse.self, "/song/like/get", ["uid": uid],
+                       authenticated: true).ids
     }
 
     static func likeTrack(id: Int, like: Bool) async throws {
-        let resp = try await weapi(CodeOnly.self, "/radio/like?alg=itembased&trackId=\(id)&time=3",
-                                   ["trackId": id, "like": like])
+        let resp = try await eapi(CodeOnly.self, "/radio/like",
+                                  ["alg": "itembased", "trackId": id, "like": like, "time": "3"],
+                                  authenticated: true)
         guard resp.code == 200 else {
             throw NeteaseAPIError.business(code: resp.code, message: String(localized: "操作失败，专辑下架或版权锁定"))
         }
@@ -296,12 +333,12 @@ enum NeteaseAPI {
     }
 
     static func likedAlbums(limit: Int = 500, offset: Int = 0) async throws -> [AlbumSummary] {
-        try await weapi(SublistResponse<AlbumSummary>.self, "/album/sublist",
+        try await weapiOrEapi(SublistResponse<AlbumSummary>.self, "/album/sublist",
                         ["limit": limit, "offset": offset, "total": true]).data
     }
 
     static func likedArtists(limit: Int = 500, offset: Int = 0) async throws -> [ArtistSummary] {
-        try await weapi(SublistResponse<ArtistSummary>.self, "/artist/sublist",
+        try await weapiOrEapi(SublistResponse<ArtistSummary>.self, "/artist/sublist",
                         ["limit": limit, "offset": offset, "total": true]).data
     }
 
@@ -311,7 +348,7 @@ enum NeteaseAPI {
     }
 
     static func playRecords(uid: Int, week: Bool) async throws -> [PlayRecordItem] {
-        let resp = try await weapi(PlayRecordResponse.self, "/v1/play/record",
+        let resp = try await weapiOrEapi(PlayRecordResponse.self, "/v1/play/record",
                                    ["uid": uid, "type": week ? 1 : 0])
         return (week ? resp.weekData : resp.allData) ?? []
     }
@@ -339,11 +376,11 @@ enum NeteaseAPI {
     }
 
     static func cloudSongs(limit: Int = 1000, offset: Int = 0) async throws -> CloudResponse {
-        try await weapi(CloudResponse.self, "/v1/cloud/get", ["limit": limit, "offset": offset])
+        try await weapiOrEapi(CloudResponse.self, "/v1/cloud/get", ["limit": limit, "offset": offset])
     }
 
     static func cloudDelete(id: Int) async throws {
-        _ = try await weapi(CodeOnly.self, "/cloud/del", ["songIds": "[\(id)]"])
+        _ = try await weapiOrEapi(CodeOnly.self, "/cloud/del", ["songIds": [id]])
     }
 
     /// `startplay` weblog — writes the song into the 最近播放 (recent-plays)
@@ -354,7 +391,7 @@ enum NeteaseAPI {
         await sendWeblog([[
             "action": "startplay",
             "json": [
-                "id": trackID, "type": "song",
+                "id": String(trackID), "type": "song",
                 "mainsite": "1", "mainsiteWeb": "1",
                 // 这里必须是网易云自己的歌曲 id：以前填三方音源 id 会被
                 // 服务端当成别的平台的播放，最近播放写不进去。
@@ -371,10 +408,11 @@ enum NeteaseAPI {
         return await sendWeblog([[
             "action": "play",
             "json": [
-                "download": 0, "end": "playend", "id": trackID,
-                "sourceId": "", "time": seconds,
+                "download": 0, "end": "playend", "id": String(trackID),
+                "sourceId": String(sourceID), "time": String(seconds),
                 "type": "song", "wifi": 0, "source": "list",
                 "mainsite": "1", "mainsiteWeb": "1",
+                "content": "id=\(sourceID)",
             ],
         ]])
     }
@@ -387,7 +425,9 @@ enum NeteaseAPI {
 
         do {
             let response = try await client.eapi("/feedback/weblog", ["logs": logs],
-                                                 cookieOverrides: ["os": "osx"])
+                                                 authenticated: true,
+                                                 domain: "https://clientlog.music.163.com",
+                                                 cookieOS: "osx")
             // The transport only validates HTTP status. The weblog endpoint
             // can still return a business error in a 2xx response, so do not
             // report a local sync until its JSON code explicitly succeeds.
@@ -420,7 +460,7 @@ enum NeteaseAPI {
     }
 
     static func personalizedPlaylists(limit: Int = 30) async throws -> [PlaylistSummary] {
-        try await weapi(PersonalizedResponse.self, "/personalized/playlist",
+        try await eapi(PersonalizedResponse.self, "/personalized/playlist",
                         ["limit": limit, "total": true, "n": 1000]).result
     }
 
@@ -430,7 +470,7 @@ enum NeteaseAPI {
 
     /// Logged-in daily recommended playlists.
     static func recommendResource() async throws -> [PlaylistSummary] {
-        try await weapi(RecommendResourceResponse.self, "/v1/discovery/recommend/resource").recommend
+        try await weapiOrEapi(RecommendResourceResponse.self, "/v1/discovery/recommend/resource").recommend
     }
 
     struct RecommendSongsResponse: Decodable {
@@ -442,26 +482,54 @@ enum NeteaseAPI {
         let data: Body?
     }
 
-    static func dailyRecommendSongs() async throws -> [Track] {
-        let resp = try await weapi(RecommendSongsResponse.self, "/v3/discovery/recommend/songs")
+    static func dailyRecommendSongs(afresh: Bool = false) async throws -> [Track] {
+        let payload: [String: Any] = afresh ? ["afresh": true] : [:]
+        let resp = try await eapiOrWeapi(RecommendSongsResponse.self,
+                                         "/v3/discovery/recommend/songs", payload)
         return resp.data?.dailySongs ?? []
     }
 
     struct PlaylistDetailResponse: Decodable {
-        let playlist: PlaylistDetail
+        var playlist: PlaylistDetail
         let privileges: [TrackPrivilege]?
+
+        init(playlist: PlaylistDetail, privileges: [TrackPrivilege]?) {
+            self.playlist = playlist
+            self.privileges = privileges
+        }
     }
 
     static func playlistDetail(id: Int) async throws -> PlaylistDetailResponse {
-        try await weapi(PlaylistDetailResponse.self, "/v6/playlist/detail",
-                        ["id": id, "n": 100_000, "s": 8])
+        // The detail route embeds at most ~100 tracks; the full ordered id
+        // list arrives in `trackIds`. Fill the track list from song details
+        // (chunked, order-preserving) so callers always see real songs, not
+        // just ids. Very large playlists keep the embedded prefix and let
+        // the caller page the remainder in progressively.
+        var response = try await eapi(PlaylistDetailResponse.self, "/v6/playlist/detail",
+                                      ["id": id, "n": 100, "s": 8])
+        let trackIDs = response.playlist.trackIds.map(\.id)
+        guard trackIDs.count > response.playlist.tracks.count,
+              trackIDs.count <= 600 else {
+            return response
+        }
+        let filled = try await songDetails(ids: trackIDs)
+        if !filled.songs.isEmpty {
+            response.playlist.tracks = filled.songs
+        }
+        if let privileges = filled.privileges, !privileges.isEmpty {
+            var merged = response.privileges ?? []
+            let known = Set(merged.map(\.id))
+            merged.append(contentsOf: privileges.filter { !known.contains($0.id) })
+            response = PlaylistDetailResponse(playlist: response.playlist, privileges: merged)
+        }
+        return response
     }
 
     /// A few songs from a chart, enough for rotating cover art. Avoids the full
     /// playlist payload used by playback.
     static func playlistPreview(id: Int, limit: Int = 8) async throws -> [Track] {
-        let detail = try await weapi(PlaylistDetailResponse.self, "/v6/playlist/detail",
-                                     ["id": id, "n": limit, "s": 0])
+        let detail = try await eapi(PlaylistDetailResponse.self, "/v6/playlist/detail",
+                                    ["id": id, "n": min(max(limit, 0), 100), "s": 8])
         var tracks = Array(detail.playlist.tracks.prefix(limit))
         if tracks.count < limit {
             let have = Set(tracks.map(\.id))
@@ -487,7 +555,7 @@ enum NeteaseAPI {
     /// Lightweight name + cover fetch (used for the personalized radar playlists,
     /// whose title/artwork are generated per account).
     static func playlistBrief(id: Int) async throws -> PlaylistBrief.Body {
-        try await weapi(PlaylistBrief.self, "/v6/playlist/detail", ["id": id, "n": 1, "s": 0]).playlist
+        try await eapi(PlaylistBrief.self, "/v6/playlist/detail", ["id": id, "n": 1, "s": 8]).playlist
     }
 
     struct SongDetailResponse: Decodable {
@@ -497,8 +565,32 @@ enum NeteaseAPI {
 
     static func songDetails(ids: [Int]) async throws -> SongDetailResponse {
         guard !ids.isEmpty else { return SongDetailResponse(songs: [], privileges: []) }
-        let c = "[" + ids.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
-        return try await weapi(SongDetailResponse.self, "/v3/song/detail", ["c": c])
+        var songsByID: [Int: Track] = [:]
+        var privilegesByID: [Int: TrackPrivilege] = [:]
+        // The detail route is reliable in batches of 100; larger single
+        // requests are what made big playlists come back empty.
+        for start in stride(from: 0, to: ids.count, by: 100) {
+            try Task.checkCancellation()
+            let chunk = Array(ids[start..<min(start + 100, ids.count)])
+            let chunkResponse = try await songDetailsChunk(ids: chunk)
+            for song in chunkResponse.songs { songsByID[song.id] = song }
+            for privilege in chunkResponse.privileges ?? [] {
+                privilegesByID[privilege.id] = privilege
+            }
+        }
+        return SongDetailResponse(
+            songs: ids.compactMap { songsByID[$0] },
+            privileges: ids.compactMap { privilegesByID[$0] }
+        )
+    }
+
+    private static func songDetailsChunk(ids: [Int]) async throws -> SongDetailResponse {
+        let objects = ids.map { ["id": $0] }
+        let data = try JSONSerialization.data(withJSONObject: objects)
+        guard let c = String(data: data, encoding: .utf8) else {
+            throw NeteaseAPIError.decoding("song detail request encoding")
+        }
+        return try await weapiOrEapi(SongDetailResponse.self, "/v3/song/detail", ["c": c])
     }
 
     struct TopPlaylistResponse: Decodable {
@@ -509,7 +601,7 @@ enum NeteaseAPI {
 
     static func topPlaylists(category: String, order: String = "hot",
                              limit: Int = 50, offset: Int = 0) async throws -> TopPlaylistResponse {
-        try await weapi(TopPlaylistResponse.self, "/playlist/list",
+        try await eapi(TopPlaylistResponse.self, "/playlist/list",
                         ["cat": category, "order": order, "limit": limit, "offset": offset, "total": true])
     }
 
@@ -521,7 +613,7 @@ enum NeteaseAPI {
 
     static func highQualityPlaylists(category: String = "全部", limit: Int = 50,
                                      before: Int = 0) async throws -> HighQualityResponse {
-        try await weapi(HighQualityResponse.self, "/playlist/highquality/list",
+        try await eapi(HighQualityResponse.self, "/playlist/highquality/list",
                         ["cat": category, "limit": limit, "lasttime": before, "total": true])
     }
 
@@ -534,14 +626,20 @@ enum NeteaseAPI {
     }
 
     struct PlaylistCreateResponse: Decodable {
+        struct Created: Decodable {
+            let id: Int
+        }
+
         let code: Int
         let id: Int?
+        let playlist: Created?
     }
 
     @discardableResult
     static func createPlaylist(name: String, isPrivate: Bool) async throws -> Int? {
-        try await weapi(PlaylistCreateResponse.self, "/playlist/create",
-                        ["name": name, "privacy": isPrivate ? 10 : 0, "type": "NORMAL"]).id
+        let response = try await weapi(PlaylistCreateResponse.self, "/playlist/create",
+                                       ["name": name, "privacy": isPrivate ? "10" : "0", "type": "NORMAL"])
+        return response.playlist?.id ?? response.id
     }
 
     static func deletePlaylist(id: Int) async throws {
@@ -557,16 +655,23 @@ enum NeteaseAPI {
     }
 
     static func playlistTracks(op: String, playlistID: Int, trackIDs: [Int]) async throws {
-        let ids = "[" + trackIDs.map(String.init).joined(separator: ",") + "]"
-        let data = try await client.weapi("/playlist/manipulate/tracks",
-                                          ["op": op, "pid": playlistID, "trackIds": ids, "imme": "true"])
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let code = obj["code"] as? Int, code != 200 {
+        func idsJSON(_ ids: [Int]) -> String {
+            "[" + ids.map { "\"\($0)\"" }.joined(separator: ",") + "]"
+        }
+        func manipulate(_ ids: [Int]) async throws -> [String: Any]? {
+            let data = try await client.eapi("/v1/playlist/manipulate/tracks",
+                                             ["op": op, "pid": playlistID,
+                                              "trackIds": idsJSON(ids), "imme": "true"],
+                                             authenticated: true)
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
+        guard let obj = try await manipulate(trackIDs) else {
+            throw NeteaseAPIError.business(code: -1, message: nil)
+        }
+        if let code = obj["code"] as? Int, code != 200 {
             // 512: already-in-playlist quirk — retry with doubled ids like the reference impl
             if code == 512, op == "add" {
-                let doubled = "[" + (trackIDs + trackIDs).map(String.init).joined(separator: ",") + "]"
-                _ = try await client.weapi("/playlist/manipulate/tracks",
-                                           ["op": op, "pid": playlistID, "trackIds": doubled, "imme": "true"])
+                _ = try await manipulate(trackIDs + trackIDs)
                 return
             }
             throw NeteaseAPIError.business(code: code, message: obj["message"] as? String)
@@ -584,10 +689,16 @@ enum NeteaseAPI {
 
     /// 心动模式 — generates a heartbeat-mode queue from a seed song in a playlist.
     static func intelligenceList(songID: Int, playlistID: Int) async throws -> [Track] {
-        let resp = try await weapi(IntelligenceResponse.self, "/playmode/intelligence/list",
-                                   ["songId": songID, "type": "fromPlayOne",
-                                    "playlistId": playlistID, "startMusicId": songID, "count": 1])
-        return (resp.data ?? []).compactMap(\.songInfo)
+        let resp = try await eapi(IntelligenceResponse.self, "/playmode/intelligence/list",
+                                  ["songId": songID, "type": "fromPlayOne",
+                                   "playlistId": playlistID, "startMusicId": songID, "count": 1],
+                                  authenticated: true)
+        let items = resp.data ?? []
+        let ids = items.compactMap { $0.id ?? $0.songInfo?.id }.filter { $0 > 0 }
+        if !ids.isEmpty, let details = try? await songDetails(ids: ids), !details.songs.isEmpty {
+            return details.songs
+        }
+        return items.compactMap(\.songInfo)
     }
 
     // MARK: - Tracks
@@ -616,6 +727,47 @@ enum NeteaseAPI {
         return first
     }
 
+    /// Official account playback source, following the reference player's
+    /// candidate chain: try the requested tier first, then fall back through
+    /// lower tiers, skipping tiers the song's own resource table says it
+    /// does not have. A tier only counts when it returns a complete
+    /// (non-trial) URL. When signed out and every tier fails, the official
+    /// outer link is the last resort for freely playable songs.
+    static func officialPlaybackURL(
+        for track: Track, quality: AudioQuality
+    ) async throws -> SongURLData? {
+        let candidates = quality.neteaseFallbacks.filter {
+            track.audioAvailability.supports(neteaseLevel: $0.neteaseLevel) != false
+        }
+        var lastError: Error?
+        for candidate in candidates {
+            do {
+                let data = try await songURL(ids: [track.id], level: candidate.neteaseLevel)
+                    .first(where: { $0.id == track.id })
+                if let data, data.freeTrialInfo == nil,
+                   let raw = data.url, !raw.isEmpty {
+                    return data
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+        if !client.isLoggedIn {
+            // Freely playable songs still resolve through the official
+            // outer link without an account session.
+            return SongURLData(
+                id: track.id,
+                url: "https://music.163.com/song/media/outer/url?id=\(track.id)",
+                br: 0, size: 0, type: "mp3", level: "standard",
+                fee: track.fee, freeTrialInfo: nil, time: track.durationMS
+            )
+        }
+        if let lastError { throw lastError }
+        return nil
+    }
+
     /// Quality availability is advisory UI data. Keep a slow or unavailable
     /// account endpoint from making the picker wait for the normal API timeout.
     /// URLSession cancellation is propagated when the timeout task wins.
@@ -634,13 +786,18 @@ enum NeteaseAPI {
     /// tiers for which this song actually has a non-preview URL. The player
     /// uses this instead of advertising every quality label in the UI.
     static func officialQualityNames(for id: Int, duration: TimeInterval? = nil,
-                                     allowPremium: Bool = false) async -> [String] {
+                                     allowPremium: Bool = false,
+                                     availability: TrackAudioAvailability = .unknown) async -> [String] {
         guard id > 0 else { return [] }
         let allProbes: [AudioQuality] = [.master, .atmos, .dolby, .surround,
                                          .hires, .lossless, .exhigh, .standard]
         // Premium tiers are always probed, whatever the local membership flag says (it can be wrong for an
         // SVIP account): the response level below decides what the song really offers.
-        let probes = allProbes
+        // Tiers the song's resource table (l/m/h/sq/hr/je/sk/jm) rules out are
+        // skipped instead of probed — they can only answer downgraded.
+        let probes = allProbes.filter {
+            availability.supports(neteaseLevel: $0.neteaseLevel) != false
+        }
         var available = Set<String>()
         // These requests are independent. Launch them together so an expired
         // session or a slow tier cannot multiply the wait by eight.
@@ -724,23 +881,23 @@ enum NeteaseAPI {
     }
 
     static func lyric(id: Int) async throws -> LyricResponse {
-        // `/song/lyric/v1` also returns verbatim (word-by-word) `yrc`. Fall back
-        // to the classic endpoint if it yields nothing usable, so plain lyrics
-        // never regress.
-        let v1Payload: [String: Any] = ["id": id, "cp": false, "lv": 0, "kv": 0, "tv": 0, "rv": 0, "yv": 0, "ytv": 0, "yrv": 0]
-        // Word-by-word (yrc) lyrics are only returned by the eapi form.
-        if let verbatim = try? await eapi(LyricResponse.self, "/song/lyric/v1", v1Payload),
-           (verbatim.yrc?.lyric?.isEmpty == false) || (verbatim.lrc?.lyric?.isEmpty == false) {
-            return verbatim
+        // `/song/lyric/v1` also returns verbatim (word-by-word) `yrc`.
+        do {
+            let verbatim = try await eapi(LyricResponse.self, "/song/lyric/v1",
+                ["id": id, "cp": false, "tv": 0, "lv": 0, "rv": 0, "kv": 0,
+                 "yv": 0, "ytv": 0, "yrv": 0])
+            if (verbatim.yrc?.lyric?.isEmpty == false) || (verbatim.lrc?.lyric?.isEmpty == false) {
+                return verbatim
+            }
+            throw NeteaseAPIError.business(code: -1, message: nil)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Keep line-synced lyrics available when the newer YRC route is
+            // temporarily unavailable for a region or catalog item.
+            return try await eapi(LyricResponse.self, "/song/lyric",
+                                  ["id": id, "tv": -1, "lv": -1, "rv": -1, "kv": -1, "_nmclfl": 1])
         }
-        if let v1 = try? await weapi(LyricResponse.self, "/song/lyric/v1",
-            ["id": id, "cp": false,
-             "lv": 0, "kv": 0, "tv": 0, "rv": 0, "yv": 0, "ytv": 0, "yrv": 0]),
-            (v1.lrc?.lyric?.isEmpty == false) || (v1.yrc?.lyric?.isEmpty == false) {
-            return v1
-        }
-        return try await weapi(LyricResponse.self, "/song/lyric",
-                               ["id": id, "lv": -1, "kv": -1, "tv": -1, "rv": -1])
     }
 
     struct CommentUser: Decodable {
@@ -878,28 +1035,11 @@ enum NeteaseAPI {
     static func comments(for songID: Int, limit: Int = 50, offset: Int = 0,
                          order: CommentOrder = .hot) async throws -> CommentResponse {
         let threadID = "R_SO_4_\(songID)"
-        let payload: [String: Any] = ["rid": threadID, "threadId": threadID,
-                                      "pageNo": offset / max(limit, 1) + 1,
-                                      "pageSize": limit, "cursor": "-1",
-                                      "offset": offset, "orderType": order.rawValue]
-
-        // The newer endpoint can return an empty payload for public IDs. Try
-        // the legacy encrypted route, then the public REST route.
-        if let response = try? await weapi(CommentResponse.self,
-                                           "/comment/resource/comments/get", payload),
-           !response.comments.isEmpty || !response.hotComments.isEmpty || !response.topComments.isEmpty {
-            return response
-        }
-        if let response = try? await weapi(CommentResponse.self, "/comment/music",
-                                           ["id": songID, "limit": limit,
-                                            "offset": offset, "total": true, "before": 0]),
-           !response.comments.isEmpty || !response.hotComments.isEmpty || !response.topComments.isEmpty {
-            return response
-        }
-
-        let publicData = try await client.publicGet(
-            "/v1/resource/comments/\(threadID)?limit=\(limit)&offset=\(offset)&orderType=\(order.rawValue)")
-        return try client.decoded(CommentResponse.self, from: publicData)
+        let payload: [String: Any] = ["rid": songID, "threadId": threadID,
+                                      "limit": limit, "offset": offset,
+                                      "beforeTime": 0, "orderType": order.rawValue]
+        return try await weapiOrEapi(CommentResponse.self,
+                                     "/v1/resource/comments/\(threadID)", payload)
     }
 
     /// Publishes a top-level comment to a NetEase song thread.
@@ -972,11 +1112,12 @@ enum NeteaseAPI {
     }
 
     static func personalFM() async throws -> [Track] {
-        try await weapi(FMResponse.self, "/v1/radio/get").data ?? []
+        try await eapi(FMResponse.self, "/v1/radio/get",
+                       ["mode": "EXPLORE", "limit": 30], authenticated: true).data ?? []
     }
 
     static func fmTrash(id: Int) async throws {
-        _ = try await weapi(CodeOnly.self, "/radio/trash/add?alg=RT&songId=\(id)&time=25",
+        _ = try await weapiOrEapi(CodeOnly.self, "/radio/trash/add?alg=RT&songId=\(id)&time=25",
                             ["songId": id])
     }
 
@@ -985,14 +1126,14 @@ enum NeteaseAPI {
     }
 
     static func similarSongs(id: Int, limit: Int = 30) async throws -> [Track] {
-        try await weapi(SimiSongResponse.self, "/v1/discovery/simiSong",
+        try await weapiOrEapi(SimiSongResponse.self, "/v1/discovery/simiSong",
                         ["songid": id, "limit": limit, "offset": 0]).songs
     }
 
     // MARK: - Albums
 
     static func album(id: Int) async throws -> AlbumDetailResponse {
-        try await weapi(AlbumDetailResponse.self, "/v1/album/\(id)")
+        try await eapi(AlbumDetailResponse.self, "/v1/album/\(id)")
     }
 
     struct NewAlbumsResponse: Decodable {
@@ -1000,7 +1141,7 @@ enum NeteaseAPI {
     }
 
     static func newAlbums(area: String = "ALL", limit: Int = 30, offset: Int = 0) async throws -> [AlbumSummary] {
-        try await weapi(NewAlbumsResponse.self, "/album/new",
+        try await eapi(NewAlbumsResponse.self, "/album/new",
                         ["area": area, "limit": limit, "offset": offset, "total": true]).albums
     }
 
@@ -1010,11 +1151,11 @@ enum NeteaseAPI {
     }
 
     static func albumDynamic(id: Int) async throws -> AlbumDynamicResponse {
-        try await eapi(AlbumDynamicResponse.self, "/album/detail/dynamic", ["id": id])
+        try await weapiOrEapi(AlbumDynamicResponse.self, "/album/detail/dynamic", ["id": id])
     }
 
     static func subscribeAlbum(id: Int, subscribe: Bool) async throws {
-        _ = try await weapi(CodeOnly.self, "/album/\(subscribe ? "sub" : "unsub")", ["id": id])
+        _ = try await weapiOrEapi(CodeOnly.self, "/album/\(subscribe ? "sub" : "unsub")", ["id": id])
     }
 
     // MARK: - Artists
@@ -1025,7 +1166,7 @@ enum NeteaseAPI {
     }
 
     static func artist(id: Int) async throws -> ArtistResponse {
-        try await weapi(ArtistResponse.self, "/v1/artist/\(id)")
+        try await eapi(ArtistResponse.self, "/v1/artist/\(id)")
     }
 
     struct ArtistAlbumsResponse: Decodable {
@@ -1034,22 +1175,14 @@ enum NeteaseAPI {
     }
 
     static func artistAlbums(id: Int, limit: Int = 100, offset: Int = 0) async throws -> ArtistAlbumsResponse {
-        try await weapi(ArtistAlbumsResponse.self, "/artist/albums/\(id)",
+        try await eapi(ArtistAlbumsResponse.self, "/artist/albums/\(id)",
                         ["limit": limit, "offset": offset, "total": true])
     }
 
     static func subscribeArtist(id: Int, subscribe: Bool) async throws {
-        // 与 Coda / 网页端一致：sub 和 unsub 都走 /artist/sub|unsub，
-        // 同时带 artistId 与 artistIds（字符串形式），并把 os 覆盖成 web。
-        // 只用 /v1/artist/sub 或只传单个参数会被服务端判为「参数错误」。
-        let payload: [String: Any] = [
-            "artistId": String(id),
-            "artistIds": "[\(id)]",
-            "rqRefer": ""
-        ]
-        let data = try await client.weapi("/artist/\(subscribe ? "sub" : "unsub")",
-                                          payload, cookieOverrides: ["os": "web"])
-        _ = try client.decoded(CodeOnly.self, from: data)
+        // The reference route sends both the single id and the id list.
+        _ = try await weapiOrEapi(CodeOnly.self, "/artist/\(subscribe ? "sub" : "unsub")",
+                                  ["artistId": id, "artistIds": "[\(id)]"])
     }
 
     struct ToplistArtistResponse: Decodable {
@@ -1061,8 +1194,8 @@ enum NeteaseAPI {
     }
 
     static func topArtists(limit: Int = 100) async throws -> [ArtistSummary] {
-        try await weapi(ToplistArtistResponse.self, "/toplist/artist",
-                        ["type": 1, "limit": limit, "offset": 0, "total": true]).list.artists
+        let artists = try await eapi(ToplistArtistResponse.self, "/toplist/artist").list.artists
+        return Array(artists.prefix(max(limit, 0)))
     }
 
     struct SimiArtistResponse: Decodable {
@@ -1070,7 +1203,7 @@ enum NeteaseAPI {
     }
 
     static func similarArtists(id: Int) async throws -> [ArtistSummary] {
-        try await weapi(SimiArtistResponse.self, "/discovery/simiArtist", ["artistid": id]).artists
+        try await weapiOrEapi(SimiArtistResponse.self, "/discovery/simiArtist", ["artistid": id]).artists
     }
 
     // MARK: - Search
@@ -1100,22 +1233,17 @@ enum NeteaseAPI {
     static func search(_ keywords: String, type: SearchType,
                        limit: Int = 30, offset: Int = 0) async throws -> SearchResult {
         let params: [String: Any] = ["s": keywords, "type": type.rawValue,
-                                     "limit": limit, "offset": offset, "total": true]
-        // The desktop endpoint now and then answers with an error or an empty body: retry it once, then
-        // ask the web endpoint before giving up.
-        var response: SearchResponse?
-        var lastError: Error?
-        for attempt in 0..<2 where response?.result == nil {
-            do { response = try await eapi(SearchResponse.self, "/cloudsearch/pc", params) }
-            catch { lastError = error }
-            if response?.result == nil, attempt == 0 { try? await Task.sleep(nanoseconds: 300_000_000) }
+                                     "limit": limit, "offset": offset]
+        let response: SearchResponse
+        do {
+            response = try await eapi(SearchResponse.self, "/search/get", params)
+        } catch NeteaseAPIError.emptyResponse {
+            // One retry for the occasional empty eapi body before giving up.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            response = try await eapi(SearchResponse.self, "/search/get", params)
         }
-        if response?.result == nil {
-            if let web = try? await weapi(SearchResponse.self, "/cloudsearch/get/web", params) { response = web }
-        }
-        guard let resp = response else { throw lastError ?? URLError(.badServerResponse) }
-        return resp.result ?? SearchResult(songs: nil, albums: nil, artists: nil, playlists: nil,
-                                           songCount: nil, albumCount: nil, artistCount: nil, playlistCount: nil)
+        return response.result ?? SearchResult(songs: nil, albums: nil, artists: nil, playlists: nil,
+                                               songCount: nil, albumCount: nil, artistCount: nil, playlistCount: nil)
     }
 
     /// Finds the NetEase metadata record for a song returned by an LX source.
@@ -1165,7 +1293,7 @@ enum NeteaseAPI {
     }
 
     static func searchSuggest(_ keywords: String) async throws -> SearchSuggestResponse.Body? {
-        try await weapi(SearchSuggestResponse.self, "/search/suggest/web", ["s": keywords]).result
+        try await weapiOrEapi(SearchSuggestResponse.self, "/search/suggest/web", ["s": keywords]).result
     }
 
     struct SearchDefaultResponse: Decodable {
@@ -1190,13 +1318,11 @@ enum NeteaseAPI {
         do {
             let response = try await playlistDetail(id: 3_778_678)
             var tracks = response.playlist.tracks
-            let remainingIDs = response.playlist.trackIds.map(\.id).dropFirst(tracks.count)
-            if !remainingIDs.isEmpty {
-                for chunk in stride(from: 0, to: remainingIDs.count, by: 500)
-                    .map({ Array(remainingIDs.dropFirst($0).prefix(500)) }) {
-                    guard let more = try? await songDetails(ids: chunk) else { break }
+            if tracks.count < limit {
+                let remainingIDs = response.playlist.trackIds.map(\.id).dropFirst(tracks.count)
+                if !remainingIDs.isEmpty,
+                   let more = try? await songDetails(ids: Array(remainingIDs.prefix(limit - tracks.count))) {
                     tracks += more.songs
-                    if tracks.count >= limit { break }
                 }
             }
             if !tracks.isEmpty { return Array(tracks.prefix(limit)) }
@@ -1218,8 +1344,28 @@ enum NeteaseAPI {
     }
 
     static func personalizedNewSongs(limit: Int = 10) async throws -> [Track] {
-        let resp = try await weapi(PersonalizedNewsongResponse.self, "/personalized/newsong",
+        let resp = try await weapiOrEapi(PersonalizedNewsongResponse.self, "/personalized/newsong",
                                    ["type": "recommend", "limit": limit, "areaId": 0])
         return resp.result.compactMap(\.song)
+    }
+}
+
+
+extension AudioQuality {
+    /// Official NetEase tiers to try, highest first, starting from this
+    /// tier. Mirrors the reference player's fallback chain: a tier the
+    /// account or song cannot serve falls through to the next lower one
+    /// instead of failing playback.
+    var neteaseFallbacks: [AudioQuality] {
+        switch self {
+        case .master: return [.master, .hires, .lossless, .exhigh, .standard]
+        case .atmos: return [.atmos, .lossless, .exhigh, .standard]
+        case .dolby: return [.dolby, .lossless, .exhigh, .standard]
+        case .surround: return [.surround, .atmos, .lossless, .exhigh, .standard]
+        case .hires: return [.hires, .lossless, .exhigh, .standard]
+        case .lossless: return [.lossless, .exhigh, .standard]
+        case .exhigh, .higher: return [.exhigh, .standard]
+        case .standard: return [.standard]
+        }
     }
 }

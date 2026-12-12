@@ -252,11 +252,18 @@ final class DiscoverViewModel: ObservableObject {
 struct DiscoverView: View {
     @StateObject private var model = DiscoverViewModel.shared
     @EnvironmentObject private var settings: SettingsManager
+    /// 大标题折叠的滚动 offset（0 = 顶部），只驱动标题与顶栏
+    /// 毛玻璃，底栏收缩仍走 BottomBarCollapseStore。
+    @State private var titleCollapseOffset: CGFloat = 0
 
     var body: some View {
         GeometryReader { geo in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
+                    // 平台切换按钮下方的大标题，规格与推荐页一致；
+                    // 负底距抵掉一部分分区间距，标题不飘。
+                    EchoLargeTitleHeader(title: "发现", offset: titleCollapseOffset)
+                        .padding(.bottom, -10)
                     categoryChips
                     categoryContent(width: geo.size.width)
                     PlayerClearanceSpacer()
@@ -264,9 +271,12 @@ struct DiscoverView: View {
                 .padding(.horizontal, horizontalPadding(width: geo.size.width))
                 .padding(.bottom, 28)
                 .modifier(BeansScrollCollapseTracker())
+                .echoTitleCollapseContent(offset: $titleCollapseOffset)
             }
             .coordinateSpace(name: BeansScrollCollapse.coordinateSpace)
             .modifier(BeansScrollCollapseScrollModifier())
+            .echoTitleCollapseScroll(offset: $titleCollapseOffset)
+            .echoTitleCollapseBar(title: "发现", offset: titleCollapseOffset)
         }
         .refreshable { await model.refresh() }
         .navigationTitle("")
@@ -311,10 +321,8 @@ struct DiscoverView: View {
                 .accessibilityLabel("切换平台")
             }
             .echoCircleItem()
-            ToolbarItem(placement: .principal) {
-                Text("发现")
-                    .font(.system(size: 17, weight: .semibold))
-            }
+            // 居中小标题改由 echoTitleCollapseBar 随滚动淡入，
+            // 顶部时只显示内容区的大标题。
             ToolbarItem(placement: .topBarTrailing) {
                 EchoAvatarButton()
             }

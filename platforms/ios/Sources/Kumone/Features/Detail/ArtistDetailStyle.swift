@@ -63,6 +63,61 @@ extension View {
     }
 }
 
+// MARK: - Detail full-bleed layout
+
+extension View {
+    /// 详情页根布局真全屏：布局区延伸到屏幕上下沿（含状态栏区）。
+    /// 顶部忽略全部安全区区域、底部忽略容器安全区（键盘 inset 仍保留），
+    /// 沉浸背景与 Hero 不再被安全区顶下来露白边。
+    func detailFullBleedRoot() -> some View {
+        ignoresSafeArea(.all, edges: .top)
+            .ignoresSafeArea(.container, edges: .bottom)
+    }
+
+    /// 详情页滚动区真全屏：滚动区帧延伸到屏幕上下沿，并把系统实际
+    /// 施加的顶部内容 inset 回报给页面（页面以等量负内边距补偿内容栈），
+    /// 保证 Hero 在任何系统版本上都顶到屏幕最上沿；iOS 26 关掉顶部
+    /// scroll edge 柔边，封面顶部不被一层白雾罩住。
+    func detailFullBleedScroll(topInset: Binding<CGFloat>) -> some View {
+        modifier(DetailFullBleedScrollModifier(topInset: topInset))
+    }
+}
+
+private struct DetailFullBleedScrollModifier: ViewModifier {
+    @Binding var topInset: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .detailFullBleedRoot()
+            .detailTopScrollEdgeHidden()
+            .detailTopInsetReporter(topInset: $topInset)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func detailTopScrollEdgeHidden() -> some View {
+        if #available(iOS 26.0, *) {
+            scrollEdgeEffectStyle(.hidden, for: .top)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func detailTopInsetReporter(topInset: Binding<CGFloat>) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            onScrollGeometryChange(for: CGFloat.self, of: { $0.contentInsets.top }) { _, newValue in
+                if abs(topInset.wrappedValue - newValue) > 0.5 {
+                    topInset.wrappedValue = newValue
+                }
+            }
+        } else {
+            self
+        }
+    }
+}
+
 // MARK: - Detail ink (immersive background foreground)
 
 /// 沉浸背景上的前景色：浅色封面为黑、深色封面为白，

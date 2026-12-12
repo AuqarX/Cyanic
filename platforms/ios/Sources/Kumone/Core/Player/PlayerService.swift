@@ -465,7 +465,8 @@ final class PlayerService: ObservableObject {
                 await NeteaseAPI.officialQualityNames(
                     for: track.id,
                     duration: track.duration,
-                    allowPremium: allowNeteasePremium
+                    allowPremium: allowNeteasePremium,
+                    availability: track.audioAvailability
                 )
             })
         }
@@ -1983,12 +1984,19 @@ final class PlayerService: ObservableObject {
         }
 #else
         if resolvedURL == nil, !isLXCatalogTrack {
-            data = try? await NeteaseAPI.songURL(ids: [track.id], level: quality).first
-            if data?.url == nil, quality != AudioQuality.standard.rawValue {
-                data = try? await NeteaseAPI.songURL(ids: [track.id], level: AudioQuality.standard.rawValue).first
+            // `quality` is an AudioQuality raw value; the official endpoint
+            // wants NetEase level names (jymaster/jyeffect/sky/...).
+            let requestedLevel = AudioQuality(rawValue: quality)?.neteaseLevel ?? quality
+            data = try? await NeteaseAPI.songURL(ids: [track.id], level: requestedLevel).first
+            if data?.url == nil, requestedLevel != AudioQuality.standard.neteaseLevel {
+                data = try? await NeteaseAPI.songURL(ids: [track.id], level: AudioQuality.standard.neteaseLevel).first
             }
             if let urlString = data?.url {
                 resolvedURL = URL(string: urlString.replacingOccurrences(of: "http://", with: "https://"))
+            } else if !NeteaseClient.shared.isLoggedIn {
+                // Freely playable songs resolve through the official outer
+                // link even without an account session.
+                resolvedURL = URL(string: "https://music.163.com/song/media/outer/url?id=\(track.id)")
             }
         }
         guard generation == resolveGeneration else { return }
@@ -2357,7 +2365,12 @@ final class PlayerService: ObservableObject {
             // NetEase really serves that very level: for a non-member it "answers" with a downgraded
             // level, which must not pre-empt the third-party sources or the lower official tiers.
             let neteaseCandidates = requestedCandidates.filter { !$0.requiresNeteaseVIP }
-            let premiumCandidates = requestedCandidates.filter(\.requiresNeteaseVIP)
+            // Tiers the song's resource table rules out can only answer
+            // downgraded; do not spend requests probing them.
+            let premiumCandidates = requestedCandidates.filter {
+                $0.requiresNeteaseVIP
+                    && track.audioAvailability.supports(neteaseLevel: $0.neteaseLevel) != false
+            }
             var failureNotes: [String] = []
             var obtainedAudio = false
             defer {
@@ -2388,6 +2401,9 @@ final class PlayerService: ObservableObject {
                     return collected
                 }
                 for candidate in premiumCandidates {
+                    if track.audioAvailability.supports(neteaseLevel: candidate.neteaseLevel) == false {
+                        failureNotes.append("\(candidate.neteaseLevel):歌曲无此档位资源"); continue
+                    }
                     guard let data = replies.first(where: { $0.0 == candidate })?.1 else {
                         failureNotes.append("\(candidate.neteaseLevel):接口无返回"); continue
                     }
