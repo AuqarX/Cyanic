@@ -688,6 +688,91 @@ final class NetEaseAPI {
         let json = try await request("/api/playlist/remove", payload: ["ids": "[" + String(id) + "]"], crypto: "weapi")
         return (json["code"] as? Int) == 200
     }
+
+    // MARK: - 播放记录上报（听歌时长）
+
+    /// 向网易云上报一次播放记录（weblog）。
+    ///
+    /// 官方「累计听歌时长」只认这个接口：本地统计（ListeningStatsStore）不会同步过去，
+    /// 只做本地计数时，第二天必然归零、累计总时长永远不涨。
+    ///
+    /// - Parameters:
+    ///   - songId: 网易云歌曲 id
+    ///   - playedSeconds: 本次实际播放秒数（服务端按它累加）
+    ///   - durationSeconds: 歌曲总时长（秒）
+    ///   - bitrate: 码率，未知传 320000
+    ///   - uid: 当前登录用户 id
+    ///   - playEnded: 是否整首播放结束（中途切歌传 false）
+    @discardableResult
+    func reportPlayLog(
+        songId: Int,
+        playedSeconds: Int,
+        durationSeconds: Int,
+        bitrate: Int,
+        uid: String,
+        playEnded: Bool
+    ) async throws -> Bool {
+        guard !musicU.isEmpty else { throw NetEaseError.unknown("未登录，无法上报播放记录") }
+        let total = max(durationSeconds, playedSeconds, 1)
+        let seconds = max(0, min(playedSeconds, total))
+        guard seconds > 0 else { return true }
+
+        var inner: [String: Any] = [
+            "download": 0,
+            "id": songId,
+            "songId": songId,
+            "source": "",
+            "time": seconds,
+            "type": "song",
+            "wifi": 0,
+            "mainsite": 1,
+            "dsd": false,
+            "bitrate": bitrate,
+            "duration": total
+        ]
+        if playEnded { inner["end"] = "playend" }
+        if let uidValue = Int(uid) { inner["uid"] = uidValue }
+
+        guard let logData = try? JSONSerialization.data(withJSONObject: [
+            "action": "play",
+            "json": inner
+        ]),
+        let logString = String(data: logData, encoding: .utf8) else {
+            throw NetEaseError.unknown("播放记录编码失败")
+        }
+
+        var payload: [String: Any] = ["_log": logString]
+        payload["csrf_token"] = csrfToken
+        let enc = NetEaseCrypto.weapi(payload)
+        let form = "params=\(formEncode(enc["params"] ?? ""))&encSecKey=\(formEncode(enc["encSecKey"] ?? ""))"
+
+        guard let url = URL(string: domain + "/weapi/feedback/weblog") else {
+            throw NetEaseError.unknown("上报地址无效")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue(weapiCookieHeader(), forHTTPHeaderField: "Cookie")
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0", forHTTPHeaderField: "User-Agent")
+        req.setValue(domain, forHTTPHeaderField: "Referer")
+        req.httpBody = Data(form.utf8)
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw NetEaseError.network }
+        storeCookies(from: http)
+        guard (200..<300).contains(http.statusCode) else {
+            let snippet = String(data: data, encoding: .utf8)?.prefix(120) ?? ""
+            throw NetEaseError.httpStatus(http.statusCode, String(snippet))
+        }
+        // 成功时返回体可能为空，也可能带 {"code":200}
+        if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let code = json["code"] as? Int,
+           code != 200 {
+            let message = json["message"] as? String ?? ""
+            throw NetEaseError.unknown("播放记录上报被拒绝（\(code)）\(message)")
+        }
+        return true
+    }
 }
 
 enum NetEaseError: LocalizedError {

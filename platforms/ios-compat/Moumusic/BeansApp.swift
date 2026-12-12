@@ -61,6 +61,7 @@ struct BeansApp: App {
                 theme.restoreWallpapersIfNeeded()
                 BeansDiagnostics.shared.start()
                 ListeningStatsStore.shared.attach(player)
+                NetEasePlayLogReporter.shared.attach(player)
                 #if !MOUMUSIC_COMPAT
                 LiveActivityManager.shared.attach(player)
                 #endif
@@ -68,6 +69,11 @@ struct BeansApp: App {
                 await RemoteControlStore.shared.refreshIfNeeded()
             }
             .onChange(of: scenePhase) { phase in
+                // 进后台先把当前这段结算掉，避免 app 被系统回收时丢掉最后几分钟
+                if phase == .background || phase == .inactive {
+                    NetEasePlayLogReporter.shared.flushNow()
+                    return
+                }
                 guard phase == .active else { return }
                 Task {
                     await DeviceReporter.shared.reportHeartbeat()
