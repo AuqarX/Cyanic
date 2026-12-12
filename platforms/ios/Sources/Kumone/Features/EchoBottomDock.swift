@@ -38,6 +38,12 @@ struct EchoBottomDock: View {
 
     @FocusState private var fieldFocused: Bool
 
+    /// 迷你播放器浮动形态和下沉形态之间的几何配对：下沉/展开时
+    /// 同一个框连续移动+缩放进出底栏行，而不是两个视图渐隐渐显。
+    /// 专用 namespace，不复用 transitionNamespace（那是全屏播放器
+    /// 转场用的 nowPlayingTransitionSource）。
+    @Namespace private var miniPlayerNamespace
+
     private let rowHeight: CGFloat = 64
     private let ballSize: CGFloat = 52
     private let sideInset: CGFloat = 12
@@ -60,11 +66,14 @@ struct EchoBottomDock: View {
     var body: some View {
         VStack(spacing: 8) {
             // 展开态和搜索态：迷你播放器浮在底栏上方；只有下沉态才落到行里。
+            // 两种形态用 matchedGeometryEffect 配对，靠 isDocked / searching
+            // 的弹簧动画让框连续移动+缩放，不做渐隐转场。
             if player.hasCurrentTrack && (!isDocked || searching) {
                 IOSMiniPlayerBar(presentation: .legacyOverlay)
                     .nowPlayingTransitionSource(in: transitionNamespace)
+                    .matchedGeometryEffect(id: "miniPlayer", in: miniPlayerNamespace)
                     .padding(.horizontal, sideInset)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .transition(.identity)
             }
 
             row
@@ -105,19 +114,22 @@ struct EchoBottomDock: View {
                 if player.hasCurrentTrack {
                     IOSMiniPlayerBar(presentation: .docked)
                         .nowPlayingTransitionSource(in: transitionNamespace)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .matchedGeometryEffect(id: "miniPlayer", in: miniPlayerNamespace)
+                        .transition(.identity)
                 } else {
                     Spacer(minLength: 0)
                 }
+                // 搜索球在展开/下沉两态位置尺寸不变，不做渐隐，原地保持。
                 searchBall
-                    .transition(.opacity)
+                    .transition(.identity)
             } else {
                 GlassTabBar(items: items, selection: $selection) { tab in
                     onReselect(tab)
                 }
                 .transition(.opacity)
+                // 搜索球在展开/下沉两态位置尺寸不变，不做渐隐，原地保持。
                 searchBall
-                    .transition(.opacity)
+                    .transition(.identity)
             }
         }
     }
@@ -150,8 +162,9 @@ struct EchoBottomDock: View {
             onSearchTap()
         } label: {
             Image(systemName: "magnifyingglass")
-                // 放大镜字形偏细，22pt 才跟 52pt 的球匹配（tab 圆按钮是 20pt）。
-                .font(.system(size: 22, weight: .semibold))
+                // 放大镜是描边字形，同 pt 数比 tab 的填充图标（23pt）显小，
+                // 24pt 视觉上才和 tab 图标差不多大。
+                .font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(Theme.accent)
                 .frame(width: ballSize, height: ballSize)
                 .liquidGlass(interactive: true, in: Circle())
