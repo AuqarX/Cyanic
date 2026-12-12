@@ -146,7 +146,10 @@ final class CodaLyricGeometry: ObservableObject {
         guard let index, let lines = player.lyrics?.lines, index + 1 < lines.count else {
             return spring.animation(duration: 0.30)
         }
-        let remaining = lines[index + 1].time - player.lyricDisplayTime
+        // Remaining time is measured on the lyric timeline: the cursor's
+        // playbackTime already carries the user offset (and excludes the
+        // line-mode advance), so it compares directly with line times.
+        let remaining = lines[index + 1].time - player.lyricsCursor.playbackTime
         let duration = remaining.isFinite ? min(0.38, max(0.16, remaining)) : 0.30
         return spring.animation(duration: duration)
     }

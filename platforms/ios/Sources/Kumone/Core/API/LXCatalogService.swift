@@ -1087,7 +1087,11 @@ enum LXCatalogService {
         }
         let lyric = parseKugouLRC(raw)
         guard !lyric.isEmpty else { throw LXCatalogError.invalidResponse }
-        return NativeLyrics(lyric: lyric, tlyric: nil, rlyric: nil, lxlyric: nil)
+        // Keep the decrypted KRC plaintext in `lxlyric`: the lyric adapter
+        // converts its `<offset,duration,0>` word tags to YRC, so Kugou
+        // word timing survives instead of being stripped to line level.
+        // `lyric` stays the derived LRC as the alignment reference.
+        return NativeLyrics(lyric: lyric, tlyric: nil, rlyric: nil, lxlyric: raw)
     }
 
     private static func nativeQQLyrics(for track: Track) async throws -> NativeLyrics {

@@ -1892,14 +1892,8 @@ struct IOSMiniPlayerBar: View {
     /// 迷你播放器第二行：默认歌词，可在设置里改回歌手。
     private var miniPlayerSecondLine: String {
         let mode = UserDefaults.standard.string(forKey: "moumusic.miniPlayerSecondLine") ?? "lyric"
-        if mode != "artist",
-           let lyrics = player.lyrics,
-           let index = lyrics.activeIndex(at: LyricTiming.effectiveProgress(
-               player.lyricDisplayTime,
-               userOffset: SettingsManager.shared.effectiveLyricsOffset,
-               wordTimed: SettingsManager.shared.verbatimLyrics && lyrics.hasVerbatimTimings)),
-           lyrics.lines.indices.contains(index) {
-            let text = lyrics.lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mode != "artist", let line = player.currentLyricLine {
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { return text }
         }
         return player.currentTrack?.artistNames ?? ""

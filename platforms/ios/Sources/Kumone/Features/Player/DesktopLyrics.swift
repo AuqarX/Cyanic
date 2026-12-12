@@ -132,10 +132,8 @@ private struct DesktopLyricsBox: View {
     @EnvironmentObject private var settings: SettingsManager
 
     private var currentLine: LyricLine? {
-        guard player.isPlaying || PlayerService.shared.progress > 0,
-              let lyrics = player.lyrics, !lyrics.isEmpty,
-              let index = lyricsCursor.activeIndex else { return nil }
-        return lyrics.lines[index]
+        guard player.isPlaying || PlayerService.shared.progress > 0 else { return nil }
+        return player.currentLyricLine
     }
 
     var body: some View {
@@ -147,6 +145,7 @@ private struct DesktopLyricsBox: View {
                     KaraokeLyricLine(line: line,
                         words: settings.verbatimLyrics && line.hasVerbatimTimings ? (line.words ?? []) : [],
                         size: 26, weight: .bold, alignment: .center, rounded: true,
+                        revision: lyricsCursor.seekRevision,
                         playing: settings.verbatimLyrics && player.isPlaying)
                         .frame(maxWidth: 720)
                         .shadow(color: .black.opacity(0.5), radius: 3, y: 1)

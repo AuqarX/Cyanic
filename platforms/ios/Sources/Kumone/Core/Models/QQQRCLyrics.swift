@@ -1,10 +1,13 @@
 import Foundation
 
-/// QQ Music word-by-word (QRC) lyrics: fetch the encrypted payload, decode it and
-/// turn `[lineStart,dur]字(start,dur)字(start,dur)` into timed lyric lines.
+/// QQ Music word-by-word (QRC) lyrics supply: fetch the encrypted payload
+/// and hand the decrypted plaintext to the Coda kernel
+/// (`QQMusicLyricDecoder` + `QRCLyricNormalizer` via
+/// `LyricsSupplyAdapter.qrcResponse`). The fetch segment is Echo's; the
+/// previous hand-rolled QRC parser is retired.
 enum QQQRCLyrics {
-    static func lyricLines(musicID: String) async -> [LyricLine] {
-        guard let url = URL(string: "https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg") else { return [] }
+    static func lyricResponse(musicID: String) async -> LyricResponse? {
+        guard let url = URL(string: "https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg") else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.httpMethod = "POST"
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
@@ -14,52 +17,8 @@ enum QQQRCLyrics {
         guard let (data, _) = try? await URLSession.shared.data(for: request),
               let body = String(data: data, encoding: .utf8),
               let hex = firstCapture(#"<content[^>]*>\s*<!\[CDATA\[([0-9A-Fa-f]+)\]\]>"#, in: body),
-              let xml = QRCDecoder.decode(hex: hex) else { return [] }
-        return parse(xml)
-    }
-
-    static func parse(_ xml: String) -> [LyricLine] {
-        guard var content = firstCapture(#"LyricContent="([\s\S]*?)"\s*/>"#, in: xml) else { return [] }
-        content = content
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&amp;", with: "&")
-        let lineTag = #/^\[(\d+),(\d+)\]/#
-        let wordTag = #/\((\d+),(\d+)\)/#
-        var lines: [LyricLine] = []
-        var index = 0
-        for raw in content.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            guard let head = line.firstMatch(of: lineTag) else { continue }
-            let lineStart = (Double(head.output.1) ?? 0) / 1000
-            let body = line[head.range.upperBound...]
-            var words: [LyricWord] = []
-            var text = ""
-            var cursor = body.startIndex
-            for match in body.matches(of: wordTag) {
-                let piece = String(body[cursor..<match.range.lowerBound])
-                cursor = match.range.upperBound
-                guard !piece.isEmpty else { continue }
-                let start = (Double(match.output.1) ?? 0) / 1000
-                let duration = (Double(match.output.2) ?? 0) / 1000
-                words.append(LyricWord(text: piece, start: start, duration: duration))
-                text += piece
-            }
-            let trimmed = text.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, !words.isEmpty else { continue }
-            // 行时间与逐字时间同一基准：首字早于行头时以首字为准。
-            let lineTime = min(lineStart, words.map(\.start).min() ?? lineStart)
-            lines.append(LyricLine(id: index, time: lineTime, text: trimmed, words: words))
-            index += 1
-        }
-        // activeIndex 用二分查找，要求按时间升序且 id 与下标一致。
-        return lines.sorted { $0.time < $1.time }.enumerated().map { offset, line in
-            LyricLine(id: offset, time: line.time, text: line.text,
-                      translation: line.translation, romaji: line.romaji,
-                      furigana: line.furigana, words: line.words)
-        }
+              let plaintext = QQMusicLyricDecoder.decode(hex) else { return nil }
+        return LyricsSupplyAdapter.qrcResponse(plaintext)
     }
 
     private static func firstCapture(_ pattern: String, in text: String) -> String? {

@@ -1,3 +1,9 @@
+// Adapted from AuqarX/Coda, AGPL-3.0-or-later.
+// Source: Coda/Sources/Coda/Core/Models/LyricsParser.swift (HEAD 6bcc56c).
+// Echo adaptations: `includeVerbatim` line-only mode for translation
+// sourcing, LRC `[offset:]` shifting (the Coda kernel ignores the tag),
+// translation sanitizing carried over from Echo's previous parser, and
+// `hasVerbatimTimings` compatibility accessors for existing call sites.
 import Foundation
 
 /// One timed word (or short run) inside a verbatim (yrc) lyric line.
@@ -14,8 +20,8 @@ struct LyricLine: Identifiable, Hashable {
     let text: String
     var translation: String?
     var romaji: String?
-    /// Optional Japanese reading segments populated from the system tokenizer.
-    /// It stays nil for Latin, kana-only, and non-Japanese lines.
+    /// Base text split so each reading sits over the kanji it belongs to.
+    /// Nil when there is nothing to annotate.
     var furigana: [RubySegment]?
     /// Per-word timings for karaoke highlighting; nil when only line-level
     /// (lrc) timing is available.
@@ -23,8 +29,9 @@ struct LyricLine: Identifiable, Hashable {
 
     /// A provider can include a `words` array without actually providing a
     /// usable time axis (for example, one zero-duration item for the whole
-    /// line).  Treat that as ordinary LRC so AMLL never animates fabricated
-    /// karaoke timings.
+    /// line). Treat that as ordinary LRC so karaoke never animates
+    /// fabricated timings. Kept from Echo's previous parser: the supply
+    /// orchestration's verbatim-priority and anti-downgrade rules key off it.
     var hasVerbatimTimings: Bool {
         guard let words, !words.isEmpty else { return false }
         return words.contains { word in
@@ -38,403 +45,199 @@ struct ParsedLyrics: Hashable {
     var isInstrumental = false
     var contributor: String?
     var translationContributor: String?
+    var timeline: [TimedLyricLine]?
+
+    /// Kernel timeline for the synchronization engine. Invariant:
+    /// `lines[i].id == i` and `lines[i]` describes `synchronizedLines[i]`;
+    /// every builder in the supply adapter maintains it.
+    var synchronizedLines: [TimedLyricLine] {
+        timeline ?? lines.map { line in
+            TimedLyricLine(id: "coda:\(line.id)", time: line.time,
+                timingKind: line.words == nil ? .lineSynchronized : .precise,
+                text: line.text, syllables: (line.words ?? []).map {
+                    LyricSyllable(text: $0.text, startTime: $0.start, endTime: $0.end)
+                })
+        }
+    }
 
     var isEmpty: Bool { lines.isEmpty }
 
-    /// Whether the provider supplied a real word/run time axis (YRC/KRC/
-    /// LX verbatim).  A line-timed LRC must not be presented as word-timed
+    /// Whether the provider supplied a real word/run time axis (YRC/QRC/KRC/
+    /// LX verbatim). A line-timed LRC must not be presented as word-timed
     /// karaoke: inventing timings makes short songs drift noticeably.
     var hasVerbatimTimings: Bool {
-        lines.contains { $0.hasVerbatimTimings }
+        synchronizedLines.contains { $0.timingKind == .precise && !$0.syllables.isEmpty }
     }
 
-    /// Index of the active line for a playback position.
+    /// The playback timeline handles lyric lookup, including overlapping vocals.
     func activeIndex(at time: TimeInterval) -> Int? {
-        guard !lines.isEmpty else { return nil }
-        var low = 0, high = lines.count - 1, result: Int? = nil
-        while low <= high {
-            let mid = (low + high) / 2
-            if lines[mid].time <= time {
-                result = mid
-                low = mid + 1
-            } else {
-                high = mid - 1
-            }
-        }
-        return result
+        guard time.isFinite else { return nil }
+        let native = synchronizedLines
+        let position = LyricPlaybackTimeline.position(at: time, in: native)
+        return native.firstIndex { $0.id == position.highlightedLyricID }
     }
 }
 
+// The timed lyric parser handles parsing and annotation alignment.
+// This adapter only retains the API response and Japanese-reading models.
 enum LyricsParser {
-    static func alignVerbatim(_ candidate: ParsedLyrics, to reference: ParsedLyrics) -> ParsedLyrics? {
-        func key(_ text: String) -> String {
-            String(text.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
-        }
-        let referenceGroups = Dictionary(grouping: reference.lines, by: { key($0.text) })
-        let candidateGroups = Dictionary(grouping: candidate.lines, by: { key($0.text) })
-        let shifts = candidate.lines.compactMap { line -> TimeInterval? in
-            let text = key(line.text)
-            guard text.count >= 4, candidateGroups[text]?.count == 1,
-                  let matches = referenceGroups[text], matches.count == 1 else { return nil }
-            return matches[0].time - line.time
-        }.sorted()
-        guard shifts.count >= 3 else { return nil }
-        let shift = shifts[shifts.count / 2]
-        guard shifts.allSatisfy({ abs($0 - shift) <= 0.35 }) else { return nil }
-        var aligned = candidate
-        aligned.lines = candidate.lines.map { line in
-            var adjusted = line
-            adjusted = LyricLine(id: line.id, time: line.time + shift, text: line.text,
-                                 translation: line.translation, romaji: line.romaji,
-                                 furigana: line.furigana,
-                                 words: line.words?.map {
-                                     LyricWord(text: $0.text, start: $0.start + shift, duration: $0.duration)
-                                 })
-            return adjusted
-        }
-        return aligned
+    static func parseLRC(_ source: String) -> [(time: TimeInterval, text: String)] {
+        TimedLyricParser.parseLRC(shiftingLRCOffset(source)).map { ($0.time, $0.text) }
     }
 
-    /// Parses the common LX User API lyric payload without forcing it through
-    /// NetEase's response model.  LX sources may return translated or romaji
-    /// lines alongside the main LRC body.
-    static func parseLX(lyric: String, tlyric: String? = nil,
-                        rlyric: String? = nil, lxlyric: String? = nil,
-                        yrc: String? = nil) -> ParsedLyrics {
-        var result = ParsedLyrics()
-        let timedMain = parseLRC(lyric).filter { !$0.text.isEmpty }
-        let main = timedMain.isEmpty ? parsePlainText(lyric) : timedMain
-        var lines = main.enumerated().map { index, line in
-            LyricLine(id: index, time: line.time, text: line.text)
-        }
-
-        // Some LX sources expose NetEase-style verbatim lyrics in a separate
-        // `yrc` field. Prefer those exact word/run timings over line-level LRC.
-        let verbatimLines = [
-            parseYRC(yrc),
-            parseLXVerbatim(lxlyric),
-            parseLXVerbatim(yrc),
-            parseYRC(lxlyric),
-            parseLXVerbatim(lyric),
-            parseYRC(lyric),
-        ].first(where: { !$0.isEmpty }) ?? []
-        if !verbatimLines.isEmpty { lines = verbatimLines }
-
-        func merge(_ body: String?, into keyPath: WritableKeyPath<LyricLine, String?>) {
-            guard let body, !body.isEmpty else { return }
-            let secondary = parseLRC(body).filter { !$0.text.isEmpty }
-            for index in lines.indices {
-                guard let nearest = secondary.min(by: {
-                    abs($0.time - lines[index].time) < abs($1.time - lines[index].time)
-                }), abs(nearest.time - lines[index].time) < 0.3 else { continue }
-                lines[index][keyPath: keyPath] = nearest.text
-            }
-        }
-
-        merge(tlyric, into: \.translation)
-        // `lxlyric` is usually the source's word-timed main lyric, not a
-        // romanization payload. Treating it as romaji makes the translation
-        // row show a second, Japanese-looking copy of the original lyric.
-        merge(rlyric, into: \.romaji)
-        for index in lines.indices {
-            lines[index].translation = sanitizedSecondaryText(
-                lines[index].translation,
-                main: lines[index].text
-            )
-        }
-        lines = addFurigana(to: lines)
-        result.lines = lines
-        return result
-    }
-
-    /// LX source scripts are not completely consistent: most return LRC,
-    /// while some return escaped newlines or an un-timestamped lyric body.
-    /// Normalize those forms before parsing so the UI never silently receives
-    /// an empty `ParsedLyrics` just because the source omitted LRC timestamps.
-    /// NetEase prefixes verbatim lyrics with JSON credit lines such as
-    /// `{"t":0,"c":[{"tx":"作词: "},{"tx":"某人","li":"http://…","or":"orpheus://…"}]}`; show the
-    /// readable credit instead of the raw JSON (and its image / app links).
-    static func creditLine(_ line: String) -> (time: TimeInterval, text: String)? {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let pieces = object["c"] as? [[String: Any]] else { return nil }
-        let text = pieces.compactMap { $0["tx"] as? String }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-        let start = ((object["t"] as? NSNumber)?.doubleValue ?? 0) / 1000
-        return text.isEmpty ? nil : (start, text)
-    }
-
-    private static func parsePlainText(_ body: String) -> [(time: TimeInterval, text: String)] {
-        let normalized = normalize(body)
-        guard !normalized.isEmpty else { return [] }
-        return normalized.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .compactMap { line -> String? in
-                guard line.hasPrefix("{") else { return line }
-                return creditLine(line)?.text
-            }
-            .filter { line in
-                // Drop LRC metadata such as [ar:…] when a source has mixed
-                // metadata and plain text, but keep ordinary lyric text.
-                !(line.hasPrefix("[") && line.contains("]"))
-            }
-            .enumerated()
-            .map { index, text in (Double(index) * 0.01, text) }
-    }
-
-    private static func normalize(_ body: String) -> String {
-        body
-            .replacingOccurrences(of: "\\r\\n", with: "\n")
-            .replacingOccurrences(of: "\\n", with: "\n")
-            .replacingOccurrences(of: "\\r", with: "\n")
-            .replacingOccurrences(of: "\\uFEFF", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\u{FEFF}"))
-    }
-
-    /// Parses an LRC body into (time, text) pairs. Handles multiple timestamps
-    /// per line and both `.` / `:` millisecond separators.
-    static func parseLRC(_ lrc: String) -> [(time: TimeInterval, text: String)] {
-        var result: [(TimeInterval, String)] = []
-        var offset = 0.0
-        let timeTag = #/\[(\d+):(\d+)(?:[.:](\d+))?\]/#
-
-        for rawLine in normalize(lrc).components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty else { continue }
-            if line.lowercased().hasPrefix("[offset:"),
-               let end = line.firstIndex(of: "]"),
-               let milliseconds = Double(line[line.index(line.startIndex, offsetBy: 8)..<end]) {
-                offset = milliseconds / 1000
-                continue
-            }
-            let matches = line.matches(of: timeTag)
-            guard !matches.isEmpty else { continue }
-            guard let lastMatch = matches.last else { continue }
-            let content = String(line[lastMatch.range.upperBound...])
-                .trimmingCharacters(in: .whitespaces)
-            for match in matches {
-                let min = Double(match.output.1) ?? 0
-                let sec = Double(match.output.2) ?? 0
-                var frac = 0.0
-                if let msStr = match.output.3, let ms = Double(msStr) {
-                    frac = ms / pow(10, Double(msStr.count))
-                }
-                result.append((min * 60 + sec + frac, content))
-            }
-        }
-        // Offset is document-wide, even when the tag follows the timed lines.
-        return result.map { ($0.0 + offset, $0.1) }.sorted { $0.0 < $1.0 }
-    }
-
-    /// Parses NetEase verbatim `yrc` lyrics: each content line is
-    /// `[lineStartMs,lineDurMs](wStartMs,wDurMs,0)word(...)word…`. JSON metadata
-    /// (credits) lines at the top don't match the `[num,num]` head and are
-    /// skipped.
-    static func parseYRC(_ yrc: String?) -> [LyricLine] {
-        guard let yrc, !yrc.isEmpty else { return [] }
-        let lineTag = #/^\[(\d+),(\d+)\]/#
-        let wordTag = #/\((\d+),(\d+),\d+\)/#
-        var lines: [LyricLine] = []
-        var idx = 0
-        for raw in yrc.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("{"), let credit = creditLine(line) {
-                lines.append(LyricLine(id: idx, time: credit.time, text: credit.text))
-                idx += 1
-                continue
-            }
-            guard let head = line.firstMatch(of: lineTag) else { continue }
-            let lineStart = (Double(head.output.1) ?? 0) / 1000
-            let contentStart = head.range.upperBound
-            let content = line[contentStart...]
-            let matches = content.matches(of: wordTag)
-            var words: [LyricWord] = []
-            var text = ""
-            for (offset, w) in matches.enumerated() {
-                let start = (Double(w.output.1) ?? 0) / 1000
-                let duration = (Double(w.output.2) ?? 0) / 1000
-                let pieceStart = w.range.upperBound
-                let pieceEnd = offset + 1 < matches.count
-                    ? matches[offset + 1].range.lowerBound
-                    : content.endIndex
-                let piece = String(content[pieceStart..<pieceEnd])
-                words.append(LyricWord(text: piece, start: start, duration: duration))
-                text += piece
-            }
-            let trimmed = text.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, !words.isEmpty else { continue }
-            // 行时间与逐字时间同一基准：首字早于行头时以首字为准，
-            // 否则当前行点亮晚于首字起唱，高亮看起来慢半拍。
-            let lineTime = min(lineStart, words.map(\.start).min() ?? lineStart)
-            lines.append(LyricLine(id: idx, time: lineTime, text: trimmed, words: words))
-            idx += 1
-        }
-        return sortedWithSequentialIDs(lines)
-    }
-
-    /// `activeIndex` 用二分查找，要求按时间升序；视图用 `id` 滚动并与
-    /// activeIndex 比较，要求 id 与下标一致。逐字载荷不保证有序
-    /// （署名行、乱序行），统一在此收口。
-    private static func sortedWithSequentialIDs(_ lines: [LyricLine]) -> [LyricLine] {
-        lines.sorted { $0.time < $1.time }.enumerated().map { index, line in
-            LyricLine(id: index, time: line.time, text: line.text,
-                      translation: line.translation, romaji: line.romaji,
-                      furigana: line.furigana, words: line.words)
+    static func parseYRC(_ source: String) -> [LyricLine] {
+        TimedLyricParser.parseYRC(source).enumerated().map { index, line in
+            adapt(line, id: index, wordTiming: true)
         }
     }
 
-    /// Parses LX Music's native `lxlyric` format:
-    /// `[00:00.000]<0,36>?<36,36>?<50,60>??`.
-    /// Word offsets are relative to the line start, unlike NetEase YRC's
-    /// absolute word timestamps.
-    static func parseLXVerbatim(_ body: String?) -> [LyricLine] {
-        guard let body, !body.isEmpty else { return [] }
-        let lineTag = #/^\[(\d+):(\d+)(?:[.:](\d+))?\]/#
-        let wordTag = #/<(\d+),(\d+)>/#
-        var lines: [LyricLine] = []
-        var idx = 0
-        let documentOffset = normalize(body).components(separatedBy: .newlines).compactMap { raw -> Double? in
+    private static func adapt(_ line: TimedLyricLine, id: Int, wordTiming: Bool) -> LyricLine {
+        LyricLine(id: id, time: line.time, text: line.text,
+            translation: line.translation, romaji: line.romanization,
+            words: wordTiming && !line.syllables.isEmpty ? line.syllables.map {
+                LyricWord(text: $0.text, start: $0.startTime, duration: $0.endTime - $0.startTime)
+            } : nil)
+    }
+
+    /// Applies an LRC `[offset:]` tag (milliseconds, document-wide, last tag
+    /// wins) by rewriting every timestamp, then drops the tag. The Coda
+    /// kernel intentionally ignores the tag; Echo's LX/Kuwo payloads use it.
+    static func shiftingLRCOffset(_ source: String) -> String {
+        var offset: TimeInterval = 0
+        var found = false
+        for raw in source.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces).lowercased()
-            guard line.hasPrefix("[offset:"), let end = line.firstIndex(of: "]") else { return nil }
-            return Double(line[line.index(line.startIndex, offsetBy: 8)..<end]).map { $0 / 1000 }
-        }.last ?? 0
-
-        for raw in normalize(body).components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            guard let head = line.firstMatch(of: lineTag) else { continue }
-            let minutes = Double(head.output.1) ?? 0
-            let seconds = Double(head.output.2) ?? 0
-            let fraction = head.output.3.map { value in
-                (Double(value) ?? 0) / pow(10, Double(value.count))
-            } ?? 0
-            let lineStart = minutes * 60 + seconds + fraction + documentOffset
-            let content = line[head.range.upperBound...]
-            let matches = content.matches(of: wordTag)
-            guard !matches.isEmpty else { continue }
-
-            var words: [LyricWord] = []
-            var text = ""
-            for (offset, match) in matches.enumerated() {
-                let start = lineStart + (Double(match.output.1) ?? 0) / 1000
-                let duration = (Double(match.output.2) ?? 0) / 1000
-                let pieceStart = match.range.upperBound
-                let pieceEnd = offset + 1 < matches.count
-                    ? matches[offset + 1].range.lowerBound
-                    : content.endIndex
-                let piece = String(content[pieceStart..<pieceEnd])
-                words.append(LyricWord(text: piece, start: start, duration: duration))
-                text += piece
-            }
-
-            let trimmed = text.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, !words.isEmpty else { continue }
-            let lineTime = min(lineStart, words.map(\.start).min() ?? lineStart)
-            lines.append(LyricLine(id: idx, time: lineTime, text: trimmed, words: words))
-            idx += 1
+            guard line.hasPrefix("[offset:"), let end = line.firstIndex(of: "]"),
+                  let milliseconds = Double(line[line.index(line.startIndex, offsetBy: 8)..<end])
+            else { continue }
+            offset = milliseconds / 1000
+            found = true
         }
-        return sortedWithSequentialIDs(lines)
+        guard found else { return source }
+        let timestamp = #/\[(\d+):(\d+)(?:[.:](\d+))?\]/#
+        return source.components(separatedBy: .newlines).compactMap { raw -> String? in
+            let trimmed = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            if trimmed.hasPrefix("[offset:") { return nil }
+            var line = raw
+            // Rewrite from the last match backwards so ranges stay valid.
+            for match in line.matches(of: timestamp).reversed() {
+                let minutes = Double(match.output.1) ?? 0
+                let seconds = Double(match.output.2) ?? 0
+                var fraction = 0.0
+                if let digits = match.output.3, let value = Double(digits) {
+                    fraction = value / pow(10, Double(digits.count))
+                }
+                let shifted = max(minutes * 60 + seconds + fraction + offset, 0)
+                let milliseconds = Int((shifted * 1000).rounded())
+                let replacement = String(format: "[%02d:%02d.%03d]",
+                                         milliseconds / 60000,
+                                         milliseconds / 1000 % 60,
+                                         milliseconds % 1000)
+                line.replaceSubrange(match.range, with: replacement)
+            }
+            return line
+        }.joined(separator: "\n")
     }
 
-    static func parse(_ response: LyricResponse, includeVerbatim: Bool = true) -> ParsedLyrics {
-        var out = ParsedLyrics()
-        out.contributor = response.lyricUser?.nickname
-        out.translationContributor = response.transUser?.nickname
-
-        let lrcRaw = response.lrc?.lyric
-        let yrcRaw = response.yrc?.lyric
-        guard [lrcRaw, yrcRaw]
-            .compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) })
-            .contains(where: { !$0.isEmpty }) else { return out }
-        var main = lrcRaw.map(parseLRC) ?? []
-
-        // Instrumental marker handling (mirrors YesPlayMusic).
-        let instrumentalMarker = "纯音乐，请欣赏"
-        if main.count <= 10, main.contains(where: { $0.text.contains(instrumentalMarker) }) {
-            out.isInstrumental = true
-            main.removeAll { line in
-                line.text.contains(instrumentalMarker)
-                    || line.text.range(of: #"^作(词|曲)\s*[:：]"#, options: .regularExpression) != nil
-            }
-            if main.isEmpty {
-                return out
-            }
-        }
-        main.removeAll { $0.text.range(of: #"^作(词|曲)\s*[:：]\s*无$"#, options: .regularExpression) != nil }
-
-        var lines = main.enumerated().map { idx, pair in
-            LyricLine(id: idx, time: pair.time, text: pair.text)
-        }
-        // Prefer verbatim (word-by-word) lines when the song has them.
-        if includeVerbatim, let yrcRaw, !yrcRaw.isEmpty {
-            let yrcLines = parseYRC(yrcRaw)
-            if !yrcLines.isEmpty { lines = yrcLines }
-        }
-
-        func merge(_ body: String?, into keyPath: WritableKeyPath<LyricLine, String?>) {
-            guard let body, !body.isEmpty else { return }
-            let secondary = parseLRC(body).filter { !$0.text.isEmpty }
-            guard !secondary.isEmpty else { return }
-            for i in lines.indices {
-                // Nearest secondary line within 0.3s: verbatim (yrc) line times
-                // can differ from the lrc-based translation/romaji by a few ms.
-                var best: (delta: TimeInterval, text: String)?
-                for (time, text) in secondary {
-                    let delta = abs(time - lines[i].time)
-                    if best == nil || delta < best!.delta { best = (delta, text) }
-                }
-                if let best, best.delta < 0.3 {
-                    lines[i][keyPath: keyPath] = best.text
-                }
-            }
-        }
-
-        // Some responses include a partial ytlrc body and a complete tlyric
-        // body. Merge both instead of letting the first non-nil field hide
-        // translations that exist in the second one.
-        merge(response.ytlrc?.lyric, into: \.translation)
-        merge(response.tlyric?.lyric, into: \.translation)
-        merge(response.yromalrc?.lyric ?? response.romalrc?.lyric, into: \.romaji)
-
-        // Romaji is only meaningful for Japanese lyrics: fill the gaps Netease
-        // left, and drop stray annotations on everything else.
-        if RomajiTranscriber.isJapanese(lines.map(\.text)) {
-            for i in lines.indices where lines[i].romaji == nil {
-                lines[i].romaji = RomajiTranscriber.transcribe(lines[i].text)
-            }
-        } else {
-            for i in lines.indices {
-                lines[i].romaji = nil
-            }
-        }
-
-        for index in lines.indices {
-            lines[index].translation = sanitizedSecondaryText(
-                lines[index].translation,
-                main: lines[index].text
-            )
-        }
-
-        out.lines = lines
-        out.lines = addFurigana(to: out.lines)
-        return out
+    /// Credit and notice lines ("作词：X", "Producer: Y", "Lyrics by Z",
+    /// copyright notices) are not sung, so only the lyric body is shown.
+    /// A colon line counts only when its label names a credit role: duet
+    /// labels such as "男：" or "合：" are sung parts and stay.
+    static func isCredit(_ text: String) -> Bool {
+        let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if creditNotices.contains(where: line.contains) { return true }
+        if line.range(of: #"^(lyrics?|music|words|composed|written|arranged|produced|mixed|mastered|recorded)\s+by\s+\S"#,
+                      options: [.regularExpression, .caseInsensitive]) != nil { return true }
+        guard let colon = line.firstIndex(where: { $0 == ":" || $0 == "：" }) else { return false }
+        let body = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        return !body.isEmpty && isCreditRole(String(line[..<colon]))
     }
 
-    private static func addFurigana(to input: [LyricLine]) -> [LyricLine] {
-        guard !input.isEmpty else { return input }
-        var lines = input
-        for index in lines.indices where lines[index].furigana == nil {
-            lines[index].furigana = Furigana.segments(for: lines[index].text)
+    /// Also consulted by the duet parser, so a credit label is never mistaken
+    /// for a singer and stripped off, which would leave the bare name behind.
+    static func isCreditRole(_ label: String) -> Bool {
+        let head = label.lowercased().filter { !$0.isWhitespace }
+        guard !head.isEmpty, head.count <= 24 else { return false }
+        return exactCreditRoles.contains(head) || creditRoles.contains { head.contains($0) }
+    }
+
+    private static let creditNotices = ["未经许可", "未经授权", "未经著作权人", "著作权", "版权所有"]
+    private static let exactCreditRoles: Set<String> = ["词", "曲", "鼓", "op", "sp"]
+    private static let creditRoles = [
+        "作词", "作曲", "填词", "词曲", "编曲", "编配", "编写", "制作", "监制", "出品", "混音", "缩混",
+        "母带", "录音", "吉他", "贝斯", "键盘", "弦乐", "钢琴", "演奏", "发行", "宣传", "策划", "统筹",
+        "经纪", "文案", "助理", "厂牌", "设计", "版权", "企划", "出版", "工程", "演唱", "歌手", "原唱",
+        "配唱", "作者", "lyric", "compos", "writer", "arrang", "produc", "mix", "master", "record",
+        "engineer", "publish", "label", "guitar", "bass", "drum", "keyboard", "piano", "string", "vocal", "artist",
+    ]
+
+    /// QQ Music and Kugou open with a "歌名 - 歌手" line. Only an opening line
+    /// made of the track's own title and primary artist, joined by a dash,
+    /// counts, so a sung line that merely mentions the title stays.
+    static func isTitleHeader(_ text: String, track: Track) -> Bool {
+        guard text.contains(where: { "-—–－".contains($0) }) else { return false }
+        let key = LyricsMatching.normalized(text)
+        let title = LyricsMatching.normalized(track.name)
+        let artists = track.artists.map { LyricsMatching.normalized($0.name) }.filter { !$0.isEmpty }
+        guard !title.isEmpty, let primary = artists.first,
+              key.count <= title.count + artists.reduce(0, { $0 + $1.count }) + 12 else { return false }
+        return (key.hasPrefix(title) && key.dropFirst(title.count).contains(primary))
+            || (key.hasPrefix(primary) && key.hasSuffix(title))
+    }
+
+    /// Indices of credit lines. Besides lines `isCredit` recognises, a credit
+    /// block also carries roles no keyword list can cover ("音乐总监：X",
+    /// "爱尔兰风笛 : Y"). Providers write such a block as "label：name" lines a
+    /// few seconds apart (Netease 1 s; QQ Music under 3 s, even in QRC), so
+    /// every colon line chained to a recognised credit within that gap goes.
+    /// Sung lines sit further apart, and duet labels (男, 女, 合…) stay.
+    static func creditIndices(_ lines: [(time: TimeInterval, text: String)]) -> Set<Int> {
+        let maximumGap: TimeInterval = 5
+        func isLabelled(_ text: String) -> Bool {
+            guard let colon = text.firstIndex(where: { $0 == ":" || $0 == "：" }) else { return false }
+            let label = text[..<colon].trimmingCharacters(in: .whitespaces)
+            let body = text[text.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard !body.isEmpty, (2...24).contains(label.count) || isCreditRole(label) else { return false }
+            return !["男", "女", "合", "众", "男声", "女声", "合唱", "全体"].contains(label)
         }
-        return lines
+        var drop = Set(lines.indices.filter { isCredit(lines[$0].text) })
+        for seed in drop.sorted() {
+            for step in [-1, 1] {
+                var previous = seed, next = seed + step
+                while lines.indices.contains(next), abs(lines[next].time - lines[previous].time) <= maximumGap,
+                      drop.contains(next) || isLabelled(lines[next].text) {
+                    drop.insert(next)
+                    previous = next
+                    next += step
+                }
+            }
+        }
+        return drop
+    }
+
+    /// Credits leave the raw LRC before the duet parser runs; otherwise it
+    /// reads an unknown role as a singer and leaves the bare name behind.
+    static func removingCredits(fromLRC source: String) -> String {
+        let lines = source.components(separatedBy: .newlines)
+        let timed = lines.indices.compactMap { index -> (index: Int, time: TimeInterval, text: String)? in
+            let line = lines[index]
+            guard let stamp = line.range(of: #"^\s*\[\d+:\d+(\.\d+)?\]"#, options: .regularExpression) else { return nil }
+            let parts = line[stamp].trimmingCharacters(in: CharacterSet(charactersIn: " []")).split(separator: ":")
+            let text = line.replacingOccurrences(of: #"^(\s*\[[^\]]*\])+"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+            guard parts.count == 2, let minutes = Double(parts[0]), let seconds = Double(parts[1]), !text.isEmpty else { return nil }
+            return (index, minutes * 60 + seconds, text)
+        }
+        let drop = Set(creditIndices(timed.map { ($0.time, $0.text) }).map { timed[$0].index })
+        return lines.indices.filter { !drop.contains($0) }.map { lines[$0] }.joined(separator: "\n")
     }
 
     /// A few providers put the original lyric (or an annotation body) in
     /// `tlyric`. Do not render it as a translation. Japanese kana is also not
     /// a translation for a non-Japanese main line; it is normally an accidental
-    /// romaji/furigana payload from an inconsistent endpoint.
-    private static func sanitizedSecondaryText(_ value: String?, main: String) -> String? {
+    /// romaji/furigana payload from an inconsistent endpoint. Carried over
+    /// from Echo's previous parser; Coda's kernel alignment does not guard it.
+    static func sanitizedSecondaryText(_ value: String?, main: String) -> String? {
         guard let value else { return nil }
         let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -459,4 +262,53 @@ enum LyricsParser {
         }
     }
 
+    static func parse(_ response: LyricResponse, track: Track? = nil,
+                      includeVerbatim: Bool = true) -> ParsedLyrics {
+        let lrc = removingCredits(fromLRC: shiftingLRCOffset(response.lrc?.lyric ?? ""))
+        // Netease writes only credit lines as JSON inside YRC.
+        let yrc = includeVerbatim
+            ? (response.yrc?.lyric ?? "").components(separatedBy: .newlines)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }.joined(separator: "\n")
+            : ""
+        var native = TimedLyricParser.parse(
+            yrc: yrc, lrc: lrc,
+            translatedYRC: includeVerbatim ? (response.ytlrc?.lyric ?? "") : "",
+            translatedLRC: shiftingLRCOffset(response.tlyric?.lyric ?? ""),
+            romanizedYRC: includeVerbatim ? (response.yromalrc?.lyric ?? "") : "",
+            romanizedLRC: shiftingLRCOffset(response.romalrc?.lyric ?? ""))
+        var result = ParsedLyrics()
+        result.isInstrumental = response.pureMusic == true
+        result.contributor = response.lyricUser?.nickname
+        result.translationContributor = response.transUser?.nickname
+        // Preserve the provider's instrumental designation, which is outside
+        // synchronization and is used by track matching and the empty state.
+        let markers = ["纯音乐，请欣赏", "没有填词的纯音乐"]
+        if native.count <= 10, native.contains(where: { line in markers.contains(where: line.text.contains) }) {
+            result.isInstrumental = true
+            native.removeAll { line in markers.contains(where: line.text.contains)
+                || line.text.range(of: #"^作(词|曲)\s*[:：]"#, options: .regularExpression) != nil }
+        }
+        let credits = creditIndices(native.map { ($0.time, $0.text) })
+        native = native.indices.filter { !credits.contains($0) }.map { native[$0] }
+        if let track, let first = native.first, isTitleHeader(first.text, track: track) {
+            native.removeFirst()
+        }
+        native = native.map { line in
+            let cleaned = sanitizedSecondaryText(line.translation, main: line.text)
+            return cleaned == line.translation ? line : line.attachingTranslation(cleaned)
+        }
+        result.timeline = native
+        result.lines = native.enumerated().map { adapt($0.element, id: $0.offset, wordTiming: true) }
+        if RomajiTranscriber.isJapanese(result.lines.map(\.text)) {
+            for index in result.lines.indices {
+                if result.lines[index].romaji == nil {
+                    result.lines[index].romaji = RomajiTranscriber.transcribe(result.lines[index].text)
+                }
+                result.lines[index].furigana = Furigana.segments(for: result.lines[index].text)
+            }
+        } else {
+            for index in result.lines.indices { result.lines[index].romaji = nil }
+        }
+        return result
+    }
 }

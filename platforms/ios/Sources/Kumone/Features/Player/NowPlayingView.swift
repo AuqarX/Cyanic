@@ -6,22 +6,6 @@ import UIKit
 
 /// Immersive full-window now-playing page: artwork-tinted gradient backdrop,
 /// large artwork on the left, big synced lyrics on the right.
-private struct ShelfLyricsEdgeBlur: ViewModifier {
-    let viewportHeight: CGFloat
-    @State private var frame: CGRect = .zero
-
-    func body(content: Content) -> some View {
-        let edge = min(frame.midY, viewportHeight - frame.midY)
-        content
-            .blur(radius: min(1, max(0, 1 - edge / 72)) * 3)
-            .background(GeometryReader { proxy in
-                let current = proxy.frame(in: .named("shelfSideLyrics"))
-                Color.clear
-                    .onAppear { frame = current }
-                    .onChange(of: current) { frame = $0 }
-            })
-    }
-}
 
 struct NowPlayingView: View {
     /// iPad 双栏布局把播放页嵌进右栏常驻显示：只铺底色和唱片架，
@@ -65,9 +49,6 @@ struct NowPlayingView: View {
     @State private var artworkImage: PlatformImage?
     @State private var artworkPlaybackKey: String?
     @State private var colors: ArtworkColors = .fallback
-    @State private var activeIndex: Int?
-    @State private var isUserScrolling = false
-    @State private var resumeTask: Task<Void, Never>?
     @State private var showLyricsOnMobile = false
     @State private var activeSheet: ActiveSheet?
     @State private var airPlayRequest = 0
@@ -79,7 +60,7 @@ struct NowPlayingView: View {
     /// 唱片架当前聚焦（滑动选中）的曲目下标：只换标题/歌词，不播放。
     @State private var shelfFocus: Int?
     /// 聚焦到非当前播放曲目时，单独取一份歌词做预览。
-    @State private var shelfFocusLyrics: [Int: [String]] = [:]
+    @State private var shelfFocusLyrics: [Int: ParsedLyrics] = [:]
     @State private var shelfFocusLoading: Set<Int> = []
     #endif
 
@@ -266,7 +247,7 @@ struct NowPlayingView: View {
             case .lyricPoster:
                 #if os(iOS)
                 if let track = player.currentTrack {
-                    LyricPosterSheet(track: track, lyrics: player.lyrics?.lines ?? [], currentTime: player.progress)
+                    LyricPosterSheet(track: track, lyrics: player.lyrics?.lines ?? [], currentTime: player.lyricsCursor.playbackTime)
                 } else {
                     EmptyView()
                 }
@@ -315,18 +296,6 @@ struct NowPlayingView: View {
     }
 
 
-    /// Jump straight to the line the song is on. Used when the view appears,
-    /// where waiting for the next line change would leave the lyrics parked at
-    /// the top. Scrolling is deferred a turn: the list has not laid out yet
-    /// while `onAppear` runs, and `scrollTo` on an unlaid list does nothing.
-    private func adoptCursor(proxy: ScrollViewProxy) {
-        let index = lyricsCursor.activeIndex
-        activeIndex = index
-        guard let index else { return }
-        DispatchQueue.main.async {
-            proxy.scrollTo(index, anchor: UnitPoint(x: 0.5, y: 0.36))
-        }
-    }
 
     // MARK: - Backdrop
 
@@ -934,82 +903,55 @@ struct NowPlayingView: View {
 
     private var shelfSideLyrics: some View {
         let isCurrent = shelfFocusTrack?.id == player.currentTrack?.id
-        let lyricLines = isCurrent ? (player.lyrics?.lines ?? []) : []
-        let lines = isCurrent ? lyricLines.map(\.text)
-            : (shelfFocusTrack.flatMap { shelfFocusLyrics[$0.id] } ?? [])
-        let active = isCurrent ? (lyricsCursor.activeIndex ?? 0) : 0
-        let activeSize = playerLayout.lyricsCurrentLineFontSize
-        let inactiveSize = playerLayout.lyricsInactiveLineFontSize
-        let activeColor = settings.lyricsCurrentColor
-        let inactiveColor = settings.lyricsInactiveColor
-        return GeometryReader { geo in
-            ScrollViewReader { scroll in
+        return Group {
+            if isCurrent, let lyrics = player.lyrics, !lyrics.isEmpty {
+                AppleMusicLyricsColumn(lyrics: lyrics)
+                    .environment(\.nowPlayingLyricsPresented, player.showNowPlaying)
+            } else if let track = shelfFocusTrack, let parsed = shelfFocusLyrics[track.id] {
+                // Static preview of a non-playing track: same row rendering,
+                // no cursor, no seek.
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
-                        if lines.isEmpty {
-                            Text(shelfFocusTrack.flatMap { shelfFocusLyrics[$0.id] } == nil && !isCurrent
-                                 ? "歌词加载中" : "暂无歌词")
-                                .foregroundStyle(inactiveColor)
+                        if parsed.isEmpty {
+                            Text("暂无歌词")
+                                .foregroundStyle(settings.lyricsInactiveColor)
                         } else {
-                            ForEach(lines.indices, id: \.self) { index in
-                                Group {
-                                    // 全屏侧栏也要逐字歌词：与播放页共用 KaraokeLyricLine。
-                                    if isCurrent, lyricLines.indices.contains(index) {
-                                        let line = lyricLines[index]
-                                        KaraokeLyricLine(
-                                            line: line,
-                                            words: settings.verbatimLyrics && line.hasVerbatimTimings
-                                                ? (line.words ?? []) : [],
-                                            size: index == active ? activeSize : inactiveSize,
-                                            weight: index == active ? .semibold : .regular,
-                                            color: index == active ? activeColor : inactiveColor,
-                                            alignment: .left,
-                                            playing: index == active && player.isPlaying && !player.isBuffering && settings.verbatimLyrics
-                                        )
-                                    } else {
-                                        Text(lines[index])
-                                            .font(.system(size: index == active ? activeSize : inactiveSize,
-                                                          weight: index == active ? .semibold : .regular))
-                                            .foregroundStyle(index == active ? activeColor : inactiveColor)
-                                    }
+                            ForEach(Array(parsed.lines.enumerated()), id: \.offset) { index, line in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    LyricText(line: line,
+                                              size: index == 0 ? playerLayout.lyricsCurrentLineFontSize : playerLayout.lyricsInactiveLineFontSize,
+                                              weight: index == 0 ? .semibold : .regular,
+                                              color: index == 0 ? settings.lyricsCurrentColor : settings.lyricsInactiveColor)
+                                    LyricSupplementalText(line: line, isActive: index == 0)
                                 }
-                                .opacity(index == active ? 1 : 0.55)
+                                .opacity(index == 0 ? 1 : 0.55)
                                 .lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
-                                .modifier(ShelfLyricsEdgeBlur(viewportHeight: geo.size.height))
-                                .id(index)
                             }
                         }
                     }
                     .padding(.horizontal, 36)
-                    .padding(.top, geo.size.height * 0.36)
-                    .padding(.bottom, geo.size.height * 0.58)
+                    .padding(.vertical, 24)
                 }
-                .coordinateSpace(name: "shelfSideLyrics")
-                .mask {
-                    LinearGradient(stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.12),
-                        .init(color: .black, location: 0.88),
-                        .init(color: .clear, location: 1)
-                    ], startPoint: .top, endPoint: .bottom)
-                }
-                .onChange(of: active) { index in
-                    withAnimation(.timingCurve(0.22, 0.8, 0.3, 1, duration: 0.34)) {
-                        scroll.scrollTo(index, anchor: UnitPoint(x: 0.5, y: 0.42))
-                    }
-                }
-                .onChange(of: lines) { _ in
-                    scroll.scrollTo(active, anchor: UnitPoint(x: 0.5, y: 0.42))
-                }
-                .onAppear { scroll.scrollTo(active, anchor: UnitPoint(x: 0.5, y: 0.42)) }
+            } else {
+                Text("歌词加载中")
+                    .foregroundStyle(settings.lyricsInactiveColor)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background {
-                // 右侧歌词单独压一层柔和暗色，避免浅色播放器底色上黑字糊成一片。
-                LinearGradient(colors: [.clear, .black.opacity(colorScheme == .light ? 0.24 : 0.14), .clear],
-                               startPoint: .top, endPoint: .bottom)
-            }
+        }
+        .mask {
+            LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black, location: 0.12),
+                .init(color: .black, location: 0.88),
+                .init(color: .clear, location: 1)
+            ], startPoint: .top, endPoint: .bottom)
+        }
+        .background {
+            // 右侧歌词单独压一层柔和暗色，避免浅色播放器底色上黑字糊成一片。
+            LinearGradient(colors: [.clear, .black.opacity(colorScheme == .light ? 0.24 : 0.14), .clear],
+                           startPoint: .top, endPoint: .bottom)
         }
     }
 
@@ -1122,22 +1064,20 @@ struct NowPlayingView: View {
                                           lxlyric: native.lxlyric)
         }
         guard !Task.isCancelled, let parsed else { return }
-        shelfFocusLyrics[track.id] = parsed.lines
-            .map { $0.text.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        // Keep the parsed model: the shelf renders it with the same row
+        // views as the playing column (static mode), translations included.
+        shelfFocusLyrics[track.id] = parsed
     }
 
     /// 唱片架下方的歌词预览：上一句 / 当前句 / 下一句，跟随聚焦的唱片。
     private func shelfLyricsPreview(landscape: Bool) -> some View {
         let focusTrack = shelfFocusTrack
         let isCurrent = focusTrack?.id == player.currentTrack?.id
-        let lines: [String] = {
-            if isCurrent { return (player.lyrics?.lines ?? []).map(\.text) }
-            guard let focusTrack else { return [] }
-            return shelfFocusLyrics[focusTrack.id] ?? []
-        }()
+        let parsed: ParsedLyrics? = isCurrent ? player.lyrics
+            : focusTrack.flatMap { shelfFocusLyrics[$0.id] }
+        let lines = parsed?.lines ?? []
         let active = isCurrent ? (lyricsCursor.activeIndex ?? 0) : 0
-        let loading = !isCurrent && (focusTrack.map { shelfFocusLyrics[$0.id] == nil } ?? false)
+        let loading = !isCurrent && parsed == nil
         let bigSize: CGFloat = shelfIsPad ? 20 : (landscape ? 15 : 16)
         let activeScale = playerLayout.lyricsCurrentLineFontSize / 30
         let inactiveScale = playerLayout.lyricsInactiveLineFontSize / 30
@@ -1145,21 +1085,26 @@ struct NowPlayingView: View {
         return VStack(spacing: shelfIsPad ? 4 : (landscape ? 2.5 : 3)) {
             ForEach(-1...1, id: \.self) { offset in
                 let index = active + offset
-                let text = lines.isEmpty
-                    ? (offset == 0 ? (loading ? "歌词加载中" : "暂无歌词") : " ")
-                    : (lines.indices.contains(index) ? lines[index] : " ")
                 let scale = offset == 0 ? activeScale : inactiveScale
                 let lineColor = offset == 0 ? settings.lyricsCurrentColor : settings.lyricsInactiveColor
                 Group {
-                    if isCurrent, let lyricLines = player.lyrics?.lines, lyricLines.indices.contains(index) {
-                        let line = lyricLines[index]
-                        KaraokeLyricLine(line: line,
-                            words: settings.verbatimLyrics && line.hasVerbatimTimings ? (line.words ?? []) : [],
-                            size: bigSize * scale,
-                            weight: .semibold, color: lineColor, alignment: .center,
-                            playing: offset == 0 && player.isPlaying && !player.isBuffering && settings.verbatimLyrics)
+                    if lines.indices.contains(index) {
+                        let line = lines[index]
+                        if isCurrent {
+                            LyricMainText(line: line, isActive: offset == 0,
+                                          size: bigSize * scale, weight: .semibold,
+                                          verbatim: settings.verbatimLyrics,
+                                          inactiveOpacity: 0.58, color: lineColor,
+                                          alignment: .center)
+                        } else {
+                            // Static preview row: no cursor, no wipe.
+                            LyricText(line: line, size: bigSize * scale,
+                                      weight: .semibold, color: lineColor,
+                                      alignment: .center)
+                        }
                     } else {
-                        Text(text).font(.system(size: bigSize * scale))
+                        Text(lines.isEmpty && offset == 0 ? (loading ? "歌词加载中" : "暂无歌词") : " ")
+                            .font(.system(size: bigSize * scale))
                             .foregroundStyle(lineColor)
                     }
                 }
@@ -1918,84 +1863,15 @@ struct NowPlayingView: View {
     @ViewBuilder
     private var lyricsColumn: some View {
         if let lyrics = player.lyrics, !lyrics.isEmpty {
-            ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: CodaLyricsLayout.spacing) {
-                        Color.clear.frame(height: 200)
-                        ForEach(lyrics.lines) { line in
-                            bigLyricLine(line, isActive: line.id == activeIndex)
-                                .id(line.id)
-                                .codaLyricRow(line.id, active: activeIndex, browsing: isUserScrolling)
-                        }
-                        Color.clear.frame(height: 240)
-                    }
-                    .codaLyricsContent()
-                    .padding(.horizontal, 24)
+            // Coda's Apple Music column owns scrolling, focus cascade,
+            // browsing suppression and tap-to-seek (via seek(toLyricLine:)).
+            AppleMusicLyricsColumn(lyrics: lyrics)
+                .environment(\.nowPlayingLyricsPresented, player.showNowPlaying)
+            .onLongPressGesture(minimumDuration: 0.45) {
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                    settings.lyricsDisplayStyle.toggle()
                 }
-                .codaLyricsColumn(active: activeIndex)
-                .mask(
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0),
-                            .init(color: .black, location: 0.12),
-                            .init(color: .black, location: 0.85),
-                            .init(color: .clear, location: 1),
-                        ],
-                        startPoint: .top, endPoint: .bottom
-                    )
-                )
-                .onChange(of: lyricsCursor.activeIndex) { index in
-                    guard index != activeIndex else { return }
-                    activeIndex = index
-                    guard !isUserScrolling, let index else { return }
-                    withAnimation(CodaLyricsTiming.animation(to: activeIndex)) {
-                        proxy.scrollTo(index, anchor: UnitPoint(x: 0.5, y: 0.36))
-                    }
-                }
-                .onChange(of: lyricsCursor.syncRevision) { _ in
-                    // 显式 seek（拖进度条松手、点歌词行、远程命令）后必须
-                    // 立即滚回当前行：浏览歌词的抑制状态不能把 seek 后的
-                    // 滚动吞掉，否则高亮行停在屏幕外，看起来像不同步。
-                    let wasBrowsing = isUserScrolling
-                    isUserScrolling = false
-                    resumeTask?.cancel()
-                    let index = lyricsCursor.activeIndex
-                    let target = index ?? lyrics.lines.first?.id
-                    guard let target, wasBrowsing || target != activeIndex else {
-                        activeIndex = index
-                        return
-                    }
-                    activeIndex = index
-                    withAnimation(CodaLyricsTiming.animation(to: index)) {
-                        proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: 0.36))
-                    }
-                }
-                .onAppear {
-                    // The cursor only fires on a line change, which can be many
-                    // seconds away — on re-entering the page, adopt where the
-                    // song already is instead of waiting for the next line.
-                    adoptCursor(proxy: proxy)
-                }
-                .onChange(of: player.currentTrack?.id) { _ in
-                    activeIndex = nil
-                }
-                .simultaneousGesture(
-                    DragGesture().onChanged { _ in
-                        isUserScrolling = true
-                        resumeTask?.cancel()
-                        resumeTask = Task {
-                            try? await Task.sleep(for: .seconds(3))
-                            guard !Task.isCancelled else { return }
-                            isUserScrolling = false
-                        }
-                    }
-                )
-                .onLongPressGesture(minimumDuration: 0.45) {
-                    withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                        settings.lyricsDisplayStyle.toggle()
-                    }
-                    ToastCenter.shared.show(settings.lyricsDisplayStyle.displayName)
-                }
+                ToastCenter.shared.show(settings.lyricsDisplayStyle.displayName)
             }
         } else if player.lyrics != nil, player.lyrics?.isInstrumental != true {
             VStack(spacing: 10) {
@@ -2025,26 +1901,6 @@ struct NowPlayingView: View {
         }
     }
 
-    private func bigLyricLine(_ line: LyricLine, isActive: Bool) -> some View {
-        Button {
-            player.seek(to: line.time)
-        } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                LyricMainText(
-                    line: line, isActive: isActive,
-                    font: .system(size: 30, weight: .bold),
-                    verbatim: settings.verbatimLyrics
-                )
-                LyricSupplementalText(line: line, isActive: isActive)
-            }
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .scaleEffect(1, anchor: .leading)
-        }
-        .buttonStyle(.plain)
-        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: isActive)
-    }
 }
 
 #if os(iOS)
@@ -2058,51 +1914,6 @@ private extension View {
     }
 }
 #endif
-
-/// The main lyric line. Renders karaoke-style word/run highlighting from
-/// verbatim (`yrc`/`lxlyric`) timings, driven live by the player, when the line
-/// is active and real verbatim data exists; otherwise a plain line.
-struct LyricMainText: View {
-    let line: LyricLine
-    let isActive: Bool
-    let font: Font
-    let verbatim: Bool
-    var inactiveOpacity: Double = 1
-    var color: Color = .white
-    var rubySize: CGFloat = 30
-    @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var settings: SettingsManager
-    #if os(iOS)
-    @ObservedObject private var layout = PlayerLayoutStore.shared
-    #endif
-    private var size: CGFloat {
-        #if os(iOS)
-        let base = isActive ? layout.lyricsCurrentLineFontSize : layout.lyricsInactiveLineFontSize
-        return rubySize * base / 30
-        #else
-        return rubySize
-        #endif
-    }
-
-    private var displayColor: Color {
-        #if os(iOS)
-        let base = isActive ? settings.lyricsCurrentColor : settings.lyricsInactiveColor
-        return base.opacity(isActive ? 1 : inactiveOpacity)
-        #else
-        return color.opacity(isActive ? 1 : inactiveOpacity)
-        #endif
-    }
-    var body: some View {
-        KaraokeLyricLine(line: line,
-            words: verbatim && line.hasVerbatimTimings ? (line.words ?? []) : [],
-            size: size, weight: .bold,
-            color: displayColor,
-            playing: isActive && verbatim && player.isPlaying && !player.isBuffering)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityLabel(line.text.isEmpty ? "♪" : line.text)
-    }
-}
 
 /// Shared secondary lyric rows. Keeping this in one view prevents the full,
 /// immersive and compact player modes from drifting apart when the user
@@ -2212,6 +2023,26 @@ private struct LyricPresentationSheet: View {
                             .font(.footnote)
                             .buttonStyle(.bordered)
                             Text("正值提前，负值延后。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("本曲微调")
+                                Spacer()
+                                Text(String(format: "%+.1f 秒", player.lyricsTimeOffset - settings.lyricsOffset))
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            HStack(spacing: 10) {
+                                Button("提前 0.2 秒") { player.adjustLyricsTiming(by: 2) }
+                                Button("延后 0.2 秒") { player.adjustLyricsTiming(by: -2) }
+                                Button("还原") { player.setLyricsTiming(steps: 0) }
+                            }
+                            .font(.footnote)
+                            .buttonStyle(.bordered)
+                            Text("只对当前歌曲生效，与上方全局偏移叠加。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -2446,90 +2277,20 @@ private struct QualityPickerSheet: View {
 
 #if os(iOS)
 private struct IOSImmersiveLyricsColumn: View {
-    @ObservedObject private var lyricsLayout = PlayerLayoutStore.shared
     @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
     @EnvironmentObject private var settings: SettingsManager
-
-    @State private var activeIndex: Int?
-    @State private var isUserScrolling = false
-    @State private var resumeTask: Task<Void, Never>?
 
     var body: some View {
         Group {
             if let lyrics = player.lyrics, !lyrics.isEmpty {
-                ScrollViewReader { proxy in
-                    ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: CodaLyricsLayout.spacing) {
-                            Color.clear.frame(height: 72)
-                            ForEach(lyrics.lines) { line in
-                                lyricLine(line, isActive: line.id == activeIndex)
-                                    .id(line.id)
-                                .codaLyricRow(line.id, active: activeIndex, browsing: isUserScrolling)
-                            }
-                            Color.clear.frame(height: 96)
-                        }
-                        .codaLyricsContent()
-                        .padding(.horizontal, 2)
-                    }
-                    .codaLyricsColumn(active: activeIndex)
-                    .mask(edgeMask)
-                    .accessibilityIdentifier("syncedLyricsScroll")
-                    .onChange(of: lyricsCursor.activeIndex) { index in
-                        guard index != activeIndex else { return }
-                        activeIndex = index
-                        guard !isUserScrolling, let index else { return }
-                        withAnimation(CodaLyricsTiming.animation(to: activeIndex)) {
-                            proxy.scrollTo(index, anchor: UnitPoint(x: 0.5, y: 0.36))
-                        }
-                    }
-                    .onChange(of: lyricsCursor.syncRevision) { _ in
-                        // 显式 seek 后立即滚回当前行，不受浏览抑制影响
-                        // （与标准歌词列同一规则）。
-                        let wasBrowsing = isUserScrolling
-                        isUserScrolling = false
-                        resumeTask?.cancel()
-                        resumeTask = nil
-                        let index = lyricsCursor.activeIndex
-                        let target = index ?? lyrics.lines.first?.id
-                        guard let target, wasBrowsing || target != activeIndex else {
-                            activeIndex = index
-                            return
-                        }
-                        activeIndex = index
-                        withAnimation(CodaLyricsTiming.animation(to: index)) {
-                            proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: 0.36))
-                        }
-                    }
-                    .onAppear {
-                        adoptCursor(proxy: proxy)
-                    }
-                    .onChange(of: player.currentTrack?.id) { _ in
-                        activeIndex = nil
-                    }
-                    .simultaneousGesture(
-                        DragGesture()
-                            .onChanged { _ in
-                                guard !isUserScrolling else { return }
-                                resumeTask?.cancel()
-                                isUserScrolling = true
-                            }
-                            .onEnded { _ in
-                                resumeTask?.cancel()
-                                resumeTask = Task {
-                                    try? await Task.sleep(for: .seconds(3))
-                                    guard !Task.isCancelled else { return }
-                                    isUserScrolling = false
-                                }
-                            }
-                    )
+                AppleMusicLyricsColumn(lyrics: lyrics)
+                    .environment(\.nowPlayingLyricsPresented, player.showNowPlaying)
                     .onLongPressGesture(minimumDuration: 0.45) {
                         withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                             settings.lyricsDisplayStyle.toggle()
                         }
                         ToastCenter.shared.show(settings.lyricsDisplayStyle.displayName)
-                    }
-                }
+            }
             } else if player.lyrics != nil, player.lyrics?.isInstrumental != true {
                 VStack(spacing: 10) {
                     Image(systemName: "quote.bubble")
@@ -2557,63 +2318,7 @@ private struct IOSImmersiveLyricsColumn: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .onDisappear {
-            resumeTask?.cancel()
-            resumeTask = nil
-            // 浏览抑制不能跨消失残留：拖动 onEnded 没来时它会永久
-            // 挡住自动滚动。
-            isUserScrolling = false
-        }
-    }
-
-
-    /// Jump straight to the line the song is on. Used when the view appears,
-    /// where waiting for the next line change would leave the lyrics parked at
-    /// the top. Scrolling is deferred a turn: the list has not laid out yet
-    /// while `onAppear` runs, and `scrollTo` on an unlaid list does nothing.
-    private func adoptCursor(proxy: ScrollViewProxy) {
-        let index = lyricsCursor.activeIndex
-        activeIndex = index
-        guard let index else { return }
-        DispatchQueue.main.async {
-            proxy.scrollTo(index, anchor: UnitPoint(x: 0.5, y: 0.36))
-        }
-    }
-
-    private var edgeMask: some View {
-        LinearGradient(
-            stops: [
-                .init(color: .clear, location: 0),
-                .init(color: .black, location: 0.12),
-                .init(color: .black, location: 0.85),
-                .init(color: .clear, location: 1),
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-
-    private func lyricLine(_ line: LyricLine, isActive: Bool) -> some View {
-        Button {
-            player.seek(to: line.time)
-        } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                LyricMainText(
-                    line: line, isActive: isActive,
-                    font: .system(size: 27, weight: isActive ? .bold : .semibold),
-                    verbatim: settings.verbatimLyrics
-                )
-                LyricSupplementalText(line: line, isActive: isActive)
-            }
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            // Keep the focused line at its natural width. Scaling a long
-            // English line by 7% makes it clip at the phone edge.
-            .scaleEffect(1, anchor: .leading)
-        }
-        .buttonStyle(.plain)
-        .animation(.spring(response: 0.28, dampingFraction: 0.9), value: isActive)
+        .accessibilityIdentifier("syncedLyricsScroll")
     }
 }
 
@@ -2869,7 +2574,7 @@ private struct CompactTrackHeader: View {
             case .lyricPoster:
                 #if os(iOS)
                 if let track = player.currentTrack {
-                    LyricPosterSheet(track: track, lyrics: player.lyrics?.lines ?? [], currentTime: player.progress)
+                    LyricPosterSheet(track: track, lyrics: player.lyrics?.lines ?? [], currentTime: player.lyricsCursor.playbackTime)
                 } else {
                     EmptyView()
                 }
@@ -3387,346 +3092,68 @@ private struct QueueDragPreview: View {
 
 
 private struct IOSMinimalLyricsColumn: View {
-    @ObservedObject private var lyricsLayout = PlayerLayoutStore.shared
     @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var clock = PlayerService.shared.clock
-    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
     @EnvironmentObject private var settings: SettingsManager
 
+    // Kept for call-site compatibility; Coda's column sizes type from its
+    // width, so these no longer drive the rendering.
     var fontSize: CGFloat = 26
     var inactiveFontSize: CGFloat = 26
     let onClose: () -> Void
 
-    @State private var activeIndex: Int?
-    @State private var selectedIndex: Int?
-    @State private var nearestIndex: Int?
-    @State private var lineCenters: [Int: CGFloat] = [:]
-    @State private var isDragging = false
-    @State private var suppressesAutoScroll = false
-    @State private var scrollSettleTask: Task<Void, Never>?
-    @State private var selectionTimeoutTask: Task<Void, Never>?
-
     var body: some View {
-        GeometryReader { geometry in
-            Group {
-                if let lyrics = player.lyrics, !lyrics.isEmpty {
-                    ScrollViewReader { proxy in
-                        ScrollView(showsIndicators: false) {
-                            LazyVStack(alignment: .leading, spacing: CodaLyricsLayout.spacing) {
-                                Color.clear.frame(height: geometry.size.height / 2)
-                                ForEach(lyrics.lines) { line in
-                                    lyricLine(
-                                        line,
-                                        isActive: line.id == activeIndex,
-                                        isSelected: line.id == selectedIndex,
-                                        availableWidth: geometry.size.width
-                                    ) {
-                                        guard let selectedIndex else {
-                                            closeLyrics()
-                                            return
-                                        }
-                                        guard selectedIndex == line.id else {
-                                            returnToActiveLine(proxy: proxy)
-                                            return
-                                        }
-                                        selectionTimeoutTask?.cancel()
-                                        selectionTimeoutTask = nil
-                                        suppressesAutoScroll = true
-                                        player.seek(to: line.time) {
-                                            suppressesAutoScroll = false
-                                        }
-                                        activeIndex = line.id
-                                        self.selectedIndex = nil
-                                        nearestIndex = nil
-                                    }
-                                    .id(line.id)
-                                .codaLyricRow(line.id, active: activeIndex, browsing: selectedIndex != nil)
-                                    .background {
-                                        GeometryReader { lineGeometry in
-                                            Color.clear.preference(
-                                                key: MinimalLyricCentersKey.self,
-                                                value: [
-                                                    line.id: lineGeometry.frame(
-                                                        in: .named("immersiveLyrics")
-                                                    ).midY
-                                                ]
-                                            )
-                                        }
-                                    }
-                                }
-                                Color.clear.frame(height: geometry.size.height / 2)
-                            }
-                            .codaLyricsContent()
-                        .padding(.horizontal, 2)
-                        }
-                        .coordinateSpace(name: "immersiveLyrics")
-                        .codaLyricsColumn(active: activeIndex)
-                    .mask(edgeMask)
-                        .contentShape(Rectangle())
-                        .onTapGesture(perform: closeLyrics)
-                        .onLongPressGesture(minimumDuration: 0.45) {
-                            withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                                settings.lyricsDisplayStyle.toggle()
-                            }
-                            ToastCenter.shared.show(settings.lyricsDisplayStyle.displayName)
-                        }
-                        .accessibilityIdentifier("syncedLyricsScroll")
-                        .onPreferenceChange(MinimalLyricCentersKey.self) { centers in
-                            lineCenters = centers
-                            guard isDragging || scrollSettleTask != nil else { return }
-                            nearestIndex = nearestLine(
-                                to: geometry.size.height / 2,
-                                in: centers
-                            )
-                            guard !isDragging else { return }
-                            scheduleScrollSelection(
-                                guideY: geometry.size.height / 2,
-                                proxy: proxy
-                            )
-                        }
-                        .onAppear {
-                            activeIndex = lyricsCursor.activeIndex
-                            if let activeIndex {
-                                Task { @MainActor in
-                                    await Task.yield()
-                                    proxy.scrollTo(activeIndex, anchor: UnitPoint(x: 0.5, y: 0.36))
-                                }
-                            }
-                        }
-                        .onChange(of: lyricsCursor.activeIndex) { index in
-                            guard index != activeIndex else { return }
-                            activeIndex = index
-                            guard !suppressesAutoScroll,
-                                  !isDragging, scrollSettleTask == nil,
-                                  selectedIndex == nil, let index else { return }
-                            withAnimation(CodaLyricsTiming.animation(to: activeIndex)) {
-                                proxy.scrollTo(index, anchor: UnitPoint(x: 0.5, y: 0.36))
-                            }
-                        }
-                        .onChange(of: player.currentTrack?.id) { _ in
-                            activeIndex = nil
-                            selectedIndex = nil
-                            nearestIndex = nil
-                            suppressesAutoScroll = false
-                            scrollSettleTask?.cancel()
-                            scrollSettleTask = nil
-                            selectionTimeoutTask?.cancel()
-                            selectionTimeoutTask = nil
-                        }
-                        .simultaneousGesture(
-                            DragGesture()
-                                .onChanged { _ in
-                                    if !isDragging {
-                                        scrollSettleTask?.cancel()
-                                        scrollSettleTask = nil
-                                        selectionTimeoutTask?.cancel()
-                                        selectionTimeoutTask = nil
-                                        selectedIndex = nil
-                                        isDragging = true
-                                    }
-                                    nearestIndex = nearestLine(
-                                        to: geometry.size.height / 2,
-                                        in: lineCenters
-                                    )
-                                }
-                                .onEnded { _ in
-                                    isDragging = false
-                                    scheduleScrollSelection(
-                                        guideY: geometry.size.height / 2,
-                                        proxy: proxy
-                                    )
-                                }
-                        )
-                        .overlay {
-                            selectionGuide(lyrics: lyrics)
-                        }
-                    }
-                } else if player.lyrics != nil, player.lyrics?.isInstrumental != true {
-                    VStack(spacing: 10) {
-                        Image(systemName: "quote.bubble")
-                            .font(.system(size: 32, weight: .light))
-                            .foregroundStyle(.white.opacity(0.45))
-                        Text("暂无歌词")
-                            .font(.system(size: 15))
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                } else if player.lyrics?.isInstrumental == true {
-                    VStack(spacing: 10) {
-                        Image(systemName: "music.quarternote.3")
-                            .font(.system(size: 36, weight: .light))
-                            .foregroundStyle(.white.opacity(0.4))
-                        Text("纯音乐，请欣赏")
-                            .font(.system(size: 15))
-                            .foregroundStyle(.white.opacity(0.6))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: closeLyrics)
-                } else {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(.white)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // The minimal column's center-line selection (drag to a guide line,
+        // then tap the selected row to seek) has no counterpart in Coda's
+        // column and is retired: browsing follows Coda's scroll behaviour
+        // and every row seeks directly on tap.
+        Group {
+            if let lyrics = player.lyrics, !lyrics.isEmpty {
+                AppleMusicLyricsColumn(lyrics: lyrics)
+                    .environment(\.nowPlayingLyricsPresented, player.showNowPlaying)
+            } else if player.lyrics != nil, player.lyrics?.isInstrumental != true {
+                VStack(spacing: 10) {
+                    Image(systemName: "quote.bubble")
+                        .font(.system(size: 32, weight: .light))
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text("暂无歌词")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.65))
                 }
-            }
-        }
-        .onDisappear {
-            scrollSettleTask?.cancel()
-            scrollSettleTask = nil
-            selectionTimeoutTask?.cancel()
-            selectionTimeoutTask = nil
-            // 拖动/选择/抑制状态不能跨消失残留，否则回来后自动滚动被永久挡住。
-            isDragging = false
-            suppressesAutoScroll = false
-            selectedIndex = nil
-            nearestIndex = nil
-        }
-    }
-
-    @ViewBuilder
-    private func selectionGuide(lyrics: ParsedLyrics) -> some View {
-        let isScrolling = isDragging || scrollSettleTask != nil
-        if let index = isScrolling ? nearestIndex : selectedIndex,
-           lyrics.lines.indices.contains(index) {
-            HStack(spacing: 8) {
-                if isScrolling {
-                    Canvas { context, size in
-                        var path = Path()
-                        path.move(to: CGPoint(x: 0, y: size.height / 2))
-                        path.addLine(to: CGPoint(x: size.width, y: size.height / 2))
-                        context.stroke(
-                            path,
-                            with: .color(.white.opacity(0.45)),
-                            style: StrokeStyle(lineWidth: 1, dash: [5, 4])
-                        )
-                    }
-                    .frame(height: 1)
-                } else {
-                    Spacer()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if player.lyrics?.isInstrumental == true {
+                VStack(spacing: 10) {
+                    Image(systemName: "music.quarternote.3")
+                        .font(.system(size: 36, weight: .light))
+                        .foregroundStyle(.white.opacity(0.4))
+                    Text("纯音乐，请欣赏")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.6))
                 }
-
-                Text(Formatters.duration(lyrics.lines[index].time))
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.72))
-                    .offset(x: 25)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(.horizontal, 2)
-            .allowsHitTesting(false)
         }
-    }
-
-    private func nearestLine(to guideY: CGFloat, in centers: [Int: CGFloat]) -> Int? {
-        centers.min { abs($0.value - guideY) < abs($1.value - guideY) }?.key
-    }
-
-    private func scheduleScrollSelection(guideY: CGFloat, proxy: ScrollViewProxy) {
-        scrollSettleTask?.cancel()
-        // ponytail: iOS 16 has no scroll phase API; replace with onScrollPhaseChange
-        // when the deployment target reaches iOS 18.
-        scrollSettleTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled else { return }
-            let selection = nearestLine(to: guideY, in: lineCenters) ?? nearestIndex
-            selectedIndex = selection
-            nearestIndex = selection
-            scrollSettleTask = nil
-            guard let selection else { return }
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                proxy.scrollTo(selection, anchor: .center)
+        .background {
+            // Tap on empty space still closes the minimal lyrics page;
+            // row taps seek and scroll gestures browse, as before.
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onClose)
+        }
+        .onLongPressGesture(minimumDuration: 0.45) {
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                settings.lyricsDisplayStyle.toggle()
             }
-            scheduleSelectionTimeout(proxy: proxy)
+            ToastCenter.shared.show(settings.lyricsDisplayStyle.displayName)
         }
-    }
-
-    private func scheduleSelectionTimeout(proxy: ScrollViewProxy) {
-        selectionTimeoutTask?.cancel()
-        selectionTimeoutTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled, selectedIndex != nil else { return }
-            returnToActiveLine(proxy: proxy)
-        }
-    }
-
-    private func returnToActiveLine(proxy: ScrollViewProxy) {
-        selectionTimeoutTask?.cancel()
-        selectionTimeoutTask = nil
-        selectedIndex = nil
-        nearestIndex = nil
-        guard let activeIndex else { return }
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-            proxy.scrollTo(activeIndex, anchor: UnitPoint(x: 0.5, y: 0.36))
-        }
-    }
-
-    private func closeLyrics() {
-        scrollSettleTask?.cancel()
-        scrollSettleTask = nil
-        selectionTimeoutTask?.cancel()
-        selectionTimeoutTask = nil
-        selectedIndex = nil
-        nearestIndex = nil
-        isDragging = false
-        onClose()
-    }
-
-    private var edgeMask: some View {
-        LinearGradient(
-            stops: [
-                .init(color: .clear, location: 0),
-                .init(color: .black, location: 0.12),
-                .init(color: .black, location: 0.85),
-                .init(color: .clear, location: 1),
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-
-    private func lyricLine(
-        _ line: LyricLine,
-        isActive: Bool,
-        isSelected: Bool,
-        availableWidth: CGFloat,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 3) {
-                LyricMainText(
-                    line: line, isActive: isActive,
-                    font: .system(size: fontSize, weight: .bold),
-                    verbatim: settings.verbatimLyrics, rubySize: fontSize
-                )
-                    .fixedSize(horizontal: false, vertical: true)
-                    .scaleEffect(isActive ? 1 : 0.98, anchor: .leading)
-                LyricSupplementalText(line: line, isActive: isActive)
-            }
-            .multilineTextAlignment(.leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(.white.opacity(isSelected ? 0.14 : 0))
-            )
-            .contentShape(Rectangle())
-            .padding(.trailing, 0)
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .animation(.spring(response: 0.28, dampingFraction: 0.9), value: isActive)
-        .animation(.easeOut(duration: 0.18), value: isSelected)
+        .accessibilityIdentifier("syncedLyricsScroll")
     }
 }
 
-private struct MinimalLyricCentersKey: PreferenceKey {
-    static var defaultValue: [Int: CGFloat] = [:]
-
-    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
-    }
-}
 
 // MARK: - Minimal track info row
 
@@ -4522,6 +3949,17 @@ struct MiniLyricsView: View {
 
     }
 
+    /// The old renderer scaled its 30pt base by the layout store's lyric
+    /// sizes; keep that so the layout editor still drives the mini rows.
+    private func layoutScale(emphasized: Bool) -> CGFloat {
+        #if os(iOS)
+        (emphasized ? playerLayout.lyricsCurrentLineFontSize
+                    : playerLayout.lyricsInactiveLineFontSize) / 30
+        #else
+        1
+        #endif
+    }
+
     @ViewBuilder
     private func line(_ line: LyricLine?, emphasized: Bool) -> some View {
         Group {
@@ -4533,11 +3971,11 @@ struct MiniLyricsView: View {
                 LyricMainText(
                     line: line,
                     isActive: emphasized,
-                    font: .system(size: emphasized ? 17 : 14,
-                                   weight: emphasized ? .bold : .medium),
+                    size: (emphasized ? 17 : 14) * layoutScale(emphasized: emphasized),
+                    weight: emphasized ? .bold : .medium,
                     verbatim: settings.verbatimLyrics,
                     inactiveOpacity: 0.45,
-                    rubySize: emphasized ? 17 : 14
+                    alignment: .center
                 )
             } else {
                 Text(" ")

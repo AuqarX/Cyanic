@@ -135,7 +135,7 @@ struct LyricsPanel: View {
 
     private func lyricLine(_ line: LyricLine, isActive: Bool) -> some View {
         Button {
-            player.seek(to: line.time)
+            player.seek(toLyricLine: line)
         } label: {
             VStack(alignment: .leading, spacing: 3) {
                 if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
@@ -144,8 +144,9 @@ struct LyricsPanel: View {
                         .foregroundStyle(isActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
                 }
                 LyricMainText(line: line, isActive: isActive,
-                    font: .system(size: 30, weight: .bold),
-                    verbatim: settings.verbatimLyrics, color: .primary, rubySize: 30)
+                    size: 20, weight: .bold,
+                    verbatim: settings.verbatimLyrics, inactiveOpacity: 0.75,
+                    color: .primary)
                 if settings.showLyricsTranslation, let translation = line.translation {
                     Text(translation)
                         .font(.system(size: 13))
