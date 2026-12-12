@@ -109,9 +109,10 @@ struct NowPlayingView: View {
             // Pin to the screen width so an intrinsically-wide child can never
             // stretch the ZStack and push the corner overlays off-screen.
             .frame(width: geo.size.width, height: geo.size.height)
-            #if os(iOS)
-            .simultaneousGesture(playerDismissGesture)
-            #endif
+            // 下滑收回手势不再挂全页：挂全页会与歌词列的上下滚动
+            // 打架（滚歌词时页面跟着下滑）。手势只挂在顶部头部与
+            // 封面区（见 compactTrackMetaView、CompactTrackHeader
+            // 与各封面区），歌词区内的上下滑只滚歌词。
             .overlay(alignment: .topLeading) {
                 if !embedded, showsClassicChrome(isCompact: isCompact) || settings.nowPlayingMode == .shelf {
                     Button {
@@ -1251,12 +1252,20 @@ struct NowPlayingView: View {
                     onPreviousTrack: player.previous
                 )
                 .frame(maxWidth: .infinity)
+                // 唱片区可下滑收回（横滑切歌仍由唱片自己的手势
+                // 处理，本手势只认向下拖动）；歌词页不挂手势。
+                #if os(iOS)
+                .simultaneousGesture(playerDismissGesture)
+                #endif
                 MiniLyricsView {
                     withAnimation(AppAnimation.standard) {
                         showLyricsOnMobile = true
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #if os(iOS)
+                .simultaneousGesture(playerDismissGesture)
+                #endif
             }
             NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
                 .padding(.horizontal, 20)
@@ -1276,7 +1285,11 @@ struct NowPlayingView: View {
                 height: NowPlayingPresentationMetrics.immersiveHeaderTopInset
             )
 
+            // 头部带（小封面 + 标题）是下滑收回的挂载点；
+            // 下面的歌词区不挂手势，上下滑只滚歌词。
             CompactTrackHeader(showsExpandedArtwork: showsExpandedArtwork)
+                .contentShape(Rectangle())
+                .simultaneousGesture(playerDismissGesture)
                 .padding(.bottom, 14)
 
             ZStack {
@@ -1353,6 +1366,10 @@ struct NowPlayingView: View {
                 .frame(maxWidth: .infinity, maxHeight: 96)
             Spacer(minLength: 0)
         }
+        // 封面态的封面区可下滑收回；歌词/队列态时本层
+        // allowsHitTesting 关闭，手势不会误触。
+        .contentShape(Rectangle())
+        .simultaneousGesture(playerDismissGesture)
     }
 
     private func immersiveArtworkSurface(isExpanded: Bool) -> some View {
@@ -1443,6 +1460,9 @@ struct NowPlayingView: View {
                 artworkView(size: artworkDimension)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: toggleMinimalLyrics)
+                    // 封面态可从封面下滑收回；歌词态本层不响应
+                    // 触摸，歌词区上下滑只滚歌词。
+                    .simultaneousGesture(playerDismissGesture)
                     .accessibilityIdentifier("immersiveArtwork")
                     .accessibilityLabel("显示歌词")
                     .accessibilityAddTraits(.isButton)
@@ -1599,7 +1619,11 @@ struct NowPlayingView: View {
             PlayerArtistLink(font: .system(size: 13.5), opacity: 0.65, centered: classic)
         }
         .frame(maxWidth: .infinity, alignment: classic ? .center : .leading)
+        // 头部带是下滑收回的挂载点：contentShape 让标题/歌手
+        // 旁边的空白也算头部区域，歌词区不挂手势、只滚歌词。
+        .contentShape(Rectangle())
         #if os(iOS)
+        .simultaneousGesture(playerDismissGesture)
         .moumusicPlayerLayout(playerLayout.entry(for: .metadata, mode: settings.nowPlayingMode))
         #endif
     }
@@ -1618,6 +1642,11 @@ struct NowPlayingView: View {
             PlayerArtistLink(font: .system(size: 13.5), opacity: 0.65)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // 与竖屏头部一致：下滑收回只从头部带触发，歌词区只滚歌词。
+        .contentShape(Rectangle())
+        #if os(iOS)
+        .simultaneousGesture(playerDismissGesture)
+        #endif
     }
 
     /// Beans-style overflow menu for the non-immersive player layouts.  The

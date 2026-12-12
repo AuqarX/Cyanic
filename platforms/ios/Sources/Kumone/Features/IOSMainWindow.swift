@@ -1637,6 +1637,9 @@ struct IOSMiniPlayerBar: View {
     }
 
     @EnvironmentObject private var player: PlayerService
+    /// 第二行实时歌词随游标推进更新，需要单独观察游标
+    /// （currentLyricLine 读游标下标，player 本身不会因行变化刷新）。
+    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
     @ObservedObject private var bottomCollapse = BottomBarCollapseStore.shared
     @AppStorage("moumusic.miniPlayerSwipeTracks") private var swipeTracksEnabled = true
     let presentation: Presentation
@@ -1845,9 +1848,10 @@ struct IOSMiniPlayerBar: View {
         .allowsHitTesting(!isCommittingDrag)
     }
 
-    /// 胶囊左侧的歌曲摘要（封面 + 歌名/第二行，第二行是
-    /// 歌词、设置可改歌手），整块可点进播放页。整胶囊拖移
-    /// 时随胶囊一起移动，胶囊内不再分页预览邻条。
+    /// 胶囊左侧的歌曲摘要（封面 + 歌名/第二行，第二行实时
+    /// 显示当前歌词行、无歌词时回退歌手名），整块可点进
+    /// 播放页。整胶囊拖移时随胶囊一起移动，胶囊内不再
+    /// 分页预览邻条。
     private var summaryButton: some View {
         Button(action: showNowPlaying) {
             HStack(alignment: .top, spacing: lerp(8, 6)) {
@@ -1889,9 +1893,16 @@ struct IOSMiniPlayerBar: View {
         return lerp(38, 30)
     }
 
-    /// 迷你播放器第二行：显示歌手名。
+    /// 迷你播放器第二行：实时显示当前歌词行，无歌词或
+    /// 当前行为空时回退歌手名。直接读游标下标，与
+    /// @ObservedObject 的订阅对应，行推进时立即刷新。
     private var miniPlayerSecondLine: String {
-        player.currentTrack?.artistNames ?? ""
+        if let index = lyricsCursor.activeIndex,
+           let lines = player.lyrics?.lines, lines.indices.contains(index) {
+            let text = lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { return text }
+        }
+        return player.currentTrack?.artistNames ?? ""
     }
 
     /// Collapsed, inline and docked covers stay circular; the floating bar keeps the rounded square.
