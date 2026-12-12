@@ -57,7 +57,7 @@ struct SettingsView: View {
     @State private var expandedSettings = Set<String>()
 
     @State private var settingsQuery = ""
-    @State private var settingsPage: SettingsCategory?
+    @State private var categoryQuery = ""
 
     /// iPad 横屏走左侧功能栏，没有会随滚动收起的底栏，因此只在竖屏（或手机）显示该开关。
     private var hidesTabBarMinimizeToggle: Bool {
@@ -74,13 +74,49 @@ struct SettingsView: View {
     }
 
     private var settingsContent: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
 #if os(iOS)
-            settingsNavigator
+        settingsScroll(category: nil)
+            .navigationDestination(for: SettingsCategory.self) { category in
+                settingsScroll(category: category)
+                    .navigationTitle(category.rawValue)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .background(settingsPageFill)
+                    .onAppear {
+                        expandedSettings.removeAll()
+                        categoryQuery = ""
+                    }
+                    .onDisappear {
+                        expandedSettings.removeAll()
+                        categoryQuery = ""
+                    }
+            }
+#else
+        settingsScroll(category: nil)
 #endif
-            if showsSettingsGroups {
-            settingsGroup("音源与音质") {
+    }
+
+    /// 设置主页（category 为 nil）与各二级页共用同一套滚动内容：
+    /// 主页显示四分区卡片，点按经 NavigationStack push 进入二级页；
+    /// 搜索时主页跨分区显示命中组，二级页只过滤本分区。
+    private func settingsScroll(category: SettingsCategory?) -> some View {
+        let query = category == nil ? settingsQuery : categoryQuery
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+#if os(iOS)
+        let showsGroups = category != nil || !trimmedQuery.isEmpty
+#else
+        let showsGroups = true
+#endif
+        return SettingsPullSearchScrollView(
+            query: category == nil ? $settingsQuery : $categoryQuery
+        ) {
+            VStack(alignment: .leading, spacing: 16) {
+#if os(iOS)
+            if category == nil && trimmedQuery.isEmpty {
+                settingsCategoryCards
+            }
+#endif
+            if showsGroups {
+            settingsGroup("音源与音质", category: category, query: query) {
                 Picker("播放来源", selection: $settings.playbackSourceMode) {
                     ForEach(PlaybackSourceMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
@@ -113,7 +149,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            settingsGroup("播放设置") {
+            settingsGroup("播放设置", category: category, query: query) {
 #if os(iOS)
                 Toggle("播放失败时切换平台", isOn: $settings.enableSourcePlatformFallback)
                 Text(settings.enableSourcePlatformFallback
@@ -223,7 +259,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            settingsGroup("账号与同步") {
+            settingsGroup("账号与同步", category: category, query: query) {
                 NavigationLink(value: Destination.accountSync) {
                     Label("网易云账号与同步", systemImage: "person.crop.circle.badge.checkmark")
                 }
@@ -234,7 +270,7 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            settingsGroup("哔哩哔哩") {
+            settingsGroup("哔哩哔哩", category: category, query: query) {
                 NavigationLink {
                     NavigationStack {
                         BilibiliSettingsView()
@@ -252,7 +288,7 @@ struct SettingsView: View {
             }
 
 #if os(iOS)
-            settingsGroup("LX 音源") {
+            settingsGroup("LX 音源", category: category, query: query) {
                 sourceManagerRow
                 Text("音源管理是独立页面：可导入文件或在线链接、切换当前音源，并测试 musicUrl 接口。")
                     .font(.caption)
@@ -260,12 +296,12 @@ struct SettingsView: View {
             }
 #endif
 
-            settingsGroup("主题模式") {
+            settingsGroup("主题模式", category: category, query: query) {
                 AppearancePicker(selection: $settings.appearance)
             }
 
 #if os(iOS)
-            settingsGroup("播放器模式") {
+            settingsGroup("播放器模式", category: category, query: query) {
                 Picker("播放器模式", selection: $settings.nowPlayingMode) {
                     ForEach(NowPlayingMode.pickerCases) { mode in
                         Text(mode.displayName).tag(mode)
@@ -285,7 +321,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            settingsGroup("壁纸设置") {
+            settingsGroup("壁纸设置", category: category, query: query) {
                 Toggle("启用动态壁纸", isOn: Binding(
                     get: { dynamicWallpaper.isEnabled },
                     set: { enabled in
@@ -361,7 +397,7 @@ struct SettingsView: View {
                 }
             }
 
-            settingsGroup("播放器氛围") {
+            settingsGroup("播放器氛围", category: category, query: query) {
                 Toggle("封面动态氛围", isOn: $playerAmbience.isEnabled)
                 Text("来自 Beans 的封面主色光晕；它和全局动态壁纸是两套独立效果。")
                     .font(.caption)
@@ -406,7 +442,7 @@ struct SettingsView: View {
 
 #endif
 
-            settingsGroup("歌词显示") {
+            settingsGroup("歌词显示", category: category, query: query) {
                 Text("歌词样式、逐字歌词、翻译和同步偏移请在歌曲播放页的“歌词设置”中调整。播放页会优先使用音源提供的真实逐字时间轴，没有时间轴时只做整行高亮。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -441,11 +477,11 @@ struct SettingsView: View {
 #endif
             }
 
-            settingsGroup("锁屏设置") {
+            settingsGroup("锁屏设置", category: category, query: query) {
                 LockScreenSettingsView()
             }
 
-            settingsGroup("存储与下载") {
+            settingsGroup("存储与下载", category: category, query: query) {
                 LabeledContent("图片缓存", value: cacheSize)
                 ForEach(AppCacheManager.CacheCategory.allCases) { category in
                     Button {
@@ -487,7 +523,7 @@ struct SettingsView: View {
 #endif
             }
 
-            settingsGroup("数据备份与恢复") {
+            settingsGroup("数据备份与恢复", category: category, query: query) {
                 Toggle("自动备份到 iCloud", isOn: $backupStore.automaticICloudBackup)
                 Text("只备份本地收藏、歌单和应用设置；账号 Cookie、Token 和密码不会导出或上传。未启用 iCloud 时仍可使用文件备份。")
                     .font(.caption)
@@ -531,7 +567,7 @@ struct SettingsView: View {
             }
 
 #if os(iOS)
-            settingsGroup("界面与颜色") {
+            settingsGroup("界面与颜色", category: category, query: query) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("强调色").font(.subheadline.weight(.semibold))
                     HStack(spacing: 12) {
@@ -645,7 +681,7 @@ struct SettingsView: View {
                     ToastCenter.shared.show("语言将在重新打开 App 后生效")
                 }
             }
-            settingsGroup("显示与性能") {
+            settingsGroup("显示与性能", category: category, query: query) {
                 Toggle("强制 120Hz", isOn: $highRefresh.isForced)
                 Text("默认跟随系统；开启后保持最高刷新率，耗电会增加。")
                     .font(.caption)
@@ -654,7 +690,7 @@ struct SettingsView: View {
 
 #endif
 
-            settingsGroup("关于与支持") {
+            settingsGroup("关于与支持", category: category, query: query) {
                 LabeledContent("版本", value: appVersion)
 #if os(iOS)
                 NavigationLink {
@@ -687,8 +723,8 @@ struct SettingsView: View {
             PlayerClearanceSpacer()
 #endif
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
+            .padding(.horizontal, 18)
+            .padding(.top, 30)
             .padding(.bottom, 30)
         }
         .scrollIndicators(.hidden)
@@ -930,21 +966,25 @@ struct SettingsView: View {
 
     private func settingsGroup<Content: View>(
         _ title: String,
+        category: SettingsCategory?,
+        query: String,
         @ViewBuilder content: () -> Content
     ) -> AnyView {
-        AnyView(settingsGroupContent(title, content: content))
+        AnyView(settingsGroupContent(title, category: category, query: query, content: content))
     }
 
     @ViewBuilder
     private func settingsGroupContent<Content: View>(
         _ title: String,
+        category: SettingsCategory?,
+        query: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        let isExpanded = expandedSettings.contains(title) || !settingsQuery.isEmpty
-        if isSettingsGroupVisible(title) {
+        let isExpanded = expandedSettings.contains(title) || !query.isEmpty
+        if isSettingsGroupVisible(title, category: category, query: query) {
             VStack(alignment: .leading, spacing: 0) {
                 Button {
-                    guard settingsQuery.isEmpty else { return }
+                    guard query.isEmpty else { return }
 #if os(iOS)
                     CrashCatcher.mark("设置模块 \(title) \(isExpanded ? "收起" : "展开请求")")
 #endif
@@ -958,13 +998,13 @@ struct SettingsView: View {
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: settingsIcon(for: title))
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(Theme.accent)
-                            .frame(width: 30, height: 30)
+                            .frame(width: 34, height: 34)
                             .background(Theme.accent.opacity(0.13),
-                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         Text(title)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.headline)
                             .foregroundStyle(.primary)
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.down")
@@ -975,7 +1015,7 @@ struct SettingsView: View {
                             .background(Color.primary.opacity(0.05), in: Circle())
                     }
                     .padding(.horizontal, 16)
-                    .frame(minHeight: 56)
+                    .frame(minHeight: 60)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1030,7 +1070,7 @@ struct SettingsView: View {
 
     /// Beans-style two-level settings: category home -> category page, with
     /// a search box that shows matching groups from every category.
-    enum SettingsCategory: String, CaseIterable, Identifiable {
+    enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case appearance = "外观与界面"
         case playback = "播放与音效"
         case accounts = "账号与平台"
@@ -1090,94 +1130,65 @@ struct SettingsView: View {
         "关于": "版本 免责声明 运行环境"
     ]
 
-    private var showsSettingsGroups: Bool {
+    private func isSettingsGroupVisible(
+        _ title: String,
+        category: SettingsCategory?,
+        query: String
+    ) -> Bool {
 #if os(iOS)
-        settingsPage != nil || !settingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-#else
-        true
-#endif
-    }
-
-    private func isSettingsGroupVisible(_ title: String) -> Bool {
-#if os(iOS)
-        let query = settingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !query.isEmpty {
+        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalizedQuery.isEmpty {
+            if let category, !category.groups.contains(title) { return false }
             let haystack = (title + " " + (Self.settingsKeywords[title] ?? "")).lowercased()
-            return haystack.contains(query)
+            return haystack.contains(normalizedQuery)
         }
-        return settingsPage?.groups.contains(title) == true
+        return category?.groups.contains(title) == true
 #else
         return true
 #endif
     }
 
 #if os(iOS)
+    /// 设置主页四分区卡片：点按经 NavigationStack push 进入二级页，
+    /// 系统侧滑逐级 pop 回到本页，不再整页退出设置。
     @ViewBuilder
-    private var settingsNavigator: some View {
-        if let category = settingsPage {
-            Button {
-                settingsPage = nil
-                expandedSettings.removeAll()
-                settingsQuery = ""
-            } label: {
-                Label("全部设置", systemImage: "chevron.left")
-            }
-            Text(category.rawValue)
-                .font(.title2.bold())
-        } else if settingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            ForEach(SettingsCategory.allCases) { category in
-                Button {
-                    expandedSettings.removeAll()
-                    settingsPage = category
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: category.icon)
-                            .frame(width: 28)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(category.rawValue).font(.headline)
-                            Text(category.summary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.leading)
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right")
+    private var settingsCategoryCards: some View {
+        ForEach(SettingsCategory.allCases) { category in
+            NavigationLink(value: category) {
+                HStack(spacing: 16) {
+                    Image(systemName: category.icon)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 48, height: 48)
+                        .background(Theme.accent.opacity(0.13),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(category.rawValue)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text(category.summary)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
                     }
-                    .padding(16)
-                    .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 18))
-                    .contentShape(Rectangle())
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-            }
-        }
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.secondary)
-            TextField("搜索设置", text: $settingsQuery)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            if !settingsQuery.isEmpty {
-                Button {
-                    settingsQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.tertiary)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 20)
+                .frame(minHeight: 96)
+                .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.8)
                 }
-                .buttonStyle(.plain)
-                .transition(.opacity)
+                .shadow(color: .black.opacity(0.04), radius: 10, y: 4)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 44)
-        .background(Color.primary.opacity(0.05),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.05), lineWidth: 0.8)
-        }
-        .animation(.easeInOut(duration: 0.15), value: settingsQuery.isEmpty)
     }
 #endif
 #if os(iOS)
@@ -1409,3 +1420,117 @@ private struct AppearancePicker: View {
         )
     }
 }
+
+/// 设置页隐藏式搜索：搜索条默认不占位，在页面顶部向下拉过阈值后
+/// 才展开（液态玻璃胶囊），展开即聚焦输入；点「取消」清空并收起，
+/// 查询为空且未聚焦时向上滚过阈值也会自动收起。设置主页与各
+/// 二级页各用一份实例，展开状态互不影响。
+private struct SettingsPullSearchScrollView<Content: View>: View {
+    @Binding var query: String
+    @ViewBuilder var content: () -> Content
+
+#if os(iOS)
+    @State private var isSearchRevealed = false
+    @FocusState private var isSearchFocused: Bool
+
+    private static var revealThreshold: CGFloat { 64 }
+    private static var hideThreshold: CGFloat { -120 }
+#endif
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+#if os(iOS)
+                if isSearchRevealed {
+                    searchBar
+                        .padding(.horizontal, 18)
+                        .padding(.top, 12)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+#endif
+                content()
+            }
+#if os(iOS)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: SettingsScrollOffsetKey.self,
+                        value: proxy.frame(in: .named("settingsPullSearchScroll")).minY
+                    )
+                }
+            }
+#endif
+        }
+#if os(iOS)
+        .coordinateSpace(name: "settingsPullSearchScroll")
+        .onPreferenceChange(SettingsScrollOffsetKey.self) { minY in
+            if minY > Self.revealThreshold, !isSearchRevealed {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    isSearchRevealed = true
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    isSearchFocused = true
+                }
+            } else if minY < Self.hideThreshold, isSearchRevealed,
+                      query.isEmpty, !isSearchFocused {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    isSearchRevealed = false
+                }
+            }
+        }
+#endif
+    }
+
+#if os(iOS)
+    private var searchBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.secondary)
+                TextField("搜索设置", text: $query)
+                    .focused($isSearchFocused)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .transition(.opacity)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 46)
+            .liquidGlass(interactive: true, in: Capsule())
+            .animation(.easeInOut(duration: 0.15), value: query.isEmpty)
+
+            Button("取消") {
+                query = ""
+                isSearchFocused = false
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    isSearchRevealed = false
+                }
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(Theme.accent)
+            .buttonStyle(.plain)
+        }
+    }
+#endif
+}
+
+#if os(iOS)
+private struct SettingsScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+#endif
