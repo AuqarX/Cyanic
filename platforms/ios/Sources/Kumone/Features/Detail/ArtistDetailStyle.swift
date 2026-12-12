@@ -98,7 +98,9 @@ private extension View {
     @ViewBuilder
     func detailTopScrollEdgeHidden() -> some View {
         if #available(iOS 26.0, *) {
-            scrollEdgeEffectStyle(.hidden, for: .top)
+            // ScrollEdgeEffectStyle 只有 .automatic/.soft/.hard，
+            // 关柔边走专用修饰符 scrollEdgeEffectHidden。
+            scrollEdgeEffectHidden(true, for: .top)
         } else {
             self
         }
