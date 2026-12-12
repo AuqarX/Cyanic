@@ -1993,13 +1993,9 @@ struct IOSMiniPlayerBar: View {
         return lerp(38, 30)
     }
 
-    /// 迷你播放器第二行：固定显示当前歌词行，无歌词时回退歌手名。
+    /// 迷你播放器第二行：显示歌手名。
     private var miniPlayerSecondLine: String {
-        if let line = player.currentLyricLine {
-            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { return text }
-        }
-        return player.currentTrack?.artistNames ?? ""
+        player.currentTrack?.artistNames ?? ""
     }
 
     /// Collapsed, inline and docked covers stay circular; the floating bar keeps the rounded square.
