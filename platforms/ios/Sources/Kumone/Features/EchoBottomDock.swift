@@ -12,22 +12,28 @@ final class SearchDockStore: ObservableObject {
 
 /// 底栏 + 迷你播放器的一体化 dock，复刻 Apple Music 的三态形变：
 ///
-///   1. **展开**：胶囊底栏（四个 tab）+ 右侧搜索球，迷你播放器浮在底栏上方；
-///   2. **下沉**（页面往下滚）：tab 胶囊连续缩成左侧圆按钮，迷你播放器
-///      明显往下掉、变窄，落进圆按钮与搜索球之间同一行；
-///   3. **搜索**：迷你播放器浮在上面，底下一行是圆形首页按钮（点它退出搜索）
-///      + 整宽搜索框，搜索球连续拉长成搜索条。
+///   1. **展开**：胶囊底栏（四个 tab）+ 右侧搜索球，迷你播放器浮在
+///      底栏上方，与底栏行等宽、左右边缘齐平；
+///   2. **下沉**（页面往下滚过阈值）：tab 胶囊连续缩成左侧圆按钮，
+///      迷你播放器明显往下掉、变窄，落进圆按钮与搜索球之间同一行，
+///      三个元素同高 60pt、间距均匀；往回滚保持下沉，滚回顶部
+///      才展开；
+///   3. **搜索**：迷你播放器浮在上面，底下一行是当前 tab 的圆形
+///      按钮（点它退出搜索）+ 整宽搜索框，搜索球连续拉长成搜索条。
 ///
 /// 形变不是视图增删 + 渐隐：迷你播放器、tab 胶囊、搜索球从头到尾
 /// 都是同一个视图实例，frame（位置/宽/高）由连续进度插值——
-/// 收缩进度来自滚动增量 scrub（见 `BottomBarCollapseStore`），
-/// 手指推多少形变多少、反向滚立刻反向；搜索进度由弹簧驱动。
+/// 收缩/展开和搜索形变都由弹簧驱动（见 `BottomBarCollapseStore`），
+/// 滚动本身不逐帧写进度，动画和搜索展开同一条路径、同样丝滑。
 /// 容器 opacity 恒为 1，内部次要元素（tab 文字、下一首）才在
 /// 容器内部收窄/淡出。名称、图标、每个 tab 的页面沿用原配置；
 /// 搜索页是同级页面（`page(.search)`），不是叠加层。
 struct EchoBottomDock: View {
     let items: [GlassTabBar.Item]
     @Binding var selection: IOSTab
+    /// 代表当前页面的 tab：搜索态是打开搜索前的页面，圆按钮显示
+    /// 它的图标；平时与 selection 相同。
+    var representativeTab: IOSTab
     @Binding var searching: Bool
     var transitionNamespace: Namespace.ID
     var onReselect: (IOSTab) -> Void
@@ -44,13 +50,15 @@ struct EchoBottomDock: View {
     @State private var searchProgress: CGFloat = 0
 
     private let rowHeight: CGFloat = 64
-    /// 搜索球 / tab 圆按钮 / 搜索条的直径（搜索条同高）：放大到
-    /// 60pt 给搜索图标存在感，行高 64pt 里垂直居中。
+    /// 搜索球 / tab 圆按钮 / 搜索条的直径（搜索条同高）：60pt 给
+    /// 搜索图标存在感，行高 64pt 里垂直居中；下沉态迷你播放器
+    /// 也长到这个高度，三元素同高同线。
     private let ballSize: CGFloat = 60
-    /// tab 栏胶囊的上限宽度：不再占满剩余宽度，每格约 76pt，
-    /// 给搜索球腾空间；展开态整行（tab 栏 + 间距 + 搜索球）作为
-    /// 一组居中。窄屏上胶囊会自动再收窄，球尺寸不变。
-    private let tabBarMaxWidth: CGFloat = 312
+    /// tab 栏胶囊的上限宽度。展开态整行（胶囊 + 间距 + 搜索球）
+    /// 与浮动态迷你播放器等宽、左右边缘齐平：手机宽度上胶囊
+    /// 正好填满剩余空间（440pt 屏上 348pt），更宽的屏上整组
+    /// 居中、迷你播放器跟着整组宽度走，始终并齐。
+    private let tabBarMaxWidth: CGFloat = 348
     private let sideInset: CGFloat = 12
     private let spacing: CGFloat = 8
     private let miniHeight: CGFloat = 52
@@ -61,7 +69,8 @@ struct EchoBottomDock: View {
     }
 
     private var currentItem: GlassTabBar.Item? {
-        items.first { $0.tab == selection } ?? items.first
+        items.first { $0.tab == representativeTab }
+            ?? items.first { $0.tab == selection } ?? items.first
     }
 
     /// 一帧的完整布局：三个容器的 frame 全部由进度插值算出。
@@ -92,36 +101,39 @@ struct EchoBottomDock: View {
 
     private func makeLayout(width: CGFloat) -> DockLayout {
         let available = max(width - sideInset * 2, 0)
-        let expandedTabWidth = min(tabBarMaxWidth, max(available - ballSize - spacing, 0))
+        // 整组宽度：展开态底栏行与浮动态迷你播放器共用，左右
+        // 边缘齐平；下沉/搜索态的圆按钮、搜索球、搜索条也都
+        // 落在整组范围内，任何宽度下都对齐。
+        let groupWidth = min(available, tabBarMaxWidth + spacing + ballSize)
+        let groupX = (width - groupWidth) / 2
+        let expandedTabWidth = max(groupWidth - ballSize - spacing, 0)
         let rowY: CGFloat = player.hasCurrentTrack ? miniHeight + spacing : 0
 
-        // tab 胶囊：展开时与搜索球一组居中，收缩/搜索时缩到左侧圆按钮。
-        let expandedTabX = (width - (expandedTabWidth + spacing + ballSize)) / 2
-        let tabExpanded = CGRect(x: expandedTabX, y: rowY,
+        // tab 胶囊：展开时占整组左侧，收缩/搜索时缩到左侧圆按钮。
+        let tabExpanded = CGRect(x: groupX, y: rowY,
                                  width: expandedTabWidth, height: rowHeight)
-        let tabCircle = CGRect(x: sideInset, y: rowY + 2,
+        let tabCircle = CGRect(x: groupX, y: rowY + 2,
                                width: ballSize, height: ballSize)
         let morphProgress = max(collapseProgress, searchProgress)
 
-        // 搜索球：展开时贴着胶囊右侧（整组居中），下沉时滑到右边缘，
-        // 位置随收缩进度连续漂移，不跳变；搜索时再拉长成搜索条。
-        let ballX = lerp(expandedTabX + expandedTabWidth + spacing,
-                         width - sideInset - ballSize,
-                         collapseProgress)
-        let ballRect = CGRect(x: ballX, y: rowY + 2, width: ballSize, height: ballSize)
-        let fieldWidth = max(available - ballSize - spacing, 0)
-        let fieldRect = CGRect(x: sideInset + ballSize + spacing, y: rowY + 2,
+        // 搜索球：展开和下沉时都在整组右边缘（位置不变，不漂移），
+        // 搜索时从这里往左拉长成搜索条，圆按钮留在左侧。
+        let ballRect = CGRect(x: groupX + groupWidth - ballSize, y: rowY + 2,
+                              width: ballSize, height: ballSize)
+        let fieldWidth = max(groupWidth - ballSize - spacing, 0)
+        let fieldRect = CGRect(x: groupX + ballSize + spacing, y: rowY + 2,
                                width: fieldWidth, height: ballSize)
 
-        // 迷你播放器：浮动态整宽在底栏上方，下沉态落进行内、
-        // 圆按钮与搜索球之间。同一实例 frame 插值，明显看到它
-        // 往下掉并变窄。搜索时进度归零，升回浮动态。
+        // 迷你播放器：浮动态与底栏行等宽在上方，下沉态落进行内、
+        // 圆按钮与搜索球之间，高度长到 60pt 与两者同高同线。
+        // 同一实例 frame 插值，明显看到它往下掉并变窄。
+        // 搜索时进度归零，升回浮动态。
         let miniProgress = collapseProgress * (1 - searchProgress)
-        let miniFloating = CGRect(x: sideInset, y: 0, width: available, height: miniHeight)
-        let miniDocked = CGRect(x: sideInset + ballSize + spacing,
-                                y: rowY + (rowHeight - miniHeight) / 2,
-                                width: max(available - (ballSize + spacing) * 2, 0),
-                                height: miniHeight)
+        let miniFloating = CGRect(x: groupX, y: 0, width: groupWidth, height: miniHeight)
+        let miniDocked = CGRect(x: groupX + ballSize + spacing,
+                                y: rowY + 2,
+                                width: max(groupWidth - (ballSize + spacing) * 2, 0),
+                                height: ballSize)
 
         return DockLayout(
             tabRect: lerp(tabExpanded, tabCircle, morphProgress),
@@ -175,6 +187,7 @@ struct EchoBottomDock: View {
             GlassTabBar(
                 items: items,
                 selection: $selection,
+                focusTab: representativeTab,
                 onReselect: { tab in onReselect(tab) },
                 collapseProgress: layout.morphProgress,
                 expandedWidth: layout.expandedTabWidth

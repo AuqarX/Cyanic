@@ -38,10 +38,10 @@ extension View {
 }
 
 /// 悬浮底栏胶囊（四个 tab，图标 + 文字），复刻参考视频的形态：
-/// 选中项图标文字变红，底下有一块带阴影的液态玻璃衬底（原生底栏
-/// 的选中透镜）。点按切换 tab，整格都可点；手指在底栏上横滑时
-/// 衬底连续跟随手指、微微放大浮起、玻璃高光跟着手指走，滑到哪个
-/// tab 就实时切到哪个，松手后衬底用弹簧落定到该 tab 中央。
+/// 选中项图标文字变红，底下有一块阴影型衬底（柔和压暗的胶囊，
+/// 低调衬在选中 tab 下面，不浮起、不发亮）。点按切换 tab，整格
+/// 都可点；手指在底栏上横滑时衬底连续跟随手指，滑到哪个 tab
+/// 就实时切到哪个，松手后衬底用弹簧落定到该 tab 中央。
 ///
 ///   • 56pt 内容 + 4pt 内边 = 64pt 高，跟底栏行高一致；
 ///   • 原生液态玻璃胶囊 + 细边 + 阴影，深色背景上看得出是玻璃；
@@ -56,16 +56,20 @@ struct GlassTabBar: View {
 
     let items: [Item]
     @Binding var selection: IOSTab
+    /// 形变时代表当前页面的 tab：搜索态 selection 是 .search（不在
+    /// items 里），圆按钮要显示打开搜索前的那个 tab 图标，靠这个
+    /// 传进来；平时与 selection 相同。
+    var focusTab: IOSTab? = nil
     var onReselect: (IOSTab) -> Void = { _ in }
     /// 收缩形变进度：0 是展开的四 tab 胶囊，1 是左侧圆按钮。
-    /// 父级按这个进度插值本视图的 frame（宽 312→60、高 64→60），
-    /// 这里负责内部：四个标签的中心连续聚拢到容器中央，非选中
-    /// 标签在容器内部缩小淡出，选中图标全程可见、最后停在圆心；
-    /// 选中衬底随之收成圆并在末段让位给容器自身的玻璃。
+    /// 父级按这个进度插值本视图的 frame（宽→60、高 64→60），
+    /// 这里负责内部：四个标签的中心连续聚拢到容器中央，非代表
+    /// 标签在容器内部缩小淡出，代表图标全程可见、最后停在圆心；
+    /// 选中衬底随之收成圆并在末段淡出，圆按钮只剩玻璃 + 图标。
     var collapseProgress: CGFloat = 0
     /// 展开态胶囊宽度（父级算好的上限宽），标签展开位置按它排，
     /// 形变中容器变窄时标签位置才有稳定的出发点。
-    var expandedWidth: CGFloat = 312
+    var expandedWidth: CGFloat = 348
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -78,7 +82,9 @@ struct GlassTabBar: View {
 
     private var progress: CGFloat { min(max(collapseProgress, 0), 1) }
     private var contentHeight: CGFloat { 56 - 4 * progress }
-    private var iconSize: CGFloat { 23 - progress }
+    /// 展开 23pt，缩成圆按钮时 20pt：和 27pt 放大镜并排时
+    /// 视觉分量接近，不显得圆按钮大一圈。
+    private var iconSize: CGFloat { 23 - 3 * progress }
 
     private func smoothstep(_ from: CGFloat, _ to: CGFloat, _ value: CGFloat) -> CGFloat {
         let t = min(max((value - from) / max(to - from, 0.001), 0), 1)
@@ -90,9 +96,12 @@ struct GlassTabBar: View {
             let count = max(items.count, 1)
             // 标签的展开格宽按展开态宽度算，不随容器变窄而挤压变形。
             let cellW = max(expandedWidth - innerInset * 2, 0) / CGFloat(count)
-            let selectedIndex = items.firstIndex { $0.tab == selection } ?? 0
-            let expandedRestX = cellW * (CGFloat(selectedIndex) + 0.5)
-            // 衬底中心：展开时在选中格中央，收缩时连续滑到容器圆心；
+            // 衬底出发点和形变后留下的图标都认代表 tab：搜索态
+            // selection 是 .search，代表 tab 是打开搜索前的页面。
+            let focusIndex = items.firstIndex { $0.tab == (focusTab ?? selection) }
+                ?? items.firstIndex { $0.tab == selection } ?? 0
+            let expandedRestX = cellW * (CGFloat(focusIndex) + 0.5)
+            // 衬底中心：展开时在代表格中央，收缩时连续滑到容器圆心；
             // 横滑切 tab 时跟随手指（只在接近展开态时，父级那时才
             // 放行本视图的触摸）。
             let restX = expandedRestX + (geo.size.width / 2 - expandedRestX) * progress
@@ -102,13 +111,11 @@ struct GlassTabBar: View {
             let pillWidth = (cellW - 8) + (52 - (cellW - 8)) * progress
 
             ZStack(alignment: .leading) {
-                // 衬底要能收到触摸，交互液态玻璃的高光/形变才跟得上
-                // 手指；横滑期间微微放大浮起（原生透镜的幅度，别放
-                // 太大像缩放），松手落定恢复原尺寸。收缩末段衬底
-                // 淡出，圆按钮只剩容器玻璃 + 选中图标，不叠两层。
+                // 阴影型衬底：不浮起、不放大，滑动时贴着底栏跟随
+                // 手指；收缩末段淡出，圆按钮只剩容器玻璃 + 代表
+                // 图标，不叠两层。
                 selectionPill
                     .frame(width: pillWidth, height: contentHeight)
-                    .scaleEffect(isDragging ? 1.05 : 1.0)
                     .opacity(1 - smoothstep(0.45, 0.9, progress))
                     .position(x: pillX, y: geo.size.height / 2)
 
@@ -122,9 +129,8 @@ struct GlassTabBar: View {
                         .offset(y: 7 * progress)
                         .position(x: centerX, y: geo.size.height / 2)
                 }
-                // 标签层不挡触摸：点按/横滑本来就由整条底栏的容器
-                // 手势处理，触摸穿过去给衬底，交互玻璃才有响应；
-                // 整格可点的灵敏度不变。
+                // 标签层不挡触摸：点按/横滑由整条底栏的容器手势
+                // 处理，整格可点的灵敏度不变。
                 .allowsHitTesting(false)
             }
             // 整条底栏一个手势管点按 + 横滑：点哪切哪（整格可点，
@@ -142,11 +148,18 @@ struct GlassTabBar: View {
                                    lineWidth: 0.5)
         }
         .clipShape(Capsule())
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 12, y: 4)
+        // 阴影随收缩收敛到和搜索球一致（半径 8、y 3、黑 0.10），
+        // 下沉态三个元素投影一致，圆按钮不显得更大更浮。
+        .shadow(color: .black.opacity(colorScheme == .dark
+                                      ? 0.28 - 0.18 * progress : 0.10),
+                radius: 12 - 4 * progress, y: 4 - progress)
     }
 
     private func itemLabel(_ item: GlassTabBar.Item) -> some View {
         let isSelected = selection == item.tab
+        // 代表 tab（搜索态是打开搜索前的页面）图标全程保留并变红，
+        // 其余标签在容器内部缩小淡出。
+        let isFocus = item.tab == (focusTab ?? selection)
         return VStack(spacing: 3) {
             Image(systemName: item.icon)
                 .font(.system(size: iconSize, weight: .semibold))
@@ -156,12 +169,11 @@ struct GlassTabBar: View {
                 // 文字在收缩前段淡出，图标留到最后。
                 .opacity(1 - smoothstep(0, 0.55, progress))
         }
-        .foregroundStyle(isSelected
+        .foregroundStyle(isFocus
                          ? AnyShapeStyle(Theme.accent)
                          : AnyShapeStyle(Color.primary.opacity(0.8)))
-        // 非选中标签在容器内部缩小淡出；选中图标全程不透明。
-        .opacity(isSelected ? 1 : 1 - smoothstep(0.15, 0.7, progress))
-        .scaleEffect(isSelected ? 1 : 1 - 0.18 * progress)
+        .opacity(isFocus ? 1 : 1 - smoothstep(0.15, 0.7, progress))
+        .scaleEffect(isFocus ? 1 : 1 - 0.18 * progress)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 整格可点：不加的话只有图标和文字字形能点中，格子空白点不中。
         .contentShape(Rectangle())
@@ -176,24 +188,25 @@ struct GlassTabBar: View {
         }
     }
 
-    /// 选中项底下的胶囊衬底：浅 tint 填充保证静止时看得清是选中态，
-    /// 材质走 liquidGlass 的 Beans 配方（基底填充 + container 包裹
-    /// 的 .clear 交互玻璃，手指按下横滑时高光折射跟着走透镜感
-    /// 明显；iOS 26 以下回落材质），细边 + 柔和阴影保留，是原生
-    /// 底栏选中透镜的那块“阴影”。
+    /// 选中项底下的阴影型衬底：比底栏玻璃略压暗的柔和胶囊，
+    /// 像一块沉下去的阴影衬在选中 tab 下面——不发亮、不浮起、
+    /// 没有玻璃透镜高光，静止和滑动时都比底栏本身低调。选中态
+    /// 靠红色图标/文字 + 这块阴影区分。也不再是一层玻璃面，
+    /// 收缩形变时少一层玻璃同帧改尺寸，动画更稳。
     private var selectionPill: some View {
         Capsule(style: .continuous)
             .fill(colorScheme == .dark
-                  ? Color.white.opacity(0.14)
-                  : Color.black.opacity(0.06))
-            .liquidGlass(interactive: true, in: Capsule(style: .continuous))
+                  ? Color.black.opacity(0.22)
+                  : Color.black.opacity(0.055))
             .overlay {
                 Capsule(style: .continuous)
-                    .strokeBorder(.white.opacity(colorScheme == .dark ? 0.18 : 0.35),
+                    .strokeBorder(colorScheme == .dark
+                                  ? Color.white.opacity(0.06)
+                                  : Color.white.opacity(0.65),
                                   lineWidth: 0.5)
             }
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.18),
-                    radius: 8, y: 2)
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.10),
+                    radius: 5, y: 2)
     }
 
     private func index(for x: CGFloat, cellW: CGFloat, count: Int) -> Int {
@@ -205,8 +218,8 @@ struct GlassTabBar: View {
             .onChanged { value in
                 guard !items.isEmpty else { return }
                 if !isDragging {
-                    // 先确认是横滑意图再“抬起”衬底（放大浮起），普通
-                    // 点按走 onEnded 的滑动落定，不会瞬移到手指底下。
+                    // 先确认是横滑意图再让衬底跟手，普通点按走
+                    // onEnded 的滑动落定，不会瞬移到手指底下。
                     guard abs(value.translation.width) >= 8 else { return }
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
                         isDragging = true

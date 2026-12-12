@@ -782,6 +782,8 @@ struct SettingsView: View {
         .onAppear {
 #if os(iOS)
             CrashCatcher.mark("设置页面 onAppear")
+            // 进设置页整组底栏隐藏（含设置的子页面，子页面不复位）。
+            BottomDockVisibilityStore.shared.setSettingsActive(true)
 #endif
         }
         .onDisappear {

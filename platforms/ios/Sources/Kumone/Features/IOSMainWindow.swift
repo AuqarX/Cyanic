@@ -16,6 +16,7 @@ public struct IOSMainWindow: View {
     @StateObject private var startup = IOSStartupCoordinator.shared
     @ObservedObject private var deviceReporter = DeviceReporter.shared
     @StateObject private var bottomCollapse = BottomBarCollapseStore.shared
+    @StateObject private var dockVisibility = BottomDockVisibilityStore.shared
     @StateObject private var workoutChrome = WorkoutChrome.shared
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
@@ -996,20 +997,32 @@ public struct IOSMainWindow: View {
     }
 
     /// 底栏 + 迷你播放器：搜索球展开、迷你播放器下沉都在这一套里。
+    /// 进设置页（从「我的」push 进去，含设置的子页面）整组底栏滑出
+    /// 隐藏，退出恢复；只限设置页，其他页面照常显示。保持挂载只做
+    /// 位移 + 透明度过渡，不重建 dock，回来不闪烁、状态不丢。
     @ViewBuilder
     private var bottomDock: some View {
         if workoutChrome.active {
             EmptyView()
         } else {
+            let dockHidden = dockVisibility.settingsActive
+                && (selectedTab == .profile || selectedTab == .settings)
             EchoBottomDock(
                 items: barItems,
                 selection: $selectedTab,
+                representativeTab: (showSearch || selectedTab == .search)
+                    ? lastPrimaryTab : selectedTab,
                 searching: $showSearch,
                 transitionNamespace: nowPlayingTransition,
                 onReselect: { tab in popToRoot(tab) },
                 onSearchTap: { openSearch() },
                 onCloseSearch: { closeSearch() }
             )
+            .offset(y: dockHidden ? 150 : 0)
+            .opacity(dockHidden ? 0 : 1)
+            .allowsHitTesting(!dockHidden)
+            .accessibilityHidden(dockHidden)
+            .animation(.spring(response: 0.38, dampingFraction: 0.9), value: dockHidden)
         }
     }
 
@@ -1287,104 +1300,89 @@ enum BeansScrollCollapse {
     static let coordinateSpace = "beans.bottomBarScroll"
     /// 内容确实滑下去一截的判定线（精选搜索走哪套界面看这个）。
     static let triggerOffset: CGFloat = 14
-    /// 跟手收缩的滚动行程：累积滚动 72pt，底栏从完全展开
-    /// 连续形变到完全收起；反向滚动按同一比例立刻反向。
-    static let scrubDistance: CGFloat = 72
+    /// 往下滚过这条线就触发收缩（弹簧形变，不再跟手 scrub：
+    /// scrub 时每帧改 @Published 进度，整棵 dock 树跟着滚动一起
+    /// 重渲染，多层玻璃同帧改尺寸，真机上明显卡顿；阈值触发的
+    /// 弹簧和搜索展开同一条动画路径，那个手感是丝滑的）。
+    static let collapseThreshold: CGFloat = 56
+    /// 回到顶部判定：偏移落到这条线以内才展开，往回滚不展开。
+    static let topEpsilon: CGFloat = 1
 }
 
-/// 底栏收缩状态。核心是连续的 `collapseProgress`（0 展开、1 收起）：
-/// 滚动观察把偏移增量喂进来，进度按增量累积并 clamp，底栏所有
-/// frame 都由这个进度插值，所以手指推多少、形变多少，反向滚立刻
-/// 反向。滚动停在中间时用弹簧落定到最近的一端，不卡半成品形态。
-/// `isCollapsed` 只表示落定后的状态，给搜索路由等布尔判断用。
+/// 底栏收缩状态。`collapseProgress`（0 展开、1 收起）只由弹簧
+/// 动画驱动：往下滚过阈值收起，往回滚保持收起，滚回顶部才展开
+/// （和 Apple Music 一致）。滚动过程中不写任何 @Published，
+/// dock 不参与滚动帧渲染，收缩动画走和搜索展开相同的弹簧路径。
+/// `isCollapsed` 是落定状态，给搜索路由等布尔判断用。
 final class BottomBarCollapseStore: ObservableObject {
     static let shared = BottomBarCollapseStore()
 
     @Published private(set) var isCollapsed = false
-    /// 连续收缩进度 0...1，滚动 scrub 直接驱动它（不带动画，
-    /// 跟手）；落定/手动展开收起时才用弹簧动画它。
+    /// 连续收缩进度 0...1，底栏所有 frame 由它插值；只在弹簧
+    /// 动画里变化，滚动本身不直接写它。
     @Published private(set) var collapseProgress: CGFloat = 0
     /// 内容确实滑过一截。手动展开底栏时它仍为真，用来判断精选搜索小球该走哪套界面。
     @Published private(set) var hasScrolledDown = false
-    /// 用户点小球手动展开后，切换到别的已滚动页面时先保持展开；
-    /// 同一页面再往下滚则解除，重新跟手收起（和原生一致）。
+    /// 用户点小球手动展开后先保持展开；同一页面再往下滚过一段
+    /// 行程（从展开时的偏移再往下 collapseThreshold）才重新收起。
     private var userExpanded = false
-    /// 上一次上报偏移的滚动源和它的偏移：增量只在同一源内算，
-    /// 换页面/进详情时按新源的绝对偏移同步状态，避免把两个
-    /// 页面的偏移差误算成一次大滚动。
+    private var expandAnchorOffset: CGFloat = 0
+    /// 上一次上报偏移的滚动源和它的偏移：换页面/进详情时按新源
+    /// 的绝对偏移同步状态，避免把两个页面的偏移差误判成滚动。
     private var lastSource: UUID?
     private var lastOffset: CGFloat?
-    /// 手指还按在滚动视图上时不落定，形变停在手指停的位置。
-    private var isScrollInteracting = false
-    private var settleWorkItem: DispatchWorkItem?
 
     func update(offset: CGFloat, source: UUID? = nil) {
         guard offset.isFinite else { return }
         let down = offset > BeansScrollCollapse.triggerOffset
         if hasScrolledDown != down { hasScrolledDown = down }
-        if !down { userExpanded = false }
 
         let sourceChanged = source != nil && source != lastSource
         if sourceChanged || lastOffset == nil {
             // 换了滚动源（切 tab、进/出详情页）：按新源的绝对位置
-            // 同步落定状态，弹簧过渡，不把偏移差当滚动增量。
+            // 同步落定状态，弹簧过渡。已滑下去的页面保持收起，
+            // 在顶部的页面展开。
             lastSource = source
             lastOffset = offset
-            cancelSettle()
-            let target: CGFloat = (down && !userExpanded) ? 1 : 0
-            animateProgress(to: target)
+            expandAnchorOffset = offset
+            if offset <= BeansScrollCollapse.topEpsilon {
+                userExpanded = false
+                animateProgress(to: 0)
+            } else if down && !userExpanded {
+                animateProgress(to: 1)
+            }
             return
         }
-
-        let delta = offset - (lastOffset ?? offset)
         lastOffset = offset
-        guard delta != 0 else { return }
-        // 回到顶部（含下拉过冲）必然完全展开，不留半成品进度。
-        if offset <= 0 {
-            cancelSettle()
-            setProgress(0)
+
+        // 回到顶部（含下拉过冲）才展开；往回滚的中间过程不展开。
+        if offset <= BeansScrollCollapse.topEpsilon {
+            userExpanded = false
+            animateProgress(to: 0)
             return
         }
-        // 手动展开后同一页面再往下滚：解除保持，重新跟手收起。
-        if delta > 0 { userExpanded = false }
-        // 跟手 scrub：进度按滚动增量累积，不带动画，手指停哪
-        // 形变停哪；快速来回滑也只是进度来回走，不卡中间态。
-        setProgress(collapseProgress + delta / BeansScrollCollapse.scrubDistance)
-        scheduleSettle()
-    }
-
-    /// iOS 18 滚动阶段：手指跟踪/按住时不落定，松手进入
-    /// 减速/静止后再落定。探针式观察没有阶段，靠停更防抖。
-    func updateScrollInteraction(_ active: Bool) {
-        isScrollInteracting = active
-        if active {
-            cancelSettle()
-        } else {
-            scheduleSettle(delay: 0.08)
+        guard !isCollapsed else { return }
+        if userExpanded {
+            // 手动展开后同一页面再往下滚过一段行程，重新收起。
+            if offset > expandAnchorOffset + BeansScrollCollapse.collapseThreshold {
+                userExpanded = false
+                animateProgress(to: 1)
+            }
+        } else if offset > BeansScrollCollapse.collapseThreshold {
+            animateProgress(to: 1)
         }
     }
 
     func expandByUser() {
         userExpanded = true
-        cancelSettle()
+        expandAnchorOffset = lastOffset ?? 0
         animateProgress(to: 0)
     }
 
-    /// 下滑迷你播放器：直接收起底栏。之后往回滚会跟手展开。
+    /// 下滑迷你播放器：直接收起底栏。之后滚回顶部或点圆按钮展开。
     func collapseByUser() {
         userExpanded = false
-        cancelSettle()
         animateProgress(to: 1)
-    }
-
-    private func setProgress(_ value: CGFloat) {
-        let clamped = min(max(value, 0), 1)
-        if clamped != collapseProgress { collapseProgress = clamped }
-        if clamped >= 0.999 {
-            if !isCollapsed { isCollapsed = true }
-        } else if clamped <= 0.001 {
-            if isCollapsed { isCollapsed = false }
-        }
     }
 
     private func animateProgress(to target: CGFloat) {
@@ -1395,24 +1393,20 @@ final class BottomBarCollapseStore: ObservableObject {
             isCollapsed = collapsed
         }
     }
+}
 
-    /// 滚动停更一小段时间后落定到最近的一端（过半收起、
-    /// 未过半展开）。手指还按着时不落定。
-    private func scheduleSettle(delay: TimeInterval = 0.18) {
-        cancelSettle()
-        guard collapseProgress > 0.001, collapseProgress < 0.999,
-              !isScrollInteracting else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.isScrollInteracting else { return }
-            self.animateProgress(to: self.collapseProgress >= 0.5 ? 1 : 0)
-        }
-        settleWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
+/// 设置页是否在前台：进设置页整组底栏隐藏，退出恢复。设置页是
+/// 从「我的」push 进去的（selectedTab 不变），所以由设置页出现/
+/// 我的页回到根部来置位复位；设置的子页面不复位，整个设置栈
+/// 都隐藏。主窗口再按 selectedTab 把关，程序化切 tab 不会把
+/// 隐藏状态带到别的页面。
+final class BottomDockVisibilityStore: ObservableObject {
+    static let shared = BottomDockVisibilityStore()
 
-    private func cancelSettle() {
-        settleWorkItem?.cancel()
-        settleWorkItem = nil
+    @Published private(set) var settingsActive = false
+
+    func setSettingsActive(_ active: Bool) {
+        if settingsActive != active { settingsActive = active }
     }
 }
 
@@ -1443,7 +1437,7 @@ struct BeansScrollCollapseTracker: ViewModifier {
 }
 
 /// 挂在 ScrollView 本身，用系统滚动几何驱动底栏折叠（iOS 18+）：
-/// 偏移增量驱动跟手 scrub，滚动阶段决定何时落定。
+/// 只上报绝对偏移，收起/展开由阈值和是否回到顶部决定。
 struct BeansScrollCollapseScrollModifier: ViewModifier {
     @State private var sourceID = UUID()
 
@@ -1454,11 +1448,6 @@ struct BeansScrollCollapseScrollModifier: ViewModifier {
                     geometry.contentOffset.y + geometry.contentInsets.top
                 } action: { _, offset in
                     BottomBarCollapseStore.shared.update(offset: offset, source: sourceID)
-                }
-                .onScrollPhaseChange { _, phase in
-                    BottomBarCollapseStore.shared.updateScrollInteraction(
-                        phase == .interacting || phase == .tracking
-                    )
                 }
         } else {
             content
@@ -1632,8 +1621,8 @@ struct IOSMiniPlayerBar: View {
     @AppStorage("moumusic.miniPlayerSwipeTracks") private var swipeTracksEnabled = true
     let presentation: Presentation
     /// 底栏 dock 形变进度：0 是浮在底栏上方的整宽条，1 是落进
-    /// 底栏行的窄胶囊。非空时内部布局（封面尺寸/圆角、字号、
-    /// 下一首按钮宽度）全部随进度连续插值，同一个视图实例从头
+    /// 底栏行的窄胶囊。非空时内部布局（高度、封面尺寸/圆角、
+    /// 下一首按钮宽度）随进度连续插值，同一个视图实例从头
     /// 到尾，内容不换一套、不淡出；为空时沿用 presentation 的
     /// 固定形态（系统 accessory 等旧路径）。
     var dockMorphProgress: CGFloat? = nil
@@ -1683,7 +1672,11 @@ struct IOSMiniPlayerBar: View {
     private var playerBarSurface: some View {
         if presentation.drawsBackground {
             content
-                .frame(height: presentation.fixedHeight)
+                // dock 形变时高度 52→60 连续长高，下沉后和圆按钮/
+                // 搜索球同高同线，不再矮一截。
+                .frame(height: dockMorphProgress != nil
+                       ? lerp(52, 60)
+                       : presentation.fixedHeight)
                 .liquidGlass(in: Capsule())
                 .overlay {
                     Capsule()
@@ -1708,7 +1701,7 @@ struct IOSMiniPlayerBar: View {
 
             Button(action: player.togglePlayPause) {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: lerp(15, 14), weight: .bold))
+                    .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(.primary)
                     .frame(width: controlWidth, height: 44)
                     .contentShape(Rectangle())
@@ -1737,14 +1730,14 @@ struct IOSMiniPlayerBar: View {
             }
         }
         .padding(.leading, lerp(12, 10))
-        .padding(.trailing, lerp(6, 2))
+        .padding(.trailing, lerp(6, 4))
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity)
     }
 
     private var controlWidth: CGFloat {
         if presentation.isInline || presentation.isCompact { return 40 }
-        return lerp(38, 28)
+        return lerp(38, 32)
     }
 
     /// 迷你播放器第二行：默认歌词，可在设置里改回歌手。
@@ -1798,7 +1791,7 @@ struct IOSMiniPlayerBar: View {
     private var coverShape: AnyShape {
         if dockMorphProgress != nil {
             return AnyShape(RoundedRectangle(
-                cornerRadius: lerp(Theme.Radius.small, 14),
+                cornerRadius: lerp(Theme.Radius.small, 16),
                 style: .continuous
             ))
         }
@@ -1810,18 +1803,21 @@ struct IOSMiniPlayerBar: View {
     private var artworkSize: CGFloat {
         if presentation.isInline { return 28 }
         if presentation.isCompact { return 26 }
-        return lerp(36, 28)
+        return lerp(36, 32)
     }
 
+    // 字号不随形变插值：逐帧改字号会让两行文字（含跑马灯测量）
+    // 每帧重排，是收缩动画卡顿的来源之一；下沉后胶囊高 60pt，
+    // 浮动态字号放得下，固定字号观感也更稳。
     private var titleUIFont: UIFont {
         .systemFont(ofSize: presentation.isInline ? 10
-                    : (presentation.isCompact ? 12 : lerp(13.5, 12)),
+                    : (presentation.isCompact ? 12 : 13.5),
                     weight: .semibold)
     }
 
     private var artistUIFont: UIFont {
         .systemFont(ofSize: presentation.isInline ? 8
-                    : (presentation.isCompact ? 9 : lerp(10.5, 9)))
+                    : (presentation.isCompact ? 9 : 10.5))
     }
 
     private var titleFont: Font {
@@ -1835,7 +1831,7 @@ struct IOSMiniPlayerBar: View {
     private var metadataSpacing: CGFloat {
         if presentation.isInline { return 6 }
         if presentation.isCompact { return 12 }
-        return lerp(3, 2)
+        return 3
     }
 
     private var nowPlayingAccessibilityLabel: String {
