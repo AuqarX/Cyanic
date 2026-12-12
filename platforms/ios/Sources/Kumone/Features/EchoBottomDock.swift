@@ -50,7 +50,13 @@ struct EchoBottomDock: View {
     @Namespace private var dockMorphNamespace
 
     private let rowHeight: CGFloat = 64
-    private let ballSize: CGFloat = 52
+    /// 搜索球 / tab 圆按钮 / 搜索条的直径（搜索条同高）：放大到
+    /// 60pt 给搜索图标存在感，行高 64pt 里垂直居中。
+    private let ballSize: CGFloat = 60
+    /// tab 栏胶囊的上限宽度：不再占满剩余宽度，每格约 76pt，
+    /// 给搜索球腾空间；整行（tab 栏 + 间距 + 搜索球）作为一组
+    /// 居中，左右边距均衡。窄屏上胶囊会自动再收窄，球尺寸不变。
+    private let tabBarMaxWidth: CGFloat = 312
     private let sideInset: CGFloat = 12
 
     /// 底栏是不是收起来了（页面往下滚且「随滚动收起」开着）。
@@ -136,6 +142,7 @@ struct EchoBottomDock: View {
                 GlassTabBar(items: items, selection: $selection) { tab in
                     onReselect(tab)
                 }
+                .frame(maxWidth: tabBarMaxWidth)
                 .transition(.opacity.animation(.easeOut(duration: 0.2)))
                 // 搜索球在展开/下沉两态位置尺寸不变，配对后原地保持；
                 // 点搜索时从这里连续拉长成搜索条。
@@ -153,7 +160,7 @@ struct EchoBottomDock: View {
             action()
         } label: {
             Image(systemName: currentItem?.icon ?? "house")
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: 22, weight: .semibold))
                 .symbolVariant(.fill)
                 .foregroundStyle(Theme.accent)
                 .frame(width: ballSize, height: ballSize)
@@ -174,9 +181,9 @@ struct EchoBottomDock: View {
             onSearchTap()
         } label: {
             Image(systemName: "magnifyingglass")
-                // 放大镜是描边字形，同 pt 数比 tab 的填充图标（23pt）显小，
-                // 24pt 视觉上才和 tab 图标差不多大。
-                .font(.system(size: 24, weight: .semibold))
+                // 放大镜是描边字形，同 pt 数比 tab 的填充图标（23pt）显小；
+                // 球放大到 60pt 后图标给到 27pt，存在感才够。
+                .font(.system(size: 27, weight: .semibold))
                 .foregroundStyle(Theme.accent)
                 .frame(width: ballSize, height: ballSize)
                 .liquidGlass(interactive: true, in: Circle())
