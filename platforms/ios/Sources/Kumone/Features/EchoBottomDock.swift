@@ -150,7 +150,8 @@ struct EchoBottomDock: View {
             onSearchTap()
         } label: {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 18, weight: .semibold))
+                // 放大镜字形偏细，22pt 才跟 52pt 的球匹配（tab 圆按钮是 20pt）。
+                .font(.system(size: 22, weight: .semibold))
                 .foregroundStyle(Theme.accent)
                 .frame(width: ballSize, height: ballSize)
                 .liquidGlass(interactive: true, in: Circle())
