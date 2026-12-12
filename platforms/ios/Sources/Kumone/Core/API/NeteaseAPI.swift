@@ -1437,7 +1437,8 @@ enum NeteaseAPI {
             let artist: Artist
         }
         guard id > 0 else { return [] }
-        let artist = try await client.eapi(Response.self, "/api/v1/artist/\(id)").artist
+        let response: Response = try await client.eapi("/api/v1/artist/\(id)")
+        let artist = response.artist
         return (artist.alias ?? []) + [artist.trans].compactMap { $0 } + (artist.transNames ?? [])
     }
 
