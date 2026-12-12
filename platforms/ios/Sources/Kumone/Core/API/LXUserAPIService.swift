@@ -462,7 +462,7 @@ final class LXUserAPIService: ObservableObject {
             let returnedDuration = TimeInterval(data.time) / 1000
             let minimumFullLength = max(45, track.duration * 0.65)
             if returnedDuration < minimumFullLength {
-                throw LXError.sourceUnavailable("官方账号只返回试听片段")
+                throw LXError.sourceUnavailable("官方账号只返回试听片段（返回时长 \(Int(returnedDuration))s / 歌曲时长 \(Int(track.duration))s）")
             }
         }
         return ResolvedURL(

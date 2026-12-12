@@ -116,7 +116,9 @@ enum MeloXNeteaseAdapter {
     }
 
     static func playlistSummaries(from playlists: [MeloXPlaylist]) -> [PlaylistSummary] {
-        playlists.map(playlistSummary(from:))
+        // id 0 is the lenient decoder's missing-id placeholder; such an
+        // entry cannot be opened, so drop it instead of showing a dead card.
+        playlists.filter { $0.id > 0 }.map(playlistSummary(from:))
     }
 
     static func playlistDetail(from playlist: MeloXPlaylist) -> PlaylistDetail {

@@ -19,10 +19,14 @@ enum NeteaseAPIError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .http(let status): return String(localized: "网络错误 (\(status))")
-        case .business(let code, let message): return message ?? String(localized: "接口错误 (\(code))")
+        case .business(let code, let message):
+            if let message, !message.isEmpty {
+                return "\(message) (接口错误 \(code))"
+            }
+            return String(localized: "接口错误 (\(code))")
         case .needLogin: return String(localized: "需要登录")
-        case .decoding: return String(localized: "数据加载失败，请稍后重试")
-        case .emptyResponse: return String(localized: "数据加载失败，请稍后重试")
+        case .decoding(let detail): return "数据加载失败：\(detail)"
+        case .emptyResponse(let status): return "服务器返回空响应 (HTTP \(status))，请稍后重试"
         }
     }
 }
@@ -143,33 +147,48 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         domain: String = "https://interface.music.163.com",
         cookieOS: String? = nil
     ) async throws -> Response {
-        var requestData = data
-        let header = eapiHeader(
-            requiresCheckToken: requiresCheckToken,
-            authenticated: authenticated,
-            cookieOS: cookieOS
-        )
-        requestData["header"] = header
-        requestData["e_r"] = false
-        let json = try jsonString(requestData)
-        let message = "nobody\(uri)use\(json)md5forencrypt"
-        let digest = Insecure.MD5.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
-        let payload = "\(uri)-36cd479b6b5-\(json)-36cd479b6b5-\(digest)"
-        let params = try aesECB(Data(payload.utf8), key: "e82ckenh8dichen8")
-            .map { String(format: "%02X", $0) }
-            .joined()
         let path = uri.replacingOccurrences(of: "/api/", with: "/eapi/")
         guard let url = URL(string: "\(domain)\(path)") else {
             throw NeteaseAPIError.decoding("request encoding")
         }
-        return try await send(
-            url: url,
-            form: ["params": params],
-            userAgent: authenticated
-                ? "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
-                : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
-            cookieHeaderOverride: authenticated ? encodedCookieHeader(header) : nil
-        )
+        // eapi endpoints occasionally answer HTTP 200 with an empty body
+        // through CFNetwork, the same failure weapi retries three times.
+        // Retry once with a freshly built header (new requestId); callers
+        // that switch transport on `emptyResponse` still see it after the
+        // retry is exhausted.
+        for attempt in 0..<2 {
+            var requestData = data
+            let header = eapiHeader(
+                requiresCheckToken: requiresCheckToken,
+                authenticated: authenticated,
+                cookieOS: cookieOS
+            )
+            requestData["header"] = header
+            requestData["e_r"] = false
+            let json = try jsonString(requestData)
+            let message = "nobody\(uri)use\(json)md5forencrypt"
+            let digest = Insecure.MD5.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+            let payload = "\(uri)-36cd479b6b5-\(json)-36cd479b6b5-\(digest)"
+            let params = try aesECB(Data(payload.utf8), key: "e82ckenh8dichen8")
+                .map { String(format: "%02X", $0) }
+                .joined()
+            do {
+                return try await send(
+                    url: url,
+                    form: ["params": params],
+                    userAgent: authenticated
+                        ? "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
+                        : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
+                    cookieHeaderOverride: authenticated ? encodedCookieHeader(header) : nil
+                )
+            } catch NeteaseAPIError.emptyResponse(let statusCode) {
+                guard attempt == 0 else {
+                    throw NeteaseAPIError.emptyResponse(statusCode)
+                }
+                try await Task.sleep(for: .milliseconds(180))
+            }
+        }
+        throw NeteaseAPIError.decoding("invalid response")
     }
 
     func weapi<Response: Decodable>(
@@ -282,21 +301,60 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
             Self.log.error("HTTP \(httpResponse.statusCode) for \(httpResponse.url?.path ?? "?")")
             throw NeteaseAPIError.http(httpResponse.statusCode)
         }
-        guard !data.isEmpty else {
+        // A whitespace-only body is the same empty-body failure as a
+        // zero-byte one; both must reach callers as `emptyResponse` so the
+        // weapi retry / transport-switch logic engages.
+        let bodyText = String(data: data, encoding: .utf8) ?? ""
+        let trimmedBody = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBody.isEmpty else {
             throw NeteaseAPIError.emptyResponse(httpResponse.statusCode)
         }
         do {
             return try JSONDecoder().decode(Response.self, from: data)
         } catch {
             Self.log.error("Decoding \(String(describing: Response.self)) failed: \(error)")
+            // `{}` / `null` bodies carry no payload at all: treat them as
+            // empty responses so retries and transport switches engage
+            // instead of surfacing a hard decoding failure.
+            if trimmedBody == "{}" || trimmedBody == "null" {
+                throw NeteaseAPIError.emptyResponse(httpResponse.statusCode)
+            }
             let payload = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
-            if let code = payload?["code"] as? Int {
+            let code = Self.businessCode(from: payload?["code"])
+            let message = payload?["message"] as? String
+                ?? payload?["msg"] as? String
+            if let code, !(200..<300).contains(code) {
                 if code == 301 { throw NeteaseAPIError.needLogin }
-                let message = payload?["message"] as? String
-                    ?? payload?["msg"] as? String
                 throw NeteaseAPIError.business(code: code, message: message)
             }
-            throw NeteaseAPIError.decoding(String(describing: error))
+            // The server answered success (or sent no business code) but
+            // the payload did not match the model. That is a decoding
+            // failure, not a business error — reporting it as
+            // "接口错误 (200)" hid the real cause. Surface the server
+            // code/message, a body excerpt and the decoding error so the
+            // mismatch can be located from the error text alone.
+            let excerpt = trimmedBody
+                .replacingOccurrences(of: "\n", with: " ")
+                .prefix(180)
+            let decodeDetail = String(String(describing: error).prefix(160))
+            var detail = "code=\(code.map(String.init) ?? "-")"
+            if let message, !message.isEmpty { detail += " msg=\(message)" }
+            detail += " body=\(excerpt) err=\(decodeDetail)"
+            Self.log.error("Decoding \(String(describing: Response.self)) detail: \(detail)")
+            throw NeteaseAPIError.decoding(detail)
+        }
+    }
+
+    /// NetEase business codes arrive as JSON numbers on most routes but as
+    /// strings on a few; accept both (and `NSNumber` bridging).
+    private static func businessCode(from raw: Any?) -> Int? {
+        switch raw {
+        case let number as NSNumber:
+            return number.intValue
+        case let string as String:
+            return Int(string)
+        default:
+            return nil
         }
     }
 

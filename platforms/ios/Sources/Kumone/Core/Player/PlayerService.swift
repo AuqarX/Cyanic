@@ -2365,7 +2365,7 @@ final class PlayerService: ObservableObject {
                 ), let rawURL = data.url, let url = validAudioURL(rawURL) {
                     guard data.time <= 0 || track.duration <= 0
                         || TimeInterval(data.time) / 1000 >= max(45, track.duration * 0.65) else {
-                        lastOfficialFailure = "官方账号只返回试听片段"
+                        lastOfficialFailure = "官方账号只返回试听片段（返回时长 \(data.time / 1000)s / 歌曲时长 \(Int(track.duration))s）"
                         return nil
                     }
                     return OfficialAudio(

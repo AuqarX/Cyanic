@@ -7,10 +7,12 @@ import AppKit
 
 /// 发现页（照 MeloX「发现」的形态重写）：顶部横滑分类
 /// （推荐歌单 / 排行榜 / 精品歌单 / 全部 / 各曲风），下面
-/// 是精选横滑大卡，再下面是同分类的歌单网格。数据走 Echo
-/// 现有接口层：推荐歌单走各平台推荐、排行榜走官方榜、
-/// 精品歌单网易走每日推荐资源、曲风走歌单搜索；汽水没有
-/// 歌单广场，曲风分类直接出歌曲列表。
+/// 是精选横滑大卡，再下面是同分类的歌单网格。网易云分类
+/// 与 MeloX `playlists(category:limit:)` 一致：推荐走
+/// personalized、排行榜走 toplist、精品走 highquality/list、
+/// 其余走 playlist/list 的 cat 分类；其他平台走 Echo 现有
+/// 接口层（各平台推荐、官方榜、歌单搜索）；汽水没有歌单
+/// 广场，曲风分类直接出歌曲列表。
 @MainActor
 final class DiscoverViewModel: ObservableObject {
     static let shared = DiscoverViewModel()
@@ -69,18 +71,32 @@ final class DiscoverViewModel: ObservableObject {
         }
     }
 
+    /// MeloX ExploreView 的 LoadingPhase：空状态只在 `.loaded`
+    /// 且结果确为空时出现，失败只在重试耗尽后以 `.failed` 出现，
+    /// 加载中绝不闪「暂无歌单」或失败文案。
+    enum Phase: Equatable {
+        case loading
+        case loaded
+        case failed(String)
+    }
+
     @Published var platform: LXCatalogPlatform = .kw
     @Published var category = "推荐歌单"
     @Published var items: [Item] = []
     /// 汽水曲风分类的歌曲结果（没有歌单广场时出歌曲）。
     @Published var tracks: [Track] = []
-    @Published var isLoading = false
-    @Published var errorMessage: String?
+    @Published var phase: Phase = .loading
 
     private var cache: [String: [Item]] = [:]
     private var trackCache: [String: [Track]] = [:]
     private var loadTask: Task<Void, Never>?
     private var requestGeneration = 0
+    /// 正在执行的 load 的 generation：.task 与 loadTask 两条入口
+    /// 同代只放行一个，避免先完成者清掉加载态、后完成者覆盖，
+    /// 造成「失败→成功」的闪烁。
+    private var inFlightGeneration: Int?
+    /// 当前展示内容对应的 cacheKey（MeloX 的 loadedCategory）。
+    private var loadedKey: String?
     private var lastHomeKey: String?
 
     private func cacheKey(_ category: String) -> String {
@@ -97,10 +113,19 @@ final class DiscoverViewModel: ObservableObject {
         self.platform = platform
         requestGeneration += 1
         loadTask?.cancel()
-        isLoading = false
+        // 同步进入加载态（MeloX selectCategory 的做法）：先置
+        // isLoading=false 再等 Task 置 true 会闪一帧「暂无歌单」。
+        if let cached = cache[cacheKey(category)] {
+            items = cached
+            tracks = trackCache[cacheKey(category)] ?? []
+            loadedKey = cacheKey(category)
+            phase = .loaded
+            return
+        }
         items = []
         tracks = []
-        errorMessage = nil
+        loadedKey = nil
+        phase = .loading
         loadTask = Task { await load(category: category) }
     }
 
@@ -109,15 +134,17 @@ final class DiscoverViewModel: ObservableObject {
         category = newCategory
         requestGeneration += 1
         loadTask?.cancel()
-        isLoading = false
-        errorMessage = nil
         if let cached = cache[cacheKey(newCategory)] {
             items = cached
             tracks = trackCache[cacheKey(newCategory)] ?? []
+            loadedKey = cacheKey(newCategory)
+            phase = .loaded
             return
         }
         items = []
         tracks = []
+        loadedKey = nil
+        phase = .loading
         loadTask = Task { await load(category: newCategory) }
     }
 
@@ -126,42 +153,115 @@ final class DiscoverViewModel: ObservableObject {
         trackCache[cacheKey(category)] = nil
         requestGeneration += 1
         loadTask?.cancel()
-        isLoading = false
-        errorMessage = nil
+        phase = .loading
         await load(category: category, force: true)
+    }
+
+    /// 失败页的重试：真正重发请求（绕过缓存与已加载短路）。
+    func retry() {
+        requestGeneration += 1
+        loadTask?.cancel()
+        phase = .loading
+        loadTask = Task { await load(category: category, force: true) }
     }
 
     func load(category requested: String, force: Bool = false) async {
         let key = cacheKey(requested)
-        if !force, let cached = cache[key] {
-            items = cached
-            tracks = trackCache[key] ?? []
-            return
+        if !force {
+            // 已在展示这一分类的结果时直接返回（MeloX 的
+            // loadedCategory 短路），避免 .task 重入重复请求。
+            if loadedKey == key, phase != .loading { return }
+            if let cached = cache[key] {
+                items = cached
+                tracks = trackCache[key] ?? []
+                loadedKey = key
+                phase = .loaded
+                return
+            }
         }
         let generation = requestGeneration
-        isLoading = true
+        guard inFlightGeneration != generation else { return }
+        inFlightGeneration = generation
         defer {
-            if generation == requestGeneration { isLoading = false }
+            if inFlightGeneration == generation { inFlightGeneration = nil }
+        }
+        phase = .loading
+
+        // 服务端间歇回空包有两种形态：零字节空体（传输层抛
+        // emptyResponse，eapi 无重试）与 code=200 但列表为空。
+        // 两者都在这里统一重试，重试耗尽才落到空/失败状态。
+        var lastError: Error?
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: 600_000_000 * UInt64(attempt))
+                } catch {
+                    return
+                }
+                guard generation == requestGeneration, category == requested else { return }
+            }
+            do {
+                let result = try await fetch(category: requested)
+                guard generation == requestGeneration, category == requested else { return }
+                if result.items.isEmpty, result.tracks.isEmpty, attempt < 2 {
+                    continue
+                }
+                // 空结果不进缓存：偶发空包不该在切回来时继续
+                // 冒充「暂无歌单」，下次进入会重新请求。
+                if !result.items.isEmpty || !result.tracks.isEmpty {
+                    cache[key] = result.items
+                    trackCache[key] = result.tracks
+                }
+                items = result.items
+                tracks = result.tracks
+                loadedKey = key
+                phase = .loaded
+                return
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+                guard generation == requestGeneration, category == requested else { return }
+                lastError = error
+            }
         }
 
-        do {
-            let result = try await fetch(category: requested)
-            guard generation == requestGeneration, category == requested else { return }
-            cache[key] = result.items
-            trackCache[key] = result.tracks
-            items = result.items
-            tracks = result.tracks
-            errorMessage = result.items.isEmpty && result.tracks.isEmpty
-                ? "当前分类暂时没有内容，请切换分类或稍后重试"
-                : nil
-        } catch {
-            guard generation == requestGeneration, category == requested else { return }
-            if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
-            errorMessage = items.isEmpty && tracks.isEmpty ? error.localizedDescription : nil
+        guard generation == requestGeneration, category == requested else { return }
+        // 已有内容时刷新失败不打断展示（与 MeloX 一致：phase
+        // 虽失败但列表非空仍显示列表）；无内容才显示失败+重试。
+        phase = items.isEmpty && tracks.isEmpty
+            ? .failed(Self.failureMessage(for: lastError))
+            : .loaded
+    }
+
+    /// 失败文案带服务端 code/message，不再只报笼统描述。
+    private static func failureMessage(for error: Error?) -> String {
+        guard let error else { return "加载失败，请稍后重试" }
+        if let apiError = error as? NeteaseAPIError {
+            switch apiError {
+            case .business(let code, let message):
+                if let message, !message.isEmpty {
+                    return "加载失败（\(code)）：\(message)"
+                }
+                return "加载失败（接口错误 \(code)）"
+            case .http(let status):
+                return "加载失败（网络错误 \(status)）"
+            case .needLogin:
+                return "需要登录后查看"
+            case .emptyResponse(let status):
+                return "加载失败（服务器返回空数据 \(status)），请重试"
+            case .decoding:
+                return "加载失败（数据解析失败），请重试"
+            }
         }
+        if let urlError = error as? URLError {
+            return "加载失败（\(urlError.code.rawValue)）：\(urlError.localizedDescription)"
+        }
+        return "加载失败：\(error.localizedDescription)"
     }
 
     private func fetch(category: String) async throws -> (items: [Item], tracks: [Track]) {
+        if platform == .wy {
+            return try await fetchNetease(category: category)
+        }
         switch category {
         case "推荐歌单":
             return try await fetchRecommended()
@@ -176,52 +276,53 @@ final class DiscoverViewModel: ObservableObject {
         }
     }
 
+    /// 网易云分类与 MeloX `playlists(category:limit:)` 逐项一致
+    /// （Explore 固定 limit 50）：推荐走 personalized、排行榜走
+    /// toplist、精品走 highquality/list、其余（含「全部」）走
+    /// playlist/list 的 cat + order=hot。错误直接上抛，不再用
+    /// try? 吞成空数组冒充「没有内容」。
+    private func fetchNetease(category: String) async throws -> (items: [Item], tracks: [Track]) {
+        switch category {
+        case "推荐歌单":
+            let playlists = try await NeteaseAPI.personalizedPlaylists(limit: 50)
+            return (playlists.map { Item.playlist(Self.summary(from: $0)) }, [])
+        case "排行榜":
+            let toplists = try await NeteaseAPI.toplists()
+            return (toplists.map(Item.toplist), [])
+        case "精品歌单":
+            let response = try await NeteaseAPI.highQualityPlaylists(
+                category: "全部", limit: 50, before: 0)
+            return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [])
+        default:
+            let response = try await NeteaseAPI.topPlaylists(
+                category: category, order: "hot", limit: 50, offset: 0)
+            return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [])
+        }
+    }
+
+    private static func summary(from playlist: PlaylistSummary) -> LXPlaylistSummary {
+        LXPlaylistSummary(id: String(playlist.id), name: playlist.name, coverURL: playlist.coverURL,
+                          playCount: playlist.playCount, trackCount: playlist.trackCount,
+                          description: playlist.copywriter, author: playlist.creator?.nickname,
+                          source: .wy)
+    }
+
     private func fetchRecommended() async throws -> (items: [Item], tracks: [Track]) {
-        var content = await LXCatalogService.recommendedContent(platform: platform, limit: 30, variety: false)
-        var attempt = 0
-        while content.playlists.isEmpty, content.tracks.isEmpty, attempt < 2 {
-            attempt += 1
-            try? await Task.sleep(nanoseconds: 600_000_000)
-            content = await LXCatalogService.recommendedContent(platform: platform, limit: 30, variety: false)
-        }
-        var playlists = content.playlists
-        if platform == .wy, playlists.isEmpty {
-            let personalized = (try? await NeteaseAPI.personalizedPlaylists(limit: 30)) ?? []
-            playlists = personalized.map {
-                LXPlaylistSummary(id: String($0.id), name: $0.name, coverURL: $0.coverURL,
-                                  playCount: $0.playCount, trackCount: $0.trackCount,
-                                  description: $0.copywriter, author: $0.creator?.nickname, source: .wy)
-            }
-        }
-        if playlists.isEmpty, platform == .sd {
+        // 空结果的重试统一在 load() 里做，这里只取一次。
+        let content = await LXCatalogService.recommendedContent(platform: platform, limit: 30, variety: false)
+        if content.playlists.isEmpty, platform == .sd {
             let feed = (try? await QishuiCatalogService.feed(limit: 30)) ?? []
             return ([], feed.isEmpty ? content.tracks : feed)
         }
-        return (playlists.map(Item.playlist), [])
+        return (content.playlists.map(Item.playlist), [])
     }
 
     private func fetchToplists() async throws -> (items: [Item], tracks: [Track]) {
-        if platform == .wy {
-            let toplists = (try? await NeteaseAPI.toplists()) ?? []
-            if !toplists.isEmpty { return (toplists.map(Item.toplist), []) }
-        }
         let charts = await LXCatalogService.officialToplists(platform: platform)
         return (charts.map(Item.playlist), [])
     }
 
     private func fetchFeatured() async throws -> (items: [Item], tracks: [Track]) {
-        if platform == .wy {
-            let resources = (try? await NeteaseAPI.recommendResource()) ?? []
-            if !resources.isEmpty {
-                return (resources.map {
-                    Item.playlist(LXPlaylistSummary(
-                        id: String($0.id), name: $0.name, coverURL: $0.coverURL,
-                        playCount: $0.playCount, trackCount: $0.trackCount,
-                        description: $0.copywriter, author: $0.creator?.nickname, source: .wy))
-                }, [])
-            }
-            return try await fetchRecommended()
-        }
         if platform == .sd {
             return try await fetchGenre(keyword: "精品")
         }
@@ -375,15 +476,16 @@ struct DiscoverView: View {
     @ViewBuilder
     private func categoryContent(width: CGFloat) -> some View {
         if model.items.isEmpty && model.tracks.isEmpty {
-            if model.isLoading {
+            switch model.phase {
+            case .loading:
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: 320)
-            } else if let errorMessage = model.errorMessage {
-                ErrorStateView(message: errorMessage) {
-                    Task { await model.refresh() }
+            case .failed(let message):
+                ErrorStateView(message: message) {
+                    model.retry()
                 }
                 .frame(minHeight: 320)
-            } else {
+            case .loaded:
                 VStack(spacing: 10) {
                     Image(systemName: "music.note.list")
                         .font(.system(size: 34))
@@ -435,7 +537,7 @@ struct DiscoverView: View {
                 }
             }
 
-            if model.isLoading {
+            if model.phase == .loading {
                 ProgressView()
                     .frame(maxWidth: .infinity)
             }

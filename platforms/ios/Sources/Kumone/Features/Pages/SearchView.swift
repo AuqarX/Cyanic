@@ -149,22 +149,24 @@ final class SearchViewModel: ObservableObject {
 
         var didLoad = false
         var didFail = false
+        var lastError: Error?
         switch tab {
         case .all:
-            async let songsTask: [Track]? = try? await LXCatalogService.search(
-                trimmed, platform: platform, limit: 12
-            )
             async let playlistsTask: [LXPlaylistSummary]? = try? await LXCatalogService.searchSonglists(
                 trimmed, platform: platform, limit: 12
             )
-            if let result = await songsTask {
+            do {
+                let result = try await LXCatalogService.search(
+                    trimmed, platform: platform, limit: 12
+                )
                 guard isCurrentRequest() else { return }
                 songs = result
                 rebuildMetadata(from: result)
                 await enrichArtistAvatars(generation: generation)
                 guard isCurrentRequest() else { return }
                 didLoad = true
-            } else {
+            } catch {
+                lastError = error
                 didFail = true
             }
             if let result = await playlistsTask {
@@ -184,6 +186,7 @@ final class SearchViewModel: ObservableObject {
                 guard isCurrentRequest() else { return }
                 didLoad = true
             } catch {
+                lastError = error
                 didFail = true
             }
         case .artists:
@@ -197,6 +200,7 @@ final class SearchViewModel: ObservableObject {
                     }
                     didLoad = true
                 } catch {
+                    lastError = error
                     didFail = true
                 }
             } else {
@@ -209,6 +213,7 @@ final class SearchViewModel: ObservableObject {
                     guard isCurrentRequest() else { return }
                     didLoad = true
                 } catch {
+                    lastError = error
                     didFail = true
                 }
             }
@@ -222,6 +227,7 @@ final class SearchViewModel: ObservableObject {
                 guard isCurrentRequest() else { return }
                 didLoad = true
             } catch {
+                lastError = error
                 didFail = true
             }
         case .playlists:
@@ -231,13 +237,21 @@ final class SearchViewModel: ObservableObject {
                 playlists = result
                 didLoad = true
             } catch {
+                lastError = error
                 didFail = true
             }
         }
 
         if didLoad, isCurrentRequest() { loadedTabs.insert(tab) }
         if didFail, isCurrentRequest(), !hasResults(for: tab) {
-            errorMessage = String(localized: "搜索服务暂时不可用，请稍后重试")
+            // Surface the server's code/message (e.g. 接口错误 (-460))
+            // instead of a generic failure, so a rejected request is
+            // never mistaken for a genuine "no results".
+            if let lastError {
+                errorMessage = "搜索失败：" + lastError.localizedDescription
+            } else {
+                errorMessage = String(localized: "搜索服务暂时不可用，请稍后重试")
+            }
         }
     }
 

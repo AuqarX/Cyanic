@@ -555,9 +555,11 @@ struct MeloXPlaylist: Codable, Hashable, Identifiable {
         updateFrequency = try container.decodeIfPresent(String.self, forKey: .updateFrequency)
         toplistType = try container.decodeIfPresent(String.self, forKey: .toplistType)
         copywriter = try container.decodeIfPresent(String.self, forKey: .copywriter)
-        creator = try container.decodeIfPresent(MeloXUserSummary.self, forKey: .creator)
-        tracks = try container.decodeIfPresent([MeloXSong].self, forKey: .tracks) ?? []
-        trackIDs = try container.decodeIfPresent([MeloXTrackReference].self, forKey: .trackIds) ?? []
+        // Nested payloads are best-effort: one malformed creator/track
+        // entry must not fail the whole playlist list decode.
+        creator = (try? container.decodeIfPresent(MeloXUserSummary.self, forKey: .creator)) ?? nil
+        tracks = (try? container.decodeIfPresent([MeloXSong].self, forKey: .tracks)) ?? []
+        trackIDs = (try? container.decodeIfPresent([MeloXTrackReference].self, forKey: .trackIds)) ?? []
         subscribed = try container.decodeIfPresent(Bool.self, forKey: .subscribed) ?? false
         specialType = try container.decodeIfPresent(Int.self, forKey: .specialType) ?? 0
         privacy = try container.decodeIfPresent(Int.self, forKey: .privacy) ?? 0
@@ -653,6 +655,15 @@ struct MeloXSongDetailResponse: Decodable {
 
 struct MeloXSongURLResponse: Decodable {
     let data: [MeloXSongURL]
+
+    private enum CodingKeys: String, CodingKey {
+        case data
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        data = (try? container.decodeIfPresent([MeloXSongURL].self, forKey: .data)) ?? []
+    }
 }
 
 struct MeloXSongURL: Decodable {
@@ -673,6 +684,24 @@ struct MeloXSongURL: Decodable {
         case bitrate = "br"
         case format = "type"
         case freeTrialInfo
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? container.decodeIfPresent(Int.self, forKey: .id)) ?? 0
+        url = (try? container.decodeIfPresent(String.self, forKey: .url)) ?? nil
+        bitrate = (try? container.decodeIfPresent(Int.self, forKey: .bitrate)) ?? nil
+        format = (try? container.decodeIfPresent(String.self, forKey: .format)) ?? nil
+        level = (try? container.decodeIfPresent(String.self, forKey: .level)) ?? nil
+        freeTrialInfo = (try? container.decodeIfPresent(MeloXFreeTrialInfo.self, forKey: .freeTrialInfo)) ?? nil
+        size = (try? container.decodeIfPresent(Int.self, forKey: .size)) ?? nil
+        fee = (try? container.decodeIfPresent(Int.self, forKey: .fee)) ?? nil
+        time = (try? container.decodeIfPresent(Int.self, forKey: .time)) ?? nil
+        // The server sends `payed` as 0/1, not a JSON bool; decoding it as
+        // Bool throws and used to fail the whole response.
+        let payedBool = (try? container.decodeIfPresent(Bool.self, forKey: .payed)) ?? nil
+        let payedInt = (try? container.decodeIfPresent(Int.self, forKey: .payed)) ?? nil
+        payed = payedBool ?? payedInt.map { $0 != 0 }
     }
 }
 
@@ -714,6 +743,14 @@ struct MeloXArtistToplist: Decodable {
 
 struct MeloXSearchResponse: Decodable {
     let result: MeloXSearchPayload?
+    /// NetEase answers search rejections (400/-460/301…) with a bare
+    /// `{"code":…}` body and no `result`. Decoding the code lets the
+    /// caller surface that failure instead of an empty result page.
+    let code: Int?
+    let message: String?
+    let msg: String?
+
+    var serverMessage: String? { message ?? msg }
 }
 
 struct MeloXSearchPayload: Decodable {

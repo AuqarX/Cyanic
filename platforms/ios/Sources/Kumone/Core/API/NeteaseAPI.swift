@@ -897,6 +897,12 @@ enum NeteaseAPI {
     ) async throws -> SongURLData? {
         let data = try await songURL(ids: [id], level: level)
             .first(where: { $0.id == id })
+        // Per-tier evidence so a failed chain can be read back tier by tier
+        // (no URL vs trial marker vs short returned duration).
+        let tierLine = "请求=\(level) 命中=\(data != nil) 返回level=\(data?.level ?? "-") hasURL=\(data?.url != nil) trial=\(data?.freeTrialInfo != nil) time=\(data?.time ?? 0) fee=\(data?.fee ?? 0) br=\(data?.br ?? 0)"
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(level: .info, category: "网易云音源", message: "取流 \(level)", detail: tierLine)
+        }
         guard let data, data.freeTrialInfo == nil,
               let raw = data.url, let url = securePlaybackURL(from: raw) else {
             return nil
@@ -1475,11 +1481,55 @@ enum NeteaseAPI {
 
     static func search(_ keywords: String, type: SearchType,
                        limit: Int = 30, offset: Int = 0) async throws -> SearchResult {
-        let response: MeloXSearchResponse = try await client.eapi(
+        let data: [String: Any] = [
+            "s": keywords, "type": type.rawValue, "limit": limit, "offset": offset,
+        ]
+        do {
+            let response: MeloXSearchResponse = try await client.eapi(
+                "/api/search/get",
+                data: data
+            )
+            if let code = response.code {
+                try validate(code, message: response.serverMessage)
+            }
+            let result = MeloXNeteaseAdapter.searchResult(from: response.result)
+            if !isEmptySearchResult(result) { return result }
+            // A code-200 payload with no items at all can be a genuine
+            // no-match, but it is also how a rejected eapi profile
+            // answers. Confirm once over weapi (processed browser
+            // cookies, built-in empty-body retries) before reporting
+            // "no results".
+            return try await searchViaWeapi(data: data)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // MeloX's transport-switch pattern: an eapi empty body or
+            // business rejection retries the same route and parameters
+            // over weapi instead of surfacing as an empty page.
+            return try await searchViaWeapi(data: data)
+        }
+    }
+
+    private static func searchViaWeapi(data: [String: Any]) async throws -> SearchResult {
+        let response: MeloXSearchResponse = try await client.weapi(
             "/api/search/get",
-            data: ["s": keywords, "type": type.rawValue, "limit": limit, "offset": offset]
+            data: data
         )
+        if let code = response.code {
+            try validate(code, message: response.serverMessage)
+        }
         return MeloXNeteaseAdapter.searchResult(from: response.result)
+    }
+
+    private static func isEmptySearchResult(_ result: SearchResult) -> Bool {
+        (result.songs?.isEmpty ?? true)
+            && (result.albums?.isEmpty ?? true)
+            && (result.artists?.isEmpty ?? true)
+            && (result.playlists?.isEmpty ?? true)
+            && (result.songCount ?? 0) == 0
+            && (result.albumCount ?? 0) == 0
+            && (result.artistCount ?? 0) == 0
+            && (result.playlistCount ?? 0) == 0
     }
 
     /// Finds the NetEase metadata record for a song returned by an LX source.
