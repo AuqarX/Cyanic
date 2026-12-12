@@ -684,9 +684,6 @@ struct MyProfileView: View {
                     title: "酷狗音乐",
                     stats: platformStats(level: kugou.level, playlists: nil, hearts: nil, listens: nil, follows: kugou.follows, fans: kugou.fans)
                 ) { showKugouLogin = true }
-                if kugou.isLoggedIn {
-                    PlatformPlaylistSection(platform: .kg)
-                }
             case .tx:
                 sessionProfile(
                     name: qqMusic.profileName,
@@ -697,9 +694,6 @@ struct MyProfileView: View {
                     title: "QQ 音乐",
                     stats: platformStats(level: qqMusic.level, playlists: nil, hearts: nil, listens: nil, follows: qqMusic.follows, fans: qqMusic.fans)
                 ) { showQQMusicLogin = true }
-                if qqMusic.isLoggedIn {
-                    PlatformPlaylistSection(platform: .tx)
-                }
             case .sd:
                 sessionProfile(
                     name: qishui.profileName,
@@ -711,7 +705,6 @@ struct MyProfileView: View {
                     stats: platformStats(level: 0, playlists: nil, hearts: nil, listens: nil, follows: 0, fans: 0)
                 ) { showQishuiLogin = true }
                 if qishui.isLoggedIn {
-                    PlatformPlaylistSection(platform: .sd)
                     QishuiAccountLibrary()
                 }
             case .mg:
@@ -723,14 +716,21 @@ struct MyProfileView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            // 分区歌单与左上角切换解耦：只要平台已登录就列出
+            // 该平台的歌单分区，不管当前切换到哪个平台；
+            // 未登录平台整区不出现（各区自带登录判断）。
+            PlatformPlaylistSection(platform: .wy)
+            PlatformPlaylistSection(platform: .tx)
+            PlatformPlaylistSection(platform: .kg)
+            PlatformPlaylistSection(platform: .sd)
             quickLinks
         }
     }
 
     private var neteaseProfile: some View {
         VStack(alignment: .leading, spacing: 14) {
-            MouGlassCard(cornerRadius: 26, padding: 18) {
-                VStack(spacing: 10) {
+            // 账号信息平铺在页面背景上，不套液态玻璃卡片。
+            VStack(spacing: 10) {
                     HStack(alignment: .center, spacing: 18) {
                         VStack(spacing: 22) {
                             NavigationLink(value: Destination.neteaseSocial(uid: account.profile?.userId ?? 0, kind: .follows)) {
@@ -772,7 +772,7 @@ struct MyProfileView: View {
                         if let level = account.profile?.level, level > 0 {
                             Text("Lv.\(level)")
                                 .font(.system(size: 11, weight: .bold))
-                                .profileCardForeground(Theme.accent)
+                                .foregroundStyle(Theme.accent)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Theme.accent.opacity(0.14), in: Capsule())
@@ -784,13 +784,13 @@ struct MyProfileView: View {
                     } else {
                         Text(account.isLoggedIn ? (account.vipLabel ?? "非会员") : "登录后同步歌单和收藏")
                             .font(.caption)
-                            .profileCardForeground(.secondary)
+                            .foregroundStyle(.secondary)
                     }
 
                     if let signature = account.profile?.signature, !signature.isEmpty {
                         Text(signature)
                             .font(.subheadline)
-                            .profileCardForeground(.secondary)
+                            .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                             .lineLimit(3)
                     }
@@ -798,7 +798,7 @@ struct MyProfileView: View {
                     if let uid = account.profile?.userId {
                         Text("网易云音乐 · uid \(uid)")
                             .font(.caption2)
-                            .profileCardForeground(.tertiary)
+                            .foregroundStyle(.tertiary)
                     }
 
                     HStack(spacing: 12) {
@@ -806,7 +806,7 @@ struct MyProfileView: View {
                             Label("\(account.likedTrackIDs.count) 首红心歌曲", systemImage: "heart.fill")
                         }
                         .font(.caption)
-                        .profileCardForeground(Theme.accent)
+                        .foregroundStyle(Theme.accent)
                         .padding(.vertical, 6)
 
                         NavigationLink(value: Destination.accountSync) {
@@ -822,12 +822,6 @@ struct MyProfileView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4)
-                .padding(.bottom, 32)
-                .editableProfileCardBackground("netease")
-            }
-            if account.isLoggedIn {
-                PlatformPlaylistSection(platform: .wy)
-            }
         }
         .task {
             guard account.isLoggedIn else { return }
@@ -845,8 +839,8 @@ struct MyProfileView: View {
         stats: [ProfileStat] = [],
         login: @escaping () -> Void
     ) -> some View {
-        MouGlassCard(cornerRadius: 26, padding: 18) {
-            VStack(spacing: 10) {
+        // 账号信息平铺在页面背景上，不套液态玻璃卡片。
+        VStack(spacing: 10) {
                 Group {
                     if loggedIn, let avatar {
                         CachedAsyncImage(url: avatar.resizedImageURL(384)) {
@@ -870,7 +864,7 @@ struct MyProfileView: View {
                 }
                 Text(loggedIn ? (vip ? "会员" : "非会员") : "登录后同步这个平台的歌单")
                     .font(.caption)
-                    .profileCardForeground(.secondary)
+                    .foregroundStyle(.secondary)
 
                 if loggedIn, !stats.isEmpty {
                     if brand == "BrandQQ" || brand == "BrandKugou" {
@@ -896,15 +890,12 @@ struct MyProfileView: View {
                 .accessibilityLabel(loggedIn ? "重新登录\(title)" : "登录\(title)")
             }
             .frame(maxWidth: .infinity)
-            .padding(.bottom, 32)
-            .editableProfileCardBackground(brand)
-        }
     }
 
     /// 咪咕音乐：登录走官方网页并保存会话；曲库与播放仍使用公开接口。
     private var miguProfile: some View {
-        MouGlassCard(cornerRadius: 24, padding: 14) {
-            VStack(alignment: .leading, spacing: 12) {
+        // 账号信息平铺在页面背景上，不套液态玻璃卡片。
+        VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
                     BrandIconView(name: "BrandMigu")
                         .frame(width: 44, height: 44)
@@ -915,7 +906,7 @@ struct MyProfileView: View {
                             .lineLimit(1)
                         Text(migu.isLoggedIn ? "账号会话已保存" : "登录后可保存咪咕账号会话")
                             .font(.caption)
-                            .profileCardForeground(.secondary)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 8)
                     Button {
@@ -923,34 +914,32 @@ struct MyProfileView: View {
                     } label: {
                         Image(systemName: migu.isLoggedIn ? "arrow.clockwise" : "person.badge.plus")
                             .font(.title3)
-                            .profileCardForeground(migu.isLoggedIn ? .green : Theme.accent)
+                            .foregroundStyle(migu.isLoggedIn ? .green : Theme.accent)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(migu.isLoggedIn ? "重新登录咪咕音乐" : "登录咪咕音乐")
                 }
                 Text("咪咕音乐使用公开曲库搜索与播放；登录只保存账号会话，歌单同步暂未开放。")
                     .font(.caption)
-                    .profileCardForeground(.secondary)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if migu.isLoggedIn {
                     Button(role: .destructive) {
                         migu.signOut()
                     } label: {
                         Text("退出咪咕登录")
-                            .profileCardForeground(Color.red)
+                            .foregroundStyle(Color.red)
                             .frame(maxWidth: .infinity, minHeight: 40)
                     }
                     .buttonStyle(.bordered)
                 }
             }
-            .padding(.bottom, 32)
-            .editableProfileCardBackground("migu", cornerRadius: 24)
-        }
     }
 
     private var bilibiliProfile: some View {
         VStack(alignment: .leading, spacing: 14) {
-            MouGlassCard(cornerRadius: 24, padding: 14) {
+            // 账号信息平铺在页面背景上，不套液态玻璃卡片。
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
                     Group {
                         if bilibili.isLoggedIn, let avatar = bilibili.avatarURL {
@@ -974,7 +963,7 @@ struct MyProfileView: View {
                             if bilibili.isLoggedIn, bilibili.level > 0 {
                                 Text("Lv.\(bilibili.level)")
                                     .font(.system(size: 11, weight: .bold))
-                                    .profileCardForeground(Theme.accent)
+                                    .foregroundStyle(Theme.accent)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(Theme.accent.opacity(0.14), in: Capsule())
@@ -983,11 +972,11 @@ struct MyProfileView: View {
                         if !bilibili.isLoggedIn {
                             Text("登录后同步账号资料")
                                 .font(.caption)
-                                .profileCardForeground(.secondary)
+                                .foregroundStyle(.secondary)
                         } else if bilibili.membershipTitle == nil {
                             Text("非会员")
                                 .font(.caption)
-                                .profileCardForeground(.secondary)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
@@ -996,7 +985,7 @@ struct MyProfileView: View {
                     } label: {
                         Image(systemName: bilibili.isLoggedIn ? "person.crop.circle" : "person.badge.plus")
                             .font(.title3)
-                            .profileCardForeground(bilibili.isLoggedIn ? .green : Theme.accent)
+                            .foregroundStyle(bilibili.isLoggedIn ? .green : Theme.accent)
                     }
                     .buttonStyle(.plain)
                 }
@@ -1007,15 +996,13 @@ struct MyProfileView: View {
                     ))
                 }
             }
-            .padding(.bottom, 32)
-            .editableProfileCardBackground("bilibili", cornerRadius: 24)
             BilibiliCloudPlaylistsCard()
         }
     }
 
     private var accountSourcesCard: some View {
-        MouGlassCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 8) {
+        // 账号信息平铺在页面背景上，不套液态玻璃卡片。
+        VStack(alignment: .leading, spacing: 8) {
                 Label("账号音源与同步", systemImage: "person.2.wave.2")
                     .font(.headline.weight(.semibold))
                     .padding(.horizontal, 4)
@@ -1081,7 +1068,6 @@ struct MyProfileView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 6)
                     .padding(.top, 10)
-            }
         }
     }
 
@@ -1180,7 +1166,7 @@ struct MyProfileView: View {
                 .minimumScaleFactor(0.7)
             Text(title)
                 .font(.caption)
-                .profileCardForeground(.secondary)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -1200,7 +1186,7 @@ struct MyProfileView: View {
                 .minimumScaleFactor(0.7)
             Text(title)
                 .font(.caption)
-                .profileCardForeground(.secondary)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)

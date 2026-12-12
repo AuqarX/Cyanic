@@ -2,11 +2,12 @@
 import SwiftUI
 
 /// 「我的」页平台分区歌单：每个已登录平台一区，纵向堆叠。
-/// 区头 = 白色平台标（玻璃圆片）+ 平台名 + 红色箭头 + 歌单数，
-/// 右侧「收起/展开」胶囊与「+」（仅支持新建歌单的平台）。
+/// 区头 = 平台标（直接画、无玻璃容器，页面主墨色）+ 平台名 +
+/// 红色箭头 + 歌单数，右侧「收起/展开」胶囊与「+」
+/// （仅支持新建歌单的平台）。
 /// 区内横向滑动大封面歌单卡，点卡进歌单详情页。
-/// 未登录平台整区不出现；切换菜单切到单平台时只挂该平台分区，
-/// 汇总模式挂全部已登录平台分区。
+/// 未登录平台整区不出现；只要平台已登录就列出其分区，
+/// 与左上角当前切换到哪个平台无关。
 struct PlatformPlaylistSection: View {
     let platform: LXCatalogPlatform
 
@@ -93,9 +94,8 @@ struct PlatformPlaylistSection: View {
         HStack(spacing: 10) {
             Button { showAll = true } label: {
                 HStack(spacing: 10) {
-                    WhitePlatformGlyph(platform: platform)
-                        .frame(width: 36, height: 36)
-                        .artistGlass(in: Circle())
+                    PlatformSectionGlyph(platform: platform)
+                        .frame(width: 28, height: 28)
                     Text(title)
                         .font(.system(size: 19, weight: .bold))
                         .foregroundStyle(.primary)
@@ -345,12 +345,14 @@ private struct ProfilePlaylistAllView: View {
     }
 }
 
-// MARK: - White platform glyph
+// MARK: - Platform section glyph
 
-/// 白色线条风平台标，画在玻璃圆片上。网易与 QQ 用 Simple Icons
-/// （CC0）轮廓路径；酷狗没有现成开源路径，用白色描边 K 字标；
-/// 汽水用白色音符。彩色品牌图直接模板渲染会变白方块，不走那条路。
-struct WhitePlatformGlyph: View {
+/// 区头平台标：直接画在页面背景上，不套玻璃容器，
+/// 用页面主墨色（浅色模式黑、深色模式白，Color.primary），
+/// 所有平台一致、两种模式都看得清。网易与 QQ 用 Simple Icons
+/// （CC0）轮廓路径；酷狗没有现成开源路径，用描边 K 字标；
+/// 汽水用音符。彩色品牌图直接模板渲染会变方块，不走那条路。
+struct PlatformSectionGlyph: View {
     let platform: LXCatalogPlatform
 
     private static let qqPath = "M21.395 15.035a40 40 0 0 0-.803-2.264l-1.079-2.695c.001-.032.014-.562.014-.836C19.526 4.632 17.351 0 12 0S4.474 4.632 4.474 9.241c0 .274.013.804.014.836l-1.08 2.695a39 39 0 0 0-.802 2.264c-1.021 3.283-.69 4.643-.438 4.673c.54.065 2.103-2.472 2.103-2.472c0 1.469.756 3.387 2.394 4.771c-.612.188-1.363.479-1.845.835c-.434.32-.379.646-.301.778c.343.578 5.883.369 7.482.189c1.6.18 7.14.389 7.483-.189c.078-.132.132-.458-.301-.778c-.483-.356-1.233-.646-1.846-.836c1.637-1.384 2.393-3.302 2.393-4.771c0 0 1.563 2.537 2.103 2.472c.251-.03.581-1.39-.438-4.673"
@@ -360,24 +362,24 @@ struct WhitePlatformGlyph: View {
             switch platform {
             case .wy:
                 SVGPathShape(data: PlatformGlyph.neteasePath)
-                    .fill(.white)
-                    .padding(7)
+                    .fill(Color.primary)
+                    .padding(3)
             case .tx:
                 SVGPathShape(data: Self.qqPath)
-                    .fill(.white)
-                    .padding(8)
+                    .fill(Color.primary)
+                    .padding(3)
             case .kg:
                 KugouMarkShape()
-                    .stroke(.white, style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
-                    .padding(8)
+                    .stroke(Color.primary, style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+                    .padding(3)
             case .sd:
                 Image(systemName: "music.note")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(Color.primary)
             default:
                 Image(systemName: "music.note.list")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(Color.primary)
             }
         }
         .accessibilityHidden(true)

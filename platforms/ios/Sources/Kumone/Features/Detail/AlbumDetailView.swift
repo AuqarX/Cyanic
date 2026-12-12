@@ -119,7 +119,6 @@ struct AlbumDetailView: View {
             metadataLine: metadataLine(album),
             onTapCover: { openCover(album) }
         )
-        .padding(.top, topInset + 64)
 
         DetailActionRow(
             isPlayEnabled: !tracks.isEmpty,

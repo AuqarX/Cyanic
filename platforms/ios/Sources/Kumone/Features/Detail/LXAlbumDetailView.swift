@@ -141,7 +141,6 @@ struct LXAlbumDetailView: View {
             metadataLine: metadataLine,
             onTapCover: { openCover() }
         )
-        .padding(.top, topInset + 64)
 
         DetailActionRow(
             isPlayEnabled: !model.tracks.isEmpty,

@@ -142,7 +142,6 @@ struct LXPlaylistDetailView: View {
             metadataLine: metadataLine(detail),
             onTapCover: { openCover(detail) }
         )
-        .padding(.top, topInset + 64)
 
         DetailActionRow(
             isPlayEnabled: !detail.tracks.isEmpty,

@@ -8,10 +8,13 @@ import SwiftUI
 // 保证全 App 详情页一致。所有图片都钉确切宽高参与布局，
 // 绝不让图片固有尺寸撑宽画布（歌手页错位事故的教训）。
 
-/// 居中大封面 Hero：封面（屏宽约 68%、最大 300pt、圆角 12、投影）+
-/// 居中标题 + 创建者/歌手行 + 元数据行。歌单页与专辑页共用。
-struct DetailCoverHero: View {
+/// 全幅封面 Hero：封面 edge-to-edge 铺满顶部区域（无边距、无圆角、
+/// 无投影），下半部渐变无缝融进页面沉浸背景，封面与背景是同一块
+/// 连续表面；标题、创建者/歌手行、元数据居中浮在融合区下方的
+/// 背景上。歌单、专辑、排行榜共用（榜单无创建者行）。
+struct ImmersiveCoverHero: View {
     @Environment(\.detailInk) private var ink
+    @Environment(\.colorScheme) private var colorScheme
 
     let coverURL: URL?
     /// 页面确切宽度（由页面 GeometryReader 给出）。
@@ -24,17 +27,21 @@ struct DetailCoverHero: View {
     var metadataLine: String?
     var onTapCover: (() -> Void)?
 
-    private var coverSize: CGFloat {
-        min(300, max(160, min(pageWidth, 780) * 0.68))
-    }
+    /// 封面全幅高度：方形封面按屏宽铺满，宽屏时封顶，
+    /// 保证下方的标题区不被推出首屏太多。
+    private var coverHeight: CGFloat { min(pageWidth, 560) }
+
+    /// 顶部压罩颜色：与背景明暗反着来，只为让状态栏与顶栏
+    /// 图标在封面顶部也可读；浅色封面罩白、深色罩黑。
+    private var scrim: Color { colorScheme == .light ? .white : .black }
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 0) {
             cover
 
             VStack(spacing: 7) {
                 Text(title)
-                    .font(.system(size: 24, weight: .bold))
+                    .font(.system(size: 26, weight: .bold))
                     .lineLimit(3)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -45,98 +52,16 @@ struct DetailCoverHero: View {
 
                 if let metadataLine, !metadataLine.isEmpty {
                     Text(metadataLine)
-                        .font(.system(size: 12))
+                        .font(.system(size: 12.5))
                         .foregroundColor(ink.opacity(0.66))
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
                 }
             }
             .frame(width: max(0, min(620, pageWidth) - 48))
+            .padding(.top, 2)
         }
         .frame(width: pageWidth)
-        .foregroundStyle(ink)
-    }
-
-    private var cover: some View {
-        Group {
-            if let onTapCover {
-                Button(action: onTapCover) { coverImage }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("查看封面")
-            } else {
-                coverImage
-            }
-        }
-    }
-
-    private var coverImage: some View {
-        CachedAsyncImage(url: coverURL)
-            .frame(width: coverSize, height: coverSize)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(ink.opacity(0.14), lineWidth: 0.8)
-            )
-            .shadow(color: .black.opacity(0.42), radius: 22, y: 16)
-    }
-
-    @ViewBuilder
-    private func creatorRow(_ name: String) -> some View {
-        let row = HStack(spacing: 6) {
-            if let creatorAvatarURL {
-                CachedAsyncImage(url: creatorAvatarURL, animated: false)
-                    .frame(width: 20, height: 20)
-                    .clipShape(Circle())
-                    .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.6))
-            }
-            Text(name)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(ink.opacity(0.85))
-                .lineLimit(1)
-        }
-        if let onTapCreator {
-            Button(action: onTapCreator) { row }
-                .buttonStyle(.plain)
-                .accessibilityLabel("查看 \(name)")
-        } else {
-            row
-        }
-    }
-}
-
-/// 排行榜 Hero 变体：全宽方形封面、圆角 0、顶到顶栏下，
-/// 底部渐变融入背景，榜名与元数据压在渐变上。
-struct ToplistHeroView: View {
-    @Environment(\.detailInk) private var ink
-
-    let coverURL: URL?
-    let pageWidth: CGFloat
-    let title: String
-    var metadataLine: String?
-    var onTapCover: (() -> Void)?
-
-    private var coverHeight: CGFloat { min(pageWidth, 460) }
-
-    var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            cover
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text(title)
-                    .font(.system(size: 28, weight: .bold))
-                    .lineLimit(2)
-                if let metadataLine, !metadataLine.isEmpty {
-                    Text(metadataLine)
-                        .font(.system(size: 12.5))
-                        .foregroundColor(ink.opacity(0.72))
-                        .lineLimit(2)
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 18)
-            .frame(width: max(0, pageWidth - 40), alignment: .leading)
-        }
-        .frame(width: pageWidth, height: coverHeight)
         .foregroundStyle(ink)
     }
 
@@ -160,12 +85,12 @@ struct ToplistHeroView: View {
             .frame(width: pageWidth, height: coverHeight)
             .clipped()
 
+            // 顶部轻压罩：顶栏图标在封面上也可读；
+            // 中下部不压色，封面本色直接渐隐进背景。
             LinearGradient(
                 stops: [
-                    .init(color: .black.opacity(0.34), location: 0),
-                    .init(color: .clear, location: 0.32),
-                    .init(color: .clear, location: 0.52),
-                    .init(color: .black.opacity(0.50), location: 1)
+                    .init(color: scrim.opacity(0.22), location: 0),
+                    .init(color: .clear, location: 0.26)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -173,13 +98,15 @@ struct ToplistHeroView: View {
         }
         .frame(width: pageWidth, height: coverHeight)
         .clipped()
-        // 封面与压暗渐变整组渐隐，底边不留分界线。
+        // 封面与压罩整组渐隐：下半部 alpha 渐变融进
+        // ArtistFusedBackground 的同色调渐变，封面与背景
+        // 连成一片，任何位置都没有分界线。
         .mask {
             LinearGradient(
                 stops: [
                     .init(color: .black, location: 0),
-                    .init(color: .black, location: 0.62),
-                    .init(color: .black.opacity(0.4), location: 0.85),
+                    .init(color: .black, location: 0.58),
+                    .init(color: .black.opacity(0.42), location: 0.82),
                     .init(color: .clear, location: 1)
                 ],
                 startPoint: .top,
@@ -188,6 +115,74 @@ struct ToplistHeroView: View {
         }
         .contentShape(Rectangle())
     }
+
+    @ViewBuilder
+    private func creatorRow(_ name: String) -> some View {
+        let row = HStack(spacing: 6) {
+            if let creatorAvatarURL {
+                CachedAsyncImage(url: creatorAvatarURL, animated: false)
+                    .frame(width: 20, height: 20)
+                    .clipShape(Circle())
+                    .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.6))
+            }
+            Text(name)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundColor(ink.opacity(0.85))
+                .lineLimit(1)
+        }
+        if let onTapCreator {
+            Button(action: onTapCreator) { row }
+                .buttonStyle(.plain)
+                .accessibilityLabel("查看 \(name)")
+        } else {
+            row
+        }
+    }
+}
+
+/// 歌单/专辑/EP/单曲 Hero：全幅封面融入沉浸背景。
+struct DetailCoverHero: View {
+    let coverURL: URL?
+    let pageWidth: CGFloat
+    let title: String
+    var creatorName: String?
+    var creatorAvatarURL: URL?
+    var onTapCreator: (() -> Void)?
+    var metadataLine: String?
+    var onTapCover: (() -> Void)?
+
+    var body: some View {
+        ImmersiveCoverHero(
+            coverURL: coverURL,
+            pageWidth: pageWidth,
+            title: title,
+            creatorName: creatorName,
+            creatorAvatarURL: creatorAvatarURL,
+            onTapCreator: onTapCreator,
+            metadataLine: metadataLine,
+            onTapCover: onTapCover
+        )
+    }
+}
+
+/// 排行榜 Hero：与歌单页同一全幅封面形态（参考 MeloX 热歌榜），
+/// 榜名与元数据居中浮在封面融合区下方的背景上。
+struct ToplistHeroView: View {
+    let coverURL: URL?
+    let pageWidth: CGFloat
+    let title: String
+    var metadataLine: String?
+    var onTapCover: (() -> Void)?
+
+    var body: some View {
+        ImmersiveCoverHero(
+            coverURL: coverURL,
+            pageWidth: pageWidth,
+            title: title,
+            metadataLine: metadataLine,
+            onTapCover: onTapCover
+        )
+    }
 }
 
 /// 玻璃操作行：随机播放圆钮 + 播放胶囊（突出样式）+ 收藏圆钮。
@@ -195,6 +190,12 @@ struct ToplistHeroView: View {
 /// 放进 GlassEffectContainer 协调形变），旧系统回落自绘玻璃。
 struct DetailActionRow: View {
     @Environment(\.detailInk) private var ink
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// 突出播放钮的前景色：永远与胶囊色（ink）反着来——
+    /// 浅色背景上黑胶囊白字、深色背景上白胶囊黑字，
+    /// 不允许出现黑胶囊黑字这种同色不可读组合。
+    private var onInk: Color { colorScheme == .light ? .white : .black }
 
     let isPlayEnabled: Bool
     let isFavorite: Bool
@@ -242,7 +243,7 @@ struct DetailActionRow: View {
                     Text("播放")
                         .font(.system(size: 15, weight: .bold))
                 }
-                .foregroundStyle(.black)
+                .foregroundStyle(onInk)
                 .frame(maxWidth: .infinity)
                 .frame(height: 48)
             }
@@ -288,10 +289,10 @@ struct DetailActionRow: View {
                     Text("播放")
                         .font(.system(size: 15, weight: .bold))
                 }
-                .foregroundColor(.black)
+                .foregroundColor(onInk)
                 .frame(maxWidth: .infinity)
                 .frame(height: 48)
-                .background(Color.white, in: Capsule())
+                .background(ink, in: Capsule())
                 .shadow(color: .black.opacity(0.22), radius: 12, y: 6)
                 .contentShape(Capsule())
             }

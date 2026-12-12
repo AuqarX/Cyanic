@@ -112,11 +112,13 @@ struct ArtistFusedBackground: View {
                 .init(color: Color(hue: h, saturation: sat * 0.22, brightness: 0.985), location: 1)
             ]
         }
-        let top = min(max(colors.brightness, 0.30), 0.50)
+        // 深色/中等亮度封面：顶部封顶压到 0.44，下半部再压深一档，
+        // 保证白色小字（元数据、歌名副行）在整页都够对比度。
+        let top = min(max(colors.brightness, 0.28), 0.44)
         return [
             .init(color: Color(hue: h, saturation: min(sat * 1.1, 0.9), brightness: top), location: 0),
-            .init(color: Color(hue: h, saturation: sat * 0.8, brightness: top * 0.72), location: 0.5),
-            .init(color: Color(hue: h, saturation: sat * 0.55, brightness: top * 0.45), location: 1)
+            .init(color: Color(hue: h, saturation: sat * 0.8, brightness: top * 0.68), location: 0.5),
+            .init(color: Color(hue: h, saturation: sat * 0.55, brightness: top * 0.42), location: 1)
         ]
     }
 
@@ -137,7 +139,7 @@ struct ArtistFusedBackground: View {
                     .clipped()
                     .blur(radius: 90)
                     .saturation(1.15)
-                    .opacity(0.5)
+                    .opacity(0.62)
                     .scaleEffect(1.3)
                 }
 
@@ -204,6 +206,15 @@ struct ArtistHeroView: View {
     var onTapPhoto: (() -> Void)?
 
     @Environment(\.detailInk) private var ink
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// 突出播放钮前景：永远与钮面色（ink）反着来，
+    /// 浅底黑钮白图标、深底白钮黑图标，不出现同色不可读。
+    private var onInk: Color { colorScheme == .light ? .white : .black }
+
+    /// 照片压罩色：浅色照片罩白、深色罩黑，
+    /// 让大名与顶栏图标在照片上也可读，且底部与背景同调融合。
+    private var scrim: Color { colorScheme == .light ? .white : .black }
 
     private var photoHeight: CGFloat { isCompact ? 580 : 560 }
 
@@ -258,26 +269,28 @@ struct ArtistHeroView: View {
                 .frame(width: width, height: photoHeight)
                 .clipped()
 
-                // 顶部压暗保证状态栏/顶栏可读，底部再压一层
-                // 让大名和玻璃圆钮从照片里浮出来。
+                // 顶部压罩保证状态栏/顶栏可读，底部再压一层
+                // 让大名和玻璃圆钮从照片里浮出来；压罩色随
+                // 照片明暗自适应（浅照片罩白、深照片罩黑），
+                // 不再一律压黑把浅色照片底部弄脏。
                 LinearGradient(
                     stops: [
-                        .init(color: .black.opacity(0.34), location: 0),
+                        .init(color: scrim.opacity(0.30), location: 0),
                         .init(color: .clear, location: 0.30),
                         .init(color: .clear, location: 0.54),
-                        .init(color: .black.opacity(0.50), location: 1)
+                        .init(color: scrim.opacity(0.42), location: 1)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
 
-                // 左右边缘轻微压暗，照片两侧也和背景融合。
+                // 左右边缘轻微压罩，照片两侧也和背景融合。
                 LinearGradient(
                     stops: [
-                        .init(color: .black.opacity(0.22), location: 0),
+                        .init(color: scrim.opacity(0.18), location: 0),
                         .init(color: .clear, location: 0.16),
                         .init(color: .clear, location: 0.84),
-                        .init(color: .black.opacity(0.22), location: 1)
+                        .init(color: scrim.opacity(0.18), location: 1)
                     ],
                     startPoint: .leading,
                     endPoint: .trailing
@@ -336,8 +349,8 @@ struct ArtistHeroView: View {
         }
     }
 
-    /// 原生液态玻璃圆钮：播放钮 glassProminent（白色），
-    /// 其余 .glass 清透玻璃。
+    /// 原生液态玻璃圆钮：播放钮 glassProminent（钮面 ink 色、
+    /// 图标反色，高对比），其余 .glass 清透玻璃。
     @available(iOS 26.0, macOS 26.0, *)
     @ViewBuilder
     private func nativeHeroButton(_ button: ArtistHeroButton) -> some View {
@@ -345,12 +358,12 @@ struct ArtistHeroView: View {
             Button(action: button.action) {
                 Image(systemName: button.systemImage)
                     .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(onInk)
                     .frame(width: 60, height: 60)
             }
             .buttonStyle(.glassProminent)
             .buttonBorderShape(.circle)
-            .tint(.white)
+            .tint(ink)
             .disabled(button.isDisabled)
             .opacity(button.isDisabled ? 0.45 : 1)
             .accessibilityLabel(button.accessibilityLabel)
@@ -375,9 +388,9 @@ struct ArtistHeroView: View {
             Button(action: button.action) {
                 Image(systemName: button.systemImage)
                     .font(.system(size: 24, weight: .bold))
-                    .foregroundColor(.black)
+                    .foregroundColor(onInk)
                     .frame(width: 60, height: 60)
-                    .background(Color.white, in: Circle())
+                    .background(ink, in: Circle())
                     .shadow(color: .black.opacity(0.25), radius: 12, y: 6)
                     .contentShape(Circle())
             }
