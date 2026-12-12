@@ -4137,8 +4137,6 @@ struct NowPlayingScrubber: View {
                 )
             }
             .frame(height: 14)
-            #if os(iOS)
-            #endif
             .onHover { hovering in
                 withAnimation(AppAnimation.quick) { isHovering = hovering }
             }
@@ -4380,8 +4378,6 @@ struct VocalSeparationBar: View {
                 .animation(.spring(response: 0.28, dampingFraction: 0.78), value: steps)
             }
             .frame(height: 30)
-            #if os(iOS)
-            #endif
 
             Text("人声")
                 .font(.system(size: 9, weight: .semibold))
