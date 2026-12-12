@@ -4,7 +4,7 @@ import SwiftUI
 #if os(iOS)
 import UIKit
 #endif
-fileprivate struct LyricScrollMovement {
+fileprivate struct CodaLyricScrollMovement {
     private struct Row {
         let initialOffset: CGFloat
         let lag: CGFloat
@@ -20,7 +20,7 @@ fileprivate struct LyricScrollMovement {
     let animation: Animation
 
     init(
-        origin: CGFloat, destination: CGFloat, rows: [Int], delayStep: TimeInterval, spring: LyricScrollSpring,
+        origin: CGFloat, destination: CGFloat, rows: [Int], delayStep: TimeInterval, spring: CodaLyricScrollSpring,
         maximumDuration: TimeInterval?, initialOffset: (Int) -> CGFloat
     ) {
         self.origin = origin
@@ -50,7 +50,7 @@ fileprivate struct LyricScrollMovement {
 
 /// MeloX's line-change and timed-word spring parameters, used by the native
 /// scroll animation on both platforms.
-struct LyricScrollSpring {
+struct CodaLyricScrollSpring {
     static let lineChange = Self(frequency: 10, dampingRatio: 0.9)
 
     private let attenuation: Double
@@ -91,7 +91,7 @@ private struct CodaFrameKey: PreferenceKey {
 final class CodaLyricGeometry: ObservableObject {
     @Published var offset: CGFloat = 0
     fileprivate var frames: [Int: CGRect] = [:]
-    @Published fileprivate var movement: LyricScrollMovement?
+    @Published fileprivate var movement: CodaLyricScrollMovement?
     fileprivate var height: CGFloat = 0
     #if os(iOS)
     fileprivate weak var offsetProbe: CodaOffsetProbe.Probe?
@@ -111,7 +111,7 @@ final class CodaLyricGeometry: ObservableObject {
                 || (f.minY + destination < height && f.maxY + destination > 0)
         }.sorted()
         let previous = movement
-        movement = LyricScrollMovement(origin: offset, destination: destination,
+        movement = CodaLyricScrollMovement(origin: offset, destination: destination,
             rows: distance < 0 ? Array(visible.reversed()) : visible,
             delayStep: distance < 0 ? 0.025 : 0.05,
             spring: CodaLyricsTiming.spring(to: index), maximumDuration: nil) {
@@ -130,7 +130,7 @@ final class CodaLyricGeometry: ObservableObject {
     }
 }
 @MainActor enum CodaLyricsTiming {
-    static func spring(to index: Int?) -> LyricScrollSpring {
+    static func spring(to index: Int?) -> CodaLyricScrollSpring {
         guard let index, let lines = PlayerService.shared.lyrics?.lines,
               index > 0, lines.indices.contains(index),
               lines[index].hasVerbatimTimings, lines[index - 1].hasVerbatimTimings,
