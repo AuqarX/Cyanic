@@ -7,6 +7,9 @@ enum TrackRowStyle {
     case albumTrack
     /// Compact with artwork, no album column (artist hot songs, panels).
     case compact
+    /// Artist page rows: 50pt artwork, album subtitle, visible … menu,
+    /// current-track highlight (MeloX-style artist detail).
+    case artist
 }
 
 // MARK: - Row
@@ -48,6 +51,7 @@ struct TrackRow: View {
     }
 
     private var hidesLeadingIndex: Bool {
+        if style == .artist { return true }
         #if os(iOS)
         return isCompact && showsArtwork
         #else
@@ -89,7 +93,7 @@ struct TrackRow: View {
                         VIPBadge(level: track.vipLevel)
                     }
                 }
-                Text(track.artistNames)
+                Text(style == .artist && !track.album.name.isEmpty ? track.album.name : track.artistNames)
                     .font(isCompact ? .footnote : .system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -119,7 +123,11 @@ struct TrackRow: View {
                     .foregroundStyle(.tertiary)
             }
 
-            likeAndDuration
+            if style == .artist {
+                artistMenuButton
+            } else {
+                likeAndDuration
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, isCompact ? 6 : 5)
@@ -128,8 +136,8 @@ struct TrackRow: View {
         .frame(height: rowHeight)
         .opacity(isPlayable ? 1 : 0.45)
         .background(
-            RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
-                .fill(isHovering ? Color.primary.opacity(0.06) : .clear)
+            RoundedRectangle(cornerRadius: style == .artist ? 12 : Theme.Radius.standard, style: .continuous)
+                .fill(rowBackground)
         )
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -155,9 +163,46 @@ struct TrackRow: View {
         #endif
     }
 
+    private var rowBackground: Color {
+        if style == .artist, isCurrent {
+            return Theme.accent.opacity(0.16)
+        }
+        return isHovering ? Color.primary.opacity(0.06) : .clear
+    }
+
+    private var artistMenuButton: some View {
+        Menu {
+            contextMenuItems
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 36, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("更多操作")
+    }
+
     @ViewBuilder
     private var artwork: some View {
-        if isCompact {
+        if style == .artist {
+            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
+                .frame(width: 50, height: 50)
+                .overlay(alignment: .bottomTrailing) {
+                    if isCurrent {
+                        PlayingIndicator(animating: player.isPlaying && !player.showNowPlaying)
+                            .padding(5)
+                            .background(
+                                .ultraThinMaterial,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .padding(4)
+                    }
+                }
+                .compositingGroup()
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        } else if isCompact {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
                 .frame(width: compactArtworkSize, height: compactArtworkSize)
                 .overlay(alignment: .bottomTrailing) {
@@ -181,6 +226,9 @@ struct TrackRow: View {
     }
 
     private var rowHeight: CGFloat {
+        if style == .artist {
+            return 64
+        }
         if style == .albumTrack {
             return isCompact ? compactAlbumRowHeight : 46
         }
@@ -284,6 +332,18 @@ struct TrackRow: View {
             Button("从本地歌单中删除", role: .destructive) {
                 onRemoved?()
                 ToastCenter.shared.show(String(localized: "已从歌单中删除"))
+            }
+        }
+        if style == .artist {
+            if (track.source == nil || track.source == "wy"), track.album.id > 0 {
+                NavigationLink(value: Destination.album(track.album.id)) {
+                    Label("去专辑", systemImage: "opticaldisc")
+                }
+            }
+            if #available(iOS 16.0, macOS 13.0, *) {
+                ShareLink(item: "\(track.name) - \(track.artistNames)") {
+                    Label("分享", systemImage: "square.and.arrow.up")
+                }
             }
         }
         Divider()

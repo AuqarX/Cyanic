@@ -15,10 +15,26 @@ struct ArtistDetailView: View {
     @State private var previewImage: PreviewImage?
     @State private var headerHeight: CGFloat = 480
     @State private var pageWidth: CGFloat = 0
+    @State private var searchQuery = ""
+    @State private var searchExpanded = false
+    @State private var showInfo = false
+    @State private var subpage: ArtistSubpage?
 
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    private enum ArtistSubpage: Identifiable, Hashable {
+        case allSongs
+        case albums(title: String, albums: [AlbumSummary])
+
+        var id: String {
+            switch self {
+            case .allSongs: return "songs"
+            case .albums(let title, _): return "albums-\(title)"
+            }
+        }
+    }
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -28,110 +44,72 @@ struct ArtistDetailView: View {
         #endif
     }
 
+    private var trimmedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isSearching: Bool {
+        searchExpanded && !trimmedQuery.isEmpty
+    }
+
+    private var filteredSongs: [Track] {
+        guard isSearching else { return hotSongs }
+        return hotSongs.filter {
+            $0.name.localizedCaseInsensitiveContains(trimmedQuery)
+                || $0.album.name.localizedCaseInsensitiveContains(trimmedQuery)
+        }
+    }
+
+    private func filteredAlbums(_ list: [AlbumSummary]) -> [AlbumSummary] {
+        guard isSearching else { return list }
+        return list.filter { $0.name.localizedCaseInsensitiveContains(trimmedQuery) }
+    }
+
+    private var latestRelease: AlbumSummary? {
+        (albums + epsAndSingles)
+            .filter { $0.publishTime > 0 }
+            .max { $0.publishTime < $1.publishTime }
+    }
+
     var body: some View {
-        ScrollView {
-            Color.clear.frame(height: 0).bottomDockScrollProbe()
-            VStack(alignment: .leading, spacing: isCompact ? 16 : 26) {
-                if let artist {
-                    Group {
-                        if isCompact {
-                            compactHeader(artist)
-                        } else {
-                            regularHeader(artist)
-                                .padding(.horizontal, Theme.Layout.contentInset)
-                                .padding(.top, 16)
-                        }
-                    }
-                    .foregroundStyle(.white)
-                    .environment(\.colorScheme, .dark)
-                    .background {
-                        GeometryReader { geometry in
-                            Color.clear.preference(key: DetailHeaderHeightKey.self, value: geometry.size.height)
-                        }
-                    }
-
-                    if !hotSongs.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            SectionHeader(title: "热门单曲")
-                                .padding(.horizontal, 16)
-                                .padding(.top, 16)
-
-                            TrackListView(
-                                tracks: hotSongs,
-                                style: .compact,
-                                source: .artist(artistID),
-                                context: .artist(id: artistID, name: artist.name)
-                            )
-                            .padding(.horizontal, 6)
-                            .padding(.bottom, 10)
-                        }
-                        .detailContentCard()
-                        .padding(.horizontal, 12)
-                    }
-
-                    if !albums.isEmpty {
-                        albumSection(title: "专辑", albums: albums)
-                    }
-
-                    if !epsAndSingles.isEmpty {
-                        albumSection(title: "EP 与单曲", albums: epsAndSingles)
-                    }
-
-                    if !similar.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
-                            SectionHeader(title: "相似歌手")
-                                .padding(.horizontal, 16)
-                                .padding(.top, 16)
-
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 16) {
-                                    ForEach(similar) { sim in
-                                        NavigationLink(value: Destination.artist(sim.id)) {
-                                            VStack(spacing: 8) {
-                                                CachedAsyncImage(url: sim.picUrl?.resizedImageURL(256))
-                                                    .frame(width: isCompact ? 80 : 100, height: isCompact ? 80 : 100)
-                                                    .clipShape(Circle())
-                                                Text(sim.name)
-                                                    .font(.system(size: 12, weight: .medium))
-                                                    .lineLimit(1)
-                                            }
-                                            .frame(width: isCompact ? 80 : 100)
-                                        }
-                                        .buttonStyle(.interactiveCard)
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.bottom, 18)
+        GeometryReader { geometry in
+            ZStack(alignment: .topTrailing) {
+                ScrollView {
+                    Color.clear.frame(height: 0).bottomDockScrollProbe()
+                    VStack(alignment: .leading, spacing: 28) {
+                        if let artist {
+                            content(artist)
+                        } else if isLoading {
+                            loadingHeader
+                        } else if let errorMessage {
+                            ErrorStateView(message: errorMessage) {
+                                Task { await load() }
                             }
+                            .frame(minHeight: 400)
                         }
-                        .detailContentCard()
-                        .padding(.horizontal, 12)
+
+                        PlayerClearanceSpacer()
                     }
-                } else if isLoading {
-                    loadingHeader
-                } else if let errorMessage {
-                    ErrorStateView(message: errorMessage) {
-                        Task { await load() }
-                    }
-                    .frame(minHeight: 400)
+                }
+                .background {
+                    DetailArtworkBackground(
+                        url: artist?.picUrl?.resizedImageURL(512),
+                        headerHeight: headerHeight,
+                        viewportHeight: geometry.size.height,
+                        topInset: geometry.safeAreaInsets.top
+                    )
                 }
 
-                PlayerClearanceSpacer()
+                if artist != nil {
+                    topControls(pageWidth: geometry.size.width)
+                        .padding(.top, geometry.safeAreaInsets.top + 2)
+                        .padding(.trailing, 16)
+                }
             }
+            .onAppear { pageWidth = geometry.size.width }
+            .onChange(of: geometry.size.width) { pageWidth = $0 }
         }
         .onPreferenceChange(DetailHeaderHeightKey.self) { headerHeight = $0 }
-        .background {
-            GeometryReader { geometry in
-                DetailArtworkBackground(
-                    url: artist?.picUrl?.resizedImageURL(512),
-                    headerHeight: headerHeight,
-                    viewportHeight: geometry.size.height,
-                    topInset: geometry.safeAreaInsets.top
-                )
-                .onAppear { pageWidth = geometry.size.width }
-                .onChange(of: geometry.size.width) { pageWidth = $0 }
-            }
-        }
         #if os(macOS)
         .navigationTitle(artist?.name ?? String(localized: "歌手"))
         #else
@@ -140,12 +118,301 @@ struct ArtistDetailView: View {
         .task(id: artistID) {
             await load()
         }
+        .sheet(isPresented: $showInfo) {
+            if let artist {
+                ArtistInfoSheet(
+                    name: artist.name,
+                    imageURL: artist.picUrl?.resizedImageURL(512),
+                    alias: artist.alias.isEmpty ? nil : artist.alias.joined(separator: " / "),
+                    detailLine: "\(artist.musicSize) 首歌曲 · \(artist.albumSize) 张专辑",
+                    brief: artist.briefDesc
+                )
+            }
+        }
+        .navigationDestination(item: $subpage) { page in
+            switch page {
+            case .allSongs:
+                ArtistAllSongsView(
+                    title: "热门歌曲",
+                    tracks: hotSongs,
+                    source: .artist(artistID),
+                    context: artist.map { .artist(id: artistID, name: $0.name) },
+                    backgroundURL: artist?.picUrl?.resizedImageURL(512)
+                )
+            case .albums(let title, let list):
+                ArtistAlbumGridView(
+                    title: title,
+                    albums: list,
+                    backgroundURL: artist?.picUrl?.resizedImageURL(512)
+                )
+            }
+        }
         #if os(iOS)
         .fullScreenCover(item: $previewImage) { image in
             ImagePreviewViewer(image: image)
         }
         #endif
     }
+
+    // MARK: - Top-right controls (search ball / share / menu)
+
+    @ViewBuilder
+    private func topControls(pageWidth: CGFloat) -> some View {
+        HStack(spacing: 10) {
+            ArtistSearchControl(
+                query: $searchQuery,
+                isExpanded: $searchExpanded,
+                expandedWidth: max(200, min(330, pageWidth - 150))
+            )
+
+            if !searchExpanded {
+                shareButton
+                moreMenu
+            }
+        }
+        .animation(.spring(response: 0.45, dampingFraction: 0.85), value: searchExpanded)
+    }
+
+    @ViewBuilder
+    private var shareButton: some View {
+        if let artist {
+            if #available(iOS 16.0, macOS 13.0, *) {
+                ArtistGlassIconButton(systemImage: "square.and.arrow.up", accessibilityLabel: "分享歌手") {
+                    ShareLink(item: "\(artist.name) - 网易云音乐") {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                ArtistGlassIconButton(systemImage: "square.and.arrow.up", accessibilityLabel: "分享歌手") {
+                    Button {
+                        Platform.copyToPasteboard(string: "\(artist.name) - 网易云音乐")
+                        ToastCenter.shared.show(String(localized: "歌手信息已复制"))
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var moreMenu: some View {
+        ArtistGlassIconButton(systemImage: "ellipsis", accessibilityLabel: "更多操作") {
+            Menu {
+                Button {
+                    showInfo = true
+                } label: {
+                    Label("歌手信息", systemImage: "info.circle")
+                }
+                if account.isLoggedIn {
+                    Button {
+                        toggleFollow()
+                    } label: {
+                        Label(isFollowed ? "取消关注" : "关注歌手",
+                              systemImage: isFollowed ? "star.fill" : "star")
+                    }
+                    .disabled(isUpdatingFollow)
+                }
+                Divider()
+                Button {
+                    playHot(shuffled: false)
+                } label: {
+                    Label("播放热门", systemImage: "play.fill")
+                }
+                .disabled(hotSongs.isEmpty)
+                Button {
+                    playHot(shuffled: true)
+                } label: {
+                    Label("随机播放", systemImage: "shuffle")
+                }
+                .disabled(hotSongs.isEmpty)
+                Divider()
+                Button {
+                    Task { await load() }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    // MARK: - Content
+
+    @ViewBuilder
+    private func content(_ artist: ArtistSummary) -> some View {
+        hero(artist)
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.preference(key: DetailHeaderHeightKey.self, value: geometry.size.height)
+                }
+            }
+
+        if isSearching {
+            searchResults
+        } else {
+            if let latestRelease {
+                ArtistLatestReleaseCard(album: latestRelease)
+                    .padding(.horizontal, 16)
+            }
+
+            if !hotSongs.isEmpty {
+                hotSongsSection(artist, tracks: Array(hotSongs.prefix(8)), showsChevron: hotSongs.count > 8)
+            }
+
+            if !albums.isEmpty {
+                albumSection(title: "专辑", albums: albums)
+            }
+
+            if !epsAndSingles.isEmpty {
+                albumSection(title: "EP 与单曲", albums: epsAndSingles)
+            }
+
+            if !similar.isEmpty {
+                similarSection
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var searchResults: some View {
+        let songs = filteredSongs
+        let matchedAlbums = filteredAlbums(albums)
+        let matchedEPs = filteredAlbums(epsAndSingles)
+
+        if songs.isEmpty && matchedAlbums.isEmpty && matchedEPs.isEmpty {
+            EmptyStateView(icon: "magnifyingglass", title: "没有找到相关内容")
+                .frame(minHeight: 260)
+                .environment(\.colorScheme, .dark)
+        } else {
+            if !songs.isEmpty, let artist {
+                hotSongsSection(artist, tracks: songs, showsChevron: false)
+            }
+            if !matchedAlbums.isEmpty {
+                albumSection(title: "专辑", albums: matchedAlbums)
+            }
+            if !matchedEPs.isEmpty {
+                albumSection(title: "EP 与单曲", albums: matchedEPs)
+            }
+        }
+    }
+
+    private func hero(_ artist: ArtistSummary) -> some View {
+        ArtistHeroView(
+            imageURL: artist.picUrl?.resizedImageURL(1024),
+            name: artist.name,
+            subtitle: artist.alias.isEmpty ? nil : artist.alias.joined(separator: " / "),
+            detailLine: "\(artist.musicSize) 首歌曲 · \(artist.albumSize) 张专辑",
+            buttons: [
+                ArtistHeroButton(id: "info", systemImage: "info", accessibilityLabel: "歌手信息") {
+                    showInfo = true
+                },
+                ArtistHeroButton(id: "play", systemImage: "play.fill", isProminent: true,
+                                 isDisabled: hotSongs.isEmpty, accessibilityLabel: "播放热门") {
+                    playHot(shuffled: false)
+                },
+                ArtistHeroButton(id: "follow", systemImage: isFollowed ? "star.fill" : "star",
+                                 isDisabled: isUpdatingFollow,
+                                 accessibilityLabel: isFollowed ? "取消关注" : "关注歌手") {
+                    if account.isLoggedIn {
+                        toggleFollow()
+                    } else {
+                        ToastCenter.shared.show(String(localized: "登录后可关注歌手"))
+                    }
+                }
+            ],
+            isCompact: isCompact,
+            onTapPhoto: { openAvatar(artist) }
+        )
+        .padding(.horizontal, isCompact ? 0 : Theme.Layout.contentInset)
+        .padding(.top, isCompact ? 0 : 16)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func hotSongsSection(_ artist: ArtistSummary, tracks: [Track], showsChevron: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ArtistSectionTitle(title: "热门歌曲", action: showsChevron ? { subpage = .allSongs } : nil)
+                .padding(.horizontal, 16)
+
+            LazyVStack(spacing: 0) {
+                ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
+                    TrackRow(track: track, index: index + 1, style: .artist) {
+                        player.play(tracks: isSearching ? tracks : hotSongs,
+                                    source: .artist(artistID), startAt: track,
+                                    context: .artist(id: artistID, name: artist.name))
+                    }
+                    if index < tracks.count - 1 {
+                        Divider()
+                            .padding(.leading, 78)
+                            .padding(.trailing, 16)
+                    }
+                }
+            }
+            .padding(.horizontal, 6)
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func albumSection(title: String, albums list: [AlbumSummary]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ArtistSectionTitle(title: title) {
+                subpage = .albums(title: title, albums: list)
+            }
+            .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(list) { album in
+                        ArtistAlbumShelfCard(album: album)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var similarSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ArtistSectionTitle(title: "相似歌手")
+                .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(similar) { sim in
+                        NavigationLink(value: Destination.artist(sim.id)) {
+                            VStack(spacing: 8) {
+                                CachedAsyncImage(url: sim.picUrl?.resizedImageURL(256))
+                                    .frame(width: 88, height: 88)
+                                    .clipShape(Circle())
+                                    .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8))
+                                Text(sim.name)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 88)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.interactiveCard)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func playHot(shuffled: Bool) {
+        guard let artist, !hotSongs.isEmpty else { return }
+        player.play(tracks: shuffled ? hotSongs.shuffled() : hotSongs,
+                    source: .artist(artistID),
+                    context: .artist(id: artistID, name: artist.name))
+    }
+
+    // MARK: - Loading / actions (unchanged logic)
 
     private func load() async {
         isLoading = true
@@ -173,146 +440,9 @@ struct ArtistDetailView: View {
         }
     }
 
-    // MARK: - Compact Header
-
-    private func compactHeader(_ artist: ArtistSummary) -> some View {
-        artistHero(artist, regular: false)
-    }
-
-    private func artistHero(_ artist: ArtistSummary, regular: Bool) -> some View {
-        VStack(spacing: 0) {
-            Button {
-                openAvatar(artist)
-            } label: {
-                ZStack {
-                    LinearGradient(colors: [colorsForArtist, Color.black.opacity(0.28)],
-                                   startPoint: .top, endPoint: .bottom)
-                    Image(systemName: "music.note")
-                        .font(.system(size: 64, weight: .light))
-                        .foregroundColor(.white.opacity(0.65))
-                    CachedAsyncImage(url: artist.picUrl?.resizedImageURL(1024), animated: false) {
-                        Color.clear
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    .overlay(Color.black.opacity(0.12))
-                    .mask {
-                        LinearGradient(stops: [
-                            .init(color: .white, location: 0),
-                            .init(color: .white, location: 0.62),
-                            .init(color: .clear, location: 1)
-                        ], startPoint: .top, endPoint: .bottom)
-                    }
-                }
-                .frame(height: regular ? 440 : 400)
-                .frame(maxWidth: 820)
-                .clipShape(RoundedRectangle(cornerRadius: regular ? 24 : 0, style: .continuous))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("查看艺人封面")
-
-            VStack(spacing: 8) {
-                Text(artist.name)
-                    .font(.system(size: regular ? 34 : 28, weight: .bold))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                if !artist.alias.isEmpty {
-                    Text(artist.alias.joined(separator: " / "))
-                        .font(.system(size: 13))
-                        .foregroundColor(.white.opacity(0.72))
-                        .lineLimit(2)
-                        .multilineTextAlignment(.center)
-                }
-                Text("\(artist.musicSize) 首歌曲 · \(artist.albumSize) 张专辑")
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.64))
-
-                HStack(spacing: 12) {
-                    Button {
-                        player.play(tracks: hotSongs, source: .artist(artistID),
-                                    context: .artist(id: artistID, name: artist.name))
-                    } label: {
-                        Label("播放热门", systemImage: "play.fill")
-                            .detailPlayPill(expanded: false)
-                    }
-                    .buttonStyle(.pressable)
-                    .disabled(hotSongs.isEmpty)
-
-                    if account.isLoggedIn {
-                        Button {
-                            toggleFollow()
-                        } label: {
-                            followLabel
-                        }
-                        .buttonStyle(.pressable)
-                        .disabled(isLoading || isUpdatingFollow)
-                    }
-                }
-                .padding(.top, 8)
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 18)
-            .padding(.bottom, 24)
-            .frame(maxWidth: 620)
-        }
-        .frame(maxWidth: .infinity)
-        .foregroundStyle(.white)
-        .environment(\.colorScheme, .dark)
-    }
-
-    private var colorsForArtist: Color {
-        Color(red: 0.20, green: 0.25, blue: 0.29)
-    }
-
-    private func albumSection(title: LocalizedStringKey, albums: [AlbumSummary]) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: title)
-                .padding(.horizontal, 16)
-                .padding(.top, 16)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 16) {
-                    ForEach(albums) { album in
-                        albumCard(album)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 18)
-            }
-        }
-        .detailContentCard()
-        .padding(.horizontal, 12)
-    }
-
     private func openAvatar(_ artist: ArtistSummary) {
         guard let url = artist.picUrl?.resizedImageURL(1024) else { return }
         previewImage = PreviewImage(url: url, title: artist.name)
-    }
-
-    // MARK: - Regular Header
-
-    private func regularHeader(_ artist: ArtistSummary) -> some View {
-        artistHero(artist, regular: true)
-            .padding(.top, 16)
-    }
-
-    private func albumCard(_ album: AlbumSummary) -> some View {
-        NavigationLink(value: Destination.album(album.id)) {
-            CoverCardBody(
-                coverURL: album.picUrl?.resizedImageURL(384),
-                title: album.name,
-                subtitle: album.publishYear
-            )
-        }
-        .buttonStyle(.interactiveCard)
-    }
-
-    private var followLabel: some View {
-        Label(isFollowed ? String(localized: "已关注") : String(localized: "关注"),
-              systemImage: isFollowed ? "checkmark" : "plus")
-            .detailCapsuleSurface()
-            .opacity(isUpdatingFollow ? 0.6 : 1)
     }
 
     private func toggleFollow() {
