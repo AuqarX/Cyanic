@@ -113,6 +113,12 @@ final class NowPlayingMorphStore: ObservableObject {
     @Published private(set) var artworkImage: UIImage?
     @Published private(set) var artworkPlaybackKey: String?
 
+    /// 形变期间的背景快照：展开瞬间抓一帧窗口图（裁掉底栏区），
+    /// 形变全程只对这张图做 transform 缩放，活页面冻结在快照
+    /// 后面——导航栏大标题、列表、玻璃底栏都不再逐帧重排版，
+    /// 消掉重影与掉帧。收回落定后清除，下次展开重抓。
+    @Published private(set) var backgroundSnapshot: UIImage?
+
     // MARK: 收回手势禁用（sheet / 队列 overlay 打开时）
 
     @Published private(set) var playerOverlayBlocksDismiss = false
@@ -232,6 +238,7 @@ final class NowPlayingMorphStore: ObservableObject {
 
     /// 点按展开 / 外部 `showNowPlaying = true`：挂载并弹簧到全屏。
     func expand() {
+        captureBackgroundSnapshot()
         generation += 1
         isMounted = true
         isDragging = false
@@ -260,6 +267,7 @@ final class NowPlayingMorphStore: ObservableObject {
     }
 
     func beginDrag(mode: NowPlayingMorphDragMode) {
+        if mode == .expand { captureBackgroundSnapshot() }
         generation += 1
         isMounted = true
         isDragging = true
@@ -313,10 +321,38 @@ final class NowPlayingMorphStore: ObservableObject {
             self.isDragging = false
             self.dragMode = .none
             self.sideWeight = 0
+            self.backgroundSnapshot = nil
             if PlayerService.shared.showNowPlaying {
                 PlayerService.shared.showNowPlaying = false
             }
         }
+    }
+    /// 展开瞬间抓背景快照（必须在挂载形变层之前调用，画面里
+    /// 只有背景页与底栏）。底部裁掉底栏区：底栏由活 dock 自己
+    /// 淡出下移，快照里留着它会双影。抓图失败就留空，背景层
+    /// 退回活页面 transform 缩放。
+    private func captureBackgroundSnapshot() {
+        guard backgroundSnapshot == nil else { return }
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first
+        guard let window, window.bounds.width > 0 else { return }
+        let bounds = window.bounds
+        let renderer = UIGraphicsImageRenderer(size: bounds.size)
+        let image = renderer.image { _ in
+            window.drawHierarchy(in: bounds, afterScreenUpdates: false)
+        }
+        let scale = image.scale
+        let cropBottom = (safeAreaInsets.bottom + 150) * scale
+        let cropHeight = image.size.height * scale - cropBottom
+        guard cropHeight > 0, let cg = image.cgImage,
+              let cropped = cg.cropping(to: CGRect(
+                x: 0, y: 0, width: cg.width, height: cropHeight
+              )) else {
+            backgroundSnapshot = image
+            return
+        }
+        backgroundSnapshot = UIImage(cgImage: cropped, scale: scale, orientation: .up)
     }
 }
 
@@ -605,8 +641,9 @@ struct NowPlayingMorphControlsFade: ViewModifier {
     }
 }
 
-/// 歌词区淡入 + 拖动期冻结滚动（父级 scrollDisabled 传播到
-/// 歌词列内部的 ScrollView，AppleMusicLyricsColumn 本体不动）。
+/// 歌词区淡入 + 形变期冻结：过渡中（0<p<1）歌词列栅格化成
+/// 静态帧且禁止滚动，逐字渲染的逐帧重绘不再与形变抢帧；
+/// 落定（p=1）恢复活渲染，滚动位置不丢。
 struct NowPlayingMorphLyricsFade: ViewModifier {
     @Environment(\.nowPlayingMorphProgress) private var progress
     @Environment(\.nowPlayingMorphActive) private var active
@@ -615,10 +652,17 @@ struct NowPlayingMorphLyricsFade: ViewModifier {
     func body(content: Content) -> some View {
         let p = NowPlayingMorphMath.clamp(progress)
         let t = active ? NowPlayingMorphMath.smoothstep(0.4, 0.9, p) : 1
-        return content
-            .opacity(t)
-            .allowsHitTesting(!active || p > 0.85)
-            .scrollDisabled(active && dragging)
+        let transitioning = active && p > 0.001 && p < 0.999
+        return Group {
+            if transitioning {
+                content.drawingGroup()
+            } else {
+                content
+            }
+        }
+        .opacity(t)
+        .allowsHitTesting(!active || p > 0.85)
+        .scrollDisabled(active && (dragging || transitioning))
     }
 }
 
@@ -655,6 +699,11 @@ private struct NowPlayingMorphAnchorReporter: ViewModifier {
     private func report(_ rect: CGRect) {
         guard active else { return }
         let store = NowPlayingMorphStore.shared
+        // 拖动期冻结上报：拖动逐帧写进度，锚点的全局 frame 随
+        // 容器位移漂移，上报会形成「上报→重渲染→再上报」的
+        // 反馈环（重影来源）。展开/收回动画期模型进度已落定
+        // （1 或 0），锚点是终态值，照常上报。
+        guard !store.isDragging else { return }
         switch key {
         case .artwork(let cornerRadius, let visible):
             store.reportArtworkAnchor(
@@ -671,6 +720,80 @@ private struct NowPlayingMorphAnchorReporter: ViewModifier {
         case .title(let fontSize, let centered):
             store.reportTitleAnchor(rect: rect, fontSize: fontSize, centered: centered)
         }
+    }
+}
+
+/// 背景页形变效果：形变期间用展开瞬间抓的快照做 transform
+/// 缩放，活页面只隐藏不重排版（导航大标题、列表、玻璃都不
+/// 逐帧重算，也没有缩放导航栏的重影）。快照缺失时退回活
+/// 页面缩放。静止态（p=0、未挂载）完全直通。
+struct NowPlayingMorphBackgroundEffect: ViewModifier {
+    @ObservedObject private var morph = NowPlayingMorphStore.shared
+
+    func body(content: Content) -> some View {
+        let p = NowPlayingMorphMath.clamp(morph.progress)
+        let scale = morph.reduceMotion ? 1 : NowPlayingMorphMath.lerp(1, 0.92, p)
+        let corner = morph.reduceMotion ? 0 : NowPlayingMorphMath.lerp(0, 24, p)
+        let snapshotActive = morph.isMounted && morph.backgroundSnapshot != nil
+        return ZStack(alignment: .topLeading) {
+            content
+                .scaleEffect(snapshotActive ? 1 : scale)
+                .clipShape(
+                    RoundedRectangle(cornerRadius: snapshotActive ? 0 : corner, style: .continuous)
+                )
+                .opacity(snapshotActive ? 0 : 1)
+                .allowsHitTesting(!morph.isActive)
+
+            if snapshotActive, let snapshot = morph.backgroundSnapshot {
+                Image(uiImage: snapshot)
+                    .resizable()
+                    .frame(
+                        width: max(morph.screenSize.width, 1),
+                        height: max(
+                            morph.screenSize.height
+                                - morph.safeAreaInsets.bottom - 150,
+                            1
+                        )
+                    )
+                    .scaleEffect(scale)
+                    .clipShape(
+                        RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    )
+                    .offset(
+                        x: -morph.safeAreaInsets.leading,
+                        y: -morph.safeAreaInsets.top
+                    )
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+/// 底栏形变淡出：修饰符内部观察进度，底栏本体不随形变帧
+/// 重渲染。静止态偏移与透明度严格归零，底栏位置与形变前
+/// 一致。
+struct NowPlayingMorphDockFade: ViewModifier {
+    @ObservedObject private var morph = NowPlayingMorphStore.shared
+
+    func body(content: Content) -> some View {
+        let t = morph.isEnabled
+            ? NowPlayingMorphMath.smoothstep(0, 0.35, NowPlayingMorphMath.clamp(morph.progress))
+            : 0
+        return content
+            .opacity(1 - t)
+            .offset(y: 24 * t)
+            .allowsHitTesting(morph.progress <= 0.05)
+    }
+}
+
+extension View {
+    func nowPlayingMorphBackgroundEffect() -> some View {
+        modifier(NowPlayingMorphBackgroundEffect())
+    }
+
+    func nowPlayingMorphDockFade() -> some View {
+        modifier(NowPlayingMorphDockFade())
     }
 }
 
@@ -754,34 +877,51 @@ struct NowPlayingMorphLayer<Content: View>: View {
     private func container(_ layout: NowPlayingMorphLayout) -> some View {
         let rect = layout.containerRect
         let overshoot = max(morph.progress - 1, 0)
+        // 纯 transform 形变：容器恒全屏 frame，靠 scale + position
+        // 模拟 miniRect↔全屏的矩形插值。逐帧改 frame 会让整棵
+        // 播放器内容每帧重排版（卡顿主因）；transform 只走渲染
+        // 合成，内容布局恒定。圆角在未缩放坐标里按比例放大，
+        // 缩放后视觉圆角恰为 layout.cornerRadius。
+        let scaleX = max(rect.width / max(screenSize.width, 1), 0.01)
+        let scaleY = max(rect.height / max(screenSize.height, 1), 0.01)
+        let cornerSize = CGSize(
+            width: layout.cornerRadius / scaleX,
+            height: layout.cornerRadius / scaleY
+        )
+        // 锚点缩放：布局 frame 恒在屏幕原点不动（安全区恒定、
+        // 内容不重排版），缩放锚点按目标矩形反算，视觉矩形恰
+        // 落在 rect 上。position 逐帧移动会改布局 frame、让内容
+        // 安全区跟着漂，所以不用 position 驱动形变。
+        let anchorX = scaleX < 1
+            ? rect.minX / (screenSize.width * (1 - scaleX)) : 0.5
+        let anchorY = scaleY < 1
+            ? rect.minY / (screenSize.height * (1 - scaleY)) : 0.5
         return ZStack(alignment: .topLeading) {
-            // 胶囊玻璃底：形变前段与播放器背景交叉淡化。
-            Color.clear
-                .liquidGlass(
-                    in: RoundedRectangle(
-                        cornerRadius: layout.cornerRadius, style: .continuous
-                    )
-                )
+            // 胶囊底：形变前段与播放器背景交叉淡化。用材质填充
+            // 代替液态玻璃——玻璃逐帧重采样是形变卡顿的另一半。
+            RoundedRectangle(cornerSize: cornerSize, style: .continuous)
+                .fill(.ultraThinMaterial)
                 .opacity(layout.glassOpacity)
 
-            // 内容恒按全屏尺寸布局，靠 offset 锚定屏幕原点，
-            // 容器只裁剪定位。内容在窗口中的 frame 恒为全屏，
-            // SwiftUI 按 frame 算出的安全区与 fullScreenCover
-            // 时一致（背景铺满、标题不进灵动岛），无需再补
-            // safeAreaPadding（那会把内边距叠双份）。
+            // 内容恒按全屏尺寸布局（与 fullScreenCover 时同一
+            // 安全区），容器只做 transform 缩放与裁剪。
             content()
                 .frame(width: screenSize.width, height: screenSize.height)
-                .offset(x: -rect.minX, y: -rect.minY)
                 .opacity(layout.contentOpacity)
         }
-        .frame(width: rect.width, height: rect.height, alignment: .topLeading)
-        .clipShape(RoundedRectangle(cornerRadius: layout.cornerRadius, style: .continuous))
+        .frame(width: screenSize.width, height: screenSize.height, alignment: .topLeading)
+        .clipShape(RoundedRectangle(cornerSize: cornerSize, style: .continuous))
+        .scaleEffect(
+            x: scaleX * (1 + overshoot * 0.5),
+            y: scaleY * (1 + overshoot * 0.5),
+            anchor: UnitPoint(x: anchorX, y: anchorY)
+        )
         .shadow(
             color: .black.opacity(0.22 * (1 - layout.progress)),
             radius: 18 * (1 - layout.progress), y: 6 * (1 - layout.progress)
         )
-        .scaleEffect(1 + overshoot * 0.5)
-        .position(x: rect.midX + layout.sideOffsetX, y: rect.midY)
+        .offset(x: layout.sideOffsetX)
+        .position(x: screenSize.width / 2, y: screenSize.height / 2)
         .contentShape(Rectangle())
     }
 
@@ -790,6 +930,11 @@ struct NowPlayingMorphLayer<Content: View>: View {
     @ViewBuilder
     private func heroArtwork(_ layout: NowPlayingMorphLayout) -> some View {
         if let rect = layout.heroRect, rect.width > 0 {
+            // 固定基准尺寸 + transform 缩放：逐帧改 frame 会让
+            // 图片每帧重排版重采样；缩放走合成，768 原图直接
+            // 缩放显示不糊。
+            let base: CGFloat = 320
+            let scale = rect.width / base
             Group {
                 if let entry = customCovers.entry(for: player.currentTrack) {
                     CustomCoverMedia(entry: entry)
@@ -806,18 +951,21 @@ struct NowPlayingMorphLayer<Content: View>: View {
                     )
                 }
             }
-            .frame(width: rect.width, height: rect.height)
+            .frame(width: base, height: base)
             .clipShape(
-                RoundedRectangle(cornerRadius: layout.heroCornerRadius, style: .continuous)
+                RoundedRectangle(
+                    cornerRadius: layout.heroCornerRadius / max(scale, 0.01),
+                    style: .continuous
+                )
+            )
+            .scaleEffect(
+                scale * NowPlayingMorphMath.lerp(
+                    1, player.isPlaying ? 1 : 0.95, layout.progress
+                )
             )
             .shadow(
                 color: .black.opacity(0.4 * layout.progress),
                 radius: 30 * layout.progress, y: 14 * layout.progress
-            )
-            .scaleEffect(
-                NowPlayingMorphMath.lerp(
-                    1, player.isPlaying ? 1 : 0.95, layout.progress
-                )
             )
             .animation(AppAnimation.bouncy, value: player.isPlaying)
             .opacity(layout.heroOpacity)
@@ -1091,5 +1239,7 @@ extension View {
     func nowPlayingMorphControlsFade() -> some View { self }
     func nowPlayingMorphLyricsFade() -> some View { self }
     func nowPlayingMorphAnchor(_ key: NowPlayingMorphAnchorKey) -> some View { self }
+    func nowPlayingMorphBackgroundEffect() -> some View { self }
+    func nowPlayingMorphDockFade() -> some View { self }
 }
 #endif

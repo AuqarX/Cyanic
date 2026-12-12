@@ -1322,6 +1322,14 @@ private struct LockScreenSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("锁屏歌词设置")
+                    .font(.headline)
+                Text("控制锁屏播放器、控制中心与灵动岛上显示的歌词与歌曲信息。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Toggle(isOn: $settings.lockScreenLyricsEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("锁屏与灵动岛实时歌词")
@@ -1331,12 +1339,24 @@ private struct LockScreenSettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Picker("锁屏歌词位置", selection: $settings.lockScreenLyricPosition) {
-                ForEach(LockScreenLyricPosition.allCases) { position in
-                    Text(position.displayName)
-                        .tag(position)
+            // 标签单独成行左侧固定：Picker 选中项文案很长，
+            // 与标签同排时会把标签挤没（实机截图出现过）。
+            HStack(spacing: 8) {
+                Text("锁屏歌词位置")
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                Spacer(minLength: 8)
+                Picker("", selection: $settings.lockScreenLyricPosition) {
+                    ForEach(LockScreenLyricPosition.allCases) { position in
+                        Text(position.displayName)
+                            .tag(position)
+                    }
                 }
+                .labelsHidden()
+                .pickerStyle(.menu)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("锁屏歌词位置")
             Toggle("锁屏沉浸式封面", isOn: $settings.lockScreenImmersiveArtwork)
             Toggle("锁屏动态效果", isOn: $settings.lockScreenAnimatedArtworkAutoPlay)
             if settings.lockScreenAnimatedArtworkAutoPlay {

@@ -27,7 +27,12 @@ public struct IOSMainWindow: View {
     @ObservedObject private var localPlaylists = LocalPlaylistStore.shared
     /// 当前平台（非网易云）的账号歌单，侧栏随平台切换。
     @State private var padPlatformPlaylists: [PadPlaylistItem] = []
-    @ObservedObject private var morph = NowPlayingMorphStore.shared
+    /// 形变 store 只取引用不观察：进度每帧变化，观察它会让
+    /// 整个主窗口每帧重渲染（形变卡顿与背景重影的主因）。
+    /// 挂载状态单独用 onReceive 同步到 @State，形变相关的
+    /// 逐帧效果都收在 NowPlayingMorph 的修饰符内部观察。
+    private let morph = NowPlayingMorphStore.shared
+    @State private var morphMounted = false
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -740,36 +745,57 @@ public struct IOSMainWindow: View {
     /// 进度弹簧到 1，收回落定后由形变层置回 false。
     @available(iOS 18.0, *)
     private var morphNowPlayingRoot: some View {
+        // 不忽略安全区：GeometryReader 拿到真实安全区，appContent
+        // 按安全区尺寸布局（与形变前的 fullScreenCover 路径完全
+        // 一致，底栏与页面位置不变）；全屏尺寸 = 安全区尺寸 +
+        // 四边 inset，形变层以全屏尺寸铺在屏幕原点，播放器内容
+        // 的安全区由它在窗口中的真实 frame 决定，控件不会顶进
+        // 灵动岛。
         GeometryReader { proxy in
-            ZStack {
-                appContent
+            let insets = proxy.safeAreaInsets
+            let full = CGSize(
+                width: proxy.size.width + insets.leading + insets.trailing,
+                height: proxy.size.height + insets.top + insets.bottom
+            )
+            ZStack(alignment: .topLeading) {
+                Color.black
+                    .frame(width: full.width, height: full.height)
 
-                if morph.isMounted {
+                appContent
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .offset(x: insets.leading, y: insets.top)
+
+                if morphMounted {
                     NowPlayingMorphLayer(
-                        screenSize: proxy.size,
-                        safeInsets: proxy.safeAreaInsets
+                        screenSize: full,
+                        safeInsets: insets
                     ) {
                         nowPlayingPlayerContent
                     }
                     .zIndex(3)
                 }
             }
-            .frame(width: proxy.size.width, height: proxy.size.height)
+            .frame(width: full.width, height: full.height, alignment: .topLeading)
+            .position(
+                x: full.width / 2 - insets.leading,
+                y: full.height / 2 - insets.top
+            )
             .onAppear {
                 morph.setEnabled(true)
                 morph.reduceMotion = reduceMotion
-                morph.reportScreen(size: proxy.size, safeInsets: proxy.safeAreaInsets)
+                morph.reportScreen(size: full, safeInsets: insets)
+                morphMounted = morph.isMounted
                 if player.showNowPlaying { morph.expand() }
             }
-            .onChange(of: proxy.size) { size in
-                morph.reportScreen(size: size, safeInsets: proxy.safeAreaInsets)
+            .onChange(of: proxy.size) { _ in
+                morph.reportScreen(size: full, safeInsets: insets)
             }
-            .onChange(of: proxy.safeAreaInsets) { insets in
-                morph.reportScreen(size: proxy.size, safeInsets: insets)
+            .onChange(of: proxy.safeAreaInsets) { _ in
+                morph.reportScreen(size: full, safeInsets: insets)
             }
+            .onReceive(morph.$isMounted) { morphMounted = $0 }
             .onDisappear { morph.setEnabled(false) }
         }
-        .ignoresSafeArea()
         .onChange(of: reduceMotion) { morph.reduceMotion = $0 }
         .onChange(of: player.showNowPlaying) { show in
             if show {
@@ -979,32 +1005,14 @@ public struct IOSMainWindow: View {
     }
 
     private var customTabInterface: some View {
-        // 形变进度驱动背景页缩放：播放器展开时页面微微缩小带
-        // 圆角、窗口底垫黑（网易云式）；底栏不缩放，随进度淡出
-        // 下移，保证 miniRect 静止、形变落点准确。
-        let morphLayout = NowPlayingMorphLayout.make(
-            store: morph, mode: settings.nowPlayingMode
-        )
+        // 背景缩放与底栏淡出都收在形变修饰符内部观察进度：
+        // 主窗口 body 不随形变帧重渲染，页面与底栏静止态布局
+        // 与形变前一致。窗口黑底由 morphNowPlayingRoot 提供。
         return ZStack(alignment: .bottom) {
-            Color.black
-                .opacity(morphLayout.progress)
-                .ignoresSafeArea()
-
             // 页面按需构建、构建过的保活：切 tab 回来滚动位置还在，
             // 又不会在启动时把五个页面树一起拉起来。
             pagesLayer
-                .scaleEffect(morphLayout.backgroundScale)
-                .clipShape(
-                    RoundedRectangle(
-                        cornerRadius: morphLayout.backgroundCornerRadius,
-                        style: .continuous
-                    )
-                )
-                .shadow(
-                    color: .black.opacity(0.3 * morphLayout.progress),
-                    radius: 24 * morphLayout.progress, y: 0
-                )
-                .allowsHitTesting(!morph.isActive)
+                .nowPlayingMorphBackgroundEffect()
 
             // 搜索页是同级页面（page(.search)），不再叠在页面上面：
             // 叠加的 NavigationStack 在真机上没正常呈现，点搜索球后
@@ -1043,20 +1051,6 @@ public struct IOSMainWindow: View {
         }
     }
 
-    private var morphDockOpacity: CGFloat {
-        guard morph.isEnabled else { return 1 }
-        return 1 - NowPlayingMorphMath.smoothstep(
-            0, 0.35, NowPlayingMorphMath.clamp(morph.progress)
-        )
-    }
-
-    private var morphDockOffsetY: CGFloat {
-        guard morph.isEnabled else { return 0 }
-        return 24 * NowPlayingMorphMath.smoothstep(
-            0, 0.35, NowPlayingMorphMath.clamp(morph.progress)
-        )
-    }
-
     /// 底栏 + 迷你播放器：搜索球展开、迷你播放器下沉都在这一套里。
     /// 进设置页（从「我的」push 进去，含设置的子页面）整组底栏滑出
     /// 隐藏，退出恢复；只限设置页，其他页面照常显示。保持挂载只做
@@ -1078,11 +1072,12 @@ public struct IOSMainWindow: View {
                 onSearchTap: { openSearch() },
                 onCloseSearch: { closeSearch() }
             )
-            // 播放器形变时底栏随进度淡出下移（不缩放，miniRect
-            // 静止）；设置页隐藏的位移/透明度与之叠加。
-            .offset(y: (dockHidden ? 150 : 0) + morphDockOffsetY)
-            .opacity(dockHidden ? 0 : morphDockOpacity)
-            .allowsHitTesting(!dockHidden && morph.progress <= 0.05)
+            // 播放器形变时底栏随进度淡出下移（修饰符内部观察，
+            // 静止态严格归零）；设置页隐藏的位移/透明度与之叠加。
+            .nowPlayingMorphDockFade()
+            .offset(y: dockHidden ? 150 : 0)
+            .opacity(dockHidden ? 0 : 1)
+            .allowsHitTesting(!dockHidden)
             .accessibilityHidden(dockHidden)
             .animation(.spring(response: 0.38, dampingFraction: 0.9), value: dockHidden)
             // dock 隐藏时全屏返回手势不再排除底部区域（设置页

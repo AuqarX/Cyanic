@@ -422,7 +422,7 @@ final class NowPlayingManager {
     ///   artist = 歌手名 (the standard two rows, never merged).
     /// - on + 歌名栏： title = current lyric line, artist = 歌名·歌手名
     ///   (the merged format is used only in this slot).
-    /// - on + 歌手栏： title = 歌名, artist = current lyric line.
+    /// - on + 歌手栏： title = 歌名·歌手名, artist = current lyric line.
     /// Album, duration, elapsed and rate are untouched here.
     private func applyTitleArtist() {
         #if os(iOS)
@@ -433,7 +433,7 @@ final class NowPlayingManager {
                 info[MPMediaItemPropertyTitle] = currentLyric
                 info[MPMediaItemPropertyArtist] = Self.displayTitle(name: baseTitle, artist: baseArtist)
             case .artistBar:
-                info[MPMediaItemPropertyTitle] = baseTitle
+                info[MPMediaItemPropertyTitle] = Self.displayTitle(name: baseTitle, artist: baseArtist)
                 info[MPMediaItemPropertyArtist] = currentLyric
             }
         } else {
