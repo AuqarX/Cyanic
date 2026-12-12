@@ -134,7 +134,7 @@ struct LXArtistDetailView: View {
                 ScrollView {
                     Color.clear.frame(height: 0).bottomDockScrollProbe()
                     LazyVStack(alignment: .leading, spacing: 26) {
-                        hero
+                        hero(pageWidth: geometry.size.width)
 
                         if model.isLoading && !model.hasLoaded {
                             ProgressView()
@@ -160,6 +160,9 @@ struct LXArtistDetailView: View {
 
                         PlayerClearanceSpacer()
                     }
+                    // 内容宽度钉死为页面宽，任何子视图的固有尺寸
+                    // 都不能把画布撑出屏幕。
+                    .frame(width: geometry.size.width)
                     .padding(.bottom, Theme.Layout.contentInset)
                 }
                 .ignoresSafeArea(.container, edges: .top)
@@ -174,6 +177,7 @@ struct LXArtistDetailView: View {
                 )
                 .padding(.top, geometry.safeAreaInsets.top + 6)
                 .padding(.horizontal, 16)
+                .frame(width: geometry.size.width)
                 .zIndex(20)
             }
             .ignoresSafeArea(.container, edges: .top)
@@ -251,9 +255,10 @@ struct LXArtistDetailView: View {
 
     // MARK: - Hero / songs
 
-    private var hero: some View {
+    private func hero(pageWidth: CGFloat) -> some View {
         ArtistHeroView(
             imageURL: resolvedImageURL,
+            width: isCompact ? pageWidth : min(920, max(0, pageWidth - Theme.Layout.contentInset * 2)),
             name: artistName,
             subtitle: source.displayName,
             detailLine: model.tracks.isEmpty ? nil : "\(model.tracks.count) 首歌曲",

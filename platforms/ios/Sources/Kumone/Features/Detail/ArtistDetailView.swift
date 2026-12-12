@@ -80,7 +80,7 @@ struct ArtistDetailView: View {
                     Color.clear.frame(height: 0).bottomDockScrollProbe()
                     VStack(alignment: .leading, spacing: 26) {
                         if let artist {
-                            content(artist)
+                            content(artist, pageWidth: geometry.size.width)
                         } else if isLoading {
                             loadingState
                         } else if let errorMessage {
@@ -93,6 +93,9 @@ struct ArtistDetailView: View {
 
                         PlayerClearanceSpacer()
                     }
+                    // 内容宽度钉死为页面宽，任何子视图的固有尺寸
+                    // 都不能把画布撑出屏幕。
+                    .frame(width: geometry.size.width)
                 }
                 .ignoresSafeArea(.container, edges: .top)
 
@@ -107,6 +110,7 @@ struct ArtistDetailView: View {
                 )
                 .padding(.top, geometry.safeAreaInsets.top + 6)
                 .padding(.horizontal, 16)
+                .frame(width: geometry.size.width)
                 .zIndex(20)
             }
             .ignoresSafeArea(.container, edges: .top)
@@ -211,8 +215,8 @@ struct ArtistDetailView: View {
     // MARK: - Content
 
     @ViewBuilder
-    private func content(_ artist: ArtistSummary) -> some View {
-        hero(artist)
+    private func content(_ artist: ArtistSummary, pageWidth: CGFloat) -> some View {
+        hero(artist, pageWidth: pageWidth)
 
         if isSearching {
             searchResults
@@ -263,9 +267,10 @@ struct ArtistDetailView: View {
         }
     }
 
-    private func hero(_ artist: ArtistSummary) -> some View {
+    private func hero(_ artist: ArtistSummary, pageWidth: CGFloat) -> some View {
         ArtistHeroView(
             imageURL: artist.picUrl?.resizedImageURL(1024),
+            width: isCompact ? pageWidth : min(920, max(0, pageWidth - Theme.Layout.contentInset * 2)),
             name: artist.name,
             subtitle: artist.alias.isEmpty ? nil : artist.alias.joined(separator: " / "),
             detailLine: "\(artist.musicSize) 首歌曲 · \(artist.albumSize) 张专辑",

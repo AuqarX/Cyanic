@@ -148,6 +148,11 @@ struct ArtistHeroButton: Identifiable {
 /// 组件与接线全部用 Echo 自己的。
 struct ArtistHeroView: View {
     let imageURL: URL?
+    /// Hero 的确切宽度（由页面 GeometryReader 给出）。
+    /// 照片只按这个宽度裁切填充，绝不让图片的固有尺寸
+    /// （scaledToFill 按高度推出宽度）参与布局——否则竖图会把
+    /// 整页画布撑宽，内容整体右移出屏。
+    let width: CGFloat
     let name: String
     var subtitle: String?
     var detailLine: String?
@@ -184,11 +189,11 @@ struct ArtistHeroView: View {
                 }
                 .padding(.top, 10)
             }
+            .frame(width: max(0, min(620, width) - 48))
             .padding(.horizontal, 24)
             .padding(.bottom, 30)
-            .frame(maxWidth: 620)
         }
-        .frame(maxWidth: isCompact ? .infinity : 920)
+        .frame(width: width, height: photoHeight)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
     }
@@ -210,7 +215,7 @@ struct ArtistHeroView: View {
                 CachedAsyncImage(url: imageURL, animated: false) {
                     Color.clear
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(width: width, height: photoHeight)
                 .clipped()
                 .mask {
                     LinearGradient(
@@ -250,7 +255,8 @@ struct ArtistHeroView: View {
                     endPoint: .trailing
                 )
             }
-            .frame(height: photoHeight)
+            .frame(width: width, height: photoHeight)
+            .clipped()
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -771,6 +777,7 @@ struct ArtistAllSongsView: View {
                 }
                 .padding(.horizontal, 6)
                 .padding(.top, 8)
+                .frame(maxWidth: .infinity)
             }
             .background { ArtistFusedBackground(imageURL: backgroundURL) }
         }
@@ -800,6 +807,7 @@ struct ArtistAlbumGridView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 16)
+                .frame(maxWidth: .infinity)
                 PlayerClearanceSpacer()
             }
             .background { ArtistFusedBackground(imageURL: backgroundURL) }
