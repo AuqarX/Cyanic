@@ -537,6 +537,9 @@ enum LXCatalogService {
     private static func fetchObject(_ url: URL, method: String = "GET", body: Data? = nil,
                                     headers: [String: String] = [:]) async throws -> Any {
         var request = URLRequest(url: secureURL(url))
+        // 目录类 GET 必须拿实时数据：绕开本地缓存，避免下拉
+        // 刷新时旧响应被复用、内容看起来没变。
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpMethod = method
         request.httpBody = body
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
@@ -566,6 +569,7 @@ enum LXCatalogService {
     private static func fetchData(_ url: URL, method: String = "GET", body: Data? = nil,
                                   headers: [String: String] = [:]) async throws -> Data {
         var request = URLRequest(url: secureURL(url))
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpMethod = method
         request.httpBody = body
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
@@ -579,6 +583,7 @@ enum LXCatalogService {
 
     private static func fetchText(_ url: URL) async throws -> String {
         var request = URLRequest(url: secureURL(url))
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
@@ -1504,6 +1509,8 @@ enum LXCatalogService {
         ]
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return [] }
         var request = URLRequest(url: URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!)
+        // 这里走 URLSession.shared（带磁盘缓存），刷新时不能吃旧响应。
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpMethod = "POST"
         request.httpBody = body
         request.timeoutInterval = 20

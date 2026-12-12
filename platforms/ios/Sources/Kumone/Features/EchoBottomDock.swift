@@ -36,7 +36,6 @@ struct EchoBottomDock: View {
     /// 它的图标；平时与 selection 相同。
     var representativeTab: IOSTab
     @Binding var searching: Bool
-    var transitionNamespace: Namespace.ID
     var onReselect: (IOSTab) -> Void
     var onSearchTap: () -> Void
     var onCloseSearch: () -> Void
@@ -254,12 +253,27 @@ struct EchoBottomDock: View {
 
     /// 迷你播放器：同一个实例，frame 在浮动态与下沉态之间插值，
     /// 内部布局随 miniProgress 连续形变（见 IOSMiniPlayerBar）。
+    /// 全局 frame 上报给播放器形变层做展开起点/收回落点：浮动
+    /// 态与下沉态起点不同，展开瞬间取当前实测值。
     private func miniPlayer(_ layout: DockLayout) -> some View {
         IOSMiniPlayerBar(presentation: .legacyOverlay,
                          dockMorphProgress: layout.miniProgress)
-            .nowPlayingTransitionSource(in: transitionNamespace)
             .frame(width: layout.miniRect.width, height: layout.miniRect.height)
             .position(x: layout.miniRect.midX, y: layout.miniRect.midY)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { reportMiniRect(proxy.frame(in: .global)) }
+                        .onChange(of: proxy.frame(in: .global)) { reportMiniRect($0) }
+                }
+            }
+    }
+
+    /// 形变活跃时冻结上报：dock 淡出下移会把实测 frame 带偏，
+    /// 形变落点必须静止在展开瞬间的原位。
+    private func reportMiniRect(_ rect: CGRect) {
+        guard !NowPlayingMorphStore.shared.isActive else { return }
+        NowPlayingMorphStore.shared.reportMiniRect(rect)
     }
 
     /// 搜索元素：同一个容器，frame 从搜索球连续拉长成搜索条。

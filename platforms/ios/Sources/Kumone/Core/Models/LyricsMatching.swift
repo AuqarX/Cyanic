@@ -1,13 +1,31 @@
 // Adapted from AuqarX/Coda, AGPL-3.0-or-later.
 // Source: Coda/Sources/Coda/Core/Models/LyricsMatching.swift (HEAD 6bcc56c).
-// Echo keeps its sequential supply orchestration (catalogue matching via
-// LXCatalogService.matchingTrack / NeteaseAPI.matchingSong), so only the
-// pure scoring helpers Coda's parser and title handling need are ported:
-// normalization, title/artist identity and lyric quality scoring. Coda's
-// concurrent candidate selection (LyricsCandidate/LyricsSelection/best and
-// its cache) belongs to AlternativeLyricsAPI's automatic mode and is not
-// adopted.
+// Echo's default lyric load keeps its sequential supply orchestration
+// (catalogue matching via LXCatalogService.matchingTrack /
+// NeteaseAPI.matchingSong); the candidate selection below
+// (LyricsCandidate/LyricsSelection/score/best and its cache) is what
+// AlternativeLyricsAPI's manual-source and automatic modes rank with.
 import Foundation
+
+/// Metadata belongs to the recording found in that provider's catalog. Missing
+/// fields remain missing: the current track's album must never fill a search hit.
+struct LyricsCandidate {
+    let source: LyricsSource
+    let id: String
+    let title: String
+    let artists: [String]
+    let album: String?
+    let duration: TimeInterval?
+    let response: LyricResponse
+    /// Found by the track's own id in that catalog (Netease id, QQ mid, Qishui
+    /// track id, Kugou hash), so its recording identity is certain.
+    var matchedByID = false
+}
+
+struct LyricsSelection {
+    let source: LyricsSource
+    let response: LyricResponse
+}
 
 enum LyricsMatching {
     static func normalized(_ text: String) -> String {
@@ -130,5 +148,66 @@ enum LyricsMatching {
 
     static func isInstrumental(_ response: LyricResponse) -> Bool {
         response.pureMusic == true || LyricsParser.parse(response).isInstrumental
+    }
+
+    static func isInstrumental(_ candidate: LyricsCandidate) -> Bool {
+        isInstrumental(candidate.response)
+    }
+
+    static func score(_ candidate: LyricsCandidate, for track: Track) -> Double? {
+        guard candidate.source != .automatic,
+              let quality = qualityScore(candidate.response, duration: track.duration, track: track) else { return nil }
+        if candidate.matchedByID { return 100 + quality }
+        guard let metadata = metadataScore(title: candidate.title, artists: candidate.artists, album: candidate.album,
+                                           duration: candidate.duration, track: track,
+                                           instrumental: isInstrumental(candidate)) else { return nil }
+        return metadata + quality
+    }
+
+    /// Each platform reports instrumentals its own way; providers translate
+    /// that into `pureMusic`. A catalog that knows the track by id has the
+    /// final word. Otherwise matched candidates vote: instrumental only when
+    /// none of them has real lyrics, since an instrumental flag on a
+    /// mismatched recording (an accompaniment upload) is the likelier error.
+    static func best(_ candidates: [LyricsCandidate], for track: Track) -> LyricsSelection? {
+        let scored = candidates.compactMap { candidate -> (candidate: LyricsCandidate, score: Double, instrumental: Bool)? in
+            guard let score = score(candidate, for: track) else { return nil }
+            return (candidate, score, isInstrumental(candidate))
+        }
+        if let native = scored.first(where: { $0.candidate.matchedByID && $0.instrumental }) {
+            return LyricsSelection(source: native.candidate.source, response: native.candidate.response)
+        }
+        let ranked = scored.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            let order = LyricsSource.providers
+            let left = order.firstIndex(of: lhs.candidate.source) ?? order.count
+            let right = order.firstIndex(of: rhs.candidate.source) ?? order.count
+            if left != right { return left < right }
+            return lhs.candidate.id < rhs.candidate.id
+        }
+        let chosen = ranked.first { !$0.instrumental } ?? ranked.first
+        return chosen.map { LyricsSelection(source: $0.candidate.source, response: $0.candidate.response) }
+    }
+}
+
+/// Only successful automatic matches are cached, by full track metadata. Manual
+/// selection always makes a fresh request; errors never poison later retries.
+actor LyricsSelectionCache {
+    static let shared = LyricsSelectionCache()
+    private var entries: [Track: (date: Date, selection: LyricsSelection)] = [:]
+
+    func value(for track: Track) -> LyricsSelection? {
+        guard let entry = entries[track], Date().timeIntervalSince(entry.date) < 900 else {
+            entries[track] = nil
+            return nil
+        }
+        return entry.selection
+    }
+
+    func store(_ selection: LyricsSelection, for track: Track) {
+        if entries.count >= 40, let oldest = entries.min(by: { $0.value.date < $1.value.date })?.key {
+            entries[oldest] = nil
+        }
+        entries[track] = (Date(), selection)
     }
 }

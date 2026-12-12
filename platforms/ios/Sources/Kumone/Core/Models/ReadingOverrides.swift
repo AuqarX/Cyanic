@@ -38,4 +38,24 @@ enum ReadingOverrides {
         guard characters.indices.contains(index) else { return false }
         return characters[index].unicodeScalars.contains(where: Kana.isKanji)
     }
+
+    /// Rewrites every overridden word as its kana reading. Feeding the result
+    /// back to the tokenizer is what makes 私 transcribe as `watashi` rather
+    /// than the dictionary's `watakushi`.
+    static func applied(to text: String) -> String {
+        guard Kana.containsKanji(text) else { return text }
+        var result = ""
+        let characters = Array(text)
+        var index = 0
+        while index < characters.count {
+            if let hit = match(characters, at: index) {
+                result += hit.reading
+                index += hit.surface.count
+            } else {
+                result.append(characters[index])
+                index += 1
+            }
+        }
+        return result
+    }
 }

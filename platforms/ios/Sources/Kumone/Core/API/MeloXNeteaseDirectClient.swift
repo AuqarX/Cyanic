@@ -154,7 +154,8 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         requiresCheckToken: Bool = false,
         authenticated: Bool = false,
         domain: String = "https://interface.music.163.com",
-        cookieOS: String? = nil
+        cookieOS: String? = nil,
+        bypassCache: Bool = false
     ) async throws -> Response {
         let path = uri.replacingOccurrences(of: "/api/", with: "/eapi/")
         guard let url = URL(string: "\(domain)\(path)") else {
@@ -188,7 +189,8 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
                     userAgent: authenticated
                         ? "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
                         : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
-                    cookieHeaderOverride: authenticated ? encodedCookieHeader(header) : nil
+                    cookieHeaderOverride: authenticated ? encodedCookieHeader(header) : nil,
+                    bypassCache: bypassCache
                 )
             } catch NeteaseAPIError.emptyResponse(let statusCode) {
                 guard attempt == 0 else {
@@ -203,7 +205,8 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
     func weapi<Response: Decodable>(
         _ uri: String,
         data: [String: Any] = [:],
-        retryEmptyResponse: Bool = true
+        retryEmptyResponse: Bool = true,
+        bypassCache: Bool = false
     ) async throws -> Response {
         let path = uri.replacingOccurrences(of: "/api/", with: "/weapi/")
         guard let url = URL(string: "https://music.163.com\(path)") else {
@@ -228,7 +231,8 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
                     form: ["params": params, "encSecKey": encSecKey],
                     userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0",
                     referer: "https://music.163.com",
-                    cookieHeaderOverride: processedWeapiCookieHeader(for: uri)
+                    cookieHeaderOverride: processedWeapiCookieHeader(for: uri),
+                    bypassCache: bypassCache
                 )
             } catch NeteaseAPIError.emptyResponse(let statusCode) {
                 guard attempt + 1 < attempts else {
@@ -245,12 +249,16 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         _ url: URL,
         userAgent: String =
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
-        referer: String? = nil
+        referer: String? = nil,
+        bypassCache: Bool = false
     ) async throws -> Response {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.httpShouldHandleCookies = false
         request.timeoutInterval = 20
+        if bypassCache {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         request.setValue("*/*", forHTTPHeaderField: "Accept")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(referer, forHTTPHeaderField: "Referer")
@@ -269,12 +277,18 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         referer: String? = nil,
         cookieOS: String = "ios",
         appVersion: String = "9.0.90",
-        cookieHeaderOverride: String? = nil
+        cookieHeaderOverride: String? = nil,
+        bypassCache: Bool = false
     ) async throws -> Response {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpShouldHandleCookies = false
         request.timeoutInterval = 15
+        // 下拉刷新必须真发请求：默认会话带 URLCache，刷新路径
+        // 显式绕开本地缓存，避免旧响应被直接复用。
+        if bypassCache {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(referer, forHTTPHeaderField: "Referer")

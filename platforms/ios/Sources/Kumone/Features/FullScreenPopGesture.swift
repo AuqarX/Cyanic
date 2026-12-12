@@ -107,10 +107,15 @@ private enum FullScreenPopGesture {
         /// 或取消。坐标取窗口系，与 dock 上报的全局 frame 对齐。
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldReceive touch: UITouch) -> Bool {
-            !BottomDockFrameStore.shared.contains(touch.location(in: nil))
+            // 播放器形变活跃时左边缘归形变侧滑收回，全屏返回不接管。
+            guard !NowPlayingMorphStore.shared.isActive else { return false }
+            return !BottomDockFrameStore.shared.contains(touch.location(in: nil))
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            // 播放器形变活跃（p>0）直接让位；播放器关闭后详情页
+            // 全屏返回照常。
+            guard !NowPlayingMorphStore.shared.isActive else { return false }
             guard let navigationController,
                   let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
             // 根页面无处可退；转场进行中不重复接管。

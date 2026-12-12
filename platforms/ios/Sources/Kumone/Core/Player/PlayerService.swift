@@ -302,6 +302,15 @@ final class PlayerService: ObservableObject {
     @Published private(set) var lyrics: ParsedLyrics? {
         didSet { updateLyricsCursor(at: livePlaybackTime) }
     }
+    /// Manual lyrics-source selection: the requested mode the checkmark
+    /// follows, the provider that actually supplied the displayed lyrics,
+    /// and whether a source load is in flight. The default automatic mode
+    /// keeps the sequential supply waterfall; a concrete source (picked
+    /// now or remembered for this track) loads through
+    /// AlternativeLyricsAPI instead.
+    @Published private(set) var lyricsSource: LyricsSource = .automatic
+    @Published private(set) var resolvedLyricsSource: LyricsSource?
+    @Published private(set) var lyricsSourceLoading = false
     /// Whether the current lyrics render word-timed (verbatim on and a real
     /// word axis exists); drives the cursor's 0 / 0.2 s lead.
     var lyricsWordTimed: Bool {
@@ -1314,19 +1323,25 @@ final class PlayerService: ObservableObject {
     private var realignedLyricsGeneration: Int?
 
     private func publishLyrics(_ parsed: ParsedLyrics, for track: Track, generation: Int,
-                               requestID: UUID? = nil, isRealignment: Bool = false) {
+                               requestID: UUID? = nil, isRealignment: Bool = false,
+                               force: Bool = false) {
         guard !Task.isCancelled, generation == resolveGeneration,
               requestID == nil || requestID == lyricsRequestID,
               currentTrack?.id == track.id, currentTrack?.source == track.source,
               currentTrack?.sourceMetadata == track.sourceMetadata else { return }
-        if !isRealignment, realignedLyricsGeneration == generation {
+        // A manual source selection publishes with force: the user's pick
+        // must replace even verbatim lyrics with a line-timed source, and
+        // must not be held back by an earlier realignment. The requestID
+        // guard above still voids every superseded load.
+        if !force, !isRealignment, realignedLyricsGeneration == generation {
             if parsed.hasVerbatimTimings, let existing = lyrics, !existing.hasVerbatimTimings,
                let aligned = LyricsParser.alignVerbatim(parsed, to: existing) {
                 publishLyrics(aligned, for: track, generation: generation, requestID: requestID, isRealignment: true)
             }
             return
         }
-        if let existing = lyrics, existing.hasVerbatimTimings, !parsed.hasVerbatimTimings { return }
+        if !force, let existing = lyrics, existing.hasVerbatimTimings, !parsed.hasVerbatimTimings { return }
+        if force { realignedLyricsGeneration = nil }
         if isRealignment { realignedLyricsGeneration = generation }
         lyrics = parsed
         DiagnosticLogStore.shared.append(
@@ -1339,8 +1354,13 @@ final class PlayerService: ObservableObject {
         // translation when one exists, without delaying first paint.
         guard parsed.lines.contains(where: { $0.translation == nil }) else { return }
         translationTask?.cancel()
+        // Pin the enrichment to this publish's request: a source switch
+        // mints a new requestID, and a stale enrichment must never write
+        // its old base back over the newly selected lyrics.
+        let enrichmentRequestID = requestID ?? lyricsRequestID
         translationTask = Task { [weak self] in
-            await self?.enrichTranslation(for: track, base: parsed, generation: generation)
+            await self?.enrichTranslation(for: track, base: parsed, generation: generation,
+                                          requestID: enrichmentRequestID)
         }
     }
 
@@ -1367,9 +1387,10 @@ final class PlayerService: ObservableObject {
     }
 
     private func enrichTranslation(for track: Track, base: ParsedLyrics,
-                                   generation: Int) async {
+                                   generation: Int, requestID: UUID) async {
         let sources = await translationSources(for: track)
-        guard !sources.isEmpty, generation == resolveGeneration else { return }
+        guard !sources.isEmpty, generation == resolveGeneration,
+              requestID == lyricsRequestID else { return }
 
         var merged = base
         var changed = false
@@ -1384,7 +1405,8 @@ final class PlayerService: ObservableObject {
                 break
             }
         }
-        guard changed, generation == resolveGeneration else { return }
+        guard changed, generation == resolveGeneration,
+              requestID == lyricsRequestID else { return }
         // Assigning `lyrics` re-feeds the cursor via its didSet, so the
         // widget and Live Activity pick up the enriched line as well.
         lyrics = merged
@@ -1853,6 +1875,12 @@ final class PlayerService: ObservableObject {
         unblockSource = nil
         isTrial = false
         lyrics = nil
+        // The new track starts from its remembered source (automatic when
+        // none was saved); the previous track's resolved provider and any
+        // in-flight source load do not carry over.
+        lyricsSource = LyricsSource.saved(for: track.playbackKey)
+        resolvedLyricsSource = nil
+        lyricsSourceLoading = false
         resetListeningSession()
         isPlaying = true
         // Clearing `lyrics` re-feeds the cursor with no lines, which drops
@@ -2892,7 +2920,10 @@ final class PlayerService: ObservableObject {
     /// Lyrics of the same song from the platform that actually served the audio (its cut can differ in length).
     private func realignLyrics(for track: Track, servedPlatform: String, generation: Int) async {
 #if os(iOS)
-        guard let matched = await LXCatalogService.matchingTrack(track, on: servedPlatform),
+        // A concrete lyrics source is the user's explicit choice for this
+        // track; aligning to the served platform must not override it.
+        guard lyricsSource == .automatic,
+              let matched = await LXCatalogService.matchingTrack(track, on: servedPlatform),
               let native = try? await LXCatalogService.nativeLyrics(for: matched) else { return }
         var parsed = LyricsParser.parseLX(lyric: native.lyric, tlyric: native.tlyric,
                                            rlyric: native.rlyric, lxlyric: native.lxlyric,
@@ -2920,8 +2951,83 @@ final class PlayerService: ObservableObject {
         return url.pathExtension.lowercased() == "flac" ? "flac" : nil
     }
 
+    /// Manual lyrics-source selection: the choice is remembered for this
+    /// track first, then loaded. Playback and stream resolution are
+    /// untouched — only the lyric supply changes.
+    func selectLyricsSource(_ source: LyricsSource) {
+        guard let track = currentTrack else { return }
+        lyricsTask?.cancel()
+        translationTask?.cancel()
+        source.save(for: track.playbackKey)
+        let generation = resolveGeneration
+        lyricsTask = Task { [weak self] in
+            guard let self else { return }
+            await self.loadLyricsFromSource(source, for: track, generation: generation, userInitiated: true)
+            self.scheduleLyricsResync()
+        }
+    }
+
+    /// Loads lyrics from one source (or the automatic race) through
+    /// AlternativeLyricsAPI. With lyrics already on screen the checkmark
+    /// stays on the old source until the new one delivers; a failure keeps
+    /// the displayed lyrics, rolls the remembered choice back, and says so.
+    private func loadLyricsFromSource(_ source: LyricsSource, for track: Track,
+                                      generation: Int, userInitiated: Bool) async {
+        guard generation == resolveGeneration,
+              currentTrack?.playbackKey == track.playbackKey else { return }
+        let requestID = UUID()
+        lyricsRequestID = requestID
+        if lyrics == nil { lyricsSource = source }
+        lyricsSourceLoading = true
+        defer { if lyricsRequestID == requestID { lyricsSourceLoading = false } }
+        do {
+            let selection = try await AlternativeLyricsAPI.resolve(track: track, source: source, onUpdate: { [weak self] interim in
+                await MainActor.run {
+                    guard let self, self.lyricsRequestID == requestID,
+                          self.resolveGeneration == generation,
+                          self.currentTrack?.playbackKey == track.playbackKey else { return }
+                    self.publishLyrics(LyricsParser.parse(interim.response, track: track),
+                                       for: track, generation: generation, requestID: requestID, force: true)
+                    self.lyricsSource = source
+                    self.resolvedLyricsSource = interim.source
+                }
+            })
+            guard !Task.isCancelled, lyricsRequestID == requestID,
+                  generation == resolveGeneration,
+                  currentTrack?.playbackKey == track.playbackKey else { return }
+            publishLyrics(LyricsParser.parse(selection.response, track: track),
+                          for: track, generation: generation, requestID: requestID, force: true)
+            lyricsSource = source
+            resolvedLyricsSource = selection.source
+        } catch {
+            guard !Task.isCancelled, lyricsRequestID == requestID,
+                  generation == resolveGeneration,
+                  currentTrack?.playbackKey == track.playbackKey else { return }
+            // Keep the displayed lyrics and their selection if a replacement fails.
+            if lyrics != nil { lyricsSource.save(for: track.playbackKey) }
+            if let message = source.failureToast(for: error, userInitiated: userInitiated,
+                                                 keptLyrics: !(lyrics?.isEmpty ?? true)) {
+                ToastCenter.shared.show(message)
+            }
+            if lyrics == nil {
+                // Nothing was on screen: settle into the empty state instead
+                // of leaving the lyric panel loading forever.
+                publishLyrics(ParsedLyrics(), for: track, generation: generation,
+                              requestID: requestID, force: true)
+            }
+        }
+    }
+
     private func loadLyrics(for track: Track, generation: Int) async {
         guard generation == resolveGeneration else { return }
+        // A remembered concrete source loads through AlternativeLyricsAPI;
+        // automatic (or no memory) keeps the sequential waterfall below,
+        // so the default behavior is unchanged.
+        let savedSource = LyricsSource.saved(for: track.playbackKey)
+        if savedSource != .automatic {
+            await loadLyricsFromSource(savedSource, for: track, generation: generation, userInitiated: false)
+            return
+        }
         let requestID = UUID()
         lyricsRequestID = requestID
 #if os(iOS)

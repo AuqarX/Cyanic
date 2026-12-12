@@ -509,10 +509,11 @@ enum NeteaseAPI {
 
     // MARK: - Playlists
 
-    static func personalizedPlaylists(limit: Int = 30) async throws -> [PlaylistSummary] {
+    static func personalizedPlaylists(limit: Int = 30, bypassCache: Bool = false) async throws -> [PlaylistSummary] {
         let response: MeloXPersonalizedResponse = try await client.eapi(
             "/api/personalized/playlist",
-            data: ["limit": limit, "total": true, "n": 1_000]
+            data: ["limit": limit, "total": true, "n": 1_000],
+            bypassCache: bypassCache
         )
         return MeloXNeteaseAdapter.playlistSummaries(from: response.result)
     }
@@ -701,13 +702,15 @@ enum NeteaseAPI {
     }
 
     static func topPlaylists(category: String, order: String = "hot",
-                             limit: Int = 50, offset: Int = 0) async throws -> TopPlaylistResponse {
+                             limit: Int = 50, offset: Int = 0,
+                             bypassCache: Bool = false) async throws -> TopPlaylistResponse {
         let response: MeloXTopPlaylistsResponse = try await client.eapi(
             "/api/playlist/list",
             data: [
                 "cat": category, "order": order,
                 "offset": offset, "limit": limit, "total": true,
-            ]
+            ],
+            bypassCache: bypassCache
         )
         return TopPlaylistResponse(
             playlists: MeloXNeteaseAdapter.playlistSummaries(from: response.playlists),
@@ -723,10 +726,12 @@ enum NeteaseAPI {
     }
 
     static func highQualityPlaylists(category: String = "全部", limit: Int = 50,
-                                     before: Int = 0) async throws -> HighQualityResponse {
+                                     before: Int = 0,
+                                     bypassCache: Bool = false) async throws -> HighQualityResponse {
         let response: MeloXTopPlaylistsResponse = try await client.eapi(
             "/api/playlist/highquality/list",
-            data: ["cat": category, "limit": limit, "lasttime": before, "total": true]
+            data: ["cat": category, "limit": limit, "lasttime": before, "total": true],
+            bypassCache: bypassCache
         )
         return HighQualityResponse(
             playlists: MeloXNeteaseAdapter.playlistSummaries(from: response.playlists),
@@ -735,8 +740,8 @@ enum NeteaseAPI {
         )
     }
 
-    static func toplists() async throws -> [ToplistItem] {
-        let response: MeloXToplistsResponse = try await client.eapi("/api/toplist")
+    static func toplists(bypassCache: Bool = false) async throws -> [ToplistItem] {
+        let response: MeloXToplistsResponse = try await client.eapi("/api/toplist", bypassCache: bypassCache)
         return response.list.map(MeloXNeteaseAdapter.toplistItem(from:))
     }
 
@@ -1416,6 +1421,24 @@ enum NeteaseAPI {
             artist: MeloXNeteaseAdapter.artistSummary(from: response.artist),
             hotSongs: MeloXNeteaseAdapter.tracks(from: response.hotSongs)
         )
+    }
+
+    /// Catalog aliases for lyric matching ("久石譲" → "Joe Hisaishi",
+    /// "久石让"). The artist detail payload carries them as alias/trans/
+    /// transNames; the MeloX model only decodes `alias`, so this reads the
+    /// same endpoint with the full field set.
+    static func artistAliases(id: Int) async throws -> [String] {
+        struct Response: Decodable {
+            struct Artist: Decodable {
+                let alias: [String]?
+                let trans: String?
+                let transNames: [String]?
+            }
+            let artist: Artist
+        }
+        guard id > 0 else { return [] }
+        let artist = try await client.eapi(Response.self, "/api/v1/artist/\(id)").artist
+        return (artist.alias ?? []) + [artist.trans].compactMap { $0 } + (artist.transNames ?? [])
     }
 
     struct ArtistAlbumsResponse: Decodable {

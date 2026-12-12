@@ -1,9 +1,10 @@
 // Adapted from AuqarX/Coda, AGPL-3.0-or-later.
 // Source: Coda/Sources/Coda/Core/Models/LyricsTitle.swift (HEAD 6bcc56c).
 // Echo adaptations: `LyricsArtistAliases.load` keys off Echo's
-// `Track.source`/`sourceMetadata` instead of Coda's `platformSong`, and its
-// default alias loader returns no aliases (Echo's NeteaseAPI has no artist
-// alias endpoint yet); scoring then matches on artist names alone.
+// `Track.source`/`sourceMetadata` instead of Coda's `platformSong`; its
+// default alias loader is NeteaseAPI.artistAliases, reading the alias/
+// trans/transNames fields of the artist detail endpoint Echo already
+// calls for artist pages.
 import Foundation
 
 /// A song title as catalogs write it, split into what names the song, what
@@ -176,7 +177,7 @@ final class LyricsArtistAliases: @unchecked Sendable {
     /// Loads aliases for a Netease catalog track; other catalogs' artist ids
     /// are local handles with no alias endpoint. Failures are not retried
     /// within the session.
-    func load(for track: Track, loader: @escaping @Sendable (Int) async throws -> [String] = { _ in [] }) async {
+    func load(for track: Track, loader: @escaping @Sendable (Int) async throws -> [String] = NeteaseAPI.artistAliases) async {
         // Only NetEase catalogue tracks carry NetEase artist ids; other
         // catalogs' artist ids are local handles with no alias endpoint.
         let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()

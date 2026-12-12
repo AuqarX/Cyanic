@@ -86,7 +86,35 @@ final class DiscoverViewModel: ObservableObject {
     /// 汽水曲风分类的歌曲结果（没有歌单广场时出歌曲）。
     @Published var tracks: [Track] = []
     @Published var phase: Phase = .loading
+    /// 每次新数据落地递增：视图据此做淡入过渡，保证刷新后
+    /// 内容变化肉眼可见，而不是瞬间替换看不出动静。
+    @Published var contentGeneration = 0
+    /// 下拉刷新进行中（新数据未落地）：旧内容半透明保留，
+    /// 转圈持续到 refresh() 真正 await 到数据才停。
+    @Published var isRefreshing = false
 
+    /// 每板块的轮换状态（按 cacheKey 分开记，切换分类后刷新
+    /// 仍有效）：刷新时用它算下一批参数，成功后才提交，失败
+    /// 不推进，下次刷新重试同一批。首屏 generation=0 保持原样。
+    private struct RotationState {
+        var generation = 0
+        var highQualityBefore = 0
+        var highQualityNextBefore = 0
+        var topOffset = 0
+        var topTotal: Int?
+        var lxPage = 1
+        var qishuiOffset = 0
+        /// 本轮换周期内已展示过的 id：刷新优先取没出现过的，
+        /// 连刷多轮尽量不重叠；周期回绕后重置。
+        var shownItemIDs: Set<String> = []
+        var previousItemIDs: Set<String> = []
+        var shownTrackIDs: Set<String> = []
+        var previousTrackIDs: Set<String> = []
+        /// 本次取数是否已回绕到新周期（池子/窗口到头）。
+        var cycleReset = false
+    }
+
+    private var rotationByKey: [String: RotationState] = [:]
     private var cache: [String: [Item]] = [:]
     private var trackCache: [String: [Track]] = [:]
     private var loadTask: Task<Void, Never>?
@@ -120,6 +148,7 @@ final class DiscoverViewModel: ObservableObject {
             tracks = trackCache[cacheKey(category)] ?? []
             loadedKey = cacheKey(category)
             phase = .loaded
+            contentGeneration += 1
             return
         }
         items = []
@@ -139,6 +168,7 @@ final class DiscoverViewModel: ObservableObject {
             tracks = trackCache[cacheKey(newCategory)] ?? []
             loadedKey = cacheKey(newCategory)
             phase = .loaded
+            contentGeneration += 1
             return
         }
         items = []
@@ -154,18 +184,22 @@ final class DiscoverViewModel: ObservableObject {
         requestGeneration += 1
         loadTask?.cancel()
         phase = .loading
-        await load(category: category, force: true)
+        // rotating=true：绕开一切缓存、真发请求并轮换到下一批；
+        // await 到新数据落地（或失败兜底）才返回，转圈因此
+        // 持续到内容真正更新为止。
+        await load(category: category, force: true, rotating: true)
     }
 
-    /// 失败页的重试：真正重发请求（绕过缓存与已加载短路）。
+    /// 失败页的重试：真正重发请求（绕过缓存与已加载短路），
+    /// 并按刷新轮换取新一批。
     func retry() {
         requestGeneration += 1
         loadTask?.cancel()
         phase = .loading
-        loadTask = Task { await load(category: category, force: true) }
+        loadTask = Task { await load(category: category, force: true, rotating: true) }
     }
 
-    func load(category requested: String, force: Bool = false) async {
+    func load(category requested: String, force: Bool = false, rotating: Bool = false) async {
         let key = cacheKey(requested)
         if !force {
             // 已在展示这一分类的结果时直接返回（MeloX 的
@@ -176,6 +210,7 @@ final class DiscoverViewModel: ObservableObject {
                 tracks = trackCache[key] ?? []
                 loadedKey = key
                 phase = .loaded
+                contentGeneration += 1
                 return
             }
         }
@@ -186,6 +221,8 @@ final class DiscoverViewModel: ObservableObject {
             if inFlightGeneration == generation { inFlightGeneration = nil }
         }
         phase = .loading
+        if rotating { isRefreshing = true }
+        defer { if rotating { isRefreshing = false } }
 
         // 服务端间歇回空包有两种形态：零字节空体（传输层抛
         // emptyResponse，eapi 无重试）与 code=200 但列表为空。
@@ -201,21 +238,115 @@ final class DiscoverViewModel: ObservableObject {
                 guard generation == requestGeneration, category == requested else { return }
             }
             do {
-                let result = try await fetch(category: requested)
+                let priorState = rotationByKey[key] ?? RotationState()
+                let result = try await fetch(category: requested, rotating: rotating)
                 guard generation == requestGeneration, category == requested else { return }
                 if result.items.isEmpty, result.tracks.isEmpty, attempt < 2 {
                     continue
                 }
+                // 去重保 ForEach id 唯一，轮换批次重叠也不错乱。
+                var newItems = Self.deduped(result.items)
+                var newTracks = Self.dedupedTracks(result.tracks)
+                let hadContent = !items.isEmpty || !tracks.isEmpty
+                // 刷新取到空批（游标/offset 已到尾）：保留旧内容
+                // 并提示，游标已回绕，下拉一次即回第一批。轮换
+                // 状态提交回绕结果，已展示集合保持不变。
+                if newItems.isEmpty, newTracks.isEmpty, rotating, hadContent {
+                    if var nextRotation = result.nextRotation {
+                        nextRotation.cycleReset = false
+                        rotationByKey[key] = nextRotation
+                    }
+                    phase = .loaded
+                    ToastCenter.shared.show("刷新未取到新内容，已保留当前内容")
+                    return
+                }
+                // 尽量别和上一轮重复：没出现过的排前面（精选位
+                // 先换新），重复的打散顺序排后面；整批都是重复
+                // 时整批播种洗牌，绝不原样重现。排行榜除外。
+                var cycleReset = result.nextRotation?.cycleReset ?? false
+                if rotating, requested != "排行榜" {
+                    let seed = Self.rotationSeed(
+                        key: key, generation: priorState.generation + 1)
+                    let unseenItems = newItems.filter { !priorState.shownItemIDs.contains($0.id) }
+                    let seenItems = newItems.filter { priorState.shownItemIDs.contains($0.id) }
+                    if !unseenItems.isEmpty, !seenItems.isEmpty {
+                        newItems = unseenItems + Self.seededShuffle(seenItems, seed: seed)
+                    } else if unseenItems.isEmpty, newItems.count > 1 {
+                        newItems = Self.seededShuffle(newItems, seed: seed)
+                        cycleReset = true
+                    }
+                    let trackKey: (Track) -> String = { "\($0.source ?? "")-\($0.id)" }
+                    let unseenTracks = newTracks.filter { !priorState.shownTrackIDs.contains(trackKey($0)) }
+                    let seenTracks = newTracks.filter { priorState.shownTrackIDs.contains(trackKey($0)) }
+                    if !unseenTracks.isEmpty, !seenTracks.isEmpty {
+                        newTracks = unseenTracks + Self.seededShuffle(seenTracks, seed: seed &+ 7)
+                    } else if unseenTracks.isEmpty, newTracks.count > 1 {
+                        newTracks = Self.seededShuffle(newTracks, seed: seed &+ 7)
+                        cycleReset = true
+                    }
+                }
+                // 服务端短时间回同一批时兜底：非排行榜板块把
+                // 首项轮到末尾，保证刷新后顺序肉眼可见地变化。
+                if rotating, requested != "排行榜" {
+                    if newItems.count > 1, newItems.map(\.id) == items.map(\.id) {
+                        newItems.append(newItems.removeFirst())
+                    }
+                    if newTracks.count > 1, newTracks.map(\.id) == tracks.map(\.id) {
+                        newTracks.append(newTracks.removeFirst())
+                    }
+                }
+                // 轮换状态只在拿到结果后提交：失败不推进，下次
+                // 刷新仍取同一批。已展示集合随新批更新，回绕
+                // 时重置为当前批（上一批仍单独记着避开）。
+                if var committed = result.nextRotation {
+                    if requested != "排行榜" {
+                        let itemIDs = Set(newItems.map(\.id))
+                        let trackIDs = Set(newTracks.map { "\($0.source ?? "")-\($0.id)" })
+                        if cycleReset {
+                            committed.shownItemIDs = itemIDs
+                            committed.shownTrackIDs = trackIDs
+                        } else {
+                            committed.shownItemIDs.formUnion(itemIDs)
+                            committed.shownTrackIDs.formUnion(trackIDs)
+                            if committed.shownItemIDs.count > 600 {
+                                committed.shownItemIDs = committed.previousItemIDs.union(itemIDs)
+                            }
+                            if committed.shownTrackIDs.count > 600 {
+                                committed.shownTrackIDs = committed.previousTrackIDs.union(trackIDs)
+                            }
+                        }
+                        committed.previousItemIDs = itemIDs
+                        committed.previousTrackIDs = trackIDs
+                    }
+                    committed.cycleReset = false
+                    rotationByKey[key] = committed
+                }
                 // 空结果不进缓存：偶发空包不该在切回来时继续
                 // 冒充「暂无歌单」，下次进入会重新请求。
-                if !result.items.isEmpty || !result.tracks.isEmpty {
-                    cache[key] = result.items
-                    trackCache[key] = result.tracks
+                if !newItems.isEmpty || !newTracks.isEmpty {
+                    cache[key] = newItems
+                    trackCache[key] = newTracks
                 }
-                items = result.items
-                tracks = result.tracks
-                loadedKey = key
-                phase = .loaded
+                let identical = newItems.map(\.id) == items.map(\.id)
+                    && newTracks.map(\.id) == tracks.map(\.id)
+                // 数据替换带动画落地：卡片淡入/移位，刷新结果
+                // 一眼可见；排行榜内容本就稳定时靠淡入+提示反馈。
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    items = newItems
+                    tracks = newTracks
+                    loadedKey = key
+                    phase = .loaded
+                    contentGeneration += 1
+                }
+                if rotating, requested == "排行榜" {
+                    // 榜单本身稳定：以更新时间作为刷新反馈，
+                    // 榜单歌曲在详情页实时取最新。
+                    let formatter = DateFormatter()
+                    formatter.dateFormat = "HH:mm"
+                    ToastCenter.shared.show("榜单已更新 · \(formatter.string(from: Date()))")
+                } else if rotating, hadContent, identical {
+                    ToastCenter.shared.show("已是最新内容")
+                }
                 return
             } catch {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
@@ -227,9 +358,51 @@ final class DiscoverViewModel: ObservableObject {
         guard generation == requestGeneration, category == requested else { return }
         // 已有内容时刷新失败不打断展示（与 MeloX 一致：phase
         // 虽失败但列表非空仍显示列表）；无内容才显示失败+重试。
-        phase = items.isEmpty && tracks.isEmpty
-            ? .failed(Self.failureMessage(for: lastError))
-            : .loaded
+        // 有旧内容时必须提示，不再静默装作「刷了但没变」。
+        if items.isEmpty && tracks.isEmpty {
+            phase = .failed(Self.failureMessage(for: lastError))
+        } else {
+            phase = .loaded
+            if rotating {
+                ToastCenter.shared.show("刷新失败，已保留当前内容")
+            }
+        }
+    }
+
+    private static func deduped(_ items: [Item]) -> [Item] {
+        var seen = Set<String>()
+        return items.filter { seen.insert($0.id).inserted }
+    }
+
+    private static func dedupedTracks(_ tracks: [Track]) -> [Track] {
+        var seen = Set<String>()
+        return tracks.filter { seen.insert("\($0.source ?? "")-\($0.id)").inserted }
+    }
+
+    /// 按刷新代次播种的确定性洗牌：连刷两次子集/顺序必然
+    /// 不同，同一代次内结果稳定，不靠随机碰运气。
+    private static func seededShuffle<T>(_ array: [T], seed: UInt64) -> [T] {
+        var result = array
+        guard result.count > 1 else { return result }
+        var state = seed &* 6364136223846793005 &+ 1442695040888963407
+        func nextRandom() -> UInt64 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return state >> 33
+        }
+        for index in stride(from: result.count - 1, through: 1, by: -1) {
+            let other = Int(nextRandom() % UInt64(index + 1))
+            result.swapAt(index, other)
+        }
+        return result
+    }
+
+    private static func rotationSeed(key: String, generation: Int) -> UInt64 {
+        var hash: UInt64 = 1469598103934665603
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return hash &+ UInt64(bitPattern: Int64(generation)) &* 2654435761
     }
 
     /// 失败文案带服务端 code/message，不再只报笼统描述。
@@ -258,21 +431,23 @@ final class DiscoverViewModel: ObservableObject {
         return "加载失败：\(error.localizedDescription)"
     }
 
-    private func fetch(category: String) async throws -> (items: [Item], tracks: [Track]) {
+    private func fetch(category: String, rotating: Bool) async throws
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
+        let state = rotationByKey[cacheKey(category)] ?? RotationState()
         if platform == .wy {
-            return try await fetchNetease(category: category)
+            return try await fetchNetease(category: category, rotating: rotating, state: state)
         }
         switch category {
         case "推荐歌单":
-            return try await fetchRecommended()
+            return try await fetchRecommended(rotating: rotating, state: state)
         case "排行榜":
-            return try await fetchToplists()
+            return try await fetchToplists(rotating: rotating, state: state)
         case "精品歌单":
-            return try await fetchFeatured()
+            return try await fetchFeatured(rotating: rotating, state: state)
         case "全部":
-            return try await fetchGenre(keyword: "热门")
+            return try await fetchGenre(keyword: "热门", rotating: rotating, state: state)
         default:
-            return try await fetchGenre(keyword: category)
+            return try await fetchGenre(keyword: category, rotating: rotating, state: state)
         }
     }
 
@@ -281,22 +456,83 @@ final class DiscoverViewModel: ObservableObject {
     /// toplist、精品走 highquality/list、其余（含「全部」）走
     /// playlist/list 的 cat + order=hot。错误直接上抛，不再用
     /// try? 吞成空数组冒充「没有内容」。
-    private func fetchNetease(category: String) async throws -> (items: [Item], tracks: [Track]) {
+    ///
+    /// 刷新轮换（每板块一发请求）：推荐取 limit 100 大池子按
+    /// 代次播种洗牌抽 50；精品用 lasttime 游标取下一批、到头
+    /// 回绕；分类用 offset 递增、按 total 回绕；排行榜保持原样。
+    /// 首屏（generation=0 且非刷新）与原实现完全一致。
+    private func fetchNetease(category: String, rotating: Bool, state: RotationState) async throws
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
+        let effectiveGeneration = rotating ? state.generation + 1 : state.generation
+        var next = state
+        next.generation = effectiveGeneration
         switch category {
         case "推荐歌单":
-            let playlists = try await NeteaseAPI.personalizedPlaylists(limit: 50)
-            return (playlists.map { Item.playlist(Self.summary(from: $0)) }, [])
+            if effectiveGeneration == 0 {
+                let playlists = try await NeteaseAPI.personalizedPlaylists(
+                    limit: 50, bypassCache: rotating)
+                return (playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
+            }
+            let pool = try await NeteaseAPI.personalizedPlaylists(
+                limit: 100, bypassCache: true)
+            // 大池子抽样排除已展示：没出现过的优先，其次是
+            // 出现过但不在紧邻上一轮的，最后才轮到上一轮的；
+            // 各档内按代次播种洗牌，连刷三轮尽量两两不重叠，
+            // 池子不够回绕时也避开紧邻上一轮整批重现。
+            let poolItems = Self.deduped(pool.map { Item.playlist(Self.summary(from: $0)) })
+            let seed = Self.rotationSeed(key: cacheKey(category), generation: effectiveGeneration)
+            let unseen = poolItems.filter { !state.shownItemIDs.contains($0.id) }
+            let seenNotPrevious = poolItems.filter {
+                state.shownItemIDs.contains($0.id) && !state.previousItemIDs.contains($0.id)
+            }
+            let previous = poolItems.filter { state.previousItemIDs.contains($0.id) }
+            var picked: [Item] = []
+            picked += Self.seededShuffle(unseen, seed: seed)
+            if picked.count < 50 {
+                picked += Self.seededShuffle(seenNotPrevious, seed: seed &+ 1)
+            }
+            if picked.count < 50 {
+                picked += Self.seededShuffle(previous, seed: seed &+ 2)
+            }
+            next.cycleReset = unseen.count < 50
+            return (Array(picked.prefix(50)), [], next)
         case "排行榜":
-            let toplists = try await NeteaseAPI.toplists()
-            return (toplists.map(Item.toplist), [])
+            let toplists = try await NeteaseAPI.toplists(bypassCache: rotating)
+            return (toplists.map(Item.toplist), [], next)
         case "精品歌单":
+            // 刷新用上次响应给的游标取下一批；非刷新重载用
+            // 当前展示批的游标，保持内容稳定。
+            let before = rotating ? state.highQualityNextBefore : state.highQualityBefore
             let response = try await NeteaseAPI.highQualityPlaylists(
-                category: "全部", limit: 50, before: 0)
-            return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [])
+                category: "全部", limit: 50, before: before, bypassCache: rotating)
+            next.highQualityBefore = before
+            // 游标回绕到第一批即新周期：已展示集合随之重置，
+            // 但紧邻上一批仍由 load 侧打散避开整批重现。
+            next.cycleReset = rotating && before == 0 && state.highQualityBefore != 0
+            if response.playlists.isEmpty, before != 0 {
+                next.highQualityNextBefore = 0
+            } else if response.more == true, let lasttime = response.lasttime, lasttime > 0 {
+                next.highQualityNextBefore = lasttime
+            } else {
+                next.highQualityNextBefore = 0
+            }
+            return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
         default:
+            var offset = state.topOffset
+            if rotating {
+                offset = state.topOffset + 50
+                if let total = state.topTotal, total > 0, offset >= total {
+                    offset = 0
+                }
+            }
             let response = try await NeteaseAPI.topPlaylists(
-                category: category, order: "hot", limit: 50, offset: 0)
-            return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [])
+                category: category, order: "hot", limit: 50, offset: offset,
+                bypassCache: rotating)
+            next.topOffset = response.playlists.isEmpty && offset != 0 ? 0 : offset
+            next.topTotal = response.total ?? state.topTotal
+            // offset 窗口不重叠推进；回绕到 0 即新周期。
+            next.cycleReset = rotating && offset == 0 && state.topOffset != 0
+            return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
         }
     }
 
@@ -307,46 +543,99 @@ final class DiscoverViewModel: ObservableObject {
                           source: .wy)
     }
 
-    private func fetchRecommended() async throws -> (items: [Item], tracks: [Track]) {
+    private func fetchRecommended(rotating: Bool, state: RotationState) async throws
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
         // 空结果的重试统一在 load() 里做，这里只取一次。
-        let content = await LXCatalogService.recommendedContent(platform: platform, limit: 30, variety: false)
+        // 刷新时 variety=true：推荐流本身确定性返回，靠它换
+        // 一批/换顺序，否则连刷两次一模一样。
+        let content = await LXCatalogService.recommendedContent(
+            platform: platform, limit: 30, variety: rotating)
+        var next = state
+        next.generation = rotating ? state.generation + 1 : state.generation
         if content.playlists.isEmpty, platform == .sd {
-            let feed = (try? await QishuiCatalogService.feed(limit: 30)) ?? []
-            return ([], feed.isEmpty ? content.tracks : feed)
+            let feed = (try? await QishuiCatalogService.feed(
+                preference: rotating ? "fresh" : nil, limit: 30)) ?? []
+            return ([], feed.isEmpty ? content.tracks : feed, next)
         }
-        return (content.playlists.map(Item.playlist), [])
+        // 汽水推荐是场景卡（服务端顺序固定）：刷新时按代次
+        // 播种洗牌轮换，其余平台 variety 已换批/换序。
+        let playlists = rotating && platform == .sd
+            ? Self.seededShuffle(
+                content.playlists,
+                seed: Self.rotationSeed(key: cacheKey("推荐歌单"), generation: next.generation))
+            : content.playlists
+        return (playlists.map(Item.playlist), [], next)
     }
 
-    private func fetchToplists() async throws -> (items: [Item], tracks: [Track]) {
+    private func fetchToplists(rotating: Bool, state: RotationState) async throws
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
         let charts = await LXCatalogService.officialToplists(platform: platform)
-        return (charts.map(Item.playlist), [])
+        var next = state
+        next.generation = rotating ? state.generation + 1 : state.generation
+        return (charts.map(Item.playlist), [], next)
     }
 
-    private func fetchFeatured() async throws -> (items: [Item], tracks: [Track]) {
+    private func fetchFeatured(rotating: Bool, state: RotationState) async throws
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
         if platform == .sd {
-            return try await fetchGenre(keyword: "精品")
+            return try await fetchGenre(keyword: "精品", rotating: rotating, state: state)
+        }
+        // 精品按页轮换：刷新取下一页，超过第 5 页回绕到第 1 页。
+        var page = state.lxPage
+        if rotating {
+            page = state.lxPage + 1
+            if page > 5 { page = 1 }
         }
         let sorted = try await LXCatalogService.sortedSonglists(
-            platform: platform, category: "最热", page: 1, limit: 30)
-        return (sorted.map(Item.playlist), [])
+            platform: platform, category: "最热", page: page, limit: 30)
+        var next = state
+        next.generation = rotating ? state.generation + 1 : state.generation
+        next.lxPage = sorted.isEmpty && page != 1 ? 1 : page
+        next.cycleReset = rotating && page == 1 && state.lxPage != 1
+        return (sorted.map(Item.playlist), [], next)
     }
 
-    private func fetchGenre(keyword: String) async throws -> (items: [Item], tracks: [Track]) {
+    private func fetchGenre(keyword: String, rotating: Bool, state: RotationState) async throws
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
+        var next = state
+        next.generation = rotating ? state.generation + 1 : state.generation
         if platform == .sd {
-            let songs = (try? await QishuiCatalogService.search(keyword, limit: 30)) ?? []
-            return ([], songs)
-        }
-        var merged: [LXPlaylistSummary] = []
-        var seen = Set<String>()
-        for page in 1...2 {
-            let batch = try await LXCatalogService.searchSonglists(
-                keyword, platform: platform, page: page, limit: 30)
-            for playlist in batch where seen.insert("\(playlist.source.rawValue)|\(playlist.id)").inserted {
-                merged.append(playlist)
+            // 汽水曲风按 offset 轮换：刷新取下一批歌曲。
+            var offset = state.qishuiOffset
+            if rotating {
+                offset = state.qishuiOffset + 30
+                if offset > 90 { offset = 0 }
             }
-            if batch.count < 30 { break }
+            let songs = (try? await QishuiCatalogService.search(
+                keyword, limit: 30, offset: offset)) ?? []
+            next.qishuiOffset = songs.isEmpty && offset != 0 ? 0 : offset
+            next.cycleReset = rotating && offset == 0 && state.qishuiOffset != 0
+            return ([], songs, next)
         }
-        return (merged.map(Item.playlist), [])
+        // 首屏保持原样：合并前两页。刷新只发一发请求，取轮换页。
+        if !rotating, state.generation == 0 {
+            var merged: [LXPlaylistSummary] = []
+            var seen = Set<String>()
+            for page in 1...2 {
+                let batch = try await LXCatalogService.searchSonglists(
+                    keyword, platform: platform, page: page, limit: 30)
+                for playlist in batch where seen.insert("\(playlist.source.rawValue)|\(playlist.id)").inserted {
+                    merged.append(playlist)
+                }
+                if batch.count < 30 { break }
+            }
+            return (merged.map(Item.playlist), [], next)
+        }
+        var page = state.lxPage
+        if rotating {
+            page = state.lxPage + 1
+            if page > 4 { page = 1 }
+        }
+        let batch = try await LXCatalogService.searchSonglists(
+            keyword, platform: platform, page: page, limit: 30)
+        next.lxPage = batch.isEmpty && page != 1 ? 1 : page
+        next.cycleReset = rotating && page == 1 && state.lxPage != 1
+        return (batch.map(Item.playlist), [], next)
     }
 }
 
@@ -498,6 +787,8 @@ struct DiscoverView: View {
             }
         } else if !model.tracks.isEmpty {
             // 汽水曲风：没有歌单广场，直接出歌曲列表。
+            // contentGeneration 变化时整块淡入，刷新结果可见；
+            // 刷新进行中旧内容半透明，转圈与内容状态对应。
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(collectionTitle)
@@ -509,33 +800,46 @@ struct DiscoverView: View {
                 }
                 TrackListView(tracks: model.tracks, showsSummary: false, showsBatchDownload: false)
             }
+            .id(model.contentGeneration)
+            .transition(.opacity)
+            .opacity(model.isRefreshing ? 0.55 : 1)
+            .animation(.easeInOut(duration: 0.35), value: model.contentGeneration)
+            .animation(.easeInOut(duration: 0.25), value: model.isRefreshing)
         } else {
-            featuredShelf(width: width)
+            Group {
+                featuredShelf(width: width)
 
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(collectionTitle)
-                        .font(.title2.bold())
-                    Spacer()
-                    Text("\(model.items.count) 个歌单")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(collectionTitle)
+                            .font(.title2.bold())
+                        Spacer()
+                        Text("\(model.items.count) 个歌单")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
-                CardGrid {
-                    ForEach(Array(model.items.dropFirst(featuredCount(width: width)))) { item in
-                        NavigationLink(value: item.destination) {
-                            CoverCardBody(
-                                coverURL: item.coverURL,
-                                title: item.name,
-                                subtitle: item.subtitle,
-                                playCount: item.playCount
-                            )
+                    CardGrid {
+                        ForEach(Array(model.items.dropFirst(featuredCount(width: width)))) { item in
+                            NavigationLink(value: item.destination) {
+                                CoverCardBody(
+                                    coverURL: item.coverURL,
+                                    title: item.name,
+                                    subtitle: item.subtitle,
+                                    playCount: item.playCount
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
+            .id(model.contentGeneration)
+            .transition(.opacity)
+            .opacity(model.isRefreshing ? 0.55 : 1)
+            .animation(.easeInOut(duration: 0.35), value: model.contentGeneration)
+            .animation(.easeInOut(duration: 0.25), value: model.isRefreshing)
 
             if model.phase == .loading {
                 ProgressView()
@@ -624,6 +928,7 @@ struct DiscoverView: View {
                     featuredCard(item, size: size)
                 }
                 .buttonStyle(.plain)
+                .transition(.opacity.combined(with: .scale(scale: 0.97)))
             }
         }
     }
