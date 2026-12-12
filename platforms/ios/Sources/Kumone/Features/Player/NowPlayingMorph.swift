@@ -347,7 +347,7 @@ final class NowPlayingMorphStore: ObservableObject {
         let cropHeight = image.size.height * scale - cropBottom
         guard cropHeight > 0, let cg = image.cgImage,
               let cropped = cg.cropping(to: CGRect(
-                x: 0, y: 0, width: cg.width, height: cropHeight
+                x: 0, y: 0, width: CGFloat(cg.width), height: cropHeight
               )) else {
             backgroundSnapshot = image
             return
