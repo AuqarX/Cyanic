@@ -37,6 +37,7 @@ final class LXPlaylistDetailViewModel: ObservableObject {
 /// Detail page for an LX catalogue songlist. It never converts the ID to a
 /// NetEase integer; the source and source-owned ID stay attached all the way
 /// to the tracks and their User API resolver.
+/// UI 与网易歌单页同一套 MeloX 式布局，数据不足处降级不造假。
 struct LXPlaylistDetailView: View {
     let source: LXCatalogPlatform
     let playlistID: String
@@ -44,167 +45,218 @@ struct LXPlaylistDetailView: View {
     @StateObject private var model = LXPlaylistDetailViewModel()
     @StateObject private var favorites = FavoritesStore.shared
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.dismiss) private var dismiss
+    @State private var filter = ""
+    @State private var searchExpanded = false
+    @State private var previewImage: PreviewImage?
+    #if os(iOS)
+    @State private var showBatchDownload = false
+    #endif
 
-    @State private var headerHeight: CGFloat = 0
+    private var filteredTracks: [Track] {
+        let query = filter.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !query.isEmpty, let detail = model.detail else { return model.detail?.tracks ?? [] }
+        return detail.tracks.filter {
+            $0.name.lowercased().contains(query)
+                || $0.artistNames.lowercased().contains(query)
+                || $0.album.name.lowercased().contains(query)
+        }
+    }
+
+    private var isFavorite: Bool {
+        guard let detail = model.detail else { return false }
+        return favorites.contains(kind: .playlist, source: source.rawValue, providerID: detail.id)
+    }
 
     var body: some View {
         GeometryReader { geometry in
-            ScrollView {
-                if model.isLoading && model.detail == nil {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, minHeight: 360)
-                } else if let errorMessage = model.errorMessage, model.detail == nil {
-                    ErrorStateView(message: errorMessage) {
-                        Task { await model.load(source: source, playlistID: playlistID, force: true) }
+            ZStack(alignment: .top) {
+                ArtistFusedBackground(imageURL: model.detail?.coverURL?.resizedImageURL(512))
+
+                ScrollView {
+                    Color.clear.frame(height: 0).bottomDockScrollProbe()
+                    VStack(alignment: .leading, spacing: 22) {
+                        if let detail = model.detail {
+                            content(detail, pageWidth: geometry.size.width,
+                                    topInset: geometry.safeAreaInsets.top)
+                        } else if model.isLoading {
+                            DetailLoadingState(text: "正在载入歌单")
+                        } else if let errorMessage = model.errorMessage {
+                            ErrorStateView(message: errorMessage) {
+                                Task { await model.load(source: source, playlistID: playlistID, force: true) }
+                            }
+                            .frame(minHeight: 520)
+                            .environment(\.colorScheme, .dark)
+                        }
+                        PlayerClearanceSpacer()
                     }
-                    .frame(minHeight: 360)
-                } else if let detail = model.detail {
-                    detailBody(detail, availableWidth: geometry.size.width)
+                    .frame(width: geometry.size.width)
                 }
-                PlayerClearanceSpacer()
-            }
-            .background(alignment: .top) {
-                DetailArtworkBackground(
-                    url: model.detail?.coverURL.flatMap { URL(string: $0) },
-                    headerHeight: headerHeight,
-                    viewportHeight: geometry.size.height,
-                    topInset: geometry.safeAreaInsets.top
+                .ignoresSafeArea(.container, edges: .top)
+
+                ArtistTopBar(
+                    searchQuery: $filter,
+                    searchExpanded: $searchExpanded,
+                    pageWidth: geometry.size.width,
+                    showsActions: model.detail != nil,
+                    shareText: model.detail.map { "\($0.name) - \($0.source.displayName)" } ?? source.displayName,
+                    menuItems: menuItems,
+                    onBack: { dismiss() },
+                    searchPlaceholder: "在歌单中搜索",
+                    searchAccessibilityLabel: "搜索歌单内歌曲",
+                    shareAccessibilityLabel: "分享歌单",
+                    shareCopiedToast: "歌单信息已复制"
                 )
+                .padding(.top, geometry.safeAreaInsets.top + 6)
+                .padding(.horizontal, 16)
+                .frame(width: geometry.size.width)
+                .zIndex(20)
             }
-            .onPreferenceChange(DetailHeaderHeightKey.self) { headerHeight = $0 }
+            .ignoresSafeArea(.container, edges: .top)
         }
-        .navigationTitle(model.detail?.name ?? "歌单")
-        .navigationBarTitleDisplayMode(.inline)
+        .environment(\.colorScheme, .dark)
+        .artistNavigationChromeHidden()
         .task {
             await model.load(source: source, playlistID: playlistID)
         }
+        #if os(iOS)
+        .fullScreenCover(item: $previewImage) { image in
+            ImagePreviewViewer(image: image)
+        }
+        .sheet(isPresented: $showBatchDownload) {
+            DownloadOptionsSheet(tracks: filteredTracks)
+        }
+        #endif
     }
 
-    private func detailBody(_ detail: LXPlaylistDetail, availableWidth: CGFloat) -> some View {
-        return LazyVStack(alignment: .leading, spacing: 18) {
-            VStack(spacing: 14) {
-                DetailRecordWall(
-                    coverURL: detail.coverURL?.resizedImageURL(512),
-                    artworkURLs: DetailRecordWall.artworkURLs(detail.tracks.map { $0.album.picUrl })
-                )
+    // MARK: - Content
 
-                VStack(spacing: 7) {
-                    Text(detail.name)
-                        .font(.system(size: 23, weight: .bold))
-                        .lineLimit(3)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text([detail.source.displayName, detail.author].compactMap { $0 }.joined(separator: " · "))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.white.opacity(0.72))
-                        .lineLimit(2)
-                        .multilineTextAlignment(.center)
-                    if detail.trackCount > 0 {
-                        Text("\(detail.tracks.count) / \(detail.trackCount) 首")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.white.opacity(0.62))
-                    }
-                }
-                .padding(.horizontal, 24)
+    @ViewBuilder
+    private func content(_ detail: LXPlaylistDetail, pageWidth: CGFloat, topInset: CGFloat) -> some View {
+        DetailCoverHero(
+            coverURL: detail.coverURL?.resizedImageURL(1024),
+            pageWidth: pageWidth,
+            title: detail.name,
+            creatorName: detail.author,
+            metadataLine: metadataLine(detail),
+            onTapCover: { openCover(detail) }
+        )
+        .padding(.top, topInset + 64)
 
-                HStack(spacing: 16) {
-                    Button {
-                        player.play(tracks: detail.tracks.shuffled(), source: .none,
-                                    context: .recents)
-                    } label: {
-                        Image(systemName: "shuffle")
-                            .detailCircleSurface()
-                    }
-                    .buttonStyle(.pressable)
-                    .accessibilityLabel("随机播放")
+        DetailActionRow(
+            isPlayEnabled: !detail.tracks.isEmpty,
+            isFavorite: isFavorite,
+            favoriteLabel: "收藏歌单",
+            onShuffle: { playAll(detail, shuffled: true) },
+            onPlay: { playAll(detail, shuffled: false) },
+            onToggleFavorite: { toggleFavorite(detail) }
+        )
 
-                    Button {
-                        player.play(tracks: detail.tracks, source: .none,
-                                    context: .recents)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "play.fill")
-                            Text("播放")
-                        }
-                        .detailPlayPill()
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.pressable)
-                    .accessibilityLabel("播放全部 \(detail.tracks.count) 首")
-
-                    favoriteButton(detail)
-                }
-                .frame(maxWidth: 430)
-                .padding(.horizontal, 20)
+        if let description = detail.description, !description.isEmpty {
+            DetailExpandableDescription(text: description)
                 .frame(maxWidth: .infinity)
+        }
 
-                if let description = detail.description, !description.isEmpty {
-                    Text(description)
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.white.opacity(0.68))
-                        .lineLimit(3)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 28)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .foregroundStyle(.white)
-            .environment(\.colorScheme, .dark)
-            .padding(.bottom, 8)
-            .background {
-                GeometryReader { header in
-                    Color.clear.preference(key: DetailHeaderHeightKey.self, value: header.size.height)
-                }
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            DetailTracksHeader(count: filteredTracks.count)
 
-            if detail.tracks.isEmpty {
-                EmptyStateView(icon: "music.note.list", title: "歌单暂无歌曲")
-                    .frame(minHeight: 240)
+            if filteredTracks.isEmpty {
+                EmptyStateView(
+                    icon: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "music.note.list" : "magnifyingglass",
+                    title: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "歌单暂无歌曲" : "没有找到相关歌曲"
+                )
+                .frame(minHeight: 220)
+                .environment(\.colorScheme, .dark)
             } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("歌曲")
-                            .font(.headline)
-                        Text("\(detail.tracks.count)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 16)
-
-                    TrackListView(tracks: detail.tracks)
-                        .padding(.horizontal, 6)
-                        .padding(.bottom, 10)
-                }
-                .detailContentCard()
-                .padding(.horizontal, 12)
+                TrackListView(
+                    tracks: filteredTracks,
+                    style: .playlist,
+                    showsSummary: false,
+                    showsBatchDownload: false
+                )
+                .padding(.horizontal, 6)
             }
         }
-        .frame(maxWidth: availableWidth > 0 ? min(780, availableWidth) : 780)
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, Theme.Layout.contentInset)
+        .environment(\.colorScheme, .dark)
     }
 
-    private func favoriteButton(_ detail: LXPlaylistDetail) -> some View {
-        let isFavorite = favorites.contains(kind: .playlist,
-                                             source: source.rawValue,
-                                             providerID: detail.id)
-        return Button {
-            let added = favorites.toggle(
-                kind: .playlist,
-                source: source.rawValue,
-                providerID: detail.id,
-                name: detail.name,
-                coverURL: detail.coverURL,
-                subtitle: detail.author
-            )
-            ToastCenter.shared.show(added ? "已收藏歌单到本地" : "已取消本地歌单收藏")
-        } label: {
-            Image(systemName: isFavorite ? "star.fill" : "star")
-                .detailCircleSurface()
-        }
-        .buttonStyle(.pressable)
-        .accessibilityLabel(isFavorite ? "取消本地歌单收藏" : "收藏歌单到本地")
+    private func metadataLine(_ detail: LXPlaylistDetail) -> String {
+        let count = detail.trackCount > 0 ? detail.trackCount : detail.tracks.count
+        return "\(detail.source.displayName) · \(count) 首"
+    }
+
+    // MARK: - … menu
+
+    private var menuItems: [ArtistMenuItem] {
+        var items: [ArtistMenuItem] = [
+            ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
+                guard let detail = model.detail, !detail.tracks.isEmpty else {
+                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    return
+                }
+                playAll(detail, shuffled: false)
+            },
+            ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
+                guard let detail = model.detail, !detail.tracks.isEmpty else {
+                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    return
+                }
+                playAll(detail, shuffled: true)
+            },
+            ArtistMenuItem(
+                id: "favorite",
+                title: isFavorite ? "取消收藏" : "收藏歌单",
+                systemImage: isFavorite ? "star.fill" : "star",
+                showsDividerBefore: true
+            ) {
+                if let detail = model.detail { toggleFavorite(detail) }
+            }
+        ]
+
+        #if os(iOS)
+        items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle") {
+            if filteredTracks.isEmpty {
+                ToastCenter.shared.show(String(localized: "暂无可下载歌曲"))
+            } else {
+                showBatchDownload = true
+            }
+        })
+        #endif
+
+        items.append(ArtistMenuItem(
+            id: "refresh",
+            title: "刷新",
+            systemImage: "arrow.clockwise",
+            showsDividerBefore: true
+        ) {
+            Task { await model.load(source: source, playlistID: playlistID, force: true) }
+        })
+
+        return items
+    }
+
+    // MARK: - Actions (unchanged logic)
+
+    private func playAll(_ detail: LXPlaylistDetail, shuffled: Bool) {
+        guard !detail.tracks.isEmpty else { return }
+        player.play(tracks: shuffled ? detail.tracks.shuffled() : detail.tracks,
+                    source: .none, context: .recents)
+    }
+
+    private func toggleFavorite(_ detail: LXPlaylistDetail) {
+        let added = favorites.toggle(
+            kind: .playlist,
+            source: source.rawValue,
+            providerID: detail.id,
+            name: detail.name,
+            coverURL: detail.coverURL,
+            subtitle: detail.author
+        )
+        ToastCenter.shared.show(added ? "已收藏歌单到本地" : "已取消本地歌单收藏")
+    }
+
+    private func openCover(_ detail: LXPlaylistDetail) {
+        guard let url = detail.coverURL?.resizedImageURL(1024) else { return }
+        previewImage = PreviewImage(url: url, title: detail.name)
     }
 }

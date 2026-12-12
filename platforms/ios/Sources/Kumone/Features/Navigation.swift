@@ -69,6 +69,7 @@ enum SidebarItem: Hashable {
 
 enum Destination: Hashable {
     case playlist(Int)
+    case toplist(Int)
     case lxPlaylist(source: LXCatalogPlatform, id: String)
     case album(Int)
     case lxAlbum(source: LXCatalogPlatform, id: String?, name: String,
@@ -370,6 +371,8 @@ struct DestinationsModifier: ViewModifier {
                 switch destination {
                 case .playlist(let id):
                     PlaylistDetailView(playlistID: id)
+                case .toplist(let id):
+                    PlaylistDetailView(playlistID: id, isToplist: true)
                 case .lxPlaylist(let source, let id):
                     LXPlaylistDetailView(source: source, playlistID: id)
                 case .album(let id):

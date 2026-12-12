@@ -35,6 +35,7 @@ private final class LXAlbumDetailViewModel: ObservableObject {
 /// Source-native album detail for Kuwo, KuGou, QQ and Migu. The source ID is
 /// kept separate from NetEase's album integer so clicking an aggregate result
 /// never sends a provider-specific ID to the wrong API.
+/// UI 与网易专辑页同一套 MeloX 式布局；LX 无发行日期等数据，不显示对应元数据。
 struct LXAlbumDetailView: View {
     let source: LXCatalogPlatform
     let albumID: String?
@@ -45,109 +46,233 @@ struct LXAlbumDetailView: View {
     @StateObject private var model = LXAlbumDetailViewModel()
     @StateObject private var favorites = FavoritesStore.shared
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.dismiss) private var dismiss
+    @State private var filter = ""
+    @State private var searchExpanded = false
+    @State private var previewImage: PreviewImage?
+    #if os(iOS)
+    @State private var showBatchDownload = false
+    #endif
+
+    private var providerID: String {
+        albumID ?? "name:\(albumName)|artist:\(artistName)"
+    }
+
+    private var isFavorite: Bool {
+        favorites.contains(kind: .album, source: source.rawValue, providerID: providerID)
+    }
+
+    private var filteredTracks: [Track] {
+        let query = filter.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !query.isEmpty else { return model.tracks }
+        return model.tracks.filter {
+            $0.name.lowercased().contains(query)
+                || $0.artistNames.lowercased().contains(query)
+        }
+    }
+
+    private var backgroundURL: URL? {
+        coverURL?.resizedImageURL(512) ?? model.tracks.first?.album.picUrl?.resizedImageURL(512)
+    }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
-                albumHeader
+        GeometryReader { geometry in
+            ZStack(alignment: .top) {
+                ArtistFusedBackground(imageURL: backgroundURL)
 
-                if model.isLoading && !model.hasLoaded {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, minHeight: 280)
-                } else if let errorMessage = model.errorMessage, model.tracks.isEmpty {
-                    ErrorStateView(message: errorMessage) {
-                        Task {
-                            await model.load(source: source, albumID: albumID,
-                                             albumName: albumName, artistName: artistName,
-                                             force: true)
-                        }
+                ScrollView {
+                    Color.clear.frame(height: 0).bottomDockScrollProbe()
+                    VStack(alignment: .leading, spacing: 22) {
+                        content(pageWidth: geometry.size.width,
+                                topInset: geometry.safeAreaInsets.top)
+                        PlayerClearanceSpacer()
                     }
-                    .frame(minHeight: 280)
-                } else if model.tracks.isEmpty {
-                    EmptyStateView(icon: "square.stack", title: "此专辑暂时没有歌曲")
-                        .frame(minHeight: 280)
-                } else {
-                    HStack {
-                        Text("歌曲")
-                            .font(.headline)
-                        Spacer()
-                        Button {
-                            player.play(tracks: model.tracks, source: .none,
-                                        context: .recents)
-                        } label: {
-                            Label("播放全部", systemImage: "play.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .frame(minHeight: 44)
-                    }
-                    .padding(.horizontal, Theme.Layout.contentInset)
-
-                    TrackListView(tracks: model.tracks)
-                        .padding(.horizontal, Theme.Layout.contentInset - 10)
+                    .frame(width: geometry.size.width)
                 }
+                .ignoresSafeArea(.container, edges: .top)
 
-                PlayerClearanceSpacer()
+                ArtistTopBar(
+                    searchQuery: $filter,
+                    searchExpanded: $searchExpanded,
+                    pageWidth: geometry.size.width,
+                    showsActions: true,
+                    shareText: "\(albumName) - \(artistName.isEmpty ? source.displayName : artistName)",
+                    menuItems: menuItems,
+                    onBack: { dismiss() },
+                    searchPlaceholder: "在专辑中搜索",
+                    searchAccessibilityLabel: "搜索专辑内歌曲",
+                    shareAccessibilityLabel: "分享专辑",
+                    shareCopiedToast: "专辑信息已复制"
+                )
+                .padding(.top, geometry.safeAreaInsets.top + 6)
+                .padding(.horizontal, 16)
+                .frame(width: geometry.size.width)
+                .zIndex(20)
             }
-            .padding(.vertical, Theme.Layout.contentInset)
+            .ignoresSafeArea(.container, edges: .top)
         }
-        .navigationTitle(albumName)
-        .navigationBarTitleDisplayMode(.inline)
+        .environment(\.colorScheme, .dark)
+        .artistNavigationChromeHidden()
         .task(id: "\(source.rawValue)-\(albumID ?? "")-\(albumName)-\(artistName)") {
             await model.load(source: source, albumID: albumID,
                              albumName: albumName, artistName: artistName)
         }
+        #if os(iOS)
+        .fullScreenCover(item: $previewImage) { image in
+            ImagePreviewViewer(image: image)
+        }
+        .sheet(isPresented: $showBatchDownload) {
+            DownloadOptionsSheet(tracks: filteredTracks)
+        }
+        #endif
     }
 
-    private var albumHeader: some View {
-        HStack(alignment: .top, spacing: 16) {
-            CachedAsyncImage(url: coverURL?.resizedImageURL(512))
-                .frame(width: 142, height: 142)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large,
-                                             style: .continuous))
+    // MARK: - Content
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text(albumName)
-                    .font(.title3.weight(.semibold))
-                    .lineLimit(3)
-                if !artistName.isEmpty {
-                    Text(artistName)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+    @ViewBuilder
+    private func content(pageWidth: CGFloat, topInset: CGFloat) -> some View {
+        DetailCoverHero(
+            coverURL: coverURL?.resizedImageURL(1024) ?? model.tracks.first?.album.picUrl?.resizedImageURL(1024),
+            pageWidth: pageWidth,
+            title: albumName,
+            creatorName: artistName.isEmpty ? nil : artistName,
+            metadataLine: metadataLine,
+            onTapCover: { openCover() }
+        )
+        .padding(.top, topInset + 64)
+
+        DetailActionRow(
+            isPlayEnabled: !model.tracks.isEmpty,
+            isFavorite: isFavorite,
+            favoriteSystemImage: "bookmark",
+            favoriteFilledSystemImage: "bookmark.fill",
+            favoriteLabel: "收藏专辑",
+            onShuffle: { playAll(shuffled: true) },
+            onPlay: { playAll(shuffled: false) },
+            onToggleFavorite: { toggleFavorite() }
+        )
+
+        if model.isLoading && !model.hasLoaded {
+            DetailLoadingState(text: "正在载入专辑")
+        } else if let errorMessage = model.errorMessage, model.tracks.isEmpty {
+            ErrorStateView(message: errorMessage) {
+                Task {
+                    await model.load(source: source, albumID: albumID,
+                                     albumName: albumName, artistName: artistName,
+                                     force: true)
                 }
-                Text(source.displayName)
-                    .font(.caption)
-                    .foregroundStyle(Theme.accent)
             }
-            favoriteButton
-            Spacer(minLength: 0)
+            .frame(minHeight: 300)
+            .environment(\.colorScheme, .dark)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                DetailTracksHeader(count: filteredTracks.count)
+
+                if filteredTracks.isEmpty {
+                    EmptyStateView(
+                        icon: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "square.stack" : "magnifyingglass",
+                        title: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "此专辑暂时没有歌曲" : "没有找到相关歌曲"
+                    )
+                    .frame(minHeight: 220)
+                    .environment(\.colorScheme, .dark)
+                } else {
+                    TrackListView(
+                        tracks: filteredTracks,
+                        style: .playlist,
+                        showsSummary: false,
+                        showsBatchDownload: false
+                    )
+                    .padding(.horizontal, 6)
+                }
+            }
+            .environment(\.colorScheme, .dark)
         }
-        .padding(.horizontal, Theme.Layout.contentInset)
     }
 
-    private var favoriteButton: some View {
-        let providerID = albumID ?? "name:\(albumName)|artist:\(artistName)"
-        let isFavorite = favorites.contains(kind: .album,
-                                             source: source.rawValue,
-                                             providerID: providerID)
-        return Button {
-            let added = favorites.toggle(
-                kind: .album,
-                source: source.rawValue,
-                providerID: providerID,
-                name: albumName,
-                coverURL: coverURL,
-                subtitle: artistName.isEmpty ? nil : artistName
-            )
-            ToastCenter.shared.show(added ? "已收藏专辑" : "已取消收藏专辑")
-        } label: {
-            Image(systemName: isFavorite ? "bookmark.fill" : "bookmark")
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(Theme.accent)
-                .frame(width: 44, height: 44)
-                .background(.primary.opacity(0.07), in: Circle())
+    private var metadataLine: String {
+        if model.hasLoaded, !model.tracks.isEmpty {
+            return "\(source.displayName) · \(model.tracks.count) 首"
         }
-        .buttonStyle(.pressable)
-        .accessibilityLabel(isFavorite ? "取消收藏专辑" : "收藏专辑")
+        return source.displayName
+    }
+
+    // MARK: - … menu
+
+    private var menuItems: [ArtistMenuItem] {
+        var items: [ArtistMenuItem] = [
+            ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
+                if model.tracks.isEmpty {
+                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                } else {
+                    playAll(shuffled: false)
+                }
+            },
+            ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
+                if model.tracks.isEmpty {
+                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                } else {
+                    playAll(shuffled: true)
+                }
+            },
+            ArtistMenuItem(
+                id: "favorite",
+                title: isFavorite ? "取消收藏" : "收藏专辑",
+                systemImage: isFavorite ? "bookmark.fill" : "bookmark",
+                showsDividerBefore: true
+            ) {
+                toggleFavorite()
+            }
+        ]
+
+        #if os(iOS)
+        items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle") {
+            if filteredTracks.isEmpty {
+                ToastCenter.shared.show(String(localized: "暂无可下载歌曲"))
+            } else {
+                showBatchDownload = true
+            }
+        })
+        #endif
+
+        items.append(ArtistMenuItem(
+            id: "refresh",
+            title: "刷新",
+            systemImage: "arrow.clockwise",
+            showsDividerBefore: true
+        ) {
+            Task {
+                await model.load(source: source, albumID: albumID,
+                                 albumName: albumName, artistName: artistName,
+                                 force: true)
+            }
+        })
+
+        return items
+    }
+
+    // MARK: - Actions (unchanged logic)
+
+    private func playAll(shuffled: Bool) {
+        guard !model.tracks.isEmpty else { return }
+        player.play(tracks: shuffled ? model.tracks.shuffled() : model.tracks,
+                    source: .none, context: .recents)
+    }
+
+    private func toggleFavorite() {
+        let added = favorites.toggle(
+            kind: .album,
+            source: source.rawValue,
+            providerID: providerID,
+            name: albumName,
+            coverURL: coverURL,
+            subtitle: artistName.isEmpty ? nil : artistName
+        )
+        ToastCenter.shared.show(added ? "已收藏专辑" : "已取消收藏专辑")
+    }
+
+    private func openCover() {
+        guard let url = coverURL?.resizedImageURL(1024)
+                ?? model.tracks.first?.album.picUrl?.resizedImageURL(1024) else { return }
+        previewImage = PreviewImage(url: url, title: albumName)
     }
 }

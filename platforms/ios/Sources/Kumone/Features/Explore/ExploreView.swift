@@ -1119,47 +1119,105 @@ private struct ExploreChipFlow<Item: Hashable, Content: View>: View {
 
 // MARK: - NetEase ranking page kept for the account/sidebar entry point.
 
+/// 排行榜列表：分「官方榜 / 全球榜」两区，区头带数量，
+/// 网格卡片 = 方封面 + 榜名 + 更新频率，保留前三名预览。
+/// ToplistItem 没有分类字段，官方榜按网易云官方榜单 id/榜名白名单划分。
 struct ToplistGrid: View {
     let toplists: [ToplistItem]
 
+    private static let officialIDs: Set<Int> = [19723756, 3779629, 2884035, 3778678]
+    private static let officialNameKeywords = ["飙升榜", "新歌榜", "原创榜", "热歌榜"]
+
+    private var official: [ToplistItem] {
+        toplists.filter { item in
+            Self.officialIDs.contains(item.id)
+                || Self.officialNameKeywords.contains { item.name.contains($0) }
+        }
+    }
+
+    private var global: [ToplistItem] {
+        let officialIDs = Set(official.map(\.id))
+        return toplists.filter { !officialIDs.contains($0.id) }
+    }
+
     var body: some View {
-        LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 300, maximum: 420), spacing: 20)],
-            alignment: .leading, spacing: 20
-        ) {
-            ForEach(toplists) { toplist in
-                NavigationLink(value: Destination.playlist(toplist.id)) {
-                    HStack(spacing: 14) {
-                        CachedAsyncImage(url: toplist.coverImgUrl?.resizedImageURL(256))
-                            .frame(width: 110, height: 110)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(toplist.name)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(toplist.updateFrequency ?? "")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.tertiary)
-                            VStack(alignment: .leading, spacing: 3) {
-                                ForEach(Array(toplist.tracks.prefix(3).enumerated()), id: \.offset) { i, preview in
-                                    Text("\(i + 1). \(preview.first) - \(preview.second)")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(10)
-                    .background(.primary.opacity(0.04),
-                                in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 28) {
+            if !official.isEmpty {
+                section(title: "官方榜", items: official)
+            }
+            if !global.isEmpty {
+                section(title: "全球榜", items: global)
             }
         }
+    }
+
+    private func section(title: String, items: [ToplistItem]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title)
+                    .font(.system(size: 20, weight: .bold))
+                Text("\(items.count)")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 160, maximum: 220), spacing: 16)],
+                alignment: .leading, spacing: 20
+            ) {
+                ForEach(items) { toplist in
+                    ToplistCard(toplist: toplist)
+                }
+            }
+        }
+    }
+}
+
+private struct ToplistCard: View {
+    let toplist: ToplistItem
+
+    var body: some View {
+        NavigationLink(value: Destination.toplist(toplist.id)) {
+            VStack(alignment: .leading, spacing: 8) {
+                GeometryReader { geometry in
+                    CachedAsyncImage(url: toplist.coverImgUrl?.resizedImageURL(384))
+                        .frame(width: geometry.size.width, height: geometry.size.width)
+                        .clipped()
+                }
+                .aspectRatio(1, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
+                )
+
+                Text(toplist.name)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if let frequency = toplist.updateFrequency, !frequency.isEmpty {
+                    Text(frequency)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                if !toplist.tracks.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(Array(toplist.tracks.prefix(3).enumerated()), id: \.offset) { i, preview in
+                            Text("\(i + 1). \(preview.first) - \(preview.second)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -1168,6 +1226,7 @@ struct ToplistsView: View {
 
     var body: some View {
         ScrollView {
+            Color.clear.frame(height: 0).bottomDockScrollProbe()
             VStack(spacing: 0) {
                 ToplistGrid(toplists: toplists)
                     .padding(Theme.Layout.contentInset)

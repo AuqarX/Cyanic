@@ -1,4 +1,4 @@
-﻿import SwiftUI
+import SwiftUI
 
 enum TrackRowStyle {
     /// Artwork + album column (playlists, search, daily).
@@ -10,6 +10,9 @@ enum TrackRowStyle {
     /// Artist page rows: 50pt artwork, album subtitle, visible … menu,
     /// current-track highlight (MeloX-style artist detail).
     case artist
+    /// Playlist/album detail rows: index or playing state, 50pt artwork,
+    /// artist subtitle, visible … menu, current-track highlight.
+    case playlist
 }
 
 // MARK: - Row
@@ -52,6 +55,7 @@ struct TrackRow: View {
 
     private var hidesLeadingIndex: Bool {
         if style == .artist { return true }
+        if style == .playlist { return false }
         #if os(iOS)
         return isCompact && showsArtwork
         #else
@@ -123,7 +127,7 @@ struct TrackRow: View {
                     .foregroundStyle(.tertiary)
             }
 
-            if style == .artist {
+            if style == .artist || style == .playlist {
                 artistMenuButton
             } else {
                 likeAndDuration
@@ -164,7 +168,7 @@ struct TrackRow: View {
     }
 
     private var rowBackground: Color {
-        if style == .artist, isCurrent {
+        if style == .artist || style == .playlist, isCurrent {
             return Theme.accent.opacity(0.16)
         }
         return isHovering ? Color.primary.opacity(0.06) : .clear
@@ -186,7 +190,7 @@ struct TrackRow: View {
 
     @ViewBuilder
     private var artwork: some View {
-        if style == .artist {
+        if style == .artist || style == .playlist {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
                 .frame(width: 50, height: 50)
                 .overlay(alignment: .bottomTrailing) {
@@ -226,7 +230,7 @@ struct TrackRow: View {
     }
 
     private var rowHeight: CGFloat {
-        if style == .artist {
+        if style == .artist || style == .playlist {
             return 64
         }
         if style == .albumTrack {
@@ -334,7 +338,13 @@ struct TrackRow: View {
                 ToastCenter.shared.show(String(localized: "已从歌单中删除"))
             }
         }
-        if style == .artist {
+        if style == .artist || style == .playlist {
+            if (track.source == nil || track.source == "wy"),
+               let artist = track.artists.first, artist.id > 0 {
+                NavigationLink(value: Destination.artist(artist.id)) {
+                    Label("去歌手", systemImage: "music.mic")
+                }
+            }
             if (track.source == nil || track.source == "wy"), track.album.id > 0 {
                 NavigationLink(value: Destination.album(track.album.id)) {
                     Label("去专辑", systemImage: "opticaldisc")
@@ -664,6 +674,11 @@ struct TrackListView: View {
                         player.play(tracks: playableTracks, source: source, startAt: track,
                                     context: context)
                     }
+                }
+                if style == .playlist, index < tracks.count - 1 {
+                    Divider()
+                        .padding(.leading, 112)
+                        .padding(.trailing, 16)
                 }
             }
             }

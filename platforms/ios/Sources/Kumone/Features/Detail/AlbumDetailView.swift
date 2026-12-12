@@ -1,5 +1,7 @@
 import SwiftUI
 
+/// 专辑详情页（MeloX 式，与歌单页同一套）：封面融合背景、居中大封面、
+/// 玻璃操作行、无卡片边框的歌曲列表。EP 与单曲走同一页。
 struct AlbumDetailView: View {
     let albumID: Int
 
@@ -9,86 +11,262 @@ struct AlbumDetailView: View {
     @State private var isSubscribed = false
     @State private var isLoading = true
     @State private var errorMessage: String?
-    @State private var showFullDescription = false
+    @State private var filter = ""
+    @State private var searchExpanded = false
+    @State private var previewImage: PreviewImage?
+    @State private var artistRoute: ArtistRoute?
+
+    private struct ArtistRoute: Identifiable, Hashable {
+        let id: Int
+    }
+    #if os(iOS)
+    @State private var showBatchDownload = false
+    #endif
     @StateObject private var favorites = FavoritesStore.shared
 
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dismiss) private var dismiss
 
-    private var isCompact: Bool {
-        #if os(iOS)
-        return UIDevice.current.userInterfaceIdiom == .phone || horizontalSizeClass == .compact
-        #else
-        return false
-        #endif
+    private var filteredTracks: [Track] {
+        let query = filter.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !query.isEmpty else { return tracks }
+        return tracks.filter {
+            $0.name.lowercased().contains(query)
+                || $0.artistNames.lowercased().contains(query)
+        }
+    }
+
+    private var isFavorite: Bool {
+        favorites.contains(kind: .album, source: "wy", providerID: String(albumID))
     }
 
     var body: some View {
-        ScrollView {
-            Color.clear.frame(height: 0).bottomDockScrollProbe()
-            VStack(alignment: .leading, spacing: isCompact ? 16 : 20) {
-                if let album {
-                    if isCompact {
-                        compactHeader(album)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 12)
-                    } else {
-                        regularHeader(album)
-                            .padding(.horizontal, Theme.Layout.contentInset)
-                            .padding(.top, 16)
-                    }
+        GeometryReader { geometry in
+            ZStack(alignment: .top) {
+                ArtistFusedBackground(imageURL: album?.picUrl?.resizedImageURL(512))
 
-                    TrackListView(
-                        tracks: tracks,
-                        source: .album(albumID),
-                        context: .album(id: albumID, name: album.name)
-                    )
-                    .padding(.horizontal, isCompact ? 6 : Theme.Layout.contentInset - 10)
-
-                    if !otherAlbums.isEmpty {
-                        SectionHeader(title: "该歌手的其他专辑")
-                            .padding(.horizontal, isCompact ? 16 : Theme.Layout.contentInset)
-                            .padding(.top, 12)
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 16) {
-                                Spacer().frame(width: (isCompact ? 16 : Theme.Layout.contentInset) - 16)
-                                ForEach(otherAlbums) { item in
-                                    NavigationLink(value: Destination.album(item.id)) {
-                                        CoverCardBody(
-                                            coverURL: item.picUrl?.resizedImageURL(384),
-                                            title: item.name,
-                                            subtitle: Formatters.date(fromMS: item.publishTime)
-                                        )
-                                    }
-                                    .buttonStyle(.interactiveCard)
-                                }
-                                Spacer().frame(width: (isCompact ? 16 : Theme.Layout.contentInset) - 16)
+                ScrollView {
+                    Color.clear.frame(height: 0).bottomDockScrollProbe()
+                    VStack(alignment: .leading, spacing: 22) {
+                        if let album {
+                            content(album, pageWidth: geometry.size.width,
+                                    topInset: geometry.safeAreaInsets.top)
+                        } else if isLoading {
+                            DetailLoadingState(text: "正在载入专辑")
+                        } else if let errorMessage {
+                            ErrorStateView(message: errorMessage) {
+                                Task { await load() }
                             }
+                            .frame(minHeight: 520)
+                            .environment(\.colorScheme, .dark)
                         }
+                        PlayerClearanceSpacer()
                     }
-                } else if isLoading {
-                    loadingHeader
-                } else if let errorMessage {
-                    ErrorStateView(message: errorMessage) {
-                        Task { await load() }
-                    }
-                    .frame(minHeight: 400)
+                    .frame(width: geometry.size.width)
                 }
+                .ignoresSafeArea(.container, edges: .top)
 
-                PlayerClearanceSpacer()
+                ArtistTopBar(
+                    searchQuery: $filter,
+                    searchExpanded: $searchExpanded,
+                    pageWidth: geometry.size.width,
+                    showsActions: album != nil,
+                    shareText: album.map { "\($0.name) - \($0.artist?.name ?? "网易云音乐")" } ?? "网易云音乐",
+                    menuItems: menuItems,
+                    onBack: { dismiss() },
+                    searchPlaceholder: "在专辑中搜索",
+                    searchAccessibilityLabel: "搜索专辑内歌曲",
+                    shareAccessibilityLabel: "分享专辑",
+                    shareCopiedToast: "专辑信息已复制"
+                )
+                .padding(.top, geometry.safeAreaInsets.top + 6)
+                .padding(.horizontal, 16)
+                .frame(width: geometry.size.width)
+                .zIndex(20)
             }
+            .ignoresSafeArea(.container, edges: .top)
         }
-        #if os(macOS)
-        .navigationTitle(album?.name ?? String(localized: "专辑"))
-        #else
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
+        .environment(\.colorScheme, .dark)
+        .artistNavigationChromeHidden()
+        .navigationDestination(item: $artistRoute) { route in
+            ArtistDetailView(artistID: route.id)
+        }
         .task(id: albumID) {
             await load()
         }
+        #if os(iOS)
+        .fullScreenCover(item: $previewImage) { image in
+            ImagePreviewViewer(image: image)
+        }
+        .sheet(isPresented: $showBatchDownload) {
+            DownloadOptionsSheet(tracks: filteredTracks)
+        }
+        #endif
     }
+
+    // MARK: - Content
+
+    @ViewBuilder
+    private func content(_ album: AlbumDetail, pageWidth: CGFloat, topInset: CGFloat) -> some View {
+        DetailCoverHero(
+            coverURL: album.picUrl?.resizedImageURL(1024),
+            pageWidth: pageWidth,
+            title: album.name,
+            creatorName: album.artist?.name,
+            onTapCreator: album.artist.map { artist in { artistRoute = ArtistRoute(id: artist.id) } },
+            metadataLine: metadataLine(album),
+            onTapCover: { openCover(album) }
+        )
+        .padding(.top, topInset + 64)
+
+        DetailActionRow(
+            isPlayEnabled: !tracks.isEmpty,
+            isFavorite: isFavorite,
+            favoriteSystemImage: "bookmark",
+            favoriteFilledSystemImage: "bookmark.fill",
+            favoriteLabel: "收藏专辑",
+            onShuffle: { playAll(album, shuffled: true) },
+            onPlay: { playAll(album, shuffled: false) },
+            onToggleFavorite: { toggleFavorite(album) }
+        )
+
+        if let description = album.description, !description.isEmpty {
+            DetailExpandableDescription(text: description)
+                .frame(maxWidth: .infinity)
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            DetailTracksHeader(count: filteredTracks.count)
+
+            if filteredTracks.isEmpty {
+                EmptyStateView(
+                    icon: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "square.stack" : "magnifyingglass",
+                    title: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "此专辑暂时没有歌曲" : "没有找到相关歌曲"
+                )
+                .frame(minHeight: 220)
+                .environment(\.colorScheme, .dark)
+            } else {
+                TrackListView(
+                    tracks: filteredTracks,
+                    style: .playlist,
+                    source: .album(albumID),
+                    context: .album(id: albumID, name: album.name),
+                    showsSummary: false,
+                    showsBatchDownload: false
+                )
+                .padding(.horizontal, 6)
+            }
+        }
+        .environment(\.colorScheme, .dark)
+
+        if !otherAlbums.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                ArtistSectionTitle(title: "该歌手的其他专辑")
+                    .padding(.horizontal, 16)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 16) {
+                        ForEach(otherAlbums) { item in
+                            ArtistAlbumShelfCard(album: item)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            .environment(\.colorScheme, .dark)
+        }
+    }
+
+    private func metadataLine(_ album: AlbumDetail) -> String {
+        var parts: [String] = []
+        if let subType = album.subType, !subType.isEmpty {
+            parts.append(subType)
+        }
+        if album.publishTime > 0 {
+            parts.append(Formatters.date(fromMS: album.publishTime))
+        }
+        parts.append("\(tracks.count) 首")
+        if !tracks.isEmpty {
+            parts.append(totalDuration)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var totalDuration: String {
+        let totalMS = tracks.reduce(into: 0) { $0 += $1.durationMS }
+        return Formatters.longDuration(TimeInterval(totalMS) / 1000)
+    }
+
+    // MARK: - … menu
+
+    private var menuItems: [ArtistMenuItem] {
+        var items: [ArtistMenuItem] = [
+            ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
+                guard let album, !tracks.isEmpty else {
+                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    return
+                }
+                playAll(album, shuffled: false)
+            },
+            ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
+                guard let album, !tracks.isEmpty else {
+                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    return
+                }
+                playAll(album, shuffled: true)
+            },
+            ArtistMenuItem(
+                id: "favorite",
+                title: isFavorite ? "取消收藏" : "收藏专辑",
+                systemImage: isFavorite ? "bookmark.fill" : "bookmark",
+                showsDividerBefore: true
+            ) {
+                if let album { toggleFavorite(album) }
+            }
+        ]
+
+        items.append(ArtistMenuItem(
+            id: "subscribe",
+            title: isSubscribed ? "取消网易云收藏" : "收藏到网易云",
+            systemImage: isSubscribed ? "checkmark" : "plus"
+        ) {
+            if account.isLoggedIn {
+                toggleSubscribe()
+            } else {
+                ToastCenter.shared.show(String(localized: "登录后可收藏专辑"))
+            }
+        })
+
+        if let artist = album?.artist {
+            items.append(ArtistMenuItem(id: "artist", title: "去歌手", systemImage: "music.mic") {
+                artistRoute = ArtistRoute(id: artist.id)
+            })
+        }
+
+        #if os(iOS)
+        items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle") {
+            if filteredTracks.isEmpty {
+                ToastCenter.shared.show(String(localized: "暂无可下载歌曲"))
+            } else {
+                showBatchDownload = true
+            }
+        })
+        #endif
+
+        items.append(ArtistMenuItem(
+            id: "refresh",
+            title: "刷新",
+            systemImage: "arrow.clockwise",
+            showsDividerBefore: true
+        ) {
+            Task { await load() }
+        })
+
+        return items
+    }
+
+    // MARK: - Actions (unchanged logic)
 
     private func load() async {
         isLoading = true
@@ -111,235 +289,23 @@ struct AlbumDetailView: View {
         }
     }
 
-    // MARK: - Compact Header
-
-    private func compactHeader(_ album: AlbumDetail) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 14) {
-                CachedAsyncImage(url: album.picUrl?.resizedImageURL(384))
-                    .frame(width: 120, height: 120)
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
-                    .shadow(color: .black.opacity(0.2), radius: 10, y: 4)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(album.name)
-                        .font(.system(size: 16, weight: .bold))
-                        .lineLimit(3)
-
-                    if let artist = album.artist {
-                        NavigationLink(value: Destination.artist(artist.id)) {
-                            Text(artist.name)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(Theme.accent)
-                                .lineLimit(1)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Text("\(tracks.count) 首 · \(Formatters.date(fromMS: album.publishTime))")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if let description = album.description, !description.isEmpty {
-                Button {
-                    showFullDescription = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(description.replacingOccurrences(of: "\n", with: " "))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .buttonStyle(.plain)
-                .sheet(isPresented: $showFullDescription) {
-                    NavigationStack {
-                        ScrollView {
-                            Text(description)
-                                .font(.system(size: 14))
-                                .padding(20)
-                        }
-                        .navigationTitle("专辑简介")
-                        #if os(iOS)
-                        .navigationBarTitleDisplayMode(.inline)
-                        #endif
-                        .toolbar {
-                            ToolbarItem(placement: .primaryAction) {
-                                Button("完成") { showFullDescription = false }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Compact Action Bar
-            HStack(spacing: 10) {
-                Button {
-                    player.play(tracks: tracks, source: .album(albumID),
-                                context: .album(id: albumID, name: album.name))
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "play.fill")
-                        Text("播放全部 (\(tracks.count))")
-                    }
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(Theme.accentGradient, in: Capsule())
-                    .shadow(color: Theme.accent.opacity(0.3), radius: 6, y: 2)
-                }
-                .buttonStyle(.pressable)
-
-                favoriteButton(album, compact: true)
-
-                if account.isLoggedIn {
-                    Button {
-                        toggleSubscribe()
-                    } label: {
-                        Image(systemName: isSubscribed ? "checkmark" : "plus")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(isSubscribed ? Theme.accent : .primary)
-                            .frame(width: 38, height: 38)
-                            .background(.primary.opacity(0.06), in: Circle())
-                    }
-                    .buttonStyle(.pressable)
-                }
-            }
-        }
+    private func playAll(_ album: AlbumDetail, shuffled: Bool) {
+        guard !tracks.isEmpty else { return }
+        player.play(tracks: shuffled ? tracks.shuffled() : tracks,
+                    source: .album(albumID),
+                    context: .album(id: albumID, name: album.name))
     }
 
-    // MARK: - Regular Header
-
-    private func regularHeader(_ album: AlbumDetail) -> some View {
-        HStack(alignment: .bottom, spacing: 24) {
-            CachedAsyncImage(url: album.picUrl?.resizedImageURL(512))
-                .frame(width: 200, height: 200)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
-                .shadow(color: .black.opacity(0.25), radius: 16, y: 8)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text(album.subType?.isEmpty == false ? album.subType! : String(localized: "专辑"))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-                Text(album.name)
-                    .font(.title.weight(.bold))
-                    .lineLimit(2)
-
-                if let artist = album.artist {
-                    NavigationLink(value: Destination.artist(artist.id)) {
-                        Text(artist.name)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(Theme.accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Text("\(tracks.count) 首 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.tertiary)
-
-                if let description = album.description, !description.isEmpty {
-                    Button {
-                        showFullDescription = true
-                    } label: {
-                        Text(description.replacingOccurrences(of: "\n", with: " "))
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                    }
-                    .buttonStyle(.plain)
-                    .popover(isPresented: $showFullDescription, arrowEdge: .bottom) {
-                        ScrollView {
-                            Text(description)
-                                .font(.system(size: 13))
-                                .padding(16)
-                                .frame(width: 380, alignment: .leading)
-                        }
-                        .frame(maxHeight: 400)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 10) {
-                    Button {
-                        player.play(tracks: tracks, source: .album(albumID),
-                                context: .album(id: albumID, name: album.name))
-                    } label: {
-                        Label("播放", systemImage: "play.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 8)
-                            .background(Theme.accentGradient, in: Capsule())
-                            .shadow(color: Theme.accent.opacity(0.3), radius: 6, y: 2)
-                    }
-                    .buttonStyle(.pressable)
-
-                    favoriteButton(album)
-
-                    if account.isLoggedIn {
-                        Button {
-                            toggleSubscribe()
-                        } label: {
-                            Label(isSubscribed ? String(localized: "已收藏") : String(localized: "收藏"),
-                                  systemImage: isSubscribed ? "checkmark" : "plus")
-                                .font(.system(size: 13, weight: .medium))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(.primary.opacity(0.06), in: Capsule())
-                        }
-                        .buttonStyle(.pressable)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(height: 210)
-    }
-
-    private var totalDuration: String {
-        let totalMS = tracks.reduce(into: 0) { $0 += $1.durationMS }
-        return Formatters.longDuration(TimeInterval(totalMS) / 1000)
-    }
-
-    private func favoriteButton(_ album: AlbumDetail, compact: Bool = false) -> some View {
-        let providerID = String(album.id)
-        let isFavorite = favorites.contains(kind: .album, source: "wy", providerID: providerID)
-        return Button {
-            let added = favorites.toggle(
-                kind: .album,
-                source: "wy",
-                providerID: providerID,
-                name: album.name,
-                coverURL: album.picUrl,
-                subtitle: album.artist?.name
-            )
-            ToastCenter.shared.show(added ? "已收藏专辑" : "已取消收藏专辑")
-        } label: {
-            if compact {
-                Image(systemName: isFavorite ? "bookmark.fill" : "bookmark")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 38, height: 38)
-                    .background(.primary.opacity(0.06), in: Circle())
-            } else {
-                Label(isFavorite ? "已收藏" : "收藏", systemImage: "bookmark")
-                    .font(.system(size: 13, weight: .medium))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.primary.opacity(0.06), in: Capsule())
-            }
-        }
-        .buttonStyle(.pressable)
+    private func toggleFavorite(_ album: AlbumDetail) {
+        let added = favorites.toggle(
+            kind: .album,
+            source: "wy",
+            providerID: String(album.id),
+            name: album.name,
+            coverURL: album.picUrl,
+            subtitle: album.artist?.name
+        )
+        ToastCenter.shared.show(added ? "已收藏专辑" : "已取消收藏专辑")
     }
 
     private func toggleSubscribe() {
@@ -354,19 +320,8 @@ struct AlbumDetailView: View {
         }
     }
 
-    private var loadingHeader: some View {
-        HStack(spacing: 24) {
-            RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
-                .fill(.primary.opacity(0.05))
-                .frame(width: isCompact ? 120 : 200, height: isCompact ? 120 : 200)
-            VStack(alignment: .leading, spacing: 10) {
-                RoundedRectangle(cornerRadius: 4).fill(.primary.opacity(0.08)).frame(width: 60, height: 14)
-                RoundedRectangle(cornerRadius: 6).fill(.primary.opacity(0.1)).frame(width: 180, height: 24)
-                RoundedRectangle(cornerRadius: 4).fill(.primary.opacity(0.06)).frame(width: 120, height: 14)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, isCompact ? 16 : Theme.Layout.contentInset)
-        .padding(.top, 16)
+    private func openCover(_ album: AlbumDetail) {
+        guard let url = album.picUrl?.resizedImageURL(1024) else { return }
+        previewImage = PreviewImage(url: url, title: album.name)
     }
 }

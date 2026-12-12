@@ -508,6 +508,11 @@ struct ArtistTopBar: View {
     let shareText: String
     let menuItems: [ArtistMenuItem]
     let onBack: () -> Void
+    /// 搜索框占位文字与无障碍标签（歌单/专辑页复用同一顶栏时替换）。
+    var searchPlaceholder: String = "在歌手页中搜索"
+    var searchAccessibilityLabel: String = "搜索歌手页内容"
+    var shareAccessibilityLabel: String = "分享歌手"
+    var shareCopiedToast: String = "歌手信息已复制"
 
     @State private var showMenu = false
     @FocusState private var searchFocused: Bool
@@ -611,7 +616,7 @@ struct ArtistTopBar: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundColor(.white.opacity(0.85))
-            TextField("在歌手页中搜索", text: $searchQuery)
+            TextField(searchPlaceholder, text: $searchQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 15))
                 .foregroundColor(.white)
@@ -631,7 +636,7 @@ struct ArtistTopBar: View {
         .artistGlass(interactive: true, in: Capsule())
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
         .contentShape(Capsule())
-        .accessibilityLabel("搜索歌手页内容")
+        .accessibilityLabel(searchAccessibilityLabel)
     }
 
     private var shareAndMenuCapsule: some View {
@@ -667,11 +672,11 @@ struct ArtistTopBar: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("分享歌手")
+            .accessibilityLabel(shareAccessibilityLabel)
         } else {
             Button {
                 Platform.copyToPasteboard(string: shareText)
-                ToastCenter.shared.show(String(localized: "歌手信息已复制"))
+                ToastCenter.shared.show(shareCopiedToast)
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 16, weight: .semibold))
@@ -680,7 +685,7 @@ struct ArtistTopBar: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("分享歌手")
+            .accessibilityLabel(shareAccessibilityLabel)
         }
     }
 
