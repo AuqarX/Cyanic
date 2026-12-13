@@ -1,4 +1,5 @@
 import SwiftUI
+import Network
 #if os(macOS)
 import AppKit
 #endif
@@ -137,6 +138,28 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .master, .atmos, .dolby, .surround: return true
         default: return false
+        }
+    }
+
+    /// Selectable tiers low-to-high, deduplicated by LX type
+    /// (`.higher` shares the 320k type with `.exhigh` and is not a
+    /// separate stop). Used by the quality menu and the settings
+    /// sliders, which both list tiers from lowest to highest.
+    static var tiersLowToHigh: [AudioQuality] {
+        [.standard, .exhigh, .lossless, .hires, .surround, .dolby, .atmos, .master]
+    }
+
+    /// Short label that fits under a slider stop.
+    var shortName: String {
+        switch self {
+        case .master: return "母带"
+        case .atmos: return "全景声"
+        case .dolby: return "杜比"
+        case .surround: return "环绕声"
+        case .hires: return "Hi-Res"
+        case .lossless: return "无损"
+        case .exhigh, .higher: return "320k"
+        case .standard: return "128k"
         }
     }
 
@@ -388,6 +411,9 @@ final class SettingsManager: ObservableObject {
 
     private enum Keys {
         static let quality = "settings.audioQuality"
+        static let wifiQuality = "settings.wifiAudioQuality"
+        static let cellularQuality = "settings.cellularAudioQuality"
+        static let alwaysHighestQuality = "settings.alwaysHighestQuality"
         static let playbackSourceMode = "settings.playbackSourceMode"
         static let appearance = "settings.appearance"
         #if os(iOS)
@@ -413,8 +439,77 @@ final class SettingsManager: ObservableObject {
         static let bilibiliDanmakuEnabled = "settings.bilibiliDanmakuEnabled"
     }
 
+    /// Legacy single-tier preference. Kept as a mirror of the Wi-Fi
+    /// tier for readers that predate per-network tiers (downloads);
+    /// playback resolves through `effectiveAudioQuality`.
     @Published var audioQuality: AudioQuality {
         didSet { UserDefaults.standard.set(audioQuality.rawValue, forKey: Keys.quality) }
+    }
+
+    /// Playback tier on Wi-Fi / wired / unknown networks.
+    @Published var wifiAudioQuality: AudioQuality {
+        didSet {
+            UserDefaults.standard.set(wifiAudioQuality.rawValue, forKey: Keys.wifiQuality)
+            if audioQuality != wifiAudioQuality { audioQuality = wifiAudioQuality }
+        }
+    }
+
+    /// Playback tier on cellular data.
+    @Published var cellularAudioQuality: AudioQuality {
+        didSet { UserDefaults.standard.set(cellularAudioQuality.rawValue, forKey: Keys.cellularQuality) }
+    }
+
+    /// 「总是最高」: request the highest tier regardless of network.
+    /// The resolver still falls back when a song or account cannot
+    /// serve it, and the realtime-processing 320k guard still wins.
+    @Published var alwaysHighestQuality: Bool {
+        didSet { UserDefaults.standard.set(alwaysHighestQuality, forKey: Keys.alwaysHighestQuality) }
+    }
+
+    /// True only when the current path is cellular without Wi-Fi.
+    /// Anything unjudged (no path yet, wired, Wi-Fi) counts as the
+    /// wireless tier, per the settings copy.
+    @Published private(set) var isCellularConnection = false
+
+    private let pathMonitor = NWPathMonitor()
+
+    /// The tier playback should request right now: 总是最高 first,
+    /// then the tier for the current network type.
+    var effectiveAudioQuality: AudioQuality {
+        if alwaysHighestQuality { return .master }
+        return isCellularConnection ? cellularAudioQuality : wifiAudioQuality
+    }
+
+    /// The tier stored for the network currently in use (the menu's
+    /// checkmark target when 总是最高 is off).
+    var currentNetworkQuality: AudioQuality {
+        isCellularConnection ? cellularAudioQuality : wifiAudioQuality
+    }
+
+    /// Applies a concrete tier picked in the quality menu: writes it
+    /// to the current network's tier and turns 总是最高 off.
+    func applyQualityChoice(_ quality: AudioQuality) {
+        alwaysHighestQuality = false
+        if isCellularConnection {
+            cellularAudioQuality = quality
+        } else {
+            wifiAudioQuality = quality
+        }
+        QualitySupport.rememberChoice(quality)
+    }
+
+    /// Restores a legacy preferred tier only when the per-network
+    /// tiers were never stored (first migration); afterwards the
+    /// two tiers are the source of truth and must not be clobbered.
+    func restoreLegacyPreferredQuality(_ quality: AudioQuality) {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: Keys.wifiQuality) == nil {
+            wifiAudioQuality = quality
+        }
+        if defaults.object(forKey: Keys.cellularQuality) == nil {
+            cellularAudioQuality = quality
+        }
+        if audioQuality != wifiAudioQuality { audioQuality = wifiAudioQuality }
     }
 
     @Published var playbackSourceMode: PlaybackSourceMode {
@@ -553,6 +648,19 @@ final class SettingsManager: ObservableObject {
     private init() {
         let defaults = UserDefaults.standard
         audioQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init(rawValue:)) ?? .exhigh
+        // Per-network tiers migrate from the legacy single tier.
+        wifiAudioQuality = defaults.string(forKey: Keys.wifiQuality)
+            .flatMap(AudioQuality.init(rawValue:)) ?? audioQuality
+        cellularAudioQuality = defaults.string(forKey: Keys.cellularQuality)
+            .flatMap(AudioQuality.init(rawValue:)) ?? audioQuality
+        alwaysHighestQuality = defaults.object(forKey: Keys.alwaysHighestQuality) as? Bool ?? false
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            Task { @MainActor [weak self] in
+                self?.isCellularConnection = cellular
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "moumusic.network-path"))
         playbackSourceMode = defaults.string(forKey: Keys.playbackSourceMode)
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) ?? .auto
@@ -598,6 +706,11 @@ final class SettingsManager: ObservableObject {
         let defaults = UserDefaults.standard
         audioQuality = defaults.string(forKey: Keys.quality)
             .flatMap(AudioQuality.init(rawValue:)) ?? .exhigh
+        wifiAudioQuality = defaults.string(forKey: Keys.wifiQuality)
+            .flatMap(AudioQuality.init(rawValue:)) ?? audioQuality
+        cellularAudioQuality = defaults.string(forKey: Keys.cellularQuality)
+            .flatMap(AudioQuality.init(rawValue:)) ?? audioQuality
+        alwaysHighestQuality = defaults.object(forKey: Keys.alwaysHighestQuality) as? Bool ?? false
         playbackSourceMode = defaults.string(forKey: Keys.playbackSourceMode)
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance)

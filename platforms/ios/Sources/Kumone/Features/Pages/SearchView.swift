@@ -401,6 +401,7 @@ struct SearchView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                qualityRow
                 if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     platformPicker
                     #if os(iOS)
@@ -493,7 +494,65 @@ struct SearchView: View {
         .onDisappear {
             resignSearchInput()
         }
+        #if os(iOS)
+        // 搜索根页左边缘侧滑：回到打开搜索前的 tab（与左上角
+        // 返回、系统取消搜索同一条 closeSearch 路径：切回原
+        // tab + 清搜索栈；键盘由 onDisappear 收起）。只在搜索
+        // tab 根页启用（onClose 非空）；被 push 的搜索页与
+        // push 进详情后都走系统侧滑返回，不与之冲突。
+        .simultaneousGesture(searchRootSwipeBackGesture)
+        #endif
     }
+
+#if os(iOS)
+    private var searchRootSwipeBackGesture: some Gesture {
+        DragGesture(minimumDistance: 24, coordinateSpace: .local)
+            .onEnded { value in
+                guard onClose != nil else { return }
+                // 只认左边缘起手的明确右滑：纵向滚动与横向
+                // 货架（非边缘起手）都不触发。
+                guard value.startLocation.x < 28,
+                      value.translation.width > 70,
+                      abs(value.translation.width) > abs(value.translation.height) * 1.5
+                else { return }
+                resignSearchInput()
+                onClose?()
+            }
+    }
+
+    /// 搜索页音质行：左侧说明当前生效口径，右侧是系统原生
+    /// 液态玻璃菜单（与歌单页 + 号小球同款 Menu 胀开效果）。
+    private var qualityRow: some View {
+        HStack(spacing: 10) {
+            Text("播放音质")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(settings.isCellularConnection ? "蜂窝网络" : "无线网络")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+            Spacer()
+            QualityPreferenceMenu {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(settings.alwaysHighestQuality
+                         ? "总是最高"
+                         : settings.effectiveAudioQuality.displayName)
+                        .font(.system(size: 13, weight: .semibold))
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .foregroundStyle(Theme.accent)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+                .compatGlass(interactive: true, in: Capsule())
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+#else
+    private var qualityRow: some View { EmptyView() }
+#endif
 
 #if os(iOS)
     private var searchBar: some View {
@@ -966,6 +1025,90 @@ private struct SearchDockFieldModifier: ViewModifier {
     }
 }
 #endif
+
+/// 播放音质选择：系统原生 Menu（iOS 26 液态玻璃胀开效果，
+/// 与歌单页 + 号小球同款）。选项按当前播放来源判定：账号
+/// 官方音源列官方档位名，LX 音源列 LX 档位名，均低→高，
+/// 最后一项固定「总是最高」。选中写入音质偏好（当前网络的
+/// 档位），对后续播放生效；在播放页使用时同时按新档位
+/// 重新解析当前歌曲。
+struct QualityPreferenceMenu<LabelContent: View>: View {
+    @EnvironmentObject private var settings: SettingsManager
+    @EnvironmentObject private var player: PlayerService
+
+    /// 播放页传 true：选档后当前歌曲立即按新档位重新取流。
+    var appliesToCurrentTrack = false
+    @ViewBuilder var label: () -> LabelContent
+
+    var body: some View {
+        Menu {
+            ForEach(QualitySupport.menuTiers(for: settings.playbackSourceMode)) { tier in
+                Button {
+                    pick(tier)
+                } label: {
+                    if isSelected(tier) {
+                        Label(tierLabel(tier), systemImage: "checkmark")
+                    } else {
+                        Text(tierLabel(tier))
+                    }
+                }
+            }
+            Divider()
+            Button {
+                pickAlwaysHighest()
+            } label: {
+                if settings.alwaysHighestQuality {
+                    Label("总是最高", systemImage: "checkmark")
+                } else {
+                    Text("总是最高")
+                }
+            }
+        } label: {
+            label()
+        }
+        .accessibilityLabel("选择播放音质")
+    }
+
+    private func isSelected(_ tier: AudioQuality) -> Bool {
+        !settings.alwaysHighestQuality && settings.currentNetworkQuality == tier
+    }
+
+    private func tierLabel(_ tier: AudioQuality) -> String {
+        switch settings.playbackSourceMode {
+        case .thirdParty:
+            return "\(tier.displayName) · LX \(lxTierName(tier))"
+        case .automatic, .official:
+            return "\(tier.displayName) · \(tier.sourceDisplayName)"
+        }
+    }
+
+    private func lxTierName(_ tier: AudioQuality) -> String {
+        switch tier {
+        case .standard: return "128k"
+        case .exhigh, .higher: return "320k"
+        case .lossless: return "FLAC"
+        case .hires: return "FLAC 24-bit"
+        case .master: return "JYMaster"
+        case .atmos: return "Atmos"
+        case .dolby: return "Dolby"
+        case .surround: return "Surround"
+        }
+    }
+
+    private func pick(_ tier: AudioQuality) {
+        settings.applyQualityChoice(tier)
+        if appliesToCurrentTrack {
+            player.selectQuality(tier)
+        }
+    }
+
+    private func pickAlwaysHighest() {
+        settings.alwaysHighestQuality = true
+        if appliesToCurrentTrack {
+            player.selectQuality(.master)
+        }
+    }
+}
 
 /// 自绘搜索条：替代系统 .searchable 用在歌单类页面上。同一导航栈内
 /// 只能有一个系统 searchable（两个 UISearchController 争抢导航栏内联

@@ -602,15 +602,7 @@ struct SettingsView: View {
                 .foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Picker("默认播放音质", selection: Binding(
-                get: { settings.audioQuality },
-                set: { settings.audioQuality = $0; QualitySupport.rememberChoice($0) }
-            )) {
-                ForEach(AudioQuality.allCases) { quality in
-                    Text("\(quality.displayName) · \(quality.sourceDisplayName)")
-                        .tag(quality)
-                }
-            }
+            qualityTierSection
 
             Text("自动模式先尝试对应平台已登录账号的官方音源；账号不可用时再按顺序回退到 LX。最终显示以接口实际返回的音质为准，不会把请求档位当成真实音质。")
                 .font(.caption)
@@ -712,10 +704,103 @@ struct SettingsView: View {
             Text("音频会按播放来源设置选择账号音源或已导入的 LX 音源；歌词、封面和评论仍按歌曲平台获取。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text("音质在歌曲播放页调整；可用档位由账号接口或当前 LX 音源实际返回的数据共同决定。")
+            Text("音质也可在搜索页与歌曲播放页的音质菜单里调整；可用档位由账号接口或当前 LX 音源实际返回的数据共同决定。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    /// 期望音质分区：无线 / 蜂窝两行横条，滑动条在低→高
+    /// 档位间吸附选择，当前网络那行带「当前网络」徽标；
+    /// 「总是最高」打开时两行暂不生效。
+    private var qualityTierSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("期望音质")
+                .font(.headline)
+
+            Toggle("总是最高音质", isOn: $settings.alwaysHighestQuality)
+            Text("打开后不分网络，始终请求最高档位；歌曲或账号不支持时自动降级。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Group {
+                qualityTierRow(
+                    title: "无线网络播放音质",
+                    systemImage: "wifi",
+                    isCurrentNetwork: !settings.isCellularConnection,
+                    selection: Binding(
+                        get: { settings.wifiAudioQuality },
+                        set: { settings.wifiAudioQuality = $0; QualitySupport.rememberChoice($0) }
+                    )
+                )
+                qualityTierRow(
+                    title: "蜂窝网络播放音质",
+                    systemImage: "cellularbars",
+                    isCurrentNetwork: settings.isCellularConnection,
+                    selection: Binding(
+                        get: { settings.cellularAudioQuality },
+                        set: { settings.cellularAudioQuality = $0 }
+                    )
+                )
+            }
+            .disabled(settings.alwaysHighestQuality)
+            .opacity(settings.alwaysHighestQuality ? 0.55 : 1)
+
+            Text("按当前网络使用对应的期望音质（标准 128k、极高 320k、无损 16bit、Hi-Res 24bit，不足时降级，超清母带为音源可提供的最高音质），下一首开始生效。音质受歌曲版权和账号权限限制；均衡器、左右声道或人声分离开启时，为保证实时处理最高按 320k 播放。无法判断网络类型时按无线网络档位播放。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func qualityTierRow(title: String, systemImage: String,
+                                isCurrentNetwork: Bool,
+                                selection: Binding<AudioQuality>) -> some View {
+        let tiers = AudioQuality.tiersLowToHigh
+        let indexBinding = Binding<Double>(
+            get: { Double(tiers.firstIndex(of: selection.wrappedValue) ?? 0) },
+            set: { newValue in
+                let index = min(max(Int(newValue.rounded()), 0), tiers.count - 1)
+                if tiers[index] != selection.wrappedValue {
+                    #if os(iOS)
+                    Haptics.tick()
+                    #endif
+                    selection.wrappedValue = tiers[index]
+                }
+            }
+        )
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Label(title, systemImage: systemImage)
+                    .font(.body.weight(.medium))
+                if isCurrentNetwork {
+                    Text("当前网络")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Theme.accent.opacity(0.14), in: Capsule())
+                }
+                Spacer()
+                Text(selection.wrappedValue.displayName)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+            }
+            Slider(value: indexBinding, in: 0...Double(tiers.count - 1), step: 1)
+                .accessibilityLabel(title)
+                .accessibilityValue(selection.wrappedValue.displayName)
+            HStack(spacing: 0) {
+                ForEach(tiers) { tier in
+                    Text(tier.shortName)
+                        .font(.system(size: 10, weight: tier == selection.wrappedValue ? .bold : .regular))
+                        .foregroundStyle(tier == selection.wrappedValue ? Theme.accent : .secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .frame(minHeight: 44)
     }
 
     private var playbackBehaviorGroup: some View {
@@ -1251,7 +1336,9 @@ struct SettingsView: View {
     /// 壁纸图片保留，只重置其开关与模糊。SettingsManager 逐项
     /// 赋值触发 @Published 刷新，界面即时反映。
     private func restoreDefaultSettings() {
-        settings.audioQuality = .exhigh
+        settings.wifiAudioQuality = .exhigh
+        settings.cellularAudioQuality = .exhigh
+        settings.alwaysHighestQuality = false
         QualitySupport.rememberChoice(.exhigh)
         settings.playbackSourceMode = .automatic
         settings.appearance = .auto

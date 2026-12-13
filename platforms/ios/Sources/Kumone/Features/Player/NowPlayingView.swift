@@ -15,7 +15,6 @@ struct NowPlayingView: View {
     var fillsWindow = false
 
     private enum ActiveSheet: String, Identifiable {
-        case quality
         case comments
         case lyricsOptions
         case downloads
@@ -282,10 +281,6 @@ struct NowPlayingView: View {
         // comments and quality controls quickly in succession.
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
-            case .quality:
-                QualityPickerSheet()
-                    .environmentObject(player)
-                    .environmentObject(settings)
             case .comments:
                 if let track = player.currentTrack {
                     SongCommentsSheet(track: track)
@@ -543,7 +538,7 @@ struct NowPlayingView: View {
 
             autoHideControls {
                 VStack(spacing: 2) {
-                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                    NowPlayingScrubber(onShowQuality: {})
                         .padding(.horizontal, 16)
                     CompactTransportControls()
                         .frame(maxWidth: 360)
@@ -683,7 +678,7 @@ struct NowPlayingView: View {
 
             autoHideControls {
                 VStack(spacing: full ? 18 : 12) {
-                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                    NowPlayingScrubber(onShowQuality: {})
                     CompactTransportControls()
                     if config.showsVolume {
                         CompactVolumeControl(onInteraction: { noteControlsInteraction() })
@@ -723,7 +718,7 @@ struct NowPlayingView: View {
 
             autoHideControls {
                 VStack(spacing: 16) {
-                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                    NowPlayingScrubber(onShowQuality: {})
                     CompactTransportControls()
                 }
                 .padding(.horizontal, horizontalPadding + 4)
@@ -902,7 +897,7 @@ struct NowPlayingView: View {
             }
             autoHideControls {
                 VStack(spacing: 18) {
-                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                    NowPlayingScrubber(onShowQuality: {})
                         .padding(.horizontal, 28)
                     CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                         .padding(.horizontal, 28)
@@ -932,7 +927,7 @@ struct NowPlayingView: View {
 
             autoHideControls {
                 VStack(spacing: 18) {
-                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                    NowPlayingScrubber(onShowQuality: {})
                         .padding(.horizontal, 20)
                     CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                         .padding(.horizontal, 20)
@@ -1317,9 +1312,7 @@ struct NowPlayingView: View {
     }
 
     private func shelfQualityButton(compact: Bool) -> some View {
-        Button {
-            activeSheet = .quality
-        } label: {
+        QualityPreferenceMenu(appliesToCurrentTrack: true) {
             Group {
                 if compact {
                     Image(systemName: "waveform")
@@ -1337,7 +1330,6 @@ struct NowPlayingView: View {
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .fixedSize()
         .accessibilityLabel("选择播放音质，当前为\(shelfQualityText)")
     }
@@ -1383,7 +1375,7 @@ struct NowPlayingView: View {
             .padding(.bottom, 10)
             autoHideControls {
                 VStack(spacing: 18) {
-                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                    NowPlayingScrubber(onShowQuality: {})
                         .padding(.horizontal, 16)
                     CompactTransportControls()
                 }
@@ -1460,7 +1452,7 @@ struct NowPlayingView: View {
             }
             autoHideControls {
                 VStack(spacing: 18) {
-                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                    NowPlayingScrubber(onShowQuality: {})
                         .padding(.horizontal, 20)
                     CompactTransportControls()
                 }
@@ -1538,7 +1530,7 @@ struct NowPlayingView: View {
 
     private var immersiveControls: some View {
         VStack(spacing: 22) {
-            NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+            NowPlayingScrubber(onShowQuality: {})
             CompactTransportControls()
             CompactVolumeControl(onInteraction: { noteControlsInteraction() })
             CompactSecondaryControls(
@@ -1719,7 +1711,7 @@ struct NowPlayingView: View {
 
     private var minimalControls: some View {
         VStack(spacing: 18) {
-            NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+            NowPlayingScrubber(onShowQuality: {})
                 .padding(.horizontal, 2)
                 .padding(.top, 12)
             CompactVolumeControl(onInteraction: { noteControlsInteraction() })
@@ -2008,7 +2000,7 @@ struct NowPlayingView: View {
 
             autoHideControls {
                 VStack(spacing: 18) {
-                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                    NowPlayingScrubber(onShowQuality: {})
                         .frame(maxWidth: 440)
                     controls
                 }
@@ -2167,188 +2159,6 @@ private struct FloatingLyricsMenuToggle: View {
     }
 }
 #endif
-
-private struct QualityPickerSheet: View {
-    /// Two catalogue tiers can share one label ("320 kbps"): list each label once.
-    static func uniqueTiers(_ tiers: [AudioQuality]) -> [AudioQuality] {
-        var seen = Set<String>()
-        return tiers.filter { seen.insert($0.lxType).inserted }
-    }
-
-    @EnvironmentObject private var player: PlayerService
-    @Environment(\.dismiss) private var dismiss
-    @State private var available: [AudioQuality] = []
-    @State private var loading = true
-
-    private var qualityTaskID: String {
-        "\(player.currentTrack?.playbackKey ?? "none")|\(player.servedQuality ?? "")"
-    }
-
-    private var servedQualityIsDowngraded: Bool {
-        guard player.servedQualityTrackKey == player.currentTrack?.playbackKey,
-              let served = player.servedQuality,
-              let actualRank = AudioQuality.resolvedRank(served),
-              let requestedRank = AudioQuality.resolvedRank(player.currentQuality.lxType) else {
-            return false
-        }
-        return actualRank < requestedRank
-    }
-
-    private var isNativeNeteaseTrack: Bool {
-        let source = (player.currentTrack?.source
-            ?? player.currentTrack?.sourceMetadata["source"]
-            ?? "").lowercased()
-        return source.isEmpty || ["wy", "163", "netease", "neteasecloudmusic", "cloudmusic"].contains(source)
-    }
-
-    private var nonVIPNeteaseWarning: String? {
-        guard isNativeNeteaseTrack, AccountStore.shared.hasAuthCookie else { return nil }
-        guard AccountStore.shared.vipStatusKnown else {
-            return "警告：网易云账号 VIP 状态尚未确认，高级音质按非 VIP 安全策略处理。"
-        }
-        guard !AccountStore.shared.hasActiveVIP else { return nil }
-        return "警告：当前网易云账号不是 VIP。"
-    }
-
-    private var qualityWarningText: String {
-        let requested = player.currentQuality.platformLabel(player.currentTrack?.source)
-        let source = player.servedSourceLabel ?? "未知音源"
-        let accountWarning = nonVIPNeteaseWarning ?? ""
-        guard let served = player.servedQuality else {
-            return "\(accountWarning)请求音质：\(requested)。实际音质尚未返回。"
-        }
-        if AudioQuality.isUnknownResolvedQuality(served) {
-            return "\(accountWarning)请求音质：\(requested)；实际音质未知。实际来源：\(source)。音源没有返回可验证的码率或格式字段。"
-        }
-        let actual = AudioQuality.resolvedDisplayName(served)
-        if !servedQualityIsDowngraded {
-            if player.servedQualityMeasured {
-                return "\(accountWarning)实测：\(actual)。实际来源：\(source)。已核对音频文件本身。"
-            }
-            return "\(accountWarning)接口实际返回：\(actual)。实际来源：\(source)。这是音源返回的元数据，文件本身无法读取，没有独立检测。"
-        }
-        return "\(accountWarning)请求音质：\(requested)；接口实际返回：\(actual)，实际来源：\(source)，已自动降级。"
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("当前歌曲") {
-                    Text(player.currentTrack?.name ?? "未播放歌曲")
-                        .lineLimit(2)
-                    Text("可用音质会随当前平台和音源变化")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if player.servedQualityTrackKey == player.currentTrack?.playbackKey,
-                       let servedQuality = player.servedQuality,
-                       !servedQuality.isEmpty {
-                        Label {
-                            Text(qualityWarningText)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                        }
-                        .font(.footnote)
-                        .foregroundStyle(
-                            AudioQuality.isUnknownResolvedQuality(servedQuality)
-                                || servedQualityIsDowngraded ? .orange : .secondary
-                        )
-                    }
-                }
-
-                if !available.isEmpty {
-                    Section("选择音质") {
-                        ForEach(available) { quality in
-                            Button {
-                                player.selectQuality(quality)
-                                dismiss()
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(quality.platformLabel(player.currentTrack?.source))
-                                            .font(.body.weight(.medium))
-                                        if quality.isPlatformSpecific {
-                                            Text("由当前播放来源实时探测，最终以返回地址为准")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    if player.currentQuality == quality {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(Theme.accent)
-                                    }
-                                }
-                            }
-                            .foregroundStyle(.primary)
-                            .frame(minHeight: 44)
-                        }
-                    }
-                } else if !loading {
-                    Section("选择音质") {
-                        Text("当前播放来源没有返回可用音质，请检查账号状态或音源是否支持该平台。")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if loading {
-                    ProgressView("正在读取音源支持的音质")
-                }
-
-                Section {
-                    Text("如果选定音质不可用，自动模式会先尝试账号能力，再回退到已启用的第三方音源。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .navigationTitle("播放音质")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
-        }
-        .task(id: qualityTaskID) {
-            let trackKey = player.currentTrack?.playbackKey
-            loading = true
-            // Playback may have finished resolving this track before the
-            // sheet is presented. Show that verified result immediately;
-            // network probing below can add other tiers without hiding it.
-            available = player.servedQualityTrackKey == trackKey
-                ? [player.servedQuality].compactMap { value in
-                    guard let value else { return nil }
-                    return AudioQuality(lxType: value)
-                }
-                : []
-            let result = await player.availableQualitiesForCurrentTrack()
-            guard !Task.isCancelled,
-                  player.currentTrack?.playbackKey == trackKey else { return }
-            var merged = result
-            if player.servedQualityTrackKey == player.currentTrack?.playbackKey,
-               let servedQuality = player.servedQuality,
-               let actual = AudioQuality(lxType: servedQuality),
-               !merged.contains(actual) {
-                merged.append(actual)
-            }
-            available = Self.uniqueTiers(AudioQuality.allCases.filter { merged.contains($0) })
-            loading = false
-            // Live refresh: the first pass can miss tiers (a source still waking up, a request that failed
-            // once). Keep asking a few more times while the sheet is open and add what turns up; the list
-            // only ever grows, so rows appear as soon as the next answer arrives.
-            for delay in [1_200_000_000, 2_500_000_000, 4_000_000_000] as [UInt64] {
-                try? await Task.sleep(nanoseconds: delay)
-                guard !Task.isCancelled, player.currentTrack?.playbackKey == trackKey else { return }
-                let later = await player.availableQualitiesForCurrentTrack(forceRefresh: true)
-                guard !Task.isCancelled, player.currentTrack?.playbackKey == trackKey else { return }
-                let grown = Self.uniqueTiers(AudioQuality.allCases.filter { available.contains($0) || later.contains($0) })
-                if grown != available { available = grown }
-            }
-        }
-    }
-}
 
 #if os(iOS)
 private struct IOSImmersiveLyricsColumn: View {
@@ -3679,15 +3489,16 @@ struct NowPlayingScrubber: View {
                 Text(Formatters.duration(elapsedDisplay))
                     .lineLimit(1)
                 Spacer()
-                if let onShowQuality {
-                    Button(action: onShowQuality) {
+                if onShowQuality != nil {
+                    // 音质选择走系统原生菜单（液态玻璃胀开），
+                    // 不再弹 sheet；选中后当前歌曲按新档位重新取流。
+                    QualityPreferenceMenu(appliesToCurrentTrack: true) {
                         Label(qualityDisplayName, systemImage: "waveform")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.78))
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                     .accessibilityLabel("选择播放音质，当前为\(qualityDisplayName)")
                 }
                 Spacer()

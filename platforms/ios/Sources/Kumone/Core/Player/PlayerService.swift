@@ -436,7 +436,10 @@ final class PlayerService: ObservableObject {
     }
 
     var currentQuality: AudioQuality {
-        trackQualityOverride ?? SettingsManager.shared.audioQuality
+        // Per-network tiers + 总是最高 resolve in SettingsManager;
+        // the realtime-processing 320k guard below still overrides
+        // this at resolve time.
+        trackQualityOverride ?? SettingsManager.shared.effectiveAudioQuality
     }
 
 #if os(iOS)
