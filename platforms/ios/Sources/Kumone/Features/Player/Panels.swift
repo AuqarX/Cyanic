@@ -114,7 +114,7 @@ struct LyricsPanel: View {
         } label: {
             VStack(alignment: .leading, spacing: 3) {
                 if AppSettings.shared.lyricsRomanizationEnabled,
-                   let romanization = line.romanizationText,
+                   let romanization = line.romanization,
                    !romanization.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(romanization)
                         .font(.system(size: 12))

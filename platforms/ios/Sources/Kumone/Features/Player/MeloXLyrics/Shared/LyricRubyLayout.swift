@@ -304,6 +304,9 @@ private struct RowBuilder {
         }
     }
 
+    // LyricRubyTextBuilder is @MainActor-isolated (it builds SwiftUI
+    // Text); makeRow's only callers run inside the @MainActor planner.
+    @MainActor
     func makeRow() -> LyricRubyRow? {
         guard !placements.isEmpty else { return nil }
 

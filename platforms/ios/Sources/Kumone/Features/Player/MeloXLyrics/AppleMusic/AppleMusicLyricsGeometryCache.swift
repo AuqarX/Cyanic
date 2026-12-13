@@ -31,17 +31,31 @@ final class AppleMusicLyricsGeometryCache {
         let token = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                var resumed = false
-                let resumeOnce: @MainActor () -> Void = { [weak self] in
-                    guard !resumed else { return }
-                    resumed = true
-                    self?.removeFrameWaiter(id: id, token: token)
-                    continuation.resume()
-                }
-                frameWaiters[id, default: [:]][token] = resumeOnce
-                Task { @MainActor in
-                    try? await Task.sleep(for: timeout)
-                    resumeOnce()
+                // The continuation body runs synchronously on the
+                // caller's executor (the main actor here) before the
+                // suspension point; assumeIsolated states that fact
+                // for the compiler. Waiters are removed from the
+                // dictionary before being fired (notifyFrameUpdated /
+                // cancelFrameWaiter), so the continuation can never
+                // resume twice.
+                MainActor.assumeIsolated {
+                    frameWaiters[id, default: [:]][token] = {
+                        continuation.resume()
+                    }
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: timeout)
+                        if let self {
+                            self.cancelFrameWaiter(
+                                id: id,
+                                token: token
+                            )
+                        } else {
+                            // The cache (and its waiter table) is
+                            // gone; nobody else can fire this
+                            // continuation.
+                            continuation.resume()
+                        }
+                    }
                 }
             }
         } onCancel: {
@@ -73,13 +87,6 @@ final class AppleMusicLyricsGeometryCache {
             for waiter in waiters.values {
                 waiter()
             }
-        }
-    }
-
-    private func removeFrameWaiter(id: LyricLine.ID, token: UUID) {
-        frameWaiters[id]?.removeValue(forKey: token)
-        if frameWaiters[id]?.isEmpty == true {
-            frameWaiters.removeValue(forKey: id)
         }
     }
 

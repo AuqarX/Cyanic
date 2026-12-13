@@ -127,6 +127,63 @@ final class PlayerStore {
         service.togglePlayPause()
     }
 
+    // MARK: - System-lyrics preference application
+    //
+    // MeloX's PlayerStore forwards each settings change to its
+    // NowPlaying session / Live Activity / notification updaters.
+    // Echo's equivalents live on PlayerService
+    // (`refreshSystemLyricSurfaces()` re-pushes the Live Activity and
+    // notification surfaces and rebuilds the lock-screen metadata;
+    // both controllers dedupe unchanged publications) and on
+    // NowPlayingManager (lock-screen artwork mode).
+
+    func applySystemNowPlayingLyricsPreference() {
+        #if os(iOS)
+        service.refreshSystemLyricSurfaces()
+        #endif
+    }
+
+    func applyLockScreenArtworkPreference() {
+        #if os(iOS)
+        // Echo drives the full-screen lock-screen artwork from
+        // SettingsManager.lockScreenImmersiveArtwork, whose didSet
+        // rebuilds the artwork via
+        // NowPlayingManager.applyImmersiveSettingNow(). Mirror the
+        // MeloX toggle into it.
+        SettingsManager.shared.lockScreenImmersiveArtwork =
+            AppSettings.shared.lockScreenFullScreenArtworkEnabled
+        #endif
+    }
+
+    func applyLyricsLiveActivityPreference() {
+        #if os(iOS)
+        service.refreshSystemLyricSurfaces()
+        #endif
+    }
+
+    func applyLyricsNotificationPreference() {
+        #if os(iOS)
+        service.refreshSystemLyricSurfaces()
+        #endif
+    }
+
+    func refreshLyricsNotification() {
+        #if os(iOS)
+        service.refreshSystemLyricSurfaces()
+        #endif
+    }
+
+    func presentLyricsNotificationPreview() {
+        #if os(iOS)
+        service.lyricsNotificationController.presentPreview(
+            song: currentSong,
+            lyrics: service.lyricsStore.lyrics,
+            highlightedID: service.highlightedLyricID,
+            settings: AppSettings.shared
+        )
+        #endif
+    }
+
     private var playbackDurationLimit: TimeInterval {
         if duration.isFinite, duration > 0 {
             return duration

@@ -146,7 +146,7 @@ private struct DesktopLyricsBox: View {
                         .frame(maxWidth: 720)
                         .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
                     if AppSettings.shared.lyricsRomanizationEnabled,
-                       let romanization = line.romanizationText,
+                       let romanization = line.romanization,
                        !romanization.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(romanization).font(.system(size: 14)).foregroundStyle(.white.opacity(0.72))
                     }

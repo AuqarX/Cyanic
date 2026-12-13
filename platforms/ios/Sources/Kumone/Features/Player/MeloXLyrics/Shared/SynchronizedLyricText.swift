@@ -105,6 +105,10 @@ struct SynchronizedLyricText: View {
     private let romanizationRows: [LyricRubyRow]
     private let primaryTrailingVisualOverflow: CGFloat
 
+    // Layout resolution is @MainActor-isolated (text measurement and
+    // the layout cache live on the main actor); every construction
+    // site is a SwiftUI view body, so the initializer is too.
+    @MainActor
     init(
         line: LyricLine,
         isPlaybackLine: Bool,

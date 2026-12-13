@@ -19,6 +19,10 @@ struct LyricsLiveActivityPreferences: Equatable {
     let scrollSpeed: Double
     let scrollPause: TimeInterval
 
+    // AppSettings is @MainActor-isolated; every caller (the Live
+    // Activity controller, the settings view) already runs on the main
+    // actor, so the snapshot init is main-actor isolated too.
+    @MainActor
     init(settings: AppSettings) {
         titleFormat = settings.lyricsLiveActivityTitleFormat
         subtitleFormat = settings.lyricsLiveActivitySubtitleFormat

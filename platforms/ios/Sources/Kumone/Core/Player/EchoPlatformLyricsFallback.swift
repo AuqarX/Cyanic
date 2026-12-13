@@ -16,7 +16,7 @@ enum EchoPlatformLyricsFallback {
             if !lines.isEmpty { return lines }
         }
         if !sourceKey.isEmpty,
-           LXSourceStore.shared.selectedSource != nil,
+           await LXSourceStore.shared.selectedSource != nil,
            let lx = try? await LXUserAPIService.shared.resolveLyrics(for: track) {
             let lines = parse(
                 lyric: lx.lyric, tlyric: lx.tlyric, rlyric: lx.rlyric,
@@ -135,11 +135,11 @@ enum EchoPlatformLyricsFallback {
     /// Bilibili videos: the video's own subtitle track becomes the lyric
     /// sheet (Chinese first, then AI, then translated), line-synchronized.
     private static func bilibiliLines(for track: Track) async -> [LyricLine] {
-        let cookie = BilibiliSessionStore.shared.cookie
+        let cookie = await BilibiliSessionStore.shared.cookie
         let bvid = track.sourceMetadata["bvid"] ?? track.sourceMetadata["songmid"] ?? ""
         guard let video = try? await BilibiliAPI.shared.videoDetail(bvid: bvid, cookie: cookie),
               let cid = video.cid else {
-            DiagnosticLogStore.shared.append(
+            await DiagnosticLogStore.shared.append(
                 level: .warning, category: "哔哩哔哩播放",
                 message: "听视频：读取视频详情失败，无法获取字幕", detail: bvid)
             return []
@@ -162,7 +162,7 @@ enum EchoPlatformLyricsFallback {
             return score(lhs) < score(rhs)
         }
         if ranked.isEmpty {
-            DiagnosticLogStore.shared.append(
+            await DiagnosticLogStore.shared.append(
                 level: .info, category: "哔哩哔哩播放",
                 message: "听视频：该视频没有字幕",
                 detail: video.bvid + (cookie == nil ? "（未登录，AI 字幕需要登录账号）" : ""))
