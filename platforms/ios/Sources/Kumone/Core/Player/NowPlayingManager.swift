@@ -47,6 +47,10 @@ final class NowPlayingManager {
     private(set) var external: ExternalHandler?
     private var savedMusicInfo: [String: Any]?
     private var externalCover: String?
+    /// Last elapsed/rate written for the external (video) session,
+    /// so an artwork-only republish can refresh the anchor instead
+    /// of rewinding the video progress to the stale write.
+    private var lastExternalElapsedWrite: (elapsed: Double, rate: Double, at: Date)?
 
     func updateExternal(title: String, artist: String, coverURL: String?, elapsed: Double,
                         duration: Double, rate: Double, handler: ExternalHandler) {
@@ -67,6 +71,7 @@ final class NowPlayingManager {
             videoInfo[MPMediaItemPropertyArtwork] = artwork
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = videoInfo
+        lastExternalElapsedWrite = (elapsed, rate, Date())
         MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
         let center = MPRemoteCommandCenter.shared()
         center.skipForwardCommand.isEnabled = true
@@ -81,6 +86,17 @@ final class NowPlayingManager {
                           self.externalCover == coverURL else { return }
                     var current = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
                     current[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+                    // Refresh the elapsed anchor: the dictionary read
+                    // back still carries the elapsed from the last
+                    // updateExternal write, and republishing it as-is
+                    // would rewind the video progress.
+                    if let last = self.lastExternalElapsedWrite {
+                        let projected = last.elapsed
+                            + Date().timeIntervalSince(last.at) * last.rate
+                        current[MPNowPlayingInfoPropertyElapsedPlaybackTime] = projected
+                        current[MPNowPlayingInfoPropertyPlaybackRate] = last.rate
+                        self.lastExternalElapsedWrite = (projected, last.rate, Date())
+                    }
                     MPNowPlayingInfoCenter.default().nowPlayingInfo = current
                 }
             }
@@ -91,12 +107,13 @@ final class NowPlayingManager {
         guard external != nil else { return }
         external = nil
         externalCover = nil
+        lastExternalElapsedWrite = nil
         let center = MPRemoteCommandCenter.shared()
         center.skipForwardCommand.isEnabled = false
         center.skipBackwardCommand.isEnabled = false
         if let savedMusicInfo { info = savedMusicInfo }
         applyTitleArtist()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        publishNowPlayingInfo()
         MPNowPlayingInfoCenter.default().playbackState = player?.isPlaying == true ? .playing : .paused
         savedMusicInfo = nil
         refreshLikeState()
@@ -190,6 +207,7 @@ final class NowPlayingManager {
         guard external != nil else { return }
         external = nil
         externalCover = nil
+        lastExternalElapsedWrite = nil
         savedMusicInfo = nil
         let center = MPRemoteCommandCenter.shared()
         center.skipForwardCommand.isEnabled = false
@@ -198,9 +216,10 @@ final class NowPlayingManager {
 
     func updateMetadata(for track: Track, duration: TimeInterval) {
         musicTakesOver()
-        // A new track resets elapsed to 0 below; drop the drift-gate
-        // record so the next updateElapsed always writes.
-        lastElapsedWrite = nil
+        // Same-track calls are duration corrections mid-playback:
+        // the publish below must keep the real position, not reset
+        // the anchor to 0. A genuinely new track starts at 0.
+        let sameTrack = currentTrack?.playbackKey == track.playbackKey
         currentTrack = track
         baseAlbumTitle = track.album.name
         baseTitle = track.name
@@ -218,7 +237,7 @@ final class NowPlayingManager {
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         applyTitleArtist()
-        if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
+        publishNowPlayingInfo(elapsedOverride: sameTrack ? nil : 0)
         // Restoring metadata must not pretend that a terminated/paused app is
         // already playing. This keeps Apple's default Play affordance visible
         // and lets the next remote Play command resume the saved track.
@@ -227,7 +246,10 @@ final class NowPlayingManager {
 
         refreshArtworkMode()
         if let player {
-            player.publishWidgetSnapshot(elapsed: 0, duration: duration)
+            // Duration corrections keep the real position in the
+            // widget snapshot too, not just the system anchor.
+            player.publishWidgetSnapshot(elapsed: sameTrack ? player.progress : 0,
+                                         duration: duration)
         } else {
             WidgetPlaybackBridge.publish(
                 title: track.name,
@@ -270,7 +292,7 @@ final class NowPlayingManager {
            !(on && SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay) {
             for key in MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys { info[key] = nil }
         }
-        if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
+        publishNowPlayingInfo()
         artworkTask = Task { [weak self] in
             await self?.applyAnimatedArtwork(image: image, track: track, generation: generation)
         }
@@ -327,7 +349,7 @@ final class NowPlayingManager {
             let shown = SettingsManager.shared.lockScreenImmersiveArtwork ? image : Self.downscaled(image, side: 256)
             let artwork = MPMediaItemArtwork(boundsSize: shown.size) { _ in shown }
             self.info[MPMediaItemPropertyArtwork] = artwork
-            if self.external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info }
+            self.publishNowPlayingInfo()
             await self.applyAnimatedArtwork(image: image, track: track, generation: generation)
         }
     }
@@ -341,7 +363,7 @@ final class NowPlayingManager {
         for key in keys { info[key] = nil }
         let settings = SettingsManager.shared
         guard settings.lockScreenImmersiveArtwork, settings.lockScreenAnimatedArtworkAutoPlay else {
-            if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
+            publishNowPlayingInfo()
             return
         }
         // One resolver for the whole dynamic cover: real provider
@@ -384,7 +406,7 @@ final class NowPlayingManager {
                 "低分辨率：\(settings.lockScreenAnimatedArtworkLowResolution ? "是" : "否")"
             ].joined(separator: "\n")
         )
-        if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
+        publishNowPlayingInfo()
     }
 
     #if os(iOS)
@@ -433,7 +455,7 @@ final class NowPlayingManager {
         guard value != currentLyric else { return }
         currentLyric = value
         applyTitleArtist()
-        if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
+        publishNowPlayingInfo()
     }
     #endif
 
@@ -471,7 +493,7 @@ final class NowPlayingManager {
     func refreshLockScreenMetadata() {
         guard currentTrack != nil else { return }
         applyTitleArtist()
-        if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
+        publishNowPlayingInfo()
     }
 
     /// The Control Center uses Apple's standard title/artist/album fields.
@@ -494,6 +516,32 @@ final class NowPlayingManager {
     /// changes or the real position drifts from the extrapolation
     /// (seek, stall, rate change mid-flight).
     private var lastElapsedWrite: (elapsed: TimeInterval, rate: Double, at: Date)?
+
+    /// Single publish path for the music Now Playing info. The system
+    /// treats the elapsed value in every write as the position *at
+    /// write time* and extrapolates from there, so republishing the
+    /// dictionary with a stale elapsed (the drift gate in
+    /// updateElapsed deliberately leaves old values in `info` while
+    /// the system's extrapolation tracks) rewinds the lock-screen /
+    /// Dynamic Island / Control Center progress to that stale value
+    /// on every republish — observed as the progress restarting at
+    /// every lyric line. Refresh the elapsed/rate anchor from the
+    /// player's real position immediately before every publish so a
+    /// metadata-only update (lyric line, artwork, settings flip)
+    /// never moves the progress anchor.
+    private func publishNowPlayingInfo(elapsedOverride: TimeInterval? = nil) {
+        guard external == nil else { return }
+        if let player, currentTrack != nil {
+            let rate = player.isPlaying ? Double(player.playbackRate) : 0
+            let elapsed = elapsedOverride ?? player.progress
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+            info[MPNowPlayingInfoPropertyPlaybackRate] = rate
+            lastElapsedWrite = (elapsed, rate, Date())
+        } else if let elapsedOverride {
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsedOverride
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
         // The widget snapshot has its own 5 s gate; run it even when

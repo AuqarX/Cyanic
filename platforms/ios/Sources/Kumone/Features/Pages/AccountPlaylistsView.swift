@@ -57,7 +57,11 @@ struct AccountPlaylistsView: View {
                     }
                     ForEach(kugouLists) { list in
                         NavigationLink {
-                            AccountPlaylistTracksView(title: list.name) {
+                            AccountPlaylistTracksView(
+                                title: list.name,
+                                coverURL: list.coverURL?.resizedImageURL(1024),
+                                platformName: "酷狗音乐"
+                            ) {
                                 let rows = try await KugouAPI.shared.cloudPlaylistSongs(
                                     id: list.id, cookie: kugou.cookie ?? "")
                                 return rows.compactMap { Self.kugouTrack($0) }
@@ -80,7 +84,11 @@ struct AccountPlaylistsView: View {
                     }
                     ForEach(qqLists) { list in
                         NavigationLink {
-                            AccountPlaylistTracksView(title: list.name) {
+                            AccountPlaylistTracksView(
+                                title: list.name,
+                                coverURL: list.coverURL?.resizedImageURL(1024),
+                                platformName: "QQ 音乐"
+                            ) {
                                 try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
                             }
                         } label: {
@@ -161,39 +169,206 @@ struct AccountPlaylistsView: View {
     }
 }
 
+/// 官方同步云端歌单详情（QQ 音乐 / 酷狗 / 汽水共用）：
+/// 与六个沉浸详情页同一骨架——封面融合背景、玻璃顶栏、
+/// 居中大封面 Hero、玻璃操作行、.playlist 行列表。
+/// 网易云走 PlaylistDetailView、QQ 分区走 LXPlaylistDetailView，
+/// 本视图覆盖其余账号歌单入口。
 struct AccountPlaylistTracksView: View {
     let title: String
+    var coverURL: URL? = nil
+    var platformName: String? = nil
     let load: () async throws -> [Track]
 
+    @EnvironmentObject private var player: PlayerService
+    @Environment(\.dismiss) private var dismiss
+
     @State private var tracks: [Track] = []
+    @State private var filter = ""
     @State private var isLoading = true
     @State private var errorMessage: String?
+    @State private var searchExpanded = false
+    @State private var immersiveIsLight = false
+    @State private var scrollTopInset: CGFloat = 0
+    @State private var previewImage: PreviewImage?
+    @State private var showBatchDownload = false
+
+    private var filteredTracks: [Track] {
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return tracks }
+        return tracks.filter { track in
+            track.name.localizedCaseInsensitiveContains(query)
+                || track.artistNames.localizedCaseInsensitiveContains(query)
+                || track.album.name.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var heroCoverURL: URL? {
+        coverURL ?? tracks.first?.album.picUrl?.resizedImageURL(1024)
+    }
 
     var body: some View {
-        ScrollView {
-            if isLoading {
-                ProgressView().frame(maxWidth: .infinity, minHeight: 240)
-            } else if let errorMessage, tracks.isEmpty {
-                Text(errorMessage)
-                    .foregroundStyle(.secondary)
-                    .padding(24)
-            } else {
-                TrackListView(tracks: tracks)
-                PlayerClearanceSpacer()
+        GeometryReader { geometry in
+            ZStack(alignment: .top) {
+                ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        DetailCoverHero(
+                            coverURL: heroCoverURL,
+                            pageWidth: geometry.size.width,
+                            title: title,
+                            metadataLine: metadataLine,
+                            onTapCover: heroCoverURL.map { url in
+                                { previewImage = PreviewImage(url: url, title: title) }
+                            }
+                        )
+
+                        DetailActionRow(
+                            isPlayEnabled: !filteredTracks.isEmpty,
+                            isFavorite: false,
+                            favoriteSystemImage: "arrow.down.circle",
+                            favoriteFilledSystemImage: "arrow.down.circle",
+                            favoriteLabel: "批量下载",
+                            onShuffle: { playAll(shuffled: true) },
+                            onPlay: { playAll(shuffled: false) },
+                            onToggleFavorite: { batchDownload() }
+                        )
+
+                        tracksSection
+
+                        PlayerClearanceSpacer()
+                    }
+                    .frame(width: geometry.size.width)
+                    // 补偿滚动区顶部内容 inset，Hero 顶到屏幕最上沿。
+                    .padding(.top, -scrollTopInset)
+                }
+                .detailFullBleedScroll(topInset: $scrollTopInset)
+
+                ArtistTopBar(
+                    searchQuery: $filter,
+                    searchExpanded: $searchExpanded,
+                    pageWidth: geometry.size.width,
+                    showsActions: true,
+                    shareText: platformName.map { "\(title) - \($0)" } ?? title,
+                    menuItems: menuItems,
+                    onBack: { dismiss() },
+                    searchPlaceholder: "在歌单中搜索",
+                    searchAccessibilityLabel: "搜索歌单内歌曲",
+                    shareAccessibilityLabel: "分享歌单",
+                    shareCopiedToast: "歌单信息已复制"
+                )
+                .padding(.top, 6)
+                .detailTopBarAnchored(safeAreaTop: geometry.safeAreaInsets.top)
+                .padding(.horizontal, 16)
+                .frame(width: geometry.size.width)
+                .zIndex(20)
             }
         }
-        .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .artistNavigationChromeHidden()
         .playlistChainEntry()
-        .task {
-            do {
-                tracks = try await load()
-                if tracks.isEmpty { errorMessage = "这个歌单暂时读取不到歌曲" }
-            } catch {
-                errorMessage = "读取失败：\(error.localizedDescription)"
-            }
-            isLoading = false
+        .fullScreenCover(item: $previewImage) { image in
+            ImagePreviewViewer(image: image)
         }
+        .sheet(isPresented: $showBatchDownload) {
+            DownloadOptionsSheet(tracks: filteredTracks)
+        }
+        .task { await reload() }
+    }
+
+    private var metadataLine: String {
+        var parts: [String] = []
+        if let platformName, !platformName.isEmpty {
+            parts.append(platformName)
+        }
+        parts.append("\(tracks.count) 首")
+        return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private var tracksSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DetailTracksHeader(count: filteredTracks.count)
+
+            if isLoading {
+                DetailLoadingState(text: "正在载入歌单")
+            } else if let errorMessage, tracks.isEmpty {
+                ErrorStateView(message: errorMessage) {
+                    Task { await reload() }
+                }
+                .frame(minHeight: 280)
+            } else if filteredTracks.isEmpty {
+                EmptyStateView(
+                    icon: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "music.note.list" : "magnifyingglass",
+                    title: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "歌单暂无歌曲" : "没有找到相关歌曲"
+                )
+                .frame(minHeight: 220)
+            } else {
+                TrackListView(
+                    tracks: filteredTracks,
+                    style: .playlist,
+                    source: .none,
+                    showsSummary: false,
+                    showsBatchDownload: false
+                )
+                .padding(.horizontal, 6)
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func playAll(shuffled: Bool) {
+        guard !filteredTracks.isEmpty else {
+            ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+            return
+        }
+        player.play(tracks: shuffled ? filteredTracks.shuffled() : filteredTracks, source: .none)
+    }
+
+    private func batchDownload() {
+        if filteredTracks.isEmpty {
+            ToastCenter.shared.show(String(localized: "暂无可下载歌曲"))
+        } else {
+            showBatchDownload = true
+        }
+    }
+
+    private var menuItems: [ArtistMenuItem] {
+        [
+            ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
+                playAll(shuffled: false)
+            },
+            ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
+                playAll(shuffled: true)
+            },
+            ArtistMenuItem(
+                id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle",
+                showsDividerBefore: true
+            ) {
+                batchDownload()
+            },
+            ArtistMenuItem(
+                id: "refresh", title: "刷新", systemImage: "arrow.clockwise",
+                showsDividerBefore: true
+            ) {
+                Task { await reload() }
+            }
+        ]
+    }
+
+    @MainActor
+    private func reload() async {
+        isLoading = true
+        do {
+            tracks = try await load()
+            errorMessage = tracks.isEmpty ? "这个歌单暂时读取不到歌曲" : nil
+        } catch {
+            errorMessage = "读取失败：\(error.localizedDescription)"
+        }
+        isLoading = false
     }
 }
 
@@ -344,7 +519,11 @@ struct PlatformAccountPlaylists: View {
 
     private func qishuiCard(_ list: QishuiCatalogService.PlaylistSummary) -> some View {
         NavigationLink {
-            AccountPlaylistTracksView(title: list.name) {
+            AccountPlaylistTracksView(
+                title: list.name,
+                coverURL: list.coverURL?.resizedImageURL(1024),
+                platformName: "汽水音乐"
+            ) {
                 let credential = await MainActor.run { QishuiSessionStore.shared.credential }
                 return try await QishuiCatalogService.playlistDetail(
                     id: list.id, ownerId: list.ownerId, limit: 1000,
@@ -361,7 +540,11 @@ struct PlatformAccountPlaylists: View {
 
     private func kugouCard(_ list: KugouAPI.CloudPlaylist) -> some View {
         NavigationLink {
-            AccountPlaylistTracksView(title: list.name) {
+            AccountPlaylistTracksView(
+                title: list.name,
+                coverURL: list.coverURL?.resizedImageURL(1024),
+                platformName: "酷狗音乐"
+            ) {
                 let rows = try await KugouAPI.shared.cloudPlaylistSongs(
                     id: list.id, cookie: kugou.cookie ?? "")
                 return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
@@ -375,7 +558,11 @@ struct PlatformAccountPlaylists: View {
 
     private func qqCard(_ list: QQMusicAPI.AccountPlaylist) -> some View {
         NavigationLink {
-            AccountPlaylistTracksView(title: list.name) {
+            AccountPlaylistTracksView(
+                title: list.name,
+                coverURL: list.coverURL?.resizedImageURL(1024),
+                platformName: "QQ 音乐"
+            ) {
                 try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
             }
         } label: {

@@ -727,6 +727,9 @@ struct ArtistMenuItem: Identifiable {
     let systemImage: String
     var isEnabled: Bool = true
     var showsDividerBefore: Bool = false
+    /// 删除类动作：原生 Menu 走 destructive 角色（系统红字），
+    /// 回落菜单卡文字变红，与系统删除项一致。
+    var isDestructive: Bool = false
     let action: () -> Void
 }
 
@@ -926,7 +929,7 @@ struct ArtistTopBar: View {
             if item.showsDividerBefore {
                 Divider()
             }
-            Button {
+            Button(role: item.isDestructive ? .destructive : nil) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     item.action()
                 }
@@ -1135,7 +1138,7 @@ struct ArtistTopBar: View {
                             .frame(width: 26)
                         Text(item.title)
                             .font(.system(size: 17))
-                            .foregroundColor(ink)
+                            .foregroundColor(item.isDestructive ? .red : ink)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 22)

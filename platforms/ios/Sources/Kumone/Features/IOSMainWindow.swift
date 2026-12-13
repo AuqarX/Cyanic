@@ -1212,7 +1212,11 @@ public struct IOSMainWindow: View {
     @ViewBuilder
     private func tabStack<Content: View>(
         _ tab: IOSTab,
-        @ViewBuilder _ content: () -> Content
+        // GeometryReader 的闭包是逃逸的，content 被它捕获，
+        // 必须标 @escaping（与 NavigationStack 自己的 root
+        // 参数同理）；不标会报 escaping closure captures
+        // non-escaping parameter（#54 编译错误）。
+        @ViewBuilder _ content: @escaping () -> Content
     ) -> some View {
         // 在导航栈外层量状态栏 inset 并注入栈内：详情页隐藏
         // 导航栏后，栈内安全区顶仍带着导航栏的 44pt（系统

@@ -41,7 +41,11 @@ enum DynamicCoverResolver {
     private static let maxCacheBytes: Int64 = 64 * 1024 * 1024
     /// Synthetic loop identity version: bump when the rendered
     /// framing changes so stale loops get fresh artwork IDs.
-    private static let syntheticRenderVersion = "dyncover-synth-v1"
+    /// Kept at the pre-resolver value: the framing is byte-identical
+    /// to the old implementation (same drawFrame, same zoom), so
+    /// existing cached loops stay valid instead of re-rendering
+    /// every cover once after the upgrade.
+    private static let syntheticRenderVersion = "v4-firstframe"
     /// Zoom factor of synthetic frame 0 relative to aspect-fill. The
     /// renderer derives every frame from this value (frame 0 has
     /// phase 0 and drift 0) and the preview renders it too, so the
@@ -129,12 +133,14 @@ enum DynamicCoverResolver {
             guard !Task.isCancelled,
                   let lease = await cache.leaseExisting(url: variant.fileURL) else { continue }
             let identifier = variant.artworkID
-            let preview = variant.preview
+            // Box the preview: the handlers are @Sendable and
+            // UIImage's Sendable conformance is SDK-dependent.
+            let preview = PreviewBox(image: variant.preview)
             result[variant.infoKey] = MPMediaItemAnimatedArtwork(
                 artworkID: identifier,
                 previewImageRequestHandler: { _ in
                     logger.info("System preview request id=\(identifier, privacy: .public) file=\(lease.url.lastPathComponent, privacy: .public)")
-                    return preview
+                    return preview.image
                 },
                 videoAssetFileURLRequestHandler: { _ in
                     logger.info("System video request id=\(identifier, privacy: .public)")
@@ -569,8 +575,13 @@ enum DynamicCoverResolver {
                 started = true
             }
             guard let rebased = Self.rebased(sample, by: firstPTS) else { continue }
+            // Stall timeout aligned with renderSyntheticVideo: an
+            // encoder that stops accepting data without erroring
+            // must not spin here until the track changes.
+            let waitStarted = Date()
             while !input.isReadyForMoreMediaData {
-                guard !Task.isCancelled, writer.status == .writing else {
+                guard !Task.isCancelled, writer.status == .writing,
+                      Date().timeIntervalSince(waitStarted) < 2 else {
                     reader.cancelReading()
                     writer.cancelWriting()
                     try? fm.removeItem(at: temporary)
@@ -687,6 +698,14 @@ enum DynamicCoverResolver {
         let box = ExportBox(session: session)
         let completed = await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                // Cancellation may land before the export starts:
+                // resume immediately instead of relying on a
+                // completion handler for an export that never
+                // began (which would hang the continuation).
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
                 box.session.exportAsynchronously {
                     continuation.resume(returning: box.session.status == .completed)
                 }
@@ -792,13 +811,15 @@ enum DynamicCoverResolver {
         for (spec, lease) in zip(specs, leases) {
             guard let lease else { continue }
             let identifier = "\(resourceID)-\(spec.name)"
-            let preview = firstFramePreview(cgImage, size: spec.size)
+            // Box the preview: the handlers are @Sendable and
+            // UIImage's Sendable conformance is SDK-dependent.
+            let preview = PreviewBox(image: firstFramePreview(cgImage, size: spec.size))
             result[spec.infoKey] = MPMediaItemAnimatedArtwork(
                 artworkID: identifier,
                 previewImageRequestHandler: { _ in
                     // Both handlers retain the lease as long as the system retains the artwork.
                     logger.info("System preview request id=\(identifier, privacy: .public) file=\(lease.url.lastPathComponent, privacy: .public)")
-                    return preview
+                    return preview.image
                 },
                 videoAssetFileURLRequestHandler: { _ in
                     logger.info("System video request id=\(identifier, privacy: .public)")
@@ -973,11 +994,7 @@ enum DynamicCoverResolver {
             await writer.finishWriting()
             guard writer.status == .completed, !Task.isCancelled else { return nil }
             guard await validSyntheticVideo(at: temporaryURL, size: size), !Task.isCancelled else { return nil }
-            if fm.fileExists(atPath: url.path) {
-                _ = try fm.replaceItemAt(url, withItemAt: temporaryURL)
-            } else {
-                try fm.moveItem(at: temporaryURL, to: url)
-            }
+            try publish(temporary: temporaryURL, to: url)
             completed = true
             return url
         } catch {

@@ -8,6 +8,8 @@ struct LocalPlaylistsView: View {
     @EnvironmentObject private var settings: SettingsManager
     @State private var showImport = false
     @State private var showCreate = false
+    @State private var ballExpanded = false
+    @Namespace private var ballGlassNamespace
     @State private var newName = ""
 
     var body: some View {
@@ -82,6 +84,24 @@ struct LocalPlaylistsView: View {
             }
             .padding(.top, 14)
             PlayerClearanceSpacer()
+            // 悬浮小球占右下 72pt：底部多留一段，最后一行
+            // 能完整滚出小球下方，不被遮挡。
+            Color.clear.frame(height: 72)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            ZStack(alignment: .bottomTrailing) {
+                // 展开态点空白处收起：全屏透明接住层垫在面板下，
+                // 面板外任何点按都先落到这里收起小球。
+                if ballExpanded {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { collapseBall() }
+                        .accessibilityHidden(true)
+                }
+                playlistActionBall
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 16)
+            }
         }
         // 系统原生大标题：顶部左上大字，滚动折叠成导航栏里
         // 居中的小标题（灵动岛下方那一行），滚回顶部恢复。
@@ -132,15 +152,6 @@ struct LocalPlaylistsView: View {
             .echoCircleItem()
 #endif
             ToolbarItem(placement: .topBarTrailing) {
-                EchoPlaylistActions(
-                    onImport: { showImport = true },
-                    onCreate: { showCreate = true }
-                )
-            }
-#if os(iOS)
-            .echoCircleItem()
-#endif
-            ToolbarItem(placement: .topBarTrailing) {
                 EchoAvatarButton()
             }
 #if os(iOS)
@@ -158,6 +169,124 @@ struct LocalPlaylistsView: View {
             }
             Button("取消", role: .cancel) { newName = "" }
         }
+    }
+
+    /// 导入/新建入口：右下悬浮液态玻璃小球（+ 号）。点按后
+    /// 玻璃胀开形变成装着「导入歌单 / 新建本地歌单」两行的
+    /// 玻璃面板（GlassEffectContainer 内同 glassEffectID +
+    /// matchedGeometry 形变，与详情页搜索球胀开同一机制），
+    /// 点空白处或面板空白处缩回小球；选中后走原有
+    /// sheet/alert 流程。位置锚定安全区右下：系统底栏与
+    /// 迷你播放器 accessory 的高度已计入安全区，小球恒在
+    /// 其上方 16pt，底栏收缩/展开、迷你播放器出现/消失时
+    /// 随安全区平滑移动、不重叠；只挂在本页上，push 进
+    /// 详情页后随本页一同被盖住、不出现。
+    @ViewBuilder
+    private var playlistActionBall: some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            GlassEffectContainer(spacing: 12) {
+                if ballExpanded {
+                    ballPanel
+                } else {
+                    ballButton
+                }
+            }
+            .animation(ballSpring, value: ballExpanded)
+        } else {
+            legacyBallMenu
+        }
+    }
+
+    private var ballSpring: Animation {
+        .spring(response: 0.38, dampingFraction: 0.82)
+    }
+
+    private func collapseBall() {
+        withAnimation(ballSpring) { ballExpanded = false }
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private var ballButton: some View {
+        Button {
+            withAnimation(ballSpring) { ballExpanded = true }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 56, height: 56)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Circle())
+        .glassEffectID("playlistActionBall", in: ballGlassNamespace)
+        .glassEffectTransition(.matchedGeometry)
+        .accessibilityLabel("导入或新建歌单")
+        .accessibilityHint("展开导入与新建选项")
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private var ballPanel: some View {
+        VStack(spacing: 0) {
+            ballPanelRow(title: "导入歌单", systemImage: "square.and.arrow.down") {
+                collapseBall()
+                showImport = true
+            }
+            Divider()
+                .padding(.horizontal, 16)
+            ballPanelRow(title: "新建本地歌单", systemImage: "plus") {
+                collapseBall()
+                showCreate = true
+            }
+        }
+        .frame(width: 216)
+        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .glassEffectID("playlistActionBall", in: ballGlassNamespace)
+        .glassEffectTransition(.matchedGeometry)
+        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .onTapGesture { collapseBall() }
+    }
+
+    private func ballPanelRow(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 22)
+                Text(title)
+                    .font(.system(size: 16))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 16)
+            .frame(height: 52)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 旧系统无玻璃形变：回落自绘玻璃小球 + 原生 Menu。
+    private var legacyBallMenu: some View {
+        Menu {
+            Button {
+                showImport = true
+            } label: {
+                Label("导入歌单", systemImage: "square.and.arrow.down")
+            }
+            Button {
+                showCreate = true
+            } label: {
+                Label("新建本地歌单", systemImage: "plus")
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 56, height: 56)
+                .artistGlass(interactive: true, in: Circle())
+                .overlay(Circle().strokeBorder(.primary.opacity(0.16), lineWidth: 0.8))
+                .contentShape(Circle())
+        }
+        .accessibilityLabel("导入或新建歌单")
     }
 
     /// 本机收藏的歌单：来自「收藏到本地」的在线歌单，离线也能直接进入。
@@ -495,6 +624,11 @@ struct LikedSongsView: View {
     @State private var query = ""
     @State private var isLoading = false
     @State private var errorMessage: String?
+    @State private var searchExpanded = false
+    @State private var immersiveIsLight = false
+    @State private var scrollTopInset: CGFloat = 0
+    @State private var previewImage: PreviewImage?
+    @Environment(\.dismiss) private var dismiss
     #if os(iOS)
     @State private var showDownloadOptions = false
     #endif
@@ -525,120 +659,247 @@ struct LikedSongsView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                header
+        GeometryReader { geometry in
+            // 与六个沉浸详情页同一骨架：融合背景真全屏，滚动区
+            // 全出血，顶栏锚定状态栏+6，内容留在安全区内。
+            ZStack(alignment: .top) {
+                immersiveBackground
 
-                if availableSources.count > 1 {
-                    Picker("平台", selection: Binding(get: { current }, set: { source = $0 })) {
-                        ForEach(availableSources) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, Theme.Layout.contentInset)
-                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        hero(pageWidth: geometry.size.width)
 
-                if isLoading && tracks.isEmpty {
-                    VStack(spacing: 14) {
-                        ProgressView().controlSize(.large)
-                        Text("正在读取\(current.rawValue)红心歌曲").font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 260)
-                } else if let errorMessage, tracks.isEmpty {
-                    ErrorStateView(message: errorMessage) { Task { await load(force: true) } }
-                        .frame(minHeight: 280)
-                } else if tracks.isEmpty {
-                    EmptyStateView(
-                        icon: "heart",
-                        title: "还没有红心歌曲",
-                        subtitle: current == .local
-                            ? "在歌曲播放页点红心，歌曲会保存在本机；登录任意平台后显示该平台的喜欢歌单"
-                            : "\(current.rawValue)账号里还没有喜欢的歌曲"
-                    )
-                    .frame(minHeight: 260)
-                    if !account.isLoggedIn && current == .local {
-                        Button("登录网易云") { openLogin() }
-                            .buttonStyle(.bordered)
-                            .frame(maxWidth: .infinity)
-                    }
-                } else if visibleTracks.isEmpty {
-                    EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲", subtitle: "试试搜索歌曲名、歌手或专辑")
-                        .frame(minHeight: 220)
-                } else {
-                    TrackListView(tracks: visibleTracks, source: .none)
-                        .padding(.horizontal, Theme.Layout.contentInset - 10)
-                }
+                        DetailActionRow(
+                            isPlayEnabled: !visibleTracks.isEmpty,
+                            isFavorite: false,
+                            favoriteSystemImage: thirdButtonIcon,
+                            favoriteFilledSystemImage: thirdButtonIcon,
+                            favoriteLabel: thirdButtonLabel,
+                            onShuffle: { playAll(shuffled: true) },
+                            onPlay: { playAll(shuffled: false) },
+                            onToggleFavorite: { thirdButtonAction() }
+                        )
 
-                PlayerClearanceSpacer()
-            }
-            .padding(.top, 14)
-        }
-        .navigationTitle("我喜欢的音乐")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if !visibleTracks.isEmpty {
-                    Button {
-                        player.play(tracks: visibleTracks, source: .none)
-                    } label: {
-                        Label("播放全部", systemImage: "play.fill")
+                        if availableSources.count > 1 {
+                            Picker("平台", selection: Binding(get: { current }, set: { source = $0 })) {
+                                ForEach(availableSources) { Text($0.rawValue).tag($0) }
+                            }
+                            .pickerStyle(.segmented)
+                            .padding(.horizontal, 16)
+                        }
+
+                        tracksSection
+
+                        PlayerClearanceSpacer()
                     }
-                    #if os(iOS)
-                    Button {
-                        showDownloadOptions = true
-                    } label: {
-                        Label("批量下载", systemImage: "arrow.down.circle")
-                    }
-                    #endif
+                    .frame(width: geometry.size.width)
+                    // 补偿滚动区顶部内容 inset，Hero 顶到屏幕最上沿。
+                    .padding(.top, -scrollTopInset)
                 }
-                Button {
-                    Task { await load(force: true) }
-                } label: {
-                    Label("刷新红心歌曲", systemImage: "arrow.clockwise")
-                }
+                .detailFullBleedScroll(topInset: $scrollTopInset)
+                .refreshable { await load(force: true) }
+
+                ArtistTopBar(
+                    searchQuery: $query,
+                    searchExpanded: $searchExpanded,
+                    pageWidth: geometry.size.width,
+                    showsActions: true,
+                    shareText: "我喜欢的音乐 · \(current.rawValue)",
+                    menuItems: menuItems,
+                    onBack: { dismiss() },
+                    searchPlaceholder: "搜索红心歌曲",
+                    searchAccessibilityLabel: "搜索红心歌曲",
+                    shareAccessibilityLabel: "分享我喜欢的音乐",
+                    shareCopiedToast: "歌单信息已复制"
+                )
+                .padding(.top, 6)
+                .detailTopBarAnchored(safeAreaTop: geometry.safeAreaInsets.top)
+                .padding(.horizontal, 16)
+                .frame(width: geometry.size.width)
+                .zIndex(20)
             }
         }
-        // 自绘搜索条替代系统 searchable：与栈内 push 的搜索页共存时
-        // 不会触发两个 UISearchController 争抢内联搜索框的崩溃。
-        .safeAreaInset(edge: .top) {
-            InlineSearchField(text: $query, prompt: "搜索红心歌曲")
-        }
-        .scrollDismissesKeyboard(.interactively)
+        .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
+        .environment(\.detailInk, effectiveIsLight ? .black : .white)
+        .artistNavigationChromeHidden()
         .task(id: "\(current.rawValue)-\(account.likedTrackIDs.count)-\(qqMusic.sessionRevision)-\(kugou.sessionRevision)") {
             await load(force: false)
         }
-        .refreshable { await load(force: true) }
         // 歌单详情链入口（红心歌曲）：进页隐藏底栏 +
         // 迷你播放器，下级页面靠栈深维持，返回列表恢复。
         .playlistChainEntry()
         #if os(iOS)
+        .fullScreenCover(item: $previewImage) { image in
+            ImagePreviewViewer(image: image)
+        }
         .sheet(isPresented: $showDownloadOptions) {
             DownloadOptionsSheet(tracks: visibleTracks)
         }
         #endif
     }
 
-    private var header: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "heart.fill")
-                .font(.system(size: 34, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 84, height: 84)
-                .background(
-                    LinearGradient(colors: [Theme.accent, Theme.accent.opacity(0.58)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-                )
-            VStack(alignment: .leading, spacing: 6) {
-                Text("我喜欢的音乐").font(.title3.weight(.bold))
-                Text(current == .local ? "\(tracks.count) 首 · 仅保存在本机" : "\(tracks.count) 首 · \(current.rawValue)账号同步")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
+    // MARK: - Immersive hero & background
+
+    /// 融合背景与 Hero 共用当前平台第一首歌的封面；
+    /// 切平台时 tracks 变化，背景随之重新取色。
+    private var heroCoverURL: URL? {
+        tracks.first?.album.picUrl?.resizedImageURL(1024)
+    }
+
+    /// 无封面时背景走红心主题渐变（深底），前景恒为白色，
+    /// 不等融合背景的取色回报。
+    private var effectiveIsLight: Bool {
+        heroCoverURL == nil ? false : immersiveIsLight
+    }
+
+    @ViewBuilder
+    private var immersiveBackground: some View {
+        if let heroCoverURL {
+            ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight)
+        } else {
+            LinearGradient(
+                stops: [
+                    .init(color: Theme.accent.opacity(0.88), location: 0),
+                    .init(color: Theme.accent.opacity(0.52), location: 0.45),
+                    .init(color: Color.black.opacity(0.88), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
         }
-        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    @ViewBuilder
+    private func hero(pageWidth: CGFloat) -> some View {
+        ZStack(alignment: .top) {
+            DetailCoverHero(
+                coverURL: heroCoverURL,
+                pageWidth: pageWidth,
+                title: "我喜欢的音乐",
+                metadataLine: current == .local
+                    ? "\(tracks.count) 首 · 仅保存在本机"
+                    : "\(tracks.count) 首 · \(current.rawValue)账号同步",
+                onTapCover: heroCoverURL.map { url in
+                    { previewImage = PreviewImage(url: url, title: "我喜欢的音乐") }
+                }
+            )
+            if heroCoverURL == nil {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 84, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .padding(.top, min(pageWidth, 560) * 0.34)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    // MARK: - Tracks
+
+    @ViewBuilder
+    private var tracksSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DetailTracksHeader(count: visibleTracks.count)
+
+            if isLoading && tracks.isEmpty {
+                DetailLoadingState(text: "正在读取\(current.rawValue)红心歌曲")
+            } else if let errorMessage, tracks.isEmpty {
+                ErrorStateView(message: errorMessage) { Task { await load(force: true) } }
+                    .frame(minHeight: 280)
+            } else if tracks.isEmpty {
+                EmptyStateView(
+                    icon: "heart",
+                    title: "还没有红心歌曲",
+                    subtitle: current == .local
+                        ? "在歌曲播放页点红心，歌曲会保存在本机；登录任意平台后显示该平台的喜欢歌单"
+                        : "\(current.rawValue)账号里还没有喜欢的歌曲"
+                )
+                .frame(minHeight: 260)
+                if !account.isLoggedIn && current == .local {
+                    Button("登录网易云") { openLogin() }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+                }
+            } else if visibleTracks.isEmpty {
+                EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲", subtitle: "试试搜索歌曲名、歌手或专辑")
+                    .frame(minHeight: 220)
+            } else {
+                TrackListView(
+                    tracks: visibleTracks,
+                    style: .playlist,
+                    source: .none,
+                    showsSummary: false,
+                    showsBatchDownload: false
+                )
+                .padding(.horizontal, 6)
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func playAll(shuffled: Bool) {
+        guard !visibleTracks.isEmpty else {
+            ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+            return
+        }
+        player.play(tracks: shuffled ? visibleTracks.shuffled() : visibleTracks, source: .none)
+    }
+
+    /// 操作行第三钮：iOS 批量下载、macOS 刷新（下载面板仅 iOS）。
+    private var thirdButtonIcon: String {
+        #if os(iOS)
+        return "arrow.down.circle"
+        #else
+        return "arrow.clockwise"
+        #endif
+    }
+
+    private var thirdButtonLabel: String {
+        #if os(iOS)
+        return "批量下载"
+        #else
+        return "刷新"
+        #endif
+    }
+
+    private func thirdButtonAction() {
+        #if os(iOS)
+        if visibleTracks.isEmpty {
+            ToastCenter.shared.show(String(localized: "暂无可下载歌曲"))
+        } else {
+            showDownloadOptions = true
+        }
+        #else
+        Task { await load(force: true) }
+        #endif
+    }
+
+    private var menuItems: [ArtistMenuItem] {
+        var items: [ArtistMenuItem] = [
+            ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
+                playAll(shuffled: false)
+            },
+            ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
+                playAll(shuffled: true)
+            }
+        ]
+        #if os(iOS)
+        items.append(ArtistMenuItem(
+            id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle",
+            showsDividerBefore: true
+        ) {
+            thirdButtonAction()
+        })
+        #endif
+        items.append(ArtistMenuItem(
+            id: "refresh", title: "刷新", systemImage: "arrow.clockwise",
+            showsDividerBefore: true
+        ) {
+            Task { await load(force: true) }
+        })
+        return items
     }
 
     @MainActor
@@ -837,145 +1098,298 @@ struct LocalPlaylistDetailView: View {
 
     @StateObject private var store = LocalPlaylistStore.shared
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.dismiss) private var dismiss
     @State private var showRename = false
     @State private var renameText = ""
     @State private var showAddTracks = false
     @State private var playlistQuery = ""
     @State private var isSelectingTracks = false
     @State private var selectedTrackKeys = Set<String>()
+    @State private var searchExpanded = false
+    @State private var immersiveIsLight = false
+    @State private var scrollTopInset: CGFloat = 0
+    @State private var previewImage: PreviewImage?
     #if os(iOS)
     @State private var showSelectedDownload = false
+    @State private var showBatchDownload = false
     #endif
 
+    private var playlist: LocalPlaylist? {
+        store.playlist(id: playlistID)
+    }
+
     var body: some View {
-        ScrollView {
-            if let playlist = store.playlist(id: playlistID) {
-                VStack(alignment: .leading, spacing: 18) {
-                    header(playlist)
+        GeometryReader { geometry in
+            // 与六个沉浸详情页同一骨架：封面融合背景真全屏，
+            // 滚动区全出血，顶栏锚定状态栏+6。官方同步镜像
+            // 到本地的云端歌单（各平台）与自建本地歌单共用本页。
+            ZStack(alignment: .top) {
+                ArtistFusedBackground(imageURL: backgroundCoverURL, isLight: $immersiveIsLight)
 
-                    HStack(spacing: 10) {
-                        Button {
-                            player.play(tracks: playlist.tracks, source: .none)
-                        } label: {
-                            Label("播放全部", systemImage: "play.fill")
-                                .frame(maxWidth: .infinity, minHeight: 44)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        if let playlist {
+                            content(playlist, pageWidth: geometry.size.width)
+                        } else {
+                            ErrorStateView(message: "歌单不存在") {}
+                                .frame(minHeight: 360)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(playlist.tracks.isEmpty)
+                        PlayerClearanceSpacer()
+                    }
+                    .frame(width: geometry.size.width)
+                    // 补偿滚动区顶部内容 inset，Hero 顶到屏幕最上沿。
+                    .padding(.top, -scrollTopInset)
+                }
+                .detailFullBleedScroll(topInset: $scrollTopInset)
 
-                        ShareLink(item: store.exportText(playlist)) {
-                            Image(systemName: "square.and.arrow.up")
-                                .frame(width: 44, height: 44)
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel("导出歌单")
-                    }
-                    .padding(.horizontal, Theme.Layout.contentInset)
-
-                    if playlist.tracks.isEmpty {
-                        EmptyStateView(icon: "music.note.list", title: "歌单暂无歌曲")
-                            .frame(minHeight: 260)
-                    } else {
-                        TrackListView(
-                            tracks: filteredTracks(playlist.tracks),
-                            source: .none,
-                            onRemoved: { track in
-                                store.remove(track, from: playlistID)
-                                selectedTrackKeys.remove(track.playbackKey)
-                            },
-                            selectedTrackKeys: isSelectingTracks ? $selectedTrackKeys : nil
-                        )
-                        .padding(.horizontal, Theme.Layout.contentInset - 10)
-                    }
-                }
-                .padding(.vertical, Theme.Layout.contentInset)
-            } else {
-                ErrorStateView(message: "歌单不存在") {}
-                    .frame(minHeight: 360)
-            }
-            PlayerClearanceSpacer()
-        }
-        .navigationTitle(store.playlist(id: playlistID)?.name ?? "歌单")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    isSelectingTracks.toggle()
-                    if !isSelectingTracks { selectedTrackKeys.removeAll() }
-                } label: {
-                    Label(isSelectingTracks ? "完成选择" : "选择歌曲",
-                          systemImage: isSelectingTracks ? "checkmark" : "checklist")
-                }
-                if isSelectingTracks, let playlist = store.playlist(id: playlistID), !selectedTrackKeys.isEmpty {
-                    Button {
-                        showAddTracks = true
-                    } label: {
-                        Label("加入歌单", systemImage: "text.badge.plus")
-                    }
-                    #if os(iOS)
-                    Button {
-                        showSelectedDownload = true
-                    } label: {
-                        Label("下载所选", systemImage: "arrow.down.circle")
-                    }
-                    #endif
-                    Button(role: .destructive) {
-                        store.remove(selectedTracks(from: playlist), from: playlistID)
-                        selectedTrackKeys.removeAll()
-                        isSelectingTracks = false
-                    } label: {
-                        Label("删除所选", systemImage: "trash")
-                    }
-                }
-                if !isSelectingTracks, !(store.playlist(id: playlistID)?.tracks.isEmpty ?? true) {
-                    Button {
-                        showAddTracks = true
-                    } label: {
-                        Label("添加到歌单", systemImage: "text.badge.plus")
-                    }
-                }
-                Button {
-                    renameText = store.playlist(id: playlistID)?.name ?? ""
-                    showRename = true
-                } label: {
-                    Label("重命名", systemImage: "pencil")
-                }
-                Button(role: .destructive) {
-                    store.delete(id: playlistID)
-                } label: {
-                    Label("删除歌单", systemImage: "trash")
-                }
+                ArtistTopBar(
+                    searchQuery: $playlistQuery,
+                    searchExpanded: $searchExpanded,
+                    pageWidth: geometry.size.width,
+                    showsActions: playlist != nil,
+                    shareText: playlist.map { store.exportText($0) } ?? "",
+                    menuItems: menuItems,
+                    onBack: { dismiss() },
+                    searchPlaceholder: "搜索此歌单",
+                    searchAccessibilityLabel: "搜索此歌单",
+                    shareAccessibilityLabel: "导出歌单",
+                    shareCopiedToast: "歌单信息已复制"
+                )
+                .padding(.top, 6)
+                .detailTopBarAnchored(safeAreaTop: geometry.safeAreaInsets.top)
+                .padding(.horizontal, 16)
+                .frame(width: geometry.size.width)
+                .zIndex(20)
             }
         }
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .artistNavigationChromeHidden()
         .alert("重命名歌单", isPresented: $showRename) {
             TextField("歌单名称", text: $renameText)
             Button("保存") { store.rename(id: playlistID, name: renameText) }
             Button("取消", role: .cancel) {}
         }
         .sheet(isPresented: $showAddTracks) {
-            if let playlist = store.playlist(id: playlistID) {
+            if let playlist {
                 let tracks = selectedTracks(from: playlist)
                 AddToPlaylistSheet(tracks: tracks.isEmpty ? playlist.tracks : tracks)
             }
         }
         #if os(iOS)
+        .fullScreenCover(item: $previewImage) { image in
+            ImagePreviewViewer(image: image)
+        }
         .sheet(isPresented: $showSelectedDownload) {
-            if let playlist = store.playlist(id: playlistID) {
+            if let playlist {
                 DownloadOptionsSheet(tracks: selectedTracks(from: playlist))
             }
         }
-        #endif
-        // 自绘搜索条替代系统 searchable（理由同红心歌曲页）。
-        .safeAreaInset(edge: .top) {
-            InlineSearchField(text: $playlistQuery, prompt: "搜索此歌单")
+        .sheet(isPresented: $showBatchDownload) {
+            if let playlist {
+                DownloadOptionsSheet(tracks: playlist.tracks)
+            }
         }
-        .scrollDismissesKeyboard(.interactively)
+        #endif
         // 歌单详情链入口（本地歌单）：进页隐藏底栏 +
         // 迷你播放器，下级页面靠栈深维持，返回列表恢复。
         .playlistChainEntry()
     }
+
+    // MARK: - Content
+
+    @ViewBuilder
+    private func content(_ playlist: LocalPlaylist, pageWidth: CGFloat) -> some View {
+        DetailCoverHero(
+            coverURL: heroCoverURL(playlist),
+            pageWidth: pageWidth,
+            title: playlist.name,
+            metadataLine: metadataLine(playlist),
+            onTapCover: heroCoverURL(playlist).map { url in
+                { previewImage = PreviewImage(url: url, title: playlist.name) }
+            }
+        )
+
+        DetailActionRow(
+            isPlayEnabled: !playlist.tracks.isEmpty,
+            isFavorite: false,
+            favoriteSystemImage: "square.and.arrow.up",
+            favoriteFilledSystemImage: "square.and.arrow.up",
+            favoriteLabel: "导出歌单",
+            shareText: store.exportText(playlist),
+            shareLabel: "导出歌单",
+            onShuffle: { player.play(tracks: playlist.tracks.shuffled(), source: .none) },
+            onPlay: { player.play(tracks: playlist.tracks, source: .none) },
+            onToggleFavorite: {}
+        )
+
+        tracksSection(playlist)
+    }
+
+    @ViewBuilder
+    private func tracksSection(_ playlist: LocalPlaylist) -> some View {
+        let filtered = filteredTracks(playlist.tracks)
+        VStack(alignment: .leading, spacing: 8) {
+            if isSelectingTracks {
+                selectionHeader
+            } else {
+                DetailTracksHeader(count: filtered.count)
+            }
+
+            if playlist.tracks.isEmpty {
+                EmptyStateView(icon: "music.note.list", title: "歌单暂无歌曲")
+                    .frame(minHeight: 260)
+            } else if filtered.isEmpty {
+                EmptyStateView(icon: "magnifyingglass", title: "没有找到相关歌曲")
+                    .frame(minHeight: 220)
+            } else {
+                TrackListView(
+                    tracks: filtered,
+                    style: .playlist,
+                    source: .none,
+                    onRemoved: { track in
+                        store.remove(track, from: playlistID)
+                        selectedTrackKeys.remove(track.playbackKey)
+                    },
+                    selectedTrackKeys: isSelectingTracks ? $selectedTrackKeys : nil,
+                    showsSummary: false,
+                    showsBatchDownload: false
+                )
+                .padding(.horizontal, 6)
+            }
+        }
+    }
+
+    /// 多选态标题行：已选计数 + 完成（批量动作在顶栏 … 菜单里）。
+    private var selectionHeader: some View {
+        HStack(spacing: 8) {
+            Text("选择歌曲")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(.primary)
+            Text("已选 \(selectedTrackKeys.count)")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("完成") {
+                isSelectingTracks = false
+                selectedTrackKeys.removeAll()
+            }
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(Theme.accent)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    // MARK: - Cover & metadata
+
+    private var backgroundCoverURL: URL? {
+        playlist.flatMap { heroCoverURL($0) }
+    }
+
+    private func heroCoverURL(_ playlist: LocalPlaylist) -> URL? {
+        playlist.coverURL?.resizedImageURL(1024)
+            ?? playlist.tracks.first?.album.picUrl?.resizedImageURL(1024)
+    }
+
+    private func metadataLine(_ playlist: LocalPlaylist) -> String {
+        var parts: [String] = []
+        if let sourceName = playlist.sourceName, !sourceName.isEmpty {
+            parts.append("来源：\(sourceName)")
+        }
+        parts.append("\(playlist.tracks.count) 首")
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - … menu
+
+    private var menuItems: [ArtistMenuItem] {
+        guard let playlist else { return [] }
+        if isSelectingTracks {
+            var items: [ArtistMenuItem] = [
+                ArtistMenuItem(id: "doneSelecting", title: "完成选择", systemImage: "checkmark") {
+                    isSelectingTracks = false
+                    selectedTrackKeys.removeAll()
+                }
+            ]
+            if !selectedTrackKeys.isEmpty {
+                items.append(ArtistMenuItem(
+                    id: "addSelected", title: "加入歌单", systemImage: "text.badge.plus",
+                    showsDividerBefore: true
+                ) {
+                    showAddTracks = true
+                })
+                #if os(iOS)
+                items.append(ArtistMenuItem(
+                    id: "downloadSelected", title: "下载所选", systemImage: "arrow.down.circle"
+                ) {
+                    showSelectedDownload = true
+                })
+                #endif
+                items.append(ArtistMenuItem(
+                    id: "deleteSelected", title: "删除所选", systemImage: "trash",
+                    isDestructive: true
+                ) {
+                    store.remove(selectedTracks(from: playlist), from: playlistID)
+                    selectedTrackKeys.removeAll()
+                    isSelectingTracks = false
+                })
+            }
+            return items
+        }
+
+        var items: [ArtistMenuItem] = [
+            ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
+                if playlist.tracks.isEmpty {
+                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                } else {
+                    player.play(tracks: playlist.tracks, source: .none)
+                }
+            },
+            ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
+                if playlist.tracks.isEmpty {
+                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                } else {
+                    player.play(tracks: playlist.tracks.shuffled(), source: .none)
+                }
+            },
+            ArtistMenuItem(
+                id: "select", title: "多选歌曲", systemImage: "checklist",
+                showsDividerBefore: true
+            ) {
+                isSelectingTracks = true
+            }
+        ]
+        if !playlist.tracks.isEmpty {
+            items.append(ArtistMenuItem(
+                id: "addToPlaylist", title: "添加到歌单", systemImage: "text.badge.plus"
+            ) {
+                showAddTracks = true
+            })
+            #if os(iOS)
+            items.append(ArtistMenuItem(
+                id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle"
+            ) {
+                showBatchDownload = true
+            })
+            #endif
+        }
+        items.append(ArtistMenuItem(
+            id: "rename", title: "重命名", systemImage: "pencil",
+            showsDividerBefore: true
+        ) {
+            renameText = playlist.name
+            showRename = true
+        })
+        items.append(ArtistMenuItem(
+            id: "deletePlaylist", title: "删除歌单", systemImage: "trash",
+            isDestructive: true
+        ) {
+            store.delete(id: playlistID)
+        })
+        return items
+    }
+
+    // MARK: - Filtering & selection (unchanged logic)
 
     private func filteredTracks(_ tracks: [Track]) -> [Track] {
         let query = playlistQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -989,37 +1403,5 @@ struct LocalPlaylistDetailView: View {
 
     private func selectedTracks(from playlist: LocalPlaylist) -> [Track] {
         playlist.tracks.filter { selectedTrackKeys.contains($0.playbackKey) }
-    }
-
-    private func header(_ playlist: LocalPlaylist) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(384))
-                .frame(width: 126, height: 126)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay {
-                    if playlist.coverURL == nil {
-                        Image(systemName: "music.note.list")
-                            .font(.system(size: 36, weight: .light))
-                            .foregroundStyle(Theme.accent)
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 7) {
-                Text(playlist.name)
-                    .font(.title3.weight(.bold))
-                    .lineLimit(3)
-                if let sourceName = playlist.sourceName, !sourceName.isEmpty {
-                    Text("来源：\(sourceName)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                Text("\(playlist.tracks.count) 首")
-                    .font(.subheadline)
-                    .foregroundStyle(.tertiary)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
     }
 }

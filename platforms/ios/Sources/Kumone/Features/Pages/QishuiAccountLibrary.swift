@@ -52,7 +52,7 @@ struct QishuiAccountLibrary: View {
                                     cover: recentTracks.first?.album.picUrl,
                                     systemImage: "clock.fill",
                                     tint: .orange) {
-                            AccountPlaylistTracksView(title: "最近播放") {
+                            AccountPlaylistTracksView(title: "最近播放", platformName: "汽水音乐") {
                                 () async throws -> [Track] in recentTracks
                             }
                         }

@@ -154,7 +154,12 @@ struct TrackRow: View, Equatable {
                     .foregroundStyle(.tertiary)
             }
 
-            if style == .artist || style == .playlist {
+            if style == .artist {
+                artistMenuButton
+            } else if style == .playlist {
+                // 详情页行保留红心/本地收藏指示与时长（与 .full 行一致），
+                // … 菜单紧随其后，功能与信息都不丢。
+                likeAndDuration
                 artistMenuButton
             } else {
                 likeAndDuration

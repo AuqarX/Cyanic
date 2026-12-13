@@ -218,7 +218,11 @@ struct PlatformPlaylistSection: View {
                     coverURL: list.coverURL,
                     trackCount: list.count
                 ) {
-                    AnyView(AccountPlaylistTracksView(title: list.name) {
+                    AnyView(AccountPlaylistTracksView(
+                        title: list.name,
+                        coverURL: list.coverURL?.resizedImageURL(1024),
+                        platformName: "酷狗音乐"
+                    ) {
                         let rows = try await KugouAPI.shared.cloudPlaylistSongs(
                             id: list.id, cookie: cookie)
                         return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
@@ -235,7 +239,11 @@ struct PlatformPlaylistSection: View {
                     coverURL: list.coverURL,
                     trackCount: list.trackCount
                 ) {
-                    AnyView(AccountPlaylistTracksView(title: list.name) {
+                    AnyView(AccountPlaylistTracksView(
+                        title: list.name,
+                        coverURL: list.coverURL?.resizedImageURL(1024),
+                        platformName: "汽水音乐"
+                    ) {
                         let credential = await MainActor.run { QishuiSessionStore.shared.credential }
                         return try await QishuiCatalogService.playlistDetail(
                             id: list.id, ownerId: list.ownerId, limit: 1000,

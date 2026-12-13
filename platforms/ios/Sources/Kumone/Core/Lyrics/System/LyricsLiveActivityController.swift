@@ -18,16 +18,26 @@ struct LyricsLiveActivitySnapshot: Equatable {
     let presentation: LyricsLiveActivityPresentation
     let isPlaying: Bool
     let playbackPosition: TimeInterval
+    /// When `playbackPosition` was sampled. A snapshot can be
+    /// republished later (artwork arrival re-synchronizes the
+    /// latest snapshot); the content state must advance the
+    /// position by the elapsed wall time or the widget's progress
+    /// interval jumps backwards by the snapshot's age.
+    let capturedAt: Date
     let duration: TimeInterval
     let staleDate: Date?
 
     func contentState(
         artworkData: Data?
     ) -> LyricsLiveActivityAttributes.ContentState {
+        let now = Date.now
+        let effectivePosition = isPlaying
+            ? playbackPosition + max(0, now.timeIntervalSince(capturedAt))
+            : playbackPosition
         let safeDuration = max(duration, 0)
         let safePosition = safeDuration > 0
-            ? min(max(playbackPosition, 0), safeDuration)
-            : max(playbackPosition, 0)
+            ? min(max(effectivePosition, 0), safeDuration)
+            : max(effectivePosition, 0)
         let safeCompactText = limited(compactText)
         let safeCompactScrollDistance = min(
             max(compactScrollDistance, 0),
@@ -56,7 +66,7 @@ struct LyricsLiveActivitySnapshot: Equatable {
             isPlaying: isPlaying,
             playbackPosition: safePosition,
             duration: safeDuration,
-            updatedAt: .now
+            updatedAt: now
         )
     }
 
@@ -246,6 +256,7 @@ final class LyricsLiveActivityController {
             presentation: preferences.presentation,
             isPlaying: isPlaying,
             playbackPosition: progress,
+            capturedAt: .now,
             duration: duration,
             staleDate: nil
         )

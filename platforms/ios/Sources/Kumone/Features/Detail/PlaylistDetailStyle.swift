@@ -202,6 +202,10 @@ struct DetailActionRow: View {
     var favoriteSystemImage: String = "star"
     var favoriteFilledSystemImage: String = "star.fill"
     var favoriteLabel: String = "收藏"
+    /// 非空时第三钮换成分享（导出歌单等场景）：同一玻璃圆钮
+    /// 形态，点开系统分享面板，收藏钮不出现。
+    var shareText: String? = nil
+    var shareLabel: String = "分享"
     let onShuffle: () -> Void
     let onPlay: () -> Void
     let onToggleFavorite: () -> Void
@@ -254,15 +258,28 @@ struct DetailActionRow: View {
             .opacity(isPlayEnabled ? 1 : 0.45)
             .accessibilityLabel("播放全部")
 
-            Button(action: onToggleFavorite) {
-                Image(systemName: isFavorite ? favoriteFilledSystemImage : favoriteSystemImage)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(ink)
-                    .frame(width: 48, height: 48)
+            if let shareText {
+                ShareLink(item: shareText) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(ink)
+                        .frame(width: 48, height: 48)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: Circle())
+                .accessibilityLabel(shareLabel)
+            } else {
+                Button(action: onToggleFavorite) {
+                    Image(systemName: isFavorite ? favoriteFilledSystemImage : favoriteSystemImage)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(ink)
+                        .frame(width: 48, height: 48)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel(isFavorite ? "取消\(favoriteLabel)" : favoriteLabel)
             }
-            .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            .accessibilityLabel(isFavorite ? "取消\(favoriteLabel)" : favoriteLabel)
         }
     }
 
@@ -301,17 +318,31 @@ struct DetailActionRow: View {
             .opacity(isPlayEnabled ? 1 : 0.45)
             .accessibilityLabel("播放全部")
 
-            Button(action: onToggleFavorite) {
-                Image(systemName: isFavorite ? favoriteFilledSystemImage : favoriteSystemImage)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundColor(ink)
-                    .frame(width: 48, height: 48)
-                    .artistGlass(interactive: true, in: Circle())
-                    .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
-                    .contentShape(Circle())
+            if let shareText {
+                ShareLink(item: shareText) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(ink)
+                        .frame(width: 48, height: 48)
+                        .artistGlass(interactive: true, in: Circle())
+                        .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(shareLabel)
+            } else {
+                Button(action: onToggleFavorite) {
+                    Image(systemName: isFavorite ? favoriteFilledSystemImage : favoriteSystemImage)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(ink)
+                        .frame(width: 48, height: 48)
+                        .artistGlass(interactive: true, in: Circle())
+                        .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.pressable)
+                .accessibilityLabel(isFavorite ? "取消\(favoriteLabel)" : favoriteLabel)
             }
-            .buttonStyle(.pressable)
-            .accessibilityLabel(isFavorite ? "取消\(favoriteLabel)" : favoriteLabel)
         }
     }
 }
