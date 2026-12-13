@@ -362,6 +362,17 @@ struct SongCommentsSheet: View {
     }
 }
 
+/// Comment value carried over from the retired LX comments client; kept
+/// because DisplayComment still maps from it.
+struct LXComment: Identifiable, Hashable {
+    let id: String
+    let content: String
+    let author: String?
+    let avatarURL: String?
+    let likedCount: Int
+    let date: Date?
+}
+
 private struct DisplayComment: Identifiable, Hashable {
     let id: String
     let content: String

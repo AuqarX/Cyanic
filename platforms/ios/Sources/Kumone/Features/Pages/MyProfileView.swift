@@ -1,6 +1,7 @@
 #if os(iOS)
 import PhotosUI
 import SwiftUI
+import UIKit
 
 /// Beans-style 闂傚倸鍊烽懗鍫曞磻閵娾晛纾块柤纰卞墮閸ㄦ繄鈧箍鍎遍ˇ顖炲垂閸屾稓绡€濠电姴鍊绘晶娑㈡煕鎼达紕效闁哄本鐩鏉懳熼崫鍕庛劑姊?surface.  It is intentionally a real navigation hub,
 /// not a decorative replacement for Settings: every card opens the existing
@@ -1238,6 +1239,72 @@ private struct MoumusicProfileEditorView: View {
                 backgroundURL = profile.backgroundURL ?? ""
             }
         }
+    }
+}
+
+/// Light/dark toggle. The change is revealed with a circle that grows from
+/// the button over a snapshot of the previous appearance.
+struct ThemeRevealButton: View {
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var center: CGPoint = .zero
+
+    var body: some View {
+        Button {
+            toggle()
+        } label: {
+            Image(systemName: colorScheme == .dark ? "sun.max.fill" : "moon.stars.fill")
+        }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { center = CGPoint(x: proxy.frame(in: .global).midX, y: proxy.frame(in: .global).midY) }
+                    .onChange(of: proxy.frame(in: .global)) { frame in
+                        center = CGPoint(x: frame.midX, y: frame.midY)
+                    }
+            }
+        }
+        .accessibilityLabel(colorScheme == .dark ? "切换到浅色" : "切换到深色")
+    }
+
+    private func toggle() {
+        let next: AppAppearance = colorScheme == .dark ? .light : .dark
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow),
+            let snapshot = window.snapshotView(afterScreenUpdates: false) else {
+            settings.appearance = next
+            return
+        }
+        window.addSubview(snapshot)
+        settings.appearance = next
+
+        let bounds = window.bounds
+        let corners = [CGPoint(x: 0, y: 0), CGPoint(x: bounds.width, y: 0),
+                       CGPoint(x: 0, y: bounds.height), CGPoint(x: bounds.width, y: bounds.height)]
+        let radius = corners.map { hypot($0.x - center.x, $0.y - center.y) }.max() ?? bounds.height
+
+        // The snapshot keeps the old look; a hole that grows from the button
+        // uncovers the new appearance underneath.
+        let mask = CAShapeLayer()
+        mask.fillRule = .evenOdd
+        let start = UIBezierPath(rect: bounds)
+        start.append(UIBezierPath(arcCenter: center, radius: 1, startAngle: 0, endAngle: .pi * 2, clockwise: true))
+        let end = UIBezierPath(rect: bounds)
+        end.append(UIBezierPath(arcCenter: center, radius: radius, startAngle: 0, endAngle: .pi * 2, clockwise: true))
+        mask.path = end.cgPath
+        snapshot.layer.mask = mask
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { snapshot.removeFromSuperview() }
+        let animation = CABasicAnimation(keyPath: "path")
+        animation.fromValue = start.cgPath
+        animation.toValue = end.cgPath
+        animation.duration = 0.55
+        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        mask.add(animation, forKey: "reveal")
+        CATransaction.commit()
     }
 }
 #endif
