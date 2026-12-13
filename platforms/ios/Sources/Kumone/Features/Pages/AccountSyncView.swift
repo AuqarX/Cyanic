@@ -373,6 +373,9 @@ struct AccountSyncView: View {
     /// 「平台账号」分区的单平台行：已登录显示账号头像与昵称，
     /// 行尾 ••• 菜单内有重新登录与退出登录（退出走二次确认）；
     /// 未登录显示平台图标与登录方式，点按打开登录。
+    /// 函数体先建行内容再按登录态二选一返回，必须带
+    /// @ViewBuilder，否则不透明返回类型无从推断（#63 编译失败）。
+    @ViewBuilder
     private func platformAccountRow(
         platformName: String,
         nickname: String?,
