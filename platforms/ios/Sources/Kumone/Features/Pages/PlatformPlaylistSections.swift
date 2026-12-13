@@ -18,6 +18,8 @@ struct PlatformPlaylistSection: View {
 
     @State private var items: [ProfilePlaylistItem] = []
     @State private var isLoading = true
+    @State private var loadFailed = false
+    @State private var reloadNonce = 0
     @State private var collapsed = false
     @State private var showAll = false
     @State private var showCreate = false
@@ -46,13 +48,23 @@ struct PlatformPlaylistSection: View {
     /// 只有网易云有现成的新建歌单接口，其余平台不显示「+」。
     private var supportsCreate: Bool { platform == .wy }
 
+    /// Reload trigger. The section's own login flag is part of the
+    /// key: a store flipping `isLoggedIn` after its async profile
+    /// refresh must restart the load even when it does not bump its
+    /// session revision (Kugou's success path did not), otherwise the
+    /// pre-login load (guarded out, `isLoading` already false) is the
+    /// last one that ever runs.
     private var loadKey: String {
-        "\(platform.rawValue)-\(account.isLoggedIn)-\(kugou.sessionRevision)-\(qqMusic.sessionRevision)-\(qishui.sessionRevision)"
+        "\(platform.rawValue)-\(isLoggedIn)-\(account.isLoggedIn)-\(kugou.sessionRevision)-\(qqMusic.sessionRevision)-\(qishui.sessionRevision)-\(reloadNonce)"
     }
 
     var body: some View {
         Group {
-            if isLoggedIn, isLoading || !items.isEmpty {
+            // A logged-in platform always gets its section. Load
+            // failures and empty libraries render as in-section
+            // states, never as a missing section: disappearance is
+            // reserved for logged-out platforms.
+            if isLoggedIn {
                 VStack(alignment: .leading, spacing: 12) {
                     header
                     if !collapsed {
@@ -64,6 +76,25 @@ struct PlatformPlaylistSection: View {
                                     .foregroundStyle(.secondary)
                             }
                             .frame(height: 44)
+                        } else if loadFailed, items.isEmpty {
+                            Button { reloadNonce &+= 1 } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption.weight(.semibold))
+                                    Text("歌单读取失败，点击重试")
+                                        .font(.caption)
+                                }
+                                .foregroundStyle(.secondary)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .frame(height: 44)
+                            .accessibilityLabel("\(title)歌单读取失败，点击重试")
+                        } else if items.isEmpty {
+                            Text("暂无歌单")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(height: 44)
                         } else {
                             cardRow
                         }
@@ -90,6 +121,12 @@ struct PlatformPlaylistSection: View {
 
     // MARK: - Header
 
+    private var headerCountText: String {
+        if isLoading, items.isEmpty { return "读取中" }
+        if loadFailed, items.isEmpty { return "读取失败" }
+        return "\(items.count) 个歌单"
+    }
+
     private var header: some View {
         HStack(spacing: 10) {
             Button { showAll = true } label: {
@@ -103,7 +140,7 @@ struct PlatformPlaylistSection: View {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(Theme.accent)
-                    Text(isLoading && items.isEmpty ? "读取中" : "\(items.count) 个歌单")
+                    Text(headerCountText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -177,84 +214,115 @@ struct PlatformPlaylistSection: View {
     private func load() async {
         guard isLoggedIn else {
             items = []
+            loadFailed = false
             isLoading = false
             return
         }
         isLoading = true
         defer { isLoading = false }
-        switch platform {
-        case .wy:
-            await account.refreshLibrary()
-            items = account.userPlaylists.map { playlist in
-                ProfilePlaylistItem(
-                    id: "wy-\(playlist.id)",
-                    name: playlist.name,
-                    coverURL: playlist.coverURL,
-                    trackCount: playlist.trackCount
-                ) {
-                    AnyView(PlaylistDetailView(playlistID: playlist.id))
-                }
-            }
-        case .tx:
-            guard let cookie = qqMusic.cookie else { items = []; return }
-            let lists = (try? await QQMusicAPI.shared.userPlaylists(cookie: cookie)) ?? []
-            items = Self.unique(lists, by: \.id).map { list in
-                ProfilePlaylistItem(
-                    id: "tx-\(list.id)",
-                    name: list.name,
-                    coverURL: list.coverURL,
-                    trackCount: list.count
-                ) {
-                    AnyView(LXPlaylistDetailView(source: .tx, playlistID: list.id))
-                }
-            }
-        case .kg:
-            guard let cookie = await kugou.cookieWithDevice() else { items = []; return }
-            let lists = (try? await KugouAPI.shared.userPlaylists(cookie: cookie)) ?? []
-            items = Self.unique(lists, by: \.id).map { list in
-                ProfilePlaylistItem(
-                    id: "kg-\(list.id)",
-                    name: list.name,
-                    coverURL: list.coverURL,
-                    trackCount: list.count
-                ) {
-                    AnyView(AccountPlaylistTracksView(
-                        title: list.name,
-                        coverURL: list.coverURL?.resizedImageURL(1024),
-                        platformName: "酷狗音乐"
+        // Failures are recorded, not swallowed into an empty list:
+        // the section stays visible with a retry row instead of
+        // vanishing as if the platform were logged out.
+        do {
+            switch platform {
+            case .wy:
+                await account.refreshLibrary()
+                items = account.userPlaylists.map { playlist in
+                    ProfilePlaylistItem(
+                        id: "wy-\(playlist.id)",
+                        name: playlist.name,
+                        coverURL: playlist.coverURL,
+                        trackCount: playlist.trackCount
                     ) {
-                        let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                            id: list.id, cookie: cookie)
-                        return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                    })
+                        AnyView(PlaylistDetailView(playlistID: playlist.id))
+                    }
                 }
-            }
-        case .sd:
-            guard let credential = qishui.credential else { items = []; return }
-            let lists = (try? await QishuiCatalogService.myPlaylists(credential: credential)) ?? []
-            items = Self.unique(lists, by: \.id).map { list in
-                ProfilePlaylistItem(
-                    id: "sd-\(list.id)",
-                    name: list.name,
-                    coverURL: list.coverURL,
-                    trackCount: list.trackCount
-                ) {
-                    AnyView(AccountPlaylistTracksView(
-                        title: list.name,
-                        coverURL: list.coverURL?.resizedImageURL(1024),
-                        platformName: "汽水音乐"
+            case .tx:
+                guard let cookie = qqMusic.cookie else {
+                    throw SectionLoadError.missingCredential
+                }
+                let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
+                items = Self.unique(lists, by: \.id).map { list in
+                    ProfilePlaylistItem(
+                        id: "tx-\(list.id)",
+                        name: list.name,
+                        coverURL: list.coverURL,
+                        trackCount: list.count
                     ) {
-                        let credential = await MainActor.run { QishuiSessionStore.shared.credential }
-                        return try await QishuiCatalogService.playlistDetail(
-                            id: list.id, ownerId: list.ownerId, limit: 1000,
-                            credential: credential
-                        ).tracks
-                    })
+                        AnyView(LXPlaylistDetailView(source: .tx, playlistID: list.id))
+                    }
                 }
+            case .kg:
+                guard let cookie = await kugou.cookieWithDevice() else {
+                    throw SectionLoadError.missingCredential
+                }
+                let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
+                items = Self.unique(lists, by: \.id).map { list in
+                    ProfilePlaylistItem(
+                        id: "kg-\(list.id)",
+                        name: list.name,
+                        coverURL: list.coverURL,
+                        trackCount: list.count
+                    ) {
+                        AnyView(AccountPlaylistTracksView(
+                            title: list.name,
+                            coverURL: list.coverURL?.resizedImageURL(1024),
+                            platformName: "酷狗音乐"
+                        ) {
+                            let rows = try await KugouAPI.shared.cloudPlaylistSongs(
+                                id: list.id, cookie: cookie)
+                            return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                        })
+                    }
+                }
+            case .sd:
+                guard let credential = qishui.credential else {
+                    throw SectionLoadError.missingCredential
+                }
+                let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
+                items = Self.unique(lists, by: \.id).map { list in
+                    ProfilePlaylistItem(
+                        id: "sd-\(list.id)",
+                        name: list.name,
+                        coverURL: list.coverURL,
+                        trackCount: list.trackCount
+                    ) {
+                        AnyView(AccountPlaylistTracksView(
+                            title: list.name,
+                            coverURL: list.coverURL?.resizedImageURL(1024),
+                            platformName: "汽水音乐"
+                        ) {
+                            let credential = await MainActor.run { QishuiSessionStore.shared.credential }
+                            return try await QishuiCatalogService.playlistDetail(
+                                id: list.id, ownerId: list.ownerId, limit: 1000,
+                                credential: credential
+                            ).tracks
+                        })
+                    }
+                }
+            default:
+                items = []
             }
-        default:
+            loadFailed = false
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "我的页分区",
+                message: "\(title)分区已加载",
+                detail: "歌单数：\(items.count)")
+        } catch {
+            if Task.isCancelled { return }
             items = []
+            loadFailed = true
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "我的页分区",
+                message: "\(title)分区读取失败",
+                detail: error.localizedDescription)
         }
+    }
+
+    private enum SectionLoadError: LocalizedError {
+        case missingCredential
+
+        var errorDescription: String? { "登录凭证缺失" }
     }
 
     private func createPlaylist() {

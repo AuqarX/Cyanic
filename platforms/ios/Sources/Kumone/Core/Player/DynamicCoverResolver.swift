@@ -191,7 +191,8 @@ enum DynamicCoverResolver {
             return []
         }
         guard !sources.isEmpty, !Task.isCancelled else { return [] }
-        return await prepareVariants(sources: sources, fallbackPreview: fallbackPreview,
+        return await prepareVariants(sources: sources, trackName: track.name,
+                                     fallbackPreview: fallbackPreview,
                                      lowResolution: lowResolution)
     }
 
@@ -203,6 +204,7 @@ enum DynamicCoverResolver {
         let negativeKey = "dynamicCover.negative.netease.\(songID)"
         if isNegativeCached(negativeKey) {
             logger.info("NetEase dynamic cover negative-cached song=\(songID)")
+            logDiag("网易云真动态封面负缓存命中", detail: "歌曲：\(track.name)（id \(songID)）\n此前已确认无真动态封面（7 天内不重复查询），锁屏用合成动态封面")
             return []
         }
         let url: URL?
@@ -237,20 +239,29 @@ enum DynamicCoverResolver {
                                   lowResolution: Bool) async -> [VariantSource] {
         let songMid = track.sourceMetadata["songmid"]?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !songMid.isEmpty else { return [] }
+        guard !songMid.isEmpty else {
+            logDiag("QQ 真动态封面无法查询", detail: "歌曲：\(track.name)\n曲目缺少 QQ songmid，锁屏用合成动态封面", warning: true)
+            return []
+        }
         let albumMid = track.sourceMetadata["albumMid"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let knownAlbumMid = (albumMid?.isEmpty == false) ? albumMid : nil
 
-        let songNegativeKey = "dynamicCover.negative.qq.song.\(songMid)"
+        // v2 keys: the v1 QQ lookup read a response shape the endpoint
+        // does not send and failed to unwrap GetMvUrls address arrays,
+        // so v1 negative caches and materialize cooldowns recorded
+        // false "no cover" verdicts; fresh keys re-resolve every QQ
+        // track once under the fixed chain.
+        let songNegativeKey = "dynamicCover.negative.qq.song.v2.\(songMid)"
         if isNegativeCached(songNegativeKey) {
             logger.info("QQ dynamic cover negative-cached song=\(songMid, privacy: .public)")
+            logDiag("QQ 真动态封面负缓存命中", detail: "歌曲：\(track.name)\n此前已确认无真动态封面（7 天内不重复查询），锁屏用合成动态封面")
             return []
         }
         // The album negative cache only skips the album request; a song
         // can still carry its own cover even when its album has none.
         let includeAlbum = knownAlbumMid.map {
-            !isNegativeCached("dynamicCover.negative.qq.album.\($0)")
+            !isNegativeCached("dynamicCover.negative.qq.album.v2.\($0)")
         } ?? true
 
         let vids: LXCatalogService.QQDynamicCoverVIDs
@@ -260,7 +271,7 @@ enum DynamicCoverResolver {
                 includeAlbum: includeAlbum)
         } catch {
             logger.info("QQ dynamic cover lookup failed song=\(songMid, privacy: .public) error=\(String(describing: error), privacy: .public)")
-            logDiag("真动态封面查询失败（QQ）", detail: "歌曲：\(track.name)\n\(error.localizedDescription)", warning: true)
+            logDiag("真动态封面查询失败（QQ）", detail: "歌曲：\(track.name)\n\(error.localizedDescription)\n未记负缓存，下次播放重试", warning: true)
             return []
         }
 
@@ -272,21 +283,22 @@ enum DynamicCoverResolver {
         guard portraitVID != nil || squareVID != nil else {
             setNegativeCache(songNegativeKey)
             if let effectiveAlbumMid {
-                setNegativeCache("dynamicCover.negative.qq.album.\(effectiveAlbumMid)")
+                setNegativeCache("dynamicCover.negative.qq.album.v2.\(effectiveAlbumMid)")
             }
-            logDiag("QQ 无真动态封面", detail: "歌曲：\(track.name)\n已记 7 天负缓存，锁屏改用合成动态封面")
+            logDiag("QQ 无真动态封面", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条、专辑级\(vids.albumChecked ? "已查" : "未查（负缓存跳过）")，均无动态封面视频\n已记 7 天负缓存，锁屏改用合成动态封面")
             return []
         }
         clearNegativeCache(songNegativeKey)
         if let effectiveAlbumMid {
-            clearNegativeCache("dynamicCover.negative.qq.album.\(effectiveAlbumMid)")
+            clearNegativeCache("dynamicCover.negative.qq.album.v2.\(effectiveAlbumMid)")
         }
+        logDiag("QQ 真动态封面已定位", detail: "歌曲：\(track.name)\n竖版视频：\(portraitVID != nil ? "有" : "无")，方版视频：\(squareVID != nil ? "有" : "无")（歌曲级 vs \(vids.songVSCount) 条，专辑级\(vids.albumChecked ? "已查" : "未查")）")
         let owner = sanitized(effectiveAlbumMid ?? songMid)
         return specs.compactMap { spec in
             guard let vid = spec.name == "3x4" ? portraitVID : squareVID else { return nil }
             return VariantSource(
                 spec: spec,
-                cacheKey: "qq-dynamic-v1-\(owner)-\(sanitized(vid))-\(spec.name)-\(lowResolution ? "lo" : "hi")",
+                cacheKey: "qq-dynamic-v2-\(owner)-\(sanitized(vid))-\(spec.name)-\(lowResolution ? "lo" : "hi")",
                 maxBytes: qqMaxBytes,
                 remote: .qqVID(vid))
         }
@@ -295,6 +307,7 @@ enum DynamicCoverResolver {
     // MARK: - Variant preparation
 
     private static func prepareVariants(sources: [VariantSource],
+                                        trackName: String,
                                         fallbackPreview: UIImage,
                                         lowResolution: Bool) async -> [PreparedVariant] {
         let fm = FileManager.default
@@ -311,6 +324,7 @@ enum DynamicCoverResolver {
             // failing path on every launch and track change.
             if isFailureCooledDown(source.cacheKey) {
                 logger.info("Real cover materialize failure cooled down, skipping id=\(source.cacheKey, privacy: .public)")
+                logDiag("真动态封面处理冷却中", detail: "歌曲：\(trackName)（\(source.spec.name)）\n此前视频处理失败，1 小时内不重试，锁屏用合成动态封面", warning: true)
                 continue
             }
             let fileURL = directory.appendingPathComponent("\(source.cacheKey).mp4")
@@ -319,7 +333,10 @@ enum DynamicCoverResolver {
                 logger.info("Real cover cache hit id=\(source.cacheKey, privacy: .public)")
             } else {
                 try? fm.removeItem(at: fileURL)
-                guard let remote = await remoteURL(for: source) else { continue }
+                guard let remote = await remoteURL(for: source) else {
+                    logDiag("真动态封面视频地址解析失败", detail: "歌曲：\(trackName)（\(source.spec.name)）\n平台未返回可用视频地址，锁屏用合成动态封面，下次播放重试", warning: true)
+                    continue
+                }
                 let local: URL
                 if let existing = downloads[remote] {
                     local = existing
@@ -327,6 +344,7 @@ enum DynamicCoverResolver {
                     downloads[remote] = downloaded
                     local = downloaded
                 } else {
+                    logDiag("真动态封面视频下载失败", detail: "歌曲：\(trackName)（\(source.spec.name)）\n下载未完成或超过大小上限，锁屏用合成动态封面，下次播放重试", warning: true)
                     continue
                 }
                 guard await materialize(localSource: local, to: fileURL, spec: source.spec,
@@ -339,6 +357,7 @@ enum DynamicCoverResolver {
                     // here and keep retrying as before.
                     setFailureCooldown(source.cacheKey)
                     logger.info("Real cover materialize failed, cooling down id=\(source.cacheKey, privacy: .public)")
+                    logDiag("真动态封面视频处理失败", detail: "歌曲：\(trackName)（\(source.spec.name)）\n视频已下载但校验/转码未通过，已冷却 1 小时，锁屏用合成动态封面", warning: true)
                     continue
                 }
                 clearFailureCooldown(source.cacheKey)

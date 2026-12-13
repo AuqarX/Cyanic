@@ -125,6 +125,10 @@ final class KugouSessionStore: ObservableObject {
         isVIP = profile.isVIP
         applyCounts(profile)
         isLoggedIn = true
+        // Parity with the failure branch (and QQ's store): consumers
+        // key reloads off sessionRevision, so a login flip that does
+        // not bump it leaves them stuck on their pre-login state.
+        sessionRevision &+= 1
         if let refreshedCookie = profile.refreshedCookie {
             try? ProviderSessionSupport.writeCookie(refreshedCookie, service: keychainService)
             self.storedCookie = refreshedCookie
