@@ -305,24 +305,28 @@ actor QQMusicAPI {
     /// uin. Same homepage endpoint the profile read uses; c6 host first
     /// (the QQMusicApi reference route), then the profile host. The euin
     /// value itself is never logged, only whether it was obtained.
-    private func encryptedUIN(cookie: String, uin: String) async throws -> String {
+    private func encryptedUIN(cookie: String, uin: String, gtk: Int) async throws -> String {
         if let cached = encryptedUINCache[uin], !cached.isEmpty { return cached }
         let fields = Self.cookieFields(cookie)
+        var cookieEUIN: String? = nil
         for key in ["euin", "encrypt_uin", "encrypted_uin", "enc_uin"] {
-            if let value = fields[key], !value.isEmpty {
-                encryptedUINCache[uin] = value
-                Self.collectionLog("收藏加密标识", detail: "source=cookie len=\(value.count)")
-                return value
-            }
+            if let value = fields[key], !value.isEmpty { cookieEUIN = value; break }
         }
+        // The homepage creator.encrypt_uin is authoritative for the signed-in
+        // account. A cookie euin can be a guest/device identifier instead, and
+        // keying the collection modules on it read back near-empty data
+        // (真机 #69: source=cookie, 专辑 total=0、歌单 total=1 rows=0), so the
+        // cookie value is only a fallback when the homepage route fails.
         var lastCode = -1
+        var homepageEUIN: String? = nil
         for host in ["c6.y.qq.com", "c.y.qq.com"] {
             var components = URLComponents(string: "https://\(host)/rsc/fcgi-bin/fcg_get_profile_homepage.fcg")!
             components.queryItems = [
                 URLQueryItem(name: "cid", value: "205360838"),
                 URLQueryItem(name: "userid", value: uin),
                 URLQueryItem(name: "reqfrom", value: "1"),
-                URLQueryItem(name: "g_tk", value: "5381"),
+                URLQueryItem(name: "g_tk", value: String(gtk)),
+                URLQueryItem(name: "g_tk_new_20200303", value: String(gtk)),
                 URLQueryItem(name: "loginUin", value: uin),
                 URLQueryItem(name: "hostUin", value: "0"),
                 URLQueryItem(name: "format", value: "json"),
@@ -349,14 +353,25 @@ actor QQMusicAPI {
                 let creator = dataObject["creator"] as? [String: Any] ?? [:]
                 let euin = Self.text(in: creator, keys: ["encrypt_uin", "encrypted_uin", "encryptUin", "enc_uin"])
                     ?? Self.text(in: dataObject, keys: ["encrypt_uin", "encrypted_uin", "encryptUin", "enc_uin"])
-                Self.collectionLog("收藏加密标识", detail: "host=\(host) code=\(code) euin=\(euin.map { "有(len=\($0.count))" } ?? "无") creatorKeys=\(creator.keys.sorted().joined(separator: ","))")
+                Self.collectionLog("收藏加密标识", detail: "host=\(host) code=\(code) euin=\(euin.map { "有(len=\($0.count))" } ?? "无") creatorKeys=\(creator.keys.sorted().joined(separator: ",")) dataKeys=\(dataObject.keys.sorted().joined(separator: ","))")
                 if let euin, !euin.isEmpty {
-                    encryptedUINCache[uin] = euin
-                    return euin
+                    homepageEUIN = euin
+                    break
                 }
             } catch {
                 Self.collectionLog("收藏加密标识请求失败", detail: "host=\(host) \(error.localizedDescription)", failed: true)
             }
+        }
+        if let homepageEUIN {
+            let equal = cookieEUIN.map { $0 == homepageEUIN }
+            Self.collectionLog("收藏加密标识", detail: "source=homepage homepageLen=\(homepageEUIN.count) cookieLen=\(cookieEUIN?.count ?? 0) equal=\(equal.map { $0 ? "1" : "0" } ?? "-")")
+            encryptedUINCache[uin] = homepageEUIN
+            return homepageEUIN
+        }
+        if let cookieEUIN {
+            Self.collectionLog("收藏加密标识", detail: "source=cookie(主页接口未取得 code=\(lastCode)) len=\(cookieEUIN.count)", failed: true)
+            encryptedUINCache[uin] = cookieEUIN
+            return cookieEUIN
         }
         throw APIError.serverMessage("QQ 收藏读取失败：未能取得账号加密标识（主页接口 code \(lastCode)）")
     }
@@ -366,9 +381,23 @@ actor QQMusicAPI {
     /// module code throws with the code in the message.
     private func musicuCollection(module: String, method: String, param: [String: Any],
                                   cookie: String, auth: (uin: String, gtk: Int, hasCredential: Bool),
-                                  section: String) async throws -> [String: Any] {
+                                  section: String, webComm: Bool = false) async throws -> [String: Any] {
+        // Login-required modules (RelationList, PlaylistFavWrite) reject a
+        // bare comm with code 1000 even when the Cookie header is valid: the
+        // reference clients put the credential into comm as authst plus
+        // tmeLoginType (真机 #69: GetFollowSingerList code=1000 while the
+        // optional-credential FavRead modules answered code=0).
+        let fields = Self.cookieFields(cookie)
+        let credential = Self.musicCredential(in: fields)
+        var comm: [String: Any] = ["g_tk": auth.gtk, "uin": auth.uin, "format": "json",
+                                   "ct": webComm ? 24 : 20, "cv": webComm ? 0 : 4747474]
+        if !credential.isEmpty {
+            comm["authst"] = credential
+            comm["tmeLoginType"] = fields["tmeLoginType"].flatMap(Int.init)
+                ?? ((credential.hasPrefix("W_X") || fields["wxuin"] != nil) ? 1 : 2)
+        }
         let payload: [String: Any] = [
-            "comm": ["g_tk": auth.gtk, "uin": auth.uin, "format": "json", "ct": 20, "cv": 4747474],
+            "comm": comm,
             "req_0": ["module": module, "method": method, "param": param]
         ]
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
@@ -392,7 +421,7 @@ actor QQMusicAPI {
         let payloadData = (req["data"] as? [String: Any]) ?? req
         if code != 0 {
             let message = Self.text(in: req, keys: ["msg", "message"]) ?? Self.text(in: payloadData, keys: ["msg", "message"]) ?? ""
-            Self.collectionLog("QQ \(section)(musicu) 读取失败", detail: "interface=\(module)/\(method) code=\(code) msg=\(message) dataKeys=\(payloadData.keys.sorted().joined(separator: ","))", failed: true)
+            Self.collectionLog("QQ \(section)(musicu) 读取失败", detail: "interface=\(module)/\(method) code=\(code) msg=\(message) paramKeys=\(param.keys.sorted().joined(separator: ",")) comm=\(webComm ? "web" : "app") dataKeys=\(payloadData.keys.sorted().joined(separator: ","))", failed: true)
             if code == 1000 { throw APIError.unavailable }
             throw APIError.serverMessage("QQ \(section)读取失败（musicu code \(code)\(message.isEmpty ? "" : "：\(message)")）")
         }
@@ -411,6 +440,17 @@ actor QQMusicAPI {
         return []
     }
 
+    private static func collectionArrayCount(in data: [String: Any], keys: [String]) -> Int {
+        for key in keys {
+            if let rows = data[key] as? [Any] { return rows.count }
+        }
+        return 0
+    }
+
+    private static func firstRowKeys(_ rows: [[String: Any]]) -> String {
+        rows.first.map { $0.keys.sorted().joined(separator: ",") } ?? "-"
+    }
+
     private static func collectionHasMore(in data: [String: Any]) -> Bool? {
         if let value = integer(in: data, keys: ["hasmore", "has_more", "hasMore", "more"]) {
             return value != 0
@@ -426,11 +466,15 @@ actor QQMusicAPI {
     }
 
     private static func parseSingerRows(_ rows: [[String: Any]], into singers: inout [FollowedSinger], seen: inout Set<String>) {
-        for row in rows {
-            guard let mid = text(in: row, keys: ["mid", "singermid", "singer_mid", "singerMid", "Fsinger_mid", "id"]),
+        let midKeys = ["mid", "singermid", "singer_mid", "singerMid", "Fsinger_mid", "singer_id", "id"]
+        let nameKeys = ["name", "singername", "singer_name", "singerName", "nick", "nickname", "Fsinger_name"]
+        let avatarKeys = ["avatar_url", "avatar", "singerpic", "pic", "headurl", "singer_pic", "Fsinger_pic", "imgurl", "singerPic"]
+        for rawRow in rows {
+            let row = (rawRow["singer"] as? [String: Any]) ?? (rawRow["user"] as? [String: Any]) ?? rawRow
+            guard let mid = text(in: row, keys: midKeys) ?? text(in: rawRow, keys: midKeys),
                   !mid.isEmpty, mid != "0", seen.insert(mid).inserted else { continue }
-            let name = text(in: row, keys: ["name", "singername", "singer_name", "nick", "nickname", "Fsinger_name"]) ?? "QQ 歌手"
-            let avatar = text(in: row, keys: ["avatar_url", "avatar", "singerpic", "pic", "headurl", "singer_pic", "Fsinger_pic", "imgurl"])
+            let name = text(in: row, keys: nameKeys) ?? text(in: rawRow, keys: nameKeys) ?? "QQ 歌手"
+            let avatar = text(in: row, keys: avatarKeys) ?? text(in: rawRow, keys: avatarKeys)
                 ?? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(mid).jpg"
             singers.append(FollowedSinger(mid: mid, name: name,
                                           avatarURL: avatar.replacingOccurrences(of: "http://", with: "https://")))
@@ -438,23 +482,29 @@ actor QQMusicAPI {
     }
 
     private static func parseAlbumRows(_ rows: [[String: Any]], into albums: inout [CollectedAlbum], seen: inout Set<String>) {
-        for row in rows {
-            guard let mid = text(in: row, keys: ["mid", "albummid", "album_mid", "albumMid", "id"]),
+        let midKeys = ["mid", "albummid", "album_mid", "albumMid", "album_id", "albumId", "id"]
+        let nameKeys = ["name", "albumname", "album_name", "albumName", "title"]
+        let coverKeys = ["picurl", "picUrl", "pic", "cover", "album_pic", "albumPic", "cover_url", "imgurl"]
+        let pmidKeys = ["pmid", "pic_mid", "picmid", "cover_mid", "album_pmid"]
+        for rawRow in rows {
+            let row = (rawRow["album"] as? [String: Any]) ?? rawRow
+            guard let mid = text(in: row, keys: midKeys) ?? text(in: rawRow, keys: midKeys),
                   !mid.isEmpty, mid != "0", seen.insert(mid).inserted else { continue }
-            let name = text(in: row, keys: ["name", "albumname", "album_name", "title"]) ?? "QQ 专辑"
+            let name = text(in: row, keys: nameKeys) ?? text(in: rawRow, keys: nameKeys) ?? "QQ 专辑"
             var artist = ""
-            if let singers = row["singers"] as? [[String: Any]] {
-                artist = singers.compactMap { text(in: $0, keys: ["name", "singername", "singer_name"]) }
+            if let singers = row["singers"] as? [[String: Any]] ?? rawRow["singers"] as? [[String: Any]] {
+                artist = singers.compactMap { text(in: $0, keys: ["name", "singername", "singer_name", "singerName"]) }
                     .joined(separator: " / ")
             }
-            if artist.isEmpty, let singer = row["singer"] as? [String: Any] {
-                artist = text(in: singer, keys: ["name", "singername", "singer_name"]) ?? ""
+            if artist.isEmpty, let singer = row["singer"] as? [String: Any] ?? rawRow["singer"] as? [String: Any] {
+                artist = text(in: singer, keys: ["name", "singername", "singer_name", "singerName"]) ?? ""
             }
             if artist.isEmpty {
-                artist = text(in: row, keys: ["singername", "singer_name", "artist", "author"]) ?? ""
+                artist = text(in: row, keys: ["singername", "singer_name", "singerName", "artist", "author"])
+                    ?? text(in: rawRow, keys: ["singername", "singer_name", "singerName", "artist", "author"]) ?? ""
             }
-            let cover = text(in: row, keys: ["picurl", "picUrl", "pic", "cover", "album_pic", "cover_url"])
-                ?? text(in: row, keys: ["pmid", "pic_mid", "picmid", "cover_mid"]).map { "https://y.gtimg.cn/music/photo_new/T002R500x500M000\($0).jpg" }
+            let cover = text(in: row, keys: coverKeys) ?? text(in: rawRow, keys: coverKeys)
+                ?? (text(in: row, keys: pmidKeys) ?? text(in: rawRow, keys: pmidKeys)).map { "https://y.gtimg.cn/music/photo_new/T002R500x500M000\($0).jpg" }
                 ?? "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(mid).jpg"
             albums.append(CollectedAlbum(mid: mid, name: name, artistName: artist,
                                          coverURL: cover.replacingOccurrences(of: "http://", with: "https://")))
@@ -462,14 +512,19 @@ actor QQMusicAPI {
     }
 
     private static func parsePlaylistRows(_ rows: [[String: Any]], into playlists: inout [AccountPlaylist], seen: inout Set<String>) {
-        for row in rows {
-            guard let id = text(in: row, keys: ["id", "tid", "dissid", "diss_id", "disstid"]),
+        let idKeys = ["id", "tid", "dissid", "diss_id", "disstid", "playlistId", "playlist_id"]
+        let nameKeys = ["title", "name", "dissname", "diss_name", "dissName", "dirName"]
+        let coverKeys = ["picurl", "picUrl", "pic", "diss_cover", "cover", "cover_url", "imgurl", "logo"]
+        let countKeys = ["songnum", "song_num", "song_cnt", "songNum", "song_count", "count", "total", "num"]
+        for rawRow in rows {
+            let row = (rawRow["playlist"] as? [String: Any]) ?? (rawRow["diss"] as? [String: Any]) ?? (rawRow["cd"] as? [String: Any]) ?? rawRow
+            guard let id = text(in: row, keys: idKeys) ?? text(in: rawRow, keys: idKeys),
                   !id.isEmpty, id != "0", seen.insert(id).inserted else { continue }
-            let name = text(in: row, keys: ["title", "name", "dissname", "diss_name", "dirName"]) ?? "QQ 歌单"
-            let cover = text(in: row, keys: ["picurl", "picUrl", "pic", "diss_cover", "cover", "cover_url"])
+            let name = text(in: row, keys: nameKeys) ?? text(in: rawRow, keys: nameKeys) ?? "QQ 歌单"
+            let cover = text(in: row, keys: coverKeys) ?? text(in: rawRow, keys: coverKeys)
             playlists.append(AccountPlaylist(
                 id: id, name: name,
-                count: integer(in: row, keys: ["songnum", "song_num", "song_cnt", "songNum", "count", "total"]) ?? 0,
+                count: integer(in: row, keys: countKeys) ?? integer(in: rawRow, keys: countKeys) ?? 0,
                 coverURL: cover?.replacingOccurrences(of: "http://", with: "https://")))
         }
     }
@@ -495,8 +550,13 @@ actor QQMusicAPI {
         let auth = try collectionAuth(cookie: cookie)
         Self.collectionLog("QQ 关注歌手读取开始", detail: "route=musicu music.concern.RelationList/GetFollowSingerList")
         do {
-            let euin = try await encryptedUIN(cookie: cookie, uin: auth.uin)
-            return try await musicuFollowedSingers(euin: euin, cookie: cookie, auth: auth)
+            let euin = try await encryptedUIN(cookie: cookie, uin: auth.uin, gtk: auth.gtk)
+            do {
+                return try await musicuFollowedSingers(euin: euin, cookie: cookie, auth: auth, webComm: false)
+            } catch {
+                Self.collectionLog("QQ 关注歌手 musicu(app comm) 失败，换 web comm 重试", detail: error.localizedDescription, failed: true)
+                return try await musicuFollowedSingers(euin: euin, cookie: cookie, auth: auth, webComm: true)
+            }
         } catch {
             let primary = error
             Self.collectionLog("QQ 关注歌手 musicu 路线失败，转旧接口", detail: primary.localizedDescription, failed: true)
@@ -509,7 +569,8 @@ actor QQMusicAPI {
     }
 
     private func musicuFollowedSingers(euin: String, cookie: String,
-                                       auth: (uin: String, gtk: Int, hasCredential: Bool)) async throws -> [FollowedSinger] {
+                                       auth: (uin: String, gtk: Int, hasCredential: Bool),
+                                       webComm: Bool) async throws -> [FollowedSinger] {
         var singers: [FollowedSinger] = []
         var seen: Set<String> = []
         let pageSize = 50
@@ -517,12 +578,12 @@ actor QQMusicAPI {
             let data = try await musicuCollection(
                 module: "music.concern.RelationList", method: "GetFollowSingerList",
                 param: ["HostUin": euin, "From": page * pageSize, "Size": pageSize],
-                cookie: cookie, auth: auth, section: "关注歌手")
-            let rows = Self.collectionRows(in: data, keys: ["users", "list", "v_users", "userlist", "singers", "v_singer", "follow_list"])
+                cookie: cookie, auth: auth, section: "关注歌手", webComm: webComm)
+            let rows = Self.collectionRows(in: data, keys: ["users", "list", "v_users", "v_list", "userlist", "singers", "v_singer", "follow_list", "singer_list", "v_singer_list"])
             Self.parseSingerRows(rows, into: &singers, seen: &seen)
             let total = Self.collectionTotal(in: data, keys: ["totalnum"])
             let hasMore = Self.collectionHasMore(in: data)
-            Self.collectionLog("QQ 关注歌手(musicu)", detail: "interface=music.concern.RelationList/GetFollowSingerList code=0 page=\(page + 1) rows=\(rows.count) parsed=\(singers.count) total=\(total.map(String.init) ?? "-") hasmore=\(hasMore.map { $0 ? "1" : "0" } ?? "-") dataKeys=\(data.keys.sorted().joined(separator: ","))")
+            Self.collectionLog("QQ 关注歌手(musicu)", detail: "interface=music.concern.RelationList/GetFollowSingerList code=0 page=\(page + 1) rows=\(rows.count) parsed=\(singers.count) total=\(total.map(String.init) ?? "-") hasmore=\(hasMore.map { $0 ? "1" : "0" } ?? "-") paramKeys=From,HostUin,Size comm=\(webComm ? "web" : "app") firstKeys=\(Self.firstRowKeys(rows)) dataKeys=\(data.keys.sorted().joined(separator: ","))")
             if rows.isEmpty || rows.count < pageSize { break }
             if let total, singers.count >= total { break }
             if hasMore == false { break }
@@ -532,32 +593,58 @@ actor QQMusicAPI {
 
     private func legacyFollowedSingers(cookie: String,
                                        auth: (uin: String, gtk: Int, hasCredential: Bool)) async throws -> [FollowedSinger] {
+        // Two query shapes: the classic hostUin=0 form, then the web form
+        // (hostUin=uin, needNewCode=1, ct=24) the created-diss read uses.
+        // 真机 #69 answered code=1000 on the first shape.
+        let variants: [(hostUin: String, needNewCode: String, web: Bool)] = [("0", "0", false), (auth.uin, "1", true)]
+        var lastError: Error = APIError.unavailable
+        for (index, variant) in variants.enumerated() {
+            do {
+                return try await legacyFollowedSingersVariant(cookie: cookie, auth: auth, variant: variant, index: index)
+            } catch {
+                lastError = error
+                Self.collectionLog("QQ 关注歌手(旧接口) 变体\(index + 1)失败", detail: error.localizedDescription, failed: true)
+            }
+        }
+        throw lastError
+    }
+
+    private func legacyFollowedSingersVariant(cookie: String,
+                                              auth: (uin: String, gtk: Int, hasCredential: Bool),
+                                              variant: (hostUin: String, needNewCode: String, web: Bool),
+                                              index: Int) async throws -> [FollowedSinger] {
         var singers: [FollowedSinger] = []
         var seen: Set<String> = []
         for page in 1...4 {
+            var query: [URLQueryItem] = [
+                URLQueryItem(name: "utf8", value: "1"),
+                URLQueryItem(name: "page", value: String(page)),
+                URLQueryItem(name: "perpage", value: "50"),
+                URLQueryItem(name: "uin", value: auth.uin),
+                URLQueryItem(name: "loginUin", value: auth.uin),
+                URLQueryItem(name: "hostUin", value: variant.hostUin),
+                URLQueryItem(name: "g_tk", value: String(auth.gtk)),
+                URLQueryItem(name: "g_tk_new_20200303", value: String(auth.gtk)),
+                URLQueryItem(name: "format", value: "json"),
+                URLQueryItem(name: "inCharset", value: "utf8"),
+                URLQueryItem(name: "outCharset", value: "utf-8"),
+                URLQueryItem(name: "notice", value: "0"),
+                URLQueryItem(name: "platform", value: "yqq.json"),
+                URLQueryItem(name: "needNewCode", value: variant.needNewCode),
+            ]
+            if variant.web {
+                query.append(URLQueryItem(name: "ct", value: "24"))
+                query.append(URLQueryItem(name: "cv", value: "4747474"))
+            }
             let root = try await legacyGET(
                 "https://c.y.qq.com/rsc/fcgi-bin/fcg_order_singer_getlist.fcg",
-                query: [
-                    URLQueryItem(name: "utf8", value: "1"),
-                    URLQueryItem(name: "page", value: String(page)),
-                    URLQueryItem(name: "perpage", value: "50"),
-                    URLQueryItem(name: "uin", value: auth.uin),
-                    URLQueryItem(name: "loginUin", value: auth.uin),
-                    URLQueryItem(name: "hostUin", value: "0"),
-                    URLQueryItem(name: "g_tk", value: String(auth.gtk)),
-                    URLQueryItem(name: "g_tk_new_20200303", value: String(auth.gtk)),
-                    URLQueryItem(name: "format", value: "json"),
-                    URLQueryItem(name: "inCharset", value: "utf8"),
-                    URLQueryItem(name: "outCharset", value: "utf-8"),
-                    URLQueryItem(name: "notice", value: "0"),
-                    URLQueryItem(name: "platform", value: "yqq.json"),
-                    URLQueryItem(name: "needNewCode", value: "0"),
-                ],
+                query: query,
                 cookie: cookie)
             let code = Self.integer(in: root, keys: ["code"]) ?? -1
             let data = root["data"] as? [String: Any] ?? root
-            let rows = Self.collectionRows(in: data, keys: ["list", "users", "singers"])
-            Self.collectionLog("QQ 关注歌手(旧接口)", detail: "interface=fcg_order_singer_getlist code=\(code) page=\(page) rows=\(rows.count)", failed: code != 0)
+            let rows = Self.collectionRows(in: data, keys: ["list", "users", "singers", "v_list"])
+            let message = Self.text(in: root, keys: ["msg", "message"]) ?? Self.text(in: data, keys: ["msg", "message"]) ?? ""
+            Self.collectionLog("QQ 关注歌手(旧接口)", detail: "interface=fcg_order_singer_getlist variant=\(index + 1) code=\(code) msg=\(message) page=\(page) rows=\(rows.count) firstKeys=\(Self.firstRowKeys(rows)) rootKeys=\(root.keys.sorted().joined(separator: ",")) dataKeys=\(data.keys.sorted().joined(separator: ","))", failed: code != 0)
             if code == 1000 { throw APIError.unavailable }
             guard code == 0 else {
                 throw APIError.serverMessage("QQ 关注歌手列表读取失败（code \(code)）")
@@ -606,10 +693,17 @@ actor QQMusicAPI {
         let auth = try collectionAuth(cookie: cookie)
         Self.collectionLog("QQ 收藏专辑读取开始", detail: "route=musicu music.musicasset.AlbumFavRead/CgiGetAlbumFavInfo")
         do {
-            let euin = try await encryptedUIN(cookie: cookie, uin: auth.uin)
-            return try await musicuCollectedAlbums(euin: euin, cookie: cookie, auth: auth)
+            let euin = try await encryptedUIN(cookie: cookie, uin: auth.uin, gtk: auth.gtk)
+            let musicu = try await musicuCollectedAlbums(euin: euin, cookie: cookie, auth: auth)
+            if !musicu.isEmpty { return musicu }
+            Self.collectionLog("QQ 收藏专辑 musicu 为空，补查旧接口", detail: "route=fcg_get_profile_order_asset reqtype=2")
+            if let legacy = try? await legacyCollectedAlbums(cookie: cookie, auth: auth), !legacy.isEmpty {
+                return legacy
+            }
+            return musicu
         } catch {
             let primary = error
+            if primary.localizedDescription.contains("已失效") { throw primary }
             Self.collectionLog("QQ 收藏专辑 musicu 路线失败，转旧接口", detail: primary.localizedDescription, failed: true)
             do {
                 return try await legacyCollectedAlbums(cookie: cookie, auth: auth)
@@ -623,20 +717,27 @@ actor QQMusicAPI {
                                        auth: (uin: String, gtk: Int, hasCredential: Bool)) async throws -> [CollectedAlbum] {
         var albums: [CollectedAlbum] = []
         var seen: Set<String> = []
+        var failCount = 0
         let pageSize = 50
         for page in 0..<4 {
             let data = try await musicuCollection(
                 module: "music.musicasset.AlbumFavRead", method: "CgiGetAlbumFavInfo",
                 param: ["euin": euin, "offset": page * pageSize, "size": pageSize],
                 cookie: cookie, auth: auth, section: "收藏专辑")
-            let rows = Self.collectionRows(in: data, keys: ["albumlist", "albums", "v_album", "list", "album_list", "v_albums"])
+            // AlbumFavRead keys its list v_list (真机 #69 dataKeys), which the
+            // old key list missed, so rows read 0 even when data existed.
+            let rows = Self.collectionRows(in: data, keys: ["v_list", "albumlist", "albums", "v_album", "list", "album_list", "v_albums"])
             Self.parseAlbumRows(rows, into: &albums, seen: &seen)
             let total = Self.collectionTotal(in: data, keys: ["totalalbum"])
             let hasMore = Self.collectionHasMore(in: data)
-            Self.collectionLog("QQ 收藏专辑(musicu)", detail: "interface=music.musicasset.AlbumFavRead/CgiGetAlbumFavInfo code=0 page=\(page + 1) rows=\(rows.count) parsed=\(albums.count) total=\(total.map(String.init) ?? "-") hasmore=\(hasMore.map { $0 ? "1" : "0" } ?? "-") dataKeys=\(data.keys.sorted().joined(separator: ","))")
+            failCount = Self.collectionArrayCount(in: data, keys: ["v_failAlbumId", "v_failAlbumIds", "failAlbumId"])
+            Self.collectionLog("QQ 收藏专辑(musicu)", detail: "interface=music.musicasset.AlbumFavRead/CgiGetAlbumFavInfo code=0 page=\(page + 1) rows=\(rows.count) parsed=\(albums.count) total=\(total.map(String.init) ?? "-") hasmore=\(hasMore.map { $0 ? "1" : "0" } ?? "-") failAlbums=\(failCount) paramKeys=euin,offset,size firstKeys=\(Self.firstRowKeys(rows)) dataKeys=\(data.keys.sorted().joined(separator: ","))")
             if rows.isEmpty || rows.count < pageSize { break }
             if let total, albums.count >= total { break }
             if hasMore == false { break }
+        }
+        if albums.isEmpty, failCount > 0 {
+            throw APIError.serverMessage("QQ 收藏专辑已失效（官方返回 \(failCount) 条失效收藏）")
         }
         return albums
     }
@@ -653,7 +754,7 @@ actor QQMusicAPI {
                 cookie: cookie)
             let code = Self.integer(in: root, keys: ["code"]) ?? -1
             let data = root["data"] as? [String: Any] ?? [:]
-            let rows = Self.collectionRows(in: data, keys: ["albumlist", "albums", "list"])
+            let rows = Self.collectionRows(in: data, keys: ["v_list", "albumlist", "albums", "list"])
             Self.collectionLog("QQ 收藏专辑(旧接口)", detail: "interface=fcg_get_profile_order_asset reqtype=2 code=\(code) page=\(page + 1) rows=\(rows.count) dataKeys=\(data.keys.sorted().joined(separator: ","))", failed: code != 0)
             if code == 1000 { throw APIError.unavailable }
             guard code == 0 else {
@@ -697,10 +798,17 @@ actor QQMusicAPI {
         let auth = try collectionAuth(cookie: cookie)
         Self.collectionLog("QQ 收藏歌单读取开始", detail: "route=musicu music.musicasset.PlaylistFavRead/CgiGetPlaylistFavInfo")
         do {
-            let euin = try await encryptedUIN(cookie: cookie, uin: auth.uin)
-            return try await musicuCollectedPlaylists(euin: euin, cookie: cookie, auth: auth)
+            let euin = try await encryptedUIN(cookie: cookie, uin: auth.uin, gtk: auth.gtk)
+            let musicu = try await musicuCollectedPlaylists(euin: euin, cookie: cookie, auth: auth)
+            if !musicu.isEmpty { return musicu }
+            Self.collectionLog("QQ 收藏歌单 musicu 为空，补查旧接口", detail: "route=fcg_get_profile_order_asset reqtype=3")
+            if let legacy = try? await legacyCollectedPlaylists(cookie: cookie, auth: auth), !legacy.isEmpty {
+                return legacy
+            }
+            return musicu
         } catch {
             let primary = error
+            if primary.localizedDescription.contains("已失效") { throw primary }
             Self.collectionLog("QQ 收藏歌单 musicu 路线失败，转旧接口", detail: primary.localizedDescription, failed: true)
             do {
                 return try await legacyCollectedPlaylists(cookie: cookie, auth: auth)
@@ -714,20 +822,29 @@ actor QQMusicAPI {
                                           auth: (uin: String, gtk: Int, hasCredential: Bool)) async throws -> [AccountPlaylist] {
         var playlists: [AccountPlaylist] = []
         var seen: Set<String> = []
+        var failCount = 0
+        var delCount = 0
         let pageSize = 50
         for page in 0..<4 {
             let data = try await musicuCollection(
                 module: "music.musicasset.PlaylistFavRead", method: "CgiGetPlaylistFavInfo",
                 param: ["uin": euin, "offset": page * pageSize, "size": pageSize],
                 cookie: cookie, auth: auth, section: "收藏歌单")
-            let rows = Self.collectionRows(in: data, keys: ["cdlist", "playlists", "v_playlist", "list", "disslist", "playlist_list"])
+            // PlaylistFavRead also keys its list v_list (真机 #69: total=1,
+            // rows=0 because v_list was not in the old key list).
+            let rows = Self.collectionRows(in: data, keys: ["v_list", "cdlist", "playlists", "v_playlist", "list", "disslist", "playlist_list"])
             Self.parsePlaylistRows(rows, into: &playlists, seen: &seen)
             let total = Self.collectionTotal(in: data, keys: ["totaldiss"])
             let hasMore = Self.collectionHasMore(in: data)
-            Self.collectionLog("QQ 收藏歌单(musicu)", detail: "interface=music.musicasset.PlaylistFavRead/CgiGetPlaylistFavInfo code=0 page=\(page + 1) rows=\(rows.count) parsed=\(playlists.count) total=\(total.map(String.init) ?? "-") hasmore=\(hasMore.map { $0 ? "1" : "0" } ?? "-") dataKeys=\(data.keys.sorted().joined(separator: ","))")
+            failCount = Self.collectionArrayCount(in: data, keys: ["v_failTids", "failTids"])
+            delCount = Self.collectionArrayCount(in: data, keys: ["v_delTids", "delTids"])
+            Self.collectionLog("QQ 收藏歌单(musicu)", detail: "interface=music.musicasset.PlaylistFavRead/CgiGetPlaylistFavInfo code=0 page=\(page + 1) rows=\(rows.count) parsed=\(playlists.count) total=\(total.map(String.init) ?? "-") hasmore=\(hasMore.map { $0 ? "1" : "0" } ?? "-") failTids=\(failCount) delTids=\(delCount) paramKeys=offset,size,uin firstKeys=\(Self.firstRowKeys(rows)) dataKeys=\(data.keys.sorted().joined(separator: ","))")
             if rows.isEmpty || rows.count < pageSize { break }
             if let total, playlists.count >= total { break }
             if hasMore == false { break }
+        }
+        if playlists.isEmpty, failCount + delCount > 0 {
+            throw APIError.serverMessage("QQ 收藏歌单已失效（官方返回 \(failCount + delCount) 条失效收藏）")
         }
         return playlists
     }
@@ -744,7 +861,7 @@ actor QQMusicAPI {
                 cookie: cookie)
             let code = Self.integer(in: root, keys: ["code"]) ?? -1
             let data = root["data"] as? [String: Any] ?? [:]
-            let rows = Self.collectionRows(in: data, keys: ["cdlist", "playlists", "list"])
+            let rows = Self.collectionRows(in: data, keys: ["v_list", "cdlist", "playlists", "list"])
             Self.collectionLog("QQ 收藏歌单(旧接口)", detail: "interface=fcg_get_profile_order_asset reqtype=3 code=\(code) page=\(page + 1) rows=\(rows.count) dataKeys=\(data.keys.sorted().joined(separator: ","))", failed: code != 0)
             if code == 1000 { throw APIError.unavailable }
             guard code == 0 else {
@@ -763,7 +880,7 @@ actor QQMusicAPI {
     func setPlaylistCollected(id: String, collected: Bool, cookie: String) async throws {
         let auth = try collectionAuth(cookie: cookie)
         do {
-            let euin = try await encryptedUIN(cookie: cookie, uin: auth.uin)
+            let euin = try await encryptedUIN(cookie: cookie, uin: auth.uin, gtk: auth.gtk)
             try await musicuSetPlaylistCollected(id: id, collected: collected, euin: euin, cookie: cookie, auth: auth)
             return
         } catch {
