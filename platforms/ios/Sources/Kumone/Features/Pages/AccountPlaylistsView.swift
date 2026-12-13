@@ -278,8 +278,13 @@ struct AccountPlaylistTracksView: View {
     var cacheKey: String? = nil
     /// Paginated loader: publishes accumulated batches as pages
     /// arrive, then returns the full list. Preferred over `load`
-    /// when present.
-    var progressiveLoad: ((@MainActor ([Track]) -> Void) async throws -> [Track])? = nil
+    /// when present. The publish callback is `@escaping` because
+    /// loaders hand it to the providers' progress callbacks and
+    /// hop to the main actor through unstructured tasks, so it
+    /// can be invoked after the progress call itself returns;
+    /// the receiver guards on the load generation and batch
+    /// growth, so a late delivery is dropped, never applied.
+    var progressiveLoad: ((@escaping @MainActor ([Track]) -> Void) async throws -> [Track])? = nil
     let load: () async throws -> [Track]
 
     @EnvironmentObject private var player: PlayerService
