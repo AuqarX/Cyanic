@@ -50,6 +50,12 @@ struct SettingsView: View {
 #if os(iOS)
     @Environment(\.dismiss) private var dismiss
     @StateObject private var lxStore = LXSourceStore.shared
+    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @EnvironmentObject private var kugou: KugouSessionStore
+    @EnvironmentObject private var bilibili: BilibiliSessionStore
+    @ObservedObject private var qishui = QishuiSessionStore.shared
+    @ObservedObject private var migu = MiguSessionStore.shared
+    @AppStorage("moumusic.home.bilibiliActive") private var bilibiliActive = false
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
     @ObservedObject private var playerAmbience = PlayerAmbienceStore.shared
@@ -198,25 +204,20 @@ struct SettingsView: View {
         .background { settingsPageFill.ignoresSafeArea() }
     }
 
-    /// 顶部账号行：网易云主账号头像 + 昵称，点击进账号与平台页。
+    /// 顶部账号行：跟随当前平台显示该平台的头像、昵称与平台名
+    /// （与「我的」页账号区同源），点击进账号与平台页。
+    /// 各平台 session store 均为 ObservableObject，平台切换或
+    /// 登录态变化时卡片即时刷新。
     private var accountRow: some View {
         NavigationLink(value: Destination.accountSync) {
             HStack(spacing: 16) {
-                CachedAsyncImage(url: account.profile?.avatarUrl?.resizedImageURL(160)) {
-                    Image(systemName: "person.crop.circle.fill")
-                        .font(.system(size: 60))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(width: 60, height: 60)
-                .clipShape(Circle())
+                accountRowAvatar
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(account.profile?.nickname ?? "未登录")
+                    Text(accountRowInfo.nickname)
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text(account.isLoggedIn
-                         ? "网易云账号 · 账号与平台"
-                         : "点击登录网易云，同步歌单与播放记录")
+                    Text(accountRowInfo.subtitle)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -234,6 +235,94 @@ struct SettingsView: View {
         }
         .buttonStyle(.plain)
         .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var accountRowAvatar: some View {
+        CachedAsyncImage(url: accountRowInfo.avatarURL?.resizedImageURL(160)) {
+            Group {
+                if let brand = accountRowInfo.brand {
+                    BrandIconView(name: brand)
+                } else {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: 60))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: 60, height: 60)
+        .clipShape(Circle())
+    }
+
+    private struct AccountRowInfo {
+        let nickname: String
+        let subtitle: String
+        let avatarURL: String?
+        let brand: String?
+    }
+
+    /// 当前平台口径与 MyProfileView.activeProfilePlatform 一致：
+    /// 哔哩哔哩模式开启时以哔哩哔哩为准，其余按平台切换所选平台。
+    private var accountRowInfo: AccountRowInfo {
+        if bilibiliActive, settings.bilibiliMode != .disabled {
+            return AccountRowInfo(
+                nickname: bilibili.isLoggedIn ? (bilibili.profileName ?? "哔哩哔哩") : "未登录",
+                subtitle: bilibili.isLoggedIn
+                    ? "哔哩哔哩账号 · 账号与平台"
+                    : "点击登录哔哩哔哩，同步收藏与资料",
+                avatarURL: bilibili.isLoggedIn ? bilibili.avatarURL : nil,
+                brand: "BrandBilibili")
+        }
+        let platform = settings.homeRecommendationMode == .netease
+            ? LXCatalogPlatform.wy : settings.homeRecommendationPlatform
+        switch platform {
+        case .wy:
+            return AccountRowInfo(
+                nickname: account.profile?.nickname ?? "未登录",
+                subtitle: account.isLoggedIn
+                    ? "网易云账号 · 账号与平台"
+                    : "点击登录网易云，同步歌单与播放记录",
+                avatarURL: account.profile?.avatarUrl,
+                brand: "BrandNetease")
+        case .tx:
+            return AccountRowInfo(
+                nickname: qqMusic.isLoggedIn ? (qqMusic.profileName ?? "QQ 音乐") : "未登录",
+                subtitle: qqMusic.isLoggedIn
+                    ? "QQ 音乐账号 · 账号与平台"
+                    : "点击登录 QQ 音乐，同步歌单与收藏",
+                avatarURL: qqMusic.isLoggedIn ? qqMusic.avatarURL : nil,
+                brand: "BrandQQ")
+        case .kg:
+            return AccountRowInfo(
+                nickname: kugou.isLoggedIn ? (kugou.profileName ?? "酷狗音乐") : "未登录",
+                subtitle: kugou.isLoggedIn
+                    ? "酷狗音乐账号 · 账号与平台"
+                    : "点击登录酷狗音乐，同步歌单与收藏",
+                avatarURL: kugou.isLoggedIn ? kugou.avatarURL : nil,
+                brand: "BrandKugou")
+        case .sd:
+            return AccountRowInfo(
+                nickname: qishui.isLoggedIn ? (qishui.profileName ?? "汽水音乐") : "未登录",
+                subtitle: qishui.isLoggedIn
+                    ? "汽水音乐账号 · 账号与平台"
+                    : "点击登录汽水音乐，同步歌单与收藏",
+                avatarURL: qishui.isLoggedIn ? qishui.avatarURL : nil,
+                brand: "BrandQishui")
+        case .mg:
+            return AccountRowInfo(
+                nickname: migu.isLoggedIn ? (migu.profileName ?? "咪咕音乐") : "未登录",
+                subtitle: migu.isLoggedIn
+                    ? "咪咕音乐账号 · 账号与平台"
+                    : "点击登录咪咕音乐，保存账号会话",
+                avatarURL: nil,
+                brand: "BrandMigu")
+        default:
+            return AccountRowInfo(
+                nickname: "未登录",
+                subtitle: "\(platform.displayName)暂无账号登录 · 账号与平台",
+                avatarURL: nil,
+                brand: nil)
+        }
     }
 
     /// 还原分区：对齐 MeloX 还原卡（标题 .headline、卡片圆角 26、
@@ -1261,7 +1350,7 @@ struct SettingsView: View {
     private var isAccountRowVisible: Bool {
         let query = normalizedQuery
         guard !query.isEmpty else { return true }
-        return "账号 网易云 登录 平台".contains(query)
+        return "账号 网易云 QQ 酷狗 汽水 哔哩哔哩 咪咕 登录 平台 同步 歌单".contains(query)
     }
 
     private var isRestoreRowVisible: Bool {
