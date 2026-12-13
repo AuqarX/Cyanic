@@ -911,7 +911,7 @@ enum DynamicCoverResolver {
             if let local = outcome.url { return local }
             if outcome.statusCode == 403, case .netease(let songID, _) = remote {
                 if let refreshed = try? await NeteaseAPI.songDynamicCover(id: songID),
-                   let refreshed, refreshed != candidate {
+                   refreshed != candidate {
                     logger.info("NetEase dynamic cover URL refreshed after 403 song=\(songID)")
                     let retry = await download(refreshed, maxBytes: maxBytes)
                     if let local = retry.url { return local }
@@ -1105,7 +1105,7 @@ enum DynamicCoverResolver {
         case validationFailed
     }
 
-    struct MaterializeOutcome: Sendable {
+    private struct MaterializeOutcome: Sendable {
         let report: FramingReport?
         let failure: MaterializeFailure?
     }

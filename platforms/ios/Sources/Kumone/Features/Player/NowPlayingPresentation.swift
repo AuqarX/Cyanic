@@ -437,6 +437,14 @@ private struct NowPlayingEdgeDismissInstaller: UIViewControllerRepresentable {
         private var pan: EdgeDismissPanGestureRecognizer?
         private weak var installedView: UIView?
 
+        override func loadView() {
+            let installerView = InstallerView()
+            installerView.onMoveToWindow = { [weak self] in
+                self?.installIfNeeded()
+            }
+            view = installerView
+        }
+
         override func viewDidLoad() {
             super.viewDidLoad()
             view.backgroundColor = .clear
@@ -453,16 +461,12 @@ private struct NowPlayingEdgeDismissInstaller: UIViewControllerRepresentable {
             installIfNeeded()
         }
 
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            // 入窗即装：didMove 时 view.window 常为 nil，
-            // 只靠 didMove/viewDidAppear/update 三处重试仍
-            // 可能错过窗口已就绪而 SwiftUI 不再 update 的
-            // 时机；viewDidMoveToWindow 是入窗的确定回调。
-            if view.window != nil {
-                installIfNeeded()
-            }
-        }
+        // 入窗即装：didMove 时 view.window 常为 nil，
+        // 只靠 didMove/viewDidAppear/update 三处重试仍
+        // 可能错过窗口已就绪而 SwiftUI 不再 update 的
+        // 时机；入窗的确定回调是 UIView.didMoveToWindow
+        // （UIViewController 没有对应方法），由
+        // InstallerView 在入窗时回调 installIfNeeded。
 
         func installIfNeeded() {
             guard pan == nil, let coordinator, let targetView = resolveTargetView() else { return }
@@ -501,6 +505,20 @@ private struct NowPlayingEdgeDismissInstaller: UIViewControllerRepresentable {
                 return topView
             }
             return window
+        }
+
+        /// 入窗回调的载体：UIView.didMoveToWindow 是视图
+        /// 进入窗口的确定时机，入窗时回调安装器装手势；
+        /// 离窗不卸载（卸载由 dismantle 统一处理）。
+        final class InstallerView: UIView {
+            var onMoveToWindow: (() -> Void)?
+
+            override func didMoveToWindow() {
+                super.didMoveToWindow()
+                if window != nil {
+                    onMoveToWindow?()
+                }
+            }
         }
     }
 
