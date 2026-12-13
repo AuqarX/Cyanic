@@ -31,7 +31,8 @@ struct StandardLyricsView: View {
         highlightedLyricID: LyricLine.ID?,
         onToggleInterface: (() -> Void)?,
         bottomOverlayHeight: CGFloat,
-        onInitialFocusPrepared: (() -> Void)?
+        onInitialFocusPrepared: (() -> Void)?,
+        isInterfaceHidden: Bool = false
     ) {
         self.lyrics = lyrics
         self.errorMessage = errorMessage
@@ -39,6 +40,7 @@ struct StandardLyricsView: View {
         self.onToggleInterface = onToggleInterface
         self.bottomOverlayHeight = bottomOverlayHeight
         self.onInitialFocusPrepared = onInitialFocusPrepared
+        self.isInterfaceHidden = isInterfaceHidden
         _scrolledLineID = State(initialValue: highlightedLyricID)
     }
 
