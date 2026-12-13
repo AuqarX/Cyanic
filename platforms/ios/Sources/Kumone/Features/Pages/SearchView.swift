@@ -367,6 +367,10 @@ struct SearchView: View {
     @State private var searchText: String = ""
     /// 内嵌在底栏里时（不是全屏盖层），左上角返回改走这条回调。
     private let onClose: (() -> Void)?
+    /// 被 push 进已有导航栈时为 false：同一栈内只能有一个系统
+    /// searchable，两个 UISearchController 争抢导航栏内联搜索框会
+    /// 触发 “already borrowed” 崩溃；false 时改用顶部自绘搜索条。
+    private let usesSystemSearchField: Bool
 #if os(iOS)
     /// 底栏搜索框里的输入；底栏和搜索页共用这一份，谁改都能同步。
     @ObservedObject private var searchDock = SearchDockStore.shared
@@ -376,10 +380,11 @@ struct SearchView: View {
     @State private var biliSelected = false
     @EnvironmentObject private var player: PlayerService
 #endif
-    init(query: String, onClose: (() -> Void)? = nil) {
+    init(query: String, onClose: (() -> Void)? = nil, usesSystemSearchField: Bool = true) {
         _model = StateObject(wrappedValue: SearchViewModel(query: query))
         _searchText = State(initialValue: query)
         self.onClose = onClose
+        self.usesSystemSearchField = usesSystemSearchField
     }
 
     var body: some View {
@@ -405,12 +410,21 @@ struct SearchView: View {
         }
         #if os(iOS)
         // 全屏盖层用系统自带搜索框（下拉才出现）；内嵌在底栏里时输入框在底栏上，
-        // 这里就不再叠一个，免得屏幕上下各一个输入框。
+        // 这里就不再叠一个，免得屏幕上下各一个输入框。被 push 进已有栈时
+        // （usesSystemSearchField == false）同样不用系统搜索框，改用顶部
+        // 自绘搜索条，避免与栈内其他 searchable 冲突崩溃。
         .modifier(SearchDockFieldModifier(
-            isEnabled: onClose == nil,
+            isEnabled: onClose == nil && usesSystemSearchField,
             text: $searchText,
             focused: $searchFieldFocused
         ))
+        .safeAreaInset(edge: .top) {
+            if onClose == nil && !usesSystemSearchField {
+                searchBar
+                    .padding(.bottom, 8)
+                    .background(.ultraThinMaterial)
+            }
+        }
         .onSubmit(of: .search) {
             submitSearchAfterInputMethodCommits()
         }
@@ -936,3 +950,66 @@ private struct SearchDockFieldModifier: ViewModifier {
     }
 }
 #endif
+
+/// 自绘搜索条：替代系统 .searchable 用在歌单类页面上。同一导航栈内
+/// 只能有一个系统 searchable（两个 UISearchController 争抢导航栏内联
+/// 搜索框会触发 “already borrowed” 崩溃），这类页面改用自绘条后，
+/// 栈内任何位置再 push 搜索页都不会冲突。样式与设置页的常驻搜索条
+/// 一致（液态玻璃胶囊 + 聚焦时出现取消按钮）。
+struct InlineSearchField: View {
+    @Binding var text: String
+    var prompt: String
+    var onSubmit: (() -> Void)? = nil
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.secondary)
+                TextField(prompt, text: $text)
+                    .focused($isFocused)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .onSubmit { onSubmit?() }
+                if !text.isEmpty {
+                    Button {
+                        text = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索")
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            #if os(iOS)
+            .liquidGlass(interactive: true, in: Capsule())
+            #else
+            .background(.regularMaterial, in: Capsule())
+            #endif
+
+            if isFocused || !text.isEmpty {
+                Button("取消") {
+                    text = ""
+                    isFocused = false
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Theme.accent)
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+        .animation(.easeInOut(duration: 0.2), value: isFocused)
+        .animation(.easeInOut(duration: 0.2), value: text.isEmpty)
+    }
+}

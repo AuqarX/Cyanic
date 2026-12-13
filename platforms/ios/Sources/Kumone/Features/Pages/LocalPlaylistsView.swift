@@ -602,7 +602,12 @@ struct LikedSongsView: View {
                 }
             }
         }
-        .searchable(text: $query, prompt: "搜索红心歌曲")
+        // 自绘搜索条替代系统 searchable：与栈内 push 的搜索页共存时
+        // 不会触发两个 UISearchController 争抢内联搜索框的崩溃。
+        .safeAreaInset(edge: .top) {
+            InlineSearchField(text: $query, prompt: "搜索红心歌曲")
+        }
+        .scrollDismissesKeyboard(.interactively)
         .task(id: "\(current.rawValue)-\(account.likedTrackIDs.count)-\(qqMusic.sessionRevision)-\(kugou.sessionRevision)") {
             await load(force: false)
         }
@@ -965,7 +970,11 @@ struct LocalPlaylistDetailView: View {
             }
         }
         #endif
-        .searchable(text: $playlistQuery, prompt: "搜索此歌单")
+        // 自绘搜索条替代系统 searchable（理由同红心歌曲页）。
+        .safeAreaInset(edge: .top) {
+            InlineSearchField(text: $playlistQuery, prompt: "搜索此歌单")
+        }
+        .scrollDismissesKeyboard(.interactively)
         // 歌单详情链入口（本地歌单）：进页隐藏底栏 +
         // 迷你播放器，下级页面靠栈深维持，返回列表恢复。
         .playlistChainEntry()

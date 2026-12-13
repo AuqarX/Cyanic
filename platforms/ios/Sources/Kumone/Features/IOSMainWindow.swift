@@ -70,6 +70,14 @@ public struct IOSMainWindow: View {
             .environmentObject(kugou)
             .environmentObject(bilibili)
             .environmentObject(toasts)
+            // MeloX 歌词体系的 @Observable 环境在 App 根注入一份（镜像
+            // MeloX 在 App 根注入 AppSettings 的做法）：任何 sheet、
+            // fullScreenCover、push 出的二级页都能读到，不再依赖各
+            // 呈现点逐个补注入——漏一处就是 SwiftUI 环境缺失闪退。
+            .environment(AppSettings.shared)
+            .environment(player.meloPlayerStore)
+            .environment(player.lyricsNotificationController)
+            .environment(player.floatingLyricsController)
             .tint(Theme.accent)
             .overlay {
                 if floatingEffects { FloatingEffectOverlay().allowsHitTesting(false) }

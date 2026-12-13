@@ -49,6 +49,9 @@ struct NowPlayingView: View {
     @State private var artworkPlaybackKey: String?
     @State private var colors: ArtworkColors = .fallback
     @State private var showLyricsOnMobile = false
+    /// 简洁模式封面/歌词切换：独立持久化，切歌、重进播放页都不重置；
+    /// 与其他模式共用的 showLyricsOnMobile 互不干扰。
+    @AppStorage("nowPlaying.minimalShowsLyrics") private var minimalShowsLyrics = false
     @State private var activeSheet: ActiveSheet?
     @State private var airPlayRequest = 0
     #if os(iOS)
@@ -146,6 +149,25 @@ struct NowPlayingView: View {
                     }
 
                     #if os(iOS)
+                    // 简洁模式的封面/歌词切换按钮：与经典模式同款圆按钮，
+                    // 排在悬浮窗与更多按钮之前；状态走 minimalShowsLyrics
+                    // 持久化，切歌不重置。
+                    if isCompact, settings.nowPlayingMode == .minimal {
+                        Button {
+                            toggleMinimalLyrics()
+                        } label: {
+                            Image(systemName: minimalShowsLyrics ? "music.note" : "quote.bubble")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(minimalShowsLyrics ? Theme.accent : .white)
+                                .frame(width: 36, height: 36)
+                                .background(.white.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.pressable)
+                        .accessibilityLabel(minimalShowsLyrics ? "显示封面" : "显示歌词")
+                    }
+                    #endif
+
+                    #if os(iOS)
                     if !player.lyricsStore.lyrics.isEmpty {
                         Button {
                             player.floatingLyricsController.toggle()
@@ -214,11 +236,6 @@ struct NowPlayingView: View {
         }
         .onDisappear {
             ShelfOrientation.unlock()
-        }
-        .onChange(of: player.currentTrack?.id) { _ in
-            if settings.nowPlayingMode == .minimal {
-                showLyricsOnMobile = false
-            }
         }
         #endif
         #if os(macOS)
@@ -987,7 +1004,7 @@ struct NowPlayingView: View {
         let controlsHeight: CGFloat = vocal ? (landscape ? 108 : 146) : (landscape ? 86 : 98)
         // 竖屏歌词整体再上移 15pt：加高容器顶部留白（内容顶部对齐），
         // 这样只看歌词上移，下方进度与控制在原位。
-        let lyricsHeight: CGFloat = shelfIsPad ? 108 : (landscape ? 69.5 : 99)
+        let lyricsHeight: CGFloat = shelfIsPad ? 108 : (landscape ? 76 : 99)
         // 全屏时左上角有展开/关闭按钮，标题左右都要避开。
         let headerInset: CGFloat = (embedded && !fillsWindow) ? 28 : 78
         return VStack(spacing: 2) {
@@ -1098,11 +1115,13 @@ struct NowPlayingView: View {
             ? (player.currentLyricLine.flatMap { current in lines.firstIndex { $0.id == current.id } } ?? 0)
             : 0
         let loading = !isCurrent && focusTrack != nil && shelfFocusLyrics[focusTrack!.id] == nil
-        let bigSize: CGFloat = shelfIsPad ? 20 : (landscape ? 15 : 16)
+        // 与 MiniLyricsView 同口径放大：默认设置下竖屏当前行 20pt、
+        // 预览行约 13pt（旧值 16/约 11，预览行偏小）。
+        let bigSize: CGFloat = shelfIsPad ? 24 : (landscape ? 18 : 20)
         let activeScale = playerLayout.lyricsCurrentLineFontSize / 30
         let inactiveScale = playerLayout.lyricsInactiveLineFontSize / 30
-        let rowHeight: CGFloat = shelfIsPad ? 26 : 21
-        return VStack(spacing: shelfIsPad ? 4 : (landscape ? 2.5 : 3)) {
+        let rowHeight: CGFloat = shelfIsPad ? 31 : 25
+        return VStack(spacing: shelfIsPad ? 5 : (landscape ? 3 : 4)) {
             ForEach(-1...1, id: \.self) { offset in
                 let index = active + offset
                 let scale = offset == 0 ? activeScale : inactiveScale
@@ -1371,7 +1390,7 @@ struct NowPlayingView: View {
                     value: .bounds
                 ) { [.expanded: $0] }
             MiniLyricsView(onOpen: showImmersiveLyrics)
-                .frame(maxWidth: .infinity, maxHeight: 96)
+                .frame(maxWidth: .infinity, maxHeight: 104)
             Spacer(minLength: 0)
         }
         // 封面态的封面区可下滑收回；歌词/队列态时本层
@@ -1448,7 +1467,9 @@ struct NowPlayingView: View {
 
     private func minimalCompactLayout(size: CGSize) -> some View {
         let contentWidth = max(size.width - 64, 0)
-        let artworkDimension = min(contentWidth, size.height * 0.52, 378)
+        // 封面收到内容宽的约 72% 并在标题与控件之间居中，上下留白
+        // 重新平衡（旧值铺满内容宽，视觉上过重）。
+        let artworkDimension = min(contentWidth * 0.72, size.height * 0.38, 272)
 
         return VStack(spacing: 0) {
             // Keep the title in the same top-left position as the other
@@ -1458,7 +1479,9 @@ struct NowPlayingView: View {
             compactTrackMetaView
                 .padding(.top, compactTitleTopPadding)
                 .padding(.leading, topChromeLeadingInset)
-                .padding(.trailing, 40)
+                // 右上现在有封面/歌词切换、悬浮窗、更多三个按钮，
+                // 标题滚动带要让开它们（与经典模式同口径）。
+                .padding(.trailing, 140)
 
             ZStack(alignment: .top) {
                 Color.clear
@@ -1475,18 +1498,21 @@ struct NowPlayingView: View {
                     .accessibilityLabel("显示歌词")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { toggleMinimalLyrics() }
-                    .opacity(showLyricsOnMobile ? 0 : 1)
-                    .allowsHitTesting(!showLyricsOnMobile)
+                    .opacity(minimalShowsLyrics ? 0 : 1)
+                    .allowsHitTesting(!minimalShowsLyrics)
+                    .accessibilityHidden(minimalShowsLyrics)
+                    // 封面在标题与控件之间的区域里居中，上下留白对称。
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
 
                 IOSMinimalLyricsColumn(
                     fontSize: 26,
                     inactiveFontSize: shelfIsPad ? 24 : 16
                 ) {
-                    showLyricsOnMobile = false
+                    minimalShowsLyrics = false
                 }
-                .opacity(showLyricsOnMobile ? 1 : 0)
-                .allowsHitTesting(showLyricsOnMobile)
-                .accessibilityHidden(!showLyricsOnMobile)
+                .opacity(minimalShowsLyrics ? 1 : 0)
+                .allowsHitTesting(minimalShowsLyrics)
+                .accessibilityHidden(!minimalShowsLyrics)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .padding(.bottom, 12)
@@ -1496,7 +1522,7 @@ struct NowPlayingView: View {
         .frame(width: contentWidth)
         .padding(.horizontal, 32)
         .padding(.bottom, 12)
-        .animation(.easeInOut(duration: 0.22), value: showLyricsOnMobile)
+        .animation(.easeInOut(duration: 0.22), value: minimalShowsLyrics)
     }
 
     private var compactTitleTopPadding: CGFloat {
@@ -1527,8 +1553,10 @@ struct NowPlayingView: View {
     }
 
     private func toggleMinimalLyrics() {
-        guard showLyricsOnMobile || !player.lyricsStore.lyrics.isEmpty else { return }
-        showLyricsOnMobile.toggle()
+        guard minimalShowsLyrics || !player.lyricsStore.lyrics.isEmpty else { return }
+        withAnimation(.easeInOut(duration: 0.22)) {
+            minimalShowsLyrics.toggle()
+        }
     }
 
     private var playerDismissGesture: some Gesture {
@@ -1775,6 +1803,9 @@ struct NowPlayingView: View {
         } label: {
             Label("歌词设置…", systemImage: "slider.horizontal.3")
         }
+        #if os(iOS)
+        FloatingLyricsMenuToggle()
+        #endif
         Toggle("逐字歌词", isOn: Binding(
             get: { AppSettings.shared.lyricsWordByWord },
             set: { AppSettings.shared.lyricsWordByWord = $0 }))
@@ -1915,12 +1946,6 @@ private struct LyricPresentationSheet: View {
     var body: some View {
         NavigationStack {
             LyricsSettingsView()
-                .environment(AppSettings.shared)
-                .environment(player.meloPlayerStore)
-                #if os(iOS)
-                .environment(player.lyricsNotificationController)
-                .environment(player.floatingLyricsController)
-                #endif
                 .navigationTitle("歌词设置")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -1929,10 +1954,40 @@ private struct LyricPresentationSheet: View {
                     }
                 }
         }
+        // 环境挂在 NavigationStack 本身上（与设置总览 SettingsSheetView
+        // 一致）：之前挂在根内容 LyricsSettingsView 上，push 出的二级页
+        // 读不到 @Observable 环境，首次访问即触发 SwiftUI 运行时 fatal
+        // 闪退（#47/#48 歌词设置点任意一项即崩）。App 根另有一份注入
+        // 兜底，这里保留显式注入让 sheet 自带完整环境。
+        .environment(AppSettings.shared)
+        .environment(player.meloPlayerStore)
+        #if os(iOS)
+        .environment(player.lyricsNotificationController)
+        .environment(player.floatingLyricsController)
+        #endif
         .preferredColorScheme(.dark)
         .presentationDetents([.medium, .large])
     }
 }
+
+#if os(iOS)
+/// 播放器「更多」菜单里的悬浮窗歌词开关：与播放页右上 PiP 按钮共用
+/// 同一个 FloatingLyricsController 与 isActive 状态，两处永远同步；
+/// 开启失败（不支持/无歌曲/暂不可用）走控制器既有 errorMessage，
+/// 由播放页根部的 FloatingLyricsAlertModifier 弹窗提示。
+private struct FloatingLyricsMenuToggle: View {
+    @EnvironmentObject private var player: PlayerService
+
+    var body: some View {
+        Toggle(isOn: Binding(
+            get: { player.floatingLyricsController.isActive },
+            set: { _ in player.floatingLyricsController.toggle() }
+        )) {
+            Label("悬浮窗歌词", systemImage: "pip.enter")
+        }
+    }
+}
+#endif
 
 private struct QualityPickerSheet: View {
     /// Two catalogue tiers can share one label ("320 kbps"): list each label once.
@@ -2322,6 +2377,10 @@ private struct CompactTrackHeader: View {
                     } label: {
                         Label("歌词设置", systemImage: "textformat")
                     }
+
+                    #if os(iOS)
+                    FloatingLyricsMenuToggle()
+                    #endif
 
                     Button { player.queueSimilarSongs() } label: { Label("播放相似歌曲", systemImage: "wand.and.stars") }
                 SleepTimerMenu(player: player)
@@ -3041,6 +3100,10 @@ private struct MinimalTrackInfoRow: View {
                 Label("歌词设置…", systemImage: "slider.horizontal.3")
             }
 
+            #if os(iOS)
+            FloatingLyricsMenuToggle()
+            #endif
+
 #if os(iOS)
             Button {
                 showDownloads = true
@@ -3693,7 +3756,9 @@ struct MiniLyricsView: View {
     }
 
     /// The layout editor still drives the mini rows' size via the layout
-    /// store's lyric sizes (30 pt base).
+    /// store's lyric sizes (30 pt base). Base sizes are 21/18 so the
+    /// default settings render 21 pt current / 12 pt preview — the old
+    /// 17/14 bases put preview lines at ~9 pt, too small to read.
     private func layoutScale(emphasized: Bool) -> CGFloat {
         #if os(iOS)
         (emphasized ? playerLayout.lyricsCurrentLineFontSize
@@ -3705,15 +3770,16 @@ struct MiniLyricsView: View {
 
     @ViewBuilder
     private func line(_ line: LyricLine?, emphasized: Bool) -> some View {
+        let size = (emphasized ? 21 : 18) * layoutScale(emphasized: emphasized)
         Group {
             if let line, !line.text.isEmpty {
                 Text(line.text)
-                    .font(.system(size: (emphasized ? 17 : 14) * layoutScale(emphasized: emphasized),
+                    .font(.system(size: size,
                                   weight: emphasized ? .bold : .medium))
                     .foregroundStyle(.white.opacity(emphasized ? 1 : 0.45))
             } else {
                 Text(" ")
-                    .font(.system(size: emphasized ? 17 : 14,
+                    .font(.system(size: size,
                                   weight: emphasized ? .bold : .medium))
                     .foregroundStyle(.white.opacity(emphasized ? 1 : 0.45))
             }

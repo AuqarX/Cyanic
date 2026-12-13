@@ -416,7 +416,10 @@ struct DestinationsModifier: ViewModifier {
                 case .cloud:
                     CloudView()
                 case .search(let query):
-                    SearchView(query: query)
+                    // push 进已有栈的搜索页不用系统 searchable：栈内
+                    // 可能已有搜索页/歌单页的搜索上下文，两个系统搜索框
+                    // 同栈会触发 “already borrowed” 崩溃，改自绘搜索条。
+                    SearchView(query: query, usesSystemSearchField: false)
                 case .localPlaylists:
                     LocalPlaylistsView()
                 case .localPlaylist(let id):
