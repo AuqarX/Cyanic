@@ -21,7 +21,13 @@ let package = Package(
                 .product(name: "MelismaKit", package: "melismakit"),
             ],
             path: "Sources/Kumone",
-            exclude: ["Resources"],
+            // Core/Player/Lyrics holds only retired empty stubs of the old
+            // Coda lyrics engine. They must stay out of the target: SwiftPM
+            // emits <basename>.stringsdata per Swift file, and 13 stub
+            // basenames collide with the real MeloX files in Core/Lyrics
+            // and Features/Player/MeloXLyrics/Shared ("Multiple commands
+            // produce ...stringsdata").
+            exclude: ["Resources", "Core/Player/Lyrics"],
             resources: [
                 .copy("LXUserAPIPreload.js"),
                 .copy("QishuiVerification"),
