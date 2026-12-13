@@ -60,7 +60,8 @@ struct AccountPlaylistsView: View {
                             AccountPlaylistTracksView(
                                 title: list.name,
                                 coverURL: list.coverURL?.resizedImageURL(1024),
-                                platformName: "酷狗音乐"
+                                platformName: "酷狗音乐",
+                                isLikedList: list.name.contains("我喜欢")
                             ) {
                                 let rows = try await KugouAPI.shared.cloudPlaylistSongs(
                                     id: list.id, cookie: kugou.cookie ?? "")
@@ -87,7 +88,8 @@ struct AccountPlaylistsView: View {
                             AccountPlaylistTracksView(
                                 title: list.name,
                                 coverURL: list.coverURL?.resizedImageURL(1024),
-                                platformName: "QQ 音乐"
+                                platformName: "QQ 音乐",
+                                isLikedList: list.name.contains("我喜欢")
                             ) {
                                 try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
                             }
@@ -178,6 +180,9 @@ struct AccountPlaylistTracksView: View {
     let title: String
     var coverURL: URL? = nil
     var platformName: String? = nil
+    /// 官方「我喜欢」歌单：背景与 Hero 改用第一首歌曲封面
+    /// （无封面回退红心渐变），不使用歌单自带封面。
+    var isLikedList = false
     let load: () async throws -> [Track]
 
     @EnvironmentObject private var player: PlayerService
@@ -204,25 +209,50 @@ struct AccountPlaylistTracksView: View {
     }
 
     private var heroCoverURL: URL? {
-        coverURL ?? tracks.first?.album.picUrl?.resizedImageURL(1024)
+        // 喜欢歌单只认第一首封面（与列表同源，首曲变化
+        // 背景随之更新）；普通歌单优先歌单封面。
+        if isLikedList {
+            return tracks.first?.album.picUrl?.resizedImageURL(1024)
+        }
+        return coverURL ?? tracks.first?.album.picUrl?.resizedImageURL(1024)
+    }
+
+    /// 喜欢歌单无封面回退红心渐变（深底）时前景恒为白色，
+    /// 不等融合背景的取色回报。
+    private var effectiveIsLight: Bool {
+        isLikedList && heroCoverURL == nil ? false : immersiveIsLight
+    }
+
+    @ViewBuilder
+    private var pageBackground: some View {
+        if isLikedList {
+            LikedPlaylistBackground(coverURL: heroCoverURL, isLight: $immersiveIsLight)
+        } else {
+            ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight)
+        }
     }
 
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: heroCoverURL, isLight: $immersiveIsLight)
+                pageBackground
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
-                        DetailCoverHero(
-                            coverURL: heroCoverURL,
-                            pageWidth: geometry.size.width,
-                            title: title,
-                            metadataLine: metadataLine,
-                            onTapCover: heroCoverURL.map { url in
-                                { previewImage = PreviewImage(url: url, title: title) }
+                        ZStack(alignment: .top) {
+                            DetailCoverHero(
+                                coverURL: heroCoverURL,
+                                pageWidth: geometry.size.width,
+                                title: title,
+                                metadataLine: metadataLine,
+                                onTapCover: heroCoverURL.map { url in
+                                    { previewImage = PreviewImage(url: url, title: title) }
+                                }
+                            )
+                            if isLikedList && heroCoverURL == nil {
+                                LikedHeartHeroMark(pageWidth: geometry.size.width)
                             }
-                        )
+                        }
 
                         DetailActionRow(
                             isPlayEnabled: !filteredTracks.isEmpty,
@@ -265,8 +295,8 @@ struct AccountPlaylistTracksView: View {
                 .zIndex(20)
             }
         }
-        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
-        .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
+        .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
         .playlistChainEntry()
         .fullScreenCover(item: $previewImage) { image in
@@ -522,7 +552,8 @@ struct PlatformAccountPlaylists: View {
             AccountPlaylistTracksView(
                 title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(1024),
-                platformName: "汽水音乐"
+                platformName: "汽水音乐",
+                isLikedList: list.isLiked
             ) {
                 let credential = await MainActor.run { QishuiSessionStore.shared.credential }
                 return try await QishuiCatalogService.playlistDetail(
@@ -543,7 +574,8 @@ struct PlatformAccountPlaylists: View {
             AccountPlaylistTracksView(
                 title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(1024),
-                platformName: "酷狗音乐"
+                platformName: "酷狗音乐",
+                isLikedList: list.name.contains("我喜欢")
             ) {
                 let rows = try await KugouAPI.shared.cloudPlaylistSongs(
                     id: list.id, cookie: kugou.cookie ?? "")
@@ -561,7 +593,8 @@ struct PlatformAccountPlaylists: View {
             AccountPlaylistTracksView(
                 title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(1024),
-                platformName: "QQ 音乐"
+                platformName: "QQ 音乐",
+                isLikedList: list.name.contains("我喜欢")
             ) {
                 try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
             }

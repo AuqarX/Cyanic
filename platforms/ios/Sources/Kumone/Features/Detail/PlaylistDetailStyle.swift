@@ -185,6 +185,46 @@ struct ToplistHeroView: View {
     }
 }
 
+/// 官方「我喜欢」歌单的沉浸背景：第一首歌曲封面的融合背景
+/// （与普通沉浸详情页同款真全屏）；歌单为空或首曲无封面时
+/// 回退红心渐变（深底，页面前景恒为白色，口径同
+/// LikedSongsView）。各平台喜欢歌单详情共用。
+struct LikedPlaylistBackground: View {
+    let coverURL: URL?
+    @Binding var isLight: Bool
+
+    var body: some View {
+        if let coverURL {
+            ArtistFusedBackground(imageURL: coverURL, isLight: $isLight)
+        } else {
+            LinearGradient(
+                stops: [
+                    .init(color: Theme.accent.opacity(0.88), location: 0),
+                    .init(color: Theme.accent.opacity(0.52), location: 0.45),
+                    .init(color: Color.black.opacity(0.88), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+/// 无封面回退时 Hero 区的红心标记（同 LikedSongsView）。
+struct LikedHeartHeroMark: View {
+    let pageWidth: CGFloat
+
+    var body: some View {
+        Image(systemName: "heart.fill")
+            .font(.system(size: 84, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.9))
+            .padding(.top, min(pageWidth, 560) * 0.34)
+            .accessibilityHidden(true)
+    }
+}
+
 /// 玻璃操作行：随机播放圆钮 + 播放胶囊（突出样式）+ 收藏圆钮。
 /// iOS/macOS 26 用原生 Liquid Glass 按钮（.glass / .glassProminent，
 /// 放进 GlassEffectContainer 协调形变），旧系统回落自绘玻璃。

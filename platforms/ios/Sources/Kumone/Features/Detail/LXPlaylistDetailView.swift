@@ -45,12 +45,18 @@ struct LXPlaylistDetailView: View {
     @StateObject private var model = LXPlaylistDetailViewModel()
     @StateObject private var favorites = FavoritesStore.shared
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @EnvironmentObject private var kugou: KugouSessionStore
+    @ObservedObject private var qishui = QishuiSessionStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var filter = ""
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
     @State private var previewImage: PreviewImage?
+    /// 本页歌单是否为当前账号的官方「我喜欢」歌单
+    /// （resolveLikedPlaylist 按平台账号歌单 id 核对）。
+    @State private var isLikedPlaylist = false
     #if os(iOS)
     @State private var showBatchDownload = false
     #endif
@@ -70,13 +76,34 @@ struct LXPlaylistDetailView: View {
         return favorites.contains(kind: .playlist, source: source.rawValue, providerID: detail.id)
     }
 
+    /// 喜欢歌单的沉浸封面：第一首歌曲封面（与列表同源，
+    /// 首曲变化后背景随之更新）。
+    private var likedCoverURL: URL? {
+        model.detail?.tracks.first?.album.picUrl?.resizedImageURL(1024)
+    }
+
+    /// 喜欢歌单无封面回退红心渐变（深底）时前景恒为白色，
+    /// 不等融合背景的取色回报。
+    private var effectiveIsLight: Bool {
+        isLikedPlaylist && likedCoverURL == nil ? false : immersiveIsLight
+    }
+
+    @ViewBuilder
+    private var pageBackground: some View {
+        if isLikedPlaylist {
+            LikedPlaylistBackground(coverURL: likedCoverURL, isLight: $immersiveIsLight)
+        } else {
+            ArtistFusedBackground(imageURL: model.detail?.coverURL?.resizedImageURL(512), isLight: $immersiveIsLight)
+        }
+    }
+
     var body: some View {
         GeometryReader { geometry in
             // 内容层尊重安全区：只有背景（ArtistFusedBackground 内部
             // ignoresSafeArea）与滚动区帧（detailFullBleedScroll）
             // 延伸到屏幕边缘，顶栏与内容留在安全区内。
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: model.detail?.coverURL?.resizedImageURL(512), isLight: $immersiveIsLight)
+                pageBackground
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
@@ -123,14 +150,17 @@ struct LXPlaylistDetailView: View {
                 .zIndex(20)
             }
         }
-        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
-        .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
+        .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
         // 歌单详情链入口：进页隐藏底栏 + 迷你播放器，
         // 下级页面靠栈深维持，返回列表恢复。
         .playlistChainEntry()
         .task {
             await model.load(source: source, playlistID: playlistID)
+        }
+        .task {
+            await resolveLikedPlaylist()
         }
         #if os(iOS)
         .fullScreenCover(item: $previewImage) { image in
@@ -146,14 +176,19 @@ struct LXPlaylistDetailView: View {
 
     @ViewBuilder
     private func content(_ detail: LXPlaylistDetail, pageWidth: CGFloat, topInset: CGFloat) -> some View {
-        DetailCoverHero(
-            coverURL: detail.coverURL?.resizedImageURL(1024),
-            pageWidth: pageWidth,
-            title: detail.name,
-            creatorName: detail.author,
-            metadataLine: metadataLine(detail),
-            onTapCover: { openCover(detail) }
-        )
+        ZStack(alignment: .top) {
+            DetailCoverHero(
+                coverURL: isLikedPlaylist ? likedCoverURL : detail.coverURL?.resizedImageURL(1024),
+                pageWidth: pageWidth,
+                title: detail.name,
+                creatorName: detail.author,
+                metadataLine: metadataLine(detail),
+                onTapCover: { openCover(detail) }
+            )
+            if isLikedPlaylist && likedCoverURL == nil {
+                LikedHeartHeroMark(pageWidth: pageWidth)
+            }
+        }
 
         DetailActionRow(
             isPlayEnabled: !detail.tracks.isEmpty,
@@ -266,7 +301,35 @@ struct LXPlaylistDetailView: View {
     }
 
     private func openCover(_ detail: LXPlaylistDetail) {
-        guard let url = detail.coverURL?.resizedImageURL(1024) else { return }
+        // 喜欢歌单预览的是首曲封面，与 Hero/背景同源。
+        guard let url = isLikedPlaylist ? likedCoverURL : detail.coverURL?.resizedImageURL(1024) else { return }
         previewImage = PreviewImage(url: url, title: detail.name)
+    }
+
+    /// 核对本页歌单是否为当前账号的官方「我喜欢」歌单：
+    /// 拉该平台账号歌单列表，按与 LikedSongsView 相同的
+    /// 识别口径找到喜欢歌单，再比对 id——只认账号自己的
+    /// 官方喜欢歌单，目录里的公开歌单不会误判。
+    /// 咪咕/酷我无账号喜欢歌单入口，不参与判定。
+    @MainActor
+    private func resolveLikedPlaylist() async {
+        #if os(iOS)
+        switch source {
+        case .tx:
+            guard let cookie = qqMusic.cookie,
+                  let lists = try? await QQMusicAPI.shared.userPlaylists(cookie: cookie) else { return }
+            isLikedPlaylist = lists.first(where: { $0.name.contains("我喜欢") })?.id == playlistID
+        case .kg:
+            guard let cookie = await kugou.cookieWithDevice(),
+                  let lists = try? await KugouAPI.shared.userPlaylists(cookie: cookie) else { return }
+            isLikedPlaylist = lists.first(where: { $0.name.contains("我喜欢") })?.id == playlistID
+        case .sd:
+            guard let credential = qishui.credential,
+                  let lists = try? await QishuiCatalogService.myPlaylists(credential: credential) else { return }
+            isLikedPlaylist = lists.first(where: \.isLiked)?.id == playlistID
+        default:
+            break
+        }
+        #endif
     }
 }

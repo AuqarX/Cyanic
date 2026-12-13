@@ -267,7 +267,8 @@ struct PlatformPlaylistSection: View {
                         AnyView(AccountPlaylistTracksView(
                             title: list.name,
                             coverURL: list.coverURL?.resizedImageURL(1024),
-                            platformName: "酷狗音乐"
+                            platformName: "酷狗音乐",
+                            isLikedList: list.name.contains("我喜欢")
                         ) {
                             let rows = try await KugouAPI.shared.cloudPlaylistSongs(
                                 id: list.id, cookie: cookie)
@@ -290,7 +291,8 @@ struct PlatformPlaylistSection: View {
                         AnyView(AccountPlaylistTracksView(
                             title: list.name,
                             coverURL: list.coverURL?.resizedImageURL(1024),
-                            platformName: "汽水音乐"
+                            platformName: "汽水音乐",
+                            isLikedList: list.isLiked
                         ) {
                             let credential = await MainActor.run { QishuiSessionStore.shared.credential }
                             return try await QishuiCatalogService.playlistDetail(

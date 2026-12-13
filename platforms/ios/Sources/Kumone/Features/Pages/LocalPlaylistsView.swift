@@ -1044,7 +1044,7 @@ struct LocalPlaylistDetailView: View {
             // 滚动区全出血，顶栏锚定状态栏+6。官方同步镜像
             // 到本地的云端歌单（各平台）与自建本地歌单共用本页。
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: backgroundCoverURL, isLight: $immersiveIsLight)
+                pageBackground
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
@@ -1082,8 +1082,8 @@ struct LocalPlaylistDetailView: View {
                 .zIndex(20)
             }
         }
-        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
-        .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
+        .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
         .alert("重命名歌单", isPresented: $showRename) {
             TextField("歌单名称", text: $renameText)
@@ -1120,15 +1120,20 @@ struct LocalPlaylistDetailView: View {
 
     @ViewBuilder
     private func content(_ playlist: LocalPlaylist, pageWidth: CGFloat) -> some View {
-        DetailCoverHero(
-            coverURL: heroCoverURL(playlist),
-            pageWidth: pageWidth,
-            title: playlist.name,
-            metadataLine: metadataLine(playlist),
-            onTapCover: heroCoverURL(playlist).map { url in
-                { previewImage = PreviewImage(url: url, title: playlist.name) }
+        ZStack(alignment: .top) {
+            DetailCoverHero(
+                coverURL: heroCoverURL(playlist),
+                pageWidth: pageWidth,
+                title: playlist.name,
+                metadataLine: metadataLine(playlist),
+                onTapCover: heroCoverURL(playlist).map { url in
+                    { previewImage = PreviewImage(url: url, title: playlist.name) }
+                }
+            )
+            if isMirroredLikedPlaylist && heroCoverURL(playlist) == nil {
+                LikedHeartHeroMark(pageWidth: pageWidth)
             }
-        )
+        }
 
         DetailActionRow(
             isPlayEnabled: !playlist.tracks.isEmpty,
@@ -1206,8 +1211,46 @@ struct LocalPlaylistDetailView: View {
         playlist.flatMap { heroCoverURL($0) }
     }
 
+    /// 同步到本地的官方「我喜欢」歌单副本：按来源平台与
+    /// 官方歌单名判定（自建本地歌单 remoteSource 为空，
+    /// 不会误判）。哔哩哔哩收藏夹不是加爱心喜欢歌单，
+    /// 不参与判定。
+    private var isMirroredLikedPlaylist: Bool {
+        guard let playlist, let source = playlist.remoteSource?.lowercased() else { return false }
+        switch source {
+        case "netease", "wy":
+            return playlist.name.hasSuffix("喜欢的音乐")
+        case "qq", "tx", "kugou", "kg":
+            return playlist.name == "我喜欢"
+        case "qishui", "sd":
+            return playlist.name == "我喜欢" || playlist.name.hasSuffix("喜欢的音乐")
+        default:
+            return false
+        }
+    }
+
+    /// 喜欢歌单无封面回退红心渐变（深底）时前景恒为白色，
+    /// 不等融合背景的取色回报。
+    private var effectiveIsLight: Bool {
+        isMirroredLikedPlaylist && backgroundCoverURL == nil ? false : immersiveIsLight
+    }
+
+    @ViewBuilder
+    private var pageBackground: some View {
+        if isMirroredLikedPlaylist {
+            LikedPlaylistBackground(coverURL: backgroundCoverURL, isLight: $immersiveIsLight)
+        } else {
+            ArtistFusedBackground(imageURL: backgroundCoverURL, isLight: $immersiveIsLight)
+        }
+    }
+
     private func heroCoverURL(_ playlist: LocalPlaylist) -> URL? {
-        playlist.coverURL?.resizedImageURL(1024)
+        // 喜欢歌单副本只认第一首封面（与列表同源，首曲
+        // 变化背景随之更新）；普通歌单优先歌单封面。
+        if isMirroredLikedPlaylist {
+            return playlist.tracks.first?.album.picUrl?.resizedImageURL(1024)
+        }
+        return playlist.coverURL?.resizedImageURL(1024)
             ?? playlist.tracks.first?.album.picUrl?.resizedImageURL(1024)
     }
 

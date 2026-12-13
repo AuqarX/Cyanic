@@ -121,6 +121,34 @@ struct PlaylistDetailView: View {
         model.detail?.creator?.userId == account.profile?.userId
     }
 
+    /// 官方「我喜欢的音乐」：入口显式标记，或详情 specialType==5
+    /// 自识别（我的页分区、账号歌单等入口不带标记，必须靠
+    /// specialType 兜底，否则喜欢歌单会按普通歌单渲染）。
+    private var isLikedPlaylist: Bool {
+        isLikedList || model.detail?.specialType == 5
+    }
+
+    /// 喜欢歌单的沉浸封面：第一首歌曲封面（与列表同源，
+    /// 首曲变化后背景随之更新）。
+    private var likedCoverURL: URL? {
+        model.tracks.first?.album.picUrl?.resizedImageURL(1024)
+    }
+
+    /// 喜欢歌单无封面回退红心渐变（深底）时前景恒为白色，
+    /// 不等融合背景的取色回报。
+    private var effectiveIsLight: Bool {
+        isLikedPlaylist && likedCoverURL == nil ? false : immersiveIsLight
+    }
+
+    @ViewBuilder
+    private var pageBackground: some View {
+        if isLikedPlaylist {
+            LikedPlaylistBackground(coverURL: likedCoverURL, isLight: $immersiveIsLight)
+        } else {
+            ArtistFusedBackground(imageURL: model.detail?.coverImgUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
+        }
+    }
+
     private var isFavorite: Bool {
         guard let detail = model.detail else { return false }
         return favorites.contains(kind: .playlist, source: "wy", providerID: String(detail.id))
@@ -136,7 +164,7 @@ struct PlaylistDetailView: View {
             // ignoresSafeArea）与滚动区帧（detailFullBleedScroll）
             // 延伸到屏幕边缘，顶栏与内容留在安全区内。
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: model.detail?.coverImgUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
+                pageBackground
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
@@ -183,8 +211,8 @@ struct PlaylistDetailView: View {
                 .zIndex(20)
             }
         }
-        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
-        .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
+        .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
         // 歌单详情链入口（含 toplist 变体）：进页隐藏底栏 +
         // 迷你播放器，下级页面靠栈深维持，返回列表恢复。
@@ -215,15 +243,20 @@ struct PlaylistDetailView: View {
                 onTapCover: { openCover(detail) }
             )
         } else {
-            DetailCoverHero(
-                coverURL: detail.coverImgUrl?.resizedImageURL(1024),
-                pageWidth: pageWidth,
-                title: isLikedList ? String(localized: "我喜欢的音乐") : detail.name,
-                creatorName: isLikedList ? nil : detail.creator?.nickname,
-                creatorAvatarURL: isLikedList ? nil : detail.creator?.avatarUrl?.resizedImageURL(96),
-                metadataLine: metadataLine(detail),
-                onTapCover: { openCover(detail) }
-            )
+            ZStack(alignment: .top) {
+                DetailCoverHero(
+                    coverURL: isLikedPlaylist ? likedCoverURL : detail.coverImgUrl?.resizedImageURL(1024),
+                    pageWidth: pageWidth,
+                    title: isLikedPlaylist ? String(localized: "我喜欢的音乐") : detail.name,
+                    creatorName: isLikedPlaylist ? nil : detail.creator?.nickname,
+                    creatorAvatarURL: isLikedPlaylist ? nil : detail.creator?.avatarUrl?.resizedImageURL(96),
+                    metadataLine: metadataLine(detail),
+                    onTapCover: { openCover(detail) }
+                )
+                if isLikedPlaylist && likedCoverURL == nil {
+                    LikedHeartHeroMark(pageWidth: pageWidth)
+                }
+            }
         }
 
         DetailActionRow(
@@ -312,7 +345,7 @@ struct PlaylistDetailView: View {
             }
         ]
 
-        if isLikedList {
+        if isLikedPlaylist {
             items.append(ArtistMenuItem(id: "heartbeat", title: "心动模式", systemImage: "heart.circle") {
                 startHeartbeat()
             })
@@ -425,7 +458,8 @@ struct PlaylistDetailView: View {
     }
 
     private func openCover(_ detail: PlaylistDetail) {
-        guard let url = detail.coverImgUrl?.resizedImageURL(1024) else { return }
+        // 喜欢歌单预览的是首曲封面，与 Hero/背景同源。
+        guard let url = isLikedPlaylist ? likedCoverURL : detail.coverImgUrl?.resizedImageURL(1024) else { return }
         previewImage = PreviewImage(url: url, title: detail.name)
     }
 }
