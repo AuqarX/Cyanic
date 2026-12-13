@@ -149,8 +149,14 @@ struct PlaylistDetailView: View {
         }
     }
 
+    /// 已登录且非自己/我喜欢歌单时以官方订阅状态为准，其余看本地收藏。
+    private var usesOfficialCollect: Bool {
+        account.isLoggedIn && !isOwnPlaylist && !isLikedPlaylist
+    }
+
     private var isFavorite: Bool {
         guard let detail = model.detail else { return false }
+        if usesOfficialCollect { return detail.subscribed }
         return favorites.contains(kind: .playlist, source: "wy", providerID: String(detail.id))
     }
 
@@ -219,6 +225,7 @@ struct PlaylistDetailView: View {
         .playlistChainEntry()
         .task(id: playlistID) {
             await model.load()
+            syncCollectMirror()
         }
         #if os(iOS)
         .fullScreenCover(item: $previewImage) { image in
@@ -349,22 +356,6 @@ struct PlaylistDetailView: View {
             items.append(ArtistMenuItem(id: "heartbeat", title: "心动模式", systemImage: "heart.circle") {
                 startHeartbeat()
             })
-        } else if !isOwnPlaylist {
-            let subscribed = model.detail?.subscribed ?? false
-            items.append(ArtistMenuItem(
-                id: "subscribe",
-                title: subscribed ? "取消订阅" : "订阅到网易云",
-                systemImage: subscribed ? "checkmark" : "plus"
-            ) {
-                guard let detail = model.detail else { return }
-                if isUpdatingSubscription {
-                    ToastCenter.shared.show(String(localized: "正在更新订阅状态"))
-                } else if account.isLoggedIn {
-                    toggleSubscribe(detail)
-                } else {
-                    ToastCenter.shared.show(String(localized: "登录后可订阅歌单"))
-                }
-            })
         }
 
         #if os(iOS)
@@ -383,7 +374,10 @@ struct PlaylistDetailView: View {
             systemImage: "arrow.clockwise",
             showsDividerBefore: true
         ) {
-            Task { await model.load() }
+            Task {
+                await model.load()
+                syncCollectMirror()
+            }
         })
 
         return items
@@ -407,16 +401,51 @@ struct PlaylistDetailView: View {
                     context: .playlist(id: playlistID, name: detail.name))
     }
 
+    /// 收藏歌单：已登录且非自己/我喜欢歌单时同步官方订阅并镜像本地；
+    /// 自己/我喜欢歌单与未登录时只做本地收藏并明说。
     private func toggleFavorite(_ detail: PlaylistDetail) {
-        let added = favorites.toggle(
-            kind: .playlist,
-            source: "wy",
-            providerID: String(detail.id),
-            name: detail.name,
-            coverURL: detail.coverImgUrl,
-            subtitle: detail.creator?.nickname
-        )
-        ToastCenter.shared.show(added ? "已收藏歌单到本地" : "已取消本地歌单收藏")
+        guard usesOfficialCollect else {
+            let added = favorites.toggle(
+                kind: .playlist,
+                source: "wy",
+                providerID: String(detail.id),
+                name: detail.name,
+                coverURL: detail.coverImgUrl,
+                subtitle: detail.creator?.nickname
+            )
+            if account.isLoggedIn {
+                ToastCenter.shared.show(added ? "已收藏歌单到本地" : "已取消本地歌单收藏")
+            } else {
+                ToastCenter.shared.show(added ? "已收藏歌单到本地 · 登录网易云后可同步官方" : "已取消本地歌单收藏")
+            }
+            return
+        }
+        guard !isUpdatingSubscription else {
+            ToastCenter.shared.show(String(localized: "正在更新收藏状态"))
+            return
+        }
+        let target = !detail.subscribed
+        isUpdatingSubscription = true
+        Task { @MainActor in
+            defer { isUpdatingSubscription = false }
+            do {
+                try await OfficialCollectionsService.setPlaylistCollected(
+                    platform: .wy, playlistID: String(detail.id), name: detail.name,
+                    coverURL: detail.coverImgUrl, collected: target)
+                model.detail?.subscribed = target
+                ToastCenter.shared.show(target ? "已收藏歌单" : "已取消收藏")
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 进页后把本地镜像对齐官方订阅状态（官方为准）。
+    private func syncCollectMirror() {
+        guard usesOfficialCollect, let detail = model.detail else { return }
+        OfficialCollectionsService.mirrorPlaylist(
+            platform: .wy, playlistID: String(detail.id), name: detail.name,
+            coverURL: detail.coverImgUrl, collected: detail.subscribed)
     }
 
     private func startHeartbeat() {
@@ -436,24 +465,6 @@ struct PlaylistDetailView: View {
             } catch {
                 ToastCenter.shared.show(error.localizedDescription)
             }
-        }
-    }
-
-    private func toggleSubscribe(_ detail: PlaylistDetail) {
-        guard account.isLoggedIn, !isUpdatingSubscription else { return }
-        let targetSubscribed = !detail.subscribed
-        isUpdatingSubscription = true
-        Task { @MainActor in
-            defer { isUpdatingSubscription = false }
-            do {
-                try await NeteaseAPI.subscribePlaylist(id: detail.id, subscribe: targetSubscribed)
-            } catch {
-                ToastCenter.shared.show(error.localizedDescription)
-                return
-            }
-            model.detail?.subscribed = targetSubscribed
-            ToastCenter.shared.show(targetSubscribed ? "已订阅到网易云" : "已取消网易云订阅")
-            await account.refreshLibrary()
         }
     }
 

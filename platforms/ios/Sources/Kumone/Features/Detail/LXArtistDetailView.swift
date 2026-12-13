@@ -62,8 +62,11 @@ private final class LXArtistDetailViewModel: ObservableObject {
 /// Source-native artist results. Unlike the NetEase artist page, this view
 /// keeps the selected LX catalogue attached to both search and playback.
 /// Layout mirrors the NetEase artist page (full-bleed hero, glass buttons,
-/// preview list); controls without LX data behind them are dropped rather
-/// than faked — no follow/latest-release/albums/similar sections here.
+/// preview list). Follow syncs through the platform's official endpoint
+/// where one exists （网易云/QQ/酷狗/汽水） and mirrors into the local
+///收藏歌手 list; 酷我/咪咕 have no official follow endpoint and stay
+/// local-only with honest copy. Sections without LX data behind them
+/// (latest-release/albums/similar) are dropped rather than faked.
 struct LXArtistDetailView: View {
     let source: LXCatalogPlatform
     let artistName: String
@@ -85,6 +88,31 @@ struct LXArtistDetailView: View {
     @State private var scrollTopInset: CGFloat = 0
     @State private var showInfo = false
     @State private var showAllSongs = false
+    /// Official artist id resolved from tracks / catalogue search when the
+    /// entry did not carry one.
+    @State private var resolvedArtistID: String?
+    /// Follow state shown by menu + hero; nil while the official state is
+    /// still being read back.
+    @State private var followState: Bool?
+    @State private var followBusy = false
+
+    private var effectiveArtistID: String? {
+        if let artistID, !artistID.isEmpty { return artistID }
+        return resolvedArtistID
+    }
+
+    private var hasOfficialFollow: Bool {
+        OfficialCollectionsService.hasOfficialAccount(source)
+    }
+
+    private var localFollowKey: String {
+        effectiveArtistID ?? "name:\(artistName)"
+    }
+
+    private var isFollowed: Bool {
+        followState ?? favorites.contains(kind: .artist, source: source.rawValue,
+                                          providerID: localFollowKey)
+    }
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -198,6 +226,7 @@ struct LXArtistDetailView: View {
         .artistNavigationChromeHidden()
         .task(id: "\(source.rawValue)-\(artistID ?? artistName)") {
             await model.load(source: source, artistName: artistName, artistID: artistID)
+            await refreshFollowState()
         }
         .sheet(isPresented: $showInfo) {
             ArtistInfoSheet(
@@ -218,11 +247,110 @@ struct LXArtistDetailView: View {
         }
     }
 
+    // MARK: - Follow (official sync + local mirror)
+
+    /// Resolves the official artist id when the entry did not carry one:
+    /// Qishui/NetEase ids ride on the loaded tracks' artist refs; QQ/Kugou
+    /// resolve through catalogue singer search.
+    private func resolveArtistIDIfNeeded() async {
+        guard effectiveArtistID == nil else { return }
+        switch source {
+        case .sd, .wy:
+            let target = artistName.lowercased()
+            for track in model.tracks {
+                for artist in track.artists where artist.id > 0 {
+                    let name = artist.name.lowercased()
+                    if name == target || name.contains(target) || target.contains(name) {
+                        resolvedArtistID = String(artist.id)
+                        return
+                    }
+                }
+            }
+            if source == .sd, let credential = QishuiSessionStore.shared.credential,
+               let artists = try? await QishuiCatalogService.collectedArtists(credential: credential),
+               let match = artists.first(where: { $0.name == artistName }) {
+                resolvedArtistID = match.id
+            }
+        case .tx, .kg:
+            resolvedArtistID = await LXCatalogService.resolveArtistID(source: source, name: artistName)
+        case .kw, .mg, .aggregate:
+            break
+        }
+    }
+
+    /// Reads the official follow state back (official wins) and mirrors it
+    /// into the local收藏歌手 list.
+    private func refreshFollowState() async {
+        await resolveArtistIDIfNeeded()
+        guard hasOfficialFollow, OfficialCollectionsService.isLoggedIn(source),
+              let id = effectiveArtistID else {
+            followState = favorites.contains(kind: .artist, source: source.rawValue,
+                                             providerID: localFollowKey)
+            return
+        }
+        guard let state = await OfficialCollectionsService.artistFollowState(
+            platform: source, artistID: id, name: artistName) else { return }
+        followState = state
+        OfficialCollectionsService.mirrorArtist(
+            platform: source, artistID: id, name: artistName,
+            avatarURL: resolvedImageURL?.absoluteString, followed: state)
+        // Drop any stale name-keyed local entry from a logged-out session.
+        favorites.setCollected(kind: .artist, source: source.rawValue,
+                               providerID: "name:\(artistName)", name: artistName,
+                               collected: false)
+    }
+
+    private func toggleFollow() {
+        guard !followBusy else { return }
+        if hasOfficialFollow && !OfficialCollectionsService.isLoggedIn(source) {
+            ToastCenter.shared.show(String(localized: "登录后可关注歌手"))
+            return
+        }
+        let target = !isFollowed
+        followBusy = true
+        Task {
+            defer { followBusy = false }
+            if hasOfficialFollow {
+                await resolveArtistIDIfNeeded()
+                guard let id = effectiveArtistID else {
+                    ToastCenter.shared.show("未能识别该歌手在\(source.displayName)的账号")
+                    return
+                }
+                do {
+                    try await OfficialCollectionsService.setArtistFollowed(
+                        platform: source, artistID: id, name: artistName,
+                        avatarURL: resolvedImageURL?.absoluteString, followed: target)
+                    followState = target
+                    ToastCenter.shared.show(target ? "已关注歌手" : "已取消关注")
+                } catch {
+                    ToastCenter.shared.show(error.localizedDescription)
+                }
+            } else {
+                favorites.setCollected(
+                    kind: .artist, source: source.rawValue, providerID: localFollowKey,
+                    name: artistName, coverURL: resolvedImageURL?.absoluteString,
+                    subtitle: source.displayName, collected: target)
+                followState = target
+                let note = source == .mg ? "咪咕官方关注接口未开放" : "\(source.displayName)暂无官方同步"
+                ToastCenter.shared.show(target ? "已关注歌手到本地 · \(note)" : "已取消关注")
+            }
+        }
+    }
+
     // MARK: - … menu (glass card items, all wired to real actions)
 
     private var menuItems: [ArtistMenuItem] {
         [
-            ArtistMenuItem(id: "info", title: "艺人简介", systemImage: "info.circle") {
+            ArtistMenuItem(
+                id: "follow",
+                title: isFollowed ? "取消关注" : "关注歌手",
+                systemImage: isFollowed ? "star.fill" : "star",
+                isEnabled: !followBusy
+            ) {
+                toggleFollow()
+            },
+            ArtistMenuItem(id: "info", title: "艺人简介", systemImage: "info.circle",
+                           showsDividerBefore: true) {
                 showInfo = true
             },
             ArtistMenuItem(
@@ -283,6 +411,11 @@ struct LXArtistDetailView: View {
                 ArtistHeroButton(id: "shuffle", systemImage: "shuffle",
                                  isDisabled: model.tracks.isEmpty, accessibilityLabel: "随机播放") {
                     player.play(tracks: model.tracks.shuffled(), source: .none)
+                },
+                ArtistHeroButton(id: "follow", systemImage: isFollowed ? "star.fill" : "star",
+                                 isDisabled: followBusy,
+                                 accessibilityLabel: isFollowed ? "取消关注" : "关注歌手") {
+                    toggleFollow()
                 }
             ],
             isCompact: isCompact

@@ -4,6 +4,7 @@ import Combine
 enum FavoriteCollectionKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case playlist
     case album
+    case artist
 
     var id: String { rawValue }
 
@@ -11,6 +12,7 @@ enum FavoriteCollectionKind: String, Codable, CaseIterable, Identifiable, Sendab
         switch self {
         case .playlist: return "歌单"
         case .album: return "专辑"
+        case .artist: return "歌手"
         }
     }
 }
@@ -132,6 +134,36 @@ final class FavoritesStore: ObservableObject {
 
     func remove(_ item: FavoriteCollection) {
         items.removeAll { $0.id == item.id }
+        persistCollections()
+    }
+
+    /// Local bookmarks of one kind, newest first.
+    func collections(kind: FavoriteCollectionKind) -> [FavoriteCollection] {
+        items.filter { $0.kind == kind }
+    }
+
+    /// Explicitly sets a bookmark to the given state instead of toggling.
+    /// Official-sync paths use this so the local mirror can be forced to the
+    /// provider's read-back state (official state wins); a no-op when the
+    /// bookmark already matches, except that name/cover refresh in place.
+    func setCollected(kind: FavoriteCollectionKind, source: String, providerID: String,
+                      name: String, coverURL: String? = nil, subtitle: String? = nil,
+                      collected: Bool) {
+        let id = Self.key(kind: kind, source: source, providerID: providerID)
+        if collected {
+            if let index = items.firstIndex(where: { $0.id == id }) {
+                items[index].name = name
+                if let coverURL { items[index].coverURL = coverURL }
+                if let subtitle { items[index].subtitle = subtitle }
+                items[index].updatedAt = .now
+            } else {
+                items.insert(FavoriteCollection(kind: kind, source: source, providerID: providerID,
+                                                name: name, coverURL: coverURL, subtitle: subtitle),
+                             at: 0)
+            }
+        } else {
+            items.removeAll { $0.id == id }
+        }
         persistCollections()
     }
 

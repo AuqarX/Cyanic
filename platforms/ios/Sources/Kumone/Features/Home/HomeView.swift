@@ -53,6 +53,26 @@ final class HomeViewModel: ObservableObject {
     @Published var chartPreviews: [Int: [Track]] = [:]
     /// 「根据你喜爱的歌曲为你推荐」：红心歌曲的相似歌曲汇总。
     @Published var likedSimilarTracks: [Track] = []
+    /// LX 官方排行榜分页区：每个官方榜的前 3 首（键为榜单 LX id）。
+    @Published var lxChartPreviews: [String: [Track]] = [:]
+    /// LX 雷达等价分区：最新/更多歌单。
+    @Published var lxHotPlaylists: [LXPlaylistSummary] = []
+    /// LX 新碟上架（QQ 官方新碟接口；其余平台为空，走新歌速递）。
+    @Published var lxNewAlbums: [LXCatalogService.LXAlbumSummary] = []
+    /// LX 新歌速递：新歌榜前 8 首。
+    @Published var lxNewSongs: [Track] = []
+    @Published var lxNewSongsFromChart = false
+    /// LX 推荐歌手。
+    @Published var lxHotArtists: [LXCatalogService.LXArtistSummary] = []
+    /// LX「根据你喜爱的歌曲为你推荐」：本地红心歌手的同歌手歌曲汇总。
+    @Published var lxLikedSimilarTracks: [Track] = []
+    /// 部分分区加载失败时的页面提示（整页仍有内容时展示）。
+    @Published var lxSectionError: String?
+
+    /// LX 官方排行榜分页区实际展示的榜：已拉到预览的官方榜（最多 6 个）。
+    var lxOfficialCharts: [LXPlaylistSummary] {
+        Array(lxToplists.filter { !(lxChartPreviews[$0.id] ?? []).isEmpty }.prefix(6))
+    }
 
     /// 官方排行榜分页区实际展示的榜：官方四榜里已拉到预览的，
     /// 按热歌→新歌→飙升→原创顺序；预览拉取失败的榜不占页。
@@ -100,6 +120,14 @@ final class HomeViewModel: ObservableObject {
         lxToplists = []
         chartPreviews = [:]
         likedSimilarTracks = []
+        lxChartPreviews = [:]
+        lxHotPlaylists = []
+        lxNewAlbums = []
+        lxNewSongs = []
+        lxNewSongsFromChart = false
+        lxHotArtists = []
+        lxLikedSimilarTracks = []
+        lxSectionError = nil
     }
 
     private func apply(_ snapshot: HomeRecommendationCache.Snapshot) {
@@ -114,6 +142,14 @@ final class HomeViewModel: ObservableObject {
         lxToplists = snapshot.lxToplists ?? []
         chartPreviews = snapshot.chartPreviews
         likedSimilarTracks = snapshot.likedSimilarTracks
+        lxChartPreviews = snapshot.lxChartPreviews
+        lxHotPlaylists = snapshot.lxHotPlaylists
+        lxNewAlbums = snapshot.lxNewAlbums
+        lxNewSongs = snapshot.lxNewSongs
+        lxNewSongsFromChart = snapshot.lxNewSongsFromChart
+        lxHotArtists = snapshot.lxHotArtists
+        lxLikedSimilarTracks = snapshot.lxLikedSimilarTracks
+        lxSectionError = nil
         state = snapshot.hasContent ? .loaded : .idle
     }
 
@@ -132,7 +168,14 @@ final class HomeViewModel: ObservableObject {
                 lxRecommendPlaylists: lxRecommendPlaylists,
                 lxToplists: lxToplists,
                 chartPreviews: chartPreviews,
-                likedSimilarTracks: likedSimilarTracks
+                likedSimilarTracks: likedSimilarTracks,
+                lxChartPreviews: lxChartPreviews,
+                lxHotPlaylists: lxHotPlaylists,
+                lxNewAlbums: lxNewAlbums,
+                lxNewSongs: lxNewSongs,
+                lxNewSongsFromChart: lxNewSongsFromChart,
+                lxHotArtists: lxHotArtists,
+                lxLikedSimilarTracks: lxLikedSimilarTracks
             ),
             for: cacheKey(for: activeRequest)
         )
@@ -283,9 +326,16 @@ final class HomeViewModel: ObservableObject {
             recommendTracks = tracks
             dailyFirstCover = tracks.first?.album.picUrl
                 ?? content.playlists.first?.coverURL
+            // 非网易平台按网易推荐页的分区结构补齐：官方排行榜分页、
+            // 最新歌单、红心相似推荐、新碟/新歌速递、推荐歌手。
+            if platform != .wy {
+                await loadLXHomeExtras(platform: platform, variety: variety, generation: generation)
+                guard generation == loadGeneration else { return }
+            }
             saveSnapshot()
             state = recommendTracks.isEmpty && lxRecommendPlaylists.isEmpty && lxToplists.isEmpty
                 && toplists.isEmpty && recommendPlaylists.isEmpty
+                && lxHotPlaylists.isEmpty && lxNewSongs.isEmpty
                 ? .error("LX 暂无推荐结果，请检查网络或切换推荐平台")
                 : .loaded
             return
@@ -397,6 +447,98 @@ final class HomeViewModel: ObservableObject {
         }
     }
 
+    /// 非网易 LX 平台的网易式分区数据：官方排行榜前 3 首预览、
+    /// 最新歌单（雷达等价位）、红心相似推荐、新碟上架（QQ）、
+    /// 新歌速递（新歌榜）、推荐歌手。单分区失败只降级该分区并
+    /// 在页面顶部提示，不拖垮整页；刷新时 variety 轮换歌单页码。
+    private func loadLXHomeExtras(platform: LXCatalogPlatform, variety: Bool, generation: Int) async {
+        var failures = 0
+
+        // 官方排行榜预览 + 新歌速递：前 6 个官方榜各拉全榜，
+        // 预览取前 3 首，名字带「新歌」的榜顺带供新歌速递。
+        let charts = Array(lxToplists.prefix(6))
+        if !charts.isEmpty {
+            let fetched = await withTaskGroup(of: (String, [Track]).self) { group in
+                for chart in charts {
+                    group.addTask {
+                        let bareID = chart.id.hasPrefix("top:") ? String(chart.id.dropFirst(4)) : chart.id
+                        let detail = try? await LXCatalogService.toplistDetail(source: platform, id: bareID)
+                        return (chart.id, detail?.tracks ?? [])
+                    }
+                }
+                var byID: [String: [Track]] = [:]
+                for await (id, tracks) in group where !tracks.isEmpty {
+                    byID[id] = tracks
+                }
+                return byID
+            }
+            guard generation == loadGeneration else { return }
+            lxChartPreviews = fetched.mapValues { Array($0.prefix(3)) }
+            if fetched.isEmpty { failures += 1 }
+            if let newSongChart = charts.first(where: { $0.name.contains("新歌") }),
+               let tracks = fetched[newSongChart.id], !tracks.isEmpty {
+                lxNewSongs = Array(tracks.prefix(8))
+                lxNewSongsFromChart = true
+            } else {
+                lxNewSongs = []
+                lxNewSongsFromChart = false
+            }
+        } else {
+            lxChartPreviews = [:]
+            lxNewSongs = []
+            lxNewSongsFromChart = false
+        }
+
+        // 最新歌单（雷达等价位）；刷新时翻到第 2 页轮换内容。
+        do {
+            lxHotPlaylists = try await LXCatalogService.sortedSonglists(
+                platform: platform, category: "最新", page: variety ? 2 : 1, limit: 12)
+        } catch {
+            lxHotPlaylists = []
+            failures += 1
+        }
+        guard generation == loadGeneration else { return }
+
+        // 新碟上架（QQ 官方新碟接口）与推荐歌手并行拉。
+        async let albumsTask = LXCatalogService.newAlbums(platform: platform, limit: 12)
+        async let artistsTask = LXCatalogService.hotArtists(platform: platform, limit: 12)
+        lxNewAlbums = await albumsTask
+        var artists = await artistsTask
+        guard generation == loadGeneration else { return }
+        if artists.isEmpty {
+            // 无官方歌手列表接口的平台（酷我/咪咕/汽水）：从本轮
+            // 官方推荐歌曲的歌手派生，数据仍是该平台真实目录。
+            artists = Self.derivedArtists(from: recommendTracks, platform: platform)
+        }
+        lxHotArtists = artists
+
+        // 红心相似推荐：本地红心歌曲（该平台）的歌手种子搜索汇总。
+        let seeds = FavoritesStore.shared.tracks.filter { ($0.source ?? "") == platform.rawValue }
+        lxLikedSimilarTracks = seeds.isEmpty
+            ? []
+            : await LXCatalogService.likedSimilarTracks(platform: platform, seeds: seeds)
+        guard generation == loadGeneration else { return }
+
+        lxSectionError = failures > 0 ? "部分推荐内容加载失败，下拉可重试" : nil
+    }
+
+    private static func derivedArtists(from tracks: [Track], platform: LXCatalogPlatform) -> [LXCatalogService.LXArtistSummary] {
+        var seen: Set<String> = []
+        var result: [LXCatalogService.LXArtistSummary] = []
+        for track in tracks {
+            for artist in track.artists where !artist.name.isEmpty {
+                guard seen.insert(artist.name).inserted else { continue }
+                result.append(LXCatalogService.LXArtistSummary(
+                    id: platform == .sd && artist.id > 0 ? String(artist.id) : "",
+                    name: artist.name,
+                    avatarURL: artist.picUrl ?? track.album.picUrl,
+                    source: platform))
+                if result.count >= 12 { return result }
+            }
+        }
+        return result
+    }
+
     /// 官方四榜各拉前 3 首真实歌曲（ToplistItem 自带的预览
     /// 只有歌名/歌手字符串，没有封面也不能播）。
     private func loadChartPreviews(generation: Int) async {
@@ -495,6 +637,8 @@ struct HomeView: View {
     @State private var lxChartCovers: [String: [URL]] = [:]
     /// 官方榜全量歌曲缓存（点行播放时拉一次，之后直接用）。
     @State private var chartFullTracks: [Int: [Track]] = [:]
+    /// LX 官方榜全量歌曲缓存（键为榜单 LX id）。
+    @State private var lxChartFullTracks: [String: [Track]] = [:]
     @State private var coverToken = UUID()
 
     var body: some View {
@@ -675,12 +819,21 @@ struct HomeView: View {
                     if part.count > 1 { assigned[chart.id] = part }
                 }
             }
-            // 漫游卡用 LX 推荐流的封面；心动模式仍是网易云红心歌曲，
-            // 封面不能跟着清空，否则「进软件后这两张卡一直没有图，切平台回来才恢复」。
-            let likedIDs = Array(account.likedTrackIDs.prefix(8))
+            // 漫游卡用 LX 推荐流的封面。心动模式封面：网易平台仍是
+            // 网易云红心歌曲；其余平台用本地红心歌曲 + 红心相似推荐
+            // 的封面。封面不能跟着清空，否则「进软件后这两张卡一直
+            // 没有图，切平台回来才恢复」。
             var likedTracks: [Track] = []
-            if !likedIDs.isEmpty {
-                likedTracks = (try? await NeteaseAPI.songDetails(ids: likedIDs))?.songs ?? []
+            if model.activePlatform == .wy {
+                let likedIDs = Array(account.likedTrackIDs.prefix(8))
+                if !likedIDs.isEmpty {
+                    likedTracks = (try? await NeteaseAPI.songDetails(ids: likedIDs))?.songs ?? []
+                }
+            } else {
+                let seeds = FavoritesStore.shared.tracks.filter {
+                    ($0.source ?? "") == model.activePlatform.rawValue
+                }
+                likedTracks = seeds + model.lxLikedSimilarTracks
             }
             guard coverToken == token else { return }
             lxChartCovers = assigned
@@ -761,22 +914,9 @@ struct HomeView: View {
 #endif
             if model.activePlatform == .wy {
                 featureCards
+            } else {
+                lxFeatureCards
             }
-            #if os(iOS)
-            if model.activePlatform != .wy && platformSignedIn {
-                NavigationLink(value: Destination.daily) {
-                    FeatureCard(
-                        title: "每日推荐",
-                        subtitle: "根据你的口味生成",
-                        icon: "calendar",
-                        coverURL: model.dailyFirstCover?.resizedImageURL(512),
-                        showsDate: true
-                    )
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, Theme.Layout.contentInset)
-            }
-            #endif
 
             #if os(iOS)
             // QQ 音乐 home has no 我的歌单 shelf; account playlists live on the account page.
@@ -786,58 +926,368 @@ struct HomeView: View {
             }
             #endif
 
-            // 网易平台与网易模式共用同一套新分区（官方排行榜分页、
-            // 推荐歌单、雷达、红心相似推荐）；其他平台保留各自的
-            // 平台榜单与推荐歌曲。
+            // 网易平台与网易模式共用同一套新分区；其余平台按同一
+            // 分区结构与版式重做（官方排行榜分页 / 推荐歌单 /
+            // 最新歌单 / 红心相似推荐 / 新碟或新歌速递 / 推荐歌手），
+            // 数据换各平台官方接口。
             if model.activePlatform == .wy {
                 netEaseHomeSections
-            } else if !model.lxToplists.isEmpty || !model.recommendTracks.isEmpty || !model.lxRecommendPlaylists.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !model.lxToplists.isEmpty {
-                        Shelf(title: "官方排行榜", rowHeight: 208) {
-                            ForEach(model.lxToplists) { chart in
-                                lxPlaylistCard(chart)
-                            }
-                        }
-                    }
-                    if model.activePlatform == .sd {
-                        // 汽水的场景入口改成「点一下随机播放」的卡片，不再依赖歌单封面。
-                        // 与上方排行榜卡片拉开距离，否则两排标题贴在一起。
-                        QishuiSceneRadio()
-                            .padding(.top, 22)
-                    } else if model.lxToplists.isEmpty, !model.lxRecommendPlaylists.isEmpty {
-                        Shelf(title: "热门歌单", rowHeight: 208) {
-                            ForEach(model.lxRecommendPlaylists.prefix(12)) { playlist in
-                                lxPlaylistCard(playlist)
-                            }
-                        }
-                    }
-                    if !model.recommendTracks.isEmpty {
-                        HStack(alignment: .center, spacing: 8) {
-                            SectionHeader(title: model.activePlatform == .wy
-                                          ? "热门歌曲"
-                                          : (model.activePlatform == .sd ? "汽水推荐歌曲" : "推荐歌曲"))
-                            #if os(iOS)
-                            TrackBatchDownloadButton(tracks: model.recommendTracks)
-                            #endif
-                        }
-                        .padding(.horizontal, Theme.Layout.contentInset)
-                        // 上方若是横向卡片架，标题需要留出呼吸空间，否则两行文字会贴在一起。
-                        .padding(.top, (model.activePlatform == .sd || !model.lxRecommendPlaylists.isEmpty) ? 26 : 0)
-                        TrackListView(tracks: model.recommendTracks, showsSummary: false, showsBatchDownload: false)
-                            .padding(.horizontal, Theme.Layout.contentInset - 10)
-                    }
-                    // 汽水没有歌单广场，用官方搜索补两条风格内容，避免只有场景电台。
-                    if model.activePlatform == .sd {
-                        QishuiDiscoverySection(keyword: "华语", title: "华语精选")
-                        QishuiDiscoverySection(keyword: "新歌", title: "新歌速递")
-                    }
-                }
+            } else {
+                lxHomeSections
             }
             PlayerClearanceSpacer()
         }
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - LX 平台推荐页（网易式分区）
+
+    @ViewBuilder
+    private var lxHomeSections: some View {
+        if let sectionError = model.lxSectionError {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle")
+                Text(sectionError)
+                    .font(.footnote)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary)
+            .padding(12)
+            .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.horizontal, Theme.Layout.contentInset)
+        }
+
+        if !model.lxOfficialCharts.isEmpty {
+            lxOfficialChartsSection
+        } else if !model.lxToplists.isEmpty {
+            // 预览没拉到时退回卡片式榜单架，不让榜单区消失。
+            Shelf(title: "官方排行榜", rowHeight: 208) {
+                ForEach(model.lxToplists) { chart in
+                    lxPlaylistCard(chart)
+                }
+            }
+        }
+
+        if !model.lxRecommendPlaylists.isEmpty {
+            Shelf(title: "推荐歌单", rowHeight: 208) {
+                ForEach(model.lxRecommendPlaylists.prefix(12)) { playlist in
+                    lxPlaylistCard(playlist)
+                }
+            }
+        }
+
+        if !model.lxHotPlaylists.isEmpty {
+            Shelf(title: lxHotPlaylistsTitle, rowHeight: Theme.Layout.coverShelfHeight) {
+                ForEach(model.lxHotPlaylists.prefix(12)) { playlist in
+                    lxPlaylistCard(playlist)
+                }
+            }
+        }
+
+        if model.activePlatform == .sd {
+            // 汽水的场景入口改成「点一下随机播放」的卡片，不再依赖歌单封面。
+            QishuiSceneRadio()
+                .padding(.top, 22)
+        }
+
+        if !model.lxLikedSimilarTracks.isEmpty {
+            lxLikedSimilarSection
+        }
+
+        if model.lxNewSongsFromChart, !model.lxNewSongs.isEmpty {
+            lxNewSongsSection
+        }
+
+        if !model.recommendTracks.isEmpty {
+            HStack(alignment: .center, spacing: 8) {
+                SectionHeader(title: model.activePlatform == .sd ? "汽水推荐歌曲" : "推荐歌曲")
+                #if os(iOS)
+                TrackBatchDownloadButton(tracks: model.recommendTracks)
+                #endif
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.top, 16)
+            TrackListView(tracks: model.recommendTracks, showsSummary: false, showsBatchDownload: false)
+                .padding(.horizontal, Theme.Layout.contentInset - 10)
+        }
+
+        if !model.lxNewAlbums.isEmpty {
+            Shelf(title: "新碟上架", rowHeight: Theme.Layout.coverShelfHeight) {
+                ForEach(model.lxNewAlbums) { album in
+                    NavigationLink(value: Destination.lxAlbum(
+                        source: album.source, id: album.id, name: album.name,
+                        artistName: album.artistName, coverURL: album.coverURL)) {
+                        CoverCardBody(
+                            coverURL: album.coverURL?.resizedImageURL(384),
+                            title: album.name,
+                            subtitle: album.artistName
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+
+        if !model.lxHotArtists.isEmpty {
+            Shelf(title: "推荐歌手", rowHeight: Theme.Layout.artistShelfHeight) {
+                ForEach(model.lxHotArtists) { artist in
+                    NavigationLink(value: Destination.lxArtist(
+                        source: artist.source, name: artist.name,
+                        avatarURL: artist.avatarURL,
+                        artistID: artist.id.isEmpty ? nil : artist.id)) {
+                        VStack(spacing: 10) {
+                            CachedAsyncImage(url: artist.avatarURL?.resizedImageURL(256))
+                                .frame(width: 128, height: 128)
+                                .clipShape(Circle())
+                                .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+                            Text(artist.name)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                        }
+                        .frame(width: 140)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+
+        // 汽水没有歌单广场，用官方搜索补两条风格内容，避免只有场景电台。
+        if model.activePlatform == .sd {
+            QishuiDiscoverySection(keyword: "华语", title: "华语精选")
+            QishuiDiscoverySection(keyword: "新歌", title: "新歌速递")
+        }
+
+        if model.lxOfficialCharts.isEmpty, model.lxToplists.isEmpty,
+           model.lxRecommendPlaylists.isEmpty, model.lxHotPlaylists.isEmpty,
+           model.recommendTracks.isEmpty, model.lxNewAlbums.isEmpty,
+           model.lxHotArtists.isEmpty, model.lxLikedSimilarTracks.isEmpty {
+            EmptyStateView(icon: "music.note.list", title: "暂无推荐内容，下拉刷新")
+                .frame(minHeight: 300)
+        }
+    }
+
+    private var lxHotPlaylistsTitle: String {
+        switch model.activePlatform {
+        case .mg: return "更多推荐歌单"
+        case .sd: return "更多歌单"
+        default: return "最新歌单"
+        }
+    }
+
+    /// LX 官方排行榜：与网易版同一分页版式，每页榜名 + 前 3 首。
+    private var lxOfficialChartsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SectionHeader(title: "官方排行榜")
+                .padding(.horizontal, Theme.Layout.contentInset)
+            GeometryReader { geo in
+                let pageWidth = max(geo.size.width - Theme.Layout.contentInset * 2 - 28, 240)
+                lxChartPager(pageWidth: pageWidth)
+            }
+            .frame(height: Self.chartPageHeight)
+        }
+        .padding(.top, 16)
+    }
+
+    @ViewBuilder
+    private func lxChartPager(pageWidth: CGFloat) -> some View {
+        let pages = LazyHStack(alignment: .top, spacing: 12) {
+            ForEach(model.lxOfficialCharts) { chart in
+                lxChartPage(chart, width: pageWidth)
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, 4)
+
+        if #available(iOS 17.0, macOS 14.0, *) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                pages.scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.viewAligned)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                pages
+            }
+        }
+    }
+
+    private func lxChartPage(_ chart: LXPlaylistSummary, width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            NavigationLink(value: Destination.lxPlaylist(source: chart.source, id: chart.id)) {
+                HStack(spacing: 10) {
+                    Text(chart.name)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: 0)
+                    if let frequency = chart.description, !frequency.isEmpty {
+                        Text(frequency)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .frame(height: 52)
+
+            ForEach(Array((model.lxChartPreviews[chart.id] ?? []).prefix(3).enumerated()),
+                    id: \.element.playbackKey) { index, track in
+                rankedTrackRow(track: track, rank: index + 1) {
+                    playLXChartTrack(chart: chart, track: track)
+                }
+                if index < 2 {
+                    Divider().padding(.leading, 82)
+                }
+            }
+        }
+        .frame(width: width, height: Self.chartPageHeight, alignment: .topLeading)
+    }
+
+    /// 点 LX 榜单行：拉全榜后从所点歌曲开始播，失败退回预览队列。
+    private func playLXChartTrack(chart: LXPlaylistSummary, track: Track) {
+        Task {
+            var tracks = lxChartFullTracks[chart.id] ?? []
+            if tracks.isEmpty {
+                let bareID = chart.id.hasPrefix("top:") ? String(chart.id.dropFirst(4)) : chart.id
+                if let detail = try? await LXCatalogService.toplistDetail(source: chart.source, id: bareID) {
+                    tracks = detail.tracks
+                }
+                if !tracks.isEmpty {
+                    lxChartFullTracks[chart.id] = tracks
+                }
+            }
+            if tracks.isEmpty {
+                tracks = model.lxChartPreviews[chart.id] ?? []
+            }
+            guard !tracks.isEmpty else { return }
+            player.play(tracks: tracks, source: .none, startAt: track, context: nil)
+        }
+    }
+
+    /// LX「根据你喜爱的歌曲为你推荐」：本地红心歌手的同歌手歌曲。
+    private var lxLikedSimilarSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            SectionHeader(title: "根据你喜爱的歌曲为你推荐")
+                .padding(.horizontal, Theme.Layout.contentInset)
+            VStack(spacing: 0) {
+                ForEach(Array(model.lxLikedSimilarTracks.prefix(8).enumerated()),
+                        id: \.element.playbackKey) { index, track in
+                    likedSimilarRow(track, queue: model.lxLikedSimilarTracks)
+                    if index < min(model.lxLikedSimilarTracks.count, 8) - 1 {
+                        Divider().padding(.leading, 72)
+                    }
+                }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+        }
+        .padding(.top, 16)
+    }
+
+    /// LX 新歌速递：官方新歌榜前 8 首。
+    private var lxNewSongsSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            SectionHeader(title: "新歌速递")
+                .padding(.horizontal, Theme.Layout.contentInset)
+            VStack(spacing: 0) {
+                ForEach(Array(model.lxNewSongs.prefix(8).enumerated()),
+                        id: \.element.playbackKey) { index, track in
+                    rankedTrackRow(track: track, rank: index + 1) {
+                        player.play(tracks: model.lxNewSongs, source: .none,
+                                    startAt: track, context: nil)
+                    }
+                    if index < min(model.lxNewSongs.count, 8) - 1 {
+                        Divider().padding(.leading, 82)
+                    }
+                }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+        }
+        .padding(.top, 16)
+    }
+
+    /// LX 平台的功能卡：每日推荐（播该平台官方推荐歌曲队列）、
+    /// LX 漫游、心动模式（本地红心 + 同歌手相似推荐）。
+    private var lxFeatureCards: some View {
+        GeometryReader { geo in
+            let gap: CGFloat = 10
+            let dailyWidth = max((geo.size.width - gap) * 0.56, 168)
+            let sideWidth = max(geo.size.width - dailyWidth - gap, 118)
+            HStack(alignment: .top, spacing: gap) {
+                Button {
+                    if model.recommendTracks.isEmpty {
+                        ToastCenter.shared.show(String(localized: "暂无推荐歌曲"))
+                    } else {
+                        player.play(tracks: model.recommendTracks, source: .none, context: nil)
+                    }
+                } label: {
+                    FeatureCard(
+                        title: "每日推荐",
+                        subtitle: "\(model.activePlatform.displayName)官方推荐",
+                        icon: "calendar",
+                        coverURL: model.dailyFirstCover?.resizedImageURL(512),
+                        showsDate: true,
+                        size: CGSize(width: dailyWidth, height: 148)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                VStack(spacing: gap) {
+                    Button {
+                        player.startFM()
+                    } label: {
+                        FeatureCard(
+                            title: "LX 漫游",
+                            subtitle: "按首页平台生成漫游队列",
+                            icon: "wave.3.right.circle.fill",
+                            coverURL: roamCovers.first,
+                            covers: roamCovers,
+                            gradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
+                                       Color(red: 0.36, green: 0.24, blue: 0.62)],
+                            size: CGSize(width: sideWidth, height: 69)
+                        )
+                    }
+                    .buttonStyle(.interactiveCard)
+
+                    Button {
+                        startLXHeartbeatMode()
+                    } label: {
+                        FeatureCard(
+                            title: "心动模式",
+                            subtitle: model.lxLikedSimilarTracks.isEmpty ? "先红心几首歌吧" : "你的红心歌曲和相似推荐",
+                            icon: "heart.circle.fill",
+                            coverURL: heartbeatCovers.first,
+                            covers: heartbeatCovers,
+                            gradient: [Color(red: 0.85, green: 0.19, blue: 0.41),
+                                       Color(red: 0.98, green: 0.42, blue: 0.34)],
+                            size: CGSize(width: sideWidth, height: 69)
+                        )
+                    }
+                    .buttonStyle(.interactiveCard)
+                }
+            }
+        }
+        .frame(height: 148)
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, 6)
+    }
+
+    private func startLXHeartbeatMode() {
+        let seeds = FavoritesStore.shared.tracks.filter {
+            ($0.source ?? "") == model.activePlatform.rawValue
+        }
+        let queue = (seeds + model.lxLikedSimilarTracks).shuffled()
+        guard !queue.isEmpty else {
+            ToastCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"))
+            return
+        }
+        player.play(tracks: queue, source: .none, context: .heartbeat)
+        ToastCenter.shared.show(String(localized: "已开启心动模式"))
     }
 
 #if os(macOS)
@@ -932,17 +1382,6 @@ struct HomeView: View {
         settings.homeRecommendationMode = platform == .wy ? .netease : .lx
         settings.homeRecommendationPlatform = platform
     }
-
-    #if os(iOS)
-    /// 每日推荐 shows on every platform that has a signed-in account (Kuwo and Migu have none in the app).
-    private var platformSignedIn: Bool {
-        switch model.activePlatform {
-        // Only NetEase has a personalised daily list in the app; QQ / Kugou would only repeat their feed.
-        case .wy: return account.isLoggedIn
-        default: return false
-        }
-    }
-    #endif
 
     private func lxPlaylistCard(_ playlist: LXPlaylistSummary) -> some View {
         NavigationLink(value: Destination.lxPlaylist(source: playlist.source, id: playlist.id)) {
@@ -1119,8 +1558,15 @@ struct HomeView: View {
     }
 
     private func chartRow(chart: ToplistItem, track: Track, rank: Int) -> some View {
-        Button {
+        rankedTrackRow(track: track, rank: rank) {
             playChartTrack(chartID: chart.id, chartName: chart.name, track: track)
+        }
+    }
+
+    /// 带名次的歌曲行（网易官方榜 / LX 官方榜 / 新歌速递共用版式）。
+    private func rankedTrackRow(track: Track, rank: Int, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
         } label: {
             HStack(spacing: 10) {
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128))
@@ -1188,7 +1634,7 @@ struct HomeView: View {
             VStack(spacing: 0) {
                 ForEach(Array(model.likedSimilarTracks.prefix(8).enumerated()),
                         id: \.element.playbackKey) { index, track in
-                    likedSimilarRow(track)
+                    likedSimilarRow(track, queue: model.likedSimilarTracks)
                     if index < min(model.likedSimilarTracks.count, 8) - 1 {
                         Divider().padding(.leading, 72)
                     }
@@ -1199,9 +1645,9 @@ struct HomeView: View {
         .padding(.top, 16)
     }
 
-    private func likedSimilarRow(_ track: Track) -> some View {
+    private func likedSimilarRow(_ track: Track, queue: [Track]) -> some View {
         Button {
-            player.play(tracks: model.likedSimilarTracks, source: .none, startAt: track,
+            player.play(tracks: queue, source: .none, startAt: track,
                         context: nil)
         } label: {
             HStack(spacing: 10) {

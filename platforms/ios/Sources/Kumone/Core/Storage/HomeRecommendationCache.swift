@@ -34,6 +34,19 @@ final class HomeRecommendationCache {
         let chartPreviews: [Int: [Track]]
         /// 「根据你喜爱的歌曲为你推荐」的相似歌曲。
         let likedSimilarTracks: [Track]
+        /// LX 官方排行榜分页区预览（榜单 id → 前 3 首）。
+        var lxChartPreviews: [String: [Track]] = [:]
+        /// LX 雷达等价分区（最新/更多歌单）。
+        var lxHotPlaylists: [LXPlaylistSummary] = []
+        /// LX 新碟上架（QQ）。
+        var lxNewAlbums: [LXCatalogService.LXAlbumSummary] = []
+        /// LX 新歌速递（新歌榜前 8 首）。
+        var lxNewSongs: [Track] = []
+        var lxNewSongsFromChart: Bool = false
+        /// LX 推荐歌手。
+        var lxHotArtists: [LXCatalogService.LXArtistSummary] = []
+        /// LX 红心相似推荐。
+        var lxLikedSimilarTracks: [Track] = []
 
         var hasContent: Bool {
             !recommendPlaylists.isEmpty || !toplists.isEmpty || !newAlbums.isEmpty

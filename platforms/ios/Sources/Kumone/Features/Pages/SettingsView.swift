@@ -935,15 +935,17 @@ struct SettingsView: View {
     // MARK: - 2. 系统与扩展歌词
 
     /// Echo 锁屏外观设置（沉浸封面 / 动态封面 / 低分辨率）：非歌词
-    /// 设置，按「非歌词设置内容不变」保留，附加在 MeloX 系统歌词
-    /// 显示页（SystemPlaybackSettingsView）下方。旧锁屏歌词开关与
-    /// 位置（lockScreenLyricsEnabled / lockScreenLyricPosition）已由
-    /// MeloX 系统歌词与实时活动设置取代，不再呈现。
+    /// 设置，按「非歌词设置内容不变」保留，注入在 MeloX 系统歌词
+    /// 显示页（SystemPlaybackSettingsView）顶部「显示收藏按钮」
+    /// 之后。旧锁屏歌词开关与位置（lockScreenLyricsEnabled /
+    /// lockScreenLyricPosition）已由 MeloX 系统歌词与实时活动
+    /// 设置取代，不再呈现；MeloX 的「锁屏全屏封面」开关已删除，
+    /// 锁屏封面统一由下面两个开关控制。
 #if os(iOS)
     private var lockScreenAppearanceGroup: some View {
         MeloXSettingsCard(
             title: "锁屏外观",
-            footerText: "锁屏动态封面只影响锁屏与灵动岛展示，不会改变实际播放的音质。关闭后只显示静态封面，不再生成动态封面。低电量模式下系统可能自动停用动态封面。"
+            footerText: "锁屏沉浸式封面只控制静态沉浸封面；锁屏动态封面单独开启即可生效，开启动态时优先显示动态封面。动态封面只影响锁屏与灵动岛展示，不会改变实际播放的音质。低电量模式下系统可能自动停用动态封面。"
         ) {
             Toggle("锁屏沉浸式封面", isOn: $settings.lockScreenImmersiveArtwork)
             Toggle("锁屏动态封面", isOn: $settings.lockScreenAnimatedArtworkAutoPlay)

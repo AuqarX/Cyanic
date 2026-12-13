@@ -1,0 +1,390 @@
+import Foundation
+
+/// Unified official-collections layer for the six account platforms
+/// （网易云 / QQ / 酷狗 / 汽水 / 酷我 / 咪咕）.
+///
+/// Reads and writes go through each provider's official endpoints with the
+/// signed-in session. Every write is verified by reading the official state
+/// back; only then is the local `FavoritesStore` mirror updated, so the
+/// local state never pretends an official change succeeded. Kuwo has no
+/// account system and Migu exposes no verified official collection
+/// endpoints, so both report `hasOfficialAccount == false` and callers fall
+/// back to local-only收藏 with honest copy.
+@MainActor
+enum OfficialCollectionsService {
+
+    struct AlbumItem: Identifiable, Hashable {
+        /// Provider album id (NetEase numeric id as text, QQ albummid, Qishui id).
+        let id: String
+        let name: String
+        let coverURL: String?
+        let artistName: String
+        let source: LXCatalogPlatform
+    }
+
+    struct ArtistItem: Identifiable, Hashable {
+        /// Provider artist id (NetEase numeric id as text, QQ singermid,
+        /// Kugou singerid, Qishui artist id).
+        let id: String
+        let name: String
+        let avatarURL: String?
+        let source: LXCatalogPlatform
+    }
+
+    struct PlaylistItem: Identifiable, Hashable {
+        /// LX detail id used for navigation and as the local-mirror key
+        /// (Kugou keeps the catalogue `id_<specialid>` form when known).
+        let id: String
+        let name: String
+        let coverURL: String?
+        let trackCount: Int
+        let source: LXCatalogPlatform
+        /// Kugou account gid for rows whose special id is unknown; those
+        /// open through the account cloud-playlist page instead.
+        var cloudGID: String? = nil
+    }
+
+    struct Collections {
+        var albums: [AlbumItem] = []
+        var artists: [ArtistItem] = []
+        var playlists: [PlaylistItem] = []
+    }
+
+    enum ServiceError: LocalizedError {
+        case message(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .message(let text): return text
+            }
+        }
+    }
+
+    // MARK: - Platform capability
+
+    static func hasOfficialAccount(_ platform: LXCatalogPlatform) -> Bool {
+        switch platform {
+        case .wy, .tx, .kg, .sd: return true
+        case .kw, .mg, .aggregate: return false
+        }
+    }
+
+    static func isLoggedIn(_ platform: LXCatalogPlatform) -> Bool {
+        switch platform {
+        case .wy: return AccountStore.shared.isLoggedIn
+        case .tx: return QQMusicSessionStore.shared.isLoggedIn
+        case .kg: return KugouSessionStore.shared.isLoggedIn
+        case .sd: return QishuiSessionStore.shared.isLoggedIn
+        case .kw, .mg, .aggregate: return false
+        }
+    }
+
+    // MARK: - Reads
+
+    static func loadCollections(platform: LXCatalogPlatform) async throws -> Collections {
+        switch platform {
+        case .wy:
+            let account = AccountStore.shared
+            await account.refreshSublists()
+            await account.refreshLibrary()
+            return Collections(
+                albums: account.likedAlbums.map {
+                    AlbumItem(id: String($0.id), name: $0.name, coverURL: $0.picUrl,
+                              artistName: $0.artistName, source: .wy)
+                },
+                artists: account.likedArtists.map {
+                    ArtistItem(id: String($0.id), name: $0.name, avatarURL: $0.picUrl, source: .wy)
+                },
+                playlists: account.userPlaylists.filter(\.subscribed).map {
+                    PlaylistItem(id: String($0.id), name: $0.name, coverURL: $0.coverURL,
+                                 trackCount: $0.trackCount, source: .wy)
+                })
+        case .tx:
+            guard let cookie = QQMusicSessionStore.shared.cookie else {
+                throw ServiceError.message("请先登录 QQ 音乐")
+            }
+            async let albums = QQMusicAPI.shared.collectedAlbums(cookie: cookie)
+            async let singers = QQMusicAPI.shared.followedSingers(cookie: cookie)
+            async let playlists = QQMusicAPI.shared.collectedPlaylists(cookie: cookie)
+            return Collections(
+                albums: try await albums.map {
+                    AlbumItem(id: $0.mid, name: $0.name, coverURL: $0.coverURL,
+                              artistName: $0.artistName, source: .tx)
+                },
+                artists: try await singers.map {
+                    ArtistItem(id: $0.mid, name: $0.name, avatarURL: $0.avatarURL, source: .tx)
+                },
+                playlists: try await playlists.map {
+                    PlaylistItem(id: $0.id, name: $0.name, coverURL: $0.coverURL,
+                                 trackCount: $0.count, source: .tx)
+                })
+        case .kg:
+            guard let cookie = await kugouCookie() else {
+                throw ServiceError.message("请先登录酷狗音乐")
+            }
+            async let singers = KugouAPI.shared.followedSingers(cookie: cookie)
+            async let rows = KugouAPI.shared.accountListRows(cookie: cookie)
+            let collected = try await rows.filter { !$0.isOwn }
+            return Collections(
+                // Kugou exposes no verified official collected-album endpoint.
+                albums: [],
+                artists: try await singers.map {
+                    ArtistItem(id: $0.id, name: $0.name, avatarURL: $0.avatarURL, source: .kg)
+                },
+                playlists: collected.map {
+                    PlaylistItem(id: $0.createListID.isEmpty ? $0.gid : "id_\($0.createListID)",
+                                 name: $0.name, coverURL: $0.coverURL,
+                                 trackCount: $0.count, source: .kg,
+                                 cloudGID: $0.createListID.isEmpty ? $0.gid : nil)
+                })
+        case .sd:
+            guard let credential = QishuiSessionStore.shared.credential else {
+                throw ServiceError.message("请先登录汽水音乐")
+            }
+            async let albums = QishuiCatalogService.collectedAlbums(credential: credential)
+            async let artists = QishuiCatalogService.collectedArtists(credential: credential)
+            async let playlists = QishuiCatalogService.collectedPlaylists(credential: credential)
+            return Collections(
+                albums: try await albums.map {
+                    AlbumItem(id: $0.id, name: $0.name, coverURL: $0.coverURL,
+                              artistName: $0.artistName, source: .sd)
+                },
+                artists: try await artists.map {
+                    ArtistItem(id: $0.id, name: $0.name, avatarURL: $0.avatarURL, source: .sd)
+                },
+                playlists: try await playlists.map {
+                    PlaylistItem(id: $0.id, name: $0.name, coverURL: $0.coverURL,
+                                 trackCount: $0.trackCount, source: .sd)
+                })
+        case .kw, .mg, .aggregate:
+            return Collections()
+        }
+    }
+
+    // MARK: - Artist follow state
+
+    /// Official follow state, or nil when it cannot be determined
+    /// (not logged in, no official account, read failed).
+    static func artistFollowState(platform: LXCatalogPlatform, artistID: String,
+                                  name: String) async -> Bool? {
+        guard hasOfficialAccount(platform), isLoggedIn(platform), !artistID.isEmpty else { return nil }
+        do {
+            switch platform {
+            case .wy:
+                guard let id = Int(artistID) else { return nil }
+                await AccountStore.shared.refreshSublists()
+                return AccountStore.shared.likedArtists.contains { $0.id == id }
+            case .tx:
+                guard let cookie = QQMusicSessionStore.shared.cookie else { return nil }
+                let singers = try await QQMusicAPI.shared.followedSingers(cookie: cookie)
+                return singers.contains { $0.mid == artistID }
+            case .kg:
+                guard let cookie = await kugouCookie() else { return nil }
+                let singers = try await KugouAPI.shared.followedSingers(cookie: cookie)
+                return singers.contains { $0.id == artistID }
+            case .sd:
+                guard let credential = QishuiSessionStore.shared.credential else { return nil }
+                let artists = try await QishuiCatalogService.collectedArtists(credential: credential)
+                return artists.contains { $0.id == artistID || $0.name == name }
+            case .kw, .mg, .aggregate:
+                return nil
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    /// Follows/unfollows through the official endpoint, verifies by reading
+    /// back, then mirrors into the local收藏歌手 list. Throws a user-facing
+    /// message on any failure and leaves the local mirror untouched.
+    static func setArtistFollowed(platform: LXCatalogPlatform, artistID: String,
+                                  name: String, avatarURL: String?,
+                                  followed: Bool) async throws {
+        guard !artistID.isEmpty else {
+            throw ServiceError.message("未能识别该歌手在\(platform.displayName)的账号")
+        }
+        switch platform {
+        case .wy:
+            guard let id = Int(artistID) else {
+                throw ServiceError.message("未能识别该歌手在网易云音乐的账号")
+            }
+            try await NeteaseAPI.subscribeArtist(id: id, subscribe: followed)
+            await AccountStore.shared.refreshSublists()
+            guard AccountStore.shared.likedArtists.contains(where: { $0.id == id }) == followed else {
+                throw ServiceError.message(followed ? "网易云关注歌手未生效，请稍后重试" : "网易云取消关注未生效，请稍后重试")
+            }
+        case .tx:
+            guard let cookie = QQMusicSessionStore.shared.cookie else {
+                throw ServiceError.message("请先登录 QQ 音乐")
+            }
+            try await QQMusicAPI.shared.setSingerFollowed(mid: artistID, followed: followed, cookie: cookie)
+            let singers = try await QQMusicAPI.shared.followedSingers(cookie: cookie)
+            guard singers.contains(where: { $0.mid == artistID }) == followed else {
+                throw ServiceError.message(followed ? "QQ 关注歌手未生效，请稍后重试" : "QQ 取消关注未生效，请稍后重试")
+            }
+        case .kg:
+            guard let cookie = await kugouCookie() else {
+                throw ServiceError.message("请先登录酷狗音乐")
+            }
+            try await KugouAPI.shared.setSingerFollowed(id: artistID, followed: followed, cookie: cookie)
+            let singers = try await KugouAPI.shared.followedSingers(cookie: cookie)
+            guard singers.contains(where: { $0.id == artistID }) == followed else {
+                throw ServiceError.message(followed ? "酷狗关注歌手未生效，请稍后重试" : "酷狗取消关注未生效，请稍后重试")
+            }
+        case .sd:
+            guard let credential = QishuiSessionStore.shared.credential else {
+                throw ServiceError.message("请先登录汽水音乐")
+            }
+            // QishuiCatalogService verifies by reading back internally.
+            try await QishuiCatalogService.setArtistCollected(id: artistID, collected: followed,
+                                                              credential: credential)
+        case .kw, .mg, .aggregate:
+            throw ServiceError.message("\(platform.displayName)暂无官方关注接口")
+        }
+        mirrorArtist(platform: platform, artistID: artistID, name: name,
+                     avatarURL: avatarURL, followed: followed)
+    }
+
+    static func mirrorArtist(platform: LXCatalogPlatform, artistID: String,
+                             name: String, avatarURL: String?, followed: Bool) {
+        guard !artistID.isEmpty else { return }
+        FavoritesStore.shared.setCollected(
+            kind: .artist, source: platform.rawValue, providerID: artistID,
+            name: name, coverURL: avatarURL, subtitle: platform.displayName,
+            collected: followed)
+    }
+
+    // MARK: - Playlist collect state
+
+    /// Whether the playlist belongs to the signed-in account itself
+    /// (official订阅 is meaningless for own lists). Nil when unknown.
+    static func playlistOwnership(platform: LXCatalogPlatform, playlistID: String) async -> Bool? {
+        guard hasOfficialAccount(platform), isLoggedIn(platform) else { return nil }
+        do {
+            switch platform {
+            case .wy:
+                guard let id = Int(playlistID), let uid = AccountStore.shared.profile?.userId else { return nil }
+                return AccountStore.shared.userPlaylists.first { $0.id == id }?.creator?.userId == uid
+            case .tx:
+                guard let cookie = QQMusicSessionStore.shared.cookie else { return nil }
+                let own = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
+                return own.contains { $0.id == playlistID }
+            case .kg:
+                guard let cookie = await kugouCookie() else { return nil }
+                let specialID = kugouSpecialID(from: playlistID)
+                let rows = try await KugouAPI.shared.accountListRows(cookie: cookie)
+                return rows.contains { $0.isOwn && ($0.createListID == specialID || $0.gid == specialID || $0.listID == specialID) }
+            case .sd:
+                guard let credential = QishuiSessionStore.shared.credential else { return nil }
+                let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
+                guard let match = lists.first(where: { $0.id == playlistID }) else { return false }
+                return match.isOwned || match.isLiked
+            case .kw, .mg, .aggregate:
+                return nil
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    /// Official collected state, or nil when it cannot be determined.
+    static func playlistCollectedState(platform: LXCatalogPlatform, playlistID: String) async -> Bool? {
+        guard hasOfficialAccount(platform), isLoggedIn(platform) else { return nil }
+        do {
+            switch platform {
+            case .wy:
+                guard let id = Int(playlistID) else { return nil }
+                await AccountStore.shared.refreshLibrary()
+                return AccountStore.shared.userPlaylists.first { $0.id == id }?.subscribed
+            case .tx:
+                guard let cookie = QQMusicSessionStore.shared.cookie else { return nil }
+                let lists = try await QQMusicAPI.shared.collectedPlaylists(cookie: cookie)
+                return lists.contains { $0.id == playlistID }
+            case .kg:
+                guard let cookie = await kugouCookie() else { return nil }
+                let specialID = kugouSpecialID(from: playlistID)
+                let rows = try await KugouAPI.shared.accountListRows(cookie: cookie)
+                return rows.contains { !$0.isOwn && ($0.createListID == specialID || $0.gid == specialID) }
+            case .sd:
+                guard let credential = QishuiSessionStore.shared.credential else { return nil }
+                let lists = try await QishuiCatalogService.collectedPlaylists(credential: credential)
+                return lists.contains { $0.id == playlistID }
+            case .kw, .mg, .aggregate:
+                return nil
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    /// Collects/uncollects through the official endpoint, verifies by
+    /// reading back, then mirrors locally. Throws on failure without
+    /// touching the local mirror.
+    static func setPlaylistCollected(platform: LXCatalogPlatform, playlistID: String,
+                                     name: String, coverURL: String?,
+                                     collected: Bool) async throws {
+        switch platform {
+        case .wy:
+            guard let id = Int(playlistID) else {
+                throw ServiceError.message("未能识别这张网易云歌单")
+            }
+            try await NeteaseAPI.subscribePlaylist(id: id, subscribe: collected)
+            await AccountStore.shared.refreshLibrary()
+            guard AccountStore.shared.userPlaylists.first(where: { $0.id == id })?.subscribed == collected else {
+                throw ServiceError.message(collected ? "网易云收藏歌单未生效，请稍后重试" : "网易云取消收藏未生效，请稍后重试")
+            }
+        case .tx:
+            guard let cookie = QQMusicSessionStore.shared.cookie else {
+                throw ServiceError.message("请先登录 QQ 音乐")
+            }
+            try await QQMusicAPI.shared.setPlaylistCollected(id: playlistID, collected: collected, cookie: cookie)
+            let lists = try await QQMusicAPI.shared.collectedPlaylists(cookie: cookie)
+            guard lists.contains(where: { $0.id == playlistID }) == collected else {
+                throw ServiceError.message(collected ? "QQ 收藏歌单未生效，请稍后重试" : "QQ 取消收藏未生效，请稍后重试")
+            }
+        case .kg:
+            guard let cookie = await kugouCookie() else {
+                throw ServiceError.message("请先登录酷狗音乐")
+            }
+            let specialID = kugouSpecialID(from: playlistID)
+            try await KugouAPI.shared.setPlaylistCollected(specialID: specialID, name: name,
+                                                           collected: collected, cookie: cookie)
+            let rows = try await KugouAPI.shared.accountListRows(cookie: cookie)
+            let present = rows.contains { !$0.isOwn && ($0.createListID == specialID || $0.gid == specialID) }
+            guard present == collected else {
+                throw ServiceError.message(collected ? "酷狗收藏歌单未生效，请稍后重试" : "酷狗取消收藏未生效，请稍后重试")
+            }
+        case .sd:
+            guard let credential = QishuiSessionStore.shared.credential else {
+                throw ServiceError.message("请先登录汽水音乐")
+            }
+            // QishuiCatalogService verifies by reading back internally.
+            try await QishuiCatalogService.setPlaylistCollected(id: playlistID, collected: collected,
+                                                                credential: credential)
+        case .kw, .mg, .aggregate:
+            throw ServiceError.message("\(platform.displayName)暂无官方收藏接口")
+        }
+        mirrorPlaylist(platform: platform, playlistID: playlistID, name: name,
+                       coverURL: coverURL, collected: collected)
+    }
+
+    static func mirrorPlaylist(platform: LXCatalogPlatform, playlistID: String,
+                               name: String, coverURL: String?, collected: Bool) {
+        FavoritesStore.shared.setCollected(
+            kind: .playlist, source: platform.rawValue, providerID: playlistID,
+            name: name, coverURL: coverURL, subtitle: platform.displayName,
+            collected: collected)
+    }
+
+    // MARK: - Helpers
+
+    private static func kugouCookie() async -> String? {
+        await KugouSessionStore.shared.cookieWithDevice() ?? KugouSessionStore.shared.cookie
+    }
+
+    /// LX Kugou playlist ids are `id_<specialid>`; account rows key on the
+    /// bare special id (or the gid for lists without one).
+    private static func kugouSpecialID(from playlistID: String) -> String {
+        playlistID.hasPrefix("id_") ? String(playlistID.dropFirst(3)) : playlistID
+    }
+}

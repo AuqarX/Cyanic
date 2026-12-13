@@ -821,7 +821,8 @@ struct SearchView: View {
                 NavigationLink(value: Destination.lxArtist(
                     source: artist.source,
                     name: artist.name,
-                    avatarURL: artist.avatarURL
+                    avatarURL: artist.avatarURL,
+                    artistID: nil
                 )) {
                     artistCard(artist)
                 }

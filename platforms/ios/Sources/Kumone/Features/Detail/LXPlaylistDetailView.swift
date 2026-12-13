@@ -57,6 +57,23 @@ struct LXPlaylistDetailView: View {
     /// 本页歌单是否为当前账号的官方「我喜欢」歌单
     /// （resolveLikedPlaylist 按平台账号歌单 id 核对）。
     @State private var isLikedPlaylist = false
+    /// 官方收藏状态回读结果；nil 表示尚未确定（未登录/无官方接口/读取失败）。
+    @State private var officialCollected: Bool?
+    /// 本页歌单是否为当前账号自建（官方收藏对自建歌单无意义，走本地）。
+    @State private var isOwnPlaylist = false
+    @State private var collectBusy = false
+
+    /// 榜单/场景/搜索合成页不是可官方收藏的歌单。
+    private var isCollectablePlaylist: Bool {
+        !playlistID.hasPrefix("top:") && !playlistID.hasPrefix("feed:")
+            && !playlistID.hasPrefix("search:")
+    }
+
+    private var usesOfficialCollect: Bool {
+        OfficialCollectionsService.hasOfficialAccount(source)
+            && OfficialCollectionsService.isLoggedIn(source)
+            && isCollectablePlaylist && !isOwnPlaylist && !isLikedPlaylist
+    }
     #if os(iOS)
     @State private var showBatchDownload = false
     #endif
@@ -72,6 +89,7 @@ struct LXPlaylistDetailView: View {
     }
 
     private var isFavorite: Bool {
+        if let officialCollected { return officialCollected }
         guard let detail = model.detail else { return false }
         return favorites.contains(kind: .playlist, source: source.rawValue, providerID: detail.id)
     }
@@ -158,9 +176,11 @@ struct LXPlaylistDetailView: View {
         .playlistChainEntry()
         .task {
             await model.load(source: source, playlistID: playlistID)
+            await refreshCollectState()
         }
         .task {
             await resolveLikedPlaylist()
+            await refreshCollectState()
         }
         #if os(iOS)
         .fullScreenCover(item: $previewImage) { image in
@@ -252,6 +272,7 @@ struct LXPlaylistDetailView: View {
                 id: "favorite",
                 title: isFavorite ? "取消收藏" : "收藏歌单",
                 systemImage: isFavorite ? "star.fill" : "star",
+                isEnabled: !collectBusy,
                 showsDividerBefore: true
             ) {
                 if let detail = model.detail { toggleFavorite(detail) }
@@ -288,16 +309,70 @@ struct LXPlaylistDetailView: View {
                     source: .none, context: .recents)
     }
 
+    /// 进页回读官方收藏状态（官方为准）并镜像到本地收藏。
+    private func refreshCollectState() async {
+        guard OfficialCollectionsService.hasOfficialAccount(source),
+              OfficialCollectionsService.isLoggedIn(source),
+              isCollectablePlaylist else { return }
+        if let own = await OfficialCollectionsService.playlistOwnership(
+            platform: source, playlistID: playlistID) {
+            isOwnPlaylist = own
+        }
+        guard !isOwnPlaylist, !isLikedPlaylist else { return }
+        guard let state = await OfficialCollectionsService.playlistCollectedState(
+            platform: source, playlistID: playlistID) else { return }
+        officialCollected = state
+        if let detail = model.detail {
+            OfficialCollectionsService.mirrorPlaylist(
+                platform: source, playlistID: detail.id, name: detail.name,
+                coverURL: detail.coverURL, collected: state)
+        }
+    }
+
+    /// 收藏歌单：有官方接口且已登录时同步官方并镜像本地；失败给提示、
+    /// 本地不单边改。无官方接口/未登录/自建/榜单页走本地并明说。
     private func toggleFavorite(_ detail: LXPlaylistDetail) {
-        let added = favorites.toggle(
-            kind: .playlist,
-            source: source.rawValue,
-            providerID: detail.id,
-            name: detail.name,
-            coverURL: detail.coverURL,
-            subtitle: detail.author
-        )
-        ToastCenter.shared.show(added ? "已收藏歌单到本地" : "已取消本地歌单收藏")
+        guard !collectBusy else {
+            ToastCenter.shared.show(String(localized: "正在更新收藏状态"))
+            return
+        }
+        guard usesOfficialCollect else {
+            let added = favorites.toggle(
+                kind: .playlist,
+                source: source.rawValue,
+                providerID: detail.id,
+                name: detail.name,
+                coverURL: detail.coverURL,
+                subtitle: detail.author
+            )
+            if !added {
+                ToastCenter.shared.show("已取消本地歌单收藏")
+            } else if OfficialCollectionsService.hasOfficialAccount(source)
+                        && !OfficialCollectionsService.isLoggedIn(source) {
+                ToastCenter.shared.show("已收藏歌单到本地 · 登录\(source.displayName)后可同步官方")
+            } else if source == .mg {
+                ToastCenter.shared.show("已收藏歌单到本地 · 咪咕官方收藏接口未开放")
+            } else if source == .kw {
+                ToastCenter.shared.show("已收藏歌单到本地 · 酷我暂无官方同步")
+            } else {
+                ToastCenter.shared.show("已收藏歌单到本地")
+            }
+            return
+        }
+        let target = !isFavorite
+        collectBusy = true
+        Task {
+            defer { collectBusy = false }
+            do {
+                try await OfficialCollectionsService.setPlaylistCollected(
+                    platform: source, playlistID: detail.id, name: detail.name,
+                    coverURL: detail.coverURL, collected: target)
+                officialCollected = target
+                ToastCenter.shared.show(target ? "已收藏歌单" : "已取消收藏")
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription)
+            }
+        }
     }
 
     private func openCover(_ detail: LXPlaylistDetail) {

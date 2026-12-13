@@ -180,7 +180,7 @@ struct ArtistDetailView: View {
             },
             ArtistMenuItem(
                 id: "follow",
-                title: isFollowed ? "取消关注" : "关注",
+                title: isFollowed ? "取消关注" : "关注歌手",
                 systemImage: isFollowed ? "star.fill" : "star"
             ) {
                 if isUpdatingFollow {
@@ -414,6 +414,12 @@ struct ArtistDetailView: View {
                 await account.refreshSublists()
             }
             isFollowed = response.artist.followed || account.likedArtists.contains { $0.id == artistID }
+            if account.isLoggedIn {
+                // 官方状态为准，同步本地收藏歌手镜像。
+                OfficialCollectionsService.mirrorArtist(
+                    platform: .wy, artistID: String(artistID), name: response.artist.name,
+                    avatarURL: response.artist.picUrl, followed: isFollowed)
+            }
             isLoading = false
 
             if let result = try? await NeteaseAPI.artistAlbums(id: artistID, limit: 60) {
@@ -446,9 +452,17 @@ struct ArtistDetailView: View {
                 ToastCenter.shared.show(error.localizedDescription)
                 return
             }
-            isFollowed = targetFollowed
-            ToastCenter.shared.show(targetFollowed ? String(localized: "已关注歌手") : String(localized: "已取消关注"))
             await account.refreshSublists()
+            // 回读官方关注列表确认真的生效，未生效不改本地镜像。
+            guard account.likedArtists.contains(where: { $0.id == artistID }) == targetFollowed else {
+                ToastCenter.shared.show(targetFollowed ? "网易云关注歌手未生效，请稍后重试" : "网易云取消关注未生效，请稍后重试")
+                return
+            }
+            isFollowed = targetFollowed
+            OfficialCollectionsService.mirrorArtist(
+                platform: .wy, artistID: String(artistID), name: artist?.name ?? "网易云歌手",
+                avatarURL: artist?.picUrl, followed: targetFollowed)
+            ToastCenter.shared.show(targetFollowed ? String(localized: "已关注歌手") : String(localized: "已取消关注"))
         }
     }
 

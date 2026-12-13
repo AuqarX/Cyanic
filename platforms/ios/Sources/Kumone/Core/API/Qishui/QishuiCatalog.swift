@@ -259,6 +259,41 @@ enum QishuiCatalogService {
         }.prefix(max(1, limit)))
     }
 
+    /// 收藏的歌单（官方收藏、非自建、非「我喜欢」）。
+    static func collectedPlaylists(credential: QishuiCredential? = nil) async throws -> [PlaylistSummary] {
+        try await myPlaylists(credential: credential).filter { !$0.isOwned && !$0.isLiked }
+    }
+
+    /// 关注 / 取消关注歌手（`/luna/pc/me/collection/artist`）。
+    /// 写后回读关注列表确认状态真的变了：官方对部分写路径有零信任加签，
+    /// 只看写响应会误报成功。
+    static func setArtistCollected(id: String, collected: Bool,
+                                   credential: QishuiCredential?) async throws {
+        guard let credential else { throw QishuiError(.authRequired, "请先登录汽水音乐") }
+        let path = collected ? "/luna/pc/me/collection/artist" : "/luna/pc/me/collection/artist/delete"
+        _ = try await QishuiClient.shared.signedPost(
+            path: path, body: ["artist_ids": [id]], cookie: credential.cookie)
+        let artists = try await collectedArtists(credential: credential)
+        guard artists.contains(where: { $0.id == id }) == collected else {
+            throw QishuiError(.invalidResponse,
+                              collected ? "汽水关注歌手未生效，请稍后重试" : "汽水取消关注未生效，请稍后重试")
+        }
+    }
+
+    /// 收藏 / 取消收藏歌单（`/luna/pc/me/collection/playlist`），同样回读确认。
+    static func setPlaylistCollected(id: String, collected: Bool,
+                                     credential: QishuiCredential?) async throws {
+        guard let credential else { throw QishuiError(.authRequired, "请先登录汽水音乐") }
+        let path = collected ? "/luna/pc/me/collection/playlist" : "/luna/pc/me/collection/playlist/delete"
+        _ = try await QishuiClient.shared.signedPost(
+            path: path, body: ["playlist_ids": [id]], cookie: credential.cookie)
+        let lists = try await collectedPlaylists(credential: credential)
+        guard lists.contains(where: { $0.id == id }) == collected else {
+            throw QishuiError(.invalidResponse,
+                              collected ? "汽水收藏歌单未生效，请稍后重试" : "汽水取消收藏未生效，请稍后重试")
+        }
+    }
+
     private static func collectionRows(kind: String,
                                        credential: QishuiCredential?) async throws -> [[String: Any]] {
         guard let credential else { return [] }

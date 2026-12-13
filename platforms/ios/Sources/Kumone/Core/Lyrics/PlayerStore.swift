@@ -143,18 +143,6 @@ final class PlayerStore {
         #endif
     }
 
-    func applyLockScreenArtworkPreference() {
-        #if os(iOS)
-        // Echo drives the full-screen lock-screen artwork from
-        // SettingsManager.lockScreenImmersiveArtwork, whose didSet
-        // rebuilds the artwork via
-        // NowPlayingManager.applyImmersiveSettingNow(). Mirror the
-        // MeloX toggle into it.
-        SettingsManager.shared.lockScreenImmersiveArtwork =
-            AppSettings.shared.lockScreenFullScreenArtworkEnabled
-        #endif
-    }
-
     func applyLyricsLiveActivityPreference() {
         #if os(iOS)
         service.refreshSystemLyricSurfaces()

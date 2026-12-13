@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// Provider subscriptions remain in the first two tabs. The saved tab is a
-/// local Beans-style collection shelf and works for both remote and imported
-/// LX collections without requiring an account.
+/// 「我的收藏」：右上角切换平台，查看各平台官方收藏
+/// （收藏专辑 / 关注歌手 / 收藏歌单，数据走官方接口）。
+/// 酷我无账号体系、咪咕官方收藏接口未开放，这两个平台显示本地收藏
+/// 并在页面顶部明说；「本地」平台保留原有本地收藏口径。
 struct CollectionsView: View {
     private enum Tab: String, CaseIterable, Identifiable {
         case albums = "专辑"
@@ -12,11 +13,38 @@ struct CollectionsView: View {
         var id: String { rawValue }
     }
 
+    private enum CollectionPlatform: String, CaseIterable, Identifiable {
+        case wy, tx, kg, sd, kw, mg, local
+
+        var id: String { rawValue }
+
+        var lxPlatform: LXCatalogPlatform? {
+            LXCatalogPlatform(rawValue: rawValue)
+        }
+
+        var displayName: String {
+            lxPlatform?.displayName ?? "本地"
+        }
+    }
+
+    private enum LoadState: Equatable {
+        case idle
+        case loading
+        case loaded
+        case notLoggedIn
+        case failed(String)
+    }
+
     @State private var tab: Tab = .saved
-    @State private var isLoading = true
+    @State private var platform: CollectionPlatform = .wy
+    @State private var loadState: LoadState = .idle
+    @State private var collections = OfficialCollectionsService.Collections()
 
     @EnvironmentObject private var account: AccountStore
     @StateObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var qqMusic = QQMusicSessionStore.shared
+    @ObservedObject private var kugou = KugouSessionStore.shared
+    @ObservedObject private var qishui = QishuiSessionStore.shared
 
     var body: some View {
         ScrollView {
@@ -32,107 +60,409 @@ struct CollectionsView: View {
                 .padding(.horizontal, Theme.Layout.contentInset)
                 .padding(.top, 12)
 
-                if isLoading, tab != .saved,
-                   account.likedAlbums.isEmpty, account.likedArtists.isEmpty {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, minHeight: 300)
-                } else {
-                    switch tab {
-                    case .albums:
-                        subscribedAlbums
-                    case .artists:
-                        followedArtists
-                    case .saved:
-                        savedCollections
-                    }
+                if let notice = localNotice {
+                    noticeBanner(notice)
                 }
+
+                content
                 PlayerClearanceSpacer()
             }
         }
         .navigationTitle("我的收藏")
-        .task {
-            await account.refreshSublists()
-            isLoading = false
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                platformMenu
+            }
+        }
+        .task(id: platform) {
+            await load()
+        }
+        .onAppear {
+            // 从登录页返回时官方数据要重新拉（task id 只随平台变）。
+            if loadState == .notLoggedIn {
+                Task { await load() }
+            }
+        }
+        .refreshable {
+            await load()
         }
     }
 
+    // MARK: - Platform switcher
+
+    private var platformMenu: some View {
+        Menu {
+            ForEach(CollectionPlatform.allCases) { option in
+                Button {
+                    platform = option
+                } label: {
+                    Label {
+                        Text(option.displayName)
+                    } icon: {
+                        if option == platform {
+                            Image(systemName: "checkmark")
+                        } else if let lx = option.lxPlatform {
+                            PlatformGlyph(platform: lx)
+                        } else {
+                            Image(systemName: "iphone")
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if let lx = platform.lxPlatform {
+                    PlatformGlyph(platform: lx)
+                        .frame(width: 18, height: 18)
+                } else {
+                    Image(systemName: "iphone")
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                Text(platform.displayName)
+                    .font(.system(size: 14, weight: .semibold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .bold))
+            }
+            .foregroundStyle(.primary)
+        }
+        .accessibilityLabel("切换收藏平台，当前\(platform.displayName)")
+    }
+
+    private var localNotice: String? {
+        switch platform {
+        case .kw: return "酷我暂无账号登录，显示本地收藏"
+        case .mg: return "咪咕官方收藏接口未开放，显示本地收藏"
+        default: return nil
+        }
+    }
+
+    private func noticeBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle")
+            Text(text)
+                .font(.footnote)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.secondary)
+        .padding(12)
+        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    // MARK: - Loading
+
+    private func load() async {
+        guard let lx = platform.lxPlatform,
+              OfficialCollectionsService.hasOfficialAccount(lx) else {
+            loadState = .loaded
+            return
+        }
+        guard OfficialCollectionsService.isLoggedIn(lx) else {
+            collections = OfficialCollectionsService.Collections()
+            loadState = .notLoggedIn
+            return
+        }
+        loadState = .loading
+        do {
+            collections = try await OfficialCollectionsService.loadCollections(platform: lx)
+            loadState = .loaded
+        } catch {
+            loadState = .failed(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Content
+
     @ViewBuilder
-    private var subscribedAlbums: some View {
-        if account.likedAlbums.isEmpty {
+    private var content: some View {
+        switch loadState {
+        case .loading where collections.albums.isEmpty && collections.artists.isEmpty && collections.playlists.isEmpty:
+            ProgressView()
+                .frame(maxWidth: .infinity, minHeight: 300)
+        case .notLoggedIn:
+            notLoggedInState
+        case .failed(let message):
+            ErrorStateView(message: message) {
+                Task { await load() }
+            }
+            .frame(minHeight: 300)
+        case .idle, .loading, .loaded:
+            switch tab {
+            case .albums: albumsContent
+            case .artists: artistsContent
+            case .saved: savedContent
+            }
+        }
+    }
+
+    private var notLoggedInState: some View {
+        VStack(spacing: 14) {
+            EmptyStateView(icon: "person.crop.circle.badge.xmark",
+                           title: "还没有登录\(platform.displayName)")
+            NavigationLink(value: Destination.accountSync) {
+                Text("去登录")
+                    .font(.system(size: 15, weight: .semibold))
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 10)
+                    .background(Theme.accent, in: Capsule())
+                    .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, minHeight: 300)
+    }
+
+    // MARK: Albums
+
+    @ViewBuilder
+    private var albumsContent: some View {
+        if platform == .kg {
+            EmptyStateView(icon: "square.stack", title: "酷狗官方未提供收藏专辑列表")
+                .frame(minHeight: 300)
+        } else if let lx = platform.lxPlatform, OfficialCollectionsService.hasOfficialAccount(lx) {
+            if collections.albums.isEmpty {
+                EmptyStateView(icon: "square.stack", title: "还没有收藏专辑")
+                    .frame(minHeight: 300)
+            } else {
+                CardGrid {
+                    ForEach(collections.albums) { album in
+                        NavigationLink(value: albumDestination(album)) {
+                            CoverCardBody(
+                                coverURL: album.coverURL?.resizedImageURL(384),
+                                title: album.name,
+                                subtitle: album.artistName
+                            )
+                        }
+                        .buttonStyle(.interactiveCard)
+                    }
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+            }
+        } else {
+            localAlbumsContent
+        }
+    }
+
+    private func albumDestination(_ album: OfficialCollectionsService.AlbumItem) -> Destination {
+        if album.source == .wy, let id = Int(album.id) {
+            return .album(id)
+        }
+        return .lxAlbum(source: album.source, id: album.id, name: album.name,
+                        artistName: album.artistName, coverURL: album.coverURL)
+    }
+
+    @ViewBuilder
+    private var localAlbumsContent: some View {
+        let albums = localItems(kind: .album)
+        if albums.isEmpty {
             EmptyStateView(icon: "square.stack", title: "还没有收藏专辑")
                 .frame(minHeight: 300)
         } else {
             CardGrid {
-                ForEach(account.likedAlbums) { album in
-                    NavigationLink(value: Destination.album(album.id)) {
-                        CoverCardBody(
-                            coverURL: album.picUrl?.resizedImageURL(384),
-                            title: album.name,
-                            subtitle: album.artistName
-                        )
-                    }
-                    .buttonStyle(.interactiveCard)
-                }
-            }
-            .padding(.horizontal, Theme.Layout.contentInset)
-        }
-    }
-
-    @ViewBuilder
-    private var followedArtists: some View {
-        if account.likedArtists.isEmpty {
-            EmptyStateView(icon: "music.microphone", title: "还没有关注歌手")
-                .frame(minHeight: 300)
-        } else {
-            CardGrid(minWidth: 140) {
-                ForEach(account.likedArtists) { artist in
-                    NavigationLink(value: Destination.artist(artist.id)) {
-                        VStack(spacing: 10) {
-                            CachedAsyncImage(url: artist.picUrl?.resizedImageURL(256))
-                                .frame(width: 128, height: 128)
-                                .clipShape(Circle())
-                            Text(artist.name)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
+                ForEach(albums) { item in
+                    if let destination = destination(for: item) {
+                        NavigationLink(value: destination) {
+                            CoverCardBody(
+                                coverURL: item.coverURL?.resizedImageURL(384),
+                                title: item.name,
+                                subtitle: item.subtitle ?? ""
+                            )
                         }
-                        .frame(width: 140)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.interactiveCard)
                     }
-                    .buttonStyle(.interactiveCard)
                 }
             }
             .padding(.horizontal, Theme.Layout.contentInset)
         }
     }
 
+    // MARK: Artists
+
     @ViewBuilder
-    private var savedCollections: some View {
-        if favorites.items.isEmpty && favorites.tracks.isEmpty {
+    private var artistsContent: some View {
+        if let lx = platform.lxPlatform, OfficialCollectionsService.hasOfficialAccount(lx) {
+            if collections.artists.isEmpty {
+                EmptyStateView(icon: "music.microphone", title: "还没有关注歌手")
+                    .frame(minHeight: 300)
+            } else {
+                CardGrid(minWidth: 140) {
+                    ForEach(collections.artists) { artist in
+                        NavigationLink(value: artistDestination(artist)) {
+                            artistCell(name: artist.name, avatarURL: artist.avatarURL)
+                        }
+                        .buttonStyle(.interactiveCard)
+                    }
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+            }
+        } else {
+            let artists = localItems(kind: .artist)
+            if artists.isEmpty {
+                EmptyStateView(icon: "music.microphone", title: "还没有关注歌手")
+                    .frame(minHeight: 300)
+            } else {
+                CardGrid(minWidth: 140) {
+                    ForEach(artists) { item in
+                        if let destination = destination(for: item) {
+                            NavigationLink(value: destination) {
+                                artistCell(name: item.name, avatarURL: item.coverURL)
+                            }
+                            .buttonStyle(.interactiveCard)
+                        }
+                    }
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+            }
+        }
+    }
+
+    private func artistDestination(_ artist: OfficialCollectionsService.ArtistItem) -> Destination {
+        if artist.source == .wy, let id = Int(artist.id) {
+            return .artist(id)
+        }
+        return .lxArtist(source: artist.source, name: artist.name,
+                         avatarURL: artist.avatarURL, artistID: artist.id)
+    }
+
+    private func artistCell(name: String, avatarURL: String?) -> some View {
+        VStack(spacing: 10) {
+            CachedAsyncImage(url: avatarURL?.resizedImageURL(256))
+                .frame(width: 128, height: 128)
+                .clipShape(Circle())
+            Text(name)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .frame(width: 140)
+        .contentShape(Rectangle())
+    }
+
+    // MARK: Saved playlists
+
+    @ViewBuilder
+    private var savedContent: some View {
+        if let lx = platform.lxPlatform, OfficialCollectionsService.hasOfficialAccount(lx) {
+            if collections.playlists.isEmpty {
+                EmptyStateView(icon: "heart", title: "还没有收藏歌单")
+                    .frame(minHeight: 300)
+            } else {
+                LazyVStack(spacing: 10) {
+                    ForEach(collections.playlists) { playlist in
+                        playlistLink(playlist)
+                    }
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+            }
+        } else {
+            localSavedContent
+        }
+    }
+
+    @ViewBuilder
+    private func playlistLink(_ playlist: OfficialCollectionsService.PlaylistItem) -> some View {
+        if let gid = playlist.cloudGID {
+            NavigationLink {
+                AccountPlaylistTracksView(
+                    title: playlist.name,
+                    coverURL: playlist.coverURL?.resizedImageURL(512),
+                    platformName: "酷狗音乐"
+                ) {
+                    guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
+                            ?? KugouSessionStore.shared.cookie else {
+                        throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
+                    }
+                    let rows = try await KugouAPI.shared.cloudPlaylistSongs(id: gid, cookie: cookie)
+                    return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                }
+            } label: {
+                playlistRow(playlist)
+            }
+            .buttonStyle(.plain)
+        } else {
+            NavigationLink(value: playlistDestination(playlist)) {
+                playlistRow(playlist)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func playlistDestination(_ playlist: OfficialCollectionsService.PlaylistItem) -> Destination {
+        if playlist.source == .wy, let id = Int(playlist.id) {
+            return .playlist(id)
+        }
+        return .lxPlaylist(source: playlist.source, id: playlist.id)
+    }
+
+    private func playlistRow(_ playlist: OfficialCollectionsService.PlaylistItem) -> some View {
+        HStack(spacing: 12) {
+            CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(160))
+                .frame(width: 62, height: 62)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(playlist.name)
+                    .font(.body.weight(.semibold))
+                    .lineLimit(2)
+                Text(playlist.trackCount > 0 ? "\(playlist.trackCount) 首 · \(playlist.source.displayName)" : playlist.source.displayName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(12)
+        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(Rectangle())
+    }
+
+    // MARK: Local platform content
+
+    /// Local bookmarks for the selected platform (all sources on 本地）.
+    private func localItems(kind: FavoriteCollectionKind) -> [FavoriteCollection] {
+        let items = favorites.collections(kind: kind)
+        guard let lx = platform.lxPlatform else { return items }
+        return items.filter { $0.source == lx.rawValue }
+    }
+
+    private var localTracks: [Track] {
+        guard let lx = platform.lxPlatform else { return favorites.tracks }
+        return favorites.tracks.filter { ($0.source ?? "") == lx.rawValue }
+    }
+
+    @ViewBuilder
+    private var localSavedContent: some View {
+        let playlists = localItems(kind: .playlist)
+        let albums = localItems(kind: .album)
+        if localTracks.isEmpty && playlists.isEmpty && albums.isEmpty {
             EmptyStateView(icon: "heart", title: "还没有收藏内容")
                 .frame(minHeight: 300)
         } else {
             VStack(alignment: .leading, spacing: 20) {
-                if !favorites.tracks.isEmpty {
+                if !localTracks.isEmpty {
                     Text("红心歌曲")
                         .font(.title3.weight(.bold))
                         .padding(.horizontal, Theme.Layout.contentInset)
 
                     TrackListView(
-                        tracks: favorites.tracks,
+                        tracks: localTracks,
                         source: .none,
                         context: .recents
                     )
                     .padding(.horizontal, Theme.Layout.contentInset - 10)
                 }
 
-                if !favorites.items.isEmpty {
+                let saved = playlists + albums
+                if !saved.isEmpty {
                     Text("收藏的歌单与专辑")
                         .font(.title3.weight(.bold))
                         .padding(.horizontal, Theme.Layout.contentInset)
 
                     LazyVStack(spacing: 10) {
-                        ForEach(favorites.items) { item in
+                        ForEach(saved) { item in
                             if let destination = destination(for: item) {
                                 NavigationLink(value: destination) {
                                     savedCollectionRow(item)
@@ -199,6 +529,14 @@ struct CollectionsView: View {
             let id = item.providerID.hasPrefix("name:") ? nil : item.providerID
             return .lxAlbum(source: source, id: id, name: item.name,
                             artistName: artist, coverURL: item.coverURL)
+        case .artist:
+            if item.source == "wy", let id = Int(item.providerID) {
+                return .artist(id)
+            }
+            guard let source = LXCatalogPlatform(rawValue: item.source) else { return nil }
+            let artistID = item.providerID.hasPrefix("name:") ? nil : item.providerID
+            return .lxArtist(source: source, name: item.name,
+                             avatarURL: item.coverURL, artistID: artistID)
         }
     }
 }

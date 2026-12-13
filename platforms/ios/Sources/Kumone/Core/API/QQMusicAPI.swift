@@ -58,6 +58,7 @@ actor QQMusicAPI {
         case unavailable
         case qrCodeUnavailable
         case oauthFailed
+        case serverMessage(String)
 
         var errorDescription: String? {
             switch self {
@@ -65,6 +66,7 @@ actor QQMusicAPI {
             case .unavailable: return "QQ 音乐登录已失效或 Cookie 已过期"
             case .qrCodeUnavailable: return "QQ 当前拒绝了二维码请求，请稍后重试"
             case .oauthFailed: return "QQ 扫码成功，但音乐登录凭证获取失败，请重新扫码"
+            case .serverMessage(let message): return message
             }
         }
     }
@@ -246,6 +248,221 @@ actor QQMusicAPI {
                 id: id, name: name,
                 count: (item["song_cnt"] as? Int) ?? 0,
                 coverURL: (item["diss_cover"] as? String).flatMap { $0.isEmpty ? nil : $0.replacingOccurrences(of: "http://", with: "https://") })
+        }
+    }
+
+    // MARK: - 官方收藏 / 关注（老 cgi 路线，与本仓 Cookie 的数字 uin 兼容）
+
+    struct FollowedSinger: Identifiable, Hashable, Sendable {
+        let mid: String
+        let name: String
+        let avatarURL: String?
+        var id: String { mid }
+    }
+
+    struct CollectedAlbum: Identifiable, Hashable, Sendable {
+        let mid: String
+        let name: String
+        let artistName: String
+        let coverURL: String?
+        var id: String { mid }
+    }
+
+    private func legacyAuth(cookie: String) throws -> (uin: String, gtk: Int) {
+        let fields = Self.cookieFields(cookie)
+        let rawUin = fields["uin"] ?? fields["p_uin"] ?? fields["wxuin"] ?? ""
+        let uin = String(rawUin.drop { !$0.isNumber })
+        guard !uin.isEmpty else { throw APIError.invalidResponse }
+        let credential = fields["qqmusic_key"] ?? fields["p_skey"] ?? fields["skey"] ?? ""
+        return (uin, credential.isEmpty ? 5381 : Self.hash5381(credential))
+    }
+
+    private func legacyGET(_ urlString: String, query: [URLQueryItem], cookie: String) async throws -> [String: Any] {
+        var components = URLComponents(string: urlString)!
+        components.queryItems = query
+        var request = URLRequest(url: components.url!)
+        request.timeoutInterval = 20
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await URLSession.shared.data(for: request)
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw APIError.invalidResponse
+        }
+        return root
+    }
+
+    /// 关注的歌手列表（`fcg_order_singer_getlist`）。列表项字段名随版本有出入，防御解析。
+    func followedSingers(cookie: String) async throws -> [FollowedSinger] {
+        let auth = try legacyAuth(cookie: cookie)
+        var singers: [FollowedSinger] = []
+        var seen: Set<String> = []
+        for page in 1...4 {
+            let root = try await legacyGET(
+                "https://c.y.qq.com/rsc/fcgi-bin/fcg_order_singer_getlist.fcg",
+                query: [
+                    URLQueryItem(name: "utf8", value: "1"),
+                    URLQueryItem(name: "page", value: String(page)),
+                    URLQueryItem(name: "perpage", value: "50"),
+                    URLQueryItem(name: "uin", value: auth.uin),
+                    URLQueryItem(name: "g_tk", value: String(auth.gtk)),
+                    URLQueryItem(name: "format", value: "json"),
+                ],
+                cookie: cookie)
+            let code = Self.integer(in: root, keys: ["code"]) ?? -1
+            if code == 1000 { throw APIError.unavailable }
+            guard code == 0 else {
+                throw APIError.serverMessage("QQ 关注歌手列表读取失败（code \(code)）")
+            }
+            let rows = (root["list"] as? [[String: Any]])
+                ?? ((root["data"] as? [String: Any])?["list"] as? [[String: Any]]) ?? []
+            for row in rows {
+                guard let mid = Self.text(in: row, keys: ["singermid", "singer_mid", "Fsinger_mid", "mid"]),
+                      !mid.isEmpty, seen.insert(mid).inserted else { continue }
+                let name = Self.text(in: row, keys: ["singername", "singer_name", "Fsinger_name", "name"]) ?? "QQ 歌手"
+                let avatar = Self.text(in: row, keys: ["singerpic", "pic", "Fsinger_pic", "avatar", "singer_pic"])
+                    ?? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(mid).jpg"
+                singers.append(FollowedSinger(mid: mid, name: name,
+                                              avatarURL: avatar.replacingOccurrences(of: "http://", with: "https://")))
+            }
+            let total = Self.integer(in: root, keys: ["num", "total"]) ?? singers.count
+            if rows.count < 50 || singers.count >= total { break }
+        }
+        return singers
+    }
+
+    /// 关注 / 取消关注歌手（`fcg_order_singer_add` / `fcg_order_singer_del`）。
+    func setSingerFollowed(mid: String, followed: Bool, cookie: String) async throws {
+        let auth = try legacyAuth(cookie: cookie)
+        let path = followed ? "fcg_order_singer_add.fcg" : "fcg_order_singer_del.fcg"
+        let root = try await legacyGET(
+            "https://c.y.qq.com/rsc/fcgi-bin/\(path)",
+            query: [
+                URLQueryItem(name: "g_tk", value: String(auth.gtk)),
+                URLQueryItem(name: "format", value: "json"),
+                URLQueryItem(name: "singermid", value: mid),
+            ],
+            cookie: cookie)
+        let code = Self.integer(in: root, keys: ["code"]) ?? -1
+        if code == 1000 { throw APIError.unavailable }
+        guard code == 0 else {
+            throw APIError.serverMessage(followed ? "QQ 关注歌手失败（code \(code)）" : "QQ 取消关注失败（code \(code)）")
+        }
+    }
+
+    /// 收藏的专辑（`fcg_get_profile_order_asset` reqtype=2）。
+    func collectedAlbums(cookie: String) async throws -> [CollectedAlbum] {
+        let auth = try legacyAuth(cookie: cookie)
+        var albums: [CollectedAlbum] = []
+        var seen: Set<String> = []
+        let pageSize = 50
+        for page in 0..<4 {
+            let root = try await legacyGET(
+                "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg",
+                query: [
+                    URLQueryItem(name: "ct", value: "20"),
+                    URLQueryItem(name: "cid", value: "205360956"),
+                    URLQueryItem(name: "userid", value: auth.uin),
+                    URLQueryItem(name: "reqtype", value: "2"),
+                    URLQueryItem(name: "sin", value: String(page * pageSize)),
+                    URLQueryItem(name: "ein", value: String(page * pageSize + pageSize - 1)),
+                ],
+                cookie: cookie)
+            let code = Self.integer(in: root, keys: ["code"]) ?? -1
+            if code == 1000 { throw APIError.unavailable }
+            guard code == 0 else {
+                throw APIError.serverMessage("QQ 收藏专辑读取失败（code \(code)）")
+            }
+            let data = root["data"] as? [String: Any] ?? [:]
+            let rows = (data["albumlist"] as? [[String: Any]]) ?? []
+            for row in rows {
+                guard let mid = Self.text(in: row, keys: ["albummid", "album_mid", "mid"]),
+                      !mid.isEmpty, seen.insert(mid).inserted else { continue }
+                let name = Self.text(in: row, keys: ["albumname", "album_name", "name", "title"]) ?? "QQ 专辑"
+                let artist = Self.text(in: row, keys: ["singername", "singer_name", "artist", "author"]) ?? ""
+                let cover = Self.text(in: row, keys: ["picurl", "picUrl", "pic", "cover", "album_pic"])
+                    ?? "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(mid).jpg"
+                albums.append(CollectedAlbum(mid: mid, name: name, artistName: artist,
+                                             coverURL: cover.replacingOccurrences(of: "http://", with: "https://")))
+            }
+            let total = Self.integer(in: data, keys: ["totalalbum", "total"]) ?? albums.count
+            if rows.count < pageSize || albums.count >= total { break }
+        }
+        return albums
+    }
+
+    /// 收藏的歌单（`fcg_get_profile_order_asset` reqtype=3）。
+    func collectedPlaylists(cookie: String) async throws -> [AccountPlaylist] {
+        let auth = try legacyAuth(cookie: cookie)
+        var playlists: [AccountPlaylist] = []
+        var seen: Set<String> = []
+        let pageSize = 50
+        for page in 0..<4 {
+            let root = try await legacyGET(
+                "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg",
+                query: [
+                    URLQueryItem(name: "ct", value: "20"),
+                    URLQueryItem(name: "cid", value: "205360956"),
+                    URLQueryItem(name: "userid", value: auth.uin),
+                    URLQueryItem(name: "reqtype", value: "3"),
+                    URLQueryItem(name: "sin", value: String(page * pageSize)),
+                    URLQueryItem(name: "ein", value: String(page * pageSize + pageSize - 1)),
+                ],
+                cookie: cookie)
+            let code = Self.integer(in: root, keys: ["code"]) ?? -1
+            if code == 1000 { throw APIError.unavailable }
+            guard code == 0 else {
+                throw APIError.serverMessage("QQ 收藏歌单读取失败（code \(code)）")
+            }
+            let data = root["data"] as? [String: Any] ?? [:]
+            let rows = (data["cdlist"] as? [[String: Any]]) ?? []
+            for row in rows {
+                guard let id = Self.text(in: row, keys: ["dissid", "diss_id", "tid", "id"]),
+                      !id.isEmpty, id != "0", seen.insert(id).inserted else { continue }
+                let name = Self.text(in: row, keys: ["dissname", "diss_name", "name", "title"]) ?? "QQ 歌单"
+                let cover = Self.text(in: row, keys: ["picurl", "picUrl", "pic", "diss_cover", "cover"])
+                playlists.append(AccountPlaylist(
+                    id: id, name: name,
+                    count: Self.integer(in: row, keys: ["songnum", "song_num", "song_cnt", "count"]) ?? 0,
+                    coverURL: cover?.replacingOccurrences(of: "http://", with: "https://")))
+            }
+            let total = Self.integer(in: data, keys: ["totaldiss", "total"]) ?? playlists.count
+            if rows.count < pageSize || playlists.count >= total { break }
+        }
+        return playlists
+    }
+
+    /// 收藏 / 取消收藏歌单（`fcg_qm_order_diss`，optype 1=收藏 2=取消）。
+    func setPlaylistCollected(id: String, collected: Bool, cookie: String) async throws {
+        let auth = try legacyAuth(cookie: cookie)
+        let referrer = "https://y.qq.com/n/yqq/playlist/\(id).html"
+        let fields: [(String, String)] = [
+            ("loginUin", auth.uin), ("hostUin", "0"), ("inCharset", "GB2312"),
+            ("outCharset", "utf8"), ("platform", "yqq"), ("format", "json"),
+            ("g_tk", String(auth.gtk)), ("uin", auth.uin), ("dissid", id),
+            ("notice", "0"), ("needNewCode", "0"), ("from", "1"),
+            ("optype", collected ? "1" : "2"), ("utf8", "1"), ("qzreferrer", referrer),
+        ]
+        var components = URLComponents()
+        components.queryItems = fields.map { URLQueryItem(name: $0.0, value: $0.1) }
+        var request = URLRequest(url: URL(string: "https://c.y.qq.com/folder/fcgi-bin/fcg_qm_order_diss.fcg")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.httpBody = Data((components.percentEncodedQuery ?? "").utf8)
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        request.setValue(referrer, forHTTPHeaderField: "Referer")
+        request.setValue("https://imgcache.qq.com", forHTTPHeaderField: "Origin")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await URLSession.shared.data(for: request)
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw APIError.invalidResponse
+        }
+        let code = Self.integer(in: root, keys: ["code"]) ?? -1
+        if code == 1000 { throw APIError.unavailable }
+        guard code == 0 else {
+            let message = Self.text(in: root, keys: ["msg", "message"]) ?? "code \(code)"
+            throw APIError.serverMessage(collected ? "QQ 收藏歌单失败（\(message)）" : "QQ 取消收藏失败（\(message)）")
         }
     }
 

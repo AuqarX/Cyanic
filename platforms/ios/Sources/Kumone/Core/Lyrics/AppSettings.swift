@@ -14,7 +14,6 @@ final class AppSettings {
 
     static let defaultSystemNowPlayingLyricsEnabled = true
     static let defaultSystemFavoriteCommandEnabled = true
-    static let defaultLockScreenFullScreenArtworkEnabled = false
     static var defaultSystemNowPlayingLyricsTitleFormat: String {
         L10n.string("ui.lyrics.format.token.lyrics")
     }
@@ -119,8 +118,6 @@ final class AppSettings {
         static let legacyLyricsFocusCascadeMinimumBounceDuration =
             "lyricsFocusCascadeMinimumBounceDuration"
         static let legacyLyricsKeepsScreenAwake = "lyricsKeepsScreenAwake"
-        static let lockScreenFullScreenArtworkEnabled =
-            "lockScreenFullScreenArtworkEnabled"
         static let lyricsAMLLSourceEnabled = "lyricsAMLLSourceEnabled"
         static let lyricsAdvanceTime = "lyricsAdvanceTime"
         static let lyricsAdvanceTimeAppliesToWordByWord =
@@ -227,15 +224,6 @@ final class AppSettings {
 
     var systemFavoriteCommandEnabled: Bool {
         didSet { defaults.set(systemFavoriteCommandEnabled, forKey: Key.systemFavoriteCommandEnabled) }
-    }
-
-    var lockScreenFullScreenArtworkEnabled: Bool {
-        didSet {
-            defaults.set(
-                lockScreenFullScreenArtworkEnabled,
-                forKey: Key.lockScreenFullScreenArtworkEnabled
-            )
-        }
     }
 
     var systemNowPlayingLyricsEnabled: Bool {
@@ -849,9 +837,6 @@ final class AppSettings {
         )
         systemFavoriteCommandEnabled = defaults.object(forKey: Key.systemFavoriteCommandEnabled) as? Bool
             ?? Self.defaultSystemFavoriteCommandEnabled
-        lockScreenFullScreenArtworkEnabled = defaults.object(
-            forKey: Key.lockScreenFullScreenArtworkEnabled
-        ) as? Bool ?? Self.defaultLockScreenFullScreenArtworkEnabled
         systemNowPlayingLyricsEnabled = defaults.object(
             forKey: Key.systemNowPlayingLyricsEnabled
         ) as? Bool
@@ -1251,8 +1236,6 @@ final class AppSettings {
 
     func resetLyrics() {
         systemFavoriteCommandEnabled = Self.defaultSystemFavoriteCommandEnabled
-        lockScreenFullScreenArtworkEnabled =
-            Self.defaultLockScreenFullScreenArtworkEnabled
         systemNowPlayingLyricsEnabled =
             Self.defaultSystemNowPlayingLyricsEnabled
         systemNowPlayingLyricsTitleFormat =

@@ -6,8 +6,9 @@ import UIKit
 // systemNowPlayingLyrics 格式设置、歌词通知与实时活动入口）：
 // Form 分组改为 Echo 卡片等价呈现（MeloXSettingsCard），绑定与
 // 逻辑原样。Echo 锁屏外观设置（沉浸封面 / 动态效果 / 低分辨率）
-// 非歌词设置，经 trailing 附加在本页下方（由 SettingsView 注入）。
-struct SystemPlaybackSettingsView<Trailing: View>: View {
+// 非歌词设置，经 lockScreenAppearance 注入在本页顶部
+// 「显示收藏按钮」卡之后（由 SettingsView 提供）。
+struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
     @Environment(AppSettings.self) private var settings
     @Environment(PlayerStore.self) private var player
     @Environment(LyricsNotificationController.self)
@@ -17,10 +18,10 @@ struct SystemPlaybackSettingsView<Trailing: View>: View {
     @State private var showsNotificationPermissionAlert =
         false
 
-    @ViewBuilder var trailing: () -> Trailing
+    @ViewBuilder var lockScreenAppearance: () -> LockScreenAppearance
 
-    init(@ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }) {
-        self.trailing = trailing
+    init(@ViewBuilder lockScreenAppearance: @escaping () -> LockScreenAppearance = { EmptyView() }) {
+        self.lockScreenAppearance = lockScreenAppearance
     }
 
     var body: some View {
@@ -33,16 +34,7 @@ struct SystemPlaybackSettingsView<Trailing: View>: View {
                 Toggle("ui.settings.system_favorite.enabled", isOn: $settings.systemFavoriteCommandEnabled)
             }
 
-            if #available(iOS 26.0, *) {
-                MeloXSettingsCard(
-                    footerText: L10n.string("ui.settings.lock_screen_artwork.footer")
-                ) {
-                    Toggle(
-                        "ui.settings.lock_screen_artwork.enabled",
-                        isOn: $settings.lockScreenFullScreenArtworkEnabled
-                    )
-                }
-            }
+            lockScreenAppearance()
 
             MeloXSettingsCard(
                 title: "ui.settings.system_lyrics.now_playing.section",
@@ -147,16 +139,12 @@ struct SystemPlaybackSettingsView<Trailing: View>: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            trailing()
         }
         .task {
             await notifications.refreshAuthorizationStatus()
         }
         .onChange(of: settings.systemNowPlayingLyricsEnabled) {
             player.applySystemNowPlayingLyricsPreference()
-        }
-        .onChange(of: settings.lockScreenFullScreenArtworkEnabled) {
-            player.applyLockScreenArtworkPreference()
         }
         .onChange(of: settings.systemNowPlayingLyricsTitleFormat) {
             player.applySystemNowPlayingLyricsPreference()

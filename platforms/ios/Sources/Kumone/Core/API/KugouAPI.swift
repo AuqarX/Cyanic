@@ -46,12 +46,14 @@ actor KugouAPI {
         case invalidCookie
         case invalidResponse
         case unavailable
+        case serverMessage(String)
 
         var errorDescription: String? {
             switch self {
             case .invalidCookie: return "酷狗 Cookie 缺少 token 或 userid"
             case .invalidResponse: return "酷狗登录状态无法识别"
             case .unavailable: return "酷狗登录已失效或 Cookie 已过期"
+            case .serverMessage(let message): return message
             }
         }
     }
@@ -537,6 +539,17 @@ actor KugouAPI {
     private func androidRequest(path: String, method: String, query: [String: String], body: String?,
                                 router: String?, fields: [String: String],
                                 host: String = "https://gateway.kugou.com") async throws -> [String: Any] {
+        let data = try await androidRawRequest(path: path, method: method, query: query,
+                                               body: body, router: router, fields: fields, host: host)
+        guard let root = Self.jsonObject(from: data) else { throw APIError.invalidResponse }
+        return root
+    }
+
+    /// Raw-body variant of `androidRequest` for endpoints whose response is
+    /// not plain JSON (e.g. `delete_list` answers with an encrypted payload).
+    private func androidRawRequest(path: String, method: String, query: [String: String], body: String?,
+                                   router: String?, fields: [String: String],
+                                   host: String = "https://gateway.kugou.com") async throws -> Data {
         let clientTime = Int(Date().timeIntervalSince1970)
         var params: [String: String] = [
             "dfid": fields["dfid"] ?? "-",
@@ -567,10 +580,8 @@ actor KugouAPI {
         let cookie = fields.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
         request.setValue(cookie, forHTTPHeaderField: "Cookie")
         let (data, response) = try await session.data(for: request)
-        guard Self.isSuccess(response), let root = Self.jsonObject(from: data) else {
-            throw APIError.invalidResponse
-        }
-        return root
+        guard Self.isSuccess(response) else { throw APIError.invalidResponse }
+        return data
     }
 
     /// The signed-in user's own (created and collected) playlists.
@@ -619,6 +630,279 @@ actor KugouAPI {
         let payload = root["data"] as? [String: Any]
         return (payload?["songs"] as? [[String: Any]]) ?? (payload?["info"] as? [[String: Any]]) ?? []
     }
+    // MARK: - 官方收藏 / 关注
+
+    struct SingerSummary: Identifiable, Hashable, Sendable {
+        let id: String
+        let name: String
+        let avatarURL: String?
+    }
+
+    /// One raw `get_all_list` row with the creator triple kept, so collected
+    /// playlists can be told apart from created ones and un-collected later.
+    struct AccountListRow: Identifiable, Hashable, Sendable {
+        let listID: String
+        let gid: String
+        let createUserID: String
+        let createListID: String
+        let name: String
+        let count: Int
+        let coverURL: String?
+        let isOwn: Bool
+        var id: String { gid.isEmpty ? listID : gid }
+    }
+
+    private func accountAuth(cookie: String) throws -> (fields: [String: String], token: String, userID: String) {
+        let fields = Self.cookieFields(cookie)
+        guard let token = fields["token"] ?? fields["kg_token"] ?? fields["login_token"],
+              let userID = fields["userid"] ?? fields["user_id"] ?? fields["kugooid"],
+              !token.isEmpty, !userID.isEmpty else { throw APIError.invalidCookie }
+        return (fields, token, userID)
+    }
+
+    func accountListRows(cookie: String) async throws -> [AccountListRow] {
+        let auth = try accountAuth(cookie: cookie)
+        let body = "{\"userid\":\(Int(auth.userID) ?? 0),\"token\":\"\(Self.jsonEscaped(auth.token))\",\"total_ver\":979,\"type\":2,\"page\":1,\"pagesize\":100}"
+        let root = try await androidRequest(
+            path: "/v7/get_all_list", method: "POST",
+            query: ["plat": "1", "userid": auth.userID, "token": auth.token],
+            body: body, router: "cloudlist.service.kugou.com", fields: auth.fields)
+        let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+        return rows.compactMap { item in
+            guard let name = Self.text(in: item, keys: ["name", "listname"]), !name.isEmpty else { return nil }
+            let createUserID = Self.text(in: item, keys: ["list_create_userid", "create_userid", "userid"]) ?? ""
+            let cover = Self.text(in: item, keys: ["pic", "img", "create_user_pic"])?
+                .replacingOccurrences(of: "{size}", with: "400")
+            return AccountListRow(
+                listID: Self.text(in: item, keys: ["listid", "list_id"]) ?? "",
+                gid: Self.text(in: item, keys: ["global_collection_id", "list_create_gid", "gid"]) ?? "",
+                createUserID: createUserID,
+                createListID: Self.text(in: item, keys: ["list_create_listid", "create_listid"]) ?? "",
+                name: name,
+                count: Self.integer(in: item, keys: ["count", "song_count"]) ?? 0,
+                coverURL: cover,
+                isOwn: createUserID.isEmpty || createUserID == auth.userID || createUserID == "0")
+        }
+    }
+
+    private static func randomLowercase(_ length: Int) -> String {
+        let letters = Array("abcdefghijklmnopqrstuvwxyz")
+        return String((0..<length).map { _ in letters[Int.random(in: 0..<letters.count)] })
+    }
+
+    private static func hexString(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 关注的歌手列表（`/v4/follow_list`，x-router relationuser.kugou.com）。
+    func followedSingers(cookie: String) async throws -> [SingerSummary] {
+        let auth = try accountAuth(cookie: cookie)
+        let clientTime = Int(Date().timeIntervalSince1970)
+        let pPlain = "{\"clienttime\":\(clientTime),\"token\":\"\(Self.jsonEscaped(auth.token))\"}"
+        guard let p = Self.rawRSAHex(Data(pPlain.utf8)) else {
+            throw APIError.serverMessage("酷狗关注列表请求签名失败")
+        }
+        let body = "{\"merge\":2,\"need_iden_type\":1,\"ext_params\":\"k_pic,jumptype,singerid,score\",\"userid\":\(Int(auth.userID) ?? 0),\"type\":0,\"id_type\":0,\"p\":\"\(p)\"}"
+        let root = try await androidRequest(
+            path: "/v4/follow_list", method: "POST", query: ["plat": "1"],
+            body: body, router: "relationuser.kugou.com", fields: auth.fields)
+        if let status = Self.integer(root["status"]), status != 1 {
+            let code = Self.integer(root["error_code"]) ?? -1
+            throw APIError.serverMessage("酷狗关注歌手列表读取失败（error_code \(code)）")
+        }
+        let data = root["data"] as? [String: Any] ?? [:]
+        let rows = (data["info"] as? [[String: Any]])
+            ?? (data["list"] as? [[String: Any]])
+            ?? (data["follow_list"] as? [[String: Any]])
+            ?? (root["info"] as? [[String: Any]]) ?? []
+        var seen: Set<String> = []
+        return rows.compactMap { item in
+            guard let id = Self.text(in: item, keys: ["singerid", "singer_id", "id"]),
+                  !id.isEmpty, id != "0", seen.insert(id).inserted else { return nil }
+            let name = Self.text(in: item, keys: ["singername", "nickname", "name", "singer_name"]) ?? "酷狗歌手"
+            let avatar = Self.text(in: item, keys: ["k_pic", "pic", "imgurl", "img", "avatar"])?
+                .replacingOccurrences(of: "{size}", with: "400")
+                .replacingOccurrences(of: "http://", with: "https://")
+            return SingerSummary(id: id, name: name, avatarURL: avatar)
+        }
+    }
+
+    /// 关注 / 取消关注歌手（`/followservice/v3/follow_singer|unfollow_singer`）。
+    /// 加密与官方客户端一致：params 为 AES-256-CBC（key=md5(tempKey) 的 hex 字符、
+    /// iv 取后 16 字符），p 为 RSA-PKCS1。error_code 20028 是官方人机验证。
+    func setSingerFollowed(id: String, followed: Bool, cookie: String) async throws {
+        let auth = try accountAuth(cookie: cookie)
+        guard let singerID = Int(id), singerID > 0 else {
+            throw APIError.serverMessage("未能识别该歌手在酷狗的账号")
+        }
+        let clientTime = Int(Date().timeIntervalSince1970)
+        let tempKey = Self.randomLowercase(16)
+        let keyHex = Self.md5(tempKey)
+        let paramsPlain = "{\"singerid\":\(singerID),\"token\":\"\(Self.jsonEscaped(auth.token))\"}"
+        guard let paramsData = Self.aesCBC(Data(paramsPlain.utf8),
+                                           key: Array(keyHex.utf8),
+                                           iv: Array(keyHex.suffix(16).utf8),
+                                           encrypt: true),
+              let p = Self.rsaEncryptHex(Data("{\"clienttime\":\(clientTime),\"key\":\"\(tempKey)\"}".utf8)) else {
+            throw APIError.serverMessage("酷狗关注请求签名失败")
+        }
+        let body = "{\"plat\":0,\"userid\":\(Int(auth.userID) ?? 0),\"singerid\":\(singerID),\"source\":7,\"p\":\"\(p)\",\"params\":\"\(Self.hexString(paramsData))\"}"
+        let root = try await androidRequest(
+            path: followed ? "/followservice/v3/follow_singer" : "/followservice/v3/unfollow_singer",
+            method: "POST", query: ["clienttime": String(clientTime)],
+            body: body, router: nil, fields: auth.fields)
+        if Self.integer(root["status"]) == 1 { return }
+        let code = Self.integer(root["error_code"]) ?? -1
+        if code == 20028 {
+            throw APIError.serverMessage("酷狗要求人机验证，暂时无法\(followed ? "关注" : "取消关注")歌手；可在酷狗官方 App 操作后回到这里刷新")
+        }
+        throw APIError.serverMessage("酷狗\(followed ? "关注" : "取消关注")歌手失败（error_code \(code)）")
+    }
+
+    /// Resolves a public special's creator triple (gid / creator userid) from
+    /// the special page's `specialData` JSON; `add_list` needs all three.
+    private func specialCreator(specialID: String, cookie: String) async throws -> (gid: String, creatorUserID: String) {
+        let urls = [
+            "https://www.kugou.com/yy/special/single/\(specialID).html",
+            "http://www2.kugou.kugou.com/yueku/v9/special/single/\(specialID)-5-9999.html",
+        ]
+        for urlString in urls {
+            guard let url = URL(string: urlString) else { continue }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 20
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
+                             forHTTPHeaderField: "User-Agent")
+            guard let (data, response) = try? await session.data(for: request),
+                  Self.isSuccess(response),
+                  let html = String(data: data, encoding: .utf8) else { continue }
+            if let object = Self.specialDataObject(in: html),
+               let gid = Self.text(in: object, keys: ["global_collection_id", "gid", "globalCollectionId"]),
+               !gid.isEmpty {
+                let creator = Self.text(in: object, keys: ["userid", "user_id", "create_userid", "creator_id"]) ?? "0"
+                return (gid, creator)
+            }
+            if let gid = Self.firstCapture(#""global_collection_id"\s*:\s*"?([A-Za-z0-9_]+)"?"#, in: html) {
+                let creator = Self.firstCapture(#""userid"\s*:\s*"?(\d+)"?"#, in: html) ?? "0"
+                return (gid, creator)
+            }
+        }
+        throw APIError.serverMessage("酷狗未返回该歌单的收藏标识，暂时无法收藏")
+    }
+
+    private static func specialDataObject(in html: String) -> [String: Any]? {
+        guard let marker = html.range(of: "specialData") else { return nil }
+        let tail = html[marker.upperBound...]
+        guard let open = tail.firstIndex(of: "{") else { return nil }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var end: String.Index?
+        var index = open
+        while index < tail.endIndex {
+            let char = tail[index]
+            if escaped {
+                escaped = false
+            } else if char == "\\" && inString {
+                escaped = true
+            } else if char == "\"" {
+                inString.toggle()
+            } else if !inString {
+                if char == "{" { depth += 1 }
+                if char == "}" {
+                    depth -= 1
+                    if depth == 0 { end = index; break }
+                }
+            }
+            index = tail.index(after: index)
+        }
+        guard let end,
+              let data = String(tail[open...end]).data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return object
+    }
+
+    private static func firstCapture(_ pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range])
+    }
+
+    /// 收藏 / 取消收藏歌单。收藏走 `/cloudlist.service/v5/add_list`（type=1）；
+    /// 取消走 `/v2/delete_list`（AES-128 加密 body + RSA p，响应同样加密）。
+    func setPlaylistCollected(specialID: String, name: String, collected: Bool, cookie: String) async throws {
+        let auth = try accountAuth(cookie: cookie)
+        if collected {
+            let creator = try await specialCreator(specialID: specialID, cookie: cookie)
+            let body = "{\"userid\":\(Int(auth.userID) ?? 0),\"token\":\"\(Self.jsonEscaped(auth.token))\",\"total_ver\":0,\"name\":\"\(Self.jsonEscaped(name))\",\"type\":1,\"source\":1,\"is_pri\":0,\"list_create_userid\":\(Int(creator.creatorUserID) ?? 0),\"list_create_listid\":\(Int(specialID) ?? 0),\"list_create_gid\":\"\(Self.jsonEscaped(creator.gid))\",\"from_shupinmv\":0}"
+            let root = try await androidRequest(
+                path: "/cloudlist.service/v5/add_list", method: "POST",
+                query: [:], body: body, router: nil, fields: auth.fields)
+            if Self.integer(root["status"]) == 1 { return }
+            let code = Self.integer(root["error_code"]) ?? -1
+            throw APIError.serverMessage("酷狗收藏歌单失败（error_code \(code)）")
+        }
+
+        let rows = try await accountListRows(cookie: cookie)
+        guard let own = rows.first(where: { !$0.isOwn && ($0.createListID == specialID || $0.gid == specialID) }),
+              let ownListID = Int(own.listID), ownListID > 0 else {
+            throw APIError.serverMessage("酷狗账号里没有找到这张收藏歌单")
+        }
+        let clientTime = Int(Date().timeIntervalSince1970)
+        let key6 = Self.randomLowercase(6)
+        let keyHex = Self.md5(key6)
+        let key = Array(keyHex.prefix(16).utf8)
+        let iv = Array(keyHex.suffix(16).utf8)
+        let plain = "{\"listid\":\(ownListID),\"total_ver\":0,\"type\":1}"
+        guard let cipher = Self.aesCBC(Data(plain.utf8), key: key, iv: iv, encrypt: true),
+              let p = Self.rsaEncryptHex(Data("{\"aes\":\"\(key6)\",\"uid\":\(Int(auth.userID) ?? 0),\"token\":\"\(Self.jsonEscaped(auth.token))\"}".utf8)) else {
+            throw APIError.serverMessage("酷狗取消收藏请求签名失败")
+        }
+        let signKey = Self.md5("1005" + "OIlwieks28dk2k092lksi2UIkp" + "20489" + String(clientTime))
+        let data = try await androidRawRequest(
+            path: "/v2/delete_list", method: "POST",
+            query: ["clienttime": String(clientTime), "key": signKey, "last_area": "gztx",
+                    "clientver": "20489", "appid": "1005", "last_time": String(clientTime),
+                    "p": p.uppercased()],
+            body: cipher.base64EncodedString(), router: "cloudlist.service.kugou.com", fields: auth.fields)
+        // The answer is base64 AES ciphertext under the same key/iv.
+        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let cipherData = Data(base64Encoded: text),
+           let plainData = Self.aesCBC(cipherData, key: key, iv: iv, encrypt: false),
+           let root = Self.jsonObject(from: plainData) {
+            if Self.integer(root["status"]) == 1 { return }
+            let code = Self.integer(root["error_code"]) ?? -1
+            throw APIError.serverMessage("酷狗取消收藏失败（error_code \(code)）")
+        }
+        if let root = Self.jsonObject(from: data), Self.integer(root["status"]) == 1 { return }
+        throw APIError.serverMessage("酷狗取消收藏响应无法识别")
+    }
+
+    /// 热门歌手（`/ocean/v6/singer/list`），供推荐页「推荐歌手」分区。
+    func hotSingers(cookie: String?) async throws -> [SingerSummary] {
+        let fields = cookie.map { Self.cookieFields($0) } ?? [:]
+        let root = try await androidRequest(
+            path: "/ocean/v6/singer/list", method: "GET",
+            query: ["hotsize": "200", "musician": "0", "sextype": "0", "showtype": "2", "type": "0"],
+            body: nil, router: nil, fields: fields)
+        let data = root["data"] as? [String: Any] ?? [:]
+        let rows = (data["info"] as? [[String: Any]])
+            ?? (data["list"] as? [[String: Any]])
+            ?? (root["info"] as? [[String: Any]]) ?? []
+        var seen: Set<String> = []
+        return rows.compactMap { item in
+            guard let id = Self.text(in: item, keys: ["singerid", "singer_id", "id"]),
+                  !id.isEmpty, id != "0", seen.insert(id).inserted else { return nil }
+            let name = Self.text(in: item, keys: ["singername", "name", "nickname"]) ?? "酷狗歌手"
+            let avatar = Self.text(in: item, keys: ["imgurl", "img", "pic", "avatar"])?
+                .replacingOccurrences(of: "{size}", with: "400")
+                .replacingOccurrences(of: "http://", with: "https://")
+            return SingerSummary(id: id, name: name, avatarURL: avatar)
+        }
+    }
+
     private func baseParameters(clientTime: Int) -> [String: String] {
         [
             "dfid": "-",

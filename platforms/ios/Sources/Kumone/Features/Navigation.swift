@@ -88,7 +88,7 @@ enum Destination: Hashable {
     case lxAlbum(source: LXCatalogPlatform, id: String?, name: String,
                  artistName: String, coverURL: String?)
     case artist(Int)
-    case lxArtist(source: LXCatalogPlatform, name: String, avatarURL: String?)
+    case lxArtist(source: LXCatalogPlatform, name: String, avatarURL: String?, artistID: String?)
     case daily
     case accountSync
     case toplists
@@ -400,8 +400,9 @@ struct DestinationsModifier: ViewModifier {
                                       artistName: artistName, coverURL: coverURL)
                 case .artist(let id):
                     ArtistDetailView(artistID: id)
-                case .lxArtist(let source, let name, let avatarURL):
-                    LXArtistDetailView(source: source, artistName: name, avatarURL: avatarURL)
+                case .lxArtist(let source, let name, let avatarURL, let artistID):
+                    LXArtistDetailView(source: source, artistName: name, avatarURL: avatarURL,
+                                       artistID: artistID)
                 case .daily:
                     // 每日推荐同属歌单详情链入口：定义不在本
                     // overlay 内，入口标记挂在 destination 上。

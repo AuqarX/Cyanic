@@ -2266,9 +2266,51 @@ extension LXCatalogService {
                                   playCount: 0, trackCount: 0, description: nil,
                                   author: nil, source: .sd)
             }
-        case .mg, .aggregate:
+        case .mg:
+            return await miguToplists()
+        case .aggregate:
             return []
         }
+    }
+
+    private static let miguRankHeaders: [String: String] = [
+        "appid": "h5", "channel": "014X031", "subchannel": "014X031",
+        "platform": "H5", "ua": "Android_migu", "version": "6.8.8",
+        "Referer": "https://music.migu.cn/",
+    ]
+
+    /// 咪咕官方排行榜列表（rank-index v2，失败回退 PC v1）。
+    private static func miguToplists() async -> [LXPlaylistSummary] {
+        let urls = [
+            "https://app.u.nf.migu.cn/bmw/rank/rank-index/v2.0",
+            "https://app.c.nf.migu.cn/pc/bmw/rank/rank-index/v1.0",
+        ]
+        for urlString in urls {
+            guard let url = URL(string: urlString),
+                  let root = try? await fetchObject(url, headers: miguRankHeaders) as? [String: Any] else { continue }
+            var charts: [LXPlaylistSummary] = []
+            var seen: Set<String> = []
+            func collect(_ value: Any) {
+                if let dict = value as? [String: Any] {
+                    if let rankID = firstText(dict["rankId"], dict["rank_id"]),
+                       let name = firstText(dict["rankName"], dict["rank_name"], dict["name"]),
+                       !rankID.isEmpty, !name.isEmpty, seen.insert(rankID).inserted {
+                        charts.append(LXPlaylistSummary(
+                            id: "top:\(rankID)", name: name,
+                            coverURL: normalizedImageURL(firstText(dict["imageUrl"], dict["img"], dict["pic"])),
+                            playCount: 0, trackCount: 0,
+                            description: firstText(dict["updateFrequency"], dict["description"]),
+                            author: nil, source: .mg))
+                    }
+                    for child in dict.values { collect(child) }
+                } else if let array = value as? [Any] {
+                    for child in array { collect(child) }
+                }
+            }
+            collect(root["data"] ?? root)
+            if !charts.isEmpty { return charts }
+        }
+        return []
     }
 
     /// Songs of one official chart (`id` without the `top:` prefix).
@@ -2337,9 +2379,220 @@ extension LXCatalogService {
             return LXPlaylistDetail(id: "top:\(id)", name: chart.name ?? "汽水榜单",
                                     coverURL: nil, description: nil, author: nil, playCount: 0,
                                     tracks: chart.tracks, source: .sd)
-        case .wy, .mg, .aggregate:
+        case .mg:
+            var tracks: [Track] = []
+            var seen: Set<String> = []
+            var chartName: String?
+            for page in 1...2 {
+                guard let url = URL(string: "https://app.c.nf.migu.cn/pc/bmw/rank/rank-info/v1.0?rankId=\(id)&pageNo=\(page)&pageSize=50"),
+                      let root = try? await fetchObject(url, headers: miguRankHeaders) as? [String: Any] else { break }
+                let data = root["data"] as? [String: Any] ?? [:]
+                if chartName == nil {
+                    chartName = firstText(data["rankName"], data["name"], root["rankName"])
+                }
+                let rows = (data["contents"] as? [[String: Any]])
+                    ?? (data["list"] as? [[String: Any]]) ?? []
+                for row in rows {
+                    guard let track = miguChartTrack(row), seen.insert(track.playbackKey).inserted else { continue }
+                    tracks.append(track)
+                }
+                if rows.count < 50 { break }
+            }
+            guard !tracks.isEmpty else { throw LXCatalogError.invalidResponse }
+            return LXPlaylistDetail(id: "top:\(id)", name: chartName ?? "咪咕排行榜",
+                                    coverURL: tracks.first?.album.picUrl, description: nil, author: nil,
+                                    playCount: 0, tracks: tracks, source: .mg)
+        case .wy, .aggregate:
             throw LXCatalogError.unsupported
         }
+    }
+
+    /// Maps one咪咕 rank-info row onto the mg search-row shape `track(from:)` eats.
+    private static func miguChartTrack(_ row: [String: Any]) -> Track? {
+        var item: [String: Any] = [:]
+        item["songId"] = firstText(row["contentId"], row["resId"], row["songId"], row["id"])
+        item["copyrightId"] = firstText(row["copyrightId"], row["contentId"])
+        item["songName"] = firstText(row["name"], row["songName"], row["title"])
+        let singerNames = (row["singers"] as? [[String: Any]] ?? [])
+            .compactMap { firstText($0["name"], $0["singerName"]) }
+        item["singerName"] = firstText(row["singerName"], row["singer"], row["artist"])
+            ?? (singerNames.isEmpty ? nil : singerNames.joined(separator: " / "))
+            ?? firstText((row["singer"] as? [String: Any])?["name"])
+        let albumDict = row["album"] as? [String: Any]
+        item["albumName"] = firstText(row["albumName"], albumDict?["name"], row["album"])
+        item["albumId"] = firstText(row["albumId"], albumDict?["id"])
+        item["img3"] = firstText(row["imageUrl"], row["img"], row["img3"], row["cover"], row["albumPicUrl"])
+        item["duration"] = row["duration"] ?? row["length"]
+        return track(from: item, source: .mg)
+    }
+
+    // MARK: - 歌手 ID 解析 / 新碟 / 热门歌手（推荐页与关注同步用）
+
+    struct LXAlbumSummary: Identifiable, Hashable, Sendable {
+        let id: String
+        let name: String
+        let coverURL: String?
+        let artistName: String
+        let source: LXCatalogPlatform
+    }
+
+    struct LXArtistSummary: Identifiable, Hashable, Sendable {
+        let id: String
+        let name: String
+        let avatarURL: String?
+        let source: LXCatalogPlatform
+    }
+
+    /// Resolves a singer name to the platform's official artist id
+    /// (QQ singermid / Kugou singerid). Other platforms have no name→id
+    /// catalogue lookup here and return nil.
+    static func resolveArtistID(source: LXCatalogPlatform, name: String) async -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        switch source {
+        case .tx:
+            let body = try? JSONSerialization.data(withJSONObject: [
+                "comm": ["ct": 24, "cv": 0],
+                "req": ["module": "music.search.SearchCgiService",
+                        "method": "DoSearchForQQMusicDesktop",
+                        "param": ["query": trimmed, "search_type": 1, "num_per_page": 10,
+                                  "page_num": 1] as [String: Any]],
+            ] as [String: Any])
+            guard let root = try? await fetchObject(URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
+                                                    method: "POST", body: body,
+                                                    headers: ["Content-Type": "application/json",
+                                                              "Referer": "https://y.qq.com/"]) as? [String: Any] else { return nil }
+            let data = ((root["req"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+            let singer = (data["body"] as? [String: Any])?["singer"] as? [String: Any] ?? [:]
+            let rows = (singer["list"] as? [[String: Any]])
+                ?? (singer["item_singer"] as? [[String: Any]]) ?? []
+            let candidates: [(mid: String, name: String)] = rows.compactMap { row in
+                guard let mid = firstText(row["mid"], row["singerMID"], row["singer_mid"], row["singermid"]),
+                      !mid.isEmpty else { return nil }
+                return (mid, firstText(row["name"], row["singerName"], row["singer_name"]) ?? "")
+            }
+            if let exact = candidates.first(where: { $0.name == trimmed }) { return exact.mid }
+            return candidates.first?.mid
+        case .kg:
+            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+            guard let url = URL(string: "http://msearchretry.kugou.com/api/v3/search/singer?keyword=\(encoded)&page=1&pagesize=10"),
+                  let root = try? await fetchObject(url) as? [String: Any] else { return nil }
+            let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+            let candidates: [(id: String, name: String)] = rows.compactMap { row in
+                guard let id = firstText(row["singerid"], row["singer_id"], row["id"]),
+                      !id.isEmpty, id != "0" else { return nil }
+                return (id, firstText(row["singername"], row["name"]) ?? "")
+            }
+            if let exact = candidates.first(where: { $0.name == trimmed }) { return exact.id }
+            return candidates.first?.id
+        default:
+            return nil
+        }
+    }
+
+    /// 新碟上架。QQ 走 musicu `NewAlbumServer.get_new_album_info`；其余平台
+    /// 没有同等官方新碟接口，返回空（推荐页改用新歌速递分区）。
+    static func newAlbums(platform: LXCatalogPlatform, limit: Int = 12) async -> [LXAlbumSummary] {
+        guard platform == .tx else { return [] }
+        let body = try? JSONSerialization.data(withJSONObject: [
+            "comm": ["ct": 24, "cv": 0],
+            "req": ["module": "newalbum.NewAlbumServer", "method": "get_new_album_info",
+                    "param": ["area": 1, "num": max(1, limit), "sin": 0] as [String: Any]],
+        ] as [String: Any])
+        guard let root = try? await fetchObject(URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
+                                                method: "POST", body: body,
+                                                headers: ["Content-Type": "application/json",
+                                                          "Referer": "https://y.qq.com/"]) as? [String: Any] else { return [] }
+        let data = ((root["req"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+        let rows = (data["albums"] as? [[String: Any]]) ?? (data["albumlist"] as? [[String: Any]]) ?? []
+        return rows.compactMap { row in
+            guard let mid = firstText(row["mid"], row["album_mid"], row["albummid"]), !mid.isEmpty,
+                  let name = firstText(row["name"], row["album_name"], row["title"]), !name.isEmpty else { return nil }
+            let singers = (row["singers"] as? [[String: Any]] ?? [])
+                .compactMap { firstText($0["name"], $0["singer_name"]) }
+            let artist = singers.isEmpty
+                ? (firstText(row["singer_name"], row["singername"], row["artist"]) ?? "")
+                : singers.joined(separator: " / ")
+            return LXAlbumSummary(
+                id: mid, name: name,
+                coverURL: normalizedImageURL("https://y.gtimg.cn/music/photo_new/T002R500x500M000\(mid).jpg"),
+                artistName: artist, source: .tx)
+        }
+    }
+
+    /// 热门歌手（推荐页「推荐歌手」）。QQ 走 SingerListServer，酷狗走
+    /// KugouAPI 的歌手列表网关；其余平台返回空，由页面从推荐歌曲派生。
+    static func hotArtists(platform: LXCatalogPlatform, limit: Int = 12) async -> [LXArtistSummary] {
+        switch platform {
+        case .tx:
+            let body = try? JSONSerialization.data(withJSONObject: [
+                "comm": ["ct": 24, "cv": 0],
+                "req": ["module": "music.musichallSinger.SingerListServer", "method": "GetSingerList",
+                        "param": ["area": -100, "sex": -100, "genre": -100, "index": -100,
+                                  "sin": 0, "cur_page": 1] as [String: Any]],
+            ] as [String: Any])
+            guard let root = try? await fetchObject(URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
+                                                    method: "POST", body: body,
+                                                    headers: ["Content-Type": "application/json",
+                                                              "Referer": "https://y.qq.com/"]) as? [String: Any] else { return [] }
+            let data = ((root["req"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+            let rows = (data["singerlist"] as? [[String: Any]])
+                ?? (data["singer_list"] as? [[String: Any]])
+                ?? (data["list"] as? [[String: Any]]) ?? []
+            var seen: Set<String> = []
+            return Array(rows.compactMap { row -> LXArtistSummary? in
+                guard let mid = firstText(row["singer_mid"], row["mid"], row["singermid"]),
+                      !mid.isEmpty, seen.insert(mid).inserted,
+                      let name = firstText(row["singer_name"], row["name"], row["singername"]),
+                      !name.isEmpty else { return nil }
+                let avatar = firstText(row["singer_pic"], row["pic"], row["avatar"])
+                    ?? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(mid).jpg"
+                return LXArtistSummary(id: mid, name: name,
+                                       avatarURL: normalizedImageURL(avatar), source: .tx)
+            }.prefix(max(1, limit)))
+        case .kg:
+            let cookie = await MainActor.run { KugouSessionStore.shared.cookie }
+            let singers = (try? await KugouAPI.shared.hotSingers(cookie: cookie)) ?? []
+            return Array(singers.prefix(max(1, limit))).map {
+                LXArtistSummary(id: $0.id, name: $0.name, avatarURL: $0.avatarURL, source: .kg)
+            }
+        default:
+            return []
+        }
+    }
+
+    /// 「根据你喜爱的歌曲为你推荐」的 LX 版：以本地红心歌曲的歌手为种子，
+    /// 用该平台官方搜索拉同歌手歌曲汇总（真实目录数据，不编造）。
+    static func likedSimilarTracks(platform: LXCatalogPlatform, seeds: [Track], limit: Int = 12) async -> [Track] {
+        var artistNames: [String] = []
+        for seed in seeds {
+            for artist in seed.artists where !artist.name.isEmpty && !artistNames.contains(artist.name) {
+                artistNames.append(artist.name)
+            }
+            if artistNames.count >= 4 { break }
+        }
+        guard !artistNames.isEmpty else { return [] }
+        let seedKeys = Set(seeds.map(\.playbackKey))
+        var buckets: [[Track]] = []
+        for name in artistNames.prefix(4) {
+            let results = (try? await search(name, platform: platform, limit: 10)) ?? []
+            buckets.append(results.filter { !seedKeys.contains($0.playbackKey) })
+        }
+        var merged: [Track] = []
+        var seen: Set<String> = []
+        var round = 0
+        while merged.count < limit {
+            var advanced = false
+            for bucket in buckets where round < bucket.count {
+                advanced = true
+                let track = bucket[round]
+                if seen.insert(track.playbackKey).inserted { merged.append(track) }
+                if merged.count >= limit { break }
+            }
+            if !advanced { break }
+            round += 1
+        }
+        return merged
     }
 
     /// Kuwo chart rows carry no cover; its picture service answers with the image URL for a song id. Fetched

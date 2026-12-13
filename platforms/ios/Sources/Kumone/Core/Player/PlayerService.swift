@@ -327,14 +327,17 @@ final class PlayerService: ObservableObject {
         case "", "wy", "163", "netease", "neteasecloudmusic", "cloudmusic":
             destination = artist.id > 0
                 ? .artist(artist.id)
-                : .lxArtist(source: .wy, name: artist.name, avatarURL: artist.picUrl)
+                : .lxArtist(source: .wy, name: artist.name, avatarURL: artist.picUrl, artistID: nil)
         default:
             let key = ["qq", "qqmusic", "qq-music"].contains(source) ? "tx" : (source == "kugou" ? "kg" : source)
             guard let platform = LXCatalogPlatform(rawValue: key) else {
                 ToastCenter.shared.show("暂不支持打开该平台的歌手页")
                 return
             }
-            destination = .lxArtist(source: platform, name: artist.name, avatarURL: artist.picUrl)
+            // Qishui tracks carry the numeric artist id; other LX platforms
+            // resolve it on the artist page through catalogue search.
+            destination = .lxArtist(source: platform, name: artist.name, avatarURL: artist.picUrl,
+                                    artistID: platform == .sd && artist.id > 0 ? String(artist.id) : nil)
         }
         pendingDestination = destination
         showNowPlaying = false

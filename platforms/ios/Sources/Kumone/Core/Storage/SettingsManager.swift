@@ -430,9 +430,10 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(nowPlayingMode.rawValue, forKey: Keys.nowPlayingMode) }
     }
 
-    /// Supplies a high-resolution artwork representation to Apple's Now
-    /// Playing system so the expanded Lock Screen player can use immersive
-    /// album art. Turning it off keeps the standard, lightweight artwork.
+    /// 锁屏沉浸式封面（静态）：supplies a high-resolution artwork
+    /// representation so the expanded Lock Screen player can use
+    /// immersive album art. Only governs the static cover; the
+    /// animated cover has its own switch below and works on its own.
     @Published var lockScreenImmersiveArtwork: Bool {
         didSet {
             UserDefaults.standard.set(lockScreenImmersiveArtwork, forKey: Keys.lockScreenImmersiveArtwork)
@@ -440,8 +441,10 @@ final class SettingsManager: ObservableObject {
         }
     }
 
-    /// 对应网易云 / QQ 音乐里的「自动播放动态图片」：关闭后仍提供高清静态封面，
-    /// 但不生成也不交给系统循环视频，省电且完全不耗 GPU。
+    /// 锁屏动态封面：对应网易云 / QQ 音乐里的「自动播放动态图片」。
+    /// 单独开启即可生效（不依赖沉浸式开关）；开启动态时静态面
+    /// 同样走沉浸大图。关闭后不生成也不交给系统循环视频，
+    /// 省电且完全不耗 GPU，静态面由沉浸式开关决定。
     @Published var lockScreenAnimatedArtworkAutoPlay: Bool {
         didSet {
             UserDefaults.standard.set(lockScreenAnimatedArtworkAutoPlay,

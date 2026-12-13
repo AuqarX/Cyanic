@@ -272,6 +272,15 @@ final class NowPlayingManager {
     /// Lock Screen player is expanded, so this is also the live setting hook.
     /// The switch was flipped: re-apply right now from the cached full-size cover (static cover first, the
     /// animated one follows as soon as it is rendered; turning it off clears the animation immediately).
+    /// 静态底图是否走沉浸大图：沉浸开关与动态开关各管各的——
+    /// 动态开时静态面同样是沉浸大图（动态的静态兜底），静态开
+    /// 时是静态沉浸；都关才退回系统标准小封面。
+    private var wantsImmersiveStaticArtwork: Bool {
+        let settings = SettingsManager.shared
+        return settings.lockScreenImmersiveArtwork
+            || settings.lockScreenAnimatedArtworkAutoPlay
+    }
+
     func applyImmersiveSettingNow() {
         guard let track = currentTrack else { return }
         guard let image = fullImage, fullImageKey == track.playbackKey else {
@@ -281,15 +290,15 @@ final class NowPlayingManager {
         artworkTask?.cancel()
         artworkGeneration = UUID()
         let generation = artworkGeneration
-        let on = SettingsManager.shared.lockScreenImmersiveArtwork
-        let shown = on ? image : Self.downscaled(image, side: 256)
+        let shown = wantsImmersiveStaticArtwork ? image : Self.downscaled(image, side: 256)
         info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: shown.size) { _ in shown }
-        // Clear the animated keys synchronously whenever they should not be
-        // showing (immersive off, or the animated-cover switch off), so the
-        // write below never republishes a stale loop while the async
-        // re-apply is still in flight.
+        // Clear the animated keys synchronously whenever the animated
+        // switch is off, so the write below never republishes a stale
+        // loop while the async re-apply is still in flight. The
+        // animated switch alone gates the animated artwork; the
+        // immersive (static) switch no longer blocks it.
         if #available(iOS 26.0, *),
-           !(on && SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay) {
+           !SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay {
             for key in MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys { info[key] = nil }
         }
         publishNowPlayingInfo()
@@ -346,7 +355,7 @@ final class NowPlayingManager {
             }()
             self.fullImage = image
             self.fullImageKey = track.playbackKey
-            let shown = SettingsManager.shared.lockScreenImmersiveArtwork ? image : Self.downscaled(image, side: 256)
+            let shown = wantsImmersiveStaticArtwork ? image : Self.downscaled(image, side: 256)
             let artwork = MPMediaItemArtwork(boundsSize: shown.size) { _ in shown }
             self.info[MPMediaItemPropertyArtwork] = artwork
             self.publishNowPlayingInfo()
@@ -362,7 +371,9 @@ final class NowPlayingManager {
         let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
         for key in keys { info[key] = nil }
         let settings = SettingsManager.shared
-        guard settings.lockScreenImmersiveArtwork, settings.lockScreenAnimatedArtworkAutoPlay else {
+        // 动态封面只由动态开关控制：单独开启即可生成与挂载，
+        // 不再要求沉浸式（静态）开关同时开启。
+        guard settings.lockScreenAnimatedArtworkAutoPlay else {
             publishNowPlayingInfo()
             return
         }
@@ -377,7 +388,6 @@ final class NowPlayingManager {
         )
         guard !Task.isCancelled, artworkGeneration == generation,
               currentTrack?.playbackKey == track.playbackKey,
-              settings.lockScreenImmersiveArtwork,
               settings.lockScreenAnimatedArtworkAutoPlay else { return }
         let artworks = resolved.artworks
         let artworkSource = resolved.usedRealCover ? "真动态封面（平台发布）" : "合成动态封面（静态图循环）"
@@ -410,9 +420,10 @@ final class NowPlayingManager {
     }
 
     #if os(iOS)
-    /// 锁屏沉浸封面 on: high-resolution (and animated) cover for every track; off: small cover only.
+    /// 沉浸静态或动态任一开启：high-resolution cover for every track;
+    /// 都关：small standard cover only.
     private var lockScreenArtworkSize: Int {
-        SettingsManager.shared.lockScreenImmersiveArtwork ? 1024 : 256
+        wantsImmersiveStaticArtwork ? 1024 : 256
     }
 
     /// A generated square cover (track-tinted gradient with the first letter) for songs
