@@ -90,33 +90,77 @@ final class SearchViewModel: ObservableObject {
     /// debounced task and an explicit submit cannot double-send.
     private var inFlightKeys: Set<String> = []
     private var hotKeywordsLoaded = false
-    /// Generation that already spent its single post-405 auto-retry.
-    private var rateLimitRetriedGeneration = -1
+    private var hotKeywordsLoading = false
+    /// When the hot-keyword chain last produced nothing; the chain is
+    /// not re-issued for 60 seconds after a failure.
+    private var hotKeywordsFailedAt: Date?
+    /// 405 auto-retries already spent in the current context (max 2,
+    /// after 6s then 14s). Reset on context switch, on success, and
+    /// on a manual forced reload.
+    private var rateLimitRetryCount = 0
+    private var rateLimitRetryTab: Tab?
+    private var rateLimitRetryTask: Task<Void, Never>?
+    /// True while a 405 backoff sleep is pending: the loading state
+    /// stays up across the wait instead of flashing an empty page.
+    private var rateLimitBackoffPending = false
+
+    /// One platform+query's full result state. `loadedTabs` inside
+    /// gives per-tab granularity: switching back restores every tab
+    /// already fetched for that combination with zero requests.
+    private struct CachedSearchState {
+        var songs: [Track]
+        var artists: [ArtistResult]
+        var albums: [AlbumResult]
+        var playlists: [LXPlaylistSummary]
+        var loadedTabs: Set<Tab>
+        var loadedSongLimit: Int
+        var storedAt: Date
+    }
+
+    private var resultCache: [String: CachedSearchState] = [:]
+    private static let resultCacheTTL: TimeInterval = 300
 
     init(query: String) {
         self.query = query
     }
 
+    private func cacheKey(platform: LXCatalogPlatform, query: String) -> String {
+        "\(platform.rawValue)|\(query.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+
     func setQuery(_ newQuery: String) {
         let trimmedNew = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedOld = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedNew != trimmedOld else {
+            query = newQuery
+            return
+        }
+        storeCurrentSnapshot()
         query = newQuery
-        guard trimmedNew != trimmedOld else { return }
-        invalidatePendingResults()
+        switchContext()
     }
 
     func setPlatform(_ newPlatform: LXCatalogPlatform) {
         guard newPlatform != platform else { return }
+        storeCurrentSnapshot()
         platform = newPlatform
-        invalidatePendingResults()
+        switchContext()
     }
 
     /// Hot searches always come from NetEase, whichever platform the search itself targets
     /// (the default search platform is the aggregate one).
     func loadHotKeywords() async {
         // Fetched once per search session; clearing the text back to
-        // empty must not re-issue the hot-keyword requests.
-        guard !hotKeywordsLoaded else { return }
+        // empty must not re-issue the hot-keyword requests. A chain
+        // that produced nothing (both sources failed) is not retried
+        // for 60 seconds, so toggling the text cannot re-fire it.
+        guard !hotKeywordsLoaded, !hotKeywordsLoading else { return }
+        if let failedAt = hotKeywordsFailedAt,
+           Date().timeIntervalSince(failedAt) < 60 {
+            return
+        }
+        hotKeywordsLoading = true
+        defer { hotKeywordsLoading = false }
         var keywords = (try? await LXCatalogService.hotKeywords(platform: .wy)) ?? []
         if keywords.count < 6 {
             keywords.append(contentsOf: (try? await NeteaseAPI.hotSongs(limit: 12))?.map(\.name) ?? [])
@@ -128,25 +172,104 @@ final class SearchViewModel: ObservableObject {
             .filter { !$0.isEmpty && seen.insert($0.localizedLowercase).inserted }
             .prefix(12)
             .map { $0 }
-        if !hotKeywords.isEmpty { hotKeywordsLoaded = true }
+        if hotKeywords.isEmpty {
+            hotKeywordsFailedAt = Date()
+        } else {
+            hotKeywordsLoaded = true
+            hotKeywordsFailedAt = nil
+        }
     }
 
-    private func invalidatePendingResults() {
+    /// Saves the visible state under the current platform+query so a
+    /// later switch back restores it without requests. Contexts with
+    /// nothing loaded are not cached.
+    private func storeCurrentSnapshot() {
+        guard !loadedTabs.isEmpty else { return }
+        let key = cacheKey(platform: platform, query: query)
+        resultCache[key] = CachedSearchState(
+            songs: songs, artists: artists, albums: albums,
+            playlists: playlists, loadedTabs: loadedTabs,
+            loadedSongLimit: loadedSongLimit, storedAt: Date())
+        pruneResultCache()
+    }
+
+    private func pruneResultCache() {
+        let now = Date()
+        resultCache = resultCache.filter {
+            now.timeIntervalSince($0.value.storedAt) < Self.resultCacheTTL
+        }
+    }
+
+    /// Returns the cached state for a platform+query if it is still
+    /// inside the TTL; expired entries are dropped.
+    private func freshSnapshot(platform: LXCatalogPlatform, query: String) -> CachedSearchState? {
+        let key = cacheKey(platform: platform, query: query)
+        guard let snapshot = resultCache[key] else { return nil }
+        guard Date().timeIntervalSince(snapshot.storedAt) < Self.resultCacheTTL else {
+            resultCache[key] = nil
+            return nil
+        }
+        return snapshot
+    }
+
+    private func applySnapshot(_ snapshot: CachedSearchState) {
+        songs = snapshot.songs
+        artists = snapshot.artists
+        albums = snapshot.albums
+        playlists = snapshot.playlists
+        loadedTabs = snapshot.loadedTabs
+        loadedSongLimit = snapshot.loadedSongLimit
+        hasAttemptedSearch = true
+    }
+
+    /// Query/platform switch: in-flight work for the old context is
+    /// invalidated, any pending 405 backoff is abandoned, and the new
+    /// context restores its cached results when it has them.
+    private func switchContext() {
         requestGeneration += 1
-        loadedTabs.removeAll()
-        loadedSongLimit = 0
-        songs = []
-        artists = []
-        albums = []
-        playlists = []
+        rateLimitRetryTask?.cancel()
+        rateLimitRetryTask = nil
+        rateLimitRetryCount = 0
+        rateLimitRetryTab = nil
+        rateLimitBackoffPending = false
         isLoading = false
-        hasAttemptedSearch = false
         errorMessage = nil
+        if let snapshot = freshSnapshot(platform: platform, query: query) {
+            applySnapshot(snapshot)
+        } else {
+            loadedTabs.removeAll()
+            loadedSongLimit = 0
+            songs = []
+            artists = []
+            albums = []
+            playlists = []
+            hasAttemptedSearch = false
+        }
     }
 
-    func load(tab: Tab, force: Bool = false) async {
+    func load(tab: Tab, force: Bool = false, isRateLimitRetry: Bool = false) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, force || !loadedTabs.contains(tab) else { return }
+        guard !trimmed.isEmpty else { return }
+        if force, !isRateLimitRetry {
+            // A manual reload starts a fresh 405-retry budget.
+            rateLimitRetryCount = 0
+            rateLimitRetryTab = nil
+        }
+        if !force {
+            // Cache fast path: this platform+query+tab was already
+            // fetched inside the TTL — restore it, send nothing.
+            if let snapshot = freshSnapshot(platform: platform, query: trimmed),
+               snapshot.loadedTabs.contains(tab) {
+                if !loadedTabs.contains(tab) { applySnapshot(snapshot) }
+                errorMessage = nil
+                SearchRequestLog.log(
+                    platform: platform.rawValue, keyword: trimmed, type: tab.rawValue,
+                    elapsedMS: 0, outcome: "200", cacheState: "hit",
+                    gateWaitMS: 0, attempt: 0)
+                return
+            }
+            guard !loadedTabs.contains(tab) else { return }
+        }
         let key = "\(platform.rawValue)|\(trimmed)|\(tab.rawValue)"
         guard !inFlightKeys.contains(key) else { return }
         inFlightKeys.insert(key)
@@ -159,8 +282,10 @@ final class SearchViewModel: ObservableObject {
         defer {
             // A superseded load (tab switch cancels the view task
             // without bumping the generation) must not clear the
-            // loading state of the load that replaced it.
-            if generation == requestGeneration, inFlightKeys.count <= 1 { isLoading = false }
+            // loading state of the load that replaced it; a pending
+            // 405 backoff keeps the loading state up across its wait.
+            if generation == requestGeneration, inFlightKeys.count <= 1,
+               !rateLimitBackoffPending { isLoading = false }
         }
 
         func isCurrentRequest() -> Bool {
@@ -209,23 +334,78 @@ final class SearchViewModel: ObservableObject {
         }
 
         guard isCurrentRequest() else { return }
-        if didLoad { loadedTabs.insert(tab) }
+        if didLoad {
+            loadedTabs.insert(tab)
+            rateLimitRetryCount = 0
+            rateLimitRetryTab = nil
+            storeCurrentSnapshot()
+            return
+        }
+        guard let lastError else { return }
         // Surface the server's code/message (e.g. 接口错误 (-460))
         // instead of a generic failure, so a rejected request is
-        // never mistaken for a genuine "no results".
-        guard let lastError, !hasResults(for: tab) else { return }
+        // never mistaken for a genuine "no results". When results
+        // from other categories are already on screen, one failing
+        // category only hints — it must not blank the page.
         if isRateLimitError(lastError) {
-            // Keep the server's own wording (操作频繁，请稍候再试)
-            // and retry exactly once after a backoff; a second 405
-            // waits for the manual retry instead of looping requests
-            // into the rate-limit window.
-            var message = "搜索失败：" + lastError.localizedDescription
-            if !message.contains("稍候") { message += "，稍候重试" }
-            errorMessage = message
-            scheduleRateLimitRetry(tab: tab, generation: generation)
+            handleRateLimitFailure(tab: tab, generation: generation, error: lastError)
+        } else if hasAnyResults {
+            ToastCenter.shared.show("搜索失败：" + lastError.localizedDescription)
         } else {
             errorMessage = "搜索失败：" + lastError.localizedDescription
         }
+    }
+
+    /// 405 handling: back off and retry up to twice (6s, then 14s)
+    /// with the loading state held and no error shown. Only when the
+    /// retries are exhausted does the failure surface — as a hint
+    /// over kept results, or as the error page on an empty screen.
+    private func handleRateLimitFailure(tab: Tab, generation: Int, error: Error) {
+        if rateLimitRetryTab != tab {
+            rateLimitRetryTab = tab
+            rateLimitRetryCount = 0
+        }
+        if rateLimitRetryCount < 2 {
+            rateLimitRetryCount += 1
+            let delaySeconds = rateLimitRetryCount == 1 ? 6 : 14
+            rateLimitBackoffPending = true
+            isLoading = true
+            SearchRequestLog.log(
+                platform: platform.rawValue,
+                keyword: query.trimmingCharacters(in: .whitespacesAndNewlines),
+                type: tab.rawValue, elapsedMS: 0, outcome: "405",
+                cacheState: "miss", gateWaitMS: 0, attempt: rateLimitRetryCount)
+            rateLimitRetryTask?.cancel()
+            rateLimitRetryTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(delaySeconds))
+                guard let self, !Task.isCancelled else { return }
+                self.rateLimitBackoffPending = false
+                guard generation == self.requestGeneration, self.tab == tab else {
+                    // The user moved on during the backoff; only clear
+                    // the loading state when no replacement load owns it.
+                    if generation == self.requestGeneration, self.inFlightKeys.isEmpty {
+                        self.isLoading = false
+                    }
+                    return
+                }
+                await self.load(tab: tab, force: true, isRateLimitRetry: true)
+            }
+            return
+        }
+        rateLimitRetryCount = 0
+        rateLimitRetryTab = nil
+        if hasAnyResults {
+            ToastCenter.shared.show("搜索繁忙，已保留当前结果，稍候重试")
+        } else {
+            // Keep the server's own wording (操作频繁，请稍候再试).
+            var message = "搜索失败：" + error.localizedDescription
+            if !message.contains("稍候") { message += "，稍候重试" }
+            errorMessage = message
+        }
+    }
+
+    private var hasAnyResults: Bool {
+        !songs.isEmpty || !artists.isEmpty || !albums.isEmpty || !playlists.isEmpty
     }
 
     /// Fetches songs once per depth: a deeper fetch already in hand
@@ -255,31 +435,6 @@ final class SearchViewModel: ObservableObject {
         // surfaced text so a wrapped 405 still backs off.
         let text = error.localizedDescription
         return text.contains("405") && (text.contains("频繁") || text.contains("接口错误"))
-    }
-
-    private func scheduleRateLimitRetry(tab: Tab, generation: Int) {
-        guard rateLimitRetriedGeneration != generation else { return }
-        rateLimitRetriedGeneration = generation
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard let self, generation == self.requestGeneration, self.tab == tab else { return }
-            await self.load(tab: tab, force: true)
-        }
-    }
-
-    private func hasResults(for tab: Tab) -> Bool {
-        switch tab {
-        case .all:
-            return !songs.isEmpty || !artists.isEmpty || !albums.isEmpty || !playlists.isEmpty
-        case .songs:
-            return !songs.isEmpty
-        case .artists:
-            return !artists.isEmpty
-        case .albums:
-            return !albums.isEmpty
-        case .playlists:
-            return !playlists.isEmpty
-        }
     }
 
     private func rebuildMetadata(from tracks: [Track]) {
@@ -624,13 +779,16 @@ struct SearchView: View {
         }
         // One cancellable trigger for query, tab and platform (MeloX's
         // `.task(id:)` shape): each change cancels the previous task,
-        // the 350 ms sleep debounces typing and lets Chinese/third-party
-        // IMEs finish composing, and a cancelled task sends nothing.
-        .task(id: "\(model.tab.rawValue)-\(model.platform.rawValue)-\(searchText)") {
+        // the 550 ms sleep debounces typing (a pause mid-word no
+        // longer fires a full search per intermediate fragment) and
+        // lets Chinese/third-party IMEs finish composing, and a
+        // cancelled task sends nothing. The id carries the trimmed
+        // query so trailing-space edits do not retrigger a search.
+        .task(id: "\(model.tab.rawValue)-\(model.platform.rawValue)-\(searchText.trimmingCharacters(in: .whitespacesAndNewlines))") {
             if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 await model.loadHotKeywords()
             } else {
-                try? await Task.sleep(for: .milliseconds(350))
+                try? await Task.sleep(for: .milliseconds(550))
                 guard !Task.isCancelled else { return }
                 await model.load(tab: model.tab)
             }
@@ -881,7 +1039,10 @@ struct SearchView: View {
         resignSearchInput()
         history.add(query)
         model.setQuery(query)
-        Task { await model.load(tab: model.tab, force: true) }
+        // Submitting the query+tab already on screen must not resend
+        // it: the non-forced load serves the loaded/cached results.
+        // (The error page's explicit retry still forces a reload.)
+        Task { await model.load(tab: model.tab) }
     }
 
     /// Some third-party IMEs submit before SwiftUI has copied marked text into

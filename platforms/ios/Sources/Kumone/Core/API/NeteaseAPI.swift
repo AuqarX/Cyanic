@@ -1629,6 +1629,16 @@ enum NeteaseAPI {
         case albums = 10
         case artists = 100
         case playlists = 1000
+
+        /// Stable name for search-request diagnostics.
+        var logName: String {
+            switch self {
+            case .songs: return "songs"
+            case .albums: return "albums"
+            case .artists: return "artists"
+            case .playlists: return "playlists"
+            }
+        }
     }
 
     struct SearchResult: Decodable {
@@ -1647,70 +1657,93 @@ enum NeteaseAPI {
     /// Echo's earlier eapi→weapi fallback doubled every search and, once
     /// the server started answering 405 (操作频繁), each fallback landed
     /// inside the rate-limit window and kept it alive. A 405 therefore
-    /// surfaces immediately and arms `SearchRateLimitGate`, which holds
-    /// later searches back for a few seconds instead of letting them
-    /// pile onto the limited window.
+    /// surfaces immediately; the transport arms `NeteaseRateLimitGate`
+    /// (exponential backoff with jitter), which holds later searches
+    /// back instead of letting them pile onto the limited window.
+    ///
+    /// Identical concurrent searches (same keyword, type, limit and
+    /// offset — e.g. the search page and a background `matchingSong`)
+    /// share one send through `SearchCoalescer`.
     static func search(_ keywords: String, type: SearchType,
                        limit: Int = 30, offset: Int = 0) async throws -> SearchResult {
+        let startedAt = ContinuousClock.now
+        let gateWait = try await NeteaseRateLimitGate.shared.waitIfNeeded()
+        let key = "\(keywords)|\(type.rawValue)|\(limit)|\(offset)"
+        do {
+            let (result, merged) = try await searchCoalescer.run(key: key) {
+                try await performSearch(keywords, type: type, limit: limit, offset: offset)
+            }
+            SearchRequestLog.log(
+                platform: "wy", keyword: keywords, type: type.logName,
+                elapsedMS: SearchRequestLog.milliseconds(startedAt.duration(to: ContinuousClock.now)),
+                outcome: "200", cacheState: merged ? "merged" : "miss",
+                gateWaitMS: SearchRequestLog.milliseconds(gateWait), attempt: 0)
+            return result
+        } catch {
+            SearchRequestLog.log(
+                platform: "wy", keyword: keywords, type: type.logName,
+                elapsedMS: SearchRequestLog.milliseconds(startedAt.duration(to: ContinuousClock.now)),
+                outcome: SearchRequestLog.outcomeCode(for: error), cacheState: "miss",
+                gateWaitMS: SearchRequestLog.milliseconds(gateWait), attempt: 0)
+            throw error
+        }
+    }
+
+    private static func performSearch(_ keywords: String, type: SearchType,
+                                      limit: Int, offset: Int) async throws -> SearchResult {
         let data: [String: Any] = [
             "s": keywords, "type": type.rawValue, "limit": limit, "offset": offset,
         ]
-        try await SearchRateLimitGate.shared.waitIfNeeded()
-        do {
-            let response: MeloXSearchResponse = try await client.eapi(
-                "/api/search/get",
-                data: data
-            )
-            if let code = response.code {
-                try validate(code, message: response.serverMessage)
+        let response: MeloXSearchResponse = try await client.eapi(
+            "/api/search/get",
+            data: data
+        )
+        if let code = response.code {
+            try validate(code, message: response.serverMessage)
+        }
+        return MeloXNeteaseAdapter.searchResult(from: response.result)
+    }
+
+    private static let searchCoalescer = SearchCoalescer()
+
+    /// In-flight merge for identical searches: the first caller sends,
+    /// later callers with the same key await the same task. The send
+    /// runs in an unstructured task so one caller's cancellation (a
+    /// search view switching tabs) cannot fail the others sharing it.
+    private actor SearchCoalescer {
+        private var inFlight: [String: Task<SearchResult, Error>] = [:]
+
+        func run(key: String,
+                 operation: @Sendable @escaping () async throws -> SearchResult)
+            async throws -> (result: SearchResult, merged: Bool) {
+            if let existing = inFlight[key] {
+                return (try await existing.value, true)
             }
-            return MeloXNeteaseAdapter.searchResult(from: response.result)
-        } catch {
-            if isRateLimited(error) {
-                SearchRateLimitGate.shared.noteRateLimited()
+            let task = Task { try await operation() }
+            inFlight[key] = task
+            do {
+                let result = try await task.value
+                inFlight[key] = nil
+                return (result, false)
+            } catch {
+                inFlight[key] = nil
+                throw error
             }
-            throw error
         }
     }
 
     /// NetEase answers a rate-limited search with business code 405
     /// (操作频繁，请稍候再试); the HTTP layer can surface the same
-    /// condition as a bare 405 status.
+    /// condition as a bare 405 status, and the LX aggregate layer
+    /// rethrows it as `LXCatalogError.rateLimited`.
     static func isRateLimited(_ error: Error) -> Bool {
         switch error {
         case NeteaseAPIError.business(let code, _), NeteaseAPIError.http(let code):
             return code == 405
+        case LXCatalogError.rateLimited:
+            return true
         default:
             return false
-        }
-    }
-
-    /// Shared cooldown after a 405: searches issued inside the window
-    /// wait it out (a few seconds) instead of adding more requests to
-    /// the rate-limited burst. Waiting never retries by itself — the
-    /// caller's single send happens once the window has passed.
-    private final class SearchRateLimitGate: @unchecked Sendable {
-        static let shared = SearchRateLimitGate()
-
-        private let lock = NSLock()
-        private var limitedUntil: Date?
-
-        private init() {}
-
-        func noteRateLimited() {
-            lock.lock()
-            limitedUntil = Date().addingTimeInterval(4)
-            lock.unlock()
-        }
-
-        func waitIfNeeded() async throws {
-            lock.lock()
-            let until = limitedUntil
-            lock.unlock()
-            guard let until else { return }
-            let remaining = until.timeIntervalSinceNow
-            guard remaining > 0 else { return }
-            try await Task.sleep(for: .milliseconds(Int(remaining * 1_000)))
         }
     }
 
@@ -1822,6 +1855,61 @@ enum NeteaseAPI {
         try validate(response.code, message: response.message)
         let songs = response.result.compactMap(\.song).filter { $0.id > 0 }
         return MeloXNeteaseAdapter.tracks(from: songs)
+    }
+}
+
+/// One diagnostics line per search request — platform, keyword, type,
+/// elapsed time, outcome code, cache/coalesce state, rate-limit gate
+/// wait and attempt number — in the same `DiagnosticLogStore` shape
+/// as `LXCatalogService.logSection`, so a 405 burst can be replayed
+/// from the in-app log instead of guessed at.
+enum SearchRequestLog {
+    static func log(platform: String, keyword: String, type: String,
+                    elapsedMS: Int, outcome: String, cacheState: String,
+                    gateWaitMS: Int, attempt: Int) {
+        let detail = "platform=\(platform) keyword=\(keyword) type=\(type) "
+            + "elapsed=\(elapsedMS)ms code=\(outcome) cache=\(cacheState) "
+            + "gateWait=\(gateWaitMS)ms attempt=\(attempt)"
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(
+                level: outcome == "200" ? .info : .warning,
+                category: "搜索",
+                message: "搜索请求",
+                detail: detail)
+        }
+    }
+
+    static func milliseconds(_ duration: Duration) -> Int {
+        let components = duration.components
+        return Int(components.seconds) * 1_000
+            + Int(components.attoseconds / 1_000_000_000_000_000)
+    }
+
+    static func outcomeCode(for error: Error) -> String {
+        switch error {
+        case NeteaseAPIError.business(let code, _):
+            return String(code)
+        case NeteaseAPIError.http(let code):
+            return "http-\(code)"
+        case NeteaseAPIError.emptyResponse(let status):
+            return "empty-\(status)"
+        case NeteaseAPIError.needLogin:
+            return "301"
+        case NeteaseAPIError.decoding:
+            return "decoding"
+        case LXCatalogError.rateLimited:
+            return "405"
+        case LXCatalogError.unavailable:
+            return "unavailable"
+        case LXCatalogError.invalidResponse:
+            return "invalid"
+        case LXCatalogError.unsupported:
+            return "unsupported"
+        case is CancellationError:
+            return "cancelled"
+        default:
+            return String(describing: type(of: error))
+        }
     }
 }
 

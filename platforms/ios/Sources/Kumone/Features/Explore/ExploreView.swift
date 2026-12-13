@@ -350,6 +350,11 @@ final class DiscoverViewModel: ObservableObject {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
                 guard generation == requestGeneration, category == requested else { return }
                 lastError = error
+                // A 405 means the server asked for a pause: retrying
+                // inside the window only extends it. Stop here and
+                // let the failure state (or the kept content) stand;
+                // the transport gate holds later requests back.
+                if NeteaseAPI.isRateLimited(error) { break }
             }
         }
 
@@ -714,7 +719,7 @@ struct DiscoverView: View {
             ToolbarItem(placement: .topBarLeading) {
                 Menu {
                     Section("切换平台") {
-                        ForEach(LXCatalogPlatform.catalogueCases.filter { $0 != .aggregate }) { platform in
+                        ForEach(LXCatalogPlatform.switcherCases) { platform in
                             // 菜单行：图标在前、文字在后（Label 形态），
                             // 不加对勾；选中态以文字加粗 + 图标强调色区分。
                             let selected = barPlatform == platform
@@ -727,7 +732,7 @@ struct DiscoverView: View {
                                         .font(.body.weight(selected ? .bold : .regular))
                                 } icon: {
                                     PlatformGlyph(platform: platform, size: 20)
-                                        .foregroundStyle(selected ? Theme.accent : .primary)
+                                        .foregroundStyle(.primary)
                                 }
                             }
                         }

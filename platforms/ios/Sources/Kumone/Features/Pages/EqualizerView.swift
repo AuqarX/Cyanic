@@ -101,7 +101,7 @@ struct EqualizerView: View {
                     set: { enabled in
                         equalizer.setEnabled(enabled)
                         #if os(iOS)
-                        // 当前流若挂不上处理 tap（无损等），按 320k 重新解析让均衡器立即生效。
+                        // 处理开启后切到引擎链，按所选音质播放并让均衡器立即生效。
                         if enabled { PlayerService.shared.restartCurrentForAudioProcessing() }
                         #endif
                     }
@@ -110,7 +110,7 @@ struct EqualizerView: View {
                 .tint(Theme.accent)
             }
             .frame(minHeight: 44)
-            Text("为保证实时处理，开启均衡器或调整左右声道时最高按 320k 播放。")
+            Text("均衡器与左右声道对任意音质生效（无损、母带均可处理）。")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -104,7 +104,7 @@ struct CollectionsView: View {
                     } icon: {
                         if let lx = option.lxPlatform {
                             PlatformGlyph(platform: lx, size: 20)
-                                .foregroundStyle(selected ? Theme.accent : .primary)
+                                .foregroundStyle(.primary)
                         } else {
                             Image(systemName: "iphone")
                                 .font(.system(size: 15, weight: .semibold))

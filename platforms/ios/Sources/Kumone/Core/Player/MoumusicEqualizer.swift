@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Combine
 import Foundation
@@ -70,6 +71,27 @@ final class MoumusicEqualizer: ObservableObject {
     static let shared = MoumusicEqualizer()
     static let bandFrequencies: [Double] = [31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000]
     static let maximumGain: Double = 12
+
+    /// Posted when the aggregate "audible processing" state flips (EQ on/off,
+    /// balance leaving/returning to center, vocal steps leaving/returning to
+    /// zero). `PlayerService` observes it to switch playback chains so the
+    /// processing takes effect at full quality instead of capping the stream.
+    static let processingStateDidChangeNotification =
+        Notification.Name("MoumusicEqualizer.processingStateDidChange")
+
+    /// Whether any processing would audibly change the samples right now.
+    /// The vocal-separation feature toggle alone does not count: with the
+    /// fader at zero `process` early-returns, so there is nothing to protect
+    /// by routing playback through the processing chain.
+    var isAudiblyProcessing: Bool {
+        isEnabled || abs(balance) > 0.001 || vocalSteps != 0
+    }
+
+    private func postProcessingFlipIfNeeded(wasActive: Bool) {
+        guard wasActive != isAudiblyProcessing else { return }
+        NotificationCenter.default.post(
+            name: Self.processingStateDidChangeNotification, object: self)
+    }
 
     @Published private(set) var isEnabled: Bool
     @Published private(set) var bandGains: [Double]
@@ -146,11 +168,13 @@ final class MoumusicEqualizer: ObservableObject {
 
     func setEnabled(_ enabled: Bool) {
         guard isEnabled != enabled else { return }
+        let wasActive = isAudiblyProcessing
         isEnabled = enabled
         lock.lock()
         processingEnabled = enabled
         lock.unlock()
         defaults.set(enabled, forKey: Self.enabledKey)
+        postProcessingFlipIfNeeded(wasActive: wasActive)
     }
 
     func setBandGain(at index: Int, to gain: Double) {
@@ -252,11 +276,13 @@ final class MoumusicEqualizer: ObservableObject {
         let clamped = min(1, max(-1, value))
         let snapped = abs(clamped) < 0.02 ? 0 : clamped
         guard abs(balance - snapped) > 0.0001 else { return }
+        let wasActive = isAudiblyProcessing
         balance = snapped
         lock.lock()
         processingBalance = Float(snapped)
         lock.unlock()
         defaults.set(snapped, forKey: Self.balanceKey)
+        postProcessingFlipIfNeeded(wasActive: wasActive)
     }
 
     private static func channelGain(_ channel: Int, balance: Float) -> Float {
@@ -269,11 +295,110 @@ final class MoumusicEqualizer: ObservableObject {
     func setVocalSteps(_ steps: Int) {
         let clamped = min(Self.vocalStepMaximum, max(-Self.vocalStepMaximum, steps))
         guard vocalSteps != clamped else { return }
+        let wasActive = isAudiblyProcessing
         vocalSteps = clamped
         lock.lock()
         processingVocalSteps = clamped
         lock.unlock()
         defaults.set(clamped, forKey: Self.vocalStepsKey)
+        postProcessingFlipIfNeeded(wasActive: wasActive)
+    }
+
+    // MARK: Engine-chain DSP (AVAudioEngine path)
+
+    /// Lock-protected snapshot of the parameters the engine chain's buffer
+    /// DSP needs. Read once per scheduled buffer so a fader move takes
+    /// effect on the next buffer.
+    func processingParameters() -> (balance: Float, vocalSteps: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (processingBalance, processingVocalSteps)
+    }
+
+    /// One-pole high-pass coefficient for the accompaniment mode, matching
+    /// the 150 Hz cutoff the tap path derives in `prepare(with:)`.
+    static func vocalHighPassCoefficient(sampleRate: Double) -> Float {
+        1 / (1 + 2 * .pi * 150 / Float(max(sampleRate, 8_000)))
+    }
+
+    /// Buffer-level twin of the tap path's vocal separation + channel gains
+    /// for the AVAudioEngine chain, where the EQ itself is an
+    /// `AVAudioUnitEQ` node downstream. Same math as
+    /// `applyVocalSeparationLocked` + `channelGain`, applied to
+    /// non-interleaved stereo float channels: vocal separation first, then
+    /// balance gains, then the same ±4 clamp (with non-finite samples
+    /// zeroed, as the tap path does). The EQ biquads are linear, so running
+    /// them after this stage instead of before the balance gain is
+    /// audibly equivalent.
+    ///
+    /// - Parameter scratch: workspace of at least `2 * frames` floats
+    ///   (mid signal + mixing temp). Owned by the caller so the pump does
+    ///   not allocate per buffer.
+    static func applyEngineDSP(left: UnsafeMutablePointer<Float>,
+                               right: UnsafeMutablePointer<Float>,
+                               frames: Int,
+                               balance: Float,
+                               vocalSteps: Int,
+                               hpCoefficient: Float,
+                               hpState: inout Float,
+                               hpPreviousInput: inout Float,
+                               scratch: UnsafeMutablePointer<Float>) {
+        guard frames > 0 else { return }
+        let n = vDSP_Length(frames)
+
+        if vocalSteps != 0 {
+            let strength = Float(abs(vocalSteps)) / Float(vocalStepMaximum)
+            let mid = scratch
+            let tmp = scratch.advanced(by: frames)
+            // M = (L + R) / 2
+            vDSP_vadd(left, 1, right, 1, mid, 1, n)
+            var half: Float = 0.5
+            vDSP_vsmul(mid, 1, &half, mid, 1, n)
+            if vocalSteps > 0 {
+                // 人声：L += (M - L) * s, R += (M - R) * s
+                var s = strength
+                vDSP_vsub(left, 1, mid, 1, tmp, 1, n)   // tmp = M - L
+                vDSP_vsmul(tmp, 1, &s, tmp, 1, n)
+                vDSP_vadd(left, 1, tmp, 1, left, 1, n)
+                vDSP_vsub(right, 1, mid, 1, tmp, 1, n)  // tmp = M - R
+                vDSP_vsmul(tmp, 1, &s, tmp, 1, n)
+                vDSP_vadd(right, 1, tmp, 1, right, 1, n)
+            } else {
+                // 伴奏：150Hz 高通后的中置信号从左右声道减掉（IIR 递推，标量循环）。
+                var state = hpState
+                var previous = hpPreviousInput
+                for frame in 0..<frames {
+                    let m = mid[frame]
+                    let filtered = hpCoefficient * (state + m - previous)
+                    previous = m
+                    state = filtered
+                    left[frame] -= strength * filtered
+                    right[frame] -= strength * filtered
+                }
+                hpState = state
+                hpPreviousInput = previous
+            }
+        }
+
+        let leftGain = channelGain(0, balance: balance)
+        if leftGain != 1 {
+            var gain = leftGain
+            vDSP_vsmul(left, 1, &gain, left, 1, n)
+        }
+        let rightGain = channelGain(1, balance: balance)
+        if rightGain != 1 {
+            var gain = rightGain
+            vDSP_vsmul(right, 1, &gain, right, 1, n)
+        }
+
+        // Same ±4 clamp as the tap path, with non-finite samples zeroed so
+        // a bad decode cannot poison the downstream EQ node's IIR state.
+        for frame in 0..<frames {
+            let l = left[frame]
+            left[frame] = l.isFinite ? min(max(l, -4), 4) : 0
+            let r = right[frame]
+            right[frame] = r.isFinite ? min(max(r, -4), 4) : 0
+        }
     }
 
     func process(bufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {

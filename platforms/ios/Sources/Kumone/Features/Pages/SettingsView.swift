@@ -634,7 +634,7 @@ struct SettingsView: View {
                                 #endif
                                 equalizer.setBalance(newValue)
                                 #if os(iOS)
-                                // 声道刚离开居中时，当前流若挂不上处理 tap，按 320k 重新解析让平衡立即生效。
+                                // 声道刚离开居中时切到引擎链，让平衡立即生效。
                                 if wasCentered, abs(newValue) >= 0.02 {
                                     PlayerService.shared.restartCurrentForAudioProcessing()
                                 }
@@ -659,7 +659,7 @@ struct SettingsView: View {
                 Text(equalizer.balance > 0.02 ? "偏右" : (equalizer.balance < -0.02 ? "偏左" : "居中"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("调整声道平衡时为保证实时处理，最高按 320k 播放。")
+                Text("声道平衡对任意音质生效（无损、母带均可处理）。")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -674,7 +674,7 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if settings.vocalSeparationEnabled {
-                Text("通过中置声道分离实现：人声会被增强或抵消，低频鼓点会尽量保留。为保证实时处理，开启时最高按 320k 播放。")
+                Text("通过中置声道分离实现：人声会被增强或抵消，低频鼓点会尽量保留。对任意音质生效（无损、母带均可处理）。")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -721,7 +721,7 @@ struct SettingsView: View {
             .disabled(settings.alwaysHighestQuality)
             .opacity(settings.alwaysHighestQuality ? 0.55 : 1)
 
-            Text("按当前网络使用对应的音质选择（标准 128k、极高 320k、无损 16bit、Hi-Res 24bit，不足时降级，超清母带为音源可提供的最高音质），下一首开始生效。音质受歌曲版权和账号权限限制；均衡器、左右声道或人声分离开启时，为保证实时处理最高按 320k 播放。无法判断网络类型时按无线网络档位播放。")
+            Text("按当前网络使用对应的音质选择（标准 128k、极高 320k、无损 16bit、Hi-Res 24bit，不足时降级，超清母带为音源可提供的最高音质），下一首开始生效。音质受歌曲版权和账号权限限制；均衡器、左右声道或人声分离开启时按所选音质播放并实时处理。无法判断网络类型时按无线网络档位播放。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -3728,7 +3728,7 @@ struct VocalSeparationControl: View {
         let wasNeutral = equalizer.vocalSteps == 0
         Haptics.tick()
         equalizer.setVocalSteps(clamped)
-        // 第一次离开原声时，如果当前流没有音频 tap（无损等），按 320k 重新解析一次。
+        // 第一次离开原声时切到引擎链，让处理立即生效。
         if wasNeutral, clamped != 0, !AudioSpectrum.shared.isLive {
             PlayerService.shared.restartCurrentForAudioProcessing()
         }
@@ -3827,7 +3827,7 @@ struct VocalSeparationBar: View {
         let wasNeutral = equalizer.vocalSteps == 0
         Haptics.tick()
         equalizer.setVocalSteps(clamped)
-        // 第一次离开原声时，如果当前流没有音频 tap（无损等），按 320k 重新解析一次。
+        // 第一次离开原声时切到引擎链，让处理立即生效。
         if wasNeutral, clamped != 0, !AudioSpectrum.shared.isLive {
             PlayerService.shared.restartCurrentForAudioProcessing()
         }

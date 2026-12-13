@@ -165,7 +165,7 @@ final class PlayerService: ObservableObject {
         didSet {
             guard oldValue != isPlaying else { return }
             updateListeningTime()
-            if isPlaying, engine.currentItem != nil, let track = currentTrack {
+            if isPlaying, backendHasItem, let track = currentTrack {
                 beginListeningStart(track: track)
             }
 #if os(iOS)
@@ -200,24 +200,21 @@ final class PlayerService: ObservableObject {
     /// file header); nil when nothing could be measured yet.
     @Published private(set) var servedQualityMeasuredTier: String?
     /// User selection in force when the current stream was resolved
-    /// (pre-cap snapshot: per-track override or the effective tier,
-    /// including 总是最高 resolving to `.master`).
+    /// (per-track override or the effective tier, including 总是最高
+    /// resolving to `.master`).
     @Published private(set) var qualitySelectionTier: AudioQuality?
-    /// Tier the current resolve actually requested, after the
-    /// realtime-processing 320k guard. Downgrade判定 compares the
-    /// served tier against this snapshot, never against a live
-    /// selection that may have changed since the resolve started.
+    /// Tier the current resolve actually requested. Downgrade判定
+    /// compares the served tier against this snapshot, never against a
+    /// live selection that may have changed since the resolve started.
+    /// Processing no longer caps the request (the engine chain decodes
+    /// any tier); the only cap left is the per-track compat fallback
+    /// after an engine-chain failure.
     @Published private(set) var requestedQualityTier: AudioQuality?
-    /// True when the realtime-processing guard capped
-    /// `requestedQualityTier` below `qualitySelectionTier` for the
-    /// current stream. The badge still shows the capped tier that is
-    /// really playing; the menu hint explains the protection.
+    /// True when the engine chain failed for this track and the compat
+    /// fallback (AVPlayer + processing tap) capped the request to a
+    /// tappable 320k tier. The badge shows the tier really playing; the
+    /// menu hint explains the fallback.
     @Published private(set) var qualityCappedForProcessing = false
-    /// Set when a cap-causing action (explicit tier pick, processing
-    /// turned on) should surface one protection toast at the next
-    /// settled resolve; consumed there so track auto-advance stays
-    /// quiet while the menu hint keeps explaining.
-    private var pendingQualityCapNotice = false
     /// The route that supplied the playable URL for the current track. This
     /// is intentionally separate from `servedQuality`: a third-party source
     /// can advertise a tier that the logged-in account does not own.
@@ -315,7 +312,7 @@ final class PlayerService: ObservableObject {
             }
             UserDefaults.standard.set(Double(playbackRate), forKey: "player.playbackRate")
             guard isPlaying else { return }
-            engine.rate = playbackRate
+            backendSetRate(playbackRate)
             lyricSeekRevision &+= 1
             updateSystemLyric()
             // The sampler's sleep was scaled by the old rate.
@@ -486,9 +483,10 @@ final class PlayerService: ObservableObject {
     }
 
     var currentQuality: AudioQuality {
-        // Per-network tiers + 总是最高 resolve in SettingsManager;
-        // the realtime-processing 320k guard below still overrides
-        // this at resolve time.
+        // Per-network tiers + 总是最高 resolve in SettingsManager.
+        // Processing does not override this: the engine chain decodes
+        // the selected tier as-is (only a per-track engine failure
+        // falls back to a capped compat resolve).
         trackQualityOverride ?? SettingsManager.shared.effectiveAudioQuality
     }
 
@@ -513,10 +511,11 @@ final class PlayerService: ObservableObject {
     /// Persistent explanation shown in the quality menu when the
     /// playing tier differs from the selection, so a transient toast
     /// is not the only place the mismatch is explained. Anchored to
-    /// the resolve-time snapshots: a source downgrade against the
-    /// requested tier (cap noted when both apply), then the
-    /// processing protection cap, then selection drift (settings or
-    /// network changed after this stream resolved).
+    /// the resolve-time snapshots: the compat-fallback cap after an
+    /// engine-chain failure, then a source downgrade against the
+    /// requested tier, then selection drift (settings or network
+    /// changed after this stream resolved). Processing itself never
+    /// lowers the tier anymore — the engine chain decodes any tier.
     var qualityPlaybackNotice: String? {
         guard currentTrack != nil else { return nil }
         guard let served = currentServedQuality else {
@@ -527,17 +526,13 @@ final class PlayerService: ObservableObject {
         }
         let servedRank = Self.qualityTierRank(served)
         let selection = qualitySelectionTier ?? currentQuality
-        if let requested = requestedQualityTier,
-           servedRank > Self.qualityTierRank(requested) {
-            var notice = "这首歌没有「\(requested.displayName)」音源，当前按 \(served.sourceDisplayName) 播放"
-            if qualityCappedForProcessing {
-                notice += "；均衡器 / 声道 / 人声分离处理保护中，所选「\(selection.displayName)」需关闭处理后恢复"
-            }
-            return notice
-        }
         if qualityCappedForProcessing,
            servedRank > Self.qualityTierRank(selection) {
-            return "均衡器 / 声道 / 人声分离处理中：当前按 \(served.sourceDisplayName) 播放以保证处理生效，所选「\(selection.displayName)」将在处理关闭后恢复"
+            return "引擎链失败，已回退兼容模式：本曲当前按 \(served.sourceDisplayName) 播放以保证处理生效，所选「\(selection.displayName)」将在下一首恢复"
+        }
+        if let requested = requestedQualityTier,
+           servedRank > Self.qualityTierRank(requested) {
+            return "这首歌没有「\(requested.displayName)」音源，当前按 \(served.sourceDisplayName) 播放"
         }
         let liveSelection = currentQuality
         if servedRank > Self.qualityTierRank(liveSelection) {
@@ -631,7 +626,7 @@ final class PlayerService: ObservableObject {
         let selection = qualitySelectionTier ?? currentQuality
         let requested = requestedQualityTier ?? selection
         let capNote = qualityCappedForProcessing
-            ? "（处理保护封顶：所选「\(selection.displayName)」→ 请求「\(requested.displayName)」）"
+            ? "（兼容模式封顶：所选「\(selection.displayName)」→ 请求「\(requested.displayName)」）"
             : ""
         let providerCanonical = Self.canonicalQualityType(providerLabel)
         let providerLine: String = {
@@ -658,42 +653,341 @@ final class PlayerService: ObservableObject {
     }
 
 #if os(iOS)
-    /// Whether the current item's spectrum-tap probe has finished. Until it
-    /// settles, `audioMix == nil` only means "not probed yet", not "this
-    /// stream can't carry the tap".
-    private var currentItemTapSettled = false
+    // MARK: - Playback backends (AVPlayer chain / engine chain)
 
-    /// Track key of the last processing restart. A source that ignores the
-    /// downgraded tier and still serves an untappable stream must not send
-    /// the probe-settle hook into a re-resolve loop for the same track.
-    private var processingRestartTrackKey: String?
+    /// Which chain is producing audio for the current track. Processing
+    /// (EQ / balance / vocal separation) runs on the engine chain, which
+    /// decodes any tier itself; everything else stays on AVPlayer.
+    private enum PlaybackBackend { case avPlayer, engine }
 
-    /// 均衡器 / 左右声道 / 人声分离都在共享的频谱 tap 里处理 PCM，而 tap
-    /// 只挂得上普通立体声有损流（无损 / 多声道挂 tap 可能直接无声）。
-    /// 任一实时处理开启时，取流都按可处理的 320k 请求，保证处理真实生效。
-    private var realtimeAudioProcessingActive: Bool {
-        let equalizer = MoumusicEqualizer.shared
-        return SettingsManager.shared.vocalSeparationEnabled
-            || equalizer.isEnabled
-            || abs(equalizer.balance) > 0.001
-            || equalizer.vocalSteps != 0
+    private var activeBackend: PlaybackBackend = .avPlayer
+    private var enginePlayer: EngineAudioPlayer?
+    /// Tracks whose engine chain failed this session: they stay on the
+    /// AVPlayer compat chain (with the old 320k cap) so a broken stream
+    /// cannot loop between chains. Scoped per track, session-only.
+    private var engineFallbackTrackKeys: Set<String> = []
+    /// URL the current track resolved to; chain switches reuse it so a
+    /// processing toggle never needs a re-resolve.
+    private var currentResolvedURL: URL?
+    private var engineTickerTask: Task<Void, Never>?
+    /// Stall backstop for the engine chain: the pump's buffering events
+    /// cannot fire while a reader pull is blocked on the network, so the
+    /// position ticker also watches for a frozen position.
+    private var engineStallPosition: TimeInterval = -1
+    private var engineStallSince: Date?
+    /// True after the engine chain reported end-of-track; the ticker
+    /// must not republish the end position over the queue-end reset.
+    private var enginePlaybackEnded = false
+    /// True while the ticker's stall backstop (not a pump event) owns
+    /// the buffering flag, so only it clears what it set.
+    private var engineStallBuffering = false
+
+    /// The chain a track should play on right now: engine whenever
+    /// processing would audibly change the samples, AVPlayer otherwise
+    /// (including per-track compat fallback after an engine failure).
+    private func desiredBackend(for track: Track) -> PlaybackBackend {
+        guard MoumusicEqualizer.shared.isAudiblyProcessing else { return .avPlayer }
+        if engineFallbackTrackKeys.contains(track.playbackKey) { return .avPlayer }
+        return .engine
     }
 
-    /// 实时处理刚开启时，当前这首歌可能是无损流（没有挂音频 tap，处理
-    /// 不会生效）。按当前位置重新解析一次，改用可处理的 320k 流让处理
-    /// 立即生效。探针未定版时先不重启，探针定版后会再调一次本方法。
+    /// Entry point kept for the processing controls (EQ toggle, balance
+    /// slider, vocal fader): processing state may have changed, so make
+    /// sure the playing chain matches. Idempotent — the equalizer's
+    /// flip notification calls the same reconcile, and a matching chain
+    /// is a no-op (engine EQ parameters sync live via Combine).
     func restartCurrentForAudioProcessing() {
-        guard let track = currentTrack,
-              realtimeAudioProcessingActive,
-              currentItemTapSettled,
-              engine.currentItem?.audioMix == nil else { return }
-        processingRestartTrackKey = track.playbackKey
-        // The re-resolve will request the capped 320k tier; surface
-        // one protection toast when it settles so the badge change
-        // is explained at the moment processing turns on.
-        pendingQualityCapNotice = true
-        startPlaying(track, indexUnchanged: true, resumeAt: progress,
+        reconcileProcessingBackend()
+    }
+
+    private func reconcileProcessingBackend() {
+        // Mid-resolve there is nothing to switch yet: the load picks
+        // the desired chain when it lands, and the load/probe settle
+        // hooks reconcile again for flips that happened meanwhile.
+        guard let track = currentTrack, let url = currentResolvedURL,
+              backendHasItem else { return }
+        let desired = desiredBackend(for: track)
+        guard desired != activeBackend else { return }
+        switchBackend(to: desired, track: track, url: url)
+    }
+
+    /// Moves the current track to the other chain at the current
+    /// position. The old chain stops before the new one starts, so the
+    /// two never overlap; the position error is the new chain's start
+    /// anchor (exact for the engine reader, seek-landed for AVPlayer).
+    private func switchBackend(to backend: PlaybackBackend, track: Track, url: URL) {
+        let position = livePlaybackTime
+        let wasPlaying = isPlaying
+        let generation = resolveGeneration
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "播放链",
+            message: "处理开关切换播放链：《\(track.name)》→ \(backend == .engine ? "engine" : "player")",
+            detail: String(format: "切换位置 %.1f 秒，%@播放", position, wasPlaying ? "继续" : "保持暂停"))
+        if activeBackend == .engine {
+            enginePlayer?.stop()
+            engineTickerTask?.cancel()
+            engineTickerTask = nil
+        } else {
+            detachAVPlayerItem()
+        }
+        // Seek state belongs to the old chain; void its callbacks the
+        // same way a track change does.
+        seekGeneration &+= 1
+        seekInFlight = false
+        queuedSeekTarget = nil
+        pendingSeek = nil
+        lyricSeekTarget = nil
+        enginePlaybackEnded = false
+        let staleSeekCompletions = queuedSeekCompletions
+        queuedSeekCompletions = []
+        staleSeekCompletions.forEach { $0() }
+        activeBackend = backend
+        progress = position
+        persistPosition(position)
+        lyricSeekRevision &+= 1
+        switch backend {
+        case .engine:
+            loadEngineChain(track: track, url: url, generation: generation,
+                            startAt: position, autoplay: wasPlaying)
+        case .avPlayer:
+            loadAVPlayerChain(track: track, url: url, generation: generation,
+                              startAt: position, autoplay: wasPlaying)
+        }
+        updateSystemLyric()
+    }
+
+    /// Starts the engine chain for an already-resolved URL. Used by the
+    /// resolve path (fresh track) and by chain switches alike.
+    private func loadEngineChain(track: Track, url: URL, generation: Int,
+                                 startAt: TimeInterval, autoplay: Bool,
+                                 fadeIn: Bool = false) {
+        activeBackend = .engine
+        let player = enginePlayer ?? makeEnginePlayer()
+        enginePlayer = player
+        isBuffering = true
+        engineStallPosition = -1
+        engineStallSince = nil
+        engineStallBuffering = false
+        enginePlaybackEnded = false
+        // Fresh-track starts fade in like the AVPlayer path; chain
+        // switches continue at full gain.
+        if fadeIn, fadeEnabled { player.setGain(0) }
+        if startAt > 0 {
+            isRestoringSeek = true
+            beginLyricSeek(to: startAt)
+        }
+        startEngineTicker(generation: generation)
+        observeEngineFailure(track: track, url: url, generation: generation,
+                             startPosition: startAt)
+        Task { [weak self] in
+            await player.load(url: url, logLabel: track.name,
+                              startAt: startAt, rate: self?.playbackRate ?? 1,
+                              autoplay: autoplay)
+            guard let self, generation == self.resolveGeneration,
+                  self.activeBackend == .engine else { return }
+            self.isRestoringSeek = false
+            // The reader starts exactly at the anchor; re-anchor lyrics
+            // on the engine's own position like the AVPlayer restore
+            // path does on its seek landing.
+            let landed = player.currentTime
+            self.lyricSeekTarget = nil
+            self.progress = landed
+            self.lyricSeekRevision &+= 1
+            self.persistPosition(landed)
+            self.updateSystemLyric()
+            if fadeIn { self.fadeVolume(to: 1, duration: 0.6) }
+            if let pending = self.pendingSeek {
+                // A seek arrived while the chain was loading; apply it
+                // now (drainSeek flushes its queued completions).
+                self.pendingSeek = nil
+                self.seek(to: pending)
+            } else if !self.queuedSeekCompletions.isEmpty {
+                let completions = self.queuedSeekCompletions
+                self.queuedSeekCompletions = []
+                completions.forEach { $0() }
+            }
+            // Processing may have flipped off while the engine loaded.
+            self.reconcileProcessingBackend()
+        }
+    }
+
+    /// Starts the AVPlayer chain for an already-resolved URL after a
+    /// chain switch (the resolve path builds its item inline instead).
+    /// Seek-then-play with the landed position as the lyric truth,
+    /// mirroring the restore gate in `resolveAndLoad`.
+    private func loadAVPlayerChain(track: Track, url: URL, generation: Int,
+                                   startAt: TimeInterval, autoplay: Bool) {
+        activeBackend = .avPlayer
+        AudioSpectrum.shared.beginPreparing()
+        let asset = Self.needsPreciseTiming(url)
+            ? AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            : AVURLAsset(url: url)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 0
+        AudioSpectrum.shared.markUntappable()
+        endObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleItemEnded() }
+        }
+        fadeTask?.cancel()
+        engine.volume = 1
+        engine.replaceCurrentItem(with: item)
+        observePlaybackFailure(track: track, item: item, url: url, generation: generation)
+        attachSpectrumTap(to: item, asset: asset, generation: generation)
+        guard startAt > 0 else {
+            if autoplay { engine.playImmediately(atRate: playbackRate) }
+            return
+        }
+        isRestoringSeek = true
+        beginLyricSeek(to: startAt)
+        let gate = PlaybackStartGate()
+        engine.seek(to: CMTime(seconds: startAt, preferredTimescale: 600),
+                    toleranceBefore: CMTime(seconds: 0.1, preferredTimescale: 600),
+                    toleranceAfter: CMTime(seconds: 0.1, preferredTimescale: 600)) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, gate.take(),
+                      generation == self.resolveGeneration,
+                      self.activeBackend == .avPlayer,
+                      self.engine.currentItem === item else { return }
+                self.isRestoringSeek = false
+                if autoplay { self.engine.playImmediately(atRate: self.playbackRate) }
+                let landed = self.engine.currentTime().seconds
+                if landed.isFinite {
+                    self.lyricSeekTarget = nil
+                    self.progress = landed
+                    self.lyricSeekRevision &+= 1
+                    self.persistPosition(landed)
+                }
+                self.updateSystemLyric()
+            }
+        }
+    }
+
+    /// Probe-settle tap attach for a chain-switched AVPlayer item: the
+    /// quality truth is already settled, only the spectrum tap (which
+    /// also carries compat-mode processing) needs splicing in.
+    private func attachSpectrumTap(to item: AVPlayerItem, asset: AVURLAsset, generation: Int) {
+        Task { [weak self, weak item] in
+            guard let self else { return }
+            let probed = await self.loadAudioTrack(from: asset, timeout: 6)
+            guard generation == self.resolveGeneration, let item,
+                  self.engine.currentItem === item else { return }
+            if let probed, await Self.spectrumTapIsSafe(for: probed),
+               let mix = AudioSpectrum.shared.makeAudioMix(for: probed) {
+                item.audioMix = mix
+            }
+        }
+    }
+
+    private func makeEnginePlayer() -> EngineAudioPlayer {
+        let player = EngineAudioPlayer()
+        player.onEvent = { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .ended:
+                guard self.activeBackend == .engine, self.currentTrack != nil else { return }
+                self.enginePlaybackEnded = true
+                self.handleItemEnded()
+            case .failed(let reason):
+                self.handleEngineFailure(reason: reason)
+            case .buffering(let buffering):
+                guard self.activeBackend == .engine else { return }
+                self.isBuffering = buffering
+            case .firstAudio(_):
+                guard self.activeBackend == .engine else { return }
+                self.isBuffering = false
+                self.lyricSeekRevision &+= 1
+                self.updateSystemLyric()
+            }
+        }
+        return player
+    }
+
+    /// Engine-chain failure → compat fallback for this track only: mark
+    /// it, say so in the log and a toast, and re-resolve at the current
+    /// position. The re-resolve caps to a tappable tier so processing
+    /// still applies through the tap.
+    private func handleEngineFailure(reason: String) {
+        guard activeBackend == .engine, let track = currentTrack else { return }
+        engineFallbackTrackKeys.insert(track.playbackKey)
+        DiagnosticLogStore.shared.append(
+            level: .warning, category: "播放链",
+            message: "引擎链失败，已回退兼容模式：《\(track.name)》",
+            detail: "原因：\(reason)\n回退后按兼容模式（AVPlayer + 处理 tap）重新解析，本曲封顶 320k 以保证处理生效；其他歌曲不受影响。")
+        ToastCenter.shared.show("引擎链失败，已回退兼容模式")
+        let resumeAt = progress > 3 ? progress : nil
+        startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
                      preserveTrackQualityOverride: true)
+    }
+
+    /// Engine-chain twin of `observePlaybackFailure`'s watchdog: a
+    /// reader blocked on a dead network never reports failure, so a
+    /// position that has not moved in 12 s counts as a bad source and
+    /// re-resolves (excluding this URL).
+    private func observeEngineFailure(track: Track, url: URL, generation: Int,
+                                      startPosition: TimeInterval) {
+        playbackWatchdog?.cancel()
+        let seekGenerationAtLoad = seekGeneration
+        playbackWatchdog = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !Task.isCancelled, generation == self.resolveGeneration,
+                  // A user seek inside the window legitimately moves
+                  // the position back near the start; only a load that
+                  // never moved counts as stalled.
+                  seekGenerationAtLoad == self.seekGeneration,
+                  self.activeBackend == .engine, self.isPlaying,
+                  self.currentTrack?.playbackKey == track.playbackKey else { return }
+            let position = self.backendPosition
+            if position <= startPosition + 0.3 {
+                self.retryAfterBadSource(track: track, url: url, generation: generation,
+                                         reason: "12 秒没有音频进度")
+            }
+        }
+    }
+
+    /// 0.1 s position ticker for the engine chain (the AVPlayer
+    /// periodic observer does not fire without an item). Runs the same
+    /// coarse body as the AVPlayer observer.
+    private func startEngineTicker(generation: Int) {
+        engineTickerTask?.cancel()
+        engineTickerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, generation == self.resolveGeneration,
+                      self.activeBackend == .engine else { return }
+                self.handlePositionTick()
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    /// Stops and detaches the AVPlayer item and its observers. Shared
+    /// by track changes and chain switches.
+    private func detachAVPlayerItem() {
+        engine.pause()
+        engine.replaceCurrentItem(with: nil)
+        if let old = endObserver {
+            NotificationCenter.default.removeObserver(old)
+            endObserver = nil
+        }
+        if let old = itemFailureObserver {
+            NotificationCenter.default.removeObserver(old)
+            itemFailureObserver = nil
+        }
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        playbackWatchdog?.cancel()
+        playbackWatchdog = nil
+    }
+
+    /// Stops whichever chain is active (track change, queue end).
+    private func stopActiveBackend() {
+        detachAVPlayerItem()
+        enginePlayer?.stop()
+        engineTickerTask?.cancel()
+        engineTickerTask = nil
+        activeBackend = .avPlayer
+        currentResolvedURL = nil
     }
 #endif
 
@@ -838,9 +1132,6 @@ final class PlayerService: ObservableObject {
         // Store the menu tier (.higher is the legacy 320k alias) so
         // the picker's checkmark compares equal to the selection.
         trackQualityOverride = quality.menuTier
-        // An explicit pick that the processing guard caps must say
-        // so once, at the moment the new stream settles.
-        pendingQualityCapNotice = true
         // Re-resolve the playing track at the new tier right away:
         // startPlaying clears the badge to 检测中, snapshots the
         // selection/request, and the resolver republishes the
@@ -857,16 +1148,120 @@ final class PlayerService: ObservableObject {
 
     private let engine = AVPlayer()
 
-    /// Live playback position straight from the player, for smooth per-frame
-    /// karaoke highlighting (the published `progress` is intentionally coarse).
+    /// Live playback position straight from the active chain, for smooth
+    /// per-frame karaoke highlighting (the published `progress` is
+    /// intentionally coarse).
     var livePlaybackTime: TimeInterval {
-        // No item yet (cold-start restore still resolving the source):
-        // AVPlayer reports 0, but the lyric basis must stay on the
-        // restored position (`progress`), not jump to the song start
+        // Nothing loaded yet (cold-start restore still resolving the
+        // source): the chains report 0, but the lyric basis must stay on
+        // the restored position (`progress`), not jump to the song start
         // and then leap forward when the restore seek lands.
-        guard engine.currentItem != nil else { return progress }
+        guard backendHasItem else { return progress }
+        return backendPosition
+    }
+
+    // MARK: Backend dispatch
+    //
+    // Every transport/position touchpoint goes through these helpers so
+    // the AVPlayer chain and the engine chain stay behaviorally
+    // identical (NowPlaying, lyrics and persistence read one position).
+
+    /// Position reported by whichever chain is active.
+    private var backendPosition: TimeInterval {
+#if os(iOS)
+        if activeBackend == .engine, let enginePlayer {
+            return enginePlayer.currentTime
+        }
+#endif
         let t = engine.currentTime().seconds
         return t.isFinite ? t : progress
+    }
+
+    /// Whether the active chain has a loaded track (vs. still resolving).
+    private var backendHasItem: Bool {
+#if os(iOS)
+        if activeBackend == .engine {
+            return enginePlayer?.hasLoadedTrack ?? false
+        }
+#endif
+        return engine.currentItem != nil
+    }
+
+    /// Whether the active chain is audibly advancing right now.
+    private var backendIsAudiblyPlaying: Bool {
+#if os(iOS)
+        if activeBackend == .engine {
+            return enginePlayer?.isPlaying ?? false
+        }
+#endif
+        return engine.timeControlStatus != .paused
+    }
+
+    /// Whether audio is actually rendering (not merely requested):
+    /// AVPlayer's `.playing` state, or the engine chain playing with
+    /// audio scheduled ahead. Listening-time accrual keys off this so
+    /// buffering stalls do not count as listened time.
+    private var backendIsRenderingAudio: Bool {
+#if os(iOS)
+        if activeBackend == .engine {
+            return (enginePlayer?.isPlaying ?? false) && !isBuffering
+        }
+#endif
+        return engine.timeControlStatus == .playing
+    }
+
+    /// Fade gain of the active chain (1 = unity on iOS; the system owns
+    /// output volume, fades only dip below unity briefly).
+    private var backendGain: Float {
+        get {
+#if os(iOS)
+            if activeBackend == .engine { return enginePlayer?.gain ?? 1 }
+#endif
+            return engine.volume
+        }
+        set {
+#if os(iOS)
+            if activeBackend == .engine {
+                enginePlayer?.setGain(newValue)
+                return
+            }
+#endif
+            engine.volume = newValue
+        }
+    }
+
+    private func backendPlay() {
+#if os(iOS)
+        if activeBackend == .engine {
+            // Rate changes while paused do not reach the time-pitch
+            // node (the didSet only applies while playing).
+            enginePlayer?.setRate(playbackRate)
+            enginePlayer?.play()
+            return
+        }
+#endif
+        engine.play()
+        engine.rate = playbackRate
+    }
+
+    private func backendPause() {
+#if os(iOS)
+        if activeBackend == .engine {
+            enginePlayer?.pause()
+            return
+        }
+#endif
+        engine.pause()
+    }
+
+    private func backendSetRate(_ rate: Float) {
+#if os(iOS)
+        if activeBackend == .engine {
+            enginePlayer?.setRate(rate)
+            return
+        }
+#endif
+        engine.rate = rate
     }
 
     // MARK: - Lyrics synchronization (MeloX host wiring)
@@ -922,7 +1317,7 @@ final class PlayerService: ObservableObject {
     /// sampler, so the long sleeps never delay a visible update.
     private func sampleLyricClock() -> TimeInterval {
         guard !isScrubbing else { return 0.25 }
-        let seconds = engine.currentTime().seconds
+        let seconds = backendPosition
         guard seconds.isFinite else { return 1 }
         if let pending = lyricSeekTarget {
             if Date() > pending.deadline {
@@ -1256,6 +1651,18 @@ final class PlayerService: ObservableObject {
                 self.pause()
             }
         }
+        // Processing toggles (EQ on/off, balance/vocal leaving or
+        // returning to neutral) switch the playing chain so processing
+        // applies at full quality on the engine chain and plain
+        // playback returns to AVPlayer.
+        NotificationCenter.default.addObserver(
+            forName: MoumusicEqualizer.processingStateDidChangeNotification,
+            object: MoumusicEqualizer.shared, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reconcileProcessingBackend()
+            }
+        }
         #endif
 
         // The 0.1 s observer owns only coarse UI state (progress thumb,
@@ -1266,88 +1673,7 @@ final class PlayerService: ObservableObject {
             forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                self.timeObserverTick &+= 1
-                self.sleepTimer.fireIfDue()
-                // Listening time accumulates by wall-clock difference
-                // (systemUptime anchor), so its cadence does not
-                // affect the total; keep it on every tick.
-                self.updateListeningTime()
-                #if os(iOS)
-                // Background playback only needs the coarse body at
-                // 2 Hz: nothing renders, the system extrapolates the
-                // lock-screen elapsed time, and lyric line changes
-                // are driven by the transition-scheduled sampler.
-                // Seek holds and scrubbing keep the full 10 Hz.
-                if UIApplication.shared.applicationState == .background,
-                   self.lyricSeekTarget == nil, !self.isScrubbing,
-                   self.timeObserverTick % 5 != 0 {
-                    return
-                }
-                #endif
-                if self.isScrubbing {
-                    // 拖动手势被打断时 onEnded 可能不来：预览停滞超过 5 秒
-                    // 视为拖动已结束，交还引擎，避免歌词时钟冻结在拖动位置。
-                    guard Date().timeIntervalSince(self.lastScrubPreviewAt) > 5 else { return }
-                    self.isScrubbing = false
-                    self.refreshLyricsSync()
-                }
-                let seconds = self.engine.currentTime().seconds
-                guard seconds.isFinite else { return }
-
-                // Position lands on disk every second while playing, so
-                // a force-quit (no willTerminate, possibly no background
-                // save either) restores within a second of the kill
-                // point. Skipped during seek holds, when the engine
-                // still reports the pre-seek position.
-                if self.isPlaying, self.lyricSeekTarget == nil, !self.isRestoringSeek,
-                   Date().timeIntervalSince(self.lastPositionPersistAt) >= 1 {
-                    self.persistPosition(seconds)
-                }
-
-                // Self-healing: once no fade is running, the audible state must match what the UI says
-                // (an interrupted fade used to leave the song playing after "pause", or silent after play).
-                if Date() > self.fadeDeadline {
-                    if !self.isPlaying, self.engine.timeControlStatus != .paused {
-                        self.engine.pause()
-                        self.engine.volume = 1
-                        // 暂停落定后以引擎实际位置冻结歌词，避免停在淡出前的位置。
-                        self.progress = self.livePlaybackTime
-                        self.updateSystemLyric()
-                    } else if self.isPlaying, self.engine.volume < 0.99 {
-                        self.engine.volume = 1
-                    }
-                }
-
-                // 音源给出的音频长度有时和曲库元数据不一致（例如解析到了另一版
-                // 录音）。只信曲库时长会让「已播放」超过「总时长」，进度条也会溢出。
-                // 真实音频更长时以它为准，更新一次即可。
-                if let item = self.engine.currentItem {
-                    let itemSeconds = item.duration.seconds
-                    if itemSeconds.isFinite, itemSeconds > 1,
-                       itemSeconds > self.duration + 0.75,
-                       let track = self.currentTrack {
-                        self.duration = itemSeconds
-                        NowPlayingManager.shared.updateMetadata(for: track, duration: itemSeconds)
-                        if self.progress > itemSeconds { self.progress = itemSeconds }
-                    }
-                }
-
-                // The scrubber does not need per-tick publishes. Half a
-                // second is still smoother than the eye needs. While a seek
-                // is in flight the thumb stays at the requested target
-                // instead of bouncing back to the pre-seek position.
-                let displayPosition = self.lyricSeekTarget?.target ?? seconds
-                if abs(displayPosition - self.progress) > 0.45 {
-                    self.progress = displayPosition
-                    NowPlayingManager.shared.updateElapsed(
-                        displayPosition,
-                        rate: self.isPlaying ? Double(self.playbackRate) : 0
-                    )
-                    if self.isPlaying, Date().timeIntervalSince(self.lastProgressPersistAt) >= 5 {
-                        self.savePlaybackProgress()
-                    }
-                }
+                self?.handlePositionTick()
             }
         }
 
@@ -1355,6 +1681,12 @@ final class PlayerService: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.updateListeningTime()
+                #if os(iOS)
+                // On the engine chain buffering comes from pump events
+                // (and the ticker's stall backstop); AVPlayer's status
+                // describes an item that is not playing.
+                guard self.activeBackend == .avPlayer else { return }
+                #endif
                 self.isBuffering = self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 if self.engine.timeControlStatus == .playing, !self.isBuffering,
                    !self.isScrubbing, self.lyricSeekTarget == nil {
@@ -1376,6 +1708,140 @@ final class PlayerService: ObservableObject {
         restoreState()
     }
 
+    /// Coarse 0.1 s position body shared by the AVPlayer periodic
+    /// observer and the engine-chain ticker: progress publishing,
+    /// per-second position persistence, fade self-healing and duration
+    /// correction. Lyric time is fed by the transition-scheduled
+    /// sampler, never by this tick.
+    private func handlePositionTick() {
+        timeObserverTick &+= 1
+        sleepTimer.fireIfDue()
+        // Listening time accumulates by wall-clock difference
+        // (systemUptime anchor), so its cadence does not
+        // affect the total; keep it on every tick.
+        updateListeningTime()
+        #if os(iOS)
+        // Background playback only needs the coarse body at
+        // 2 Hz: nothing renders, the system extrapolates the
+        // lock-screen elapsed time, and lyric line changes
+        // are driven by the transition-scheduled sampler.
+        // Seek holds and scrubbing keep the full 10 Hz.
+        if UIApplication.shared.applicationState == .background,
+           lyricSeekTarget == nil, !isScrubbing,
+           timeObserverTick % 5 != 0 {
+            return
+        }
+        #endif
+        if isScrubbing {
+            // 拖动手势被打断时 onEnded 可能不来：预览停滞超过 5 秒
+            // 视为拖动已结束，交还引擎，避免歌词时钟冻结在拖动位置。
+            guard Date().timeIntervalSince(lastScrubPreviewAt) > 5 else { return }
+            isScrubbing = false
+            refreshLyricsSync()
+        }
+        let seconds = backendPosition
+        guard seconds.isFinite else { return }
+
+        #if os(iOS)
+        // Engine-chain stall backstop: a reader pull blocked on the
+        // network cannot emit buffering events, so a frozen position
+        // while playing (away from the track end) reads as buffering.
+        if activeBackend == .engine {
+            if isPlaying, lyricSeekTarget == nil, !isRestoringSeek,
+               duration <= 0 || seconds < duration - 1 {
+                if abs(seconds - engineStallPosition) > 0.05 {
+                    engineStallPosition = seconds
+                    engineStallSince = nil
+                    if engineStallBuffering {
+                        // Position is advancing again; clear only what
+                        // the stall backstop set (pump events remain
+                        // the primary buffering signal).
+                        engineStallBuffering = false
+                        isBuffering = false
+                    }
+                } else if let since = engineStallSince {
+                    if Date().timeIntervalSince(since) > 0.8 {
+                        engineStallBuffering = true
+                        isBuffering = true
+                    }
+                } else {
+                    engineStallSince = Date()
+                }
+            } else {
+                engineStallPosition = seconds
+                engineStallSince = nil
+            }
+        }
+        #endif
+
+        // Position lands on disk every second while playing, so
+        // a force-quit (no willTerminate, possibly no background
+        // save either) restores within a second of the kill
+        // point. Skipped during seek holds, when the chain
+        // still reports the pre-seek position.
+        if isPlaying, lyricSeekTarget == nil, !isRestoringSeek,
+           Date().timeIntervalSince(lastPositionPersistAt) >= 1 {
+            persistPosition(seconds)
+        }
+
+        // Self-healing: once no fade is running, the audible state must match what the UI says
+        // (an interrupted fade used to leave the song playing after "pause", or silent after play).
+        if Date() > fadeDeadline {
+            if !isPlaying, backendIsAudiblyPlaying {
+                backendPause()
+                backendGain = 1
+                // 暂停落定后以链的实际位置冻结歌词，避免停在淡出前的位置。
+                progress = livePlaybackTime
+                updateSystemLyric()
+            } else if isPlaying, backendGain < 0.99 {
+                backendGain = 1
+            }
+        }
+
+        // 音源给出的音频长度有时和曲库元数据不一致（例如解析到了另一版
+        // 录音）。只信曲库时长会让「已播放」超过「总时长」，进度条也会溢出。
+        // 真实音频更长时以它为准，更新一次即可。
+        let itemSeconds: TimeInterval = {
+            #if os(iOS)
+            if activeBackend == .engine { return enginePlayer?.duration ?? 0 }
+            #endif
+            return engine.currentItem?.duration.seconds ?? 0
+        }()
+        if itemSeconds.isFinite, itemSeconds > 1,
+           itemSeconds > duration + 0.75,
+           let track = currentTrack {
+            duration = itemSeconds
+            NowPlayingManager.shared.updateMetadata(for: track, duration: itemSeconds)
+            if progress > itemSeconds { progress = itemSeconds }
+        }
+
+        // The scrubber does not need per-tick publishes. Half a
+        // second is still smoother than the eye needs. While a seek
+        // is in flight the thumb stays at the requested target
+        // instead of bouncing back to the pre-seek position.
+        let displayPosition = lyricSeekTarget?.target ?? seconds
+        // After an engine-chain track end the queue-end path reset
+        // progress to 0; do not bounce it back to the end position.
+        let suppressEndedPublish = {
+            #if os(iOS)
+            return enginePlaybackEnded && !isPlaying
+            #else
+            return false
+            #endif
+        }()
+        if !suppressEndedPublish, abs(displayPosition - progress) > 0.45 {
+            progress = displayPosition
+            NowPlayingManager.shared.updateElapsed(
+                displayPosition,
+                rate: isPlaying ? Double(playbackRate) : 0
+            )
+            if isPlaying, Date().timeIntervalSince(lastProgressPersistAt) >= 5 {
+                savePlaybackProgress()
+            }
+        }
+    }
+
+
     /// Set while the user drags the seek bar so the time observer doesn't fight the thumb.
     var isScrubbing = false
     /// 最近一次拖动预览的时间：手势被打断时靠它识别残留的 isScrubbing。
@@ -1392,6 +1858,9 @@ final class PlayerService: ObservableObject {
             wasPlayingBeforeInterruption = isPlaying
             if isPlaying {
                 // The system already silenced us; sync our state and UI.
+                // The engine chain also pauses its node explicitly so
+                // its timeline freezes instead of drifting.
+                if activeBackend == .engine { enginePlayer?.pause() }
                 isPlaying = false
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
             }
@@ -1401,8 +1870,7 @@ final class PlayerService: ObservableObject {
             guard wasPlayingBeforeInterruption, options.contains(.shouldResume) else { return }
             wasPlayingBeforeInterruption = false
             try? AVAudioSession.sharedInstance().setActive(true)
-            engine.play()
-            engine.rate = playbackRate
+            backendPlay()
             isPlaying = true
             refreshLyricsSync()
             NowPlayingManager.shared.updateElapsed(progress, rate: Double(playbackRate))
@@ -1524,7 +1992,7 @@ final class PlayerService: ObservableObject {
         }
 
         if isPlaying { return true }
-        if engine.currentItem == nil {
+        if !backendHasItem {
             // Restored session: re-resolve the source.
             let resumeAt = SettingsManager.shared.resumePlaybackPosition ? pendingSeek : nil
             startPlaying(
@@ -1536,8 +2004,7 @@ final class PlayerService: ObservableObject {
             return true
         }
 
-        engine.play()
-        engine.rate = playbackRate
+        backendPlay()
         isPlaying = true
         refreshLyricsSync()
         NowPlayingManager.shared.updateElapsed(progress, rate: Double(playbackRate))
@@ -1554,22 +2021,22 @@ final class PlayerService: ObservableObject {
         UserDefaults.standard.object(forKey: "moumusic.fadeEnabled") as? Bool ?? true
     }
 
-    /// Ramps the player gain; `then` runs only if the ramp was not interrupted.
+    /// Ramps the active chain's gain; `then` runs only if the ramp was not interrupted.
     private func fadeVolume(to target: Float, duration: Double, then: (@MainActor () -> Void)? = nil) {
         fadeTask?.cancel()
         fadeDeadline = Date().addingTimeInterval(duration + 0.3)
         guard fadeEnabled, duration > 0 else {
-            engine.volume = target
+            backendGain = target
             then?()
             return
         }
-        let start = engine.volume
+        let start = backendGain
         fadeTask = Task { @MainActor [weak self] in
             let steps = 16
             for step in 1...steps {
                 try? await Task.sleep(nanoseconds: UInt64(duration / Double(steps) * 1_000_000_000))
                 guard let self, !Task.isCancelled else { return }
-                self.engine.volume = start + (target - start) * Float(step) / Float(steps)
+                self.backendGain = start + (target - start) * Float(step) / Float(steps)
             }
             then?()
         }
@@ -1582,9 +2049,9 @@ final class PlayerService: ObservableObject {
         updateSystemLyric()
         fadeVolume(to: 0, duration: 0.25) { [weak self] in
             guard let self, !self.isPlaying else { return }
-            self.engine.pause()
-            self.engine.volume = 1
-            // 淡出期间引擎还在走：暂停落定后以实际位置冻结歌词与进度，
+            self.backendPause()
+            self.backendGain = 1
+            // 淡出期间链还在走：暂停落定后以实际位置冻结歌词与进度，
             // 否则暂停状态下高亮停在淡出开始前的位置。
             self.progress = self.livePlaybackTime
             self.updateSystemLyric()
@@ -1597,11 +2064,10 @@ final class PlayerService: ObservableObject {
 
     private func resumeWithFade() {
         fadeTask?.cancel()
-        if fadeEnabled { engine.volume = 0 }
-        engine.play()
-        engine.rate = playbackRate
+        if fadeEnabled { backendGain = 0 }
+        backendPlay()
         isPlaying = true
-        // 恢复播放时以当前引擎位置重锚歌词，避免用暂停前的旧锚点外推。
+        // 恢复播放时以当前链位置重锚歌词，避免用暂停前的旧锚点外推。
         refreshLyricsSync()
         fadeVolume(to: 1, duration: 0.45)
     }
@@ -1613,7 +2079,7 @@ final class PlayerService: ObservableObject {
         }
         if isPlaying {
             pauseWithFade()
-        } else if engine.currentItem == nil {
+        } else if !backendHasItem {
             // Restored session: re-resolve the source and keep the saved position.
             let resumeAt = SettingsManager.shared.resumePlaybackPosition ? pendingSeek : nil
             startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
@@ -1691,8 +2157,8 @@ final class PlayerService: ObservableObject {
         isScrubbing = false
         progress = seconds
         seekRetryCount = 0
-        guard engine.currentItem != nil else {
-            // 音源还在解析、引擎尚无条目：记下目标，条目就绪时由
+        guard backendHasItem else {
+            // 音源还在解析、链尚无条目：记下目标，条目就绪时由
             // resolveAndLoad 的续播定位执行，避免这次 seek 被吞掉；
             // 回调也排队，条目就绪放声时一并执行。歌词先乐观锚到目标，
             // 续播定位落地时再复核。
@@ -1723,6 +2189,40 @@ final class PlayerService: ObservableObject {
         queuedSeekTarget = nil
         seekInFlight = true
         let trackKey = currentTrack?.playbackKey
+#if os(iOS)
+        if activeBackend == .engine, let enginePlayer {
+            enginePlaybackEnded = false
+            // Engine seek restarts the reader at the target; the landed
+            // position is the anchor itself, so the completion re-anchors
+            // lyrics exactly like the AVPlayer landing below.
+            seekGeneration &+= 1
+            let generation = seekGeneration
+            enginePlayer.seek(to: target, autoplay: isPlaying) { [weak self] in
+                guard let self, self.currentTrack?.playbackKey == trackKey,
+                      generation == self.seekGeneration else { return }
+                self.seekInFlight = false
+                self.seekRetryCount = 0
+                if self.queuedSeekTarget == nil {
+                    if let pending = self.lyricSeekTarget {
+                        let landed = self.backendPosition
+                        let resolved = landed.isFinite ? landed : pending.target
+                        self.lyricSeekTarget = nil
+                        self.progress = resolved
+                        self.lyricSeekRevision &+= 1
+                        self.updateSystemLyric()
+                        self.persistPosition(resolved)
+                    }
+                    let completions = self.queuedSeekCompletions
+                    self.queuedSeekCompletions = []
+                    completions.forEach { $0() }
+                    self.restoreAudioAfterSeek()
+                }
+                self.drainSeek()
+                self.updateListeningTime()
+            }
+            return
+        }
+#endif
         let isLocalFile = (engine.currentItem?.asset as? AVURLAsset)?.url.isFileURL ?? false
         // 本地文件零容差精确落点；流媒体给 0.2s 小容差换取快速落地
         // （零容差在流上要等范围请求与解码就位，可卡数秒，期间歌词
@@ -1774,7 +2274,13 @@ final class PlayerService: ObservableObject {
         guard isPlaying else { return }
         fadeTask?.cancel()
         fadeDeadline = .distantPast
-        if engine.volume < 1 { engine.volume = 1 }
+        if backendGain < 1 { backendGain = 1 }
+#if os(iOS)
+        if activeBackend == .engine {
+            if enginePlayer?.isPlaying == false { enginePlayer?.play() }
+            return
+        }
+#endif
         if engine.timeControlStatus == .paused { engine.playImmediately(atRate: playbackRate) }
     }
 
@@ -1983,14 +2489,18 @@ final class PlayerService: ObservableObject {
             progress = duration
             updateSystemLyric()
             pause()
+#if os(iOS)
+            stopActiveBackend()
+#else
             engine.replaceCurrentItem(with: nil)
+#endif
             return
         }
         if repeatMode == .one, !isFMMode {
             resetListeningSession()
             if let track = currentTrack { beginListeningStart(track: track) }
             seek(to: 0)
-            engine.play()
+            backendPlay()
             isPlaying = true
             return
         }
@@ -2021,7 +2531,7 @@ final class PlayerService: ObservableObject {
         playbackWatchdog = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 12_000_000_000)
             guard let self, !Task.isCancelled, generation == self.resolveGeneration else { return }
-            let seconds = self.engine.currentTime().seconds
+            let seconds = self.backendPosition
             let stalled = !(seconds.isFinite && seconds > 0.3)
             if self.engine.currentItem === item, self.isPlaying, stalled,
                self.currentTrack?.playbackKey == track.playbackKey {
@@ -2035,7 +2545,7 @@ final class PlayerService: ObservableObject {
         guard generation == resolveGeneration,
               currentTrack?.playbackKey == track.playbackKey else { return }
         // 已经播到结尾的「失败」是正常的结束抖动，不能把整首从头再放一遍。
-        let seconds = engine.currentTime().seconds
+        let seconds = backendPosition
         if seconds.isFinite, duration > 30, seconds > duration - 3 { return }
         let key = track.playbackKey
         let rejected = playbackRejects[key] ?? []
@@ -2073,12 +2583,12 @@ final class PlayerService: ObservableObject {
         var requestedQuality = selectionTier
         var cappedForProcessing = false
 #if os(iOS)
-        // 实时音频处理（均衡器 / 声道平衡 / 人声分离）依赖可处理的 PCM 流。
-        // 无损 / 杜比等流挂音频 tap 可能直接无声，任一处理开启时按 320k
-        // 播放，保证处理始终生效。封顶只改请求档：所选档快照与菜单
-        // 对勾仍是用户选择，徽标显示封顶后真实播放的 320k，菜单
-        // 提示与日志负责说明保护中。
-        if realtimeAudioProcessingActive,
+        // 处理开启时走引擎链自解码，任何档位都按所选请求，不再封顶。
+        // 只有引擎链已为本曲失败、回退兼容模式（AVPlayer + tap）时，
+        // 才按旧逻辑把请求封顶到可挂 tap 的 320k，保证处理仍生效；
+        // 封顶只改请求档，徽标显示真实播放档，菜单提示说明回退中。
+        if MoumusicEqualizer.shared.isAudiblyProcessing,
+           engineFallbackTrackKeys.contains(track.playbackKey),
            Self.qualityNeedsTapDowngrade(selectionTier) {
             requestedQuality = .exhigh
             cappedForProcessing = true
@@ -2089,6 +2599,9 @@ final class PlayerService: ObservableObject {
         // old AVPlayerItem audible until the new source responds.
         scrobbleIfNeeded(completed: false)
         listeningAnchor = nil
+#if os(iOS)
+        stopActiveBackend()
+#else
         engine.pause()
         engine.replaceCurrentItem(with: nil)
         if let old = endObserver {
@@ -2103,6 +2616,7 @@ final class PlayerService: ObservableObject {
         itemStatusObservation = nil
         playbackWatchdog?.cancel()
         playbackWatchdog = nil
+#endif
         currentTrack = track
         if resumeAt == nil || !indexUnchanged {
             recordRecentTrack(track)
@@ -2205,6 +2719,147 @@ final class PlayerService: ObservableObject {
         guard ext.isEmpty else { return false }
         // 无扩展名且串里也没有已知容器后缀：按可能的 MP3 处理。
         return !knownContainers.contains { text.contains(".\($0)") }
+    }
+
+    /// Builds the AVPlayer item for a resolved URL and starts it
+    /// (restore-seek gate included). Extracted from `resolveAndLoad`
+    /// so the engine chain can take the same resolved URL instead.
+    private func startAVPlayerItem(track: Track, url: URL, asset: AVURLAsset,
+                                   generation: Int) -> AVPlayerItem {
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 0
+        AudioSpectrum.shared.markUntappable()
+
+        if let old = endObserver {
+            NotificationCenter.default.removeObserver(old)
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleItemEnded()
+            }
+        }
+        // A pause fade still running from the previous track must not leave the gain low.
+        fadeTask?.cancel()
+        engine.volume = 1
+        engine.replaceCurrentItem(with: item)
+        let seekPosition = pendingSeek
+        pendingSeek = nil
+        if let seekPosition, seekPosition > 0 {
+            // 续播/切音质后需要从保存的位置继续。先定位、后放声：如果先
+            // playImmediately，在线流会先从 0 秒出声再跳到续播位置，歌词就会
+            // 先跟着开头走再跳行，看起来正是「歌词和声音对不上」。
+            // 旧实现 1.2 秒兜底先放声并消费 gate，seek 落地回调再也执行不到
+            // 重新锚定，歌词只能等采样环的窄窗口释放（容差 ±0.5 落在目标
+            // 之后时窗口永远错过），冷启动 seek 稍慢就整段错位。
+            // 现在：等条目 readyToPlay 后再 seek（未就绪时 seek 要等范围
+            // 请求与解码、回调迟迟不来），seek 完成（或一次零容差重试后）
+            // 才放声，放声时无条件以引擎实际落点重新锚定歌词；两次都失败
+            // 则先按引擎实际位置放声，再走普通 seek 通路纠正位置。
+            engine.automaticallyWaitsToMinimizeStalling = false
+            isRestoringSeek = true
+            // 续播：引擎在 seek 生效前一直报 0 秒，先把歌词乐观锚在恢复位置，
+            // 落地后以引擎实际位置重新锚定。
+            beginLyricSeek(to: seekPosition)
+            let gate = PlaybackStartGate()
+            let beginPlayback: @MainActor () -> Void = { [weak self] in
+                guard let self, gate.take(),
+                      generation == self.resolveGeneration,
+                      self.engine.currentItem === item else { return }
+                self.isRestoringSeek = false
+                self.engine.playImmediately(atRate: self.playbackRate)
+                // 歌词时间以引擎实际落点为唯一真相：无论 seek 是正常
+                // 落地还是失败兜底，都在这里清掉乐观锚点并按引擎
+                // 当前时间重新锚定，声音与歌词从同一位置出发。
+                let landed = self.engine.currentTime().seconds
+                if landed.isFinite {
+                    self.lyricSeekTarget = nil
+                    self.progress = landed
+                    self.lyricSeekRevision &+= 1
+                    self.persistPosition(landed)
+                }
+                self.updateSystemLyric()
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // 等条目就绪再 seek：就绪前的 seek 要等范围请求与解码
+                // 就位，回调可能数秒不来。最多等 3 秒，超时也照常 seek
+                //（AVPlayer 会排队执行）。
+                let readyDeadline = Date().addingTimeInterval(3)
+                while item.status == .unknown, Date() < readyDeadline,
+                      generation == self.resolveGeneration,
+                      self.engine.currentItem === item {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                guard generation == self.resolveGeneration,
+                      self.engine.currentItem === item else { return }
+                guard item.status != .failed else {
+                    // 条目已失败：放声走失败换源通路，续播窗口必须退出，
+                    // 否则歌词锚点会一直卡在恢复位置。
+                    beginPlayback()
+                    return
+                }
+                // @MainActor is load-bearing: a local async function
+                // does NOT inherit the enclosing Task's isolation, so
+                // without it this runs on the cooperative pool and
+                // assumeIsolated traps (build #67 launch crash).
+                // Isolated to the main actor, the continuation body
+                // runs synchronously on the main executor before
+                // suspending, which is what makes assumeIsolated
+                // sound here. The seek completion resumes the
+                // continuation (thread-safe); the awaiting task then
+                // continues on the main actor.
+                @MainActor
+                func seekOnce(tolerance: CMTime) async -> Bool {
+                    await withCheckedContinuation { continuation in
+                        MainActor.assumeIsolated {
+                            self.engine.seek(
+                                to: CMTime(seconds: seekPosition, preferredTimescale: 600),
+                                toleranceBefore: tolerance, toleranceAfter: tolerance
+                            ) { finished in
+                                continuation.resume(returning: finished)
+                            }
+                        }
+                    }
+                }
+                let smallTolerance = CMTime(seconds: 0.1, preferredTimescale: 600)
+                var landedOK = await seekOnce(tolerance: smallTolerance)
+                guard generation == self.resolveGeneration,
+                      self.engine.currentItem === item else { return }
+                if !landedOK {
+                    // seek 被打断：条目已就绪，零容差重试一次。
+                    landedOK = await seekOnce(tolerance: .zero)
+                    guard generation == self.resolveGeneration,
+                          self.engine.currentItem === item else { return }
+                }
+                beginPlayback()
+                if !landedOK {
+                    // 两次 seek 都没落地：已按引擎实际位置放声并锚定
+                    // 歌词（音画同步），再走普通 seek 通路把位置纠正到
+                    // 恢复点，落地后由 drainSeek 再次以实际位置锚定。
+                    self.seek(to: seekPosition)
+                }
+            }
+        } else {
+            // Pure online streaming: start as soon as the first data arrives instead of
+            // waiting for AVPlayer to buffer ahead; nothing is written to disk.
+            engine.automaticallyWaitsToMinimizeStalling = false
+            fadeTask?.cancel()
+            if fadeEnabled { engine.volume = 0 }
+            engine.playImmediately(atRate: playbackRate)
+            fadeVolume(to: 1, duration: 0.6)
+        }
+        isPlaying = true
+        // 条目就绪前排队的 seek 回调（无条目时 seek 记下的）在放声时执行完，
+        // 避免调用方的抑制状态一直挂着。
+        if !queuedSeekCompletions.isEmpty {
+            let completions = queuedSeekCompletions
+            queuedSeekCompletions = []
+            completions.forEach { $0() }
+        }
+        observePlaybackFailure(track: track, item: item, url: url, generation: generation)
+        return item
     }
 
     private func resolveAndLoad(_ track: Track, generation: Int,
@@ -2472,6 +3127,9 @@ final class PlayerService: ObservableObject {
 
         consecutiveFailures = 0
 #if os(iOS)
+        currentResolvedURL = url
+#endif
+#if os(iOS)
         // Do not publish the requested/provider-advertised tier yet.  Some
         // sources return an Atmos/Master capability label for a URL that is
         // actually ordinary Hi-Res or even 320K.  The badge stays at
@@ -2538,142 +3196,25 @@ final class PlayerService: ObservableObject {
             for: track)
 #endif
 
-        let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 0
-        AudioSpectrum.shared.markUntappable()
+        let item: AVPlayerItem?
 #if os(iOS)
-        currentItemTapSettled = false
-#endif
-
-        if let old = endObserver {
-            NotificationCenter.default.removeObserver(old)
-        }
-        endObserver = NotificationCenter.default.addObserver(
-            forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.handleItemEnded()
-            }
-        }
-        // A pause fade still running from the previous track must not leave the gain low.
-        fadeTask?.cancel()
-        engine.volume = 1
-        engine.replaceCurrentItem(with: item)
-        let seekPosition = pendingSeek
-        pendingSeek = nil
-        if let seekPosition, seekPosition > 0 {
-            // 续播/切音质后需要从保存的位置继续。先定位、后放声：如果先
-            // playImmediately，在线流会先从 0 秒出声再跳到续播位置，歌词就会
-            // 先跟着开头走再跳行，看起来正是「歌词和声音对不上」。
-            // 旧实现 1.2 秒兜底先放声并消费 gate，seek 落地回调再也执行不到
-            // 重新锚定，歌词只能等采样环的窄窗口释放（容差 ±0.5 落在目标
-            // 之后时窗口永远错过），冷启动 seek 稍慢就整段错位。
-            // 现在：等条目 readyToPlay 后再 seek（未就绪时 seek 要等范围
-            // 请求与解码、回调迟迟不来），seek 完成（或一次零容差重试后）
-            // 才放声，放声时无条件以引擎实际落点重新锚定歌词；两次都失败
-            // 则先按引擎实际位置放声，再走普通 seek 通路纠正位置。
-            engine.automaticallyWaitsToMinimizeStalling = false
-            isRestoringSeek = true
-            // 续播：引擎在 seek 生效前一直报 0 秒，先把歌词乐观锚在恢复位置，
-            // 落地后以引擎实际位置重新锚定。
-            beginLyricSeek(to: seekPosition)
-            let gate = PlaybackStartGate()
-            let beginPlayback: @MainActor () -> Void = { [weak self] in
-                guard let self, gate.take(),
-                      generation == self.resolveGeneration,
-                      self.engine.currentItem === item else { return }
-                self.isRestoringSeek = false
-                self.engine.playImmediately(atRate: self.playbackRate)
-                // 歌词时间以引擎实际落点为唯一真相：无论 seek 是正常
-                // 落地还是失败兜底，都在这里清掉乐观锚点并按引擎
-                // 当前时间重新锚定，声音与歌词从同一位置出发。
-                let landed = self.engine.currentTime().seconds
-                if landed.isFinite {
-                    self.lyricSeekTarget = nil
-                    self.progress = landed
-                    self.lyricSeekRevision &+= 1
-                    self.persistPosition(landed)
-                }
-                self.updateSystemLyric()
-            }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                // 等条目就绪再 seek：就绪前的 seek 要等范围请求与解码
-                // 就位，回调可能数秒不来。最多等 3 秒，超时也照常 seek
-                //（AVPlayer 会排队执行）。
-                let readyDeadline = Date().addingTimeInterval(3)
-                while item.status == .unknown, Date() < readyDeadline,
-                      generation == self.resolveGeneration,
-                      self.engine.currentItem === item {
-                    try? await Task.sleep(for: .milliseconds(50))
-                }
-                guard generation == self.resolveGeneration,
-                      self.engine.currentItem === item else { return }
-                guard item.status != .failed else {
-                    // 条目已失败：放声走失败换源通路，续播窗口必须退出，
-                    // 否则歌词锚点会一直卡在恢复位置。
-                    beginPlayback()
-                    return
-                }
-                // @MainActor is load-bearing: a local async function
-                // does NOT inherit the enclosing Task's isolation, so
-                // without it this runs on the cooperative pool and
-                // assumeIsolated traps (build #67 launch crash).
-                // Isolated to the main actor, the continuation body
-                // runs synchronously on the main executor before
-                // suspending, which is what makes assumeIsolated
-                // sound here. The seek completion resumes the
-                // continuation (thread-safe); the awaiting task then
-                // continues on the main actor.
-                @MainActor
-                func seekOnce(tolerance: CMTime) async -> Bool {
-                    await withCheckedContinuation { continuation in
-                        MainActor.assumeIsolated {
-                            self.engine.seek(
-                                to: CMTime(seconds: seekPosition, preferredTimescale: 600),
-                                toleranceBefore: tolerance, toleranceAfter: tolerance
-                            ) { finished in
-                                continuation.resume(returning: finished)
-                            }
-                        }
-                    }
-                }
-                let smallTolerance = CMTime(seconds: 0.1, preferredTimescale: 600)
-                var landedOK = await seekOnce(tolerance: smallTolerance)
-                guard generation == self.resolveGeneration,
-                      self.engine.currentItem === item else { return }
-                if !landedOK {
-                    // seek 被打断：条目已就绪，零容差重试一次。
-                    landedOK = await seekOnce(tolerance: .zero)
-                    guard generation == self.resolveGeneration,
-                          self.engine.currentItem === item else { return }
-                }
-                beginPlayback()
-                if !landedOK {
-                    // 两次 seek 都没落地：已按引擎实际位置放声并锚定
-                    // 歌词（音画同步），再走普通 seek 通路把位置纠正到
-                    // 恢复点，落地后由 drainSeek 再次以实际位置锚定。
-                    self.seek(to: seekPosition)
-                }
-            }
+        if desiredBackend(for: track) == .engine {
+            // Processing is on: the engine chain decodes this URL at
+            // the tier the source served — no 320k cap. Quality
+            // measurement below still runs against the asset.
+            item = nil
+            let seekPosition = pendingSeek
+            pendingSeek = nil
+            loadEngineChain(track: track, url: url, generation: generation,
+                            startAt: seekPosition ?? 0, autoplay: true,
+                            fadeIn: seekPosition == nil)
+            isPlaying = true
         } else {
-            // Pure online streaming: start as soon as the first data arrives instead of
-            // waiting for AVPlayer to buffer ahead; nothing is written to disk.
-            engine.automaticallyWaitsToMinimizeStalling = false
-            fadeTask?.cancel()
-            if fadeEnabled { engine.volume = 0 }
-            engine.playImmediately(atRate: playbackRate)
-            fadeVolume(to: 1, duration: 0.6)
+            item = startAVPlayerItem(track: track, url: url, asset: asset, generation: generation)
         }
-        isPlaying = true
-        // 条目就绪前排队的 seek 回调（无条目时 seek 记下的）在放声时执行完，
-        // 避免调用方的抑制状态一直挂着。
-        if !queuedSeekCompletions.isEmpty {
-            let completions = queuedSeekCompletions
-            queuedSeekCompletions = []
-            completions.forEach { $0() }
-        }
-        observePlaybackFailure(track: track, item: item, url: url, generation: generation)
+#else
+        item = startAVPlayerItem(track: track, url: url, asset: asset, generation: generation)
+#endif
 
         let providerQualitySnapshot = servedByLXProviderLabel ?? servedByLXQuality
         let resolveMeasuredSnapshot = servedByLXMeasuredTier
@@ -2685,7 +3226,8 @@ final class PlayerService: ObservableObject {
         Task { [weak self, weak item] in
             guard let self else { return }
             let probed = await self.loadAudioTrack(from: asset, timeout: 6)
-            guard generation == self.resolveGeneration, let item, self.engine.currentItem === item else { return }
+            guard generation == self.resolveGeneration,
+                  self.currentTrack?.playbackKey == track.playbackKey else { return }
 #if os(iOS)
             // The label comes from the stream itself: codec, sample rate, channel count and data rate of
             // the track AVFoundation decodes. A tier the source claims is only shown when those facts
@@ -2701,7 +3243,8 @@ final class PlayerService: ObservableObject {
             let providerUnknown = providerQualitySnapshot == nil || AudioQuality.isUnknownResolvedQuality(providerQualitySnapshot ?? "")
             let urlTier = providerUnknown ? Self.tierFromURL(url) : nil
             let shown = measured ?? fileTier ?? urlTier ?? providerQualitySnapshot
-            guard generation == self.resolveGeneration, self.engine.currentItem === item else { return }
+            guard generation == self.resolveGeneration,
+                  self.currentTrack?.playbackKey == track.playbackKey else { return }
             // Which evidence decided the displayed tier, so a wrong
             // label can be traced to probe vs header vs source label.
             let shownBasis: String = {
@@ -2749,9 +3292,9 @@ final class PlayerService: ObservableObject {
                       let gotRank = Self.qualityRank(canonicalShown) else { return false }
                 return gotRank > wantedRank
             }()
-            // Protection cap: the request snapshot is already capped,
-            // so wasDowngraded stays false while the badge (320k)
-            // differs from the selection. Compare against the
+            // Compat-fallback cap: the request snapshot is already
+            // capped, so wasDowngraded stays false while the badge
+            // (320k) differs from the selection. Compare against the
             // selection snapshot to name the cap explicitly.
             let selectionTierSnapshot = self.qualitySelectionTier ?? requestedQuality
             let cappedDowngrade: Bool = {
@@ -2804,20 +3347,22 @@ final class PlayerService: ObservableObject {
             // change: a stale settle must not log or toast for a song
             // that is no longer playing (the badge publish above was
             // already generation-guarded).
-            guard generation == self.resolveGeneration, self.engine.currentItem === item else { return }
+            guard generation == self.resolveGeneration,
+                  self.currentTrack?.playbackKey == track.playbackKey else { return }
             DiagnosticLogStore.shared.append(
                 level: (wasDowngraded || cappedDowngrade) ? .warning : .info,
                 category: "播放音质",
-                message: "\(track.name) → \(usedLabel)\(wasDowngraded ? "（已降级）" : (cappedDowngrade ? "（处理保护封顶）" : ""))",
+                message: "\(track.name) → \(usedLabel)\(wasDowngraded ? "（已降级）" : (cappedDowngrade ? "（兼容模式封顶）" : ""))",
                 detail: [
                     "歌曲：\(track.name) · \(track.artistNames)",
                     "平台：\(track.source ?? "wy")　来源：\(sourceLabelSnapshot ?? "-")" + platformNote,
                     "播放模式：\(SettingsManager.shared.playbackSourceMode.rawValue)",
                     "所选音质：\(selectionTierSnapshot.displayName)（\(selectionTierSnapshot.lxType)）",
-                    "请求档：\(requestedLabel)（\(requestedQuality.lxType)）\(self.qualityCappedForProcessing ? "（处理保护封顶）" : "")",
+                    "请求档：\(requestedLabel)（\(requestedQuality.lxType)）\(self.qualityCappedForProcessing ? "（兼容模式封顶）" : "")",
                     "解析档（音源返回标签）：\(providerQualitySnapshot ?? "无")",
                     "实测档：\(self.servedQualityMeasuredTier ?? "未测出")",
                     "文件实测：\(factsLine)",
+                    "播放链：\(self.activeBackend == .engine ? "engine（AVAudioEngine 解码链）" : (self.qualityCappedForProcessing ? "player（兼容回退）" : "player"))",
                     "文件头实测：\(fileTier ?? "无")",
                     "判定依据：\(shownBasis)",
                     "显示档（实际使用）：\(usedLabel)\(canonicalShown.map { "（\($0)）" } ?? "")",
@@ -2832,35 +3377,28 @@ final class PlayerService: ObservableObject {
             // the selection snapshot. "音质降级时提示" in settings
             // turns both toasts off (the log entry and the menu hint
             // still say it).
+            // The compat-fallback cap already toasted at the moment
+            // the engine chain failed; the menu hint keeps explaining
+            // it here without a second toast.
             let qualityNoticeEnabled = UserDefaults.standard.object(forKey: "moumusic.qualityDowngradeNotice") as? Bool ?? true
             if wasDowngraded, qualityNoticeEnabled {
                 ToastCenter.shared.show("这首歌没有「\(requestedQuality.displayName)」音源（需歌曲本身提供且账号有对应会员），已按 \(usedLabel) 播放")
-            } else if cappedDowngrade, qualityNoticeEnabled, self.pendingQualityCapNotice {
-                // One toast when the cap first bites after a pick or
-                // processing turn-on; afterwards the menu hint
-                // carries the explanation without repeating per song.
-                ToastCenter.shared.show("均衡器 / 声道 / 人声分离处理中，已按 \(usedLabel) 播放以保证处理生效（所选「\(selectionTierSnapshot.displayName)」将在处理关闭后恢复）")
             }
-            self.pendingQualityCapNotice = false
 #endif
-            // The spectrum tap also carries EQ / balance / vocal processing:
-            // attach it only to plain stereo lossy streams. On lossless /
-            // hi-res / multichannel audio a tap can leave playback silent, so
-            // realtime processing downgrades the request to a tappable tier
-            // instead (see `realtimeAudioProcessingActive`).
-            if let probed, await Self.spectrumTapIsSafe(for: probed),
+            // The spectrum tap also carries compat-mode processing:
+            // attach it only to plain stereo lossy streams (on lossless /
+            // hi-res / multichannel audio a tap can leave playback
+            // silent). With processing on, the engine chain is playing
+            // instead and taps its mixer, so there is no item to splice.
+            if let item, let probed, await Self.spectrumTapIsSafe(for: probed),
                let mix = AudioSpectrum.shared.makeAudioMix(for: probed) {
                 item.audioMix = mix
             }
 #if os(iOS)
-            if self.engine.currentItem === item {
-                self.currentItemTapSettled = true
-                // 处理在探针定版前开启时，上面的重启检查会被 settled 挡下；
-                // 定版后补一次：流挂不上 tap 就按 320k 重新解析。同一首歌
-                // 只自动补一次，避免音源不按档位返回时反复重解析。
-                if self.processingRestartTrackKey != track.playbackKey {
-                    self.restartCurrentForAudioProcessing()
-                }
+            // Processing may have flipped while the probe ran; make
+            // sure the playing chain still matches the desired one.
+            if generation == self.resolveGeneration {
+                self.reconcileProcessingBackend()
             }
 #endif
         }
@@ -3315,8 +3853,9 @@ final class PlayerService: ObservableObject {
         return !lossless && facts.channels <= 2 && facts.sampleRate <= 48_000
     }
 
-    /// 无损 / 高解析 / 多声道音质无法稳定挂音频 tap，实时处理（均衡器 /
-    /// 声道平衡 / 人声分离）开启时降到 320k。
+    /// 无损 / 高解析 / 多声道音质无法稳定挂音频 tap。引擎链正常时不
+    /// 需要降档；只有引擎链失败回退兼容模式时，才用它判定是否把
+    /// 请求封顶到可挂 tap 的 320k。
     private static func qualityNeedsTapDowngrade(_ quality: AudioQuality) -> Bool {
         switch quality {
         case .master, .atmos, .dolby, .surround, .hires, .lossless: return true
@@ -3468,7 +4007,7 @@ final class PlayerService: ObservableObject {
             listeningSeconds += max(0, now - anchor)
         }
         listeningAnchor = !scrobbled && isPlaying && !seekInFlight
-            && engine.timeControlStatus == .playing ? now : nil
+            && backendIsRenderingAudio ? now : nil
     }
 
     private func beginListeningStart(track: Track) {
@@ -3539,7 +4078,12 @@ final class PlayerService: ObservableObject {
             guard played >= max(5, threshold) else { return }
         }
         // 实际收听累计仍以当前媒体长度为上限，避免重复定位造成超长上报。
-        let mediaSeconds = engine.currentItem?.duration.seconds ?? 0
+        let mediaSeconds: TimeInterval = {
+            #if os(iOS)
+            if activeBackend == .engine { return enginePlayer?.duration ?? 0 }
+            #endif
+            return engine.currentItem?.duration.seconds ?? 0
+        }()
         let cap = mediaSeconds.isFinite && mediaSeconds > 1 ? mediaSeconds : duration
         let reported: Int
         if cap > 0 {

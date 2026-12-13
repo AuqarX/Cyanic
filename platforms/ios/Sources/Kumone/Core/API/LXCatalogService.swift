@@ -61,14 +61,21 @@ enum LXCatalogError: LocalizedError {
     case invalidResponse
     case unsupported
     case unavailable
+    /// Every platform failed and at least one of them (NetEase) was
+    /// rate-limited. Kept distinct from `unavailable` so the search
+    /// UI's 405 backoff engages for aggregate searches too.
+    case rateLimited
 
     var errorDescription: String? {
         switch self {
         case .invalidResponse: return "平台返回了无法识别的结果"
         case .unsupported: return "当前平台暂不支持此功能"
         case .unavailable: return "搜索服务暂时不可用"
+        case .rateLimited: return "操作频繁，请稍候再试 (接口错误 405)"
         }
     }
+
+    var isRateLimited: Bool { self == .rateLimited }
 }
 
 enum LXCatalogService {
@@ -89,33 +96,51 @@ enum LXCatalogService {
         guard !keyword.isEmpty else { return [] }
 
         if platform == .aggregate {
-            let results = await withTaskGroup(of: [Track]?.self, returning: ([[Track]], Int).self) { group in
+            let aggregateStartedAt = ContinuousClock.now
+            let results = await withTaskGroup(of: AggregateSearchOutcome.self,
+                                              returning: (tracks: [[Track]], failures: Int, rateLimited: Bool).self) { group in
                 for item in LXCatalogPlatform.catalogueCases where item != .aggregate {
                     group.addTask {
-                        try? await search(keyword, platform: item, page: page, limit: limit)
+                        do {
+                            return .success(try await search(keyword, platform: item, page: page, limit: limit))
+                        } catch {
+                            return .failure(rateLimited: NeteaseAPI.isRateLimited(error))
+                        }
                     }
                 }
                 var all: [[Track]] = []
                 var failures = 0
-                for await result in group {
-                    if let result {
-                        all.append(result)
-                    } else {
+                var rateLimited = false
+                for await outcome in group {
+                    switch outcome {
+                    case .success(let tracks):
+                        all.append(tracks)
+                    case .failure(let limited):
                         failures += 1
+                        rateLimited = rateLimited || limited
                     }
                 }
-                return (all, failures)
+                return (all, failures, rateLimited)
             }
             var seen = Set<String>()
-            let merged = results.0.flatMap { $0 }.filter {
+            let merged = results.tracks.flatMap { $0 }.filter {
                 let key = "\($0.name.lowercased())|\($0.artistNames.lowercased())"
                 return seen.insert(key).inserted
             }
+            SearchRequestLog.log(
+                platform: "aggregate", keyword: keyword, type: "songs",
+                elapsedMS: SearchRequestLog.milliseconds(aggregateStartedAt.duration(to: ContinuousClock.now)),
+                outcome: merged.isEmpty && results.failures > 0
+                    ? (results.rateLimited ? "405" : "unavailable") : "200",
+                cacheState: "miss", gateWaitMS: 0, attempt: 0)
             // An empty aggregate result is only a real "no matches" result
             // when every adapter completed successfully. Do not turn a
             // transient NetEase/network failure into a misleading empty page.
-            if merged.isEmpty, results.1 > 0 {
-                throw LXCatalogError.unavailable
+            // A NetEase 405 among the failures stays recognizable so the
+            // search UI backs off instead of treating it as a plain outage;
+            // partial results from other platforms still return normally.
+            if merged.isEmpty, results.failures > 0 {
+                throw results.rateLimited ? LXCatalogError.rateLimited : LXCatalogError.unavailable
             }
             return merged
         }
@@ -128,17 +153,27 @@ enum LXCatalogService {
         // NetEase rate-limits search aggressively (405): a blind second
         // attempt doubles every empty result and re-fires into the limit
         // window. NeteaseAPI.search is single-shot like MeloX, with its
-        // own 405 cooldown gate; recovery is the search UI's single
-        // delayed retry, not this wrapper.
-        let attempts = platform == .tx || platform == .kg ? 3 : (platform == .wy ? 1 : 2)
+        // own 405 cooldown gate; recovery is the search UI's delayed
+        // backoff retry, not this wrapper. QQ and KuGou already retry
+        // inside their adapters (QQ's 3-send loop, KuGou's 4 request
+        // variants), so this outer loop runs once for them too —
+        // stacking both layers multiplied one search into 9–12 sends.
+        // Qishui has no inner retry and keeps its second attempt.
+        let attempts = platform == .sd ? 2 : 1
         var lastError: Error?
 
         for attempt in 0..<attempts {
+            let attemptStartedAt = ContinuousClock.now
             do {
                 let result = try await searchOnce(keyword, platform: platform,
                                                   page: page, limit: requestLimit)
+                logSearchAttempt(platform: platform, keyword: keyword, type: "songs",
+                                 startedAt: attemptStartedAt, outcome: "200", attempt: attempt)
                 if !result.isEmpty || attempt == attempts - 1 { return result }
             } catch {
+                logSearchAttempt(platform: platform, keyword: keyword, type: "songs",
+                                 startedAt: attemptStartedAt,
+                                 outcome: SearchRequestLog.outcomeCode(for: error), attempt: attempt)
                 lastError = error
             }
 
@@ -149,6 +184,27 @@ enum LXCatalogService {
 
         if let lastError { throw lastError }
         return []
+    }
+
+    /// Per-platform outcome of one aggregate search leg. Carries only
+    /// whether the failure was a rate limit, which is all the
+    /// aggregate throw decision needs (and keeps the task-group
+    /// element `Sendable`).
+    private enum AggregateSearchOutcome: Sendable {
+        case success([Track])
+        case failure(rateLimited: Bool)
+    }
+
+    /// NetEase legs already log inside `NeteaseAPI.search` (with gate
+    /// wait and coalesce state); the other platforms log here.
+    private static func logSearchAttempt(platform: LXCatalogPlatform, keyword: String,
+                                         type: String, startedAt: ContinuousClock.Instant,
+                                         outcome: String, attempt: Int) {
+        guard platform != .wy else { return }
+        SearchRequestLog.log(
+            platform: platform.rawValue, keyword: keyword, type: type,
+            elapsedMS: SearchRequestLog.milliseconds(startedAt.duration(to: ContinuousClock.now)),
+            outcome: outcome, cacheState: "miss", gateWaitMS: 0, attempt: attempt)
     }
 
     private static func searchOnce(_ keyword: String, platform: LXCatalogPlatform,
@@ -1289,31 +1345,76 @@ enum LXCatalogService {
     static func searchSonglists(_ keyword: String, platform: LXCatalogPlatform,
                                 page: Int = 1, limit: Int = 30) async throws -> [LXPlaylistSummary] {
         if platform == .aggregate {
-            let results = await withTaskGroup(of: [LXPlaylistSummary].self,
-                                              returning: [[LXPlaylistSummary]].self) { group in
+            let aggregateStartedAt = ContinuousClock.now
+            let results = await withTaskGroup(of: AggregateSonglistOutcome.self,
+                                              returning: (lists: [[LXPlaylistSummary]], failures: Int, rateLimited: Bool).self) { group in
                 for item in LXCatalogPlatform.catalogueCases where item != .aggregate {
                     group.addTask {
-                        (try? await searchSonglists(keyword, platform: item, page: page, limit: limit)) ?? []
+                        do {
+                            return .success(try await searchSonglists(keyword, platform: item, page: page, limit: limit))
+                        } catch {
+                            return .failure(rateLimited: NeteaseAPI.isRateLimited(error))
+                        }
                     }
                 }
                 var all: [[LXPlaylistSummary]] = []
-                for await result in group { all.append(result) }
-                return all
+                var failures = 0
+                var rateLimited = false
+                for await outcome in group {
+                    switch outcome {
+                    case .success(let lists):
+                        all.append(lists)
+                    case .failure(let limited):
+                        failures += 1
+                        rateLimited = rateLimited || limited
+                    }
+                }
+                return (all, failures, rateLimited)
             }
             var seen = Set<String>()
-            return results.flatMap { $0 }.filter {
+            let merged = results.lists.flatMap { $0 }.filter {
                 let author = $0.author?.lowercased() ?? ""
                 return seen.insert("\($0.name.lowercased())|\(author)").inserted
             }
+            SearchRequestLog.log(
+                platform: "aggregate", keyword: keyword, type: "playlists",
+                elapsedMS: SearchRequestLog.milliseconds(aggregateStartedAt.duration(to: ContinuousClock.now)),
+                outcome: merged.isEmpty && results.failures > 0
+                    ? (results.rateLimited ? "405" : "unavailable") : "200",
+                cacheState: "miss", gateWaitMS: 0, attempt: 0)
+            // Same rule as aggregate song search: an all-failed empty
+            // result is an error, and a NetEase 405 among the failures
+            // stays recognizable for the UI's backoff.
+            if merged.isEmpty, results.failures > 0 {
+                throw results.rateLimited ? LXCatalogError.rateLimited : LXCatalogError.unavailable
+            }
+            return merged
         }
 
-        switch platform {
-        case .kg: return try await searchKugouSonglists(keyword, page: page, limit: limit)
-        case .tx: return try await searchQQSonglists(keyword, page: page, limit: limit)
-        case .wy: return try await searchNeteaseSonglists(keyword, page: page, limit: limit)
-        case .sd: return try await searchQishuiSonglists(keyword, page: page, limit: limit)
-        case .aggregate: throw LXCatalogError.unsupported
+        let startedAt = ContinuousClock.now
+        do {
+            let result: [LXPlaylistSummary]
+            switch platform {
+            case .kg: result = try await searchKugouSonglists(keyword, page: page, limit: limit)
+            case .tx: result = try await searchQQSonglists(keyword, page: page, limit: limit)
+            case .wy: result = try await searchNeteaseSonglists(keyword, page: page, limit: limit)
+            case .sd: result = try await searchQishuiSonglists(keyword, page: page, limit: limit)
+            case .aggregate: throw LXCatalogError.unsupported
+            }
+            logSearchAttempt(platform: platform, keyword: keyword, type: "playlists",
+                             startedAt: startedAt, outcome: "200", attempt: 0)
+            return result
+        } catch {
+            logSearchAttempt(platform: platform, keyword: keyword, type: "playlists",
+                             startedAt: startedAt,
+                             outcome: SearchRequestLog.outcomeCode(for: error), attempt: 0)
+            throw error
         }
+    }
+
+    private enum AggregateSonglistOutcome: Sendable {
+        case success([LXPlaylistSummary])
+        case failure(rateLimited: Bool)
     }
 
     private static func searchQishuiSonglists(_ keyword: String, page: Int, limit: Int) async throws -> [LXPlaylistSummary] {

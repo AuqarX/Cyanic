@@ -780,7 +780,8 @@ struct HomeView: View {
                         Section("首页推荐平台") {
                             ForEach(homePlatforms) { platform in
                                 // 菜单行：图标在前、文字在后（Label 形态），
-                                // 不加对勾；选中态以文字加粗 + 图标强调色区分。
+                                // 不加对勾；选中态仅以文字加粗区分，图标恒
+                                // .primary（浅黑深白），不用强调色。
                                 let selected = isHomePlatform(platform)
                                 Button {
                                     selectHomePlatform(platform)
@@ -790,7 +791,7 @@ struct HomeView: View {
                                             .font(.body.weight(selected ? .bold : .regular))
                                     } icon: {
                                         PlatformGlyph(platform: platform, size: 20)
-                                            .foregroundStyle(selected ? Theme.accent : .primary)
+                                            .foregroundStyle(.primary)
                                     }
                                 }
                             }

@@ -84,6 +84,19 @@ final class AudioSpectrum {
         store = SpectrumStore()
     }
 
+    /// Engine-chain twin of `makeAudioMix`: hands the AVAudioEngine mixer
+    /// tap a feed closure bound to a fresh store and marks the track
+    /// tapped. The closure captures the store directly (the tap runs on
+    /// the render thread), exactly like the MTAudioProcessingTap's
+    /// retained `clientInfo`; a later `beginPreparing` swaps in a new
+    /// store and the old feed writes to one nobody reads.
+    func makeEngineTapFeed() -> @Sendable (AVAudioPCMBuffer) -> Void {
+        let fresh = SpectrumStore()
+        store = fresh
+        tapState = .tapped
+        return { buffer in fresh.processEngineBuffer(buffer) }
+    }
+
     /// Call once it's settled that this source can't be tapped.
     func markUntappable() {
         tapState = .untappable
@@ -339,6 +352,62 @@ private final class SpectrumStore: @unchecked Sendable {
     /// A band whose upper edge sits below this reads as silence.
     private static let silenceDB: Float = -70
 
+
+    /// Engine-chain analysis entry: the mixer tap delivers non-interleaved
+    /// float buffers at the graph's sample rate. Mixes the first two
+    /// channels to mono and runs the same FFT/envelope analysis as the
+    /// MTAudioProcessingTap path. Runs on the render thread; like
+    /// `process`, it touches only preallocated buffers.
+    func processEngineBuffer(_ buffer: AVAudioPCMBuffer) {
+        guard buffer.frameLength > 0,
+              let channels = buffer.floatChannelData else { return }
+        let rate = buffer.format.sampleRate
+        if rate > 0, rate != sampleRate {
+            adoptEngineFormat(sampleRate: rate)
+        }
+        let available = Int(buffer.frameLength)
+        let channelCount = Int(buffer.format.channelCount)
+        let n = Self.fftSize
+        var offset = 0
+        while offset + n <= available {
+            if buffer.format.isInterleaved, channelCount >= 2 {
+                // Interleaved float has a single channel pointer; mix
+                // the first two channels out of the stride.
+                let base = channels[0].advanced(by: offset * channelCount)
+                vDSP_vadd(base, vDSP_Stride(channelCount),
+                          base.advanced(by: 1), vDSP_Stride(channelCount),
+                          ring, 1, vDSP_Length(n))
+                var half: Float = 0.5
+                vDSP_vsmul(ring, 1, &half, ring, 1, vDSP_Length(n))
+            } else if channelCount >= 2 {
+                vDSP_vadd(channels[0].advanced(by: offset), 1,
+                          channels[1].advanced(by: offset), 1,
+                          ring, 1, vDSP_Length(n))
+                var half: Float = 0.5
+                vDSP_vsmul(ring, 1, &half, ring, 1, vDSP_Length(n))
+            } else {
+                memcpy(ring, channels[0].advanced(by: offset),
+                       n * MemoryLayout<Float>.size)
+            }
+            analyze(blockFrames: n)
+            offset += n
+        }
+    }
+
+    /// Re-resolves band bins for the engine graph's sample rate (the tap
+    /// path's `adopt(format:)` twin, without the ASBD channel bookkeeping
+    /// the engine path does not need).
+    private func adoptEngineFormat(sampleRate newRate: Double) {
+        sampleRate = newRate
+        let binWidth = Float(sampleRate) / Float(Self.fftSize)
+        for i in 0..<AudioSpectrum.bandCount {
+            let band = Self.bandEdges[i]
+            binLo[i] = Int32(max(1, Int(band.low / binWidth)))
+            binHi[i] = Int32(min(Self.binCount - 1, Int(band.high / binWidth)))
+            windowHiDB[i] = band.ceilingDB
+            windowLoDB[i] = band.floorDB
+        }
+    }
 
     fileprivate func process(_ bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
         guard frames > 0 else { return }

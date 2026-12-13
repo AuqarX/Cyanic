@@ -114,7 +114,7 @@ struct LocalPlaylistsView: View {
                                         .font(.body.weight(selected ? .bold : .regular))
                                 } icon: {
                                     PlatformGlyph(platform: platform, size: 20)
-                                        .foregroundStyle(selected ? Theme.accent : .primary)
+                                        .foregroundStyle(.primary)
                                 }
                             }
                         }

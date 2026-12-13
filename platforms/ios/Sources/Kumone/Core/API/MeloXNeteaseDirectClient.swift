@@ -31,6 +31,112 @@ enum NeteaseAPIError: LocalizedError {
     }
 }
 
+/// Shared 405 cooldown for the whole NetEase transport. Any endpoint
+/// whose response carries HTTP 405 or business code 405 arms the gate
+/// (see `MeloXNeteaseDirectClient.decode`); search waits it out before
+/// sending. Each consecutive arm doubles the window (4s → 8s → 16s
+/// cap) with up to 25% random jitter, and a successful response resets
+/// the doubling counter. Waiters loop: a gate re-armed while they slept
+/// is re-checked instead of releasing everyone into the new window,
+/// and each waiter's sleep carries its own stagger so the herd does
+/// not wake in lockstep (the request semaphore caps the burst anyway).
+actor NeteaseRateLimitGate {
+    static let shared = NeteaseRateLimitGate()
+
+    private var limitedUntil: ContinuousClock.Instant?
+    private var consecutiveArms = 0
+
+    private init() {}
+
+    func noteRateLimited() {
+        consecutiveArms += 1
+        let exponent = min(consecutiveArms - 1, 2)
+        let baseMS = 4_000 * (1 << exponent)
+        let jitterMS = Int(Double(baseMS) * Double.random(in: 0...0.25))
+        let until = ContinuousClock.now + .milliseconds(baseMS + jitterMS)
+        if let current = limitedUntil, current > until {
+            // An earlier arm already covers a longer window; keep it.
+            return
+        }
+        limitedUntil = until
+    }
+
+    /// A clean response ends the doubling streak. The current window
+    /// still runs to its end: the success may be a request that was
+    /// already in flight when the 405 landed.
+    func noteSuccess() {
+        consecutiveArms = 0
+    }
+
+    /// Waits out the armed window, re-checking after every sleep in
+    /// case a fresh 405 extended it. Returns how long the caller
+    /// actually waited (zero when the gate was open) for diagnostics.
+    /// Throws `CancellationError` if the waiting task is cancelled.
+    func waitIfNeeded() async throws -> Duration {
+        var waited = Duration.zero
+        while let until = limitedUntil {
+            let remaining = ContinuousClock.now.duration(to: until)
+            guard remaining > .zero else { break }
+            let staggerMS = Int.random(in: 0...600)
+            let sleepFor = remaining + .milliseconds(staggerMS)
+            let sleepStart = ContinuousClock.now
+            try await Task.sleep(for: sleepFor)
+            waited += sleepStart.duration(to: ContinuousClock.now)
+        }
+        return waited
+    }
+}
+
+/// FIFO counting semaphore capping concurrent NetEase requests
+/// (eapi + weapi + plain sends share one budget of 3). A waiter
+/// cancelled while queued removes itself without consuming a slot; a
+/// waiter granted a slot in the same instant it was cancelled hands
+/// the slot straight back, so slots never leak.
+private actor NeteaseRequestSemaphore {
+    private var available: Int
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+    init(limit: Int) {
+        available = limit
+    }
+
+    func acquire() async throws {
+        try Task.checkCancellation()
+        if available > 0, waiters.isEmpty {
+            available -= 1
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                waiters.append((id: id, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
+        }
+        // Granted. If cancellation landed between the grant and here,
+        // pass the slot on instead of doing doomed work with it.
+        if Task.isCancelled {
+            release()
+            throw CancellationError()
+        }
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            available += 1
+        } else {
+            // Slot transfers directly to the longest-waiting caller.
+            waiters.removeFirst().continuation.resume()
+        }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        waiters.remove(at: index).continuation.resume(throwing: CancellationError())
+    }
+}
+
 /// NetEase Cloud Music direct client, ported from MeloX's
 /// `NeteaseDirectClient`: eapi/weapi encryption, the processed browser
 /// cookie header, the iOS eapi header profiles, empty-body retries and the
@@ -46,6 +152,11 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
     static let shared = MeloXNeteaseDirectClient()
 
     private static let log = Logger(subsystem: "im.missuo.kumone", category: "api")
+
+    /// One in-flight budget for every NetEase request this client
+    /// sends, so search bursts and background matching cannot stack
+    /// unbounded concurrency onto the rate limiter.
+    private static let requestSemaphore = NeteaseRequestSemaphore(limit: 3)
 
     private let session: URLSession
     private let syntheticDeviceID: String
@@ -249,11 +360,19 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(referer, forHTTPHeaderField: "Referer")
 
-        let (data, response) = try await session.data(for: request)
-        if let http = response as? HTTPURLResponse, let requestURL = request.url {
-            absorbSetCookies(from: http, url: requestURL)
+        try await Self.requestSemaphore.acquire()
+        do {
+            let (data, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse, let requestURL = request.url {
+                absorbSetCookies(from: http, url: requestURL)
+            }
+            let decoded: Response = try await decode(data: data, response: response)
+            await Self.requestSemaphore.release()
+            return decoded
+        } catch {
+            await Self.requestSemaphore.release()
+            throw error
         }
-        return try decode(data: data, response: response)
     }
 
     /// Lock-screen dynamic cover (`/api/songplay/dynamic-cover`): a plain
@@ -303,11 +422,19 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         )
         request.httpBody = Self.formEncodedData(form)
 
-        let (data, response) = try await session.data(for: request)
-        if let http = response as? HTTPURLResponse {
-            absorbSetCookies(from: http, url: url)
+        try await Self.requestSemaphore.acquire()
+        do {
+            let (data, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse {
+                absorbSetCookies(from: http, url: url)
+            }
+            let decoded: Response = try await decode(data: data, response: response)
+            await Self.requestSemaphore.release()
+            return decoded
+        } catch {
+            await Self.requestSemaphore.release()
+            throw error
         }
-        return try decode(data: data, response: response)
     }
 
     // URL query encoding leaves '+' literal, but form decoders read it as a space.
@@ -321,12 +448,15 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
     private func decode<Response: Decodable>(
         data: Data,
         response: URLResponse
-    ) throws -> Response {
+    ) async throws -> Response {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw NeteaseAPIError.http(-1)
         }
         guard (200..<300).contains(httpResponse.statusCode) else {
             Self.log.error("HTTP \(httpResponse.statusCode) for \(httpResponse.url?.path ?? "?")")
+            if httpResponse.statusCode == 405 {
+                await NeteaseRateLimitGate.shared.noteRateLimited()
+            }
             throw NeteaseAPIError.http(httpResponse.statusCode)
         }
         // A whitespace-only body is the same empty-body failure as a
@@ -337,8 +467,30 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         guard !trimmedBody.isEmpty else {
             throw NeteaseAPIError.emptyResponse(httpResponse.statusCode)
         }
+        // Peek at the business code before typed decoding: most MeloX
+        // models decode a 405 payload successfully and let the caller
+        // throw, so the rate-limit gate must arm here at the transport
+        // layer for every endpoint, not just search. A clean code (or
+        // none) resets the gate's doubling streak. Error envelopes are
+        // tiny, so large payloads skip the extra parse and count as
+        // successes once they decode.
+        var payload: [String: Any]?
+        var peekedCode: Int?
+        if data.count <= 65_536 {
+            payload = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+            peekedCode = Self.businessCode(from: payload?["code"])
+            if peekedCode == 405 {
+                await NeteaseRateLimitGate.shared.noteRateLimited()
+            } else if peekedCode == nil || (200..<300).contains(peekedCode ?? 0) {
+                await NeteaseRateLimitGate.shared.noteSuccess()
+            }
+        }
         do {
-            return try JSONDecoder().decode(Response.self, from: data)
+            let decoded = try JSONDecoder().decode(Response.self, from: data)
+            if data.count > 65_536 {
+                await NeteaseRateLimitGate.shared.noteSuccess()
+            }
+            return decoded
         } catch {
             Self.log.error("Decoding \(String(describing: Response.self)) failed: \(error)")
             // `{}` / `null` bodies carry no payload at all: treat them as
@@ -347,8 +499,14 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
             if trimmedBody == "{}" || trimmedBody == "null" {
                 throw NeteaseAPIError.emptyResponse(httpResponse.statusCode)
             }
-            let payload = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
-            let code = Self.businessCode(from: payload?["code"])
+            if payload == nil {
+                payload = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                peekedCode = Self.businessCode(from: payload?["code"])
+                if peekedCode == 405 {
+                    await NeteaseRateLimitGate.shared.noteRateLimited()
+                }
+            }
+            let code = peekedCode
             let message = payload?["message"] as? String
                 ?? payload?["msg"] as? String
             if let code, !(200..<300).contains(code) {
