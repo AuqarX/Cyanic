@@ -571,8 +571,15 @@ struct SettingsView: View {
                                 let previous = (equalizer.balance * 2).rounded()
                                 let next = (newValue * 2).rounded()
                                 if previous != next { Haptics.tick() }
+                                let wasCentered = abs(equalizer.balance) < 0.02
                                 #endif
                                 equalizer.setBalance(newValue)
+                                #if os(iOS)
+                                // 声道刚离开居中时，当前流若挂不上处理 tap，按 320k 重新解析让平衡立即生效。
+                                if wasCentered, abs(newValue) >= 0.02 {
+                                    PlayerService.shared.restartCurrentForAudioProcessing()
+                                }
+                                #endif
                             }
                         ),
                         in: -1...1
@@ -593,6 +600,9 @@ struct SettingsView: View {
                 Text(equalizer.balance > 0.02 ? "偏右" : (equalizer.balance < -0.02 ? "偏左" : "居中"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Text("调整声道平衡时为保证实时处理，最高按 320k 播放。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
             .frame(minHeight: 44)
             .accessibilityElement(children: .combine)

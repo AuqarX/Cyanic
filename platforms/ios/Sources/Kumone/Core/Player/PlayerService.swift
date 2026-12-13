@@ -433,10 +433,36 @@ final class PlayerService: ObservableObject {
     }
 
 #if os(iOS)
-    /// 人声分离刚开启时，当前这首歌可能是无损流（没有挂音频 tap）。
-    /// 按当前位置重新解析一次，改用可处理的 320k 流让分离立即生效。
+    /// Whether the current item's spectrum-tap probe has finished. Until it
+    /// settles, `audioMix == nil` only means "not probed yet", not "this
+    /// stream can't carry the tap".
+    private var currentItemTapSettled = false
+
+    /// Track key of the last processing restart. A source that ignores the
+    /// downgraded tier and still serves an untappable stream must not send
+    /// the probe-settle hook into a re-resolve loop for the same track.
+    private var processingRestartTrackKey: String?
+
+    /// 均衡器 / 左右声道 / 人声分离都在共享的频谱 tap 里处理 PCM，而 tap
+    /// 只挂得上普通立体声有损流（无损 / 多声道挂 tap 可能直接无声）。
+    /// 任一实时处理开启时，取流都按可处理的 320k 请求，保证处理真实生效。
+    private var realtimeAudioProcessingActive: Bool {
+        let equalizer = MoumusicEqualizer.shared
+        return SettingsManager.shared.vocalSeparationEnabled
+            || equalizer.isEnabled
+            || abs(equalizer.balance) > 0.001
+            || equalizer.vocalSteps != 0
+    }
+
+    /// 实时处理刚开启时，当前这首歌可能是无损流（没有挂音频 tap，处理
+    /// 不会生效）。按当前位置重新解析一次，改用可处理的 320k 流让处理
+    /// 立即生效。探针未定版时先不重启，探针定版后会再调一次本方法。
     func restartCurrentForAudioProcessing() {
-        guard let track = currentTrack, !AudioSpectrum.shared.isLive else { return }
+        guard let track = currentTrack,
+              realtimeAudioProcessingActive,
+              currentItemTapSettled,
+              engine.currentItem?.audioMix == nil else { return }
+        processingRestartTrackKey = track.playbackKey
         startPlaying(track, indexUnchanged: true, resumeAt: progress,
                      preserveTrackQualityOverride: true)
     }
@@ -1798,9 +1824,10 @@ final class PlayerService: ObservableObject {
         let requestedQuality: AudioQuality = {
             let selected = currentQuality
 #if os(iOS)
-            // 实时人声分离依赖可处理的 PCM 流。无损 / 杜比等流挂音频 tap 可能直接无声，
-            // 开启分离时按 320k 播放，保证分离始终生效。
-            if SettingsManager.shared.vocalSeparationEnabled,
+            // 实时音频处理（均衡器 / 声道平衡 / 人声分离）依赖可处理的 PCM 流。
+            // 无损 / 杜比等流挂音频 tap 可能直接无声，任一处理开启时按 320k
+            // 播放，保证处理始终生效。
+            if realtimeAudioProcessingActive,
                Self.qualityNeedsTapDowngrade(selected) {
                 return .exhigh
             }
@@ -2265,6 +2292,9 @@ final class PlayerService: ObservableObject {
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 0
         AudioSpectrum.shared.markUntappable()
+#if os(iOS)
+        currentItemTapSettled = false
+#endif
 
         if let old = endObserver {
             NotificationCenter.default.removeObserver(old)
@@ -2460,12 +2490,26 @@ final class PlayerService: ObservableObject {
             }
             NowPlayingManager.shared.updateResolvedQuality(self.servedQuality, for: track)
 #endif
-            // The spectrum tap is decoration: attach it only to plain stereo lossy streams. On lossless /
-            // hi-res / multichannel audio a tap can leave playback silent.
+            // The spectrum tap also carries EQ / balance / vocal processing:
+            // attach it only to plain stereo lossy streams. On lossless /
+            // hi-res / multichannel audio a tap can leave playback silent, so
+            // realtime processing downgrades the request to a tappable tier
+            // instead (see `realtimeAudioProcessingActive`).
             if let probed, await Self.spectrumTapIsSafe(for: probed),
                let mix = AudioSpectrum.shared.makeAudioMix(for: probed) {
                 item.audioMix = mix
             }
+#if os(iOS)
+            if self.engine.currentItem === item {
+                self.currentItemTapSettled = true
+                // 处理在探针定版前开启时，上面的重启检查会被 settled 挡下；
+                // 定版后补一次：流挂不上 tap 就按 320k 重新解析。同一首歌
+                // 只自动补一次，避免音源不按档位返回时反复重解析。
+                if self.processingRestartTrackKey != track.playbackKey {
+                    self.restartCurrentForAudioProcessing()
+                }
+            }
+#endif
         }
 
         beginListeningStart(track: track)
@@ -2868,7 +2912,8 @@ final class PlayerService: ObservableObject {
         return !lossless && facts.channels <= 2 && facts.sampleRate <= 48_000
     }
 
-    /// 无损 / 高解析 / 多声道音质无法稳定挂音频 tap，人声分离时降到 320k。
+    /// 无损 / 高解析 / 多声道音质无法稳定挂音频 tap，实时处理（均衡器 /
+    /// 声道平衡 / 人声分离）开启时降到 320k。
     private static func qualityNeedsTapDowngrade(_ quality: AudioQuality) -> Bool {
         switch quality {
         case .master, .atmos, .dolby, .surround, .hires, .lossless: return true

@@ -98,12 +98,22 @@ struct EqualizerView: View {
                 Spacer()
                 Toggle("", isOn: Binding(
                     get: { equalizer.isEnabled },
-                    set: { equalizer.setEnabled($0) }
+                    set: { enabled in
+                        equalizer.setEnabled(enabled)
+                        #if os(iOS)
+                        // 当前流若挂不上处理 tap（无损等），按 320k 重新解析让均衡器立即生效。
+                        if enabled { PlayerService.shared.restartCurrentForAudioProcessing() }
+                        #endif
+                    }
                 ))
                 .labelsHidden()
                 .tint(Theme.accent)
             }
             .frame(minHeight: 44)
+            Text("为保证实时处理，开启均衡器或调整左右声道时最高按 320k 播放。")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             Divider().padding(.vertical, 10)
 
