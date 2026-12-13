@@ -21,6 +21,19 @@ final class NowPlayingManager {
 
     private var favoritesObservation: AnyCancellable?
     private var artworkGeneration = UUID()
+    /// Signature of the artwork delivery currently live in `info`
+    /// (track + cover switches). A same-track metadata rewrite
+    /// whose signature still matches keeps the delivered cover
+    /// instead of tearing it down and re-resolving.
+    private var deliveredArtworkSignature: String?
+    /// Last published animated-key presence, so the key-state log
+    /// fires on changes only, not on every progress publish.
+    private var lastPublishedKeySignature = ""
+
+    private func artworkSignature(for track: Track) -> String {
+        let settings = SettingsManager.shared
+        return "\(track.playbackKey)|dyn:\(settings.lockScreenAnimatedArtworkAutoPlay)|lo:\(settings.lockScreenAnimatedArtworkLowResolution)|imm:\(settings.lockScreenImmersiveArtwork)"
+    }
 
     private init() {
         favoritesObservation = FavoritesStore.shared.$tracks.sink { [weak self] tracks in
@@ -103,6 +116,26 @@ final class NowPlayingManager {
         baseTitle = track.name
         baseArtist = track.artistNames
         currentLyric = ""
+        // A same-track rewrite (duration correction, quality-switch
+        // replay, cold-start restore) must not tear down the cover
+        // already delivered for this track: carry the static and
+        // animated artwork keys over into the rebuilt dictionary,
+        // and skip re-resolution entirely when the delivery
+        // signature still matches. Rebuilding without them used to
+        // strip the dynamic cover and gamble on a re-resolve.
+        var preservedArtwork: [String: Any] = [:]
+        if sameTrack {
+            if let artwork = info[MPMediaItemPropertyArtwork] {
+                preservedArtwork[MPMediaItemPropertyArtwork] = artwork
+            }
+            if #available(iOS 26.0, *) {
+                for key in MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys {
+                    if let artwork = info[key] { preservedArtwork[key] = artwork }
+                }
+            }
+        } else {
+            deliveredArtworkSignature = nil
+        }
         info = [
             MPMediaItemPropertyTitle: track.name,
             MPMediaItemPropertyArtist: track.artistNames,
@@ -114,6 +147,7 @@ final class NowPlayingManager {
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
+        for (key, value) in preservedArtwork { info[key] = value }
         applyTitleArtist()
         publishNowPlayingInfo(elapsedOverride: sameTrack ? nil : 0)
         // Restoring metadata must not pretend that a terminated/paused app is
@@ -122,7 +156,16 @@ final class NowPlayingManager {
         MPNowPlayingInfoCenter.default().playbackState = player?.isPlaying == true ? .playing : .paused
         refreshLikeState()
 
-        refreshArtworkMode()
+        // Same track, same cover switches, animated keys still
+        // live: the delivered cover is already correct — keep it
+        // and do not re-resolve. Anything else re-runs the normal
+        // artwork pipeline.
+        let coverAlreadyDelivered = sameTrack
+            && deliveredArtworkSignature == artworkSignature(for: track)
+            && info[MPMediaItemPropertyArtwork] != nil
+        if !coverAlreadyDelivered {
+            refreshArtworkMode()
+        }
         if let player {
             // Duration corrections keep the real position in the
             // widget snapshot too, not just the system anchor.
@@ -168,15 +211,17 @@ final class NowPlayingManager {
         artworkTask?.cancel()
         artworkGeneration = UUID()
         let generation = artworkGeneration
+        deliveredArtworkSignature = nil
         let shown = wantsImmersiveStaticArtwork ? image : Self.downscaled(image, side: 256)
         info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: shown.size) { _ in shown }
-        // Clear the animated keys synchronously whenever the animated
-        // switch is off, so the write below never republishes a stale
-        // loop while the async re-apply is still in flight. The
-        // animated switch alone gates the animated artwork; the
-        // immersive (static) switch no longer blocks it.
-        if #available(iOS 26.0, *),
-           !SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay {
+        // Clear the animated keys synchronously on every flip, in
+        // both directions: off→on must not keep republishing the
+        // frozen static-immersive frame as if it were the dynamic
+        // cover, and on→off must not keep a stale loop alive while
+        // the async re-apply is in flight. The full-size static
+        // face above is already published, so clearing never
+        // leaves the lock screen blank.
+        if #available(iOS 26.0, *) {
             for key in MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys { info[key] = nil }
         }
         publishNowPlayingInfo()
@@ -242,62 +287,148 @@ final class NowPlayingManager {
     }
 
     /// iOS 26 immersive lock-screen cover (looping video behind the controls).
+    ///
+    /// The animated keys are swapped atomically at publish time,
+    /// never cleared up front: clearing first would let any lyric
+    /// or progress publish during the resolve window strip the
+    /// cover already on the lock screen. A failed or partial
+    /// delivery retries once inside the same generation, and a
+    /// final failure falls back to the static immersive cover
+    /// (when that switch is on) instead of leaving the lock
+    /// screen with no immersive presentation at all.
     private func applyAnimatedArtwork(image: UIImage, track: Track, generation: UUID) async {
         guard #available(iOS 26.0, *), !Task.isCancelled,
               artworkGeneration == generation else { return }
         let started = Date()
         let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
-        for key in keys { info[key] = nil }
         let settings = SettingsManager.shared
         // 动态封面只由动态开关控制：单独开启即可生成与挂载，
         // 不再要求沉浸式（静态）开关同时开启。
         guard settings.lockScreenAnimatedArtworkAutoPlay else {
-            // 动态关：沉浸（静态）开关单独决定静态沉浸封面，
-            // 与动态封面管线完全独立（见 StaticImmersiveArtwork）。
+            // 动态关：清掉动态键，沉浸（静态）开关单独决定静态
+            // 沉浸封面，与动态封面管线完全独立（见
+            // StaticImmersiveArtwork）。
+            for key in keys { info[key] = nil }
             await applyStaticImmersiveArtwork(image: image, track: track,
                                               generation: generation, keys: keys)
             return
         }
         // One resolver for the whole dynamic cover: real provider
-        // covers first (NetEase, then QQ), synthetic loop from the
-        // static cover when a track has none. Revalidate generation /
+        // variants first, synthetic loops filling any variant the
+        // real cover could not produce. Revalidate generation /
         // track / switches before publishing.
-        let resolved = await DynamicCoverResolver.artworks(
+        var resolved = await DynamicCoverResolver.artworks(
             for: track,
             fallbackImage: image,
             lowResolution: settings.lockScreenAnimatedArtworkLowResolution
         )
+        let portraitKey = MPNowPlayingInfoProperty3x4AnimatedArtwork
+        let needsRetry = resolved.artworks.isEmpty
+            || (keys.contains(portraitKey) && resolved.artworks[portraitKey] == nil)
+        if needsRetry, !Task.isCancelled, artworkGeneration == generation,
+           currentTrack?.playbackKey == track.playbackKey {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if !Task.isCancelled, artworkGeneration == generation,
+               currentTrack?.playbackKey == track.playbackKey,
+               settings.lockScreenAnimatedArtworkAutoPlay {
+                resolved = await DynamicCoverResolver.artworks(
+                    for: track,
+                    fallbackImage: image,
+                    lowResolution: settings.lockScreenAnimatedArtworkLowResolution
+                )
+            }
+        }
         guard !Task.isCancelled, artworkGeneration == generation,
               currentTrack?.playbackKey == track.playbackKey,
               settings.lockScreenAnimatedArtworkAutoPlay else { return }
         let artworks = resolved.artworks
-        let artworkSource = resolved.usedRealCover ? "真动态封面（平台发布）" : "合成动态封面（静态图循环）"
-        // Publish under the official constants only, and only where the
-        // system declares support; DynamicCoverResolver keys its
-        // results by these same constants.
-        let supported = Set(keys)
-        if let artwork = artworks[MPNowPlayingInfoProperty3x4AnimatedArtwork],
-           supported.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
-            info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = artwork
-        }
-        if let artwork = artworks[MPNowPlayingInfoProperty1x1AnimatedArtwork],
-           supported.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
-            info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = artwork
+        // Atomic swap: write the new keys and drop any supported
+        // key the resolution did not produce, in the same publish.
+        for key in keys { info[key] = artworks[key] }
+        let writtenKeys = keys.filter { info[$0] != nil }
+        let realText = resolved.realVariantNames.isEmpty ? "无" : resolved.realVariantNames.sorted().joined(separator: "、")
+        let syntheticNames = ["3x4", "1x1"].filter { name in
+            !resolved.realVariantNames.contains(name)
+                && artworks[name == "3x4" ? portraitKey : MPNowPlayingInfoProperty1x1AnimatedArtwork] != nil
         }
         DiagnosticLogStore.shared.append(
             level: artworks.isEmpty ? .warning : .info,
             category: "动态封面",
-            message: artworks.isEmpty ? "动态封面未生成，锁屏只显示静态封面" : "动态封面已交给系统",
+            message: artworks.isEmpty ? "动态封面未生成" : "动态封面已交给系统",
             detail: [
                 "歌曲：\(track.name)",
-                "封面来源：\(artworks.isEmpty ? "无（未生成）" : artworkSource)",
-                "生成/缓存耗时：\(String(format: "%.2f", Date().timeIntervalSince(started)))s",
+                "真动态封面变体：\(realText)",
+                "合成动态封面变体：\(syntheticNames.isEmpty ? "无" : syntheticNames.joined(separator: "、"))",
+                "实际写入的锁屏键：\(writtenKeys.isEmpty ? "无" : writtenKeys.joined(separator: ", "))",
+                "阶段耗时：\(resolved.timingText)",
+                "生成/缓存总耗时：\(String(format: "%.2f", Date().timeIntervalSince(started)))s",
                 "系统支持：\(keys.isEmpty ? "无（当前系统不支持动态封面）" : keys.joined(separator: ", "))",
-                "已生成：\(artworks.isEmpty ? "无" : artworks.keys.sorted().joined(separator: ", "))",
                 "低分辨率：\(settings.lockScreenAnimatedArtworkLowResolution ? "是" : "否")"
             ].joined(separator: "\n")
         )
+        if artworks.isEmpty {
+            // Dynamic generation failed outright: keep the
+            // immersive presentation via the static immersive
+            // cover when its switch is on, rather than dropping
+            // to the plain static face until the next play.
+            if settings.lockScreenImmersiveArtwork {
+                await applyStaticImmersiveFallback(image: image, track: track,
+                                                   generation: generation, keys: keys)
+            } else {
+                publishNowPlayingInfo()
+            }
+            return
+        }
+        deliveredArtworkSignature = artworkSignature(for: track)
         publishNowPlayingInfo()
+        scheduleNextTrackPrefetch()
+    }
+
+    /// Static immersive delivery used as the dynamic path's
+    /// last-resort fallback. Unlike `applyStaticImmersiveArtwork`
+    /// (the dynamic-off path) this runs while the dynamic switch
+    /// is on, so it does not re-check that switch.
+    @available(iOS 26.0, *)
+    private func applyStaticImmersiveFallback(image: UIImage, track: Track,
+                                              generation: UUID, keys: [String]) async {
+        let delivery = await StaticImmersiveArtwork.artworks(
+            for: image, trackKey: track.playbackKey, supportedKeys: Set(keys))
+        guard !Task.isCancelled, artworkGeneration == generation,
+              currentTrack?.playbackKey == track.playbackKey,
+              SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay else { return }
+        if let delivery {
+            for key in keys { info[key] = delivery.artworks[key] }
+            DiagnosticLogStore.shared.append(
+                level: .warning,
+                category: "动态封面",
+                message: "动态封面生成失败，临时用静态沉浸封面兜底",
+                detail: "歌曲：\(track.name)\n下次播放会重新尝试动态封面")
+        }
+        publishNowPlayingInfo()
+    }
+
+    /// Warms the next track's dynamic cover while the current one
+    /// plays, so a track change delivers from cache. Runs only
+    /// with the dynamic switch on; the resolver keeps just the
+    /// newest prefetch alive.
+    private func scheduleNextTrackPrefetch() {
+        guard #available(iOS 26.0, *),
+              SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay,
+              let next = player?.upcomingTracks.first,
+              next.playbackKey != currentTrack?.playbackKey else { return }
+        let generation = artworkGeneration
+        let lowResolution = SettingsManager.shared.lockScreenAnimatedArtworkLowResolution
+        Task { [weak self] in
+            var fetched: UIImage?
+            if let url = next.album.picUrl?.resizedImageURL(1024) {
+                fetched = await ImageCache.shared.image(for: url)
+            }
+            guard let self, !Task.isCancelled,
+                  self.artworkGeneration == generation else { return }
+            DynamicCoverResolver.prefetch(for: next,
+                                          fallbackImage: fetched ?? Self.placeholderArtwork(for: next),
+                                          lowResolution: lowResolution)
+        }
     }
 
     /// Static immersive cover （锁屏沉浸式封面开、动态封面关）.
@@ -331,6 +462,7 @@ final class NowPlayingManager {
         }
         if let delivery {
             for (key, artwork) in delivery.artworks { info[key] = artwork }
+            deliveredArtworkSignature = artworkSignature(for: track)
             let variantText = delivery.sizeByVariant.keys.sorted().map { name in
                 "\(name) \(sizeText(delivery.sizeByVariant[name] ?? .zero))，框选：\(delivery.framingByVariant[name] ?? "—")"
             }.joined(separator: "；")
@@ -446,9 +578,28 @@ final class NowPlayingManager {
     /// to the foreground after suspension (LiveContainer), so the system
     /// surface never keeps a stale line.
     func refreshLockScreenMetadata() {
-        guard currentTrack != nil else { return }
+        guard let track = currentTrack else { return }
         applyTitleArtist()
         publishNowPlayingInfo()
+        // Foreground redelivery: if the cover switches expect an
+        // animated cover but the keys are missing (an earlier
+        // delivery failed transiently, or the system dropped
+        // them while suspended), re-run delivery now instead of
+        // waiting for the next track change.
+        guard #available(iOS 26.0, *) else { return }
+        let settings = SettingsManager.shared
+        let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+        guard !keys.isEmpty else { return }
+        let expectsAnimated = settings.lockScreenAnimatedArtworkAutoPlay
+            || settings.lockScreenImmersiveArtwork
+        guard expectsAnimated else { return }
+        let missing = keys.contains { info[$0] == nil }
+        guard missing else { return }
+        DiagnosticLogStore.shared.append(
+            level: .warning, category: "动态封面",
+            message: "回前台检测到锁屏封面键缺失，重新交付",
+            detail: "歌曲：\(track.name)\n动态开关：\(settings.lockScreenAnimatedArtworkAutoPlay ? "开" : "关")，沉浸开关：\(settings.lockScreenImmersiveArtwork ? "开" : "关")")
+        applyImmersiveSettingNow()
     }
 
     /// The Control Center uses Apple's standard title/artist/album fields.
@@ -495,6 +646,26 @@ final class NowPlayingManager {
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsedOverride
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        logPublishedKeyStateIfChanged()
+    }
+
+    /// Records the animated-key state actually handed to the
+    /// system whenever it changes, so a diagnostic export can
+    /// prove whether the lock screen held the 3x4 dynamic cover,
+    /// only the 1x1, or no animated cover at all — and when that
+    /// changed.
+    private func logPublishedKeyStateIfChanged() {
+        guard #available(iOS 26.0, *) else { return }
+        let hasPortrait = info[MPNowPlayingInfoProperty3x4AnimatedArtwork] != nil
+        let hasSquare = info[MPNowPlayingInfoProperty1x1AnimatedArtwork] != nil
+        let hasStatic = info[MPMediaItemPropertyArtwork] != nil
+        let signature = "3x4:\(hasPortrait)|1x1:\(hasSquare)|static:\(hasStatic)"
+        guard signature != lastPublishedKeySignature else { return }
+        lastPublishedKeySignature = signature
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "动态封面",
+            message: "锁屏封面键状态变化",
+            detail: "歌曲：\(currentTrack?.name ?? "无")\n3x4 动态封面：\(hasPortrait ? "有" : "无")，1x1 动态封面：\(hasSquare ? "有" : "无")，静态封面：\(hasStatic ? "有" : "无")")
     }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {

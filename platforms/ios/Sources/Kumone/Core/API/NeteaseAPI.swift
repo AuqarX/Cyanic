@@ -30,6 +30,11 @@ struct NeteaseSongDynamicCoverResponse: Decodable {
     let message: String?
     let msg: String?
     let data: Body?
+    /// True when the payload carried a non-null `data` value that the
+    /// tolerant `try?` decode could not turn into a `Body` (schema
+    /// drift). That is an inconclusive answer, never proof of "no
+    /// dynamic cover", so callers must not negative-cache it.
+    let dataDecodeFailed: Bool
 
     private enum CodingKeys: String, CodingKey {
         case code, message, msg, data
@@ -44,6 +49,9 @@ struct NeteaseSongDynamicCoverResponse: Decodable {
         message = try? container.decode(String.self, forKey: .message)
         msg = try? container.decode(String.self, forKey: .msg)
         data = try? container.decode(Body.self, forKey: .data)
+        let dataPresent = container.contains(.data)
+            && !((try? container.decodeNil(forKey: .data)) ?? true)
+        dataDecodeFailed = dataPresent && data == nil
     }
 }
 
@@ -1157,23 +1165,51 @@ enum NeteaseAPI {
 
     // MARK: - Dynamic cover (lock screen)
 
-    /// Returns the signed dynamic-cover video URL for a song, or nil when
-    /// NetEase definitively has no dynamic cover for it (`code` 200 with an
-    /// empty `data`). Transport and business failures throw, so callers can
-    /// tell "no cover" (safe to negative-cache) apart from "lookup failed"
-    /// (retry next play). The URL expires; download it immediately.
+    /// Returns the signed dynamic-cover video URL for a song, or nil only
+    /// when NetEase definitively has no dynamic cover for it: a validated
+    /// 2xx business code whose payload decodes cleanly and carries no
+    /// usable `videoPlayUrl`. Everything inconclusive — a missing business
+    /// code, a `data` payload the tolerant model could not decode, or a
+    /// present-but-unparseable URL — throws instead of returning nil, so
+    /// callers can tell "no cover" (safe to negative-cache) apart from
+    /// "lookup failed" (retry next play). One retry absorbs a single
+    /// transient empty-body or transport failure. The URL expires;
+    /// download it immediately.
     static func songDynamicCover(id: Int) async throws -> URL? {
         guard id > 0 else { return nil }
-        let response = try await client.dynamicArtwork(songID: id)
-        if let code = response.code {
-            try validate(code, message: response.message ?? response.msg)
+        let response: NeteaseSongDynamicCoverResponse
+        do {
+            response = try await client.dynamicArtwork(songID: id)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch NeteaseAPIError.needLogin {
+            throw NeteaseAPIError.needLogin
+        } catch {
+            // One retry for transient transport / empty-body failures;
+            // a second failure stays a failure, never a "no cover".
+            try await Task.sleep(nanoseconds: 800_000_000)
+            response = try await client.dynamicArtwork(songID: id)
+        }
+        guard let code = response.code else {
+            throw NeteaseAPIError.decoding("dynamic-cover response missing business code")
+        }
+        try validate(code, message: response.message ?? response.msg)
+        if response.dataDecodeFailed {
+            throw NeteaseAPIError.decoding("dynamic-cover data shape unrecognized")
         }
         guard let raw = response.data?.videoPlayUrl,
-              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let url = securePlaybackURL(from: raw) else {
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
-        return url
+        if let url = securePlaybackURL(from: raw) { return url }
+        // Salvage a URL the strict parser rejected (unencoded spaces or
+        // other illegal characters) before calling the answer
+        // inconclusive; a salvaged URL still has to pass the same
+        // scheme check inside securePlaybackURL.
+        let salvaged = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "%20")
+        if let url = securePlaybackURL(from: salvaged) { return url }
+        throw NeteaseAPIError.decoding("dynamic-cover videoPlayUrl unparseable")
     }
 
     // MARK: - Lyrics and comments

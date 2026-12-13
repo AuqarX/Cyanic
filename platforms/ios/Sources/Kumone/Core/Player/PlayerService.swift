@@ -2241,6 +2241,13 @@ final class PlayerService: ObservableObject {
 #endif
         var resolvedURL: URL?
         var servedByLXQuality: String?
+        /// The tier label exactly as the LX source returned it, and
+        /// the tier measured from the file header during
+        /// resolution. The badge publishes the measured tier as
+        /// soon as it exists instead of repeating the label until
+        /// the post-play probe settles.
+        var servedByLXProviderLabel: String?
+        var servedByLXMeasuredTier: String?
         var servedBySourceLabel: String?
         var servedByPlatform: String?
 #if os(macOS)
@@ -2254,6 +2261,7 @@ final class PlayerService: ObservableObject {
            FileManager.default.fileExists(atPath: local.fileURL.path) {
             resolvedURL = local.fileURL
             servedByLXQuality = local.quality
+            servedByLXMeasuredTier = local.quality
             servedBySourceLabel = "本地下载"
         } else {
             let sourceValue = (track.source ?? track.sourceMetadata["source"] ?? "")
@@ -2366,6 +2374,8 @@ final class PlayerService: ObservableObject {
                 }
                 resolvedURL = resolved.url
                 servedByLXQuality = resolved.quality
+                servedByLXProviderLabel = resolved.providerLabel
+                servedByLXMeasuredTier = resolved.measuredQuality
                 servedBySourceLabel = "LX 第三方音源"
                 servedByPlatform = resolved.platform
                 if let officialFallback, !officialFallback.isPreview,
@@ -2374,6 +2384,8 @@ final class PlayerService: ObservableObject {
                     // The third-party source did not beat the account's tier: keep the account stream.
                     resolvedURL = officialFallback.url
                     servedByLXQuality = officialFallback.quality
+                    servedByLXProviderLabel = nil
+                    servedByLXMeasuredTier = nil
                     servedBySourceLabel = officialFallback.sourceLabel
                     servedByPlatform = nil
                 }
@@ -2469,9 +2481,9 @@ final class PlayerService: ObservableObject {
         servedSourceLabel = servedBySourceLabel
 #else
         publishServedQuality(displayRaw: servedByLXQuality ?? data?.level,
-                             providerLabel: servedByLXQuality ?? data?.level,
-                             measuredTier: nil,
-                             basis: "音源返回标签（macOS 无文件实测）",
+                             providerLabel: servedByLXProviderLabel ?? servedByLXQuality ?? data?.level,
+                             measuredTier: servedByLXMeasuredTier,
+                             basis: servedByLXMeasuredTier != nil ? "解析时文件头实测" : "音源返回标签（macOS 无文件实测）",
                              for: track)
         if data?.freeTrialInfo != nil {
             isTrial = true
@@ -2499,23 +2511,30 @@ final class PlayerService: ObservableObject {
         guard generation == resolveGeneration else { return }
 
 #if os(iOS)
-        // Interim badge: the provider label, normalized, until the
-        // stream measurement settles. Semantic tiers (Master /
+        // Interim badge: when resolution already measured the
+        // file header, the verified tier shows immediately — the
+        // badge never repeats a label the file contradicted.
+        // Otherwise the provider label shows, normalized, until
+        // the stream measurement settles; semantic tiers (Master /
         // Atmos / Hi-Res …) and unmappable labels stay at 检测中 —
         // verifiedServedQuality withholds them, and canonicalization
         // drops "unknown" — so the badge never repeats a capability
         // claim the file has not backed yet.
-        let interimDisplay = verifiedServedQuality(
-            providerQuality: servedByLXQuality,
-            audioTrack: nil
-        )
+        let interimDisplay = servedByLXMeasuredTier != nil
+            ? servedByLXQuality
+            : verifiedServedQuality(
+                providerQuality: servedByLXQuality,
+                audioTrack: nil
+            )
         publishServedQuality(
             displayRaw: interimDisplay,
-            providerLabel: servedByLXQuality,
-            measuredTier: nil,
-            basis: Self.canonicalQualityType(interimDisplay) == nil && servedByLXQuality != nil
-                ? "音源返回语义档位或不明标签，待文件实测确认，先显示检测中"
-                : "音源返回标签（待文件实测）",
+            providerLabel: servedByLXProviderLabel ?? servedByLXQuality,
+            measuredTier: servedByLXMeasuredTier,
+            basis: servedByLXMeasuredTier != nil
+                ? "解析时文件头实测"
+                : (Self.canonicalQualityType(interimDisplay) == nil && servedByLXQuality != nil
+                    ? "音源返回语义档位或不明标签，待文件实测确认，先显示检测中"
+                    : "音源返回标签（待文件实测）"),
             for: track)
 #endif
 
@@ -2656,7 +2675,8 @@ final class PlayerService: ObservableObject {
         }
         observePlaybackFailure(track: track, item: item, url: url, generation: generation)
 
-        let providerQualitySnapshot = servedByLXQuality
+        let providerQualitySnapshot = servedByLXProviderLabel ?? servedByLXQuality
+        let resolveMeasuredSnapshot = servedByLXMeasuredTier
         let sourceLabelSnapshot = servedBySourceLabel
         let servedPlatformSnapshot = servedByPlatform
         let resolveSeconds = Date().timeIntervalSince(resolveStartedAt)
@@ -2672,8 +2692,10 @@ final class PlayerService: ObservableObject {
             // support it; when the track cannot be read at all the source's own label stays (unverified).
             let measured = await Self.measuredQuality(claimed: providerQualitySnapshot, track: probed)
             // AVFoundation often cannot read a streamed FLAC in time: then read the file header itself.
+            // The header measurement taken during resolution is the
+            // same evidence, so it stands when a re-probe fails.
             let fileTier: String? = measured == nil
-                ? await RemoteAudioInspector.measuredQuality(of: url, duration: track.duration) : nil
+                ? (await RemoteAudioInspector.measuredQuality(of: url, duration: track.duration)) ?? resolveMeasuredSnapshot : nil
             // When the file cannot be measured and the source gave no label, the file name still says a lot (QQ
             // prefixes every tier, .flac is lossless).
             let providerUnknown = providerQualitySnapshot == nil || AudioQuality.isUnknownResolvedQuality(providerQualitySnapshot ?? "")

@@ -35,19 +35,33 @@ enum DynamicCoverResolver {
     /// loops the file, so 30 s is plenty for a cover.
     private static let maxDurationSeconds: Double = 30
     private static let negativeTTL: TimeInterval = 7 * 24 * 60 * 60
-    /// Cooldown after a downloaded cover fails to materialize
-    /// (probe or both export paths): the same bad source is not
-    /// retried on every launch/track change for this long, so a
-    /// failure can never turn into a retry loop. Transport
-    /// failures never set it — they keep the immediate-retry
-    /// semantics above. Independent of the 7-day "no cover"
-    /// negative cache.
+    /// Cooldown after a downloaded cover fails materialize
+    /// validation deterministically (wrong aspect or overlong for
+    /// this source+spec): the same bad source is not retried on
+    /// every launch/track change for this long, so a failure can
+    /// never turn into a retry loop. Transient materialize failures
+    /// (probe, export, copy) cool down only briefly
+    /// (`transientFailTTL`), a cancelled attempt never cools down
+    /// at all — being skipped mid-export by a track change is not
+    /// a source defect — and transport failures never set either.
+    /// Independent of the 7-day "no cover" negative cache.
     private static let materializeFailTTL: TimeInterval = 60 * 60
+    private static let transientFailTTL: TimeInterval = 10 * 60
+    /// How long a resolved real-cover source descriptor (NetEase
+    /// path hash, QQ VIDs) is trusted for the zero-network cache
+    /// fast path. Matches the negative-cache horizon: providers
+    /// rarely reissue a song's cover inside a week, and a stale
+    /// descriptor only costs one re-resolve when its files are gone.
+    private static let sourceCacheTTL: TimeInterval = 7 * 24 * 60 * 60
     private static let neteaseMaxBytes: Int64 = 50 * 1024 * 1024
     private static let qqMaxBytes: Int64 = 20 * 1024 * 1024
-    /// Total on-disk budget for cover videos (real + synthetic),
-    /// enforced alongside the 16-file count cap.
-    private static let maxCacheBytes: Int64 = 64 * 1024 * 1024
+    /// On-disk budgets for cover videos. Real provider covers and
+    /// synthetic loops get separate file-count quotas so a run of
+    /// synthetic renders can never evict real covers (which cost a
+    /// network round trip to rebuild), under one shared byte cap.
+    private static let maxRealCacheFiles = 24
+    private static let maxSyntheticCacheFiles = 16
+    private static let maxCacheBytes: Int64 = 96 * 1024 * 1024
     /// Synthetic loop identity version: bump when the rendered
     /// framing changes so stale loops get fresh artwork IDs.
     /// Kept at the pre-resolver value: the framing is byte-identical
@@ -92,9 +106,22 @@ enum DynamicCoverResolver {
     /// a fresh ID.
     struct PreparedVariant: @unchecked Sendable {
         let infoKey: String
+        let specName: String
         let fileURL: URL
         let artworkID: String
         let preview: UIImage
+    }
+
+    /// The outcome of one track's dynamic-cover resolution: the
+    /// artworks to publish, which variants came from the provider's
+    /// real cover (the rest are synthetic), and a per-stage timing
+    /// summary for the diagnostic log.
+    struct Resolution: @unchecked Sendable {
+        let artworks: [String: MPMediaItemAnimatedArtwork]
+        let realVariantNames: Set<String>
+        let timingText: String
+
+        var usedRealCover: Bool { !realVariantNames.isEmpty }
     }
 
     /// Eviction never removes files retained by a live artwork or an
@@ -111,36 +138,95 @@ enum DynamicCoverResolver {
     }()
 
     /// Dynamic-cover artworks keyed by the official Now Playing
-    /// constants: the track's real provider cover when one could be
-    /// prepared, otherwise a synthetic loop rendered from
-    /// `fallbackImage`. `usedRealCover` tells the caller which path
-    /// produced the result (for diagnostics). Empty only when both
-    /// paths fail or the work is cancelled.
+    /// constants. Real provider variants win per variant; any
+    /// variant the real cover could not produce (no provider cover,
+    /// one shape missing, a transient failure) is filled with a
+    /// synthetic loop rendered from `fallbackImage`, so the lock
+    /// screen always receives both shapes — a missing 3x4 would
+    /// keep it out of the immersive presentation entirely. Empty
+    /// only when both paths fail or the work is cancelled.
     static func artworks(for track: Track, fallbackImage: UIImage,
-                         lowResolution: Bool) async -> (artworks: [String: MPMediaItemAnimatedArtwork], usedRealCover: Bool) {
+                         lowResolution: Bool) async -> Resolution {
+        let started = Date()
         let box = PreviewBox(image: fallbackImage)
-        let variants = await runAtUtilityPriority {
+        let prepared = await runAtUtilityPriority {
             await prepare(for: track, fallbackPreview: box.image, lowResolution: lowResolution)
         }
-        if !variants.isEmpty, !Task.isCancelled {
-            let real = await publishArtworks(from: variants)
-            if !real.isEmpty { return (real, true) }
+        var merged: [String: MPMediaItemAnimatedArtwork] = [:]
+        var realNames: Set<String> = []
+        if !prepared.variants.isEmpty, !Task.isCancelled {
+            let published = await publishArtworks(from: prepared.variants)
+            merged = published.artworks
+            realNames = published.specNames
         }
-        guard !Task.isCancelled else { return ([:], false) }
-        let synthetic = await syntheticArtworks(for: fallbackImage, key: track.playbackKey,
-                                                lowResolution: lowResolution)
-        return (synthetic, false)
+        guard !Task.isCancelled else {
+            return Resolution(artworks: [:], realVariantNames: [],
+                              timingText: prepared.timingText)
+        }
+        let specs = variantSpecs(lowResolution: lowResolution)
+        let missing = specs.filter { merged[$0.infoKey] == nil }
+        if !missing.isEmpty {
+            let synthetic = await syntheticArtworks(for: fallbackImage, key: track.playbackKey,
+                                                    specs: missing, lowResolution: lowResolution)
+            for (key, artwork) in synthetic { merged[key] = artwork }
+        }
+        let totalMs = Int(Date().timeIntervalSince(started) * 1000)
+        let timingText = "\(prepared.timingText)，总耗时 \(totalMs)ms"
+        let syntheticNames = specs.filter { !realNames.contains($0.name) && merged[$0.infoKey] != nil }.map(\.name)
+        logDiag("动态封面裁决", detail: "歌曲：\(track.name)\n真动态封面变体：\(realNames.isEmpty ? "无" : realNames.sorted().joined(separator: "、"))\n合成动态封面变体：\(syntheticNames.isEmpty ? "无" : syntheticNames.joined(separator: "、"))\n\(timingText)")
+        return Resolution(artworks: merged, realVariantNames: realNames, timingText: timingText)
     }
+
+    /// Warms the cover cache for an upcoming track: resolves and
+    /// exports its real cover (or renders its synthetic loops) at
+    /// utility priority so switching to it delivers instantly. Only
+    /// the newest prefetch runs — starting one cancels the previous
+    /// — and a prefetch never publishes anything by itself.
+    static func prefetch(for track: Track, fallbackImage: UIImage, lowResolution: Bool) {
+        let key = "\(track.playbackKey)|\(lowResolution)"
+        let box = PreviewBox(image: fallbackImage)
+        Task {
+            await prefetchCoordinator.start(key: key) {
+                let started = Date()
+                _ = await artworks(for: track, fallbackImage: box.image,
+                                   lowResolution: lowResolution)
+                if !Task.isCancelled {
+                    let ms = Int(Date().timeIntervalSince(started) * 1000)
+                    logDiag("动态封面预取完成", detail: "歌曲：\(track.name)，耗时 \(ms)ms，切换时直接交付缓存")
+                }
+            }
+        }
+    }
+
+    private actor PrefetchCoordinator {
+        private var current: (key: String, task: Task<Void, Never>)?
+
+        func start(key: String, work: @escaping @Sendable () async -> Void) {
+            if current?.key == key { return }
+            current?.task.cancel()
+            current = (key, Task { await work() })
+        }
+    }
+
+    private static let prefetchCoordinator = PrefetchCoordinator()
 
     /// Leases finished real-cover files and wraps them as system
     /// artworks under their official keys. The lease is retained by
     /// both handler closures, so cache trim can never delete a cover
     /// the system is currently showing.
-    private static func publishArtworks(from variants: [PreparedVariant]) async -> [String: MPMediaItemAnimatedArtwork] {
+    private static func publishArtworks(from variants: [PreparedVariant]) async -> (artworks: [String: MPMediaItemAnimatedArtwork], specNames: Set<String>) {
         var result: [String: MPMediaItemAnimatedArtwork] = [:]
+        var specNames: Set<String> = []
         for variant in variants {
-            guard !Task.isCancelled,
-                  let lease = await cache.leaseExisting(url: variant.fileURL) else { continue }
+            guard !Task.isCancelled else { break }
+            guard let lease = await cache.leaseExisting(url: variant.fileURL) else {
+                // A prepared file that cannot be leased must not
+                // vanish silently: the variant falls back to a
+                // synthetic loop, and the log says why.
+                logDiag("真动态封面变体发布失败", detail: "变体 \(variant.specName) 文件租约失败，该变体改用合成动态封面", warning: true)
+                continue
+            }
+            specNames.insert(variant.specName)
             let identifier = variant.artworkID
             // Box the preview: the handlers are @Sendable and
             // UIImage's Sendable conformance is SDK-dependent.
@@ -158,14 +244,17 @@ enum DynamicCoverResolver {
             )
         }
         logger.info("Real artwork ready variants=\(result.count)")
-        return result
+        return (result, specNames)
     }
 
     // MARK: - Platform resolution
 
     private struct VariantSource: Sendable {
         enum Remote: Sendable {
-            case url(URL)
+            /// NetEase signed URL plus its song id, so an expired
+            /// signature (HTTP 403 on download) can be re-resolved
+            /// once instead of failing the variant.
+            case netease(songID: Int, url: URL)
             case qqVID(String)
         }
         let spec: VariantSpec
@@ -194,12 +283,27 @@ enum DynamicCoverResolver {
     }
 
     private static func prepare(for track: Track, fallbackPreview: UIImage,
-                                lowResolution: Bool) async -> [PreparedVariant] {
+                                lowResolution: Bool) async -> (variants: [PreparedVariant], timingText: String) {
         // Mirror Track.playbackKey's source resolution: a missing source
         // marker means the native NetEase catalogue.
         let sourceKey = track.source?.lowercased()
             ?? track.sourceMetadata["source"]?.lowercased() ?? "wy"
         let specs = variantSpecs(lowResolution: lowResolution)
+        let started = Date()
+        // Zero-network fast path: a previously resolved source
+        // descriptor (NetEase path hash / QQ VIDs) names the exact
+        // cache files, so a replay delivers from disk without
+        // re-querying the provider. Only a full hit short-circuits;
+        // anything missing falls through to live resolution, which
+        // still reuses whichever variant files are valid.
+        if sourceKey == "wy" || sourceKey == "tx",
+           let cached = cachedVariantItems(for: track, sourceKey: sourceKey,
+                                           specs: specs, lowResolution: lowResolution),
+           let prepared = await prepareFromCache(items: cached, trackName: track.name,
+                                                 fallbackPreview: fallbackPreview) {
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            return (prepared, "解析缓存命中（跳过网络查询），缓存交付 \(ms)ms")
+        }
         let sources: [VariantSource]
         switch sourceKey {
         case "wy":
@@ -207,20 +311,125 @@ enum DynamicCoverResolver {
         case "tx":
             sources = await qqSources(for: track, specs: specs, lowResolution: lowResolution)
         default:
-            return []
+            logDiag("动态封面判定", detail: "歌曲：\(track.name)，平台 \(sourceKey) 无官方真动态封面接口，锁屏用合成动态封面")
+            return ([], "平台 \(sourceKey) 无真封面接口")
         }
-        guard !sources.isEmpty, !Task.isCancelled else { return [] }
-        return await prepareVariants(sources: sources, trackName: track.name,
-                                     fallbackPreview: fallbackPreview,
-                                     lowResolution: lowResolution)
+        let resolveMs = Int(Date().timeIntervalSince(started) * 1000)
+        guard !sources.isEmpty, !Task.isCancelled else {
+            return ([], "解析 \(resolveMs)ms（无可用真封面源）")
+        }
+        let outcome = await prepareVariants(sources: sources, trackName: track.name,
+                                            fallbackPreview: fallbackPreview,
+                                            lowResolution: lowResolution)
+        return (outcome.variants, "解析 \(resolveMs)ms，\(outcome.timingText)")
+    }
+
+    // MARK: - Source descriptor cache
+
+    /// Cache-file identities derived from a stored source
+    /// descriptor, or nil when no fresh descriptor exists. The
+    /// items carry everything the cache fast path needs: which
+    /// file should hold each variant and under what label.
+    private static func cachedVariantItems(for track: Track, sourceKey: String,
+                                           specs: [VariantSpec],
+                                           lowResolution: Bool) -> [(spec: VariantSpec, cacheKey: String, label: String)]? {
+        let suffix = lowResolution ? "lo" : "hi"
+        switch sourceKey {
+        case "wy":
+            let songID = Int(track.sourceMetadata["songmid"] ?? "") ?? track.id
+            guard songID > 0,
+                  let descriptor = sourceDescriptor("dynamicCover.source.netease.v1.\(songID)"),
+                  let pathHash = descriptor["pathHash"] as? String else { return nil }
+            return specs.map { spec in
+                (spec, "netease-dynamic-v3-\(songID)-\(pathHash)-\(spec.name)-\(suffix)", "网易云官方动态封面")
+            }
+        case "tx":
+            let songMid = track.sourceMetadata["songmid"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !songMid.isEmpty,
+                  let descriptor = sourceDescriptor("dynamicCover.source.qq.v1.\(songMid)") else { return nil }
+            let portraitVID = descriptor["portrait"] as? String
+            let squareVID = descriptor["square"] as? String
+            let albumMid = descriptor["albumMid"] as? String
+            guard portraitVID != nil || squareVID != nil else { return nil }
+            let owner = sanitized(albumMid ?? songMid)
+            return specs.compactMap { spec in
+                let vid = spec.name == "3x4" ? (portraitVID ?? squareVID) : (squareVID ?? portraitVID)
+                guard let vid else { return nil }
+                let label = vid == portraitVID ? "QQ 竖版VID" : "QQ 方版VID"
+                return (spec, "qq-dynamic-v4-\(owner)-\(sanitized(vid))-\(spec.name)-\(suffix)", label)
+            }
+        default:
+            return nil
+        }
+    }
+
+    private static func sourceDescriptor(_ key: String) -> [String: Any]? {
+        guard let stored = UserDefaults.standard.dictionary(forKey: key),
+              let stamp = stored["stamp"] as? Double,
+              Date().timeIntervalSince1970 - stamp < sourceCacheTTL else { return nil }
+        return stored
+    }
+
+    private static func storeSourceDescriptor(_ key: String, fields: [String: Any]) {
+        var stored = fields
+        stored["stamp"] = Date().timeIntervalSince1970
+        UserDefaults.standard.set(stored, forKey: key)
+    }
+
+    private static func clearSourceDescriptor(_ key: String) {
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+
+    /// Delivers variants purely from cache files named by a source
+    /// descriptor. Returns nil unless every requested variant has
+    /// a valid file, so a partial hit never suppresses live
+    /// resolution of the missing shape.
+    private static func prepareFromCache(items: [(spec: VariantSpec, cacheKey: String, label: String)],
+                                         trackName: String,
+                                         fallbackPreview: UIImage) async -> [PreparedVariant]? {
+        let directory = cacheDirectory
+        let validity = await withTaskGroup(of: (Int, Bool).self, returning: [Int: Bool].self) { group in
+            for (index, item) in items.enumerated() {
+                let fileURL = directory.appendingPathComponent("\(item.cacheKey).mp4")
+                let spec = item.spec
+                group.addTask { (index, await isValidRealVideo(at: fileURL, spec: spec)) }
+            }
+            var map: [Int: Bool] = [:]
+            for await (index, valid) in group { map[index] = valid }
+            return map
+        }
+        guard items.indices.allSatisfy({ validity[$0] == true }), !Task.isCancelled else { return nil }
+        var results: [PreparedVariant] = []
+        for item in items {
+            let fileURL = directory.appendingPathComponent("\(item.cacheKey).mp4")
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+            clearFailureCooldown(item.cacheKey)
+            guard let preview = await previewImage(for: fileURL, spec: item.spec,
+                                                   fallback: fallbackPreview) else { return nil }
+            logVariantPublished(trackName: trackName, spec: item.spec,
+                                label: item.label, fileURL: fileURL, report: nil)
+            results.append(PreparedVariant(infoKey: item.spec.infoKey, specName: item.spec.name,
+                                           fileURL: fileURL, artworkID: item.cacheKey,
+                                           preview: preview))
+        }
+        return results
     }
 
     private static func neteaseSources(for track: Track,
                                        specs: [VariantSpec],
                                        lowResolution: Bool) async -> [VariantSource] {
         let songID = Int(track.sourceMetadata["songmid"] ?? "") ?? track.id
-        guard songID > 0 else { return [] }
-        let negativeKey = "dynamicCover.negative.netease.\(songID)"
+        guard songID > 0 else {
+            logDiag("网易云真动态封面无法查询", detail: "歌曲：\(track.name)\n无法确定网易云歌曲 id（songmid=\(track.sourceMetadata["songmid"] ?? "无")，track.id=\(track.id)），锁屏用合成动态封面", warning: true)
+            return []
+        }
+        // v2 negative key: the v1 chain collapsed "officially no
+        // cover" and "response unparseable" into one nil, so v1
+        // entries include false verdicts recorded from schema
+        // drift; fresh keys re-resolve every NetEase track once
+        // under the tri-state lookup.
+        let negativeKey = "dynamicCover.negative.netease.v2.\(songID)"
         if isNegativeCached(negativeKey) {
             logger.info("NetEase dynamic cover negative-cached song=\(songID)")
             logDiag("网易云真动态封面负缓存命中", detail: "歌曲：\(track.name)（id \(songID)）\n此前已确认无真动态封面（7 天内不重复查询），锁屏用合成动态封面")
@@ -231,12 +440,13 @@ enum DynamicCoverResolver {
             url = try await NeteaseAPI.songDynamicCover(id: songID)
         } catch {
             logger.info("NetEase dynamic cover lookup failed song=\(songID) error=\(String(describing: error), privacy: .public)")
-            logDiag("真动态封面查询失败（网易云）", detail: "歌曲：\(track.name)\n\(error.localizedDescription)", warning: true)
+            logDiag("真动态封面查询失败（网易云）", detail: "歌曲：\(track.name)\n\(error.localizedDescription)\n未记负缓存，下次播放重试", warning: true)
             return []
         }
         guard let url else {
             setNegativeCache(negativeKey)
-            logDiag("网易云无真动态封面", detail: "歌曲：\(track.name)（id \(songID)）\n已记 7 天负缓存，锁屏改用合成动态封面")
+            clearSourceDescriptor("dynamicCover.source.netease.v1.\(songID)")
+            logDiag("网易云无真动态封面", detail: "歌曲：\(track.name)（id \(songID)）\n官方确认无动态封面，已记 7 天负缓存，锁屏改用合成动态封面")
             return []
         }
         clearNegativeCache(negativeKey)
@@ -244,6 +454,9 @@ enum DynamicCoverResolver {
         // stable URL (scheme + host + path) so a re-issued signature for
         // the same cover still hits the cache.
         let pathHash = sha256Hex(Data(stableURLString(url).utf8))
+        storeSourceDescriptor("dynamicCover.source.netease.v1.\(songID)",
+                              fields: ["pathHash": pathHash])
+        logDiag("网易云真动态封面已定位", detail: "歌曲：\(track.name)（id \(songID)）\n视频主机：\(url.host ?? "未知")，内容标识：\(String(pathHash.prefix(8)))")
         // v3 keys: v2 cropped baked bars before framing; v3
         // additionally feather-blends the blurred-extension
         // fill boundary, so v2 exports of a barred source would
@@ -254,8 +467,8 @@ enum DynamicCoverResolver {
                 spec: spec,
                 cacheKey: "netease-dynamic-v3-\(songID)-\(pathHash)-\(spec.name)-\(lowResolution ? "lo" : "hi")",
                 maxBytes: neteaseMaxBytes,
-                remote: .url(url),
-                sourceLabel: "网易云视频",
+                remote: .netease(songID: songID, url: url),
+                sourceLabel: "网易云官方动态封面",
                 extensionFillAllowed: false,
                 fallbackVID: nil,
                 fallbackCacheKey: nil,
@@ -276,21 +489,32 @@ enum DynamicCoverResolver {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let knownAlbumMid = (albumMid?.isEmpty == false) ? albumMid : nil
 
-        // v2 keys: the v1 QQ lookup read a response shape the endpoint
-        // does not send and failed to unwrap GetMvUrls address arrays,
-        // so v1 negative caches and materialize cooldowns recorded
-        // false "no cover" verdicts; fresh keys re-resolve every QQ
-        // track once under the fixed chain.
-        let songNegativeKey = "dynamicCover.negative.qq.song.v2.\(songMid)"
+        // v3 keys: v1 read a response shape the endpoint does not
+        // send; v2 additionally wrote song-level negative caches
+        // from album-unchecked lookups (an album-skipped query
+        // recorded a definitive "no cover" it had not proven, and
+        // refreshed the album entry that caused the skip, so the
+        // pair could sustain each other indefinitely). Fresh keys
+        // re-resolve every QQ track once under the fixed rules.
+        let songNegativeKey = "dynamicCover.negative.qq.song.v3.\(songMid)"
         if isNegativeCached(songNegativeKey) {
             logger.info("QQ dynamic cover negative-cached song=\(songMid, privacy: .public)")
             logDiag("QQ 真动态封面负缓存命中", detail: "歌曲：\(track.name)\n此前已确认无真动态封面（7 天内不重复查询），锁屏用合成动态封面")
             return []
         }
+        // An earlier lookup that could not check the album level
+        // (its negative cache skipped the request) cools down
+        // briefly instead of negative-caching: the album may still
+        // carry the cover.
+        let inconclusiveKey = "dynamicCover.inconclusive.qq.song.\(songMid)"
+        if isTimestampCached(inconclusiveKey, ttl: transientFailTTL) {
+            logDiag("QQ 真动态封面暂缓查询", detail: "歌曲：\(track.name)\n此前查询未能核对专辑级封面，10 分钟冷却中，锁屏用合成动态封面，稍后播放重试")
+            return []
+        }
         // The album negative cache only skips the album request; a song
         // can still carry its own cover even when its album has none.
         let includeAlbum = knownAlbumMid.map {
-            !isNegativeCached("dynamicCover.negative.qq.album.v2.\($0)")
+            !isNegativeCached("dynamicCover.negative.qq.album.v3.\($0)")
         } ?? true
 
         let vids: LXCatalogService.QQDynamicCoverVIDs
@@ -311,18 +535,34 @@ enum DynamicCoverResolver {
         let squareVID = vids.squareVID ?? vids.portraitVID
         let effectiveAlbumMid = vids.albumMid ?? knownAlbumMid
         guard portraitVID != nil || squareVID != nil else {
-            setNegativeCache(songNegativeKey)
-            if let effectiveAlbumMid {
-                setNegativeCache("dynamicCover.negative.qq.album.v2.\(effectiveAlbumMid)")
+            // Only a lookup that actually checked the album level
+            // may record the 7-day verdict. An album-skipped lookup
+            // proves nothing about album-level covers, so it takes
+            // the short inconclusive cooldown and — critically —
+            // does not refresh the album entry that caused the skip.
+            if vids.albumChecked {
+                setNegativeCache(songNegativeKey)
+                if let effectiveAlbumMid {
+                    setNegativeCache("dynamicCover.negative.qq.album.v3.\(effectiveAlbumMid)")
+                }
+                clearSourceDescriptor("dynamicCover.source.qq.v1.\(songMid)")
+                logDiag("QQ 无真动态封面", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），专辑级已查（专辑定位：\(vids.albumMidSource)），均无动态封面视频\n已记 7 天负缓存，锁屏改用合成动态封面")
+            } else {
+                setTimestampCache(inconclusiveKey)
+                logDiag("QQ 真动态封面未确证", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），专辑级未查（负缓存跳过），不能确证无封面\n只记 10 分钟冷却、不写负缓存，锁屏暂用合成动态封面，稍后播放重试", warning: true)
             }
-            logDiag("QQ 无真动态封面", detail: "歌曲：\(track.name)\n歌曲级 vs 共 \(vids.songVSCount) 条、专辑级\(vids.albumChecked ? "已查" : "未查（负缓存跳过）")，均无动态封面视频\n已记 7 天负缓存，锁屏改用合成动态封面")
             return []
         }
         clearNegativeCache(songNegativeKey)
         if let effectiveAlbumMid {
-            clearNegativeCache("dynamicCover.negative.qq.album.v2.\(effectiveAlbumMid)")
+            clearNegativeCache("dynamicCover.negative.qq.album.v3.\(effectiveAlbumMid)")
         }
-        logDiag("QQ 真动态封面已定位", detail: "歌曲：\(track.name)\n竖版视频：\(portraitVID != nil ? "有" : "无")，方版视频：\(squareVID != nil ? "有" : "无")（歌曲级 vs \(vids.songVSCount) 条，专辑级\(vids.albumChecked ? "已查" : "未查")）")
+        var descriptor: [String: Any] = [:]
+        if let portrait = vids.portraitVID { descriptor["portrait"] = portrait }
+        if let square = vids.squareVID { descriptor["square"] = square }
+        if let effectiveAlbumMid { descriptor["albumMid"] = effectiveAlbumMid }
+        storeSourceDescriptor("dynamicCover.source.qq.v1.\(songMid)", fields: descriptor)
+        logDiag("QQ 真动态封面已定位", detail: "歌曲：\(track.name)\n竖版视频：\(vids.portraitSource ?? "无")，方版视频：\(vids.squareSource ?? "无")\n歌曲级 vs \(vids.songVSCount) 条（非空下标 \(vids.vsNonEmptyIndices)），专辑级\(vids.albumChecked ? "已查" : "未查")，专辑定位：\(vids.albumMidSource)")
         let owner = sanitized(effectiveAlbumMid ?? songMid)
         // v4 keys: QQ's portrait video is commonly the square cover
         // padded with baked solid bars (verified live 2026-12-13:
@@ -386,90 +626,299 @@ enum DynamicCoverResolver {
         return list
     }
 
+    /// One variant's in-flight preparation state across the
+    /// parallel phases.
+    private struct VariantWork: Sendable {
+        let source: VariantSource
+        var attemptIndex = 0
+        var prepared: (fileURL: URL, cacheKey: String, label: String, report: FramingReport?)?
+        var lastFailure = "视频处理失败"
+        var exhausted = false
+
+        var attempt: VariantAttempt? {
+            let list = attempts(for: source)
+            return attemptIndex < list.count ? list[attemptIndex] : nil
+        }
+    }
+
+    /// Prepares every variant with the independent stages running
+    /// concurrently: cache validation, remote-URL resolution and
+    /// downloads overlap across variants, and variants sharing one
+    /// downloaded source are probed once and exported from a
+    /// single decode (fan-out to both writers). A variant whose
+    /// primary attempt fails falls to its fallback attempt in a
+    /// second round of the same phases. Cache validity is always
+    /// checked before any cooldown, so a valid file is never
+    /// blocked by a cooldown recorded against it, and a cancelled
+    /// attempt records no cooldown at all.
     private static func prepareVariants(sources: [VariantSource],
                                         trackName: String,
                                         fallbackPreview: UIImage,
-                                        lowResolution: Bool) async -> [PreparedVariant] {
+                                        lowResolution: Bool) async -> (variants: [PreparedVariant], timingText: String) {
         let fm = FileManager.default
         let directory = cacheDirectory
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        var works = sources.map { VariantWork(source: $0) }
         var downloads: [URL: URL] = [:]
-        var results: [PreparedVariant] = []
+        var downloadMs = 0
+        var materializeMs = 0
+        var cacheHits = 0
 
-        for source in sources {
+        // Two rounds: primary attempts, then fallback attempts for
+        // variants still unprepared.
+        for round in 0..<2 {
             guard !Task.isCancelled else { break }
-            var prepared: (fileURL: URL, cacheKey: String, label: String, report: FramingReport?)?
-            var lastFailure = "视频处理失败"
-            for attempt in attempts(for: source) {
-                guard !Task.isCancelled else { break }
-                // A source that already downloaded fine but failed
-                // to materialize sits out its cooldown: skip
-                // straight to the next attempt (or the synthetic
-                // fallback) instead of re-running the failing path
-                // on every launch and track change.
-                if isFailureCooledDown(attempt.cacheKey) {
-                    logger.info("Real cover materialize failure cooled down, skipping id=\(attempt.cacheKey, privacy: .public)")
-                    lastFailure = "此前视频处理失败，1 小时冷却中"
+            let active = works.indices.filter { works[$0].prepared == nil && !works[$0].exhausted }
+            guard !active.isEmpty else { break }
+
+            // Phase 1 — cache validity, all variants concurrently.
+            // A valid file wins over any cooldown and clears it.
+            let validity = await withTaskGroup(of: (Int, Bool).self, returning: [Int: Bool].self) { group in
+                for index in active {
+                    guard let attempt = works[index].attempt else { continue }
+                    let fileURL = directory.appendingPathComponent("\(attempt.cacheKey).mp4")
+                    let spec = works[index].source.spec
+                    group.addTask { (index, await isValidRealVideo(at: fileURL, spec: spec)) }
+                }
+                var map: [Int: Bool] = [:]
+                for await (index, valid) in group { map[index] = valid }
+                return map
+            }
+            var needsDownload: [Int] = []
+            for index in active {
+                guard let attempt = works[index].attempt else {
+                    works[index].exhausted = true
                     continue
                 }
                 let fileURL = directory.appendingPathComponent("\(attempt.cacheKey).mp4")
-                if await isValidRealVideo(at: fileURL, spec: source.spec) {
+                if validity[index] == true {
                     try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+                    clearFailureCooldown(attempt.cacheKey)
                     logger.info("Real cover cache hit id=\(attempt.cacheKey, privacy: .public)")
-                    prepared = (fileURL, attempt.cacheKey, attempt.label, nil)
-                    break
+                    works[index].prepared = (fileURL, attempt.cacheKey, attempt.label, nil)
+                    cacheHits += 1
+                    continue
                 }
                 try? fm.removeItem(at: fileURL)
-                guard let remote = await remoteURL(for: attempt.remote, maxBytes: source.maxBytes) else {
-                    lastFailure = "平台未返回可用视频地址"
+                if let cooldown = failureCooldownRemaining(attempt.cacheKey) {
+                    logger.info("Real cover materialize failure cooled down, skipping id=\(attempt.cacheKey, privacy: .public)")
+                    works[index].lastFailure = "此前视频处理失败，冷却中（约 \(max(1, cooldown / 60)) 分钟后重试）"
+                    works[index].attemptIndex += 1
+                    if works[index].attempt == nil { works[index].exhausted = true }
                     continue
                 }
-                let local: URL
-                if let existing = downloads[remote] {
-                    local = existing
-                } else if let downloaded = await download(remote, maxBytes: source.maxBytes) {
-                    downloads[remote] = downloaded
-                    local = downloaded
-                } else {
-                    lastFailure = "下载未完成或超过大小上限"
-                    continue
-                }
-                guard let report = await materialize(localSource: local, to: fileURL,
-                                                     spec: source.spec,
-                                                     lowResolution: lowResolution,
-                                                     extensionFillAllowed: source.extensionFillAllowed) else {
-                    // Downloaded but unusable (probe failed, both
-                    // export paths failed, or the result did not
-                    // validate): cool this attempt down so the
-                    // failure is not retried on every play.
-                    // Download/lookup failures above never reach
-                    // here and keep retrying as before.
-                    setFailureCooldown(attempt.cacheKey)
-                    logger.info("Real cover materialize failed, cooling down id=\(attempt.cacheKey, privacy: .public)")
-                    lastFailure = "视频已下载但校验/转码未通过，已冷却 1 小时"
-                    continue
-                }
-                clearFailureCooldown(attempt.cacheKey)
-                prepared = (fileURL, attempt.cacheKey, attempt.label, report)
-                break
+                needsDownload.append(index)
             }
-            guard let prepared else {
-                guard !Task.isCancelled else { break }
-                logDiag("真动态封面变体未生成", detail: "歌曲：\(trackName)（\(source.spec.name)）\n\(lastFailure)，锁屏该变体用合成动态封面，下次播放重试", warning: true)
+            guard !needsDownload.isEmpty, !Task.isCancelled else { continue }
+
+            // Phase 2 — remote candidates + downloads. Distinct
+            // remotes download concurrently; variants sharing one
+            // remote (both NetEase shapes, a QQ shape serving both)
+            // share the single download.
+            let downloadStarted = Date()
+            var remoteByWork: [Int: String] = [:]
+            var candidatesByRemote: [String: (candidates: [URL], remote: VariantSource.Remote, maxBytes: Int64)] = [:]
+            await withTaskGroup(of: (Int, String, [URL]).self) { group in
+                for index in needsDownload {
+                    guard let attempt = works[index].attempt else { continue }
+                    let remote = attempt.remote
+                    let maxBytes = works[index].source.maxBytes
+                    let remoteKey = remoteIdentity(remote)
+                    group.addTask {
+                        (index, remoteKey, await remoteCandidates(for: remote, maxBytes: maxBytes))
+                    }
+                }
+                for await (index, remoteKey, candidates) in group {
+                    remoteByWork[index] = remoteKey
+                    if candidatesByRemote[remoteKey] == nil, let attempt = works[index].attempt {
+                        candidatesByRemote[remoteKey] = (candidates, attempt.remote, works[index].source.maxBytes)
+                    }
+                }
+            }
+            await withTaskGroup(of: (String, URL?).self) { group in
+                for (remoteKey, entry) in candidatesByRemote {
+                    if let first = entry.candidates.first, downloads[first] != nil { continue }
+                    let candidates = entry.candidates
+                    let remote = entry.remote
+                    let maxBytes = entry.maxBytes
+                    group.addTask {
+                        (remoteKey, await downloadFirstAvailable(candidates: candidates,
+                                                                 remote: remote,
+                                                                 maxBytes: maxBytes))
+                    }
+                }
+                for await (remoteKey, local) in group {
+                    if let local, let first = candidatesByRemote[remoteKey]?.candidates.first {
+                        downloads[first] = local
+                    }
+                }
+            }
+            downloadMs += Int(Date().timeIntervalSince(downloadStarted) * 1000)
+
+            // Phase 3 — materialize, grouped by downloaded source:
+            // one probe and one decode feed every variant built
+            // from that file.
+            let materializeStarted = Date()
+            var groups: [URL: [Int]] = [:]
+            for index in needsDownload {
+                guard let remoteKey = remoteByWork[index],
+                      let first = candidatesByRemote[remoteKey]?.candidates.first,
+                      let local = downloads[first] else {
+                    works[index].lastFailure = candidatesByRemote[remoteByWork[index] ?? ""]?.candidates.isEmpty == false
+                        ? "下载未完成或超过大小上限" : "平台未返回可用视频地址"
+                    works[index].attemptIndex += 1
+                    if works[index].attempt == nil { works[index].exhausted = true }
+                    continue
+                }
+                groups[local, default: []].append(index)
+            }
+            let outcomePairs = await withTaskGroup(of: [(Int, MaterializeOutcome)].self, returning: [(Int, MaterializeOutcome)].self) { group in
+                for (local, indices) in groups {
+                    // Jobs and indices stay in the same order so
+                    // outcomes map back onto work items exactly.
+                    var jobs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, extensionFillAllowed: Bool)] = []
+                    var jobIndices: [Int] = []
+                    for index in indices {
+                        guard let attempt = works[index].attempt else { continue }
+                        jobs.append((works[index].source.spec,
+                                     directory.appendingPathComponent("\(attempt.cacheKey).mp4"),
+                                     lowResolution,
+                                     works[index].source.extensionFillAllowed))
+                        jobIndices.append(index)
+                    }
+                    group.addTask {
+                        let grouped = await materializeGroup(localSource: local, jobs: jobs)
+                        return zip(jobIndices, jobs).map { index, job in
+                            (index, grouped[job.spec.name] ?? MaterializeOutcome(report: nil, failure: .exportFailed))
+                        }
+                    }
+                }
+                var all: [(Int, MaterializeOutcome)] = []
+                for await pairs in group { all.append(contentsOf: pairs) }
+                return all
+            }
+            materializeMs += Int(Date().timeIntervalSince(materializeStarted) * 1000)
+
+            for (index, outcome) in outcomePairs {
+                guard let attempt = works[index].attempt else { continue }
+                if let report = outcome.report {
+                    clearFailureCooldown(attempt.cacheKey)
+                    works[index].prepared = (directory.appendingPathComponent("\(attempt.cacheKey).mp4"),
+                                             attempt.cacheKey, attempt.label, report)
+                    continue
+                }
+                // Downloaded but unusable. A cancelled attempt is
+                // not a source defect and records nothing; a
+                // validation failure is deterministic for this
+                // source+spec and cools down for an hour; probe,
+                // export and copy failures are transient and cool
+                // down only briefly.
+                switch outcome.failure {
+                case .cancelled:
+                    works[index].lastFailure = "处理被切歌取消"
+                case .validationFailed:
+                    setFailureCooldown(attempt.cacheKey, long: true)
+                    works[index].lastFailure = "视频已下载但校验未通过，已冷却 1 小时"
+                case .probeFailed, .exportFailed, .copyFailed:
+                    setFailureCooldown(attempt.cacheKey, long: false)
+                    works[index].lastFailure = "视频已下载但转码未通过，已冷却 10 分钟"
+                case nil:
+                    works[index].lastFailure = "视频处理失败"
+                }
+                logger.info("Real cover materialize outcome id=\(attempt.cacheKey, privacy: .public) failure=\(String(describing: outcome.failure), privacy: .public)")
+                works[index].attemptIndex += 1
+                if works[index].attempt == nil { works[index].exhausted = true }
+            }
+            _ = round
+        }
+
+        // Phase 4 — previews concurrently, results in source order.
+        var results: [PreparedVariant] = []
+        let previewBox = PreviewBox(image: fallbackPreview)
+        let previews = await withTaskGroup(of: (Int, PreviewBox?).self, returning: [Int: UIImage].self) { group in
+            for (index, work) in works.enumerated() {
+                guard let prepared = work.prepared else { continue }
+                let fileURL = prepared.fileURL
+                let spec = work.source.spec
+                group.addTask {
+                    let image = await previewImage(for: fileURL, spec: spec, fallback: previewBox.image)
+                    return (index, image.map { PreviewBox(image: $0) })
+                }
+            }
+            var map: [Int: UIImage] = [:]
+            for await (index, box) in group {
+                if let box { map[index] = box.image }
+            }
+            return map
+        }
+        for (index, work) in works.enumerated() {
+            guard let prepared = work.prepared else {
+                if !Task.isCancelled {
+                    logDiag("真动态封面变体未生成", detail: "歌曲：\(trackName)（\(work.source.spec.name)）\n\(work.lastFailure)，锁屏该变体改用合成动态封面，下次播放重试", warning: true)
+                }
                 continue
             }
-            guard let preview = await previewImage(for: prepared.fileURL, spec: source.spec,
-                                                   fallback: fallbackPreview) else { continue }
-            logVariantPublished(trackName: trackName, spec: source.spec,
+            guard let preview = previews[index] else { continue }
+            logVariantPublished(trackName: trackName, spec: work.source.spec,
                                 label: prepared.label, fileURL: prepared.fileURL,
                                 report: prepared.report)
             results.append(PreparedVariant(
-                infoKey: source.spec.infoKey, fileURL: prepared.fileURL,
+                infoKey: work.source.spec.infoKey, specName: work.source.spec.name,
+                fileURL: prepared.fileURL,
                 artworkID: prepared.cacheKey, preview: preview))
         }
 
         for local in downloads.values { try? fm.removeItem(at: local) }
-        return results
+        let timingText = "下载 \(downloadMs)ms，导出 \(materializeMs)ms，缓存命中 \(cacheHits)/\(works.count)"
+        return (results, timingText)
+    }
+
+    /// Stable identity of a remote for download deduplication.
+    private static func remoteIdentity(_ remote: VariantSource.Remote) -> String {
+        switch remote {
+        case .netease(_, let url): return "netease:\(stableURLString(url))"
+        case .qqVID(let vid): return "qq:\(vid)"
+        }
+    }
+
+    /// Downloadable URL candidates for one attempt's remote,
+    /// best-first. QQ VIDs resolve only here, on a cache miss, so
+    /// cache hits cost no extra request.
+    private static func remoteCandidates(for remote: VariantSource.Remote, maxBytes: Int64) async -> [URL] {
+        switch remote {
+        case .netease(_, let url):
+            return [url]
+        case .qqVID(let vid):
+            do {
+                return try await LXCatalogService.qqDynamicCoverURLs(vid: vid, maxBytes: maxBytes)
+            } catch {
+                logger.info("QQ dynamic cover URL lookup failed vid=\(vid, privacy: .public) error=\(String(describing: error), privacy: .public)")
+                return []
+            }
+        }
+    }
+
+    /// Downloads the first candidate that succeeds. A NetEase 403
+    /// means the signed URL expired between resolution and
+    /// download: re-resolve it once and try again. QQ candidates
+    /// already carry alternate tiers and addresses.
+    private static func downloadFirstAvailable(candidates: [URL],
+                                               remote: VariantSource.Remote,
+                                               maxBytes: Int64) async -> URL? {
+        for candidate in candidates {
+            guard !Task.isCancelled else { return nil }
+            let outcome = await download(candidate, maxBytes: maxBytes)
+            if let local = outcome.url { return local }
+            if outcome.statusCode == 403, case .netease(let songID, _) = remote {
+                if let refreshed = try? await NeteaseAPI.songDynamicCover(id: songID),
+                   let refreshed, refreshed != candidate {
+                    logger.info("NetEase dynamic cover URL refreshed after 403 song=\(songID)")
+                    let retry = await download(refreshed, maxBytes: maxBytes)
+                    if let local = retry.url { return local }
+                }
+            }
+        }
+        return nil
     }
 
     /// Records exactly what was published for one variant — source
@@ -497,25 +946,11 @@ enum DynamicCoverResolver {
         String(format: "%.1f%%", Double(fraction) * 100)
     }
 
-    /// The downloadable URL for one attempt's remote. QQ VIDs
-    /// resolve to a URL only here, on a cache miss, so cache hits
-    /// cost no extra request; the caller downloads each distinct
-    /// URL once and shares it between variants.
-    private static func remoteURL(for remote: VariantSource.Remote, maxBytes: Int64) async -> URL? {
-        switch remote {
-        case .url(let url):
-            return url
-        case .qqVID(let vid):
-            do {
-                return try await LXCatalogService.qqDynamicCoverURL(vid: vid, maxBytes: maxBytes)
-            } catch {
-                logger.info("QQ dynamic cover URL lookup failed vid=\(vid, privacy: .public) error=\(String(describing: error), privacy: .public)")
-                return nil
-            }
-        }
-    }
-
-    private static func download(_ url: URL, maxBytes: Int64) async -> URL? {
+    /// Downloads one candidate video. The HTTP status rides along
+    /// so callers can tell an expired signature (403, worth one
+    /// re-resolve) from other failures, and so the log can name
+    /// the status instead of a generic download failure.
+    private static func download(_ url: URL, maxBytes: Int64) async -> (url: URL?, statusCode: Int?) {
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
@@ -523,29 +958,31 @@ enum DynamicCoverResolver {
         do {
             let (temporaryURL, response) = try await downloadSession.download(for: request)
             let fm = FileManager.default
+            let status = (response as? HTTPURLResponse)?.statusCode
             guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {
                 try? fm.removeItem(at: temporaryURL)
-                return nil
+                logger.info("Real cover download rejected status=\(status ?? 0) host=\(url.host ?? "?", privacy: .public)")
+                return (nil, status)
             }
             if http.expectedContentLength > maxBytes {
                 try? fm.removeItem(at: temporaryURL)
                 logger.info("Real cover download over size cap expected=\(http.expectedContentLength) cap=\(maxBytes)")
-                return nil
+                return (nil, status)
             }
             let size = Int64((try? temporaryURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             guard size > 0, size <= maxBytes else {
                 try? fm.removeItem(at: temporaryURL)
                 logger.info("Real cover download rejected size=\(size) cap=\(maxBytes)")
-                return nil
+                return (nil, status)
             }
             let destination = fm.temporaryDirectory
                 .appendingPathComponent("dynamic-cover-\(UUID().uuidString).mp4")
             try fm.moveItem(at: temporaryURL, to: destination)
-            return destination
+            return (destination, status)
         } catch {
             logger.info("Real cover download failed error=\(String(describing: error), privacy: .public)")
-            return nil
+            return (nil, nil)
         }
     }
 
@@ -657,58 +1094,110 @@ enum DynamicCoverResolver {
     /// it). Either way the result is validated before it is
     /// published into the cache. Returns the framing report, or
     /// nil on failure.
-    private static func materialize(localSource: URL, to destination: URL,
-                                    spec: VariantSpec,
-                                    lowResolution: Bool,
-                                    extensionFillAllowed: Bool) async -> FramingReport? {
-        guard let probe = await probe(localSource) else { return nil }
+    /// Why a materialize attempt failed, so cooldown policy and
+    /// diagnostics can tell a deterministic bad source apart from
+    /// a transient failure or a track-change cancellation.
+    enum MaterializeFailure: Sendable {
+        case cancelled
+        case probeFailed
+        case copyFailed
+        case exportFailed
+        case validationFailed
+    }
+
+    struct MaterializeOutcome: Sendable {
+        let report: FramingReport?
+        let failure: MaterializeFailure?
+    }
+
+    /// Materializes every variant built from one downloaded source:
+    /// the probe and bar detection run once, direct-reuse variants
+    /// copy, and the rest export from a single decode fanned out
+    /// to one writer per variant. Outcomes come back keyed by
+    /// spec name.
+    private static func materializeGroup(localSource: URL,
+                                         jobs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, extensionFillAllowed: Bool)]) async -> [String: MaterializeOutcome] {
+        guard let probe = await probe(localSource) else {
+            let failure: MaterializeFailure = Task.isCancelled ? .cancelled : .probeFailed
+            return Dictionary(uniqueKeysWithValues: jobs.map { ($0.spec.name, MaterializeOutcome(report: nil, failure: failure)) })
+        }
         let bars = await detectBars(url: localSource, duration: probe.duration)
         let contentRect = bars.contentRect
         let contentSize = CGSize(width: probe.displaySize.width * contentRect.width,
                                  height: probe.displaySize.height * contentRect.height)
-        guard contentSize.width > 0, contentSize.height > 0 else { return nil }
-        let targetAspect = spec.size.width / spec.size.height
-        let contentAspect = contentSize.width / contentSize.height
-        // Direct reuse additionally requires a silent source: the
-        // export paths drop audio, a copied file would keep it.
-        // A barred source never reuses — its bars are exactly what
-        // must not reach the lock screen.
-        let canReuse = !bars.hasBars
-            && abs(contentAspect - targetAspect) < 0.001
-            && probe.frameRate <= 60
-            && probe.duration <= maxDurationSeconds
-            && probe.isH264
-            && !probe.hasAudio
-        let mode: FramingMode
-        if canReuse {
-            let fm = FileManager.default
-            let temporary = temporaryURL(for: destination)
-            do {
-                try fm.copyItem(at: localSource, to: temporary)
-                try publish(temporary: temporary, to: destination)
-            } catch {
-                try? fm.removeItem(at: temporary)
-                return nil
-            }
-            mode = .directReuse
-        } else {
-            // Aspect-fill crop loss: the fraction of the content
-            // the crop would cut away on one axis. Past ~18% the
-            // subject's edges (ears, cover text) go with it, so
-            // extension fill takes over where allowed.
-            let cropLoss = 1 - min(contentAspect, targetAspect) / max(contentAspect, targetAspect)
-            let planned: FramingMode = (cropLoss > 0.18 && (extensionFillAllowed || bars.hasBars))
-                ? .extensionFill : .cropFill
-            guard let exported = await export(localSource: localSource, probe: probe,
-                                              to: destination, spec: spec,
-                                              lowResolution: lowResolution,
-                                              contentRect: contentRect,
-                                              plannedMode: planned) else { return nil }
-            mode = exported
+        guard contentSize.width > 0, contentSize.height > 0 else {
+            return Dictionary(uniqueKeysWithValues: jobs.map { ($0.spec.name, MaterializeOutcome(report: nil, failure: .probeFailed)) })
         }
-        guard await isValidRealVideo(at: destination, spec: spec) else { return nil }
-        return FramingReport(sourceSize: probe.displaySize, bars: bars,
-                             contentSize: contentSize, mode: mode)
+        let contentAspect = contentSize.width / contentSize.height
+
+        var outcomes: [String: MaterializeOutcome] = [:]
+        var modes: [String: FramingMode] = [:]
+        var exportJobs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, mode: FramingMode)] = []
+        for job in jobs {
+            let targetAspect = job.spec.size.width / job.spec.size.height
+            // Direct reuse additionally requires a silent source:
+            // the export paths drop audio, a copied file would
+            // keep it. A barred source never reuses — its bars are
+            // exactly what must not reach the lock screen.
+            let canReuse = !bars.hasBars
+                && abs(contentAspect - targetAspect) < 0.001
+                && probe.frameRate <= 60
+                && probe.duration <= maxDurationSeconds
+                && probe.isH264
+                && !probe.hasAudio
+            if canReuse {
+                let fm = FileManager.default
+                let temporary = temporaryURL(for: job.destination)
+                do {
+                    try fm.copyItem(at: localSource, to: temporary)
+                    try publish(temporary: temporary, to: job.destination)
+                    modes[job.spec.name] = .directReuse
+                } catch {
+                    try? fm.removeItem(at: temporary)
+                    outcomes[job.spec.name] = MaterializeOutcome(report: nil, failure: .copyFailed)
+                }
+            } else {
+                // Aspect-fill crop loss: the fraction of the
+                // content the crop would cut away on one axis.
+                // Past ~18% the subject's edges (ears, cover text)
+                // go with it, so extension fill takes over where
+                // allowed.
+                let cropLoss = 1 - min(contentAspect, targetAspect) / max(contentAspect, targetAspect)
+                let planned: FramingMode = (cropLoss > 0.18 && (job.extensionFillAllowed || bars.hasBars))
+                    ? .extensionFill : .cropFill
+                exportJobs.append((job.spec, job.destination, job.lowResolution, planned))
+            }
+        }
+
+        if !exportJobs.isEmpty {
+            let exported = await exportGroup(localSource: localSource, probe: probe,
+                                             jobs: exportJobs, contentRect: contentRect)
+            for job in exportJobs {
+                if let mode = exported[job.spec.name] {
+                    modes[job.spec.name] = mode
+                } else {
+                    outcomes[job.spec.name] = MaterializeOutcome(
+                        report: nil, failure: Task.isCancelled ? .cancelled : .exportFailed)
+                }
+            }
+        }
+
+        for job in jobs where outcomes[job.spec.name] == nil {
+            guard let mode = modes[job.spec.name] else {
+                outcomes[job.spec.name] = MaterializeOutcome(report: nil, failure: .exportFailed)
+                continue
+            }
+            if await isValidRealVideo(at: job.destination, spec: job.spec) {
+                outcomes[job.spec.name] = MaterializeOutcome(
+                    report: FramingReport(sourceSize: probe.displaySize, bars: bars,
+                                          contentSize: contentSize, mode: mode),
+                    failure: nil)
+            } else {
+                outcomes[job.spec.name] = MaterializeOutcome(
+                    report: nil, failure: Task.isCancelled ? .cancelled : .validationFailed)
+            }
+        }
+        return outcomes
     }
 
     /// Detects baked solid bars at the frame edges. Three frames
@@ -882,24 +1371,37 @@ enum DynamicCoverResolver {
     /// framing mode actually used (the composition path always
     /// crop-fills; extension fill needs the CPU path), or nil on
     /// failure.
-    private static func export(localSource: URL, probe: Probe, to destination: URL,
-                               spec: VariantSpec,
-                               lowResolution: Bool,
-                               contentRect: CGRect,
-                               plannedMode: FramingMode) async -> FramingMode? {
-        if probe.transform.isIdentity,
-           await exportWithReaderWriter(localSource: localSource, probe: probe,
-                                        to: destination, spec: spec,
-                                        lowResolution: lowResolution,
-                                        contentRect: contentRect,
-                                        mode: plannedMode) {
-            return plannedMode
+    /// Framed export for a group of variants sharing one source.
+    /// Upright sources export through one reader decode fanned
+    /// out to a writer per variant; any variant that path rejects
+    /// (and every rotated source) falls back to the composition
+    /// export individually. Returns the framing mode actually
+    /// used per spec name.
+    private static func exportGroup(localSource: URL, probe: Probe,
+                                    jobs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, mode: FramingMode)],
+                                    contentRect: CGRect) async -> [String: FramingMode] {
+        var modes: [String: FramingMode] = [:]
+        var remaining = jobs
+        if probe.transform.isIdentity {
+            let succeeded = await exportWithReaderWriter(localSource: localSource, probe: probe,
+                                                         outputs: jobs, contentRect: contentRect)
+            remaining = []
+            for job in jobs {
+                if succeeded.contains(job.spec.name) {
+                    modes[job.spec.name] = job.mode
+                } else {
+                    remaining.append(job)
+                }
+            }
         }
-        guard !Task.isCancelled else { return nil }
-        let composed = await exportWithComposition(localSource: localSource, probe: probe,
-                                                   to: destination, spec: spec,
-                                                   contentRect: contentRect)
-        return composed ? .cropFill : nil
+        for job in remaining {
+            guard !Task.isCancelled else { break }
+            let composed = await exportWithComposition(localSource: localSource, probe: probe,
+                                                       to: job.destination, spec: job.spec,
+                                                       contentRect: contentRect)
+            if composed { modes[job.spec.name] = .cropFill }
+        }
+        return modes
     }
 
     /// Decode → scale-to-fill → H.264 encode, mirroring the synthetic
@@ -911,15 +1413,79 @@ enum DynamicCoverResolver {
     /// NSInvalidArgumentException for scaling keys, so the
     /// aspect-fill crop/scale happens on the CPU (vImage) between
     /// the reader and the writer's pixel-buffer adaptor.
-    private static func exportWithReaderWriter(localSource: URL, probe: Probe, to destination: URL,
-                                               spec: VariantSpec,
-                                               lowResolution: Bool,
-                                               contentRect: CGRect,
-                                               mode: FramingMode) async -> Bool {
+    /// One writer pipeline in the fan-out export.
+    private final class FanOutWriter {
+        let spec: VariantSpec
+        let destination: URL
+        let temporary: URL
+        let mode: FramingMode
+        let width: Int
+        let height: Int
+        let writer: AVAssetWriter
+        let input: AVAssetWriterInput
+        let adaptor: AVAssetWriterInputPixelBufferAdaptor
+        var sessionStarted = false
+        var writtenFrames = 0
+        var lastEndTime = CMTime.zero
+        var failed = false
+
+        init?(spec: VariantSpec, destination: URL, temporary: URL,
+              mode: FramingMode, lowResolution: Bool, targetFPS: Int32) {
+            self.spec = spec
+            self.destination = destination
+            self.temporary = temporary
+            self.mode = mode
+            let width = Int(spec.size.width)
+            let height = Int(spec.size.height)
+            self.width = width
+            self.height = height
+            guard let writer = try? AVAssetWriter(outputURL: temporary, fileType: .mp4) else {
+                return nil
+            }
+            self.writer = writer
+            let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: width,
+                AVVideoHeightKey: height,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: lowResolution ? 1_200_000 : 3_000_000,
+                    AVVideoExpectedSourceFrameRateKey: targetFPS,
+                ],
+            ])
+            self.input = input
+            // Frames arrive already framed to the variant size (see
+            // framedFrame), so the writer consumes pooled pixel
+            // buffers exactly like the synthetic renderer does.
+            self.adaptor = AVAssetWriterInputPixelBufferAdaptor(
+                assetWriterInput: input,
+                sourcePixelBufferAttributes: [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                    kCVPixelBufferWidthKey as String: width,
+                    kCVPixelBufferHeightKey as String: height,
+                ])
+            guard writer.canAdd(input) else { return nil }
+            writer.add(input)
+        }
+
+        func fail() {
+            failed = true
+            if writer.status == .writing { writer.cancelWriting() }
+            try? FileManager.default.removeItem(at: temporary)
+        }
+    }
+
+    /// Decodes the source once and fans each kept frame out to
+    /// every variant writer, framing per variant on the CPU.
+    /// Returns the spec names whose files were published. A
+    /// writer that stalls or rejects a frame fails alone; the
+    /// remaining variants keep exporting from the same decode.
+    private static func exportWithReaderWriter(localSource: URL, probe: Probe,
+                                               outputs: [(spec: VariantSpec, destination: URL, lowResolution: Bool, mode: FramingMode)],
+                                               contentRect: CGRect) async -> Set<String> {
         let asset = AVURLAsset(url: localSource)
         guard let tracks = try? await asset.loadTracks(withMediaType: .video),
               let sourceTrack = tracks.first else {
-            return false
+            return []
         }
         let exportSeconds = min(probe.duration, maxDurationSeconds)
         let timeRange = CMTimeRange(start: .zero,
@@ -932,10 +1498,9 @@ enum DynamicCoverResolver {
         do {
             reader = try AVAssetReader(asset: asset)
         } catch {
-            return false
+            return []
         }
         reader.timeRange = timeRange
-        let width = Int(spec.size.width), height = Int(spec.size.height)
         // Pixel format only. Size and scaling keys belong to the
         // writer side; handing them to the reader throws
         // NSInvalidArgumentException at init, which Swift error
@@ -943,127 +1508,127 @@ enum DynamicCoverResolver {
         let output = AVAssetReaderTrackOutput(track: sourceTrack, outputSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
         ])
-        guard reader.canAdd(output) else { return false }
+        guard reader.canAdd(output) else { return [] }
         reader.add(output)
 
-        let temporary = temporaryURL(for: destination)
-        let fm = FileManager.default
-        let writer: AVAssetWriter
-        do {
-            writer = try AVAssetWriter(outputURL: temporary, fileType: .mp4)
-        } catch {
-            return false
+        var writers: [FanOutWriter] = []
+        for job in outputs {
+            if let writer = FanOutWriter(spec: job.spec, destination: job.destination,
+                                         temporary: temporaryURL(for: job.destination),
+                                         mode: job.mode, lowResolution: job.lowResolution,
+                                         targetFPS: targetFPS) {
+                writers.append(writer)
+            }
         }
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: width,
-            AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: lowResolution ? 1_200_000 : 3_000_000,
-                AVVideoExpectedSourceFrameRateKey: targetFPS,
-            ],
-        ])
-        // Frames arrive already framed to the variant size (see
-        // framedFrame), so the writer consumes pooled pixel
-        // buffers exactly like the synthetic renderer does.
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: input,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-            ])
-        guard writer.canAdd(input) else { return false }
-        writer.add(input)
-        guard reader.startReading(), writer.startWriting() else {
-            try? fm.removeItem(at: temporary)
-            return false
+        guard !writers.isEmpty, reader.startReading() else {
+            for writer in writers { writer.fail() }
+            return []
+        }
+        for writer in writers where !writer.writer.startWriting() {
+            writer.fail()
+        }
+        writers.removeAll { $0.failed }
+        guard !writers.isEmpty else {
+            reader.cancelReading()
+            return []
         }
 
         var started = false
-        var writtenFrames = 0
         var firstPTS = CMTime.zero
         var lastKeptSeconds = -Double.greatestFiniteMagnitude
-        var lastEndTime = CMTime.zero
-        while reader.status == .reading {
+        while reader.status == .reading, writers.contains(where: { !$0.failed }) {
             guard !Task.isCancelled else {
                 reader.cancelReading()
-                writer.cancelWriting()
-                try? fm.removeItem(at: temporary)
-                return false
+                for writer in writers { writer.fail() }
+                return []
             }
             guard let sample = output.copyNextSampleBuffer() else { break }
             let pts = CMSampleBufferGetPresentationTimeStamp(sample)
             let ptsSeconds = pts.seconds
             guard ptsSeconds.isFinite else { continue }
             if started, ptsSeconds - lastKeptSeconds < frameInterval - 0.001 { continue }
-            // Decode output is at the source's natural size; frame
-            // it to the variant size on the CPU. A frame that
-            // cannot be converted is skipped, exactly like a frame
-            // whose timing copy failed before.
-            guard let imageBuffer = CMSampleBufferGetImageBuffer(sample),
-                  let pool = adaptor.pixelBufferPool,
-                  let scaled = Self.framedFrame(from: imageBuffer, targetWidth: width,
-                                                targetHeight: height, pool: pool,
-                                                contentRect: contentRect,
-                                                mode: mode) else { continue }
+            guard let imageBuffer = CMSampleBufferGetImageBuffer(sample) else { continue }
+            // Frame the sample for every live writer first; the
+            // session timeline anchors on the first frame that
+            // converts for at least one writer, so a skipped first
+            // frame cannot leave a gap at time zero.
+            var framed: [(FanOutWriter, CVPixelBuffer)] = []
+            for writer in writers where !writer.failed {
+                guard let pool = writer.adaptor.pixelBufferPool,
+                      let scaled = Self.framedFrame(from: imageBuffer, targetWidth: writer.width,
+                                                    targetHeight: writer.height, pool: pool,
+                                                    contentRect: contentRect,
+                                                    mode: writer.mode) else { continue }
+                framed.append((writer, scaled))
+            }
+            guard !framed.isEmpty else { continue }
             if !started {
-                // Rebase onto a zero-based timeline so the published
-                // file's first frame sits at time zero, where the
-                // preview generator looks for it. Anchored on the
-                // first frame that actually converts, so a skipped
-                // first frame cannot leave a gap at time zero.
                 firstPTS = pts
-                writer.startSession(atSourceTime: .zero)
+                for writer in writers where !writer.failed {
+                    writer.writer.startSession(atSourceTime: .zero)
+                    writer.sessionStarted = true
+                }
                 started = true
             }
-            // Stall timeout aligned with renderSyntheticVideo: an
-            // encoder that stops accepting data without erroring
-            // must not spin here until the track changes.
-            let waitStarted = Date()
-            while !input.isReadyForMoreMediaData {
-                guard !Task.isCancelled, writer.status == .writing,
-                      Date().timeIntervalSince(waitStarted) < 2 else {
-                    reader.cancelReading()
-                    writer.cancelWriting()
-                    try? fm.removeItem(at: temporary)
-                    return false
-                }
-                try? await Task.sleep(nanoseconds: 4_000_000)
-            }
             let rebasedPTS = pts - firstPTS
-            guard adaptor.append(scaled, withPresentationTime: rebasedPTS) else {
-                reader.cancelReading()
-                writer.cancelWriting()
-                try? fm.removeItem(at: temporary)
-                return false
-            }
-            writtenFrames += 1
-            lastKeptSeconds = ptsSeconds
             let sampleDuration = CMSampleBufferGetDuration(sample)
-            lastEndTime = sampleDuration.isNumeric ? rebasedPTS + sampleDuration : rebasedPTS
+            var appendedAny = false
+            for (writer, scaled) in framed {
+                // Stall timeout aligned with renderSyntheticVideo:
+                // an encoder that stops accepting data without
+                // erroring must not spin here until the track
+                // changes. A stalled writer fails alone.
+                let waitStarted = Date()
+                var stalled = false
+                while !writer.input.isReadyForMoreMediaData {
+                    if Task.isCancelled {
+                        reader.cancelReading()
+                        for item in writers { item.fail() }
+                        return []
+                    }
+                    guard writer.writer.status == .writing,
+                          Date().timeIntervalSince(waitStarted) < 2 else {
+                        stalled = true
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 4_000_000)
+                }
+                if stalled || !writer.adaptor.append(scaled, withPresentationTime: rebasedPTS) {
+                    writer.fail()
+                    continue
+                }
+                writer.writtenFrames += 1
+                writer.lastEndTime = sampleDuration.isNumeric ? rebasedPTS + sampleDuration : rebasedPTS
+                appendedAny = true
+            }
+            if appendedAny { lastKeptSeconds = ptsSeconds }
         }
-        guard started, writtenFrames > 0, reader.status == .completed,
-              writer.status == .writing, !Task.isCancelled else {
-            if writer.status == .writing { writer.cancelWriting() }
-            try? fm.removeItem(at: temporary)
-            return false
+
+        var succeeded: Set<String> = []
+        let readerCompleted = reader.status == .completed
+        for writer in writers {
+            guard !writer.failed, started, writer.writtenFrames > 0,
+                  readerCompleted, writer.writer.status == .writing,
+                  !Task.isCancelled else {
+                writer.fail()
+                continue
+            }
+            writer.input.markAsFinished()
+            writer.writer.endSession(atSourceTime: writer.lastEndTime)
+            await writer.writer.finishWriting()
+            guard writer.writer.status == .completed, !Task.isCancelled else {
+                writer.fail()
+                continue
+            }
+            do {
+                try publish(temporary: writer.temporary, to: writer.destination)
+                succeeded.insert(writer.spec.name)
+                logger.info("Real cover reader export done variant=\(writer.spec.name, privacy: .public) frames=\(writer.writtenFrames) fps=\(targetFPS)")
+            } catch {
+                writer.fail()
+            }
         }
-        input.markAsFinished()
-        writer.endSession(atSourceTime: lastEndTime)
-        await writer.finishWriting()
-        guard writer.status == .completed, !Task.isCancelled else {
-            try? fm.removeItem(at: temporary)
-            return false
-        }
-        do {
-            try publish(temporary: temporary, to: destination)
-            logger.info("Real cover reader export done frames=\(writtenFrames) fps=\(targetFPS)")
-            return true
-        } catch {
-            try? fm.removeItem(at: temporary)
-            return false
-        }
+        return succeeded
     }
 
     /// Frames one decoded frame into a pooled target-size buffer:
@@ -1471,24 +2036,46 @@ enum DynamicCoverResolver {
     /// bitmap format the encoder consumes, so the system's
     /// preview-to-video crossfade has no visible jump.
     private static func syntheticArtworks(for image: UIImage, key: String,
+                                          specs: [VariantSpec],
                                           lowResolution: Bool) async -> [String: MPMediaItemAnimatedArtwork] {
-        guard !Task.isCancelled, let cgImage = uprightCGImage(image),
+        guard !specs.isEmpty, !Task.isCancelled, let cgImage = uprightCGImage(image),
               let pixels = UIImage(cgImage: cgImage).pngData() else { return [:] }
         // The normalized image content distinguishes a placeholder from its replacement.
         let contentID = sha256Hex(pixels)
         let resourceID = "\(syntheticRenderVersion)-\(sha256Hex(Data(key.utf8)))-\(contentID)-\(lowResolution ? "lo" : "hi")"
         guard !Task.isCancelled else { return [:] }
         let source = RenderSource(image: cgImage)
-        let specs = variantSpecs(lowResolution: lowResolution)
-        async let first = cache.syntheticVideo(source: source, size: specs[0].size,
-                                               identifier: "\(resourceID)-\(specs[0].name)", lowResolution: lowResolution)
-        async let second = cache.syntheticVideo(source: source, size: specs[1].size,
-                                                identifier: "\(resourceID)-\(specs[1].name)", lowResolution: lowResolution)
-        let leases = await [first, second]
+        // Render the requested variants concurrently; a variant
+        // whose lease comes back nil gets one retry, because a
+        // missing shape (above all 3x4) keeps the lock screen out
+        // of the immersive presentation.
+        var leases: [String: VideoLease] = [:]
+        await withTaskGroup(of: (String, VideoLease?).self) { group in
+            for spec in specs {
+                group.addTask {
+                    (spec.name, await cache.syntheticVideo(source: source, size: spec.size,
+                                                           identifier: "\(resourceID)-\(spec.name)",
+                                                           lowResolution: lowResolution))
+                }
+            }
+            for await (name, lease) in group {
+                if let lease { leases[name] = lease }
+            }
+        }
+        for spec in specs where leases[spec.name] == nil {
+            guard !Task.isCancelled else { break }
+            if let lease = await cache.syntheticVideo(source: source, size: spec.size,
+                                                      identifier: "\(resourceID)-\(spec.name)",
+                                                      lowResolution: lowResolution) {
+                leases[spec.name] = lease
+            } else {
+                logDiag("合成动态封面变体未生成", detail: "变体 \(spec.name) 渲染重试后仍失败，锁屏该变体无动态呈现", warning: true)
+            }
+        }
         guard !Task.isCancelled else { return [:] }
         var result: [String: MPMediaItemAnimatedArtwork] = [:]
-        for (spec, lease) in zip(specs, leases) {
-            guard let lease else { continue }
+        for spec in specs {
+            guard let lease = leases[spec.name] else { continue }
             let identifier = "\(resourceID)-\(spec.name)"
             // Box the preview: the handlers are @Sendable and
             // UIImage's Sendable conformance is SDK-dependent.
@@ -1734,6 +2321,10 @@ enum DynamicCoverResolver {
     }
 
     private static func setNegativeCache(_ key: String) {
+        setTimestampCache(key)
+    }
+
+    private static func setTimestampCache(_ key: String) {
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key)
     }
 
@@ -1741,22 +2332,44 @@ enum DynamicCoverResolver {
         UserDefaults.standard.removeObject(forKey: key)
     }
 
-    // MARK: - Materialize-failure cooldown (UserDefaults, 1-hour TTL)
+    // MARK: - Materialize-failure cooldown
 
+    /// Deterministic validation failures cool down for an hour
+    /// under `dynamicCover.fail.`; transient probe/export/copy
+    /// failures cool down for ten minutes under
+    /// `dynamicCover.failShort.`. Two key families keep the TTLs
+    /// independent without storing durations.
     private static func failureCooldownKey(_ cacheKey: String) -> String {
         "dynamicCover.fail.\(cacheKey)"
     }
 
-    private static func isFailureCooledDown(_ cacheKey: String) -> Bool {
-        isTimestampCached(failureCooldownKey(cacheKey), ttl: materializeFailTTL)
+    private static func transientCooldownKey(_ cacheKey: String) -> String {
+        "dynamicCover.failShort.\(cacheKey)"
     }
 
-    private static func setFailureCooldown(_ cacheKey: String) {
-        setNegativeCache(failureCooldownKey(cacheKey))
+    /// Seconds until this attempt may retry, or nil when it is not
+    /// cooled down. Callers check cache validity first: a valid
+    /// file is never blocked by a cooldown.
+    private static func failureCooldownRemaining(_ cacheKey: String) -> Int? {
+        let now = Date().timeIntervalSince1970
+        let longStamp = UserDefaults.standard.double(forKey: failureCooldownKey(cacheKey))
+        if longStamp > 0, now - longStamp < materializeFailTTL {
+            return Int(materializeFailTTL - (now - longStamp))
+        }
+        let shortStamp = UserDefaults.standard.double(forKey: transientCooldownKey(cacheKey))
+        if shortStamp > 0, now - shortStamp < transientFailTTL {
+            return Int(transientFailTTL - (now - shortStamp))
+        }
+        return nil
+    }
+
+    private static func setFailureCooldown(_ cacheKey: String, long: Bool) {
+        setTimestampCache(long ? failureCooldownKey(cacheKey) : transientCooldownKey(cacheKey))
     }
 
     private static func clearFailureCooldown(_ cacheKey: String) {
         clearNegativeCache(failureCooldownKey(cacheKey))
+        clearNegativeCache(transientCooldownKey(cacheKey))
     }
 
     // MARK: - File cache (leases + trim)
@@ -1858,11 +2471,18 @@ enum DynamicCoverResolver {
 
         func clear() { trim(keeping: 0, maxBytes: 0) }
 
-        /// Keeps the newest `keep` unretained files within a total
-        /// byte budget, evicting least-recently-used first. Files
-        /// held by a live lease or an in-flight render are never
-        /// deleted, but their bytes still count against the budget
-        /// so the directory stays bounded.
+        /// Keeps the newest unretained files within per-class
+        /// count quotas and a total byte budget, evicting
+        /// least-recently-used first. Real provider covers
+        /// (`netease-dynamic-` / `qq-dynamic-` files) and synthetic
+        /// loops have separate quotas so neither class can evict
+        /// the other into a rebuild; when the byte budget binds,
+        /// synthetic files (cheap to re-render) go before real
+        /// ones (a network round trip to rebuild). Files held by
+        /// a live lease or an in-flight render are never deleted,
+        /// but their bytes still count against the budget so the
+        /// directory stays bounded. `keep == 0` clears everything
+        /// evictable.
         private func trim(keeping keep: Int, maxBytes: Int64) {
             let fm = FileManager.default
             guard let files = try? fm.contentsOfDirectory(at: cacheDirectory,
@@ -1873,6 +2493,10 @@ enum DynamicCoverResolver {
             }
             func size(of url: URL) -> Int64 {
                 Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            }
+            func isReal(_ url: URL) -> Bool {
+                let name = url.lastPathComponent
+                return name.hasPrefix("netease-dynamic-") || name.hasPrefix("qq-dynamic-")
             }
             var totalBytes: Int64 = 0
             var eligible: [URL] = []
@@ -1888,13 +2512,36 @@ enum DynamicCoverResolver {
                 let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 return a > b
             }
-            var kept = 0
+            // First pass: per-class count quotas, newest first.
+            var keptReal = 0
+            var keptSynthetic = 0
+            var survivors: [URL] = []
             for file in eligible {
-                let fileSize = size(of: file)
-                if kept < keep && totalBytes + fileSize <= maxBytes {
-                    kept += 1
-                    totalBytes += fileSize
+                if keep == 0 {
+                    try? fm.removeItem(at: file)
+                    continue
+                }
+                if isReal(file) {
+                    if keptReal < maxRealCacheFiles { keptReal += 1; survivors.append(file) }
+                    else { try? fm.removeItem(at: file) }
                 } else {
+                    if keptSynthetic < maxSyntheticCacheFiles { keptSynthetic += 1; survivors.append(file) }
+                    else { try? fm.removeItem(at: file) }
+                }
+            }
+            // Second pass: byte budget, synthetic oldest first.
+            var survivorBytes = totalBytes + survivors.reduce(Int64(0)) { $0 + size(of: $1) }
+            if survivorBytes > maxBytes {
+                let evictionOrder = survivors.sorted { a, b in
+                    let aReal = isReal(a), bReal = isReal(b)
+                    if aReal != bReal { return !aReal }
+                    let aDate = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let bDate = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return aDate < bDate
+                }
+                for file in evictionOrder {
+                    guard survivorBytes > maxBytes else { break }
+                    survivorBytes -= size(of: file)
                     try? fm.removeItem(at: file)
                 }
             }

@@ -1470,6 +1470,17 @@ enum LXCatalogService {
         let albumMid: String?
         let songVSCount: Int
         let albumChecked: Bool
+        /// Non-empty `vs` indices on the song detail, for diagnostics:
+        /// distinguishes "vs truly empty" from "vs carries VIDs at
+        /// indices this chain does not read".
+        let vsNonEmptyIndices: [Int]
+        /// Where each VID came from ("歌曲级 vs[25]", "专辑级
+        /// dynamicCoverVid", …), for the per-track decision log.
+        let portraitSource: String?
+        let squareSource: String?
+        /// How the album MID was located ("曲目元数据" / "歌曲详情" /
+        /// "数字ID反查" / "未定位").
+        let albumMidSource: String
     }
 
     /// A QQ dynamic-cover lookup failure pinned to the stage that
@@ -1479,9 +1490,11 @@ enum LXCatalogService {
     struct QQDynamicCoverLookupError: LocalizedError {
         let stage: String
         let code: Int?
+        var detail: String? = nil
 
         var errorDescription: String? {
             "QQ \(stage)查询失败" + (code.map { "（code \($0)）" } ?? "")
+                + (detail.map { "：\($0)" } ?? "")
         }
     }
 
@@ -1499,8 +1512,12 @@ enum LXCatalogService {
                                    includeAlbum: Bool) async throws -> QQDynamicCoverVIDs {
         var portrait: String?
         var square: String?
+        var portraitSource: String?
+        var squareSource: String?
         var resolvedAlbumMid = firstText(albumMid)
+        var albumMidSource = resolvedAlbumMid == nil ? "未定位" : "曲目元数据"
         var songVSCount = 0
+        var vsNonEmptyIndices: [Int] = []
         var albumChecked = false
 
         // Song level first: it is the cover published for this exact
@@ -1519,13 +1536,30 @@ enum LXCatalogService {
         guard let trackInfo else {
             throw QQDynamicCoverLookupError(stage: "歌曲详情", code: nil)
         }
+        // A missing or non-array `vs` is the same class of schema
+        // drift as a missing track_info: inconclusive, never proof
+        // of "no dynamic cover".
+        guard trackInfo["vs"] is [Any] else {
+            throw QQDynamicCoverLookupError(stage: "歌曲详情", code: nil,
+                                            detail: "vs 字段缺失或形态不识别")
+        }
         let vs = qqVideoIDList(trackInfo["vs"])
         songVSCount = vs.count
-        if vs.indices.contains(25) { portrait = vs[25] }
-        if vs.indices.contains(10) { square = vs[10] }
+        vsNonEmptyIndices = vs.enumerated().compactMap { index, vid in
+            (vid?.isEmpty == false) ? index : nil
+        }
+        if vs.indices.contains(25), let vid = vs[25], !vid.isEmpty {
+            portrait = vid
+            portraitSource = "歌曲级 vs[25]"
+        }
+        if vs.indices.contains(10), let vid = vs[10], !vid.isEmpty {
+            square = vid
+            squareSource = "歌曲级 vs[10]"
+        }
         if resolvedAlbumMid == nil {
             let album = trackInfo["album"] as? [String: Any]
             resolvedAlbumMid = firstText(album?["mid"], album?["album_mid"], trackInfo["albummid"])
+            if resolvedAlbumMid != nil { albumMidSource = "歌曲详情" }
         }
 
         if includeAlbum, portrait == nil || square == nil {
@@ -1535,6 +1569,7 @@ enum LXCatalogService {
                 // its failure as "album unknown", never as a lookup
                 // failure that discards song-level results.
                 resolvedAlbumMid = try? await qqAlbumMid(songID: songID)
+                if resolvedAlbumMid != nil { albumMidSource = "数字ID反查" }
             }
             if let albumMid = resolvedAlbumMid {
                 do {
@@ -1546,11 +1581,22 @@ enum LXCatalogService {
                     }
                     albumChecked = true
                     if portrait == nil {
-                        portrait = firstText(basic["dynamicCoverVid"])
-                            ?? qqHeadMediaVID(basic["headMediaList"])
+                        if let vid = qqVIDText(basic["dynamicCoverVid"]) {
+                            portrait = vid
+                            portraitSource = "专辑级 dynamicCoverVid"
+                        } else if let vid = qqHeadMediaVID(basic["headMediaList"], excluding: square) {
+                            portrait = vid
+                            portraitSource = "专辑级 headMediaList"
+                        }
                     }
                     if square == nil {
-                        square = firstText(basic["headVideoVid"])
+                        if let vid = qqVIDText(basic["headVideoVid"]) {
+                            square = vid
+                            squareSource = "专辑级 headVideoVid"
+                        } else if let vid = qqHeadMediaVID(basic["headMediaList"], excluding: portrait) {
+                            square = vid
+                            squareSource = "专辑级 headMediaList"
+                        }
                     }
                 } catch {
                     // Keep any song-level VID already found; only a
@@ -1562,51 +1608,78 @@ enum LXCatalogService {
             }
         }
 
+        // `vs` carries VIDs but neither cover slot (25/10) is among
+        // them and the album level found nothing either: the answer
+        // is inconclusive (QQ may have moved the cover slots), so
+        // throw instead of letting the caller negative-cache a
+        // possibly wrong "no cover" verdict. The non-empty indices
+        // ride along for the diagnostic log.
+        if portrait == nil, square == nil, !vsNonEmptyIndices.isEmpty {
+            throw QQDynamicCoverLookupError(
+                stage: "歌曲详情", code: nil,
+                detail: "vs 非空下标 \(vsNonEmptyIndices)，但 25/10 槽位为空")
+        }
+
         return QQDynamicCoverVIDs(portraitVID: portrait, squareVID: square,
                                   albumMid: resolvedAlbumMid,
                                   songVSCount: songVSCount,
-                                  albumChecked: albumChecked)
+                                  albumChecked: albumChecked,
+                                  vsNonEmptyIndices: vsNonEmptyIndices,
+                                  portraitSource: portraitSource,
+                                  squareSource: squareSource,
+                                  albumMidSource: albumMidSource)
     }
 
-    /// Resolves a dynamic-cover VID to a downloadable MP4 URL: the
-    /// highest `filetype` tier that answered `code == 0` and fits
-    /// `maxBytes` (tiers without a reported size are accepted and left
-    /// to the download cap). Returns nil when no tier is usable; throws
-    /// only when the lookup request itself fails.
-    static func qqDynamicCoverURL(vid: String, maxBytes: Int64) async throws -> URL? {
+    /// Resolves a dynamic-cover VID to downloadable MP4 URL
+    /// candidates: every `code == 0` tier that fits `maxBytes`
+    /// (tiers without a reported size are accepted and left to the
+    /// download cap), highest `filetype` first, and within a tier
+    /// every address element in order. Returning all candidates lets
+    /// the caller fall through to the next address when a download
+    /// fails (expired signature, dead CDN node) instead of abandoning
+    /// the cover. Empty when no tier is usable; throws only when the
+    /// lookup request itself fails.
+    static func qqDynamicCoverURLs(vid: String, maxBytes: Int64) async throws -> [URL] {
+        guard !vid.isEmpty else { return [] }
         let data = try await qqMusicuData(
             module: "music.stream.MvUrlProxy", method: "GetMvUrls",
             param: ["vids": [vid], "request_type": 10003, "addrtype": 3, "format": 264],
             stage: "封面视频地址")
         guard let entry = data?[vid] as? [String: Any],
-              let tiers = entry["mp4"] as? [[String: Any]] else { return nil }
+              let tiers = entry["mp4"] as? [[String: Any]] else { return [] }
         let usable = tiers
             .filter { int($0["code"]) == 0 }
             .sorted { (int($0["filetype"]) ?? 0) > (int($1["filetype"]) ?? 0) }
+        var candidates: [URL] = []
         for tier in usable {
             if let size = qqTierSize(tier), size > maxBytes { continue }
-            guard let raw = qqURLText(tier["freeflow_url"], tier["url"], tier["comm_url"]),
-                  let url = normalizedImageURL(raw).flatMap(URL.init(string:)) else { continue }
-            return url
-        }
-        return nil
-    }
-
-    /// First usable URL string among `GetMvUrls` tier fields. The
-    /// endpoint returns each address field as an array of strings
-    /// (verified live 2026-12-13: `freeflow_url` is `["https://…"]`),
-    /// which the generic `text` helper does not unwrap, so array
-    /// elements are searched explicitly.
-    private static func qqURLText(_ values: Any?...) -> String? {
-        for value in values {
-            if let string = text(value), !string.isEmpty { return string }
-            if let array = value as? [Any] {
-                for element in array {
-                    if let string = text(element), !string.isEmpty { return string }
-                }
+            for key in ["freeflow_url", "url", "comm_url"] {
+                collectTierURLs(tier[key], into: &candidates)
             }
         }
-        return nil
+        return candidates
+    }
+
+    /// Collects every usable URL string among `GetMvUrls` tier
+    /// fields. The endpoint returns each address field as an array
+    /// of strings (verified live 2026-12-13: `freeflow_url` is
+    /// `["https://…"]`); dictionaries carrying the URL under a
+    /// url-ish key and one level of nesting are unwrapped too.
+    private static func collectTierURLs(_ value: Any?, into urls: inout [URL]) {
+        switch value {
+        case let raw as String:
+            if let url = normalizedImageURL(raw).flatMap(URL.init(string:)) {
+                urls.append(url)
+            }
+        case let list as [Any]:
+            for item in list { collectTierURLs(item, into: &urls) }
+        case let dict as [String: Any]:
+            for key in ["url", "freeflow_url", "comm_url", "src"] {
+                collectTierURLs(dict[key], into: &urls)
+            }
+        default:
+            break
+        }
     }
 
     /// One anonymous musicu.fcg call for the dynamic-cover chain. The
@@ -1619,6 +1692,28 @@ enum LXCatalogService {
     private static func qqMusicuData(module: String, method: String,
                                      param: [String: Any],
                                      stage: String) async throws -> [String: Any]? {
+        do {
+            return try await qqMusicuDataOnce(module: module, method: method,
+                                              param: param, stage: stage)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as QQDynamicCoverLookupError where error.code != nil {
+            // A business rejection is an answer, not a transient
+            // failure; retrying the identical request cannot help.
+            throw error
+        } catch {
+            // One retry for transport-level transients (timeout, lost
+            // connection, HTTP 5xx) so a single network hiccup does
+            // not cost the cover for this play.
+            try await Task.sleep(nanoseconds: 800_000_000)
+            return try await qqMusicuDataOnce(module: module, method: method,
+                                              param: param, stage: stage)
+        }
+    }
+
+    private static func qqMusicuDataOnce(module: String, method: String,
+                                         param: [String: Any],
+                                         stage: String) async throws -> [String: Any]? {
         let payload: [String: Any] = [
             "comm": ["ct": 24, "cv": 1859, "uin": "0"],
             "req": ["module": module, "method": method, "param": param],
@@ -1633,10 +1728,23 @@ enum LXCatalogService {
         request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
         request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200,
-              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw QQDynamicCoverLookupError(stage: stage, code: nil)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw QQDynamicCoverLookupError(stage: stage, code: nil,
+                                            detail: "网络请求失败")
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            throw QQDynamicCoverLookupError(stage: stage, code: nil,
+                                            detail: "HTTP \(status)")
+        }
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw QQDynamicCoverLookupError(stage: stage, code: nil,
+                                            detail: "响应不是 JSON 对象")
         }
         if let code = int(root["code"]), code != 0 {
             throw QQDynamicCoverLookupError(stage: stage, code: code)
@@ -1646,6 +1754,13 @@ enum LXCatalogService {
         }
         if let code = int(req["code"]), code != 0 {
             throw QQDynamicCoverLookupError(stage: stage, code: code)
+        }
+        // A present but non-object `data` is schema drift, not an
+        // empty answer: throw so no caller mistakes it for "no
+        // cover". Absent or null data stays a plain nil.
+        if let rawData = req["data"], !(rawData is NSNull), !(rawData is [String: Any]) {
+            throw QQDynamicCoverLookupError(stage: stage, code: nil,
+                                            detail: "data 形态不识别")
         }
         return req["data"] as? [String: Any]
     }
@@ -1667,18 +1782,38 @@ enum LXCatalogService {
     /// keep their meaning.
     private static func qqVideoIDList(_ value: Any?) -> [String?] {
         guard let list = value as? [Any] else { return [] }
-        return list.map { item in
-            if let dict = item as? [String: Any] {
-                return firstText(dict["vid"], dict["id"], dict["videoVid"])
+        return list.map { qqVIDText($0) }
+    }
+
+    /// Extracts a VID from the shapes QQ uses for cover fields: a
+    /// plain string, a dictionary carrying it under a vid-ish key,
+    /// or an array whose first usable element holds it. Unlike the
+    /// generic `text` helper this never concatenates dictionary
+    /// values, which would fabricate a garbage VID.
+    private static func qqVIDText(_ value: Any?) -> String? {
+        switch value {
+        case let raw as String:
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case let dict as [String: Any]:
+            for key in ["vid", "id", "videoVid", "v_id"] {
+                if let vid = qqVIDText(dict[key]) { return vid }
             }
-            return firstText(item)
+            return nil
+        case let list as [Any]:
+            for item in list {
+                if let vid = qqVIDText(item) { return vid }
+            }
+            return nil
+        default:
+            return nil
         }
     }
 
-    private static func qqHeadMediaVID(_ value: Any?) -> String? {
+    private static func qqHeadMediaVID(_ value: Any?, excluding excluded: String?) -> String? {
         guard let list = value as? [[String: Any]] else { return nil }
         for item in list {
-            if let vid = firstText(item["vid"], item["id"]) { return vid }
+            if let vid = qqVIDText(item), vid != excluded { return vid }
         }
         return nil
     }

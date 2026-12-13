@@ -11,10 +11,23 @@ import Security
 final class LXUserAPIService: ObservableObject {
     struct ResolvedURL {
         let url: URL
+        /// The tier the stream is verified to play at: the
+        /// file-measured tier when the header could be read, else
+        /// the source's returned label. Never a tier the file was
+        /// measured below.
         let quality: String
         /// The catalogue platform that really served the file (differs from the song's own platform when a
         /// cross-platform match supplied it). nil = the song's own platform.
         var platform: String? = nil
+        /// The tier label exactly as the source returned it
+        /// (`type` / `quality` / `format`), kept beside the
+        /// verified tier so a label the file contradicted stays
+        /// visible in the log instead of being silently replaced.
+        var providerLabel: String? = nil
+        /// Canonical tier measured from the audio file header
+        /// during resolution; nil when the header could not be
+        /// read (the label then stands, unverified).
+        var measuredQuality: String? = nil
     }
 
     struct ResolvedLyrics {
@@ -536,6 +549,23 @@ final class LXUserAPIService: ObservableObject {
         var attempts: [String] = []
         let globalWanted = Self.normalizedQuality(Self.requestedToken(for: quality))
         let globalWantedRank = Self.qualityRank(globalWanted)
+        // File-header measurements, cached per URL for this
+        // resolve: the script's label is a claim, the header is
+        // evidence. Acceptance and step-down decisions below run
+        // on the measured tier whenever one could be read, so a
+        // lower-tier file can never masquerade as the requested
+        // tier, and a tier measured below the request counts as
+        // unavailable and the ladder keeps descending.
+        var measuredCache: [String: String] = [:]
+        var measuredMissed = Set<String>()
+        func measure(_ url: URL, duration: TimeInterval) async -> String? {
+            let key = url.absoluteString
+            if let hit = measuredCache[key] { return hit }
+            if measuredMissed.contains(key) { return nil }
+            let result = await RemoteAudioInspector.measuredQuality(of: url, duration: duration, timeout: 2.5)
+            if let result { measuredCache[key] = result } else { measuredMissed.insert(key) }
+            return result
+        }
         func logAttemptSummary(final: String) {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "音源请求",
@@ -680,13 +710,18 @@ final class LXUserAPIService: ObservableObject {
             }()
             var lastTierError: String?
             var candidateBestRank = fallbackRank
-            for tier in firstTier + (passIndex == 2 ? lowerTiers : []) {
-                // In the step-down pass tiers are walked best-first;
-                // once a tier cannot beat the best answer held for
-                // this candidate, the rest cannot either. (Passes
-                // 0/1 ask a single tier whose answer may still beat
-                // the held fallback, so they are not cut here.)
-                if passIndex == 2, Self.qualityRank(tier) <= candidateBestRank { break }
+            var isFirstTier = true
+            for tier in firstTier + lowerTiers {
+                // Tiers are walked best-first; once a tier cannot
+                // beat the best answer held for this candidate, the
+                // rest cannot either. Passes 0/1 normally stop
+                // after the requested tier — they only continue
+                // down the ladder when the file itself measured
+                // below the tier just asked for (that tier is
+                // proven unavailable, so the next one is asked
+                // explicitly instead of waiting for pass 2).
+                if !isFirstTier, Self.qualityRank(tier) <= candidateBestRank { break }
+                isFirstTier = false
                 if passIndex == 1, let began = crossStartedAt, Date().timeIntervalSince(began) > crossPlatformDeadline { break }
                 do {
                     let response = try await request(
@@ -733,19 +768,33 @@ final class LXUserAPIService: ObservableObject {
                     // per-song supported intersection must not turn
                     // a real returned tier into "unknown".
                     let judgeableTiers = Array(Set(candidate.declaredQualities + candidate.supportedQualities + [tier]))
-                    let actualQuality = Self.resolvedQuality(
+                    let labelQuality = Self.resolvedQuality(
                         data: data,
                         requested: tier,
                         available: judgeableTiers
                     )
-                    attempts.append("\(candidate.platform)/\(tier)→\(actualQuality)")
-                    DiagnosticLogStore.shared.append(level: .info, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) → 返回 \(actualQuality)", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　返回字段 type=\((data["type"] as? String) ?? "-")")
+                    let rawLabel = (data["type"] as? String)
+                        ?? (data["quality"] as? String)
+                        ?? (data["format"] as? String)
+                    // Verify against the file itself before any
+                    // acceptance decision: the measured tier is the
+                    // truth, the script's label only a claim. A
+                    // file measured below the requested tier proves
+                    // that tier unavailable from this source, so
+                    // the ladder keeps descending instead of
+                    // dressing the lower file in the requested
+                    // tier's name.
+                    var bestURL = url
+                    var bestLabel = labelQuality
+                    var bestRawLabel = rawLabel
+                    var bestMeasured = await measure(url, duration: candidate.track.duration)
+                    var bestQuality = bestMeasured ?? labelQuality
+                    attempts.append("\(candidate.platform)/\(tier)→标签\(labelQuality)/实测\(bestMeasured ?? "未测出")/采用\(bestQuality)")
+                    DiagnosticLogStore.shared.append(level: .info, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) → 采用 \(bestQuality)", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)\n请求档：\(tier)（协议 \(protocolQualityToken(tier, platform: candidate.platform))）\n脚本返回标签：\(rawLabel ?? "无")（判定 \(labelQuality)）\n文件实测档：\(bestMeasured ?? "无法读取")\n最终采用档：\(bestQuality)")
                     // The same song can come back as Atmos on one request and as FLAC on the next (the source
                     // itself is inconsistent). Before settling for a lower tier, ask for the requested one again
                     // a couple of times: each retry costs a fraction of a second.
-                    var bestURL = url
-                    var bestQuality = actualQuality
-                    if actualQuality != "unknown", passIndex == 0, askedRank >= wantedRank, Self.qualityRank(actualQuality) < wantedRank {
+                    if passIndex == 0, askedRank >= wantedRank, Self.qualityRank(bestQuality) < wantedRank {
                         for _ in 0..<2 {
                             try? await Task.sleep(nanoseconds: 150_000_000)
                             guard let again = try? await request(
@@ -768,25 +817,39 @@ final class LXUserAPIService: ObservableObject {
                                   againScheme == "http" || againScheme == "https",
                                   !excludingURLs.contains(againURL.absoluteString),
                                   !Self.isPreviewResponse(againData, expectedDuration: candidate.track.duration) else { continue }
-                            let againQuality = Self.resolvedQuality(
+                            let againLabel = Self.resolvedQuality(
                                 data: againData,
                                 requested: tier,
                                 available: judgeableTiers
                             )
-                            attempts.append("\(candidate.platform)/\(tier)重试→\(againQuality)")
-                            if againQuality != "unknown",
-                               Self.qualityRank(againQuality) > Self.qualityRank(bestQuality) {
+                            let againRawLabel = (againData["type"] as? String)
+                                ?? (againData["quality"] as? String)
+                                ?? (againData["format"] as? String)
+                            let againMeasured = await measure(againURL, duration: candidate.track.duration)
+                            let againQuality = againMeasured ?? againLabel
+                            attempts.append("\(candidate.platform)/\(tier)重试→标签\(againLabel)/实测\(againMeasured ?? "未测出")/采用\(againQuality)")
+                            DiagnosticLogStore.shared.append(level: .info, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 重试 → 采用 \(againQuality)", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)\n请求档：\(tier)（协议 \(protocolQualityToken(tier, platform: candidate.platform))）\n脚本返回标签：\(againRawLabel ?? "无")（判定 \(againLabel)）\n文件实测档：\(againMeasured ?? "无法读取")\n最终采用档：\(againQuality)")
+                            if Self.qualityRank(againQuality) > Self.qualityRank(bestQuality) {
                                 bestURL = againURL
+                                bestLabel = againLabel
+                                bestRawLabel = againRawLabel
+                                bestMeasured = againMeasured
                                 bestQuality = againQuality
                             }
                             if Self.qualityRank(bestQuality) >= wantedRank { break }
                         }
                     }
-                    let resolved = ResolvedURL(url: bestURL, quality: bestQuality, platform: candidate.platform)
+                    let resolved = ResolvedURL(url: bestURL, quality: bestQuality, platform: candidate.platform,
+                                               providerLabel: bestRawLabel ?? bestLabel,
+                                               measuredQuality: bestMeasured)
                     let actualRank = Self.qualityRank(bestQuality)
+                    // The file itself came back below the tier just
+                    // asked for: that tier is proven unavailable
+                    // here, whatever the label claimed.
+                    let measuredDowngrade = bestMeasured.map { Self.qualityRank($0) < Self.qualityRank(tier) } ?? false
                     if bestQuality == "unknown" {
-                        // The source does not say which tier it served: keep it as a fallback and do not
-                        // spend more requests on this source's lower tiers.
+                        // The source does not say which tier it served and the file could not be measured:
+                        // keep it as a fallback and do not spend more requests on this source's lower tiers.
                         DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 返回档位不明", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　结果：保留为兜底（播放时以文件实测/文件头判定）")
                         if downgradedFallback == nil { downgradedFallback = resolved }
                         break
@@ -802,15 +865,15 @@ final class LXUserAPIService: ObservableObject {
                         downgradedFallback = resolved
                     }
                     candidateBestRank = max(candidateBestRank, actualRank)
-                    failures.append("\(candidate.source.name)/\(candidate.platform): returned \(actualQuality), not \(tier)")
-                    DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 返回 \(bestQuality)，低于所选档", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　所选档：\(globalWanted)　结果：\(passIndex == 2 ? "保留为兜底，继续逐档下探" : "保留为兜底，待逐档下探")")
-                    // Passes 0/1 only ask for the requested tier, so
-                    // this candidate is done. In the step-down pass,
-                    // keep walking: explicitly asking for the next
-                    // tier down can serve more than this downgraded
-                    // answer did (the loop head stops once a tier
-                    // cannot beat the held answer).
-                    if passIndex != 2 { break }
+                    failures.append("\(candidate.source.name)/\(candidate.platform): returned \(bestQuality), not \(tier)")
+                    DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 返回 \(bestQuality)，低于所选档", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　所选档：\(globalWanted)　脚本标签：\(bestLabel)　文件实测：\(bestMeasured ?? "无法读取")　结果：保留为兜底，继续逐档下探")
+                    // A label-only downgrade keeps the pass rhythm
+                    // (other platforms first, step-down in pass 2).
+                    // A measured downgrade proves this tier
+                    // unavailable, so the next tier down is asked
+                    // right away in this pass; the loop head stops
+                    // once a tier cannot beat the held answer.
+                    if passIndex != 2 && !measuredDowngrade { break }
                 } catch {
                     attempts.append("\(candidate.platform)/\(tier)：失败（\(error.localizedDescription)）")
                     DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 失败", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　\(error.localizedDescription)")
@@ -1863,8 +1926,11 @@ final class LXUserAPIService: ObservableObject {
         if let bitrate = responseBitrate(data) {
             let bitrateQuality: String
             switch bitrate {
-            case 900_000...: bitrateQuality = "flac24bit"
-            case 600_000..<900_000: bitrateQuality = "flac"
+            // A bitrate alone cannot prove 24-bit depth (CD FLAC
+            // runs at 1411 kbps): cap the claim at lossless and
+            // let the file measurement upgrade it to Hi-Res when
+            // the header actually says so.
+            case 600_000...: bitrateQuality = "flac"
             case 300_000..<600_000: bitrateQuality = "320k"
             // The app has no separate 192-kbps picker tier.  Keep the
             // response below 320 kbps on the safe standard label rather than
@@ -1978,19 +2044,35 @@ enum RemoteAudioInspector {
     }()
 
     /// A canonical tier ("flac24bit", "flac", "320k", "128k") measured from the file, or nil when the
-    /// file cannot be fetched or recognised.
-    static func measuredQuality(of url: URL, duration: TimeInterval) async -> String? {
+    /// file cannot be fetched or recognised. `timeout` bounds the
+    /// whole probe so playback resolution never waits on a slow
+    /// CDN just to verify a label.
+    static func measuredQuality(of url: URL, duration: TimeInterval,
+                                timeout: TimeInterval = 8) async -> String? {
+        await withTaskGroup(of: String?.self) { group in
+            group.addTask { await measureHead(of: url, duration: duration) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next()
+            group.cancelAll()
+            return first ?? nil
+        }
+    }
+
+    private static func measureHead(of url: URL, duration: TimeInterval) async -> String? {
         var request = URLRequest(url: url)
-        request.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
+        request.setValue("bytes=0-131071", forHTTPHeaderField: "Range")
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
-        // Stream and stop after the first 64 KB: a server that ignores Range would otherwise send the whole file.
+        // Stream and stop after the first 128 KB: a server that ignores Range would otherwise send the whole file.
         guard let (stream, response) = try? await session.bytes(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 206 else { return nil }
         var head: [UInt8] = []
         do {
             for try await byte in stream {
                 head.append(byte)
-                if head.count >= 65_536 { break }
+                if head.count >= 131_072 { break }
             }
         } catch {
             if head.count < 32 { return nil }
@@ -2005,23 +2087,93 @@ enum RemoteAudioInspector {
             let channels = ((Int(bytes[20]) >> 1) & 7) + 1
             let bits = (((Int(bytes[20]) & 1) << 4) | (Int(bytes[21]) >> 4)) + 1
             guard rate > 0 else { return nil }
-            // Only what the header proves: more than two channels is surround, 24-bit at 176.4 kHz or
-            // above is Master-class, any other 24-bit / high-rate file is Hi-Res, the rest is CD lossless.
-            // A stereo 24-bit FLAC is never "Spatial", whatever the source calls it.
-            if channels >= 3 { return "surround" }
-            if bits >= 24, rate >= 176_400 { return "jymaster" }
-            return (bits >= 24 || rate > 48_000) ? "flac24bit" : "flac"
+            return losslessTier(channels: channels, bits: bits, rate: rate)
         }
 
-        // Everything else: bitrate = bytes * 8 / seconds, which needs the total length and the duration.
-        let total = totalLength(of: http, received: data.count)
-        guard duration >= 30, let total, total > 0 else { return nil }
-        let bitrate = Double(total) * 8 / duration
-        // MP3 only: an MP4 can hold AAC, ALAC or Dolby (E-AC-3) and the size alone cannot tell them apart.
+        // WAV: RIFF header; the fmt chunk (format, channels,
+        // rate, bits) is located by scanning, since other chunks
+        // may precede it.
+        if bytes.starts(with: [0x52, 0x49, 0x46, 0x46]),
+           data.count >= 44,
+           Array(data[8..<12]) == [0x57, 0x41, 0x56, 0x45],
+           let fmt = findFourCC([0x66, 0x6D, 0x74, 0x20], in: data),
+           fmt + 24 <= data.count {
+            // fmt body from the fourcc: size u32, format u16,
+            // channels u16, sample rate u32, byte rate u32, block
+            // align u16, bits per sample u16 (little-endian).
+            let channels = Int(data[fmt + 10]) | (Int(data[fmt + 11]) << 8)
+            let rate = Int(data[fmt + 12]) | (Int(data[fmt + 13]) << 8) | (Int(data[fmt + 14]) << 16) | (Int(data[fmt + 15]) << 24)
+            let bits = Int(data[fmt + 22]) | (Int(data[fmt + 23]) << 8)
+            guard rate > 0, channels > 0 else { return nil }
+            return losslessTier(channels: channels, bits: bits, rate: rate)
+        }
+
+        // MP4/M4A: the ftyp box proves the container; the codec
+        // sample entry inside moov (when it sits in the head)
+        // proves the format. ALAC is lossless, E-AC-3 is Dolby,
+        // AC-3 is surround, AAC falls back to bitrate buckets.
+        // The scan stops at mdat so compressed audio bytes can
+        // never impersonate a codec fourcc.
+        if data.count >= 12, Array(data[4..<8]) == [0x66, 0x74, 0x79, 0x70] {
+            let scanLimit = findFourCC([0x6D, 0x64, 0x61, 0x74], in: data) ?? data.count
+            if let alac = findFourCC([0x61, 0x6C, 0x61, 0x63], in: data, limit: scanLimit) {
+                // Sample entry layout from the fourcc: channels
+                // u16 at +20, sample size (bit depth) u16 at +22,
+                // sample rate 16.16 fixed u32 at +28 (big-endian).
+                if alac + 32 <= data.count {
+                    let channels = (Int(data[alac + 20]) << 8) | Int(data[alac + 21])
+                    let bits = (Int(data[alac + 22]) << 8) | Int(data[alac + 23])
+                    let rate = ((Int(data[alac + 28]) << 24) | (Int(data[alac + 29]) << 16)
+                        | (Int(data[alac + 30]) << 8) | Int(data[alac + 31])) >> 16
+                    if rate > 0, channels > 0 {
+                        return losslessTier(channels: channels, bits: bits, rate: rate)
+                    }
+                }
+                return "flac"
+            }
+            if findFourCC([0x66, 0x4C, 0x61, 0x43], in: data, limit: scanLimit) != nil { return "flac" }
+            if findFourCC([0x65, 0x63, 0x2D, 0x33], in: data, limit: scanLimit) != nil { return "dolby" }
+            if findFourCC([0x61, 0x63, 0x2D, 0x33], in: data, limit: scanLimit) != nil { return "surround" }
+            guard findFourCC([0x6D, 0x70, 0x34, 0x61], in: data, limit: scanLimit) != nil else { return nil }
+            return lossyTier(totalBytes: totalLength(of: http, received: data.count), duration: duration)
+        }
+
+        // Ogg (Opus/Vorbis): lossy, judged by bitrate.
+        if bytes.starts(with: [0x4F, 0x67, 0x67, 0x53]) {
+            return lossyTier(totalBytes: totalLength(of: http, received: data.count), duration: duration)
+        }
+
+        // MP3: bitrate = bytes * 8 / seconds, which needs the total length and the duration.
         let isMP3 = bytes.starts(with: [0x49, 0x44, 0x33]) || (bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0)
         guard isMP3 else { return nil }
-        if bitrate >= 280_000 { return "320k" }
-        return "128k"
+        return lossyTier(totalBytes: totalLength(of: http, received: data.count), duration: duration)
+    }
+
+    /// Only what the header proves: more than two channels is surround, 24-bit at 176.4 kHz or
+    /// above is Master-class, any other 24-bit / high-rate file is Hi-Res, the rest is CD lossless.
+    /// A stereo 24-bit file is never "Spatial", whatever the source calls it.
+    private static func losslessTier(channels: Int, bits: Int, rate: Int) -> String {
+        if channels >= 3 { return "surround" }
+        if bits >= 24, rate >= 176_400 { return "jymaster" }
+        return (bits >= 24 || rate > 48_000) ? "flac24bit" : "flac"
+    }
+
+    private static func lossyTier(totalBytes: Int?, duration: TimeInterval) -> String? {
+        guard duration >= 30, let totalBytes, totalBytes > 0 else { return nil }
+        let bitrate = Double(totalBytes) * 8 / duration
+        return bitrate >= 280_000 ? "320k" : "128k"
+    }
+
+    private static func findFourCC(_ fourCC: [UInt8], in data: [UInt8], limit: Int? = nil) -> Int? {
+        let end = min(limit ?? data.count, data.count)
+        guard fourCC.count == 4, end >= 4 else { return nil }
+        for index in 0...(end - 4) {
+            if data[index] == fourCC[0], data[index + 1] == fourCC[1],
+               data[index + 2] == fourCC[2], data[index + 3] == fourCC[3] {
+                return index
+            }
+        }
+        return nil
     }
 
     private static func totalLength(of response: HTTPURLResponse, received: Int) -> Int? {
