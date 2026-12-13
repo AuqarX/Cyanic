@@ -1,5 +1,26 @@
 import SwiftUI
 
+/// 分区卡面与设置页完全同口径（SettingsView.settingsCardFill /
+/// settingsPageFill）：iOS 抬升的 secondarySystemGroupedBackground
+/// 圆角 26 卡面、页面 systemGroupedBackground 打底，深浅色均成立；
+/// macOS 卡面 primary 5% 透明、页面不打底。文件级定义供
+/// AccountSyncView 与 AccountCloudPlatformSection 共用。
+private var accountCardFill: Color {
+    #if os(iOS)
+    Color(uiColor: .secondarySystemGroupedBackground)
+    #else
+    Color.primary.opacity(0.05)
+    #endif
+}
+
+private var accountPageFill: Color {
+    #if os(iOS)
+    Color(uiColor: .systemGroupedBackground)
+    #else
+    Color.clear
+    #endif
+}
+
 /// Optional account page. Login is deliberately isolated from LX source
 /// management: it synchronises account metadata and listening history only.
 struct AccountSyncView: View {
@@ -86,6 +107,7 @@ struct AccountSyncView: View {
             .padding(.horizontal, Theme.Layout.contentInset)
             .padding(.top, 12)
         }
+        .background { accountPageFill.ignoresSafeArea() }
         .navigationTitle("账号同步")
         .toolbar {
             if account.isLoggedIn {
@@ -192,7 +214,7 @@ struct AccountSyncView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
 #if os(iOS)
@@ -302,11 +324,7 @@ struct AccountSyncView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-        }
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
     private var platformSyncCapabilitiesCard: some View {
@@ -345,11 +363,7 @@ struct AccountSyncView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-        }
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
     private func syncCapabilityRow(title: String, detail: String) -> some View {
@@ -484,13 +498,8 @@ struct AccountSyncView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        // 磨砂材质打底、主题色薄染其上，与本页其余分区同口径。
-        .background(Theme.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Theme.accent.opacity(0.18), lineWidth: 1)
-        }
+        // 与设置页分区卡片同口径：抬升卡面、无描边无薄染。
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
     private var syncCard: some View {
@@ -528,7 +537,7 @@ struct AccountSyncView: View {
             }
         }
         .padding(16)
-        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
     private var cloudPlaylistsCard: some View {
@@ -572,7 +581,7 @@ struct AccountSyncView: View {
             }
         }
         .padding(16)
-        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
     private var lastPlaylistSyncText: String {
@@ -925,14 +934,14 @@ private struct AccountCloudPlatformSection: View {
         return "\(items.count) 个歌单"
     }
 
-    /// 加载中 / 失败 / 空态的占位行：与歌单卡同为磨砂卡面，
-    /// 分区在任何状态下都是完整的磨砂分区。
+    /// 加载中 / 失败 / 空态的占位行：与歌单卡同为设置页同款卡面，
+    /// 分区在任何状态下都是完整的卡片分区。
     private func statePlaceholder<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         content()
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 44)
             .padding(.horizontal, 16)
-            .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
     @ViewBuilder
@@ -973,7 +982,8 @@ private struct AccountCloudPlatformSection: View {
             PlatformCloudPlaylistsCard(
                 source: kind.source,
                 sourceName: kind.sourceName,
-                items: items
+                items: items,
+                usesSettingsCardStyle: true
             ) {
                 await load()
             }

@@ -422,9 +422,13 @@ final class PlayerService: ObservableObject {
     }
 
     private var lastProgressPersistAt = Date.distantPast
+    private var lastPositionPersistAt = Date.distantPast
 
     func savePlaybackProgress() {
         persistState()
+        // The lightweight position file is written synchronously so a
+        // background kill cannot lose it to a still-encoding snapshot.
+        persistPosition(progress)
         lastProgressPersistAt = Date()
     }
 
@@ -636,6 +640,11 @@ final class PlayerService: ObservableObject {
     /// Live playback position straight from the player, for smooth per-frame
     /// karaoke highlighting (the published `progress` is intentionally coarse).
     var livePlaybackTime: TimeInterval {
+        // No item yet (cold-start restore still resolving the source):
+        // AVPlayer reports 0, but the lyric basis must stay on the
+        // restored position (`progress`), not jump to the song start
+        // and then leap forward when the restore seek lands.
+        guard engine.currentItem != nil else { return progress }
         let t = engine.currentTime().seconds
         return t.isFinite ? t : progress
     }
@@ -697,6 +706,15 @@ final class PlayerService: ObservableObject {
         guard seconds.isFinite else { return 1 }
         if let pending = lyricSeekTarget {
             if Date() > pending.deadline {
+                if isRestoringSeek {
+                    // A cold-start restore seek can legitimately take
+                    // longer than the hold deadline (ready-wait plus a
+                    // network range request). Its completion always
+                    // re-anchors, so extend the hold instead of snapping
+                    // lyrics back to the not-yet-seeked engine time.
+                    lyricSeekTarget = (pending.target, Date().addingTimeInterval(5))
+                    return 0.1
+                }
                 // The seek never landed: void its completion and hand time
                 // back to the engine.
                 lyricSeekTarget = nil
@@ -706,7 +724,7 @@ final class PlayerService: ObservableObject {
                     drainSeek()
                 }
                 lyricSeekRevision &+= 1
-            } else if !seekInFlight, !isRestoringSeek, abs(seconds - pending.target) <= 0.35 {
+            } else if !seekInFlight, !isRestoringSeek, abs(seconds - pending.target) <= 0.6 {
                 lyricSeekTarget = nil
                 lyricSeekRevision &+= 1
             }
@@ -1057,6 +1075,16 @@ final class PlayerService: ObservableObject {
                 }
                 let seconds = self.engine.currentTime().seconds
                 guard seconds.isFinite else { return }
+
+                // Position lands on disk every second while playing, so
+                // a force-quit (no willTerminate, possibly no background
+                // save either) restores within a second of the kill
+                // point. Skipped during seek holds, when the engine
+                // still reports the pre-seek position.
+                if self.isPlaying, self.lyricSeekTarget == nil, !self.isRestoringSeek,
+                   Date().timeIntervalSince(self.lastPositionPersistAt) >= 1 {
+                    self.persistPosition(seconds)
+                }
 
                 // Self-healing: once no fade is running, the audible state must match what the UI says
                 // (an interrupted fade used to leave the song playing after "pause", or silent after play).
@@ -1509,6 +1537,7 @@ final class PlayerService: ObservableObject {
                         self.progress = resolved
                         self.lyricSeekRevision &+= 1
                         self.updateSystemLyric()
+                        self.persistPosition(resolved)
                     }
                     let completions = self.queuedSeekCompletions
                     self.queuedSeekCompletions = []
@@ -1866,6 +1895,10 @@ final class PlayerService: ObservableObject {
             progress = 0
             pendingSeek = nil
         }
+        // The position file must name the new track right away, or a
+        // kill during source resolution would restore the old track's
+        // position file against this track's queue entry.
+        persistPosition(progress)
         // 换歌时清掉上一首的定位状态，并把歌词状态归零（续播会重新锚到恢复位置）。
         lyricSeekTarget = nil
         lyricsRequestID = UUID()
@@ -2316,44 +2349,89 @@ final class PlayerService: ObservableObject {
             // 续播/切音质后需要从保存的位置继续。先定位、后放声：如果先
             // playImmediately，在线流会先从 0 秒出声再跳到续播位置，歌词就会
             // 先跟着开头走再跳行，看起来正是「歌词和声音对不上」。
-            // 定位用 0.5s 容差快速落地；落地后以引擎实际位置为准
-            // 重新锚定歌词（无限容差的落点可与请求位置差数秒，
-            // 按请求位置算歌词会整段偏掉）。
+            // 旧实现 1.2 秒兜底先放声并消费 gate，seek 落地回调再也执行不到
+            // 重新锚定，歌词只能等采样环的窄窗口释放（容差 ±0.5 落在目标
+            // 之后时窗口永远错过），冷启动 seek 稍慢就整段错位。
+            // 现在：等条目 readyToPlay 后再 seek（未就绪时 seek 要等范围
+            // 请求与解码、回调迟迟不来），seek 完成（或一次零容差重试后）
+            // 才放声，放声时无条件以引擎实际落点重新锚定歌词；两次都失败
+            // 则先按引擎实际位置放声，再走普通 seek 通路纠正位置。
             engine.automaticallyWaitsToMinimizeStalling = false
             isRestoringSeek = true
             // 续播：引擎在 seek 生效前一直报 0 秒，先把歌词乐观锚在恢复位置，
-            // 落地后由 resync 复核。
+            // 落地后以引擎实际位置重新锚定。
             beginLyricSeek(to: seekPosition)
             let gate = PlaybackStartGate()
-            let startPlayback: @MainActor (Bool) -> Void = { [weak self] seekLanded in
+            let beginPlayback: @MainActor () -> Void = { [weak self] in
                 guard let self, gate.take(),
                       generation == self.resolveGeneration,
                       self.engine.currentItem === item else { return }
                 self.isRestoringSeek = false
                 self.engine.playImmediately(atRate: self.playbackRate)
-                if seekLanded {
-                    let landed = self.engine.currentTime().seconds
-                    if landed.isFinite {
-                        self.lyricSeekTarget = nil
-                        self.progress = landed
-                        self.lyricSeekRevision &+= 1
-                        self.updateSystemLyric()
-                        return
-                    }
+                // 歌词时间以引擎实际落点为唯一真相：无论 seek 是正常
+                // 落地还是失败兜底，都在这里清掉乐观锚点并按引擎
+                // 当前时间重新锚定，声音与歌词从同一位置出发。
+                let landed = self.engine.currentTime().seconds
+                if landed.isFinite {
+                    self.lyricSeekTarget = nil
+                    self.progress = landed
+                    self.lyricSeekRevision &+= 1
+                    self.persistPosition(landed)
                 }
-                // 兜底放声时 seek 可能还没落地：歌词继续停在恢复位置，
-                // 采样环会在引擎走近目标（或兜底时限）后交还。
                 self.updateSystemLyric()
             }
-            engine.seek(to: CMTime(seconds: seekPosition, preferredTimescale: 600),
-                        toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
-                        toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600)) { finished in
-                Task { @MainActor in startPlayback(finished) }
-            }
-            // 流尚未就绪时 seek 回调可能迟迟不来：到点兜底照常放声。
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                startPlayback(false)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // 等条目就绪再 seek：就绪前的 seek 要等范围请求与解码
+                // 就位，回调可能数秒不来。最多等 3 秒，超时也照常 seek
+                //（AVPlayer 会排队执行）。
+                let readyDeadline = Date().addingTimeInterval(3)
+                while item.status == .unknown, Date() < readyDeadline,
+                      generation == self.resolveGeneration,
+                      self.engine.currentItem === item {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                guard generation == self.resolveGeneration,
+                      self.engine.currentItem === item else { return }
+                guard item.status != .failed else {
+                    // 条目已失败：放声走失败换源通路，续播窗口必须退出，
+                    // 否则歌词锚点会一直卡在恢复位置。
+                    beginPlayback()
+                    return
+                }
+                func seekOnce(tolerance: CMTime) async -> Bool {
+                    await withCheckedContinuation { continuation in
+                        // withCheckedContinuation runs its body
+                        // synchronously on the caller's executor (here
+                        // the main actor), so assumeIsolated is sound
+                        // and keeps the isolated engine access legal.
+                        MainActor.assumeIsolated {
+                            self.engine.seek(
+                                to: CMTime(seconds: seekPosition, preferredTimescale: 600),
+                                toleranceBefore: tolerance, toleranceAfter: tolerance
+                            ) { finished in
+                                continuation.resume(returning: finished)
+                            }
+                        }
+                    }
+                }
+                let smallTolerance = CMTime(seconds: 0.1, preferredTimescale: 600)
+                var landedOK = await seekOnce(tolerance: smallTolerance)
+                guard generation == self.resolveGeneration,
+                      self.engine.currentItem === item else { return }
+                if !landedOK {
+                    // seek 被打断：条目已就绪，零容差重试一次。
+                    landedOK = await seekOnce(tolerance: .zero)
+                    guard generation == self.resolveGeneration,
+                          self.engine.currentItem === item else { return }
+                }
+                beginPlayback()
+                if !landedOK {
+                    // 两次 seek 都没落地：已按引擎实际位置放声并锚定
+                    // 歌词（音画同步），再走普通 seek 通路把位置纠正到
+                    // 恢复点，落地后由 drainSeek 再次以实际位置锚定。
+                    self.seek(to: seekPosition)
+                }
             }
         } else {
             // Pure online streaming: start as soon as the first data arrives instead of
@@ -3286,6 +3364,42 @@ final class PlayerService: ObservableObject {
         var currentTime: TimeInterval?
     }
 
+    /// Lightweight per-second position record. The full state snapshot
+    /// encodes up to 1000 tracks off-actor every 5 s, so a force-quit
+    /// can restore a position several seconds stale (or lose the
+    /// in-flight write entirely). This tiny file is written
+    /// synchronously every second while playing and wins over the
+    /// snapshot's `currentTime` when it names the restored track.
+    private struct PersistedPosition: Codable, Sendable {
+        var key: String
+        var time: TimeInterval
+        var at: TimeInterval
+    }
+
+    private func persistPosition(_ value: TimeInterval) {
+        guard let track = currentTrack, value.isFinite, value >= 0 else { return }
+        lastPositionPersistAt = Date()
+        let record = PersistedPosition(
+            key: track.playbackKey,
+            time: value,
+            at: Date().timeIntervalSince1970
+        )
+        guard let data = try? JSONEncoder().encode(record) else { return }
+        try? data.write(to: Self.positionFileURL, options: .atomic)
+    }
+
+    private func loadPersistedPosition() -> PersistedPosition? {
+        guard let data = try? Data(contentsOf: Self.positionFileURL) else { return nil }
+        return try? JSONDecoder().decode(PersistedPosition.self, from: data)
+    }
+
+    private static var positionFileURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Kumone", isDirectory: true)
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        return support.appendingPathComponent("player-position.json")
+    }
+
     private func persistState() {
         let state = PersistedState(
             queue: Array(queue.prefix(1000)),
@@ -3343,8 +3457,14 @@ final class PlayerService: ObservableObject {
             currentIndex = idx
             currentTrack = activeQueue[idx]
             duration = activeQueue[idx].duration
+            // The per-second position file is fresher than the 5 s
+            // snapshot; prefer it when it names this track. Both are
+            // gated by the same resume setting and end-of-track guard.
+            let positionFileTime = loadPersistedPosition().flatMap { record in
+                record.key == activeQueue[idx].playbackKey ? record.time : nil
+            }
             let savedTime = SettingsManager.shared.resumePlaybackPosition
-                ? max(0, state.currentTime ?? 0)
+                ? max(0, positionFileTime ?? state.currentTime ?? 0)
                 : 0
             // 上次已经听到结尾的进度不再恢复：否则重新打开会停在末尾，
             // 看起来像是「记住了上上次的进度」。

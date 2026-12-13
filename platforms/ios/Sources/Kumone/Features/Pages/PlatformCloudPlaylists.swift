@@ -56,6 +56,10 @@ struct PlatformCloudPlaylistsCard: View {
     let source: String
     let sourceName: String
     let items: [CloudPlaylistItem]
+    /// 账号与平台页要求与设置页分区卡片同款卡面（抬升的
+    /// secondarySystemGroupedBackground、圆角 26）；其余页面
+    /// 保持原 thinMaterial 卡面。
+    var usesSettingsCardStyle = false
     var onRefresh: (() async -> Void)? = nil
 
     @ObservedObject private var local = LocalPlaylistStore.shared
@@ -63,10 +67,11 @@ struct PlatformCloudPlaylistsCard: View {
     @State private var showPicker = false
     @State private var isRefreshing = false
 
-    init(source: String, sourceName: String, items: [CloudPlaylistItem], onRefresh: (() async -> Void)? = nil) {
+    init(source: String, sourceName: String, items: [CloudPlaylistItem], usesSettingsCardStyle: Bool = false, onRefresh: (() async -> Void)? = nil) {
         self.source = source
         self.sourceName = sourceName
         self.items = items
+        self.usesSettingsCardStyle = usesSettingsCardStyle
         self.onRefresh = onRefresh
         _lastSyncTime = AppStorage(wrappedValue: 0, "moumusic.cloudsync.\(source)")
     }
@@ -123,13 +128,33 @@ struct PlatformCloudPlaylistsCard: View {
             .buttonStyle(.borderedProminent)
         }
         .padding(16)
-        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .modifier(PlatformCloudCardBackground(usesSettingsCardStyle: usesSettingsCardStyle))
         .padding(.horizontal, Theme.Layout.contentInset)
         .sheet(isPresented: $showPicker) {
             NavigationStack {
                 PlatformCloudPlaylistPicker(source: source, sourceName: sourceName, items: items)
             }
             .presentationDetents([.large])
+        }
+    }
+}
+
+/// 云端歌单卡背景：默认 thinMaterial 磨砂（圆角 20）；
+/// 账号与平台页切设置页同款抬升卡面（圆角 26、无描边）。
+private struct PlatformCloudCardBackground: ViewModifier {
+    let usesSettingsCardStyle: Bool
+
+    func body(content: Content) -> some View {
+        if usesSettingsCardStyle {
+            content.background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 26, style: .continuous)
+            )
+        } else {
+            content.mouMaterialBackground(
+                .thinMaterial,
+                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+            )
         }
     }
 }
