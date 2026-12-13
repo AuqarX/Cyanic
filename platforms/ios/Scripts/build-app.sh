@@ -9,6 +9,7 @@ cd "$ROOT"
 
 CONF="${1:-debug}"
 APP_NAME="Kumone"
+APP_DISPLAY_NAME="Cyanic"
 BUNDLE_ID="im.missuo.Kumone"
 # Version resolution: environment > version.env > defaults.
 ENV_MARKETING_VERSION="${MARKETING_VERSION:-}"
@@ -67,6 +68,10 @@ find "$BIN_PATH" -maxdepth 1 -name '*.bundle' -not -name '*Tests*' -print0 |
 ICON_SOURCE="$ROOT/AppIcon.icon"
 if [ -d "$ICON_SOURCE" ]; then
   cp -R "$ICON_SOURCE" "$APP_BUNDLE/Contents/Resources/AppIcon.icon"
+  # icon.json layers reference only AppIcon.png; the leftover ChatGPT
+  # export in Assets/ is unreferenced, so keep it out of the shipped
+  # bundle (the repo copy stays until a real file deletion lands).
+  rm -f "$APP_BUNDLE/Contents/Resources/AppIcon.icon/Assets/ChatGPT Image Aug 16, 2026, 03_05_19 AM.png"
   xcrun actool "$ICON_SOURCE" \
     --compile "$APP_BUNDLE/Contents/Resources" \
     --notices --warnings --errors \
@@ -109,8 +114,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     </dict>
     <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleName</key><string>$APP_NAME</string>
-    <key>CFBundleDisplayName</key><string>$APP_NAME</string>
+    <key>CFBundleName</key><string>$APP_DISPLAY_NAME</string>
+    <key>CFBundleDisplayName</key><string>$APP_DISPLAY_NAME</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$MARKETING_VERSION</string>
     <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>

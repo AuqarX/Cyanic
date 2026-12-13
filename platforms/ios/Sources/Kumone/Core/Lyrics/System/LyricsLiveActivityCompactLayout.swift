@@ -67,24 +67,6 @@ enum LyricsLiveActivityCompactLayout {
         }
     }
 
-    static func pageOffset(
-        text: String,
-        pointSize: Double,
-        travelDistance: Double
-    ) -> Int {
-        let desiredOffset = characterOffset(
-            text: text,
-            pointSize: pointSize,
-            travelDistance: travelDistance
-        )
-        return pageOffsets(
-            text: text,
-            pointSize: pointSize
-        )
-        .last(where: { $0 <= desiredOffset })
-            ?? 0
-    }
-
     static func visibleParts(
         text: String,
         pointSize: Double,
@@ -203,87 +185,6 @@ enum LyricsLiveActivityCompactLayout {
             visitedCount += 1
         }
         return result
-    }
-
-    private static func visibleEndIndex(
-        in characters: [Character],
-        startingAt startIndex: Int,
-        pointSize: Double
-    ) -> Int {
-        var index = startIndex
-        index = endIndex(
-            in: characters,
-            startingAt: index,
-            maximumWidth: leadingTextWidth,
-            pointSize: pointSize
-        )
-        return endIndex(
-            in: characters,
-            startingAt: index,
-            maximumWidth: trailingTextWidth,
-            pointSize: pointSize
-        )
-    }
-
-    private static func pageOffsets(
-        text: String,
-        pointSize: Double
-    ) -> [Int] {
-        let characters = Array(text)
-        guard !characters.isEmpty else { return [0] }
-
-        var finalStartIndex = characters.startIndex
-        for startIndex in characters.indices {
-            if visibleEndIndex(
-                in: characters,
-                startingAt: startIndex,
-                pointSize: pointSize
-            ) >= characters.endIndex {
-                finalStartIndex = startIndex
-                break
-            }
-        }
-
-        var result = [characters.startIndex]
-        var startIndex = characters.startIndex
-        while startIndex < finalStartIndex {
-            let visibleEnd = visibleEndIndex(
-                in: characters,
-                startingAt: startIndex,
-                pointSize: pointSize
-            )
-            let nextStart = min(
-                max(visibleEnd, startIndex + 1),
-                finalStartIndex
-            )
-            result.append(nextStart)
-            startIndex = nextStart
-        }
-        return result
-    }
-
-    private static func endIndex(
-        in characters: [Character],
-        startingAt startIndex: Int,
-        maximumWidth: Double,
-        pointSize: Double
-    ) -> Int {
-        var index = startIndex
-        var usedWidth = 0.0
-
-        while index < characters.endIndex {
-            let nextWidth = characterWidth(
-                characters[index],
-                pointSize: pointSize
-            )
-            if index > startIndex,
-               usedWidth + nextWidth > maximumWidth {
-                break
-            }
-            usedWidth += nextWidth
-            index += 1
-        }
-        return index
     }
 
     private static func characterWidth(

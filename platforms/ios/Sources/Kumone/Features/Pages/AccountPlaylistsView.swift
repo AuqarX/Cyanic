@@ -61,10 +61,22 @@ struct AccountPlaylistsView: View {
                                 title: list.name,
                                 coverURL: list.coverURL?.resizedImageURL(1024),
                                 platformName: "酷狗音乐",
-                                isLikedList: list.name.contains("我喜欢")
+                                isLikedList: list.name.contains("我喜欢"),
+                                cacheKey: "kg|\(PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie))|\(list.id)",
+                                progressiveLoad: { publish in
+                                    let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
+                                    let rows = try await KugouAPI.shared.cloudPlaylistSongs(
+                                        id: list.id, cookie: cookie
+                                    ) { accumulated in
+                                        let batch = accumulated.compactMap { Self.kugouTrack($0) }
+                                        Task { @MainActor in publish(batch) }
+                                    }
+                                    return rows.compactMap { Self.kugouTrack($0) }
+                                }
                             ) {
+                                let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
                                 let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                                    id: list.id, cookie: kugou.cookie ?? "")
+                                    id: list.id, cookie: cookie)
                                 return rows.compactMap { Self.kugouTrack($0) }
                             }
                         } label: {
@@ -73,7 +85,8 @@ struct AccountPlaylistsView: View {
                     }
                 } header: {
                     HStack(spacing: 8) {
-                        BrandIconView(name: "BrandKugou").frame(width: 20, height: 20)
+                        PlatformGlyph(platform: .kg, size: 20)
+                            .foregroundStyle(.primary)
                         Text("酷狗音乐")
                     }
                 }
@@ -89,7 +102,8 @@ struct AccountPlaylistsView: View {
                                 title: list.name,
                                 coverURL: list.coverURL?.resizedImageURL(1024),
                                 platformName: "QQ 音乐",
-                                isLikedList: list.name.contains("我喜欢")
+                                isLikedList: list.name.contains("我喜欢"),
+                                cacheKey: "tx|\(PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie))|\(list.id)"
                             ) {
                                 try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
                             }
@@ -99,7 +113,8 @@ struct AccountPlaylistsView: View {
                     }
                 } header: {
                     HStack(spacing: 8) {
-                        BrandIconView(name: "BrandQQ").frame(width: 20, height: 20)
+                        PlatformGlyph(platform: .tx, size: 20)
+                            .foregroundStyle(.primary)
                         Text("QQ 音乐")
                     }
                 }
@@ -130,27 +145,102 @@ struct AccountPlaylistsView: View {
         }
     }
 
+    /// Both platforms load concurrently through the shared list
+    /// cache: cached lists paint instantly, each platform's failure
+    /// stays in its own section, and the 「我的」 sections share the
+    /// same in-flight requests instead of duplicating them.
     @MainActor
     private func load() async {
-        isLoading = true
-        defer { isLoading = false }
-        if kugou.isLoggedIn, let cookie = await kugou.cookieWithDevice() {
-            do {
-                kugouLists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
-                kugouError = kugouLists.isEmpty ? "没有读取到歌单，详情见 设置 → 诊断日志" : nil
-            } catch {
-                kugouError = "酷狗歌单读取失败：\(error.localizedDescription)"
-                DiagnosticLogStore.shared.append(level: .error, category: "Kugou", message: "云歌单读取失败", detail: "\(error)")
+        let started = Date()
+        let cache = PlatformPlaylistListCache.shared
+        let kugouAccount = PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie)
+        let qqAccount = PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
+
+        if kugou.isLoggedIn, let entry = cache.entry(platform: .kg, account: kugouAccount) {
+            kugouLists = entry.summaries.map {
+                KugouAPI.CloudPlaylist(id: $0.id, name: $0.name, count: $0.trackCount, coverURL: $0.coverURL)
             }
         }
-        if qqMusic.isLoggedIn, let cookie = qqMusic.cookie {
-            do {
-                qqLists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
-                qqError = qqLists.isEmpty ? "没有读取到歌单，详情见 设置 → 诊断日志" : nil
-            } catch {
-                qqError = "QQ 音乐歌单读取失败：\(error.localizedDescription)"
-                DiagnosticLogStore.shared.append(level: .error, category: "QQ 音乐", message: "账号歌单读取失败", detail: "\(error)")
+        if qqMusic.isLoggedIn, let entry = cache.entry(platform: .tx, account: qqAccount) {
+            qqLists = entry.summaries.map {
+                QQMusicAPI.AccountPlaylist(id: $0.id, name: $0.name, count: $0.trackCount, coverURL: $0.coverURL)
             }
+        }
+        isLoading = kugouLists.isEmpty && qqLists.isEmpty
+        defer { isLoading = false }
+
+        async let kugouLoad: Void = loadKugou(cache: cache, account: kugouAccount, started: started)
+        async let qqLoad: Void = loadQQ(cache: cache, account: qqAccount, started: started)
+        _ = await (kugouLoad, qqLoad)
+    }
+
+    @MainActor
+    private func loadKugou(cache: PlatformPlaylistListCache, account: String, started: Date) async {
+        guard kugou.isLoggedIn else { return }
+        if let entry = cache.entry(platform: .kg, account: account), cache.isFresh(entry) {
+            PlaylistLoadTiming.log(
+                category: "我的页分区", message: "酷狗歌单列表缓存命中",
+                detail: "歌单数：\(entry.summaries.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · 新鲜，跳过网络")
+            return
+        }
+        guard let cookie = await kugou.cookieWithDevice() else { return }
+        do {
+            let networkStarted = Date()
+            let summaries = try await cache.load(platform: .kg, account: account) {
+                let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
+                var seen = Set<String>()
+                return lists.filter { seen.insert($0.id).inserted }.map {
+                    CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                          coverURL: $0.coverURL, trackCount: $0.count)
+                }
+            }
+            kugouLists = summaries.map {
+                KugouAPI.CloudPlaylist(id: $0.id, name: $0.name, count: $0.trackCount, coverURL: $0.coverURL)
+            }
+            kugouError = kugouLists.isEmpty ? "没有读取到歌单，详情见 设置 → 诊断日志" : nil
+            PlaylistLoadTiming.log(
+                category: "我的页分区", message: "酷狗歌单列表已加载",
+                detail: "歌单数：\(kugouLists.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms")
+        } catch {
+            if kugouLists.isEmpty {
+                kugouError = "酷狗歌单读取失败：\(error.localizedDescription)"
+            }
+            DiagnosticLogStore.shared.append(level: .error, category: "Kugou", message: "云歌单读取失败", detail: "\(error)")
+        }
+    }
+
+    @MainActor
+    private func loadQQ(cache: PlatformPlaylistListCache, account: String, started: Date) async {
+        guard qqMusic.isLoggedIn else { return }
+        if let entry = cache.entry(platform: .tx, account: account), cache.isFresh(entry) {
+            PlaylistLoadTiming.log(
+                category: "我的页分区", message: "QQ 歌单列表缓存命中",
+                detail: "歌单数：\(entry.summaries.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · 新鲜，跳过网络")
+            return
+        }
+        guard let cookie = qqMusic.cookie else { return }
+        do {
+            let networkStarted = Date()
+            let summaries = try await cache.load(platform: .tx, account: account) {
+                let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
+                var seen = Set<String>()
+                return lists.filter { seen.insert($0.id).inserted }.map {
+                    CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                          coverURL: $0.coverURL, trackCount: $0.count)
+                }
+            }
+            qqLists = summaries.map {
+                QQMusicAPI.AccountPlaylist(id: $0.id, name: $0.name, count: $0.trackCount, coverURL: $0.coverURL)
+            }
+            qqError = qqLists.isEmpty ? "没有读取到歌单，详情见 设置 → 诊断日志" : nil
+            PlaylistLoadTiming.log(
+                category: "我的页分区", message: "QQ 歌单列表已加载",
+                detail: "歌单数：\(qqLists.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms")
+        } catch {
+            if qqLists.isEmpty {
+                qqError = "QQ 音乐歌单读取失败：\(error.localizedDescription)"
+            }
+            DiagnosticLogStore.shared.append(level: .error, category: "QQ 音乐", message: "账号歌单读取失败", detail: "\(error)")
         }
     }
 
@@ -183,6 +273,13 @@ struct AccountPlaylistTracksView: View {
     /// 官方「我喜欢」歌单：背景与 Hero 改用第一首歌曲封面
     /// （无封面回退红心渐变），不使用歌单自带封面。
     var isLikedList = false
+    /// Account-scoped cache key (platform + account + playlist).
+    /// nil disables the stale-while-revalidate cache.
+    var cacheKey: String? = nil
+    /// Paginated loader: publishes accumulated batches as pages
+    /// arrive, then returns the full list. Preferred over `load`
+    /// when present.
+    var progressiveLoad: ((@MainActor ([Track]) -> Void) async throws -> [Track])? = nil
     let load: () async throws -> [Track]
 
     @EnvironmentObject private var player: PlayerService
@@ -191,6 +288,7 @@ struct AccountPlaylistTracksView: View {
     @State private var tracks: [Track] = []
     @State private var filter = ""
     @State private var isLoading = true
+    @State private var loadGeneration = 0
     @State private var errorMessage: String?
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
@@ -326,7 +424,7 @@ struct AccountPlaylistTracksView: View {
                 DetailLoadingState(text: "正在载入歌单")
             } else if let errorMessage, tracks.isEmpty {
                 ErrorStateView(message: errorMessage) {
-                    Task { await reload() }
+                    Task { await reload(force: true) }
                 }
                 .frame(minHeight: 280)
             } else if filteredTracks.isEmpty {
@@ -341,7 +439,8 @@ struct AccountPlaylistTracksView: View {
                     style: .playlist,
                     source: .none,
                     showsSummary: false,
-                    showsBatchDownload: false
+                    showsBatchDownload: false,
+                    progressiveBatchSize: 80
                 )
                 .padding(.horizontal, 6)
             }
@@ -384,21 +483,87 @@ struct AccountPlaylistTracksView: View {
                 id: "refresh", title: "刷新", systemImage: "arrow.clockwise",
                 showsDividerBefore: true
             ) {
-                Task { await reload() }
+                Task { await reload(force: true) }
             }
         ]
     }
 
+    /// Stale-while-revalidate reload: cached tracks paint instantly,
+    /// paginated loaders publish page by page, and the official
+    /// result replaces the cache only when it actually changed.
+    /// A failed revalidation keeps the cached list usable.
     @MainActor
-    private func reload() async {
-        isLoading = true
-        do {
-            tracks = try await load()
-            errorMessage = tracks.isEmpty ? "这个歌单暂时读取不到歌曲" : nil
-        } catch {
-            errorMessage = "读取失败：\(error.localizedDescription)"
+    private func reload(force: Bool = false) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        let started = Date()
+        let cache = AccountPlaylistTracksCache.shared
+        var paintedFromCache = false
+
+        if !force, let cacheKey, let entry = cache.entry(key: cacheKey) {
+            applyTracks(entry.tracks)
+            paintedFromCache = true
+            isLoading = false
+            errorMessage = nil
+            PlaylistLoadTiming.log(
+                category: "歌单详情", message: "\(platformName ?? "账号")歌单缓存命中",
+                detail: "歌单：\(title) · 歌曲：\(entry.tracks.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · \(cache.isFresh(entry) ? "新鲜，跳过网络" : "已过期，后台刷新")")
+            if cache.isFresh(entry) { return }
+        } else {
+            isLoading = tracks.isEmpty
         }
-        isLoading = false
+
+        var firstPaintLogged = paintedFromCache
+        do {
+            let networkStarted = Date()
+            let loaded: [Track]
+            if let progressiveLoad {
+                loaded = try await progressiveLoad { batch in
+                    guard generation == loadGeneration, !batch.isEmpty else { return }
+                    // Batches only grow; ignore out-of-order delivery.
+                    guard batch.count >= tracks.count else { return }
+                    applyTracks(batch)
+                    isLoading = false
+                    if !firstPaintLogged {
+                        firstPaintLogged = true
+                        PlaylistLoadTiming.log(
+                            category: "歌单详情", message: "\(platformName ?? "账号")歌单首屏就绪",
+                            detail: "歌单：\(title) · 首屏歌曲：\(batch.count) · 首屏耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+                    }
+                }
+            } else {
+                loaded = try await load()
+            }
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            applyTracks(loaded)
+            if let cacheKey {
+                cache.save(loaded, key: cacheKey)
+            }
+            errorMessage = loaded.isEmpty ? "这个歌单暂时读取不到歌曲" : nil
+            isLoading = false
+            PlaylistLoadTiming.log(
+                category: "歌单详情", message: "\(platformName ?? "账号")歌单加载完成",
+                detail: "歌单：\(title) · 歌曲：\(loaded.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+        } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            isLoading = false
+            if tracks.isEmpty {
+                errorMessage = "读取失败：\(error.localizedDescription)"
+            } else {
+                PlaylistLoadTiming.warn(
+                    category: "歌单详情", message: "\(platformName ?? "账号")歌单后台刷新失败，保留缓存",
+                    detail: "歌单：\(title) · \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Replaces the visible list only when the track sequence
+    /// changed, so a no-op revalidation never flickers or jumps
+    /// the scroll position.
+    @MainActor
+    private func applyTracks(_ newTracks: [Track]) {
+        guard newTracks.map(\.playbackKey) != tracks.map(\.playbackKey) else { return }
+        tracks = newTracks
     }
 }
 
@@ -520,24 +685,111 @@ struct PlatformAccountPlaylists: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .task(id: "\(platform.rawValue)-\(kugou.sessionRevision)-\(qqMusic.sessionRevision)-\(qishui.sessionRevision)") {
-            if platform == .kg, kugou.isLoggedIn, let cookie = await kugou.cookieWithDevice() {
-                kugouLists = Self.unique((try? await KugouAPI.shared.userPlaylists(cookie: cookie)) ?? [], by: \.id)
-            } else if platform == .tx, qqMusic.isLoggedIn, let cookie = qqMusic.cookie {
-                qqLists = Self.unique((try? await QQMusicAPI.shared.userPlaylists(cookie: cookie)) ?? [], by: \.id)
-            } else if platform == .sd {
-                if qishui.isLoggedIn, let credential = qishui.credential {
-                    qishuiLists = Self.unique(
-                        (try? await QishuiCatalogService.myPlaylists(credential: credential)) ?? [],
-                        by: \.id)
-                } else {
-                    // 退出登录后不能留着旧账号的歌单：点进去只会提示「登录已失效」。
-                    qishuiLists = []
-                }
-            }
+            await loadShelf()
             // Keep playlists the user already added up to date every time the page opens.
             if platform != .sd {
                 await CloudPlaylistSync.refreshMirrored(source: cloudSource.key, sourceName: cloudSource.name, items: cloudItems)
             }
+        }
+    }
+
+    /// Shelf load through the shared list cache: paint instantly
+    /// from cache, revalidate behind it, and share the request with
+    /// the 「我的」 sections and header counts.
+    @MainActor
+    private func loadShelf() async {
+        let started = Date()
+        let cache = PlatformPlaylistListCache.shared
+        let account: String
+        switch platform {
+        case .kg: account = PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie)
+        case .tx: account = PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
+        case .sd: account = PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId)
+        default: account = "\(platform.rawValue):anon"
+        }
+        guard isLoggedIn else {
+            // 退出登录后不能留着旧账号的歌单：点进去只会提示「登录已失效」。
+            kugouLists = []
+            qqLists = []
+            qishuiLists = []
+            return
+        }
+        if let entry = cache.entry(platform: platform, account: account) {
+            applySummaries(entry.summaries)
+            PlaylistLoadTiming.log(
+                category: "我的页分区", message: "\(platformTitle)歌单货架缓存命中",
+                detail: "歌单数：\(entry.summaries.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · \(cache.isFresh(entry) ? "新鲜，跳过网络" : "已过期，后台刷新")")
+            if cache.isFresh(entry) { return }
+        }
+        do {
+            let networkStarted = Date()
+            let summaries = try await cache.load(platform: platform, account: account) {
+                try await fetchShelfSummaries()
+            }
+            guard !Task.isCancelled else { return }
+            applySummaries(summaries)
+            PlaylistLoadTiming.log(
+                category: "我的页分区", message: "\(platformTitle)歌单货架已加载",
+                detail: "歌单数：\(summaries.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+        } catch {
+            // Keep any cached shelf on screen; an empty shelf simply
+            // stays hidden, as before.
+            PlaylistLoadTiming.warn(
+                category: "我的页分区", message: "\(platformTitle)歌单货架读取失败",
+                detail: error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    private func fetchShelfSummaries() async throws -> [CachedPlaylistSummary] {
+        switch platform {
+        case .kg:
+            guard let cookie = await kugou.cookieWithDevice() else { return [] }
+            let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
+            return Self.unique(lists, by: \.id).map {
+                CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                      coverURL: $0.coverURL, trackCount: $0.count)
+            }
+        case .tx:
+            guard let cookie = qqMusic.cookie else { return [] }
+            let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
+            return Self.unique(lists, by: \.id).map {
+                CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                      coverURL: $0.coverURL, trackCount: $0.count)
+            }
+        case .sd:
+            guard let credential = qishui.credential else { return [] }
+            let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
+            return Self.unique(lists, by: \.id).map {
+                CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                      coverURL: $0.coverURL, trackCount: $0.trackCount,
+                                      ownerId: $0.ownerId, isLiked: $0.isLiked)
+            }
+        default:
+            return []
+        }
+    }
+
+    @MainActor
+    private func applySummaries(_ summaries: [CachedPlaylistSummary]) {
+        switch platform {
+        case .kg:
+            kugouLists = summaries.map {
+                KugouAPI.CloudPlaylist(id: $0.id, name: $0.name, count: $0.trackCount, coverURL: $0.coverURL)
+            }
+        case .tx:
+            qqLists = summaries.map {
+                QQMusicAPI.AccountPlaylist(id: $0.id, name: $0.name, count: $0.trackCount, coverURL: $0.coverURL)
+            }
+        case .sd:
+            qishuiLists = summaries.map {
+                QishuiCatalogService.PlaylistSummary(
+                    id: $0.id, ownerId: $0.ownerId, name: $0.name,
+                    coverURL: $0.coverURL, trackCount: $0.trackCount,
+                    author: nil, description: nil, isOwned: false, isLiked: $0.isLiked)
+            }
+        default:
+            break
         }
     }
 
@@ -553,7 +805,18 @@ struct PlatformAccountPlaylists: View {
                 title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(1024),
                 platformName: "汽水音乐",
-                isLikedList: list.isLiked
+                isLikedList: list.isLiked,
+                cacheKey: "sd|\(PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId))|\(list.id)",
+                progressiveLoad: { publish in
+                    let credential = await MainActor.run { QishuiSessionStore.shared.credential }
+                    return try await QishuiCatalogService.playlistDetail(
+                        id: list.id, ownerId: list.ownerId, limit: 1000,
+                        credential: credential
+                    ) { page in
+                        let batch = page.tracks
+                        Task { @MainActor in publish(batch) }
+                    }.tracks
+                }
             ) {
                 let credential = await MainActor.run { QishuiSessionStore.shared.credential }
                 return try await QishuiCatalogService.playlistDetail(
@@ -575,10 +838,22 @@ struct PlatformAccountPlaylists: View {
                 title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(1024),
                 platformName: "酷狗音乐",
-                isLikedList: list.name.contains("我喜欢")
+                isLikedList: list.name.contains("我喜欢"),
+                cacheKey: "kg|\(PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie))|\(list.id)",
+                progressiveLoad: { publish in
+                    let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
+                    let rows = try await KugouAPI.shared.cloudPlaylistSongs(
+                        id: list.id, cookie: cookie
+                    ) { accumulated in
+                        let batch = accumulated.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                        Task { @MainActor in publish(batch) }
+                    }
+                    return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                }
             ) {
+                let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
                 let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                    id: list.id, cookie: kugou.cookie ?? "")
+                    id: list.id, cookie: cookie)
                 return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
             }
         } label: {
@@ -594,7 +869,8 @@ struct PlatformAccountPlaylists: View {
                 title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(1024),
                 platformName: "QQ 音乐",
-                isLikedList: list.name.contains("我喜欢")
+                isLikedList: list.name.contains("我喜欢"),
+                cacheKey: "tx|\(PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie))|\(list.id)"
             ) {
                 try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
             }

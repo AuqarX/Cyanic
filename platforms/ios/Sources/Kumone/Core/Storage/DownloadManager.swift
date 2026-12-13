@@ -63,10 +63,6 @@ final class DownloadManager: NSObject, ObservableObject {
         return records.first { $0.id == key && FileManager.default.fileExists(atPath: $0.fileURL.path) }
     }
 
-    func isDownloading(_ track: Track) -> Bool {
-        activeDownloads[track.normalizedForLXPlayback().playbackKey] != nil
-    }
-
     func download(_ track: Track, quality: AudioQuality? = nil) {
         let normalized = track.normalizedForLXPlayback()
         let key = normalized.playbackKey

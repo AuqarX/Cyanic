@@ -27,11 +27,24 @@ let package = Package(
             // basenames collide with the real MeloX files in Core/Lyrics
             // and Features/Player/MeloXLyrics/Shared ("Multiple commands
             // produce ...stringsdata").
-            exclude: ["Resources", "Core/Player/Lyrics", "Core/Player/LockScreenAnimatedArtwork.swift", "Features/Player/MeloXLyrics/Skyline", "Features/Player/MeloXLyrics/EVA", "Features/Player/MeloXLyrics/TextPV", "Core/API/BilibiliAPI.swift", "Core/Storage/BilibiliSessionStore.swift", "Core/Storage/MiguSessionStore.swift", "Features/Pages/BilibiliContentView.swift", "Core/API/KuwoAPI.swift", "Core/API/MiguAPI.swift", "Core/Storage/BilibiliDownloadManager.swift", "Features/Pages/BilibiliBeansAccount.swift", "Features/Pages/BilibiliDownloadSheet.swift", "Features/Pages/BilibiliHLS.swift", "Features/Pages/BilibiliLiveDanmaku.swift", "Features/Pages/BilibiliLiveView.swift", "Features/Pages/BilibiliLoginSheet.swift", "Features/Pages/BilibiliMessagesViews.swift", "Features/Pages/BilibiliNativePlayer.swift", "Features/Pages/BilibiliSearchEmbedded.swift", "Features/Pages/BilibiliSearchSuggestions.swift", "Features/Pages/BilibiliSettingsView.swift", "Core/API/LXCommentsService.swift", "Core/Storage/PlayerAmbienceStore.swift"],
+            exclude: ["Resources", "Core/Player/Lyrics", "Core/Player/LockScreenAnimatedArtwork.swift", "Features/Player/MeloXLyrics/Skyline", "Features/Player/MeloXLyrics/EVA", "Features/Player/MeloXLyrics/TextPV", "Core/API/BilibiliAPI.swift", "Core/Storage/BilibiliSessionStore.swift", "Core/Storage/MiguSessionStore.swift", "Features/Pages/BilibiliContentView.swift", "Core/API/KuwoAPI.swift", "Core/API/MiguAPI.swift", "Core/Storage/BilibiliDownloadManager.swift", "Features/Pages/BilibiliBeansAccount.swift", "Features/Pages/BilibiliDownloadSheet.swift", "Features/Pages/BilibiliHLS.swift", "Features/Pages/BilibiliLiveDanmaku.swift", "Features/Pages/BilibiliLiveView.swift", "Features/Pages/BilibiliLoginSheet.swift", "Features/Pages/BilibiliMessagesViews.swift", "Features/Pages/BilibiliNativePlayer.swift", "Features/Pages/BilibiliSearchEmbedded.swift", "Features/Pages/BilibiliSearchSuggestions.swift", "Features/Pages/BilibiliSettingsView.swift", "Core/API/LXCommentsService.swift", "Core/Storage/PlayerAmbienceStore.swift", "Features/Pages/IOSUpdateLog.swift", "Features/Pages/SourceDashboardView.swift", "Features/Player/MeloXLyrics/FloatingLyrics/FloatingLyricsButton.swift", "Features/Player/MeloXLyrics/Shared/LyricAnnotationLayout.swift", "BrandIcons/BrandBilibili.png", "BrandIcons/BrandKugou.png", "BrandIcons/BrandKuwo.png", "BrandIcons/BrandMigu.png", "BrandIcons/BrandNetease.png", "BrandIcons/BrandQQ.png", "BrandIcons/BrandQishui.png", "BrandIcons/HealthAppIcon.png"],
             resources: [
                 .copy("LXUserAPIPreload.js"),
                 .copy("QishuiVerification"),
-                .process("BrandIcons"),
+                // BrandIcons is an explicit allowlist, not the whole folder:
+                // only the startup artwork (IOSStartup) still loads a brand
+                // PNG. The Kuwo/Migu/Bilibili marks lost their last code
+                // reference when those platforms were removed, the
+                // Netease/QQ/Kugou/Qishui marks were replaced by vector
+                // line icons, and HealthAppIcon was never referenced. The
+                // unused PNGs stay in the repo (snapshot pushes cannot
+                // delete files) but are excluded below so they no longer
+                // ship in the resource bundle. Per-file .process still
+                // lands at the bundle top level, so the existing
+                // UIImage(named:in:.module) / url(forResource:) lookups
+                // keep working unchanged.
+                .process("BrandIcons/BrandAppIcon.png"),
+                .process("BrandIcons/BrandAppIconDark.png"),
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5),

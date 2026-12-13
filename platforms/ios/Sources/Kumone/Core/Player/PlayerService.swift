@@ -315,27 +315,43 @@ final class PlayerService: ObservableObject {
     /// Set by the player screen (tap on the artist); the main window pushes it onto the current tab.
     @Published var pendingDestination: Destination?
 
-    /// Opens the artist page of one of the current track's artists and closes the player.
-    func openArtist(_ artist: ArtistRef, for track: Track) {
+    /// Resolves the artist-page destination for one of a track's artists
+    /// by the track's source platform. Returns nil when the artist cannot
+    /// be opened (blank name, or a platform with no artist page); the
+    /// unsupported-platform case keeps its toast, the blank-name case is
+    /// a silent no-op so a tap on a non-navigable name does nothing.
+    func artistDestination(for artist: ArtistRef, track: Track) -> Destination? {
+        guard !artist.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
         let source = (track.source ?? track.sourceMetadata["source"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let destination: Destination
         switch source {
         case "", "wy", "163", "netease", "neteasecloudmusic", "cloudmusic":
-            destination = artist.id > 0
+            return artist.id > 0
                 ? .artist(artist.id)
                 : .lxArtist(source: .wy, name: artist.name, avatarURL: artist.picUrl, artistID: nil)
         default:
             let key = ["qq", "qqmusic", "qq-music"].contains(source) ? "tx" : (source == "kugou" ? "kg" : source)
             guard let platform = LXCatalogPlatform(rawValue: key) else {
                 ToastCenter.shared.show("暂不支持打开该平台的歌手页")
-                return
+                return nil
             }
             // Qishui tracks carry the numeric artist id; other LX platforms
             // resolve it on the artist page through catalogue search.
-            destination = .lxArtist(source: platform, name: artist.name, avatarURL: artist.picUrl,
-                                    artistID: platform == .sd && artist.id > 0 ? String(artist.id) : nil)
+            return .lxArtist(source: platform, name: artist.name, avatarURL: artist.picUrl,
+                             artistID: platform == .sd && artist.id > 0 ? String(artist.id) : nil)
         }
+    }
+
+    /// Opens the artist page of one of the current track's artists and closes the player.
+    /// Used where the player has no presentation of its own to host the
+    /// artist page (iPad embedded shelf, macOS): the main window pushes
+    /// the destination onto the current tab. The iPhone full-screen
+    /// player instead presents the artist page over itself (see
+    /// NowPlayingView) so the player stays up underneath.
+    func openArtist(_ artist: ArtistRef, for track: Track) {
+        guard let destination = artistDestination(for: artist, track: track) else { return }
         pendingDestination = destination
         showNowPlaying = false
     }
@@ -613,7 +629,9 @@ final class PlayerService: ObservableObject {
     func selectQuality(_ quality: AudioQuality) {
         guard let track = currentTrack else { return }
         let resumeAt = progress
-        trackQualityOverride = quality
+        // Store the menu tier (.higher is the legacy 320k alias) so
+        // the picker's checkmark compares equal to the selection.
+        trackQualityOverride = quality.menuTier
         startPlaying(
             track,
             indexUnchanged: true,
@@ -2442,8 +2460,21 @@ final class PlayerService: ObservableObject {
                 return text.trimmingCharacters(in: .whitespaces).isEmpty ? String(value) : text
             }
             let factsLine = facts.map {
-                "\(fourCC($0.format)) · \(Int($0.sampleRate)) Hz · \($0.bits > 0 ? "\($0.bits) bit · " : "")\($0.channels) 声道 · \(Int($0.bitrate / 1000)) kbps"
+                // A 0 kbps reading means AVFoundation could not estimate
+                // the data rate at all — say so instead of logging a
+                // fake "0 kbps" measurement.
+                let rateLine = $0.bitrate > 0 ? "\(Int($0.bitrate / 1000)) kbps" : "码率未读到"
+                return "\(fourCC($0.format)) · \(Int($0.sampleRate)) Hz · \($0.bits > 0 ? "\($0.bits) bit · " : "")\($0.channels) 声道 · \(rateLine)"
             } ?? "无法读取（沿用音源标签）"
+            // Which evidence decided the displayed tier, so a wrong
+            // label can be traced to probe vs header vs source label.
+            let shownBasis: String = {
+                if measured != nil { return "音频轨道实测" }
+                if fileTier != nil { return "文件头实测" }
+                if urlTier != nil { return "地址文件名推断（音源未返回标签）" }
+                if providerQualitySnapshot != nil { return "音源返回标签（文件未测出码率，不按 128k 处理）" }
+                return "无可用证据"
+            }()
             let requestedLabel = requestedQuality.platformLabel(track.source)
             let usedLabel = shown.flatMap(AudioQuality.init(lxType:))?.platformLabel(track.source) ?? (shown ?? "未知")
             let wasDowngraded: Bool = {
@@ -2503,20 +2534,22 @@ final class PlayerService: ObservableObject {
                     "音源返回标签：\(providerQualitySnapshot ?? "无")",
                     "文件实测：\(factsLine)",
                     "文件头实测：\(fileTier ?? "无")",
+                    "判定依据：\(shownBasis)",
                     "实际使用：\(usedLabel)",
                     "地址：\(urlHost) · .\(urlExtension)",
                     String(format: "解析耗时：%.2f 秒", resolveSeconds),
                     audioLengthLine,
                 ].joined(separator: "\n")
             )
-            let wanted = self.currentQuality
-            let spatial: [AudioQuality] = [.master, .atmos, .dolby, .surround]
-            let served = (self.servedQuality ?? "").lowercased()
-            let servedSpatial = ["atmos", "dolby", "surround", "master", "sky", "jyeffect", "jymaster", "spatial"].contains { served.contains($0) }
-            // "音质降级时提示" in settings turns this notice off (the log entry and the picker still say it).
-            if spatial.contains(wanted), !served.isEmpty, !servedSpatial,
+            // Downgrade notice: compare against the tier this resolve
+            // actually requested (`requestedQuality` snapshot, already
+            // capped by the realtime-processing 320k guard), not the
+            // live selection, and report the tier really playing.
+            // "音质降级时提示" in settings turns this notice off (the
+            // log entry and the picker still say it).
+            if wasDowngraded,
                UserDefaults.standard.object(forKey: "moumusic.qualityDowngradeNotice") as? Bool ?? true {
-                ToastCenter.shared.show("这首歌没有「\(wanted.displayName)」音源（需歌曲本身提供且账号有对应会员），已按 \(served) 播放")
+                ToastCenter.shared.show("这首歌没有「\(requestedQuality.displayName)」音源（需歌曲本身提供且账号有对应会员），已按 \(usedLabel) 播放")
             }
             NowPlayingManager.shared.updateResolvedQuality(self.servedQuality, for: track)
 #endif
@@ -2587,34 +2620,62 @@ final class PlayerService: ObservableObject {
             let trackID = track.sourceMetadata["songmid"]
                 ?? track.sourceMetadata["songId"]
                 ?? String(track.id)
-            do {
-                let audio = try await QishuiPlayback.resolve(trackID: trackID,
-                                                             lxQuality: quality.lxType,
-                                                             expectedDuration: track.duration)
-                // 汽水的每个档位都是 CENC 加密媒体，这里解密成本地文件再交给播放器。
-                let playable = try await QishuiPlayback.playableURL(for: audio, trackID: trackID)
-                if audio.needsDecryption {
-                    let attributes = try? FileManager.default.attributesOfItem(atPath: playable.path)
-                    let bytes = (attributes?[.size] as? Int) ?? 0
+            // Step down tier by tier like the other official routes:
+            // a downgraded (non-preview) answer is decrypted and kept
+            // as best-so-far while lower tiers are still asked; a
+            // preview answer keeps the old behaviour (returned at
+            // once so the caller can look for a full third-party
+            // stream instead of stepping through preview tiers).
+            var bestQishui: OfficialAudio?
+            var attemptedQishui = Set<String>()
+            for candidate in requestedCandidates {
+                if let bestQishui, let bestRank = Self.qualityRank(bestQishui.quality),
+                   let candidateRank = Self.qualityRank(candidate.lxType),
+                   candidateRank >= bestRank { break }
+                guard attemptedQishui.insert(candidate.lxType).inserted else { continue }
+                do {
+                    let audio = try await QishuiPlayback.resolve(trackID: trackID,
+                                                                 lxQuality: candidate.lxType,
+                                                                 expectedDuration: track.duration)
+                    // 汽水的每个档位都是 CENC 加密媒体，这里解密成本地文件再交给播放器。
+                    let playable = try await QishuiPlayback.playableURL(for: audio, trackID: trackID)
+                    if audio.needsDecryption {
+                        let attributes = try? FileManager.default.attributesOfItem(atPath: playable.path)
+                        let bytes = (attributes?[.size] as? Int) ?? 0
+                        DiagnosticLogStore.shared.append(
+                            level: .info, category: "汽水音源",
+                            message: "《\(track.name)》已解密为本地音频",
+                            detail: "\(audio.quality) \(bytes / 1024) KB"
+                        )
+                    }
+                    let official = OfficialAudio(url: playable,
+                                                 quality: audio.quality,
+                                                 sourceLabel: audio.preview ? "汽水音乐（试听）" : "汽水音乐",
+                                                 isPreview: audio.preview)
+                    let satisfied = (Self.qualityRank(audio.quality) ?? .max)
+                        <= (Self.qualityRank(candidate.lxType) ?? .max)
                     DiagnosticLogStore.shared.append(
-                        level: .info, category: "汽水音源",
-                        message: "《\(track.name)》已解密为本地音频",
-                        detail: "\(audio.quality) \(bytes / 1024) KB"
+                        level: satisfied || audio.preview ? .info : .warning, category: "汽水音源",
+                        message: "取流 \(candidate.lxType) → \(audio.quality)",
+                        detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(audio.quality) 结果=\(audio.preview ? "试听" : (satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探"))"
                     )
+                    if audio.preview || satisfied { return official }
+                    if bestQishui == nil
+                        || (Self.qualityRank(official.quality) ?? .max) < (Self.qualityRank(bestQishui?.quality) ?? .max) {
+                        bestQishui = official
+                    }
+                } catch {
+                    lastOfficialFailure = error.localizedDescription
+                    DiagnosticLogStore.shared.append(
+                        level: .warning, category: "汽水音源",
+                        message: "《\(track.name)》取流 \(candidate.lxType) 失败",
+                        detail: "id=\(trackID) \(error.localizedDescription)，继续逐档下探"
+                    )
+                    continue
                 }
-                return OfficialAudio(url: playable,
-                                     quality: audio.quality,
-                                     sourceLabel: audio.preview ? "汽水音乐（试听）" : "汽水音乐",
-                                     isPreview: audio.preview)
-            } catch {
-                lastOfficialFailure = error.localizedDescription
-                DiagnosticLogStore.shared.append(
-                    level: .warning, category: "汽水音源",
-                    message: "《\(track.name)》取流失败",
-                    detail: "id=\(trackID) \(error.localizedDescription)"
-                )
-                return nil
             }
+            if let bestQishui { return bestQishui }
+            return nil
         }
 
         if source.isEmpty || ["wy", "163", "netease", "neteasecloudmusic", "cloudmusic"].contains(source),
@@ -2655,19 +2716,49 @@ final class PlayerService: ObservableObject {
                 ? track.sourceMetadata["strMediaMid"]
                 : track.sourceMetadata["media_mid"]
             var attempted = Set<String>()
+            // Step down tier by tier: a downgraded answer to a high
+            // request (e.g. master answered with 128k) is kept only
+            // as the best-so-far fallback while the next lower tiers
+            // are still asked — one of them may serve more than the
+            // downgraded answer did. Stop once the held tier is at
+            // least as good as the next candidate.
+            var bestQQ: OfficialAudio?
             for candidate in requestedCandidates {
+                if let bestQQ, let bestRank = Self.qualityRank(bestQQ.quality),
+                   let candidateRank = Self.qualityRank(candidate.lxType),
+                   candidateRank >= bestRank { break }
                 let token = qqQualityToken(for: candidate)
-                guard attempted.insert(token).inserted,
-                      let resolved = try? await QQMusicAPI.shared.musicURL(
+                guard attempted.insert(token).inserted else { continue }
+                guard let resolved = try? await QQMusicAPI.shared.musicURL(
                         songMid: songMid, mediaMid: mediaMid, quality: token, cookie: cookie
                       ),
-                      let actual = AudioQuality(lxType: resolved.quality) else { continue }
-                return OfficialAudio(
+                      let actual = AudioQuality(lxType: resolved.quality) else {
+                    DiagnosticLogStore.shared.append(
+                        level: .warning, category: "QQ 音乐",
+                        message: "取流 \(token) 失败",
+                        detail: "《\(track.name)》请求档=\(candidate.lxType) 结果=无可用地址或返回档位不可识别，继续逐档下探"
+                    )
+                    continue
+                }
+                let audio = OfficialAudio(
                     url: resolved.url,
                     quality: actual.lxType,
                     sourceLabel: "QQ 音乐官方账号音源"
                 )
+                let satisfied = (Self.qualityRank(actual.lxType) ?? .max)
+                    <= (Self.qualityRank(candidate.lxType) ?? .max)
+                DiagnosticLogStore.shared.append(
+                    level: satisfied ? .info : .warning, category: "QQ 音乐",
+                    message: "取流 \(token) → \(actual.lxType)",
+                    detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(actual.lxType) 结果=\(satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探")"
+                )
+                if satisfied { return audio }
+                if bestQQ == nil
+                    || (Self.qualityRank(audio.quality) ?? .max) < (Self.qualityRank(bestQQ?.quality) ?? .max) {
+                    bestQQ = audio
+                }
             }
+            if let bestQQ { return bestQQ }
         }
 
         if ["kg", "kugou"].contains(source),
@@ -2679,20 +2770,48 @@ final class PlayerService: ObservableObject {
                 ?? track.sourceMetadata["albumAudioID"]
                 ?? track.sourceMetadata["mixsongid"]
             var attempted = Set<String>()
+            // Same step-down rule as the QQ branch: keep a
+            // downgraded answer only as best-so-far and keep asking
+            // the next lower tiers until one is satisfied or the
+            // held tier beats every remaining candidate.
+            var bestKugou: OfficialAudio?
             for candidate in requestedCandidates {
+                if let bestKugou, let bestRank = Self.qualityRank(bestKugou.quality),
+                   let candidateRank = Self.qualityRank(candidate.lxType),
+                   candidateRank >= bestRank { break }
                 let token = candidate.lxType
-                guard attempted.insert(token).inserted,
-                      let resolved = try? await KugouAPI.shared.musicURL(
+                guard attempted.insert(token).inserted else { continue }
+                guard let resolved = try? await KugouAPI.shared.musicURL(
                         hash: hash, quality: token, cookie: cookie,
                         albumID: albumID, albumAudioID: albumAudioID
                       ),
-                      let actual = AudioQuality(lxType: resolved.quality) else { continue }
-                return OfficialAudio(
+                      let actual = AudioQuality(lxType: resolved.quality) else {
+                    DiagnosticLogStore.shared.append(
+                        level: .warning, category: "Kugou",
+                        message: "取流 \(token) 失败",
+                        detail: "《\(track.name)》请求档=\(candidate.lxType) 结果=无可用地址或返回档位不可识别，继续逐档下探"
+                    )
+                    continue
+                }
+                let audio = OfficialAudio(
                     url: resolved.url,
                     quality: actual.lxType,
                     sourceLabel: "酷狗音乐官方账号音源"
                 )
+                let satisfied = (Self.qualityRank(actual.lxType) ?? .max)
+                    <= (Self.qualityRank(candidate.lxType) ?? .max)
+                DiagnosticLogStore.shared.append(
+                    level: satisfied ? .info : .warning, category: "Kugou",
+                    message: "取流 \(token) → \(actual.lxType)",
+                    detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(actual.lxType) 结果=\(satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探")"
+                )
+                if satisfied { return audio }
+                if bestKugou == nil
+                    || (Self.qualityRank(audio.quality) ?? .max) < (Self.qualityRank(bestKugou?.quality) ?? .max) {
+                    bestKugou = audio
+                }
             }
+            if let bestKugou { return bestKugou }
         }
 
         return nil
@@ -2939,6 +3058,12 @@ final class PlayerService: ObservableObject {
         if dolby { return "dolby" }
         if facts.channels >= 6 { return "surround" }
         if lossless { return hiRes ? "flac24bit" : "flac" }
+        // Streamed MP3s routinely report an estimated data rate of 0
+        // (no sample table to estimate from). "Could not measure" is
+        // not "128k": return nil so the caller falls back to the
+        // file-header probe and then to the source's own label. Only
+        // a positively measured lower bitrate downgrades the label.
+        guard facts.bitrate > 0 else { return nil }
         return facts.bitrate >= 224_000 ? "320k" : "128k"
     }
 

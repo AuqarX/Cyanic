@@ -101,20 +101,6 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         persist(snapshot)
     }
 
-    /// Ingests a `;;`-joined raw cookie string as returned by the QR login check.
-    func ingestCookieString(_ raw: String) {
-        var parsed: [String: String] = [:]
-        for cookie in raw.components(separatedBy: ";;") {
-            guard let pair = cookie.components(separatedBy: ";").first,
-                  let eq = pair.firstIndex(of: "=") else { continue }
-            let name = pair[..<eq].trimmingCharacters(in: .whitespaces)
-            let value = String(pair[pair.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty, !value.isEmpty else { continue }
-            parsed[name] = value
-        }
-        setCookies(parsed)
-    }
-
     func clearAuthCookies() {
         cookieLock.lock()
         cookies.removeValue(forKey: "MUSIC_U")

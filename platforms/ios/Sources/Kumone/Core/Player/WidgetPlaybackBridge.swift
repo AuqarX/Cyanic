@@ -70,16 +70,6 @@ enum WidgetPlaybackBridge {
         reload()
     }
 
-    static func currentSnapshot() -> WidgetSnapshot? {
-        guard let url = fileURL(snapshotName),
-              let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(WidgetSnapshot.self, from: data)
-    }
-
-    static func coverFileURL() -> URL? {
-        fileURL(coverName)
-    }
-
     static func storeCover(from url: URL) async {
         guard let (data, response) = try? await URLSession.shared.data(from: url),
               let http = response as? HTTPURLResponse, http.statusCode == 200,

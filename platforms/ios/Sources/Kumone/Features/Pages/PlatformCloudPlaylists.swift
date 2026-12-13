@@ -1,50 +1,80 @@
 #if os(iOS)
 import SwiftUI
 
+/// Cached: creating a RelativeDateTimeFormatter per render is wasteful;
+/// the formatter is never mutated after creation.
+private let sharedRelativeDateFormatter = RelativeDateTimeFormatter()
+
 /// One account playlist of a platform (QQ 音乐 / 酷狗) that can be
 /// mirrored into the local playlist page, exactly like the NetEase cloud playlists.
-struct CloudPlaylistItem: Identifiable {
+struct CloudPlaylistItem: Identifiable, Sendable {
     let id: String
     let name: String
     let coverURL: String?
     let count: Int
-    let load: () async throws -> [Track]
+    let load: @Sendable () async throws -> [Track]
 }
 
 enum CloudPlaylistSync {
+    private struct FetchOutcome: Sendable {
+        let tracks: [Track]?
+        let failed: Bool
+    }
+
+    /// Fetches track lists bounded-parallel (three playlists at a
+    /// time instead of one sequential round-trip after another).
+    /// Results keep input order so upserts and failure reports stay
+    /// deterministic.
+    private static func fetchAll(_ items: [CloudPlaylistItem]) async -> [FetchOutcome] {
+        await PlaylistLoadConcurrency.map(items, maxConcurrent: 3) { item in
+            do {
+                return FetchOutcome(tracks: try await item.load(), failed: false)
+            } catch {
+                return FetchOutcome(tracks: nil, failed: true)
+            }
+        }
+    }
+
     /// Re-fetches every already-added playlist of `source` so the local copies stay current.
     @MainActor
     static func refreshMirrored(source: String, sourceName: String, items: [CloudPlaylistItem]) async {
+        let started = Date()
         let store = LocalPlaylistStore.shared
-        for item in items where store.containsRemotePlaylist(source: source, key: item.id) {
-            guard let tracks = try? await item.load(), !tracks.isEmpty else { continue }
+        let mirrored = items.filter { store.containsRemotePlaylist(source: source, key: $0.id) }
+        let outcomes = await fetchAll(mirrored)
+        for (item, outcome) in zip(mirrored, outcomes) {
+            guard let tracks = outcome.tracks, !tracks.isEmpty else { continue }
             store.upsertRemotePlaylist(source: source, remoteKey: item.id, name: item.name,
                                        coverURL: item.coverURL, sourceName: sourceName,
                                        revision: item.count, tracks: tracks)
         }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "moumusic.cloudsync.\(source)")
+        PlaylistLoadTiming.log(
+            category: "我的页分区", message: "\(sourceName)镜像歌单已刷新",
+            detail: "歌单数：\(mirrored.count) · 耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
     }
 
     /// Imports the selected playlists; returns (added or updated, failed names).
     @MainActor
     static func importSelected(source: String, sourceName: String, items: [CloudPlaylistItem],
                                selected: Set<String>) async -> (changed: Int, failed: [String]) {
+        let chosen = items.filter { selected.contains($0.id) }
+        let outcomes = await fetchAll(chosen)
         var changed = 0
         var failed: [String] = []
-        for item in items where selected.contains(item.id) {
-            do {
-                let tracks = try await item.load()
-                guard !tracks.isEmpty else {
-                    failed.append("\(item.name)：没有可同步的歌曲")
-                    continue
-                }
-                let result = LocalPlaylistStore.shared.upsertRemotePlaylist(
-                    source: source, remoteKey: item.id, name: item.name, coverURL: item.coverURL,
-                    sourceName: sourceName, revision: item.count, tracks: tracks)
-                if result.inserted || result.changed { changed += 1 }
-            } catch {
+        for (item, outcome) in zip(chosen, outcomes) {
+            guard !outcome.failed, let tracks = outcome.tracks else {
                 failed.append(item.name)
+                continue
             }
+            guard !tracks.isEmpty else {
+                failed.append("\(item.name)：没有可同步的歌曲")
+                continue
+            }
+            let result = LocalPlaylistStore.shared.upsertRemotePlaylist(
+                source: source, remoteKey: item.id, name: item.name, coverURL: item.coverURL,
+                sourceName: sourceName, revision: item.count, tracks: tracks)
+            if result.inserted || result.changed { changed += 1 }
         }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "moumusic.cloudsync.\(source)")
         return (changed, failed)
@@ -83,7 +113,7 @@ struct PlatformCloudPlaylistsCard: View {
     private var lastSyncText: String {
         guard lastSyncTime > 0 else { return "尚未同步云端歌单" }
         let date = Date(timeIntervalSince1970: lastSyncTime)
-        return "上次同步 \(RelativeDateTimeFormatter().localizedString(for: date, relativeTo: .now))"
+        return "上次同步 \(sharedRelativeDateFormatter.localizedString(for: date, relativeTo: .now))"
     }
 
     var body: some View {

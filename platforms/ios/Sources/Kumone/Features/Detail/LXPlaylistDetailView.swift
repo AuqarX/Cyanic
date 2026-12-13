@@ -6,31 +6,103 @@ final class LXPlaylistDetailViewModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
 
-    func load(source: LXCatalogPlatform, playlistID: String, force: Bool = false) async {
+    /// Monotonic load generation: a superseded load must never
+    /// publish over a newer one (re-entry, manual refresh, account
+    /// switch while a fetch is in flight).
+    private var loadGeneration = 0
+
+    /// Stale-while-revalidate with an account-scoped cache. Qishui
+    /// account playlists stream cursor page by cursor page (first
+    /// page paints while later pages load); other sources return
+    /// their full list in one response.
+    func load(source: LXCatalogPlatform, playlistID: String,
+              account: String, force: Bool = false) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        let started = Date()
         let cache = LXPlaylistDetailCache.shared
-        if !force, let cached = cache.cached(source: source, id: playlistID) {
+        if !force, let cached = cache.cached(source: source, id: playlistID, account: account) {
             detail = cached.detail
             errorMessage = nil
+            PlaylistLoadTiming.log(
+                category: "歌单详情", message: "\(source.displayName)歌单缓存命中",
+                detail: "歌单：\(playlistID) · 歌曲：\(cached.detail.tracks.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · \(cache.isFresh(cached) ? "新鲜，跳过网络" : "已过期，后台刷新")")
             if cache.isFresh(cached) {
                 return
             }
         }
 
-        guard !isLoading else { return }
-        isLoading = true
+        isLoading = detail == nil
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if generation == loadGeneration { isLoading = false }
+        }
         do {
-            let loaded = try await LXCatalogService.playlistDetail(source: source, id: playlistID)
+            let networkStarted = Date()
+            let loaded: LXPlaylistDetail
+            if source == .sd, !playlistID.hasPrefix("top:"),
+               !playlistID.hasPrefix("feed:"), !playlistID.hasPrefix("search:") {
+                loaded = try await loadQishuiStreaming(
+                    playlistID: playlistID, generation: generation, started: started)
+            } else {
+                loaded = try await LXCatalogService.playlistDetail(source: source, id: playlistID)
+            }
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             detail = loaded
-            cache.save(loaded)
+            cache.save(loaded, account: account)
+            PlaylistLoadTiming.log(
+                category: "歌单详情", message: "\(source.displayName)歌单加载完成",
+                detail: "歌单：\(playlistID) · 歌曲：\(loaded.tracks.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
         } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             // Keep a stale but valid detail page usable if the provider has a
             // temporary outage or changes its response envelope.
             if detail == nil {
                 errorMessage = error.localizedDescription
+            } else {
+                PlaylistLoadTiming.warn(
+                    category: "歌单详情", message: "\(source.displayName)歌单后台刷新失败，保留缓存",
+                    detail: "歌单：\(playlistID) · \(error.localizedDescription)")
             }
         }
+    }
+
+    /// Qishui pages 50 tracks per cursor request; publish each
+    /// accumulated snapshot so the first page paints immediately.
+    private func loadQishuiStreaming(playlistID: String, generation: Int,
+                                     started: Date) async throws -> LXPlaylistDetail {
+        let credential = QishuiSessionStore.shared.credential
+        var firstPaintLogged = false
+        let page = try await QishuiCatalogService.playlistDetail(
+            id: playlistID, ownerId: "", limit: 1000, credential: credential
+        ) { [weak self] snapshot in
+            guard !snapshot.tracks.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                guard let self, generation == self.loadGeneration,
+                      !Task.isCancelled else { return }
+                // Snapshots only grow; never let an out-of-order
+                // delivery shrink the visible list.
+                if let current = self.detail, current.tracks.count > snapshot.tracks.count {
+                    return
+                }
+                self.detail = LXPlaylistDetail(
+                    id: playlistID, name: snapshot.name, coverURL: snapshot.coverURL,
+                    description: snapshot.description, author: snapshot.author,
+                    playCount: 0, tracks: snapshot.tracks, source: .sd)
+                self.isLoading = false
+                if !firstPaintLogged {
+                    firstPaintLogged = true
+                    PlaylistLoadTiming.log(
+                        category: "歌单详情", message: "汽水歌单首屏就绪",
+                        detail: "歌单：\(playlistID) · 首屏歌曲：\(snapshot.tracks.count) · 首屏耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+                }
+            }
+        }
+        guard !page.tracks.isEmpty else { throw LXCatalogError.invalidResponse }
+        return LXPlaylistDetail(
+            id: playlistID, name: page.name, coverURL: page.coverURL,
+            description: page.description, author: page.author,
+            playCount: 0, tracks: page.tracks, source: .sd)
     }
 }
 
@@ -62,6 +134,18 @@ struct LXPlaylistDetailView: View {
     /// 本页歌单是否为当前账号自建（官方收藏对自建歌单无意义，走本地）。
     @State private var isOwnPlaylist = false
     @State private var collectBusy = false
+
+    /// Cache scope for this page: platform + signed-in account, so
+    /// an account switch never paints the previous account's detail.
+    private var accountFingerprint: String {
+        switch source {
+        case .tx: return PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
+        case .kg: return PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie)
+        case .sd: return PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId)
+        case .wy: return PlaylistAccountFingerprint.netease(uid: AccountStore.shared.profile?.userId)
+        case .aggregate: return "aggregate:anon"
+        }
+    }
 
     /// 榜单/场景/搜索合成页不是可官方收藏的歌单。
     private var isCollectablePlaylist: Bool {
@@ -132,7 +216,7 @@ struct LXPlaylistDetailView: View {
                             DetailLoadingState(text: "正在载入歌单")
                         } else if let errorMessage = model.errorMessage {
                             ErrorStateView(message: errorMessage) {
-                                Task { await model.load(source: source, playlistID: playlistID, force: true) }
+                                Task { await model.load(source: source, playlistID: playlistID, account: accountFingerprint, force: true) }
                             }
                             .frame(minHeight: 520)
                         }
@@ -175,11 +259,17 @@ struct LXPlaylistDetailView: View {
         // 下级页面靠栈深维持，返回列表恢复。
         .playlistChainEntry()
         .task {
-            await model.load(source: source, playlistID: playlistID)
-            await refreshCollectState()
-        }
-        .task {
-            await resolveLikedPlaylist()
+            // Detail, liked-playlist resolution and the official
+            // collect read-back are independent requests; run them
+            // concurrently instead of chaining three round-trips.
+            // The collect mirror inside refreshCollectState reads
+            // model.detail, so it runs once more after the detail
+            // lands (the concurrent pass may have raced ahead of it).
+            async let detailLoad: Void = model.load(
+                source: source, playlistID: playlistID, account: accountFingerprint)
+            async let likedResolve: Void = resolveLikedPlaylist()
+            async let collectRead: Void = refreshCollectState()
+            _ = await (detailLoad, likedResolve, collectRead)
             await refreshCollectState()
         }
         #if os(iOS)
@@ -238,7 +328,8 @@ struct LXPlaylistDetailView: View {
                     tracks: filteredTracks,
                     style: .playlist,
                     showsSummary: false,
-                    showsBatchDownload: false
+                    showsBatchDownload: false,
+                    progressiveBatchSize: 80
                 )
                 .padding(.horizontal, 6)
             }
@@ -295,7 +386,7 @@ struct LXPlaylistDetailView: View {
             systemImage: "arrow.clockwise",
             showsDividerBefore: true
         ) {
-            Task { await model.load(source: source, playlistID: playlistID, force: true) }
+            Task { await model.load(source: source, playlistID: playlistID, account: accountFingerprint, force: true) }
         })
 
         return items

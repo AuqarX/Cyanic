@@ -91,28 +91,51 @@ final class AccountStore: ObservableObject {
         await ListeningSyncStore.shared.refreshRemoteRecords(uid: profile.userId)
     }
 
+    /// In-flight library refresh, shared by every caller. The 「我的」
+    /// page alone used to trigger two or three overlapping refreshes
+    /// (profile header, playlist section, account page), each paying
+    /// the full request + mirror-sync cost.
+    private var libraryRefreshTask: Task<Void, Never>?
+
     func refreshLibrary() async {
+        if let inFlight = libraryRefreshTask {
+            await inFlight.value
+            return
+        }
+        let task = Task { await performRefreshLibrary() }
+        libraryRefreshTask = task
+        await task.value
+        libraryRefreshTask = nil
+    }
+
+    private func performRefreshLibrary() async {
         guard let uid = profile?.userId else { return }
+        let started = Date()
         lastPlaylistSyncError = nil
         async let playlists = try? NeteaseAPI.userPlaylists(uid: uid)
         async let liked = try? NeteaseAPI.likedTrackIDs(uid: uid)
+        // Publish the playlists the moment they land; the liked-IDs
+        // request and the mirror sync must not hold the list hostage.
         let fetchedPlaylists = await playlists
-        let fetchedLiked = await liked
-
         if let fetchedPlaylists {
             userPlaylists = fetchedPlaylists
+            PlaylistLoadTiming.log(
+                category: "我的页分区", message: "网易云歌单列表已发布",
+                detail: "歌单数：\(fetchedPlaylists.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
         } else {
             lastPlaylistSyncError = "云端歌单暂时无法获取，稍后可重试。"
         }
-        if let fetchedLiked {
+        if let fetchedLiked = await liked {
             likedTrackIDs = Set(fetchedLiked)
         }
 
         // Do not show a successful sync timestamp when the playlist request
         // failed and the screen is still displaying stale cached data.
         if fetchedPlaylists != nil {
-            await syncImportedPlaylistCopies()
             lastPlaylistSyncAt = .now
+            // Mirrored-copy sync downloads full track lists; it runs
+            // behind the published list instead of blocking it.
+            Task { await syncImportedPlaylistCopies() }
         }
     }
 
@@ -161,22 +184,6 @@ final class AccountStore: ObservableObject {
 
     func isLiked(_ trackID: Int) -> Bool {
         likedTrackIDs.contains(trackID)
-    }
-
-    func toggleLike(trackID: Int) async {
-        guard isLoggedIn else {
-            ToastCenter.shared.show("登录后即可收藏歌曲")
-            return
-        }
-        let like = !likedTrackIDs.contains(trackID)
-        if like { likedTrackIDs.insert(trackID) } else { likedTrackIDs.remove(trackID) }
-        do {
-            try await NeteaseAPI.likeTrack(id: trackID, like: like)
-        } catch {
-            if like { likedTrackIDs.remove(trackID) } else { likedTrackIDs.insert(trackID) }
-            ToastCenter.shared.show(error.localizedDescription)
-        }
-        NowPlayingManager.shared.refreshLikeState()
     }
 
     /// Automatically mirrors newly added NetEase tracks to the account's
@@ -321,7 +328,10 @@ final class AccountStore: ObservableObject {
         var unchanged = 0
         var failed: [String] = []
 
-        for summary in candidates {
+        // Fetch phase runs bounded-parallel; the upserts below still
+        // apply in candidate order so counts and failure names keep
+        // their previous deterministic ordering.
+        let toFetch = candidates.filter { summary in
             if !force,
                let local = LocalPlaylistStore.shared.playlists.first(where: {
                    $0.remoteSource == "netease"
@@ -329,31 +339,48 @@ final class AccountStore: ObservableObject {
                }),
                summary.updateTime > 0,
                local.remoteRevision == summary.updateTime {
-                unchanged += 1
+                return false
+            }
+            return true
+        }
+        unchanged += candidates.count - toFetch.count
+
+        struct FetchOutcome: Sendable {
+            let tracks: [Track]?
+            let failed: Bool
+        }
+        let outcomes = await PlaylistLoadConcurrency.map(
+            toFetch.map(\.id), maxConcurrent: 3
+        ) { playlistID in
+            do {
+                return FetchOutcome(tracks: try await Self.fetchAllTracks(for: playlistID),
+                                    failed: false)
+            } catch {
+                return FetchOutcome(tracks: nil, failed: true)
+            }
+        }
+
+        for (summary, outcome) in zip(toFetch, outcomes) {
+            guard !outcome.failed, let tracks = outcome.tracks else {
+                failed.append(summary.name)
                 continue
             }
-
-            do {
-                let tracks = try await allTracks(for: summary.id)
-                guard !tracks.isEmpty else {
-                    failed.append("\(summary.name)：没有可同步的歌曲")
-                    continue
-                }
-                let result = LocalPlaylistStore.shared.upsertRemotePlaylist(
-                    source: "netease",
-                    remoteID: summary.id,
-                    name: summary.name,
-                    coverURL: summary.coverURL,
-                    sourceName: "网易云",
-                    revision: summary.updateTime > 0 ? summary.updateTime : summary.trackCount,
-                    tracks: tracks
-                )
-                if result.inserted { inserted += 1 }
-                else if result.changed { updated += 1 }
-                else { unchanged += 1 }
-            } catch {
-                failed.append(summary.name)
+            guard !tracks.isEmpty else {
+                failed.append("\(summary.name)：没有可同步的歌曲")
+                continue
             }
+            let result = LocalPlaylistStore.shared.upsertRemotePlaylist(
+                source: "netease",
+                remoteID: summary.id,
+                name: summary.name,
+                coverURL: summary.coverURL,
+                sourceName: "网易云",
+                revision: summary.updateTime > 0 ? summary.updateTime : summary.trackCount,
+                tracks: tracks
+            )
+            if result.inserted { inserted += 1 }
+            else if result.changed { updated += 1 }
+            else { unchanged += 1 }
         }
 
         if !failed.isEmpty {
@@ -367,7 +394,11 @@ final class AccountStore: ObservableObject {
         )
     }
 
-    private func allTracks(for playlistID: Int) async throws -> [Track] {
+    /// Full track list for one playlist. The 100-id detail chunks run
+    /// bounded-parallel (they used to serialize, so a 1,000-track
+    /// mirror sync paid ten sequential round-trips); the result is
+    /// reassembled in official `trackIds` order exactly as before.
+    private static func fetchAllTracks(for playlistID: Int) async throws -> [Track] {
         let response = try await NeteaseAPI.playlistDetail(id: playlistID)
         var tracks = response.playlist.tracks
         let allIDs = response.playlist.trackIds.map(\.id)
@@ -386,12 +417,14 @@ final class AccountStore: ObservableObject {
                     missing.append(id)
                 }
             }
-            var fetched: [Track] = []
-            for start in stride(from: 0, to: missing.count, by: 100) {
-                let chunk = Array(missing.dropFirst(start).prefix(100))
-                guard let details = try? await NeteaseAPI.songDetails(ids: chunk) else { continue }
-                fetched.append(contentsOf: details.songs)
+            let chunks = stride(from: 0, to: missing.count, by: 100)
+                .map { Array(missing.dropFirst($0).prefix(100)) }
+            let fetchedChunks = await PlaylistLoadConcurrency.map(
+                chunks, maxConcurrent: 4
+            ) { chunk in
+                (try? await NeteaseAPI.songDetails(ids: chunk))?.songs ?? []
             }
+            let fetched = fetchedChunks.flatMap { $0 }
             if !fetched.isEmpty {
                 var pool: [Int: [Track]] = [:]
                 for track in tracks + fetched { pool[track.id, default: []].append(track) }

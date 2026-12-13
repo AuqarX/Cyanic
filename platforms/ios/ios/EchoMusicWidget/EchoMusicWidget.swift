@@ -195,7 +195,7 @@ private struct EchoPlayerCard: View {
     let entry: EchoPlayEntry
     var style: EchoCardStyle
 
-    private var title: String { entry.hasTrack ? entry.title : "Echo Music" }
+    private var title: String { entry.hasTrack ? entry.title : "Cyanic" }
     private var artist: String { entry.hasTrack ? (entry.artist.isEmpty ? "未知歌手" : entry.artist) : "还没有在播放" }
     private let accent = Color(red: 1, green: 0.42, blue: 0.55)
 

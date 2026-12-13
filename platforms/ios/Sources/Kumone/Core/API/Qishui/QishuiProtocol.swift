@@ -122,10 +122,6 @@ enum QishuiProtocol {
         return components?.url
     }
 
-    static func queryString(_ url: URL) -> String {
-        url.query ?? ""
-    }
-
     // MARK: - MD5
 
     static func md5Hex(_ data: Data) -> String {

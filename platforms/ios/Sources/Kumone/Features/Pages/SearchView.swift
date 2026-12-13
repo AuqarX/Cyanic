@@ -385,9 +385,17 @@ struct SearchView: View {
 #if os(iOS)
     /// 底栏搜索框里的输入；底栏和搜索页共用这一份，谁改都能同步。
     @ObservedObject private var searchDock = SearchDockStore.shared
-    @EnvironmentObject private var settings: SettingsManager
     @FocusState private var searchFieldFocused: Bool
-    @EnvironmentObject private var player: PlayerService
+    /// 搜索根页跟手侧滑返回：页面跟随手指的水平位移（pt）。
+    @State private var swipeBackOffset: CGFloat = 0
+    /// 本次手势已锁定为侧滑返回（横向主导），页面开始跟手。
+    @State private var swipeBackEngaged = false
+    /// 本次手势已判定为纵向滚动/横向货架，侧滑返回不再接管。
+    @State private var swipeBackRejected = false
+    /// 松手过阈值后的滑出动画进行中，防止重复触发。
+    @State private var swipeBackCompleting = false
+    /// 容器宽度（背景测量），用于阈值、进度与滑出目标。
+    @State private var swipeContainerWidth: CGFloat = 0
 #endif
     init(query: String, onClose: (() -> Void)? = nil, usesSystemSearchField: Bool = true) {
         _model = StateObject(wrappedValue: SearchViewModel(query: query))
@@ -397,9 +405,27 @@ struct SearchView: View {
     }
 
     var body: some View {
+        ZStack {
+            #if os(iOS)
+            if swipeBackOffset > 0 {
+                swipeBackBackdrop
+            }
+            #endif
+            searchScrollView
+        }
+        #if os(iOS)
+        .background { swipeWidthMeasurer }
+        // 搜索根页左边缘跟手侧滑：回到打开搜索前的 tab（与左上角
+        // 返回、系统取消搜索同一条 closeSearch 路径）。只在搜索
+        // tab 根页启用（onClose 非空）；被 push 的搜索页与 push
+        // 进详情后都走系统侧滑返回，不与之冲突。
+        .simultaneousGesture(searchRootSwipeBackGesture)
+        #endif
+    }
+
+    private var searchScrollView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                qualityRow
                 if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     platformPicker
                     musicSearchContent
@@ -483,86 +509,123 @@ struct SearchView: View {
         }
         .onDisappear {
             resignSearchInput()
+            #if os(iOS)
+            resetSwipeBackState()
+            #endif
         }
         #if os(iOS)
-        // 搜索根页左边缘侧滑：回到打开搜索前的 tab（与左上角
-        // 返回、系统取消搜索同一条 closeSearch 路径：切回原
-        // tab + 清搜索栈；键盘由 onDisappear 收起）。只在搜索
-        // tab 根页启用（onClose 非空）；被 push 的搜索页与
-        // push 进详情后都走系统侧滑返回，不与之冲突。
-        .simultaneousGesture(searchRootSwipeBackGesture)
+        // 跟手侧滑返回的视觉层：页面（内容 + 背景）跟随手指
+        // 右移，前缘带阴影，与系统 interactive pop 一致；
+        // 背景随位移渐变为不透明，避免透出静止的壁纸。
+        .background {
+            Color(uiColor: .systemBackground)
+                .opacity(swipeSheetBackgroundOpacity)
+                .ignoresSafeArea()
+        }
+        .offset(x: swipeBackOffset)
+        .shadow(color: .black.opacity(swipeBackOffset > 0 ? 0.22 : 0),
+                radius: 14, x: -8, y: 0)
+        // 锁定侧滑后停掉滚动，避免跟手时页面漂移或货架抢滑。
+        .scrollDisabled(swipeBackEngaged)
+        .allowsHitTesting(!swipeBackCompleting)
         #endif
     }
 
 #if os(iOS)
+    /// 跟手侧滑返回（系统 interactive pop 手感）：左边缘起手、
+    /// 横向主导时接管，页面 1:1 跟随手指右移，衬底随进度变亮；
+    /// 松手过阈值（或快速右甩）滑出并切回打开搜索前的 tab，
+    /// 未过阈值弹簧回弹。方向锁定仲裁：纵向先占主导即放弃
+    /// 本次手势（滚动照常），非边缘起手永不接管（横向货架
+    /// 照常）；锁定后 scrollDisabled 停掉滚动防漂移。
     private var searchRootSwipeBackGesture: some Gesture {
-        DragGesture(minimumDistance: 24, coordinateSpace: .local)
+        DragGesture(minimumDistance: 8, coordinateSpace: .local)
+            .onChanged { value in
+                guard onClose != nil, !swipeBackCompleting, !swipeBackRejected else { return }
+                guard value.startLocation.x < 28 else {
+                    swipeBackRejected = true
+                    return
+                }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if !swipeBackEngaged {
+                    if dx > 10, dx > abs(dy) * 1.4 {
+                        swipeBackEngaged = true
+                        resignSearchInput()
+                    } else if abs(dy) > 10, abs(dy) > abs(dx) * 1.2 {
+                        swipeBackRejected = true
+                        return
+                    } else {
+                        return
+                    }
+                }
+                swipeBackOffset = min(max(dx, 0), swipeEffectiveWidth)
+            }
             .onEnded { value in
                 guard onClose != nil else { return }
-                // 只认左边缘起手的明确右滑：纵向滚动与横向
-                // 货架（非边缘起手）都不触发。
-                guard value.startLocation.x < 28,
-                      value.translation.width > 70,
-                      abs(value.translation.width) > abs(value.translation.height) * 1.5
-                else { return }
-                resignSearchInput()
-                onClose?()
-            }
-    }
-
-    /// 搜索页音质行：左侧说明当前生效口径，右侧是系统原生
-    /// 液态玻璃菜单（与歌单页 + 号小球同款 Menu 胀开效果）。
-    private var qualityRow: some View {
-        HStack(spacing: 10) {
-            Text("播放音质")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.secondary)
-            Text(settings.isCellularConnection ? "蜂窝网络" : "无线网络")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-            Spacer()
-            QualityPreferenceMenu {
-                Group {
-                    if #available(iOS 26.0, macOS 26.0, *) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 13, weight: .semibold))
-                            Text(settings.alwaysHighestQuality
-                                 ? "总是最高"
-                                 : settings.effectiveAudioQuality.displayName)
-                                .font(.system(size: 13, weight: .semibold))
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                        .foregroundStyle(Theme.accent)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 44)
-                        .glassEffect(.regular.interactive(), in: Capsule())
-                    } else {
-                        HStack(spacing: 6) {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 13, weight: .semibold))
-                            Text(settings.alwaysHighestQuality
-                                 ? "总是最高"
-                                 : settings.effectiveAudioQuality.displayName)
-                                .font(.system(size: 13, weight: .semibold))
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                        .foregroundStyle(Theme.accent)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 44)
-                        .artistGlass(interactive: true, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.primary.opacity(0.16), lineWidth: 0.8))
-                        .contentShape(Capsule())
+                let wasEngaged = swipeBackEngaged
+                swipeBackEngaged = false
+                swipeBackRejected = false
+                guard wasEngaged, !swipeBackCompleting else { return }
+                let width = swipeEffectiveWidth
+                let threshold = max(88, width * 0.26)
+                let shouldComplete = value.translation.width >= threshold
+                    || (value.translation.width > 40
+                        && value.predictedEndTranslation.width >= width * 0.5)
+                if shouldComplete {
+                    swipeBackCompleting = true
+                    withAnimation(.timingCurve(0.25, 0.1, 0.25, 1, duration: 0.26),
+                                  completionCriteria: .logicallyComplete) {
+                        swipeBackOffset = width
+                    } completion: {
+                        onClose?()
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                        swipeBackOffset = 0
                     }
                 }
             }
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
     }
-#else
-    private var qualityRow: some View { EmptyView() }
+
+    private var swipeEffectiveWidth: CGFloat {
+        swipeContainerWidth > 0 ? swipeContainerWidth : 390
+    }
+
+    private var swipeBackProgress: CGFloat {
+        min(1, max(0, swipeBackOffset / swipeEffectiveWidth))
+    }
+
+    /// 页面背景不透明度：静止时透明（透出壁纸），跟手后在
+    /// 前 56pt 内渐变为不透明，形成可滑出的整页。
+    private var swipeSheetBackgroundOpacity: Double {
+        min(1, Double(swipeBackOffset) / 56)
+    }
+
+    /// 滑出时露出的衬底：模拟上一页被压暗，进度越大越亮。
+    private var swipeBackBackdrop: some View {
+        Color(uiColor: .systemBackground)
+            .overlay(Color.black.opacity(0.24 * (1 - Double(swipeBackProgress))))
+            .ignoresSafeArea()
+    }
+
+    private var swipeWidthMeasurer: some View {
+        GeometryReader { proxy in
+            Color.clear
+                .onAppear { swipeContainerWidth = proxy.size.width }
+                .onChange(of: proxy.size.width) { newValue in
+                    swipeContainerWidth = newValue
+                }
+        }
+    }
+
+    private func resetSwipeBackState() {
+        swipeBackOffset = 0
+        swipeBackEngaged = false
+        swipeBackRejected = false
+        swipeBackCompleting = false
+    }
+
 #endif
 
 #if os(iOS)
@@ -664,11 +727,12 @@ struct SearchView: View {
                             resignSearchInput()
                         } label: {
                             HStack(spacing: 5) {
+                                PlatformGlyph(platform: platform, size: 16)
+                                Text(platform.displayName)
                                 if model.platform == platform {
                                     Image(systemName: "checkmark")
                                         .font(.caption2.weight(.bold))
                                 }
-                                Text(platform.displayName)
                             }
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(model.platform == platform ? .white : .primary)
@@ -1053,7 +1117,15 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
     }
 
     private func isSelected(_ tier: AudioQuality) -> Bool {
-        !settings.alwaysHighestQuality && settings.currentNetworkQuality == tier
+        guard !settings.alwaysHighestQuality else { return false }
+        // The checkmark follows the selection actually in force:
+        // on the player page that is the per-track override when
+        // one is set (`player.currentQuality`), elsewhere the
+        // effective tier for the current network. Comparing by
+        // LX type keeps the legacy 320k alias (.higher) on the
+        // same stop as .exhigh.
+        let actual = appliesToCurrentTrack ? player.currentQuality : settings.effectiveAudioQuality
+        return actual.lxType == tier.lxType
     }
 
     private func tierLabel(_ tier: AudioQuality) -> String {

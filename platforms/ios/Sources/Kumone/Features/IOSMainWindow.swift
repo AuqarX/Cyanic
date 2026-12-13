@@ -202,7 +202,7 @@ public struct IOSMainWindow: View {
                     player.showNowPlaying = true
                 }
             }
-            .alert("当前设备已被禁止使用 Echo Music。", isPresented: .constant(deviceReporter.isBlocked)) {
+            .alert("当前设备已被禁止使用 Cyanic。", isPresented: .constant(deviceReporter.isBlocked)) {
                 Button("退出应用", role: .destructive) { exit(0) }
             } message: {
                 Text("如有疑问请通过反馈联系开发者。")
@@ -377,9 +377,12 @@ public struct IOSMainWindow: View {
     private var padSidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                PlatformGlyph(platform: padHomePlatform, contentMode: .fill)
+                ZStack {
+                    Circle().fill(PadSidebarPalette.circle)
+                    PlatformGlyph(platform: padHomePlatform, size: 20)
+                        .foregroundStyle(PadSidebarPalette.primaryText)
+                }
                 .frame(width: 32, height: 32)
-                .clipShape(Circle())
                 .accessibilityLabel(padHomePlatform.displayName)
 
                 Spacer(minLength: 0)
@@ -656,7 +659,6 @@ public struct IOSMainWindow: View {
             playlistsPath.append(destination)
         }
     }
-
 
     private var padSidebarToggle: some View {
         Button {
@@ -1913,222 +1915,6 @@ private struct PlaybackToastOverlay: View {
     }
 }
 
-// The previous account/library surface contained the NetEase login and
-// provider playlist actions. It is intentionally not part of the iOS target.
-#if false
-// MARK: - Removed iOS provider library
-
-struct IOSLibraryView: View {
-    @Binding var showLogin: Bool
-    @EnvironmentObject private var account: AccountStore
-    @StateObject private var lxStore = LXSourceStore.shared
-    @State private var showSourceManager = false
-    @State private var showNewPlaylist = false
-    @State private var newPlaylistName = ""
-
-    var body: some View {
-        List {
-            Section {
-                NavigationLink(value: Destination.localPlaylists) {
-                    Label("本地歌单", systemImage: "music.note.list")
-                }
-            } header: {
-                Text("歌单")
-            } footer: {
-                Text("本地歌单不需要登录，可导入其他音乐软件的歌单，也可以在歌曲页面添加歌曲。")
-            }
-
-            Section {
-                Button {
-                    showSourceManager = true
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "waveform.badge.plus")
-                            .font(.system(size: 24, weight: .semibold))
-                            .foregroundStyle(Theme.accent)
-                            .frame(width: 36, height: 36)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(verbatim: "LX 音源")
-                                .font(.headline)
-                            Text(verbatim: lxStore.selectedSource.map { "已启用：\($0.name)" } ?? "未启用音源，可在这里导入")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    showSourceManager = true
-                } label: {
-                    HStack {
-                        Image(systemName: "square.and.arrow.down")
-                        Text(verbatim: "管理 / 导入 LX 音源")
-                    }
-                }
-            } header: {
-                Text(verbatim: "音源设置")
-            } footer: {
-                        Text(verbatim: "账号音源会优先提供完整音频；没有可用账号音频时，歌曲才会按这里启用的 LX User API 顺序回退。")
-            }
-
-            // Profile / Login header
-            Section {
-                if let profile = account.profile {
-                    HStack(spacing: 14) {
-                        CachedAsyncImage(url: profile.avatarUrl?.resizedImageURL(128))
-                            .frame(width: 52, height: 52)
-                            .clipShape(Circle())
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(profile.nickname)
-                                    .font(.headline)
-                                if profile.vipType > 0 {
-                                    VIPBadge()
-                                }
-                            }
-                            if let sig = profile.signature, !sig.isEmpty {
-                                Text(sig)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                } else {
-                    Button {
-                        showLogin = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "person.crop.circle.badge.plus")
-                                .font(.system(size: 32))
-                                .foregroundStyle(Theme.accent)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("登录网易云音乐")
-                                    .font(.headline)
-                                    .foregroundStyle(.primary)
-                                Text("同步我喜欢的音乐、歌单与每日推荐")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 6)
-                    }
-                }
-            }
-
-            if account.hasAuthCookie {
-                Section("网易云音乐账号") {
-                    if let liked = account.likedSongsPlaylist {
-                        NavigationLink(value: Destination.playlist(liked.id)) {
-                            Label("我喜欢的音乐", systemImage: "heart.fill")
-                                .foregroundStyle(Theme.accent)
-                        }
-                    }
-                    NavigationLink(value: Destination.daily) {
-                        Label("每日推荐", systemImage: "calendar")
-                    }
-                    NavigationLink(value: Destination.recents) {
-                        Label("最近播放", systemImage: "clock.fill")
-                    }
-                    NavigationLink(value: Destination.collections) {
-                        Label("我的收藏", systemImage: "star.fill")
-                    }
-                    NavigationLink(value: Destination.cloud) {
-                        Label("音乐云盘", systemImage: "icloud.fill")
-                    }
-                }
-
-                if !account.createdPlaylists.isEmpty {
-                    Section {
-                        ForEach(account.createdPlaylists) { playlist in
-                            NavigationLink(value: Destination.playlist(playlist.id)) {
-                                HStack(spacing: 10) {
-                                    CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(80), animated: false)
-                                        .frame(width: 32, height: 32)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(playlist.name)
-                                            .font(.system(size: 14))
-                                            .lineLimit(1)
-                                        Text("\(playlist.trackCount) 首")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                    } header: {
-                        HStack {
-                            Text("创建的歌单")
-                            Spacer()
-                            Button {
-                                showNewPlaylist = true
-                            } label: {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 13, weight: .semibold))
-                            }
-                        }
-                    }
-                }
-
-                if !account.subscribedPlaylists.isEmpty {
-                    Section("收藏的歌单") {
-                        ForEach(account.subscribedPlaylists) { playlist in
-                            NavigationLink(value: Destination.playlist(playlist.id)) {
-                                HStack(spacing: 10) {
-                                    CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(80), animated: false)
-                                        .frame(width: 32, height: 32)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(playlist.name)
-                                            .font(.system(size: 14))
-                                            .lineLimit(1)
-                                        Text("\(playlist.trackCount) 首")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .navigationTitle("我的")
-        .sheet(isPresented: $showSourceManager) {
-            NavigationStack {
-                LXSourceManagerView()
-                    .background(FullScreenPopGestureInstaller())
-            }
-        }
-        .alert("新建歌单", isPresented: $showNewPlaylist) {
-            TextField("歌单名称", text: $newPlaylistName)
-            Button("创建") {
-                let name = newPlaylistName.trimmingCharacters(in: .whitespaces)
-                newPlaylistName = ""
-                guard !name.isEmpty else { return }
-                Task {
-                    do {
-                        try await NeteaseAPI.createPlaylist(name: name, isPrivate: false)
-                        await account.refreshLibrary()
-                        ToastCenter.shared.show(String(localized: "歌单已创建"))
-                    } catch {
-                        ToastCenter.shared.show(error.localizedDescription)
-                    }
-                }
-            }
-            Button("取消", role: .cancel) { newPlaylistName = "" }
-        }
-    }
-}
-#endif
 #endif
 
 private struct MiniMarqueeLine: View {

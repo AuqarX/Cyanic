@@ -3,265 +3,216 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Vector platform marks. They are drawn as SwiftUI shapes (no bitmap
-/// assets); the NetEase outline comes from Simple Icons (CC0).
-struct SVGPathShape: Shape {
-    let data: String
-    var viewBox: CGFloat = 24
+/// 平台线条图标：网易云 / QQ / 酷狗 / 汽水各一枚简约线条标，
+/// SwiftUI Shape 矢量绘制（不新增图片资源），24 网格统一
+/// 线宽（尺寸的 8.2%）、圆角端点与连接、单色。
+///
+/// 颜色不写死：描边与填充都走前景色语义（foregroundStyle），
+/// 深色场景下为白、浅色场景下为黑，菜单内跟随系统菜单前景色；
+/// 需要固定颜色的场景（封面角标、选中胶囊等）由调用处
+/// 显式设置 foregroundStyle。平台切换按钮本体与菜单内各行
+/// 共用同一套图标，切平台后按钮图标随之更新。
+struct PlatformGlyph: View {
+    let platform: LXCatalogPlatform
+    /// 图标边长（pt）。菜单小图标与按钮图标两档由调用处传入，
+    /// 线宽随尺寸等比缩放，档位之间风格一致。
+    var size: CGFloat = 20
 
-    func path(in rect: CGRect) -> Path {
-        let scale = min(rect.width, rect.height) / viewBox
-        let dx = rect.minX + (rect.width - viewBox * scale) / 2
-        let dy = rect.minY + (rect.height - viewBox * scale) / 2
-        let transform = CGAffineTransform(scaleX: scale, y: scale)
-            .concatenating(CGAffineTransform(translationX: dx, y: dy))
-        return SVGPathParser.parse(data).applying(transform)
+    var body: some View {
+        Group {
+            switch platform {
+            case .aggregate:
+                // 聚合不是真实平台品牌，保持原有系统图标。
+                Image(systemName: "square.stack.3d.up.fill")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size, height: size)
+                    .foregroundStyle(Theme.accent)
+            default:
+                ZStack {
+                    PlatformLineShape(platform: platform)
+                        .stroke(style: StrokeStyle(
+                            lineWidth: size * 0.082,
+                            lineCap: .round,
+                            lineJoin: .round
+                        ))
+                    PlatformLineDotsShape(platform: platform)
+                        .fill()
+                }
+                .frame(width: size, height: size)
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
-enum SVGPathParser {
-    private struct Reader {
-        let chars: [Character]
-        var index = 0
+/// 未登录 / 头像加载中时替代平台头像的占位：浅色圆底 +
+/// 居中线条图标，按前景色渲染（深色模式白、浅色模式黑）。
+struct PlatformMarkPlaceholder: View {
+    let platform: LXCatalogPlatform
+    let size: CGFloat
 
-        init(_ text: String) { chars = Array(text) }
-
-        var atEnd: Bool { index >= chars.count }
-
-        mutating func skipSeparators() {
-            while index < chars.count,
-                  chars[index] == " " || chars[index] == "," || chars[index] == "\n" || chars[index] == "\t" {
-                index += 1
-            }
+    var body: some View {
+        ZStack {
+            Circle().fill(Color.secondary.opacity(0.14))
+            PlatformGlyph(platform: platform, size: size * 0.58)
+                .foregroundStyle(.primary)
         }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
 
-        mutating func peekIsCommand() -> Bool {
-            skipSeparators()
-            return index < chars.count && chars[index].isLetter
-        }
+extension LXCatalogPlatform {
+    /// 平台切换入口：汇总不是真实平台，其余（含汽水）都可以选择。
+    static var switcherCases: [LXCatalogPlatform] {
+        catalogueCases.filter { $0 != .aggregate }
+    }
+}
 
-        mutating func command() -> Character? {
-            skipSeparators()
-            guard index < chars.count, chars[index].isLetter else { return nil }
-            defer { index += 1 }
-            return chars[index]
-        }
+// MARK: - Line shapes (24 grid)
 
-        mutating func number() -> CGFloat? {
-            skipSeparators()
-            var j = index
-            var text = ""
-            if j < chars.count, chars[j] == "-" || chars[j] == "+" {
-                text.append(chars[j])
-                j += 1
-            }
-            var seenDot = false
-            var digits = false
-            while j < chars.count {
-                let ch = chars[j]
-                if ch.isNumber {
-                    text.append(ch)
-                    digits = true
-                    j += 1
-                } else if ch == "." && !seenDot {
-                    seenDot = true
-                    text.append(ch)
-                    j += 1
-                } else {
-                    break
-                }
-            }
-            guard digits else { return nil }
-            index = j
-            return CGFloat(Double(text) ?? 0)
-        }
+/// 24 网格到实际矩形的等比映射（居中，短边为准）。
+private struct PlatformLineGrid {
+    let scale: CGFloat
+    let originX: CGFloat
+    let originY: CGFloat
 
-        mutating func flag() -> Bool? {
-            skipSeparators()
-            guard index < chars.count, chars[index] == "0" || chars[index] == "1" else { return nil }
-            defer { index += 1 }
-            return chars[index] == "1"
-        }
+    init(rect: CGRect) {
+        scale = min(rect.width, rect.height) / 24
+        originX = rect.minX + (rect.width - 24 * scale) / 2
+        originY = rect.minY + (rect.height - 24 * scale) / 2
     }
 
-    static func parse(_ data: String) -> Path {
-        var reader = Reader(data)
+    func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        CGPoint(x: originX + x * scale, y: originY + y * scale)
+    }
+
+    func circle(cx: CGFloat, cy: CGFloat, r: CGFloat) -> Path {
+        Path(ellipseIn: CGRect(
+            x: originX + (cx - r) * scale,
+            y: originY + (cy - r) * scale,
+            width: 2 * r * scale,
+            height: 2 * r * scale
+        ))
+    }
+
+    func roundedRect(x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, r: CGFloat) -> Path {
+        Path(roundedRect: CGRect(
+            x: originX + x * scale,
+            y: originY + y * scale,
+            width: w * scale,
+            height: h * scale
+        ), cornerRadius: r * scale)
+    }
+}
+
+/// 线条轮廓（描边部分）：网易云唱片纹、QQ 企鹅轮廓、
+/// 酷狗耳机与狗耳、汽水气泡。
+private struct PlatformLineShape: Shape {
+    let platform: LXCatalogPlatform
+
+    func path(in rect: CGRect) -> Path {
+        let g = PlatformLineGrid(rect: rect)
         var path = Path()
-        var command: Character = "M"
-        var current = CGPoint.zero
-        var subpathStart = CGPoint.zero
-        var lastCubicControl: CGPoint?
-
-        while !reader.atEnd {
-            if reader.peekIsCommand() {
-                guard let next = reader.command() else { break }
-                command = next
-            } else if reader.atEnd {
-                break
-            }
-            let relative = command.isLowercase
-            let base = relative ? current : .zero
-            var cubicControl: CGPoint?
-
-            switch command {
-            case "M", "m":
-                guard let x = reader.number(), let y = reader.number() else { return path }
-                current = CGPoint(x: base.x + x, y: base.y + y)
-                subpathStart = current
-                path.move(to: current)
-                command = relative ? "l" : "L"
-            case "L", "l":
-                guard let x = reader.number(), let y = reader.number() else { return path }
-                current = CGPoint(x: base.x + x, y: base.y + y)
-                path.addLine(to: current)
-            case "H", "h":
-                guard let x = reader.number() else { return path }
-                current = CGPoint(x: base.x + x, y: current.y)
-                path.addLine(to: current)
-            case "V", "v":
-                guard let y = reader.number() else { return path }
-                current = CGPoint(x: current.x, y: base.y + y)
-                path.addLine(to: current)
-            case "C", "c":
-                guard let x1 = reader.number(), let y1 = reader.number(),
-                      let x2 = reader.number(), let y2 = reader.number(),
-                      let x = reader.number(), let y = reader.number() else { return path }
-                let c2 = CGPoint(x: base.x + x2, y: base.y + y2)
-                path.addCurve(to: CGPoint(x: base.x + x, y: base.y + y),
-                              control1: CGPoint(x: base.x + x1, y: base.y + y1),
-                              control2: c2)
-                current = CGPoint(x: base.x + x, y: base.y + y)
-                cubicControl = c2
-            case "S", "s":
-                guard let x2 = reader.number(), let y2 = reader.number(),
-                      let x = reader.number(), let y = reader.number() else { return path }
-                let c1 = lastCubicControl.map {
-                    CGPoint(x: 2 * current.x - $0.x, y: 2 * current.y - $0.y)
-                } ?? current
-                let c2 = CGPoint(x: base.x + x2, y: base.y + y2)
-                path.addCurve(to: CGPoint(x: base.x + x, y: base.y + y), control1: c1, control2: c2)
-                current = CGPoint(x: base.x + x, y: base.y + y)
-                cubicControl = c2
-            case "Q", "q":
-                guard let x1 = reader.number(), let y1 = reader.number(),
-                      let x = reader.number(), let y = reader.number() else { return path }
-                path.addQuadCurve(to: CGPoint(x: base.x + x, y: base.y + y),
-                                  control: CGPoint(x: base.x + x1, y: base.y + y1))
-                current = CGPoint(x: base.x + x, y: base.y + y)
-            case "A", "a":
-                guard let rx = reader.number(), let ry = reader.number(),
-                      let rotation = reader.number(),
-                      let large = reader.flag(), let sweep = reader.flag(),
-                      let x = reader.number(), let y = reader.number() else { return path }
-                let end = CGPoint(x: base.x + x, y: base.y + y)
-                addArc(to: &path, from: current, rx: rx, ry: ry, rotation: rotation,
-                       large: large, sweep: sweep, end: end)
-                current = end
-            case "Z", "z":
-                path.closeSubpath()
-                current = subpathStart
-            default:
-                return path
-            }
-            lastCubicControl = cubicControl
+        switch platform {
+        case .wy:
+            // 唱片：外圈 + 纹路内圈（中心点在填充层）。
+            path.addPath(g.circle(cx: 12, cy: 12, r: 9.3))
+            path.addPath(g.circle(cx: 12, cy: 12, r: 5.9))
+        case .tx:
+            // 企鹅：头身一体轮廓 + 肚皮弧 + 围巾弧 + 喙 + 脚。
+            path.move(to: g.point(12, 3.0))
+            path.addCurve(to: g.point(6.8, 7.6),
+                          control1: g.point(9.2, 3.0), control2: g.point(6.8, 5.0))
+            path.addCurve(to: g.point(6.2, 14.5),
+                          control1: g.point(6.8, 10.2), control2: g.point(6.2, 12.2))
+            path.addCurve(to: g.point(12, 20.2),
+                          control1: g.point(6.6, 17.8), control2: g.point(9.0, 20.2))
+            path.addCurve(to: g.point(17.8, 14.5),
+                          control1: g.point(15.0, 20.2), control2: g.point(17.4, 17.8))
+            path.addCurve(to: g.point(17.2, 7.6),
+                          control1: g.point(17.8, 12.2), control2: g.point(17.2, 10.2))
+            path.addCurve(to: g.point(12, 3.0),
+                          control1: g.point(17.2, 5.0), control2: g.point(14.8, 3.0))
+            path.closeSubpath()
+            // 肚皮
+            path.move(to: g.point(8.6, 19.6))
+            path.addCurve(to: g.point(12, 14.4),
+                          control1: g.point(8.4, 16.6), control2: g.point(9.8, 14.4))
+            path.addCurve(to: g.point(15.4, 19.6),
+                          control1: g.point(14.2, 14.4), control2: g.point(15.6, 16.6))
+            // 围巾
+            path.move(to: g.point(7.7, 12.1))
+            path.addCurve(to: g.point(16.3, 12.1),
+                          control1: g.point(9.8, 13.3), control2: g.point(14.2, 13.3))
+            // 喙
+            path.move(to: g.point(10.8, 9.2))
+            path.addLine(to: g.point(12, 10.3))
+            path.addLine(to: g.point(13.2, 9.2))
+            // 脚
+            path.move(to: g.point(8.3, 21.3))
+            path.addLine(to: g.point(11.0, 21.3))
+            path.move(to: g.point(13.0, 21.3))
+            path.addLine(to: g.point(15.7, 21.3))
+        case .kg:
+            // 耳机：头梁 + 两侧耳罩，头梁上两只狗耳。
+            path.move(to: g.point(5.2, 16.5))
+            path.addLine(to: g.point(5.2, 12.8))
+            path.addCurve(to: g.point(12, 5.6),
+                          control1: g.point(5.2, 8.6), control2: g.point(8.2, 5.6))
+            path.addCurve(to: g.point(18.8, 12.8),
+                          control1: g.point(15.8, 5.6), control2: g.point(18.8, 8.6))
+            path.addLine(to: g.point(18.8, 16.5))
+            path.addPath(g.roundedRect(x: 3.1, y: 13.0, w: 4.2, h: 6.8, r: 2.0))
+            path.addPath(g.roundedRect(x: 16.7, y: 13.0, w: 4.2, h: 6.8, r: 2.0))
+            // 狗耳
+            path.move(to: g.point(7.4, 6.6))
+            path.addLine(to: g.point(8.4, 3.6))
+            path.addLine(to: g.point(10.4, 5.4))
+            path.move(to: g.point(16.6, 6.6))
+            path.addLine(to: g.point(15.6, 3.6))
+            path.addLine(to: g.point(13.6, 5.4))
+        case .sd:
+            // 气泡：大小三枚错落上升（小气泡点在填充层）。
+            path.addPath(g.circle(cx: 10.2, cy: 14.6, r: 5.6))
+            path.addPath(g.circle(cx: 16.8, cy: 8.6, r: 3.3))
+            path.addPath(g.circle(cx: 18.3, cy: 15.7, r: 2.2))
+        case .aggregate:
+            break
         }
         return path
     }
-
-    private static func addArc(
-        to path: inout Path, from p0: CGPoint, rx rxIn: CGFloat, ry ryIn: CGFloat,
-        rotation: CGFloat, large: Bool, sweep: Bool, end p1: CGPoint
-    ) {
-        var rx = abs(rxIn)
-        var ry = abs(ryIn)
-        if rx == 0 || ry == 0 || p0 == p1 {
-            path.addLine(to: p1)
-            return
-        }
-        let phi = rotation * .pi / 180
-        let cosPhi = cos(phi)
-        let sinPhi = sin(phi)
-        let dx = (p0.x - p1.x) / 2
-        let dy = (p0.y - p1.y) / 2
-        let x1p = cosPhi * dx + sinPhi * dy
-        let y1p = -sinPhi * dx + cosPhi * dy
-        let lambda = x1p * x1p / (rx * rx) + y1p * y1p / (ry * ry)
-        if lambda > 1 {
-            let s = sqrt(lambda)
-            rx *= s
-            ry *= s
-        }
-        let numerator = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p
-        let denominator = rx * rx * y1p * y1p + ry * ry * x1p * x1p
-        var coefficient = sqrt(max(0, numerator / denominator))
-        if large == sweep { coefficient = -coefficient }
-        let cxp = coefficient * rx * y1p / ry
-        let cyp = -coefficient * ry * x1p / rx
-        let cx = cosPhi * cxp - sinPhi * cyp + (p0.x + p1.x) / 2
-        let cy = sinPhi * cxp + cosPhi * cyp + (p0.y + p1.y) / 2
-
-        func angle(_ ux: CGFloat, _ uy: CGFloat, _ vx: CGFloat, _ vy: CGFloat) -> CGFloat {
-            atan2(ux * vy - uy * vx, ux * vx + uy * vy)
-        }
-        let theta1 = atan2((y1p - cyp) / ry, (x1p - cxp) / rx)
-        var delta = angle((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry)
-        if !sweep && delta > 0 { delta -= 2 * .pi }
-        if sweep && delta < 0 { delta += 2 * .pi }
-
-        let segments = max(1, Int(ceil(abs(delta) / (.pi / 2))))
-        let step = delta / CGFloat(segments)
-        let t = 4.0 / 3.0 * tan(step / 4)
-        func map(_ u: CGFloat, _ v: CGFloat) -> CGPoint {
-            CGPoint(x: cx + rx * cosPhi * u - ry * sinPhi * v,
-                    y: cy + rx * sinPhi * u + ry * cosPhi * v)
-        }
-        var theta = theta1
-        for _ in 0..<segments {
-            let c1 = cos(theta), s1 = sin(theta)
-            let c2 = cos(theta + step), s2 = sin(theta + step)
-            path.addCurve(
-                to: map(c2, s2),
-                control1: map(c1 - t * s1, s1 + t * c1),
-                control2: map(c2 + t * s2, s2 - t * c2))
-            theta += step
-        }
-    }
 }
 
-/// Brand-coloured vector mark for a music platform.
-struct PlatformGlyph: View {
+/// 线条图标的填充点：唱片中心、企鹅眼睛、汽水小气泡。
+private struct PlatformLineDotsShape: Shape {
     let platform: LXCatalogPlatform
-    var contentMode: ContentMode = .fit
 
-    /// Simple Icons（CC0）网易云轮廓，「我的」页白色平台标复用。
-    static let neteasePath = "M13.046 9.388a3.919 3.919 0 0 0-.66.19c-.809.312-1.447.991-1.666 1.775a2.269 2.269 0 0 0-.074.81c.048.546.333 1.05.764 1.35a1.483 1.483 0 0 0 2.01-.286c.406-.531.355-1.183.24-1.636-.098-.387-.22-.816-.345-1.249a64.76 64.76 0 0 1-.269-.954zm-.82 10.07c-3.984 0-7.224-3.24-7.224-7.223 0-.98.226-3.02 1.884-4.822A7.188 7.188 0 0 1 9.502 5.6a.792.792 0 1 1 .587 1.472 5.619 5.619 0 0 0-2.795 2.462 5.538 5.538 0 0 0-.707 2.7 5.645 5.645 0 0 0 5.638 5.638c1.844 0 3.627-.953 4.542-2.428 1.042-1.68.772-3.931-.627-5.238a3.299 3.299 0 0 0-1.437-.777c.172.589.334 1.18.494 1.772.284 1.12.1 2.181-.519 2.989-.39.51-.956.888-1.592 1.064a3.038 3.038 0 0 1-2.58-.44 3.45 3.45 0 0 1-1.44-2.514c-.04-.467.002-.93.128-1.376.35-1.256 1.356-2.339 2.622-2.826a5.5 5.5 0 0 1 .823-.246l-.134-.505c-.37-1.371.25-2.579 1.547-3.007.329-.109.68-.145 1.025-.105.792.09 1.476.592 1.709 1.023.258.507-.096 1.153-.706 1.153a.788.788 0 0 1-.54-.213c-.088-.08-.163-.174-.259-.247a.825.825 0 0 0-.632-.166.807.807 0 0 0-.634.551c-.056.191-.031.406.02.595.07.256.159.597.217.82 1.11.098 2.162.54 2.97 1.296 1.974 1.844 2.35 4.886.892 7.233-1.197 1.93-3.509 3.177-5.889 3.177zM0 12c0 6.627 5.373 12 12 12s12-5.373 12-12S18.627 0 12 0 0 5.373 0 12Z"
-
-    var body: some View {
+    func path(in rect: CGRect) -> Path {
+        let g = PlatformLineGrid(rect: rect)
+        var path = Path()
         switch platform {
         case .wy:
-            brandImage("BrandNetease")
+            path.addPath(g.circle(cx: 12, cy: 12, r: 1.5))
         case .tx:
-            brandImage("BrandQQ")
-        case .kg:
-            brandImage("BrandKugou")
+            path.addPath(g.circle(cx: 9.7, cy: 7.7, r: 0.85))
+            path.addPath(g.circle(cx: 14.3, cy: 7.7, r: 0.85))
         case .sd:
-            brandImage("BrandQishui")
-        case .aggregate:
-            Image(systemName: "square.stack.3d.up.fill")
-                .resizable()
-                .scaledToFit()
-                .foregroundStyle(Theme.accent)
+            path.addPath(g.circle(cx: 6.8, cy: 6.6, r: 1.1))
+        case .kg, .aggregate:
+            break
         }
+        return path
     }
-
-    /// Brand artwork taken from the Beans 2.0.3 asset catalog.
-    private func brandImage(_ name: String) -> some View {
-        BrandIconView(name: name, contentMode: contentMode)
-    }
-
 }
 
+// MARK: - Startup artwork
+
 /// Official platform artwork bundled with the app (loaded from the package bundle).
+/// Platform marks now use the vector line icons above; this loader remains
+/// only for the startup artwork (`BrandAppIcon` / `BrandAppIconDark`) shown
+/// by `IOSStartupSplashView`, which picks the light/dark file by color scheme.
 enum BrandIcon {
     #if canImport(UIKit)
     private static var cache: [String: UIImage] = [:]
@@ -277,13 +228,6 @@ enum BrandIcon {
         return image
     }
     #endif
-}
-
-extension LXCatalogPlatform {
-    /// 平台切换入口：汇总不是真实平台，其余（含汽水）都可以选择。
-    static var switcherCases: [LXCatalogPlatform] {
-        catalogueCases.filter { $0 != .aggregate }
-    }
 }
 
 struct BrandIconView: View {

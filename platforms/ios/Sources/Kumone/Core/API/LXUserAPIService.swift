@@ -44,6 +44,11 @@ final class LXUserAPIService: ObservableObject {
         let platform: String
         let track: Track
         let supportedQualities: [String]
+        /// Tiers the script itself declares for this platform
+        /// (normalized, low-to-high). The step-down ladder walks
+        /// these by actual response, so an incomplete per-song
+        /// size table cannot cap playback at 128k.
+        let declaredQualities: [String]
         let requestedQuality: String
     }
 
@@ -324,24 +329,39 @@ final class LXUserAPIService: ObservableObject {
             }
             let songMid = track.sourceMetadata["songmid"] ?? String(track.id)
             var lastError: Error?
-            let requestedQualities = [quality, "exhigh", "standard"].reduce(into: [String]()) { result, item in
-                if !result.contains(item) { result.append(item) }
-            }
-            for requestedQuality in requestedQualities {
+            // Step down tier by tier from the requested tier; a
+            // downgraded answer is kept as best-so-far while lower
+            // tiers are still asked (never jump straight to 128k).
+            let requestedTier = AudioQuality(rawValue: quality) ?? AudioQuality(lxType: quality) ?? .standard
+            let candidates = AudioQuality.allCases.drop { $0 != requestedTier }
+            var best: ResolvedURL?
+            var attemptedTokens = Set<String>()
+            for candidate in candidates {
+                if let best, Self.qualityRank(best.quality) >= Self.qualityRank(candidate.lxType) { break }
+                let token = Self.requestedToken(for: candidate.rawValue)
+                guard attemptedTokens.insert(token).inserted else { continue }
                 do {
                     let audio = try await QQMusicAPI.shared.musicURL(
                         songMid: songMid,
                         mediaMid: track.sourceMetadata["strMediaMid"]?.isEmpty == false
                             ? track.sourceMetadata["strMediaMid"]
                             : track.sourceMetadata["media_mid"],
-                        quality: requestedQuality,
+                        quality: token,
                         cookie: cookie
                     )
-                    return ResolvedURL(url: audio.url, quality: audio.quality)
+                    let resolved = ResolvedURL(url: audio.url, quality: audio.quality)
+                    let satisfied = Self.qualityRank(audio.quality) >= Self.qualityRank(candidate.lxType)
+                    DiagnosticLogStore.shared.append(level: satisfied ? .info : .warning, category: "QQ 音乐", message: "取流 \(token) → \(audio.quality)", detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(audio.quality) 结果=\(satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探")")
+                    if satisfied { return resolved }
+                    if best == nil || Self.qualityRank(resolved.quality) > Self.qualityRank(best?.quality ?? "") {
+                        best = resolved
+                    }
                 } catch {
                     lastError = error
+                    DiagnosticLogStore.shared.append(level: .warning, category: "QQ 音乐", message: "取流 \(token) 失败", detail: "《\(track.name)》请求档=\(candidate.lxType) 结果=\(error.localizedDescription)，继续逐档下探")
                 }
             }
+            if let best { return best }
             throw lastError ?? LXError.sourceUnavailable("QQ 音乐账号没有可用音质")
         case "kg":
             guard let cookie = KugouSessionStore.shared.cookie,
@@ -352,35 +372,74 @@ final class LXUserAPIService: ObservableObject {
                   !hash.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw LXError.sourceUnavailable("酷狗歌曲缺少官方 hash，无法使用账号音源")
             }
-            let requestedQualities = [quality, "hires", "lossless", "exhigh", "standard"]
-                .reduce(into: [String]()) { result, item in
-                    if !result.contains(item) { result.append(item) }
-                }
+            // Step down tier by tier from the requested tier; a
+            // downgraded answer is kept as best-so-far while lower
+            // tiers are still asked (never jump straight to 128k).
+            let requestedTier = AudioQuality(rawValue: quality) ?? AudioQuality(lxType: quality) ?? .standard
+            let candidates = AudioQuality.allCases.drop { $0 != requestedTier }
             var lastError: Error?
-            for requestedQuality in requestedQualities {
+            var best: ResolvedURL?
+            var attemptedTokens = Set<String>()
+            for candidate in candidates {
+                if let best, Self.qualityRank(best.quality) >= Self.qualityRank(candidate.lxType) { break }
+                let token = candidate.lxType
+                guard attemptedTokens.insert(token).inserted else { continue }
                 do {
                     let audio = try await KugouAPI.shared.musicURL(
                         hash: hash,
-                        quality: requestedQuality,
+                        quality: token,
                         cookie: cookie,
                         albumID: track.sourceMetadata["albumId"],
                         albumAudioID: track.sourceMetadata["albumAudioId"]
                             ?? track.sourceMetadata["albumAudioID"]
                             ?? track.sourceMetadata["mixsongid"]
                     )
-                    return ResolvedURL(url: audio.url, quality: audio.quality)
+                    let resolved = ResolvedURL(url: audio.url, quality: audio.quality)
+                    let satisfied = Self.qualityRank(audio.quality) >= Self.qualityRank(candidate.lxType)
+                    DiagnosticLogStore.shared.append(level: satisfied ? .info : .warning, category: "Kugou", message: "取流 \(token) → \(audio.quality)", detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(audio.quality) 结果=\(satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探")")
+                    if satisfied { return resolved }
+                    if best == nil || Self.qualityRank(resolved.quality) > Self.qualityRank(best?.quality ?? "") {
+                        best = resolved
+                    }
                 } catch {
                     lastError = error
+                    DiagnosticLogStore.shared.append(level: .warning, category: "Kugou", message: "取流 \(token) 失败", detail: "《\(track.name)》请求档=\(candidate.lxType) 结果=\(error.localizedDescription)，继续逐档下探")
                 }
             }
+            if let best { return best }
             throw lastError ?? LXError.sourceUnavailable("酷狗音乐账号没有可用音质")
         case "sd":
             let trackID = track.sourceMetadata["songmid"]
                 ?? track.sourceMetadata["songId"]
                 ?? String(track.id)
-            let audio = try await QishuiPlayback.resolve(trackID: trackID, lxQuality: quality,
-                                                          expectedDuration: track.duration)
-            return ResolvedURL(url: audio.url, quality: audio.quality)
+            // Step down tier by tier; a preview answer returns at
+            // once (the caller looks for a full stream elsewhere),
+            // a downgraded full answer is kept as best-so-far.
+            let requestedTier = AudioQuality(rawValue: quality) ?? AudioQuality(lxType: quality) ?? .standard
+            let candidates = AudioQuality.allCases.drop { $0 != requestedTier }
+            var best: ResolvedURL?
+            var attemptedTokens = Set<String>()
+            var lastError: Error?
+            for candidate in candidates {
+                if let best, Self.qualityRank(best.quality) >= Self.qualityRank(candidate.lxType) { break }
+                guard attemptedTokens.insert(candidate.lxType).inserted else { continue }
+                do {
+                    let audio = try await QishuiPlayback.resolve(trackID: trackID, lxQuality: candidate.lxType,
+                                                                  expectedDuration: track.duration)
+                    let resolved = ResolvedURL(url: audio.url, quality: audio.quality)
+                    let satisfied = Self.qualityRank(audio.quality) >= Self.qualityRank(candidate.lxType)
+                    DiagnosticLogStore.shared.append(level: satisfied || audio.preview ? .info : .warning, category: "汽水音源", message: "取流 \(candidate.lxType) → \(audio.quality)", detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(audio.quality) 结果=\(audio.preview ? "试听" : (satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探"))")
+                    if audio.preview || satisfied { return resolved }
+                    if best == nil || Self.qualityRank(resolved.quality) > Self.qualityRank(best?.quality ?? "") {
+                        best = resolved
+                    }
+                } catch {
+                    lastError = error
+                    DiagnosticLogStore.shared.append(level: .warning, category: "汽水音源", message: "取流 \(candidate.lxType) 失败", detail: "《\(track.name)》请求档=\(candidate.lxType) 结果=\(error.localizedDescription)，继续逐档下探")
+                }
+            }
+            if let best { return best }
+            throw lastError ?? LXError.sourceUnavailable("汽水音乐没有可用音质")
         default:
             break
         }
@@ -466,13 +525,28 @@ final class LXUserAPIService: ObservableObject {
         // request goes out immediately and a hit returns at once); only when that does not satisfy the
         // requested tier, the other platforms (which need a catalogue search each).
         // Pass 0: own platform, requested tier only. Pass 1: other platforms, requested tier only, 2 s budget.
-        // Pass 2: own platform again, stepping down tier by tier (only when nothing answered yet).
+        // Pass 2: own platform again, stepping down tier by tier. A downgraded answer held from an
+        // earlier pass does not cancel pass 2: asking explicitly for the next tier down can serve
+        // more than the downgraded answer to the top-tier request did.
         let crossPlatformDeadline: TimeInterval = 2
         var deadCandidates = Set<String>()
         var crossStartedAt: Date?
+        // Per-tier attempt trail, logged once at the end so the
+        // highest tier this song really has can be read back.
+        var attempts: [String] = []
+        let globalWanted = Self.normalizedQuality(Self.requestedToken(for: quality))
+        let globalWantedRank = Self.qualityRank(globalWanted)
+        func logAttemptSummary(final: String) {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "音源请求",
+                message: "《\(track.name)》LX 逐档下探结果：\(final)",
+                detail: "所选档：\(globalWanted)\n尝试：\(attempts.isEmpty ? "无" : attempts.joined(separator: "；"))\n最终档：\(final)"
+            )
+        }
         for passIndex in 0..<3 {
         if passIndex == 1 { crossStartedAt = Date() }
-        if passIndex == 2, downgradedFallback != nil { break }
+        if passIndex == 2, let held = downgradedFallback,
+           Self.qualityRank(held.quality) >= globalWantedRank { break }
         var candidates: [MusicURLCandidate] = []
 
         // Collect all possible source/platform/quality combinations first.
@@ -515,11 +589,30 @@ final class LXUserAPIService: ObservableObject {
                     let table = songTiers.map { "平台文件表：" + Self.qualityOrder.filter($0.contains).joined(separator: "、") } ?? "平台文件表读取失败"
                     DiagnosticLogStore.shared.append(level: .info, category: "音质表", message: "\(platform) 《\(requestTrack.name)》", detail: table)
                 }
+                // The script's own declaration is the ladder playback
+                // steps down. `supported` additionally intersects the
+                // per-song size table, which can be incomplete (a
+                // song whose metadata only carries a 128k size would
+                // otherwise be capped at 128k without ever asking
+                // for more). QQ / Kugou song file tables are exact,
+                // so those still cap the ladder.
+                let declared = Self.qualityOrder.filter { tier in
+                    qualityCapabilities[platform, default: []]
+                        .map { Self.normalizedQuality($0) }
+                        .contains(tier)
+                }
                 // Capabilities not known yet (source still loading, quality list not refreshed): ask for the
                 // tier the user chose instead of silently falling back to 128k.
-                var requested = supported.isEmpty
-                    ? Self.normalizedQuality(Self.requestedToken(for: quality))
-                    : Self.lxQuality(for: quality, supported: supported)
+                var requested: String
+                if let songTiers, !songTiers.isEmpty {
+                    requested = Self.lxQuality(for: quality, supported: supported)
+                } else if !declared.isEmpty {
+                    requested = Self.lxQuality(for: quality, supported: declared)
+                } else {
+                    requested = supported.isEmpty
+                        ? Self.normalizedQuality(Self.requestedToken(for: quality))
+                        : Self.lxQuality(for: quality, supported: supported)
+                }
                 // Only NetEase's protocol table lists the top tiers; other platforms stop at Hi-Res there. A
                 // script may still serve more, so ask for the tier the user chose anyway (own platform, first
                 // pass); if it refuses, the step-down pass falls back to what the source declares.
@@ -534,6 +627,7 @@ final class LXUserAPIService: ObservableObject {
                     platform: platform,
                     track: requestTrack,
                     supportedQualities: supported,
+                    declaredQualities: declared,
                     requestedQuality: requested
                 ))
             }
@@ -561,20 +655,38 @@ final class LXUserAPIService: ObservableObject {
             let wantedRank = max(askedRank, Self.qualityRank(Self.normalizedQuality(Self.requestedToken(for: quality))))
             // The requested tier first, then every lower tier this source declares, best first: when the
             // song lacks the requested tier the source is asked for the next best one instead of giving up.
+            // The ladder is the script's declaration (falling back to the supported list, then the full
+            // order when nothing is declared yet), and tiers that cannot beat the answer already held
+            // are skipped.
+            let fallbackRank = downgradedFallback.map { Self.qualityRank($0.quality) } ?? -1
             var lowerTiers: [String] = []
-            let ladder = candidate.supportedQualities.isEmpty
-                ? ["flac24bit", "flac", "320k", "128k"]
-                : candidate.supportedQualities
+            let ladder = !candidate.declaredQualities.isEmpty
+                ? candidate.declaredQualities
+                : (candidate.supportedQualities.isEmpty ? Self.qualityOrder : candidate.supportedQualities)
             for tier in ladder.map(Self.normalizedQuality) {
                 let rank = Self.qualityRank(tier)
-                if rank >= 0, rank < askedRank, !lowerTiers.contains(tier) { lowerTiers.append(tier) }
+                if rank >= 0, rank < askedRank, rank > fallbackRank, !lowerTiers.contains(tier) { lowerTiers.append(tier) }
             }
             lowerTiers.sort { Self.qualityRank($0) > Self.qualityRank($1) }
-            // The step-down pass does not repeat an undeclared tier that pass 0 already asked for.
+            // The step-down pass does not repeat an undeclared tier that pass 0 already asked for, nor
+            // a tier the held fallback already matches or beats.
             let declaredLadder = ladder.map(Self.normalizedQuality)
-            let firstTier = passIndex == 2 && !declaredLadder.contains(candidate.requestedQuality) ? [] : [candidate.requestedQuality]
+            let firstTier: [String] = {
+                if passIndex == 2 {
+                    if fallbackRank >= askedRank { return [] }
+                    if !declaredLadder.contains(candidate.requestedQuality) { return [] }
+                }
+                return [candidate.requestedQuality]
+            }()
             var lastTierError: String?
+            var candidateBestRank = fallbackRank
             for tier in firstTier + (passIndex == 2 ? lowerTiers : []) {
+                // In the step-down pass tiers are walked best-first;
+                // once a tier cannot beat the best answer held for
+                // this candidate, the rest cannot either. (Passes
+                // 0/1 ask a single tier whose answer may still beat
+                // the held fallback, so they are not cut here.)
+                if passIndex == 2, Self.qualityRank(tier) <= candidateBestRank { break }
                 if passIndex == 1, let began = crossStartedAt, Date().timeIntervalSince(began) > crossPlatformDeadline { break }
                 do {
                     let response = try await request(
@@ -599,22 +711,34 @@ final class LXUserAPIService: ObservableObject {
                           let scheme = url.scheme?.lowercased(),
                           scheme == "http" || scheme == "https" else {
                         failures.append("\(candidate.source.name)/\(candidate.platform): invalid URL (\(tier))")
+                        attempts.append("\(candidate.platform)/\(tier)：无效URL")
+                        DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 失败", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　原因：返回无效URL，继续逐档下探")
                         continue
                     }
                     guard !excludingURLs.contains(url.absoluteString) else {
                         failures.append("\(candidate.source.name)/\(candidate.platform): preview URL rejected")
+                        attempts.append("\(candidate.platform)/\(tier)：试听地址已排除")
+                        DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 失败", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　原因：试听地址已排除，继续逐档下探")
                         continue
                     }
                     guard !Self.isPreviewResponse(data, expectedDuration: candidate.track.duration) else {
                         failures.append("\(candidate.source.name)/\(candidate.platform): preview response rejected")
+                        attempts.append("\(candidate.platform)/\(tier)：试听片段")
+                        DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 失败", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　原因：返回试听片段，继续逐档下探")
                         continue
                     }
 
+                    // Judge the answer against everything the script
+                    // declares plus the tier just asked for: the
+                    // per-song supported intersection must not turn
+                    // a real returned tier into "unknown".
+                    let judgeableTiers = Array(Set(candidate.declaredQualities + candidate.supportedQualities + [tier]))
                     let actualQuality = Self.resolvedQuality(
                         data: data,
                         requested: tier,
-                        available: candidate.supportedQualities.isEmpty ? [tier] : candidate.supportedQualities
+                        available: judgeableTiers
                     )
+                    attempts.append("\(candidate.platform)/\(tier)→\(actualQuality)")
                     DiagnosticLogStore.shared.append(level: .info, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) → 返回 \(actualQuality)", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　返回字段 type=\((data["type"] as? String) ?? "-")")
                     // The same song can come back as Atmos on one request and as FLAC on the next (the source
                     // itself is inconsistent). Before settling for a lower tier, ask for the requested one again
@@ -647,8 +771,9 @@ final class LXUserAPIService: ObservableObject {
                             let againQuality = Self.resolvedQuality(
                                 data: againData,
                                 requested: tier,
-                                available: candidate.supportedQualities.isEmpty ? [tier] : candidate.supportedQualities
+                                available: judgeableTiers
                             )
+                            attempts.append("\(candidate.platform)/\(tier)重试→\(againQuality)")
                             if againQuality != "unknown",
                                Self.qualityRank(againQuality) > Self.qualityRank(bestQuality) {
                                 bestURL = againURL
@@ -662,21 +787,32 @@ final class LXUserAPIService: ObservableObject {
                     if bestQuality == "unknown" {
                         // The source does not say which tier it served: keep it as a fallback and do not
                         // spend more requests on this source's lower tiers.
+                        DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 返回档位不明", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　结果：保留为兜底（播放时以文件实测/文件头判定）")
                         if downgradedFallback == nil { downgradedFallback = resolved }
                         break
                     }
-                    if actualRank >= wantedRank { return resolved }
+                    if actualRank >= wantedRank {
+                        logAttemptSummary(final: bestQuality)
+                        return resolved
+                    }
                     // A source can claim Atmos/Master capability globally while returning a lower tier for
                     // this particular track. Keep the BEST such answer as the last resort and let the other
                     // enabled sources try for the requested tier.
                     if downgradedFallback == nil || actualRank > Self.qualityRank(downgradedFallback?.quality ?? "") {
                         downgradedFallback = resolved
                     }
+                    candidateBestRank = max(candidateBestRank, actualRank)
                     failures.append("\(candidate.source.name)/\(candidate.platform): returned \(actualQuality), not \(tier)")
-                    // The source answered (just not with the requested tier): that is its best for this song,
-                    // so do not hammer its lower tiers. Lower tiers are only tried after a failed request.
-                    break
+                    DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 返回 \(bestQuality)，低于所选档", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　所选档：\(globalWanted)　结果：\(passIndex == 2 ? "保留为兜底，继续逐档下探" : "保留为兜底，待逐档下探")")
+                    // Passes 0/1 only ask for the requested tier, so
+                    // this candidate is done. In the step-down pass,
+                    // keep walking: explicitly asking for the next
+                    // tier down can serve more than this downgraded
+                    // answer did (the loop head stops once a tier
+                    // cannot beat the held answer).
+                    if passIndex != 2 { break }
                 } catch {
+                    attempts.append("\(candidate.platform)/\(tier)：失败（\(error.localizedDescription)）")
                     DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 失败", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　\(error.localizedDescription)")
                     // The same failure for two tiers in a row is not about the tier (for example every API of the
                     // source failed): stepping down further only burns time, so stop on this platform for this song.
@@ -692,7 +828,11 @@ final class LXUserAPIService: ObservableObject {
         }
         }
 
-        if let downgradedFallback { return downgradedFallback }
+        if let downgradedFallback {
+            logAttemptSummary(final: downgradedFallback.quality)
+            return downgradedFallback
+        }
+        logAttemptSummary(final: "无可用音源")
         if !anyCandidate && failures.isEmpty {
             throw LXError.sourceUnavailable("No enabled LX source exposes musicUrl")
         }
@@ -1425,7 +1565,14 @@ final class LXUserAPIService: ObservableObject {
                   let rawURL = data["url"] as? String,
                   let url = URL(string: rawURL),
                   let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https" else { return nil }
+                  scheme == "http" || scheme == "https" else {
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "音质探测",
+                    message: "\(track.name) · 请求 \(requested) 失败",
+                    detail: "音源：\(source.name)　平台：\(platform)　原因：返回无效URL"
+                )
+                return nil
+            }
 
             // The file itself is the evidence: read its header (FLAC sample rate / bit depth) or work out
             // the real bitrate from its size. Only when the file cannot be inspected does the source's
@@ -1451,6 +1598,11 @@ final class LXUserAPIService: ObservableObject {
             if label != "unknown" { qualityProbeCache[cacheKey] = (label, Date()) }
             return label
         } catch {
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "音质探测",
+                message: "\(track.name) · 请求 \(requested) 失败",
+                detail: "音源：\(source.name)　平台：\(platform)　原因：\(error.localizedDescription)"
+            )
             return nil
         }
     }
@@ -1676,8 +1828,11 @@ final class LXUserAPIService: ObservableObject {
         guard !supported.isEmpty else { return "128k" }
         let order = Self.qualityOrder
         guard let requestedIndex = order.firstIndex(of: Self.normalizedQuality(requested)) else { return supported[0] }
+        // Highest supported tier at or below the request; when every
+        // supported tier is above it, the lowest supported tier is
+        // the closest step (never an arbitrary list head).
         return order[...requestedIndex].reversed().first(where: supported.contains)
-            ?? supported.first
+            ?? supported.min(by: { Self.qualityRank($0) < Self.qualityRank($1) })
             ?? "128k"
     }
     private static func qualityRank(_ value: String) -> Int {

@@ -13,7 +13,6 @@ struct PlatformAccountPage: View {
     @State private var confirmSignOut = false
 
     private var title: String { platform == .kg ? "酷狗音乐" : "QQ 音乐" }
-    private var brand: String { platform == .kg ? "BrandKugou" : "BrandQQ" }
     private var isLoggedIn: Bool { platform == .kg ? kugou.isLoggedIn : qqMusic.isLoggedIn }
     private var avatarURL: String? { platform == .kg ? kugou.avatarURL : qqMusic.avatarURL }
 
@@ -96,12 +95,12 @@ struct PlatformAccountPage: View {
     private var accountAvatar: some View {
         if isLoggedIn, let avatarURL {
             CachedAsyncImage(url: avatarURL.resizedImageURL(160)) {
-                BrandIconView(name: brand)
+                PlatformMarkPlaceholder(platform: platform, size: 52)
             }
             .frame(width: 52, height: 52)
             .clipShape(Circle())
         } else {
-            BrandIconView(name: brand).frame(width: 52, height: 52)
+            PlatformMarkPlaceholder(platform: platform, size: 52)
         }
     }
 }

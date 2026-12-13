@@ -95,15 +95,18 @@ struct CollectionsView: View {
                 Button {
                     platform = option
                 } label: {
-                    Label {
-                        Text(option.displayName)
-                    } icon: {
-                        if option == platform {
-                            Image(systemName: "checkmark")
-                        } else if let lx = option.lxPlatform {
-                            PlatformGlyph(platform: lx)
+                    HStack(spacing: 8) {
+                        if let lx = option.lxPlatform {
+                            PlatformGlyph(platform: lx, size: 20)
+                                .foregroundStyle(.primary)
                         } else {
                             Image(systemName: "iphone")
+                                .font(.system(size: 15, weight: .semibold))
+                                .frame(width: 20, height: 20)
+                        }
+                        Text(option.displayName)
+                        if option == platform {
+                            Image(systemName: "checkmark")
                         }
                     }
                 }
@@ -111,8 +114,7 @@ struct CollectionsView: View {
         } label: {
             HStack(spacing: 6) {
                 if let lx = platform.lxPlatform {
-                    PlatformGlyph(platform: lx)
-                        .frame(width: 18, height: 18)
+                    PlatformGlyph(platform: lx, size: 20)
                 } else {
                     Image(systemName: "iphone")
                         .font(.system(size: 15, weight: .semibold))
@@ -376,7 +378,21 @@ struct CollectionsView: View {
                 AccountPlaylistTracksView(
                     title: playlist.name,
                     coverURL: playlist.coverURL?.resizedImageURL(512),
-                    platformName: "酷狗音乐"
+                    platformName: "酷狗音乐",
+                    cacheKey: "kg|\(PlaylistAccountFingerprint.cookie(platform: .kg, cookie: KugouSessionStore.shared.cookie))|\(gid)",
+                    progressiveLoad: { publish in
+                        guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
+                                ?? KugouSessionStore.shared.cookie else {
+                            throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
+                        }
+                        let rows = try await KugouAPI.shared.cloudPlaylistSongs(
+                            id: gid, cookie: cookie
+                        ) { accumulated in
+                            let batch = accumulated.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                            Task { @MainActor in publish(batch) }
+                        }
+                        return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                    }
                 ) {
                     guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
                             ?? KugouSessionStore.shared.cookie else {

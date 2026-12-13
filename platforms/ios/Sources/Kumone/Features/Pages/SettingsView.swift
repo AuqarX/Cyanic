@@ -181,13 +181,13 @@ struct SettingsView: View {
         .overlay(alignment: .bottom) {
             SettingsFloatingSearchBar(query: $settingsQuery)
         }
-        .navigationTitle("Echo Music")
+        .navigationTitle("Cyanic")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 8) {
                     appIconImage
-                    Text("Echo Music")
+                    Text("Cyanic")
                         .font(.headline)
                 }
             }
@@ -237,8 +237,8 @@ struct SettingsView: View {
     private var accountRowAvatar: some View {
         CachedAsyncImage(url: accountRowInfo.avatarURL?.resizedImageURL(160)) {
             Group {
-                if let brand = accountRowInfo.brand {
-                    BrandIconView(name: brand)
+                if let platform = accountRowInfo.platform {
+                    PlatformMarkPlaceholder(platform: platform, size: 60)
                 } else {
                     Image(systemName: "person.crop.circle.fill")
                         .font(.system(size: 60))
@@ -254,7 +254,7 @@ struct SettingsView: View {
         let nickname: String
         let subtitle: String
         let avatarURL: String?
-        let brand: String?
+        let platform: LXCatalogPlatform?
     }
 
     /// 当前平台口径与 MyProfileView.activeProfilePlatform 一致：
@@ -270,7 +270,7 @@ struct SettingsView: View {
                     ? "网易云账号 · 账号与平台"
                     : "点击登录网易云，同步歌单与播放记录",
                 avatarURL: account.profile?.avatarUrl,
-                brand: "BrandNetease")
+                platform: .wy)
         case .tx:
             return AccountRowInfo(
                 nickname: qqMusic.isLoggedIn ? (qqMusic.profileName ?? "QQ 音乐") : "未登录",
@@ -278,7 +278,7 @@ struct SettingsView: View {
                     ? "QQ 音乐账号 · 账号与平台"
                     : "点击登录 QQ 音乐，同步歌单与收藏",
                 avatarURL: qqMusic.isLoggedIn ? qqMusic.avatarURL : nil,
-                brand: "BrandQQ")
+                platform: .tx)
         case .kg:
             return AccountRowInfo(
                 nickname: kugou.isLoggedIn ? (kugou.profileName ?? "酷狗音乐") : "未登录",
@@ -286,7 +286,7 @@ struct SettingsView: View {
                     ? "酷狗音乐账号 · 账号与平台"
                     : "点击登录酷狗音乐，同步歌单与收藏",
                 avatarURL: kugou.isLoggedIn ? kugou.avatarURL : nil,
-                brand: "BrandKugou")
+                platform: .kg)
         case .sd:
             return AccountRowInfo(
                 nickname: qishui.isLoggedIn ? (qishui.profileName ?? "汽水音乐") : "未登录",
@@ -294,13 +294,13 @@ struct SettingsView: View {
                     ? "汽水音乐账号 · 账号与平台"
                     : "点击登录汽水音乐，同步歌单与收藏",
                 avatarURL: qishui.isLoggedIn ? qishui.avatarURL : nil,
-                brand: "BrandQishui")
+                platform: .sd)
         default:
             return AccountRowInfo(
                 nickname: "未登录",
                 subtitle: "\(platform.displayName)暂无账号登录 · 账号与平台",
                 avatarURL: nil,
-                brand: nil)
+                platform: nil)
         }
     }
 
@@ -682,7 +682,7 @@ struct SettingsView: View {
             Text("音频会按播放来源设置选择账号音源或已导入的 LX 音源；歌词、封面和评论仍按歌曲平台获取。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text("音质也可在搜索页与歌曲播放页的音质菜单里调整；可用档位由账号接口或当前 LX 音源实际返回的数据共同决定。")
+            Text("音质也可在歌曲播放页的音质菜单里调整；可用档位由账号接口或当前 LX 音源实际返回的数据共同决定。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -1219,7 +1219,7 @@ struct SettingsView: View {
     // MARK: - 5. 关于与开发
 
     private var aboutGroup: some View {
-        settingsGroupCard("关于 Echo Music") {
+        settingsGroupCard("关于 Cyanic") {
             LabeledContent("版本", value: appVersion)
 #if os(iOS)
             NavigationLink {
@@ -1371,7 +1371,7 @@ struct SettingsView: View {
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
         "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能",
         "通用": "主题 深色 浅色 外观 强调色 颜色 语言 字体",
-        "关于 Echo Music": "版本 日志 诊断 崩溃 卡死 反馈 工单 开发者工具 免责声明 运行环境"
+        "关于 Cyanic": "Cyanic Echo Music 版本 日志 诊断 崩溃 卡死 反馈 工单 开发者工具 免责声明 运行环境"
     ]
 
     // MARK: - 分区与页面模型
@@ -1415,7 +1415,7 @@ struct SettingsView: View {
             case .storage: return "存储管理"
             case .pageAndTabBar: return "页面与标签栏"
             case .general: return "通用"
-            case .about: return "关于 Echo Music"
+            case .about: return "关于 Cyanic"
             }
         }
 
@@ -1460,7 +1460,7 @@ struct SettingsView: View {
             case .storage: return ["存储管理", "数据备份与恢复"]
             case .pageAndTabBar: return ["页面与标签栏"]
             case .general: return ["通用"]
-            case .about: return ["关于 Echo Music"]
+            case .about: return ["关于 Cyanic"]
             }
         }
     }

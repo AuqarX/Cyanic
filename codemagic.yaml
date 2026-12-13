@@ -13,6 +13,8 @@ workflows:
     environment:
       xcode: 26.6
     scripts:
+      - name: Decode app icons
+        script: bash platforms/ios/Scripts/decode-icons.sh
       - name: Install XcodeGen
         script: brew install xcodegen
       - name: Generate Xcode project

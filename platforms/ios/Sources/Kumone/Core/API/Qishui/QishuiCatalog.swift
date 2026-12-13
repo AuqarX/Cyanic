@@ -51,7 +51,7 @@ enum QishuiCatalogService {
         return entity
     }
 
-    struct PlaylistPage {
+    struct PlaylistPage: Sendable {
         let name: String
         let coverURL: String?
         let description: String?
@@ -61,16 +61,39 @@ enum QishuiCatalogService {
         let total: Int
     }
 
+    /// `onProgress` receives a snapshot page after every cursor page
+    /// (50 tracks), so detail pages can paint the first page while
+    /// later pages load. The returned page is identical to the last
+    /// snapshot; callers that pass nil keep the previous behaviour.
     static func playlistDetail(id: String, ownerId: String = "",
                                limit: Int = 100, offset: Int = 0,
                                credential: QishuiCredential? = nil,
-                               playlistType: Int? = nil) async throws -> PlaylistPage {
+                               playlistType: Int? = nil,
+                               onProgress: (@Sendable (PlaylistPage) -> Void)? = nil) async throws -> PlaylistPage {
         var cursor = "0"
         var seen: Set<String> = []
         var all: [Track] = []
         var playlist: [String: Any] = [:]
         var hasMore = false
+
+        func snapshot() -> PlaylistPage {
+            let tracks = Array(all.dropFirst(max(0, offset)).prefix(max(1, limit)))
+            let owner = (playlist["creator"] as? [String: Any])
+                ?? (playlist["owner"] as? [String: Any])
+                ?? [:]
+            return PlaylistPage(
+                name: QishuiFields.text(playlist["title"] ?? playlist["name"]) ?? "汽水歌单",
+                coverURL: QishuiFields.imageURL(playlist["url_cover"] ?? playlist["cover"]),
+                description: QishuiFields.text(playlist["desc"] ?? playlist["description"]),
+                author: QishuiFields.text(owner["nickname"] ?? owner["name"]),
+                tracks: tracks,
+                hasMore: hasMore || all.count > offset + tracks.count,
+                total: QishuiFields.int(playlist["count_tracks"] ?? playlist["track_count"]) ?? all.count
+            )
+        }
+
         for _ in 0..<20 {
+            if Task.isCancelled { throw CancellationError() }
             seen.insert(cursor)
             var extras = [
                 "playlist_id": id,
@@ -97,6 +120,7 @@ enum QishuiCatalogService {
             let batch = QishuiFields.objects(body["media_resources"]).compactMap(track(fromResource:))
             all += batch
             hasMore = QishuiFields.bool(body["has_more"])
+            onProgress?(snapshot())
             if all.count >= offset + limit, limit > 0 { break }
             guard hasMore else { break }
             let next = QishuiFields.text(body["next_cursor"]) ?? ""
@@ -104,19 +128,7 @@ enum QishuiCatalogService {
             cursor = next
         }
 
-        let tracks = Array(all.dropFirst(max(0, offset)).prefix(max(1, limit)))
-        let owner = (playlist["creator"] as? [String: Any])
-            ?? (playlist["owner"] as? [String: Any])
-            ?? [:]
-        return PlaylistPage(
-            name: QishuiFields.text(playlist["title"] ?? playlist["name"]) ?? "汽水歌单",
-            coverURL: QishuiFields.imageURL(playlist["url_cover"] ?? playlist["cover"]),
-            description: QishuiFields.text(playlist["desc"] ?? playlist["description"]),
-            author: QishuiFields.text(owner["nickname"] ?? owner["name"]),
-            tracks: tracks,
-            hasMore: hasMore || all.count > offset + tracks.count,
-            total: QishuiFields.int(playlist["count_tracks"] ?? playlist["track_count"]) ?? all.count
-        )
+        return snapshot()
     }
 
     struct PlaylistSummary: Identifiable, Hashable {
@@ -472,8 +484,8 @@ enum QishuiCatalogService {
     @MainActor private static var cachedCharts: (charts: [Chart], expires: Date)?
     private static let catalogCacheLifetime: TimeInterval = 600
 
-    static func feedModes(credential: QishuiCredential? = nil) async throws -> [FeedMode] {
-        if let cached = await MainActor.run(body: { cachedFeedModes }), cached.expires > Date() {
+    static func feedModes(credential: QishuiCredential? = nil, bypassCache: Bool = false) async throws -> [FeedMode] {
+        if !bypassCache, let cached = await MainActor.run(body: { cachedFeedModes }), cached.expires > Date() {
             return cached.modes
         }
         var cookie = credential?.accountCookie
@@ -498,8 +510,12 @@ enum QishuiCatalogService {
         return QishuiFields.objects(value)
     }
 
+    /// 官方 song-tab 推荐流。`sessionCount` 是本会话内第几次请求
+    /// 推荐流（下拉刷新递增）：官方客户端靠它区分冷启动批与后续
+    /// 批次，恒传 1 会让服务端反复回同一批。
     static func feed(scene: String? = nil, preference: String? = nil,
-                     limit: Int = 20, credential: QishuiCredential? = nil) async throws -> [Track] {
+                     limit: Int = 20, sessionCount: Int = 1,
+                     credential: QishuiCredential? = nil) async throws -> [Track] {
         var cookie = credential?.accountCookie
         if cookie == nil { cookie = await currentAccountCookie() }
         var body: [String: Any] = [
@@ -507,7 +523,7 @@ enum QishuiCatalogService {
             "did_first_use_time": Int(Date().timeIntervalSince1970),
             "is_first_request": true,
             "is_did_first_request": true,
-            "feed_counts": ["mix_session_count": 1],
+            "feed_counts": ["mix_session_count": max(1, sessionCount)],
         ]
         if let scene, !scene.isEmpty {
             // 数字是场景 id；「default / familiar / fresh」是推荐模式。
@@ -527,22 +543,38 @@ enum QishuiCatalogService {
         let items = QishuiFields.objects(root["items"]).isEmpty
             ? QishuiFields.objects((root["data"] as? [String: Any])?["items"])
             : QishuiFields.objects(root["items"])
-        return Array(items.compactMap { item -> Track? in
+        let tracks = Array(items.compactMap { item -> Track? in
             if let type = item["type"] as? String, type != "track", item["entity"] == nil { return nil }
             return track(fromResource: item) ?? QishuiMapping.track(from: item)
         }.prefix(max(1, limit)))
+        collectionLog("推荐流(song-tab)", detail: "interface=/luna/pc/feed/song-tab scene=\(scene ?? preference ?? "default") session=\(max(1, sessionCount)) count=\(tracks.count)", failed: tracks.isEmpty)
+        return tracks
     }
 
-    /// 推荐页优先用发现页的热歌，场景流作为兜底。
-    static func freshRecommendedTracks(limit: Int = 30) async -> [Track] {
+    /// 推荐页兜底推荐歌曲。首屏（generation=0）优先发现页热歌；
+    /// 刷新（generation>0）按代次轮换官方场景流，避免发现热歌
+    /// 这张静态榜单让每次刷新都长一样。轮换是确定性的，
+    /// 不用 randomElement 碰运气。
+    static func freshRecommendedTracks(limit: Int = 30, generation: Int = 0) async -> [Track] {
+        if generation > 0,
+           let modes = try? await feedModes(bypassCache: true), !modes.isEmpty {
+            let pick = modes[generation % modes.count]
+            if let tracks = try? await feed(scene: pick.id, limit: limit,
+                                             sessionCount: generation + 1), !tracks.isEmpty {
+                return tracks
+            }
+        }
         if let discovered = try? await discoverTracks(limit: limit), !discovered.isEmpty {
             return discovered
         }
-        if let modes = try? await feedModes(), let pick = modes.randomElement(),
-           let tracks = try? await feed(scene: pick.id, limit: limit), !tracks.isEmpty {
-            return tracks
+        if generation == 0,
+           let modes = try? await feedModes(), !modes.isEmpty {
+            let pick = modes[modes.count / 2]
+            if let tracks = try? await feed(scene: pick.id, limit: limit), !tracks.isEmpty {
+                return tracks
+            }
         }
-        return (try? await feed(limit: limit)) ?? []
+        return (try? await feed(limit: limit, sessionCount: generation + 1)) ?? []
     }
 
     // MARK: - Account
@@ -632,8 +664,8 @@ enum QishuiCatalogService {
         "https://p3-luna.douyinpic.com/img/\(uri)~tplv-b829550vbb-resize:960:960.png"
     }
 
-    static func charts() async -> [Chart] {
-        if let cached = await MainActor.run(body: { cachedCharts }), cached.expires > Date(),
+    static func charts(bypassCache: Bool = false) async -> [Chart] {
+        if !bypassCache, let cached = await MainActor.run(body: { cachedCharts }), cached.expires > Date(),
            !cached.charts.isEmpty {
             return cached.charts
         }
@@ -668,7 +700,16 @@ enum QishuiCatalogService {
         await MainActor.run {
             cachedCharts = (final, Date().addingTimeInterval(catalogCacheLifetime))
         }
+        collectionLog("官方榜单列表(discover)", detail: "interface=/luna/pc/discover count=\(final.count) bypassCache=\(bypassCache ? 1 : 0)")
         return final
+    }
+
+    /// 发现页热歌（/luna/pc/discover 的 discover_top_song_list
+    /// 区块）。供发现页「精品歌单」等需要官方精选歌曲的分区用。
+    static func discoverTopTracks(limit: Int = 30) async -> [Track] {
+        let tracks = (try? await discoverTracks(limit: limit)) ?? []
+        collectionLog("发现热歌(discover)", detail: "interface=/luna/pc/discover count=\(tracks.count)", failed: tracks.isEmpty)
+        return tracks
     }
 
     static func chartTracks(id: String, limit: Int = 100) async throws -> (name: String?, tracks: [Track]) {

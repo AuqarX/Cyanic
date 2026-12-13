@@ -76,13 +76,6 @@ nonisolated enum L10n {
         )
     }
 
-    static func percentagePoints(
-        _ value: Double,
-        fractionLength: Int = 0
-    ) -> String {
-        percent(value / 100, fractionLength: fractionLength)
-    }
-
     static func list(_ values: [String]) -> String {
         let formatter = ListFormatter()
         formatter.locale = locale
@@ -114,7 +107,6 @@ nonisolated enum L10n {
         }
         return replacements
     }
-
 
     /// Every "ui.*" localization key referenced by the MeloX sources
     /// (including LocalizedStringKey literals in views), with zh-Hans

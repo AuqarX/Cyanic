@@ -599,10 +599,29 @@ struct TrackListView: View {
     var showsSummary: Bool = true
     /// Home and explore place the button on the section title row instead.
     var showsBatchDownload: Bool = true
+    /// Progressive rendering for large detail lists: paint the first
+    /// batch immediately, then grow in batches so opening a
+    /// thousand-track playlist does not build every row up front.
+    /// nil (the default) renders the whole list at once, as before.
+    /// Playback, counts and batch download always use the full list.
+    var progressiveBatchSize: Int? = nil
 
     #if os(iOS)
     @State private var showBatchDownload = false
     #endif
+    @State private var visibleCount = 0
+
+    private var displayedTracks: [Track] {
+        guard let progressiveBatchSize, progressiveBatchSize > 0,
+              selectedTrackKeys == nil else { return tracks }
+        return Array(tracks.prefix(max(visibleCount, progressiveBatchSize)))
+    }
+
+    /// Restarts batch growth when the underlying list changes (new
+    /// playlist, filter edit, progressively fetched tracks arriving).
+    private var progressiveGrowthKey: String {
+        "\(tracks.count)|\(tracks.first?.playbackKey ?? "")|\(progressiveBatchSize ?? 0)"
+    }
 
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
@@ -650,7 +669,8 @@ struct TrackListView: View {
             let currentKey = player.currentTrack?.playbackKey
             let playingCurrent = player.isPlaying && !player.showNowPlaying
             let currentServedQuality = player.servedQuality
-            ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
+            let visibleTracks = displayedTracks
+            ForEach(Array(visibleTracks.enumerated()), id: \.element.playbackKey) { index, track in
                 HStack(spacing: 6) {
                     if let selection = selectedTrackKeys {
                         Button {
@@ -695,12 +715,36 @@ struct TrackListView: View {
                     }
                     .equatable()
                 }
-                if style == .playlist, index < tracks.count - 1 {
+                if style == .playlist, index < visibleTracks.count - 1 {
                     Divider()
                         .padding(.leading, 112)
                         .padding(.trailing, 16)
                 }
             }
+            if let progressiveBatchSize, visibleTracks.count < tracks.count {
+                // Fast scrollers reach the sentinel before the timed
+                // batch growth below; expand immediately on sight.
+                Color.clear
+                    .frame(height: 1)
+                    .onAppear {
+                        visibleCount = min(tracks.count,
+                                           max(visibleCount, progressiveBatchSize) + progressiveBatchSize)
+                    }
+            }
+            }
+        }
+        .task(id: progressiveGrowthKey) {
+            guard let progressiveBatchSize, progressiveBatchSize > 0,
+                  selectedTrackKeys == nil else { return }
+            if visibleCount < progressiveBatchSize {
+                visibleCount = progressiveBatchSize
+            }
+            // Grow batch by batch after the first frame so the full
+            // list materialises without one long initial layout.
+            while visibleCount < tracks.count {
+                try? await Task.sleep(for: .milliseconds(60))
+                if Task.isCancelled { return }
+                visibleCount = min(tracks.count, visibleCount + progressiveBatchSize)
             }
         }
         #if os(iOS)

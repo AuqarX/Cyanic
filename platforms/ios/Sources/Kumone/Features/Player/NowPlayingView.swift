@@ -50,6 +50,9 @@ struct NowPlayingView: View {
     /// 与其他模式共用的 showLyricsOnMobile 互不干扰。
     @AppStorage("nowPlaying.minimalShowsLyrics") private var minimalShowsLyrics = false
     @State private var activeSheet: ActiveSheet?
+    /// 歌手页呈现（iPhone 全屏播放页内）：点歌手名时在播放页
+    /// 之上盖一层歌手页，播放页不收起，返回即回到播放页。
+    @State private var artistPresentation: PlayerArtistPresentation?
     @State private var airPlayRequest = 0
     #if os(iOS)
     @ObservedObject private var playerLayout = PlayerLayoutStore.shared
@@ -134,8 +137,9 @@ struct NowPlayingView: View {
             // 下滑收回走系统 sheet 原生拖拽：歌词滚动与收回的
             // 仲裁由 presentationContentInteraction(.scrolls)
             // 协调（歌词滚到顶继续下拉才收回），本页不再自绘
-            // 收回手势；左边缘收回走 sheet 内嵌导航栈的系统
-            // interactive pop。
+            // 收回手势；左边缘收回走呈现层的自绘边缘 pan
+            // （左边缘 32pt 整高触发带右滑跟手收回，见
+            // NowPlayingPresentation）。
             .overlay(alignment: .topLeading) {
                 if !embedded, showsClassicChrome(isCompact: isCompact) || settings.nowPlayingMode == .shelf {
                     Button {
@@ -328,7 +332,63 @@ struct NowPlayingView: View {
                 #endif
             }
         }
+        #if os(iOS)
+        // 歌手名点按走播放页内呈现：歌手页盖在播放页之上，
+        // 不收起播放页（showNowPlaying 不动），返回即回到播
+        // 放页、播放不中断。iPad 双栏嵌入形态不注入，歌手
+        // 名回退到 openArtist 的 tab 栈 push 语义。
+        .environment(\.openPlayerArtistAction, embedded ? nil : openArtistInPlayer)
+        .fullScreenCover(item: $artistPresentation) { presentation in
+            playerArtistCover(for: presentation.destination)
+        }
+        #endif
     }
+
+    /// 歌手名点按（播放页内）：按当前曲平台解析歌手页路由
+    /// 后在本页之上呈现；不可跳转（无歌手名/平台不支持）
+    /// 时无动作，绝不收起播放页。
+    private func openArtistInPlayer(_ artist: ArtistRef, for track: Track) {
+        guard let destination = player.artistDestination(for: artist, track: track) else { return }
+        noteControlsInteraction()
+        artistPresentation = PlayerArtistPresentation(destination: destination)
+    }
+
+    #if os(iOS)
+    /// 播放页之上盖的歌手页：自带导航栈（专辑/相似歌手等
+    /// 下级页在栈内 push，栈根返回即关掉这一层回到播放
+    /// 页）。顶栏锚定与 tab 栈同口径：栈外量状态栏 inset
+    /// 注入，抵消隐藏导航栏后多出的 inset。
+    private func playerArtistCover(for destination: Destination) -> some View {
+        GeometryReader { proxy in
+            NavigationStack {
+                playerArtistRoot(for: destination)
+                    .appDestinations()
+                    .background(FullScreenPopGestureInstaller())
+                    .containerBackground(Color.black, for: .navigation)
+            }
+            .environment(\.detailTopBarInset, proxy.safeAreaInsets.top)
+        }
+        .background { Color.black.ignoresSafeArea() }
+        .overlay(alignment: .top) {
+            PlayerArtistToastOverlay()
+        }
+        .environmentObject(player)
+        .environmentObject(settings)
+    }
+
+    @ViewBuilder
+    private func playerArtistRoot(for destination: Destination) -> some View {
+        switch destination {
+        case .artist(let id):
+            ArtistDetailView(artistID: id)
+        case .lxArtist(let source, let name, let avatarURL, let artistID):
+            LXArtistDetailView(source: source, artistName: name, avatarURL: avatarURL,
+                               artistID: artistID)
+        default:
+            EmptyView()
+        }
+    }
+    #endif
 
     private var hasLyricsColumn: Bool {
         if !player.lyricsStore.lyrics.isEmpty { return true }
@@ -959,6 +1019,7 @@ struct NowPlayingView: View {
     /// 且计时持续重置，解除阻断后重新等满约 4 秒才收起。
     private var controlsAutoHideBlocked: Bool {
         if embedded || !player.isPlaying || activeSheet != nil
+            || artistPresentation != nil
             || showQueueOnMobile || moreMenuOpen || headerSheetOpen
             || player.isScrubbing {
             return true
@@ -4024,16 +4085,68 @@ private struct PlayerMarqueeText: View {
     }
 }
 
+/// 播放页内打开歌手页的动作：由 NowPlayingView 注入，歌手
+/// 页盖在播放页之上呈现、播放页不收起。未注入时（iPad 双
+/// 栏嵌入、macOS）回退到 PlayerService.openArtist 的 tab
+/// 栈 push 语义。
+private struct OpenPlayerArtistActionKey: EnvironmentKey {
+    static let defaultValue: ((ArtistRef, Track) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var openPlayerArtistAction: ((ArtistRef, Track) -> Void)? {
+        get { self[OpenPlayerArtistActionKey.self] }
+        set { self[OpenPlayerArtistActionKey.self] = newValue }
+    }
+}
+
+/// 播放页内歌手页呈现的载体（fullScreenCover item）。
+private struct PlayerArtistPresentation: Identifiable {
+    let destination: Destination
+    var id: Destination { destination }
+}
+
+#if os(iOS)
+/// 歌手页盖在播放页之上时，主窗口与播放页的 toast 层都在
+/// 下层看不见；这一层把 toast 带到歌手页之上（与主窗口同
+/// 款样式），关注歌手等动作的反馈不丢。
+private struct PlayerArtistToastOverlay: View {
+    @ObservedObject private var toasts = ToastCenter.shared
+
+    var body: some View {
+        if let toast = toasts.current {
+            ToastView(toast: toast)
+                .padding(.top, 8)
+                .padding(.horizontal, 56)
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+}
+#endif
+
 struct PlayerArtistLink: View {
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.openPlayerArtistAction) private var openPlayerArtistAction
     let font: Font
     let opacity: Double
     /// 指定歌手行对应的曲目；不传时用当前播放曲目。
     var track: Track? = nil
     var centered = false
 
+    private func open(_ artist: ArtistRef, for track: Track) {
+        if let openPlayerArtistAction {
+            openPlayerArtistAction(artist, track)
+        } else {
+            player.openArtist(artist, for: track)
+        }
+    }
+
     var body: some View {
         if let track = track ?? player.currentTrack, !track.artists.isEmpty {
+            // contentShape 把整行歌手名都算作点按区（跑马灯文
+            // 字本身只有字形命中），点按优先于头部下滑收回：
+            // 点按触发按钮、下滑拖动取消点按并走系统收回。
             let label = PlayerMarqueeText(
                 track.artistNames,
                 font: font,
@@ -4041,19 +4154,22 @@ struct PlayerArtistLink: View {
                 centered: centered,
                 uiFont: centered ? .systemFont(ofSize: 13.5) : .systemFont(ofSize: 15)
             )
+            .contentShape(Rectangle())
             if track.artists.count == 1 {
-                Button { player.openArtist(track.artists[0], for: track) } label: { label }
+                Button { open(track.artists[0], for: track) } label: { label }
                     .buttonStyle(.plain)
                     .accessibilityHint("打开歌手页")
             } else {
                 Menu {
                     ForEach(track.artists) { artist in
-                        Button(artist.name) { player.openArtist(artist, for: track) }
+                        Button(artist.name) { open(artist, for: track) }
                     }
                 } label: { label }
                 .accessibilityHint("选择歌手并打开歌手页")
             }
         } else {
+            // 无歌手信息（本地曲等）：不可点、无动作，也不误
+            // 收起播放页。
             Text("")
         }
     }

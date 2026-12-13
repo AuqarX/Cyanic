@@ -252,7 +252,10 @@ final class NowPlayingManager {
         // 动态封面只由动态开关控制：单独开启即可生成与挂载，
         // 不再要求沉浸式（静态）开关同时开启。
         guard settings.lockScreenAnimatedArtworkAutoPlay else {
-            publishNowPlayingInfo()
+            // 动态关：沉浸（静态）开关单独决定静态沉浸封面，
+            // 与动态封面管线完全独立（见 StaticImmersiveArtwork）。
+            await applyStaticImmersiveArtwork(image: image, track: track,
+                                              generation: generation, keys: keys)
             return
         }
         // One resolver for the whole dynamic cover: real provider
@@ -294,6 +297,69 @@ final class NowPlayingManager {
                 "低分辨率：\(settings.lockScreenAnimatedArtworkLowResolution ? "是" : "否")"
             ].joined(separator: "\n")
         )
+        publishNowPlayingInfo()
+    }
+
+    /// Static immersive cover （锁屏沉浸式封面开、动态封面关）.
+    /// iOS 26 only enters the full-screen immersive Lock Screen
+    /// layout for animated artwork, so the static cover is
+    /// delivered as a frozen 3:4 animated artwork (visually
+    /// still, layout immersive) by the independent
+    /// `StaticImmersiveArtwork` component — the dynamic cover's
+    /// resolver, cache and delivery below are not involved.
+    /// The square `MPMediaItemArtwork` already published stays
+    /// as the static face for surfaces that show it.
+    @available(iOS 26.0, *)
+    private func applyStaticImmersiveArtwork(image: UIImage, track: Track,
+                                             generation: UUID, keys: [String]) async {
+        let settings = SettingsManager.shared
+        guard settings.lockScreenImmersiveArtwork else {
+            // 都关：系统标准小封面（静态面已按 256 发布），
+            // animated 键已在 applyAnimatedArtwork 入口清除。
+            publishNowPlayingInfo()
+            return
+        }
+        let started = Date()
+        let delivery = await StaticImmersiveArtwork.artworks(
+            for: image, trackKey: track.playbackKey, supportedKeys: Set(keys))
+        guard !Task.isCancelled, artworkGeneration == generation,
+              currentTrack?.playbackKey == track.playbackKey,
+              !settings.lockScreenAnimatedArtworkAutoPlay,
+              settings.lockScreenImmersiveArtwork else { return }
+        func sizeText(_ size: CGSize) -> String {
+            "\(Int(size.width.rounded()))×\(Int(size.height.rounded()))"
+        }
+        if let delivery {
+            for (key, artwork) in delivery.artworks { info[key] = artwork }
+            let variantText = delivery.sizeByVariant.keys.sorted().map { name in
+                "\(name) \(sizeText(delivery.sizeByVariant[name] ?? .zero))，框选：\(delivery.framingByVariant[name] ?? "—")"
+            }.joined(separator: "；")
+            DiagnosticLogStore.shared.append(
+                level: .info,
+                category: "动态封面",
+                message: "静态沉浸封面已交给系统",
+                detail: [
+                    "歌曲：\(track.name)",
+                    "通道：animated artwork 冻结帧（视觉静止，布局沉浸）",
+                    "来源：静态图导出",
+                    "变体：\(variantText)",
+                    "生成/缓存耗时：\(String(format: "%.2f", Date().timeIntervalSince(started)))s",
+                    "系统支持：\(keys.isEmpty ? "无（当前系统不支持动态封面）" : keys.joined(separator: ", "))"
+                ].joined(separator: "\n")
+            )
+        } else {
+            DiagnosticLogStore.shared.append(
+                level: .warning,
+                category: "动态封面",
+                message: "静态沉浸封面未生成，锁屏只显示静态封面",
+                detail: [
+                    "歌曲：\(track.name)",
+                    "来源：静态图导出失败",
+                    "生成/缓存耗时：\(String(format: "%.2f", Date().timeIntervalSince(started)))s",
+                    "系统支持：\(keys.isEmpty ? "无（当前系统不支持动态封面）" : keys.joined(separator: ", "))"
+                ].joined(separator: "\n")
+            )
+        }
         publishNowPlayingInfo()
     }
 

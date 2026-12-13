@@ -92,39 +92,6 @@ final class ProfileAppearanceStore: ObservableObject {
         return base.appendingPathComponent("profile-\(name).jpg")
     }
 
-    func setAvatar(_ data: Data) {
-        guard let image = UIImage(data: data) else { return }
-        let side = min(image.size.width, image.size.height)
-        let crop = CGRect(x: (image.size.width - side) / 2, y: (image.size.height - side) / 2, width: side, height: side)
-        let target = CGSize(width: 512, height: 512)
-        let rendered = UIGraphicsImageRenderer(size: target).image { _ in
-            let scale = target.width / side
-            image.draw(in: CGRect(x: -crop.origin.x * scale, y: -crop.origin.y * scale,
-                                  width: image.size.width * scale, height: image.size.height * scale))
-        }
-        try? rendered.jpegData(compressionQuality: 0.9)?.write(to: Self.url("avatar"), options: .atomic)
-        avatar = rendered
-    }
-
-    func setBackground(_ data: Data) {
-        guard let image = UIImage(data: data) else { return }
-        let maxSide: CGFloat = 1400
-        let scale = min(1, maxSide / max(image.size.width, image.size.height))
-        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        let rendered = UIGraphicsImageRenderer(size: size).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
-        try? rendered.jpegData(compressionQuality: 0.85)?.write(to: Self.url("background"), options: .atomic)
-        background = rendered
-    }
-
-    func resetAvatar() {
-        try? FileManager.default.removeItem(at: Self.url("avatar"))
-        avatar = nil
-    }
-
-    func resetBackground() {
-        try? FileManager.default.removeItem(at: Self.url("background"))
-        background = nil
-    }
 }
 
 /// The picture of the Moumusic ID card, zoomed and shifted by the user's framing.

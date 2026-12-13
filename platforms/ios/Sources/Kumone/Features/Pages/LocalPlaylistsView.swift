@@ -107,9 +107,8 @@ struct LocalPlaylistsView: View {
                                 settings.homeRecommendationPlatform = platform
                             } label: {
                                 HStack(spacing: 8) {
-                                    PlatformGlyph(platform: platform, contentMode: .fill)
-                                        .frame(width: 28, height: 28)
-                                        .clipShape(Circle())
+                                    PlatformGlyph(platform: platform, size: 28)
+                                        .foregroundStyle(.primary)
                                     Text(platform.displayName)
                                 }
                             }
@@ -469,7 +468,13 @@ private struct ImportedPlaylistCover: View {
     private func badgeView(_ badge: Badge) -> some View {
         switch badge {
         case .catalog(let platform):
-            PlatformGlyph(platform: platform, contentMode: .fill)
+            // 来源角标压在封面上：深色圆底 + 白色线条图标，
+            // 任意封面下都看得清。
+            ZStack {
+                Circle().fill(.black.opacity(0.45))
+                PlatformGlyph(platform: platform, size: 12)
+                    .foregroundStyle(.white)
+            }
         }
     }
 
@@ -506,6 +511,15 @@ struct LikedSongsView: View {
         case kugou = "酷狗"
         case local = "本地"
         var id: String { rawValue }
+
+        var lxPlatform: LXCatalogPlatform? {
+            switch self {
+            case .netease: return .wy
+            case .qq: return .tx
+            case .kugou: return .kg
+            case .local: return nil
+            }
+        }
     }
 
     @EnvironmentObject private var account: AccountStore
@@ -539,6 +553,48 @@ struct LikedSongsView: View {
     }
 
     private var current: Source { source.flatMap { availableSources.contains($0) ? $0 : nil } ?? availableSources[0] }
+
+    /// 平台切换胶囊：线条图标 + 平台名，选中态图标随文字变白；
+    /// 本地入口保持系统图标。沉浸背景已强制 colorScheme，
+    /// 前景色随背景明暗自适应。
+    private var platformChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(availableSources) { option in
+                    let selected = current == option
+                    Button {
+                        source = option
+                    } label: {
+                        HStack(spacing: 5) {
+                            if let lx = option.lxPlatform {
+                                PlatformGlyph(platform: lx, size: 16)
+                            } else {
+                                Image(systemName: "iphone")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            Text(option.rawValue)
+                            if selected {
+                                Image(systemName: "checkmark")
+                                    .font(.caption2.weight(.bold))
+                            }
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(selected ? .white : .primary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(
+                            selected ? Theme.accent : Color.primary.opacity(0.14),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .frame(minHeight: 44)
+                    .accessibilityLabel("切换到\(option.rawValue)")
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
 
     private var tracks: [Track] {
         current == .local ? favorites.tracks : (tracksBySource[current] ?? [])
@@ -577,11 +633,7 @@ struct LikedSongsView: View {
                         )
 
                         if availableSources.count > 1 {
-                            Picker("平台", selection: Binding(get: { current }, set: { source = $0 })) {
-                                ForEach(availableSources) { Text($0.rawValue).tag($0) }
-                            }
-                            .pickerStyle(.segmented)
-                            .padding(.horizontal, 16)
+                            platformChips
                         }
 
                         tracksSection
@@ -826,25 +878,50 @@ struct LikedSongsView: View {
     }
 
     private func neteaseTracks() async throws -> [Track] {
+        let started = Date()
         let ids = account.likedTrackIDs.sorted(by: >)
-        var fetched: [Track] = []
-        for start in stride(from: 0, to: ids.count, by: 500) {
-            let chunk = Array(ids.dropFirst(start).prefix(500))
-            let response = try await NeteaseAPI.songDetails(ids: chunk)
+        let chunks = stride(from: 0, to: ids.count, by: 500)
+            .map { Array(ids.dropFirst($0).prefix(500)) }
+        // 500-id chunks fetch bounded-parallel; per-chunk order is
+        // preserved, so the liked list order is unchanged.
+        let fetchedChunks = await PlaylistLoadConcurrency.map(
+            chunks, maxConcurrent: 4
+        ) { chunk -> [Track] in
+            guard let response = try? await NeteaseAPI.songDetails(ids: chunk) else {
+                return []
+            }
             let lookup = Dictionary(response.songs.map { ($0.id, $0.normalizedForLXPlayback()) },
                                     uniquingKeysWith: { first, _ in first })
-            fetched.append(contentsOf: chunk.compactMap { lookup[$0] })
+            return chunk.compactMap { lookup[$0] }
+        }
+        let fetched = fetchedChunks.flatMap { $0 }
+        await MainActor.run {
+            PlaylistLoadTiming.log(
+                category: "歌单详情", message: "网易云红心歌曲已加载",
+                detail: "歌曲：\(fetched.count) · 分片：\(chunks.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
         }
         return fetched
     }
 
     /// QQ 音乐's liked songs are the account playlist called 我喜欢 (dirid 201).
+    /// The liked playlist id resolves from the shared list cache when
+    /// available, skipping the list round-trip before the detail fetch.
     private func qqTracks() async throws -> [Track] {
         #if os(iOS)
         guard let cookie = qqMusic.cookie else { return [] }
-        let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
-        guard let liked = lists.first(where: { $0.name.contains("我喜欢") }) ?? lists.first else { return [] }
-        return try await LXCatalogService.playlistDetail(source: .tx, id: liked.id).tracks
+        let likedID: String?
+        let account = PlaylistAccountFingerprint.cookie(platform: .tx, cookie: cookie)
+        if let entry = await MainActor.run(body: {
+            PlatformPlaylistListCache.shared.entry(platform: .tx, account: account)
+        }) {
+            likedID = entry.summaries.first(where: { $0.name.contains("我喜欢") })?.id
+                ?? entry.summaries.first?.id
+        } else {
+            let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
+            likedID = lists.first(where: { $0.name.contains("我喜欢") })?.id ?? lists.first?.id
+        }
+        guard let likedID else { return [] }
+        return try await LXCatalogService.playlistDetail(source: .tx, id: likedID).tracks
         #else
         return []
         #endif
@@ -854,9 +931,19 @@ struct LikedSongsView: View {
     private func kugouTracks() async throws -> [Track] {
         #if os(iOS)
         guard let cookie = await kugou.cookieWithDevice() else { return [] }
-        let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
-        guard let liked = lists.first(where: { $0.name.contains("我喜欢") }) ?? lists.first else { return [] }
-        let rows = try await KugouAPI.shared.cloudPlaylistSongs(id: liked.id, cookie: cookie)
+        let likedID: String?
+        let account = PlaylistAccountFingerprint.cookie(platform: .kg, cookie: cookie)
+        if let entry = await MainActor.run(body: {
+            PlatformPlaylistListCache.shared.entry(platform: .kg, account: account)
+        }) {
+            likedID = entry.summaries.first(where: { $0.name.contains("我喜欢") })?.id
+                ?? entry.summaries.first?.id
+        } else {
+            let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
+            likedID = lists.first(where: { $0.name.contains("我喜欢") })?.id ?? lists.first?.id
+        }
+        guard let likedID else { return [] }
+        let rows = try await KugouAPI.shared.cloudPlaylistSongs(id: likedID, cookie: cookie)
         return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
         #else
         return []

@@ -192,28 +192,87 @@ struct QishuiAccountLibrary: View {
             errorMessage = nil
             return
         }
-        isLoading = true
-        defer { isLoading = false }
+        let started = Date()
         errorMessage = nil
-        // 四组数据互不依赖：并行拉取，否则「我的 → 汽水收藏」要等四轮请求。
-        async let playlistTask = QishuiCatalogService.myPlaylists(credential: credential)
-        async let albumTask = QishuiCatalogService.collectedAlbums(credential: credential)
-        async let artistTask = QishuiCatalogService.collectedArtists(credential: credential)
-        async let recentTask = QishuiCatalogService.recentPlayed(limit: 60, credential: credential)
-
-        do {
-            playlists = try await playlistTask
-            DiagnosticLogStore.shared.append(
-                level: .info, category: "汽水",
-                message: "账号歌单 \(playlists.count) 个（自建 \(owned.count)、收藏 \(collected.count)）")
-        } catch {
-            errorMessage = "歌单读取失败：\(error.localizedDescription)"
-            DiagnosticLogStore.shared.append(level: .error, category: "汽水",
-                                             message: "账号歌单读取失败", detail: "\(error)")
+        // 歌单列表与平台分区共用同一份缓存：先秒显，后台刷新，
+        // 不再与分区各拉一遍 myPlaylists。
+        let cache = PlatformPlaylistListCache.shared
+        let account = PlaylistAccountFingerprint.qishui(userId: credential.userId)
+        var playlistsFresh = false
+        if let entry = cache.entry(platform: .sd, account: account) {
+            playlists = entry.summaries.map {
+                QishuiCatalogService.PlaylistSummary(
+                    id: $0.id, ownerId: $0.ownerId, name: $0.name,
+                    coverURL: $0.coverURL, trackCount: $0.trackCount,
+                    author: nil, description: nil, isOwned: false, isLiked: $0.isLiked)
+            }
+            playlistsFresh = cache.isFresh(entry)
+            PlaylistLoadTiming.log(
+                category: "汽水", message: "账号歌单缓存命中",
+                detail: "歌单数：\(entry.summaries.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
         }
-        albums = (try? await albumTask) ?? []
-        artists = (try? await artistTask) ?? []
-        recentTracks = (try? await recentTask) ?? []
+        isLoading = playlists.isEmpty && recentTracks.isEmpty && albums.isEmpty && artists.isEmpty
+        defer { isLoading = false }
+
+        // 四组数据互不依赖：并行拉取并按完成顺序发布，先到先显，
+        // 一组失败不拖住其他组。
+        enum GroupResult: Sendable {
+            case playlists([QishuiCatalogService.PlaylistSummary])
+            case albums([QishuiCatalogService.AlbumSummary])
+            case artists([QishuiCatalogService.ArtistSummary])
+            case recent([Track])
+            case playlistFailed(String)
+        }
+        await withTaskGroup(of: GroupResult.self) { group in
+            if !playlistsFresh {
+                group.addTask {
+                    do {
+                        let summaries = try await cache.load(platform: .sd, account: account) {
+                            let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
+                            var seen = Set<String>()
+                            return lists.filter { seen.insert($0.id).inserted }.map {
+                                CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                                      coverURL: $0.coverURL, trackCount: $0.trackCount,
+                                                      ownerId: $0.ownerId, isLiked: $0.isLiked)
+                            }
+                        }
+                        return .playlists(summaries.map {
+                            QishuiCatalogService.PlaylistSummary(
+                                id: $0.id, ownerId: $0.ownerId, name: $0.name,
+                                coverURL: $0.coverURL, trackCount: $0.trackCount,
+                                author: nil, description: nil, isOwned: false, isLiked: $0.isLiked)
+                        })
+                    } catch {
+                        return .playlistFailed(error.localizedDescription)
+                    }
+                }
+            }
+            group.addTask { .albums((try? await QishuiCatalogService.collectedAlbums(credential: credential)) ?? []) }
+            group.addTask { .artists((try? await QishuiCatalogService.collectedArtists(credential: credential)) ?? []) }
+            group.addTask { .recent((try? await QishuiCatalogService.recentPlayed(limit: 60, credential: credential)) ?? []) }
+
+            for await result in group {
+                switch result {
+                case .playlists(let loaded):
+                    playlists = loaded
+                    PlaylistLoadTiming.log(
+                        category: "汽水", message: "账号歌单已加载",
+                        detail: "歌单数：\(loaded.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+                case .albums(let loaded):
+                    albums = loaded
+                case .artists(let loaded):
+                    artists = loaded
+                case .recent(let loaded):
+                    recentTracks = loaded
+                case .playlistFailed(let message):
+                    if playlists.isEmpty {
+                        errorMessage = "歌单读取失败：\(message)"
+                    }
+                    DiagnosticLogStore.shared.append(level: .error, category: "汽水",
+                                                     message: "账号歌单读取失败", detail: message)
+                }
+            }
+        }
     }
 }
 #endif

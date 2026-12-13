@@ -6,12 +6,12 @@
 // ==========================================
 // Project Identity
 // ==========================================
-PRODUCT_NAME = EchoMusic
+PRODUCT_NAME = Cyanic
 PRODUCT_BUNDLE_IDENTIFIER = com.motrolrea.echomusic.ios
 // PRODUCT_DISPLAY_NAME is not a real build setting; the Home Screen
 // name comes from CFBundleDisplayName.
-INFOPLIST_KEY_CFBundleDisplayName = Echo Music
-INFOPLIST_KEY_CFBundleName = Echo Music
+INFOPLIST_KEY_CFBundleDisplayName = Cyanic
+INFOPLIST_KEY_CFBundleName = Cyanic
 INFOPLIST_KEY_CFBundleDevelopmentRegion = zh-Hans
 // Keep local/Xcode builds on the current public release. CI overrides this
 // with the version from the v* tag and verifies the final app bundle.

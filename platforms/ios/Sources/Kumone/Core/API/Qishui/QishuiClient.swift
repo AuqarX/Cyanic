@@ -44,35 +44,6 @@ final class QishuiClient {
         return try checked(responseBody)
     }
 
-    /// 诊断用：返回原始 JSON 与 HTTP 状态码，不按业务码抛错。
-    /// 福利/任务接口的字段结构还在摸索，需要看到服务端的原始返回。
-    func probeGet(path: String, extras: [String: String] = [:],
-                  cookie: String? = nil,
-                  extraHeaders: [String: String] = [:]) async throws -> ([String: Any], Int) {
-        guard let url = QishuiProtocol.url(path: path, extras: extras) else {
-            throw QishuiError(.invalidResponse, "汽水接口地址无效")
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        applyCommonHeaders(&request, cookie: cookie)
-        apply(extraHeaders, to: &request)
-        return try await sendProbe(request)
-    }
-
-    func probePost(path: String, extras: [String: String] = [:],
-                   body: [String: Any] = [:], cookie: String? = nil,
-                   extraHeaders: [String: String] = [:]) async throws -> ([String: Any], Int) {
-        guard let url = QishuiProtocol.url(path: path, extras: extras) else {
-            throw QishuiError(.invalidResponse, "汽水接口地址无效")
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        applyCommonHeaders(&request, cookie: cookie)
-        apply(extraHeaders, to: &request)
-        request.httpBody = try jsonData(body)
-        return try await sendProbe(request)
-    }
-
     func signedGet(path: String, extras: [String: String] = [:],
                    cookie: String? = nil) async throws -> [String: Any] {
         try await signed(method: "GET", path: path, extras: extras, body: nil, cookie: cookie)
@@ -175,26 +146,17 @@ final class QishuiClient {
 
     // MARK: - Signing
 
-    /// 诊断用:走第三方签名(ms_token / a_bogus / X-SS-STUB),同样不按业务码抛错。
-    /// 任务/福利接口在带登录态时会被风控拦下,需要对比签名前后的差别。
-    func probeSigned(method: String, path: String, extras: [String: String] = [:],
-                     body: [String: Any] = [:], cookie: String? = nil,
-                     extraHeaders: [String: String] = [:]) async throws -> ([String: Any], Int) {
-        try await signedRaw(method: method, path: path, extras: extras, body: body,
-                            cookie: cookie, extraHeaders: extraHeaders, raw: true)
-    }
-
     private func signed(method: String, path: String, extras: [String: String],
                         body: [String: Any]?, cookie: String?) async throws -> [String: Any] {
         let (root, _) = try await signedRaw(method: method, path: path, extras: extras,
                                             body: body ?? [:], cookie: cookie,
-                                            extraHeaders: [:], raw: false)
+                                            extraHeaders: [:])
         return try checked(root)
     }
 
     private func signedRaw(method: String, path: String, extras: [String: String],
                            body: [String: Any], cookie: String?,
-                           extraHeaders: [String: String], raw: Bool) async throws -> ([String: Any], Int) {
+                           extraHeaders: [String: String]) async throws -> ([String: Any], Int) {
         guard let unsigned = QishuiProtocol.url(path: path, extras: extras) else {
             throw QishuiError(.invalidResponse, "汽水接口地址无效")
         }
@@ -221,7 +183,6 @@ final class QishuiClient {
             request.setValue(value, forHTTPHeaderField: key)
         }
         if method != "GET" { request.httpBody = payload }
-        if raw { return try await sendProbe(request) }
         let (responseBody, http) = try await send(request)
         guard let root = responseBody as? [String: Any] else {
             throw QishuiError(.invalidResponse, "汽水返回结构无法识别")
@@ -293,26 +254,6 @@ final class QishuiClient {
             throw QishuiError(.unavailable, "汽水拒绝了这个请求", upstreamCode: String(code))
         }
         return root
-    }
-
-    /// 发请求并返回原始 JSON 与 HTTP 状态码，不按业务码或 HTTP 状态抛错。
-    /// 非 2xx 的响应体（风控 400 等）也要写进诊断日志，所以这里不复用 `send`。
-    private func sendProbe(_ request: URLRequest) async throws -> ([String: Any], Int) {
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            throw QishuiError(.network, "无法连接汽水服务，请检查网络")
-        }
-        guard let http = response as? HTTPURLResponse else {
-            throw QishuiError(.network, "汽水返回了异常响应")
-        }
-        if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            return (root, http.statusCode)
-        }
-        let text = String(decoding: data.prefix(1200), as: UTF8.self)
-        return (["raw_body": text], http.statusCode)
     }
 
     private func businessCode(_ root: [String: Any]) -> Int? {

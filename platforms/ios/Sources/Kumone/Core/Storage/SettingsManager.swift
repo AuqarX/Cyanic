@@ -125,6 +125,14 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// The tier as the menus and sliders represent it: `.higher`
+    /// is the legacy 320k alias and shares its stop with `.exhigh`.
+    /// Stored selections are normalized to this form so a checkmark
+    /// or slider position always matches the actual selection.
+    var menuTier: AudioQuality {
+        self == .higher ? .exhigh : self
+    }
+
     /// Selectable tiers low-to-high, deduplicated by LX type
     /// (`.higher` shares the 320k type with `.exhigh` and is not a
     /// separate stop). Used by the quality menu and the settings
@@ -420,18 +428,20 @@ final class SettingsManager: ObservableObject {
     /// to the current network's tier and turns 总是最高 off.
     func applyQualityChoice(_ quality: AudioQuality) {
         alwaysHighestQuality = false
+        let tier = quality.menuTier
         if isCellularConnection {
-            cellularAudioQuality = quality
+            cellularAudioQuality = tier
         } else {
-            wifiAudioQuality = quality
+            wifiAudioQuality = tier
         }
-        QualitySupport.rememberChoice(quality)
+        QualitySupport.rememberChoice(tier)
     }
 
     /// Restores a legacy preferred tier only when the per-network
     /// tiers were never stored (first migration); afterwards the
     /// two tiers are the source of truth and must not be clobbered.
     func restoreLegacyPreferredQuality(_ quality: AudioQuality) {
+        let quality = quality.menuTier
         let defaults = UserDefaults.standard
         if defaults.object(forKey: Keys.wifiQuality) == nil {
             wifiAudioQuality = quality
@@ -562,13 +572,13 @@ final class SettingsManager: ObservableObject {
         // `self.audioQuality` while initializing the per-network tiers
         // uses self before every stored property is initialized.
         let legacyQuality = defaults.string(forKey: Keys.quality)
-            .flatMap(AudioQuality.init(rawValue:)) ?? .exhigh
+            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? .exhigh
         audioQuality = legacyQuality
         // Per-network tiers migrate from the legacy single tier.
         wifiAudioQuality = defaults.string(forKey: Keys.wifiQuality)
-            .flatMap(AudioQuality.init(rawValue:)) ?? legacyQuality
+            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? legacyQuality
         cellularAudioQuality = defaults.string(forKey: Keys.cellularQuality)
-            .flatMap(AudioQuality.init(rawValue:)) ?? legacyQuality
+            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? legacyQuality
         alwaysHighestQuality = defaults.object(forKey: Keys.alwaysHighestQuality) as? Bool ?? false
         playbackSourceMode = defaults.string(forKey: Keys.playbackSourceMode)
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
@@ -619,11 +629,11 @@ final class SettingsManager: ObservableObject {
     func reloadFromDefaults() {
         let defaults = UserDefaults.standard
         audioQuality = defaults.string(forKey: Keys.quality)
-            .flatMap(AudioQuality.init(rawValue:)) ?? .exhigh
+            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? .exhigh
         wifiAudioQuality = defaults.string(forKey: Keys.wifiQuality)
-            .flatMap(AudioQuality.init(rawValue:)) ?? audioQuality
+            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? audioQuality
         cellularAudioQuality = defaults.string(forKey: Keys.cellularQuality)
-            .flatMap(AudioQuality.init(rawValue:)) ?? audioQuality
+            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? audioQuality
         alwaysHighestQuality = defaults.object(forKey: Keys.alwaysHighestQuality) as? Bool ?? false
         playbackSourceMode = defaults.string(forKey: Keys.playbackSourceMode)
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic

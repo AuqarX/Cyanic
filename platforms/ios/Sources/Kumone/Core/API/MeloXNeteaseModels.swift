@@ -229,13 +229,6 @@ nonisolated enum MeloXMusicQuality:
     }
 }
 
-struct MeloXPlaybackSource {
-    let url: URL
-    let bitrate: Int?
-    let format: String?
-    let quality: MeloXMusicQuality?
-}
-
 // MARK: - Music models (MeloX MusicModels)
 
 nonisolated struct MeloXArtist: Codable, Hashable, Identifiable {

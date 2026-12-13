@@ -21,6 +21,10 @@ private var accountPageFill: Color {
     #endif
 }
 
+/// Cached: creating a RelativeDateTimeFormatter per render is wasteful;
+/// the formatter is never mutated after creation.
+private let sharedRelativeDateFormatter = RelativeDateTimeFormatter()
+
 /// Optional account page. Login is deliberately isolated from LX source
 /// management: it synchronises account metadata and listening history only.
 struct AccountSyncView: View {
@@ -234,7 +238,7 @@ struct AccountSyncView: View {
                 platformName: "网易云音乐",
                 nickname: account.profile?.nickname,
                 avatarURL: account.profile?.avatarUrl,
-                brand: "BrandNetease",
+                platform: .wy,
                 loggedInDetail: "已登录 · 账号资料已同步",
                 loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
                 isLoggedIn: account.isLoggedIn,
@@ -246,7 +250,7 @@ struct AccountSyncView: View {
                 platformName: "QQ 音乐",
                 nickname: qqMusic.profileName,
                 avatarURL: qqMusic.avatarURL,
-                brand: "BrandQQ",
+                platform: .tx,
                 loggedInDetail: "已登录 · 同步账号资料",
                 loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
                 isLoggedIn: qqMusic.isLoggedIn,
@@ -258,7 +262,7 @@ struct AccountSyncView: View {
                 platformName: "酷狗音乐",
                 nickname: kugou.profileName,
                 avatarURL: kugou.avatarURL,
-                brand: "BrandKugou",
+                platform: .kg,
                 loggedInDetail: "已登录 · 同步账号资料",
                 loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
                 isLoggedIn: kugou.isLoggedIn,
@@ -271,7 +275,7 @@ struct AccountSyncView: View {
                 platformName: "汽水音乐",
                 nickname: qishui.profileName,
                 avatarURL: qishui.avatarURL,
-                brand: "BrandQishui",
+                platform: .sd,
                 loggedInDetail: "已登录 · 同步账号资料",
                 loggedOutDetail: "未登录 · 扫码登录",
                 isLoggedIn: qishui.isLoggedIn,
@@ -348,7 +352,7 @@ struct AccountSyncView: View {
         platformName: String,
         nickname: String?,
         avatarURL: String?,
-        brand: String,
+        platform: LXCatalogPlatform,
         loggedInDetail: String,
         loggedOutDetail: String,
         isLoggedIn: Bool,
@@ -360,10 +364,10 @@ struct AccountSyncView: View {
             Group {
                 if isLoggedIn, let avatarURL {
                     CachedAsyncImage(url: avatarURL.resizedImageURL(96)) {
-                        BrandIconView(name: brand)
+                        PlatformMarkPlaceholder(platform: platform, size: 34)
                     }
                 } else {
-                    BrandIconView(name: brand)
+                    PlatformMarkPlaceholder(platform: platform, size: 34)
                 }
             }
             .frame(width: 34, height: 34)
@@ -472,12 +476,12 @@ struct AccountSyncView: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("播放歌曲达到有效时长后，Echo Music 会提交实际收听时长。这里显示本机已提交的累计量，网易云听歌足迹的入账结果以官方统计为准。没有可用账号音频时，LX 音源负责提供回退音频地址。")
+            Text("播放歌曲达到有效时长后，Cyanic 会提交实际收听时长。这里显示本机已提交的累计量，网易云听歌足迹的入账结果以官方统计为准。没有可用账号音频时，LX 音源负责提供回退音频地址。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
             if let date = syncStore.lastSyncedAt {
-                Text("最近上报 " + RelativeDateTimeFormatter().localizedString(for: date, relativeTo: .now))
+                Text("最近上报 " + sharedRelativeDateFormatter.localizedString(for: date, relativeTo: .now))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             } else {
@@ -536,7 +540,7 @@ struct AccountSyncView: View {
 
     private var lastPlaylistSyncText: String {
         guard let date = account.lastPlaylistSyncAt else { return "尚未同步云端歌单" }
-        return "上次同步 \(RelativeDateTimeFormatter().localizedString(for: date, relativeTo: .now))"
+        return "上次同步 \(sharedRelativeDateFormatter.localizedString(for: date, relativeTo: .now))"
     }
 
     private func syncMetric(title: String, value: String) -> some View {
@@ -935,6 +939,26 @@ private struct AccountCloudPlatformSection: View {
 
     // MARK: - Data
 
+    private var platform: LXCatalogPlatform {
+        switch kind {
+        case .qq: return .tx
+        case .kugou: return .kg
+        case .qishui: return .sd
+        }
+    }
+
+    private var accountFingerprint: String {
+        switch kind {
+        case .qq: return PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
+        case .kugou: return PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie)
+        case .qishui: return PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId)
+        }
+    }
+
+    /// Same stale-while-revalidate path as the 「我的」 sections:
+    /// cached lists paint instantly, the official list loads through
+    /// the shared coalescing cache, and a failed revalidation keeps
+    /// the cached card on screen.
     @MainActor
     private func load() async {
         guard isLoggedIn else {
@@ -943,73 +967,123 @@ private struct AccountCloudPlatformSection: View {
             isLoading = false
             return
         }
-        isLoading = true
+        let started = Date()
+        let cache = PlatformPlaylistListCache.shared
+        let account = accountFingerprint
+        if let entry = cache.entry(platform: platform, account: account) {
+            items = entry.summaries.map(cloudItem(from:))
+            isLoading = false
+            loadFailed = false
+            PlaylistLoadTiming.log(
+                category: "账号与平台", message: "\(kind.title)云端歌单缓存命中",
+                detail: "歌单数：\(entry.summaries.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · \(cache.isFresh(entry) ? "新鲜，跳过网络" : "已过期，后台刷新")")
+            if cache.isFresh(entry) {
+                await refreshMirroredIfNeeded()
+                return
+            }
+        } else {
+            isLoading = true
+        }
         defer { isLoading = false }
         // Failures are recorded, not swallowed into an empty list:
         // the section stays visible with a retry row instead of
         // vanishing as if the platform were logged out.
         do {
-            switch kind {
-            case .qq:
-                guard let cookie = qqMusic.cookie else {
-                    throw SectionLoadError.missingCredential
-                }
-                let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
-                items = Self.unique(lists, by: \.id).map { list in
-                    CloudPlaylistItem(id: list.id, name: list.name,
-                                      coverURL: list.coverURL, count: list.count) {
-                        try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
-                    }
-                }
-            case .kugou:
-                guard let cookie = await kugou.cookieWithDevice() else {
-                    throw SectionLoadError.missingCredential
-                }
-                let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
-                items = Self.unique(lists, by: \.id).map { list in
-                    CloudPlaylistItem(id: list.id, name: list.name,
-                                      coverURL: list.coverURL, count: list.count) {
-                        let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                            id: list.id, cookie: cookie)
-                        return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                    }
-                }
-            case .qishui:
-                guard let credential = qishui.credential else {
-                    throw SectionLoadError.missingCredential
-                }
-                let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
-                items = Self.unique(lists, by: \.id).map { list in
-                    CloudPlaylistItem(id: list.id, name: list.name,
-                                      coverURL: list.coverURL, count: list.trackCount) {
-                        let credential = await MainActor.run { QishuiSessionStore.shared.credential }
-                        return try await QishuiCatalogService.playlistDetail(
-                            id: list.id, ownerId: list.ownerId, limit: 1000,
-                            credential: credential
-                        ).tracks
-                    }
-                }
+            let networkStarted = Date()
+            let summaries = try await cache.load(platform: platform, account: account) {
+                try await fetchSummaries()
             }
+            guard !Task.isCancelled else { return }
+            items = summaries.map(cloudItem(from:))
             loadFailed = false
             DiagnosticLogStore.shared.append(
                 level: .info, category: "账号与平台",
                 message: "\(kind.title)云端歌单已加载",
-                detail: "歌单数：\(items.count)")
-            // Keep playlists the user already added up to date every
-            // time the page opens (Qishui mirrors PlatformAccountPlaylists,
-            // which does not auto-refresh its local copies).
-            if kind != .qishui {
-                await CloudPlaylistSync.refreshMirrored(
-                    source: kind.source, sourceName: kind.sourceName, items: items)
-            }
+                detail: "歌单数：\(items.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+            await refreshMirroredIfNeeded()
         } catch {
             if Task.isCancelled { return }
-            items = []
-            loadFailed = true
+            if items.isEmpty {
+                loadFailed = true
+            } else {
+                loadFailed = false
+            }
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "账号与平台",
                 message: "\(kind.title)云端歌单读取失败",
                 detail: error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    private func refreshMirroredIfNeeded() async {
+        // Keep playlists the user already added up to date every
+        // time the page opens (Qishui mirrors PlatformAccountPlaylists,
+        // which does not auto-refresh its local copies).
+        if kind != .qishui {
+            await CloudPlaylistSync.refreshMirrored(
+                source: kind.source, sourceName: kind.sourceName, items: items)
+        }
+    }
+
+    @MainActor
+    private func fetchSummaries() async throws -> [CachedPlaylistSummary] {
+        switch kind {
+        case .qq:
+            guard let cookie = qqMusic.cookie else {
+                throw SectionLoadError.missingCredential
+            }
+            let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
+            return Self.unique(lists, by: \.id).map {
+                CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                      coverURL: $0.coverURL, trackCount: $0.count)
+            }
+        case .kugou:
+            guard let cookie = await kugou.cookieWithDevice() else {
+                throw SectionLoadError.missingCredential
+            }
+            let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
+            return Self.unique(lists, by: \.id).map {
+                CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                      coverURL: $0.coverURL, trackCount: $0.count)
+            }
+        case .qishui:
+            guard let credential = qishui.credential else {
+                throw SectionLoadError.missingCredential
+            }
+            let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
+            return Self.unique(lists, by: \.id).map {
+                CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                      coverURL: $0.coverURL, trackCount: $0.trackCount,
+                                      ownerId: $0.ownerId, isLiked: $0.isLiked)
+            }
+        }
+    }
+
+    private func cloudItem(from summary: CachedPlaylistSummary) -> CloudPlaylistItem {
+        switch kind {
+        case .qq:
+            return CloudPlaylistItem(id: summary.id, name: summary.name,
+                                     coverURL: summary.coverURL, count: summary.trackCount) {
+                try await LXCatalogService.playlistDetail(source: .tx, id: summary.id).tracks
+            }
+        case .kugou:
+            return CloudPlaylistItem(id: summary.id, name: summary.name,
+                                     coverURL: summary.coverURL, count: summary.trackCount) {
+                let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
+                let rows = try await KugouAPI.shared.cloudPlaylistSongs(
+                    id: summary.id, cookie: cookie)
+                return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
+            }
+        case .qishui:
+            return CloudPlaylistItem(id: summary.id, name: summary.name,
+                                     coverURL: summary.coverURL, count: summary.trackCount) {
+                let credential = await MainActor.run { QishuiSessionStore.shared.credential }
+                return try await QishuiCatalogService.playlistDetail(
+                    id: summary.id, ownerId: summary.ownerId, limit: 1000,
+                    credential: credential
+                ).tracks
+            }
         }
     }
 

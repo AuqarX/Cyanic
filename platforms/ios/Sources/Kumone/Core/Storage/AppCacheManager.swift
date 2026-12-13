@@ -66,6 +66,9 @@ actor AppCacheManager {
         await MainActor.run {
             HomeRecommendationCache.shared.clear()
             LXPlaylistDetailCache.shared.clear()
+            PlatformPlaylistListCache.shared.clear()
+            NeteasePlaylistDetailCache.shared.clear()
+            AccountPlaylistTracksCache.shared.clear()
         }
 
         let result = await clearFiles(cacheFiles(), progress: progress)
@@ -81,6 +84,9 @@ actor AppCacheManager {
             await MainActor.run {
                 HomeRecommendationCache.shared.clear()
                 LXPlaylistDetailCache.shared.clear()
+                PlatformPlaylistListCache.shared.clear()
+                NeteasePlaylistDetailCache.shared.clear()
+                AccountPlaylistTracksCache.shared.clear()
             }
         }
 

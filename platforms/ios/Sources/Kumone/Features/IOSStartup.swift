@@ -140,7 +140,7 @@ public struct IOSStartupSplashView: View {
         }
         .allowsHitTesting(true)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Echo Music 正在启动")
+        .accessibilityLabel("Cyanic 正在启动")
         .onAppear {
             appeared = true
             if reduceMotion { return }
@@ -219,7 +219,7 @@ public struct IOSStartupSplashView: View {
                 .frame(height: 300)
 
             VStack(spacing: 12) {
-                Text("Echo Music")
+                Text("Cyanic")
                     .font(.system(size: 29, weight: .semibold, design: .rounded))
                     .tracking(2.2)
                     .foregroundStyle(

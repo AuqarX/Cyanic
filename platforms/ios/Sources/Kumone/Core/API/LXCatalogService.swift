@@ -755,33 +755,114 @@ enum LXCatalogService {
         }
     }
 
-    /// Loads the same kind of source-owned feed that LX Mobile exposes on its
-    /// song-list page.  The old iOS implementation searched the first hot
-    /// word, which is not a recommendation feed and can return placeholder
-    /// words from a user API.  Keeping the song list and its tracks together
-    /// also guarantees that a home recommendation never loses its platform.
-    /// ariety is set by a manual refresh: the feed is deterministic, so a refresh
-    /// samples different playlists and shuffles the songs to show something new.
-    static func recommendedContent(platform: LXCatalogPlatform, limit: Int = 30, variety: Bool = false)
+    /// 推荐页/发现页分区日志：来源接口 + 返回条数，分类沿用各
+    /// 平台既有诊断分类（网易云推荐 / QQ 音乐 / Kugou / 汽水）。
+    static func logSection(_ platform: LXCatalogPlatform, page: String, section: String,
+                           endpoint: String, count: Int) {
+        let category: String
+        switch platform {
+        case .wy: category = "网易云推荐"
+        case .tx: category = "QQ 音乐"
+        case .kg: category = "Kugou"
+        case .sd: category = "汽水"
+        case .aggregate: category = "推荐"
+        }
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(
+                level: count > 0 ? .info : .warning, category: category,
+                message: "\(page)·\(section)",
+                detail: "interface=\(endpoint) count=\(count)")
+        }
+    }
+
+    /// 官方列表的窗口轮换：从 `start` 起取 `take` 个、尾部回绕。
+    /// 刷新时按代次推进 start，连续刷新拿到不重叠的批次；
+    /// 列表本身仍是官方接口的实时返回，不是本地固定循环。
+    static func rotatedWindow<T>(_ items: [T], start: Int, take: Int) -> [T] {
+        guard !items.isEmpty, take > 0 else { return [] }
+        let count = items.count
+        let wanted = min(take, count)
+        let from = ((start % count) + count) % count
+        if from + wanted <= count { return Array(items[from..<(from + wanted)]) }
+        return Array(items[from..<count] + items[0..<(wanted - (count - from))])
+    }
+
+    /// 各平台推荐内容：歌单走官方广场/推荐接口，歌曲优先走官方
+    /// 推荐歌曲接口（QQ 每日30首、酷狗每日推荐、汽水 song-tab
+    /// 推荐流、网易云热歌榜在页面层另拉），官方歌曲接口无结果
+    /// 时才退回「官方推荐歌单的歌曲轮流拼装」。
+    ///
+    /// `generation` 是下拉刷新代次（0=首屏）：刷新时用它推进
+    /// 官方分页（广场页码/窗口/场景），连续刷新尽量不重复；
+    /// 不再靠本地 shuffled 碰运气。
+    static func recommendedContent(platform: LXCatalogPlatform, limit: Int = 30, variety: Bool = false,
+                                   generation: Int = 0)
         async -> (playlists: [LXPlaylistSummary], tracks: [Track]) {
         guard platform != .aggregate else { return ([], []) }
+        let rotation = variety ? max(generation, 1) : generation
 
         // 汽水：场景只做「场景电台」卡片，推荐歌曲用官方 song-tab 推荐流。
         // 以前用前三个场景歌单的歌曲拼推荐，结果整页都是一首歌单里的歌（比如总是「洗澡」）。
         if platform == .sd {
-            // 场景卡和推荐歌曲互不依赖：并行请求，页面能早一步出内容。
-            async let scenesTask = qishuiFeedPlaylists(limit: limit)
-            async let tracksTask = QishuiCatalogService.feed(
-                preference: variety ? "fresh" : nil,
-                limit: limit
-            )
+            async let scenesTask = qishuiFeedPlaylists(limit: limit, bypassCache: variety)
             let scenes = (try? await scenesTask) ?? []
-            let tracks = (try? await tracksTask) ?? []
+            // 刷新时按代次轮换官方场景（数字场景 id）+ 会话计数
+            // 递增，让服务端出下一批；首屏走默认推荐流。
+            var tracks: [Track] = []
+            if rotation > 0 {
+                let modes = (try? await QishuiCatalogService.feedModes(bypassCache: true)) ?? []
+                let sceneModes = modes.filter { Int($0.id) != nil }
+                if !sceneModes.isEmpty {
+                    let pick = sceneModes[rotation % sceneModes.count]
+                    tracks = (try? await QishuiCatalogService.feed(
+                        scene: pick.id, limit: limit, sessionCount: rotation + 1)) ?? []
+                }
+            }
+            if tracks.isEmpty {
+                tracks = (try? await QishuiCatalogService.feed(
+                    preference: variety ? "fresh" : nil, limit: limit,
+                    sessionCount: rotation + 1)) ?? []
+            }
+            logSection(platform, page: "推荐", section: "场景歌单",
+                       endpoint: "/luna/pc/feed/mode", count: scenes.count)
+            logSection(platform, page: "推荐", section: "推荐歌曲",
+                       endpoint: "/luna/pc/feed/song-tab", count: tracks.count)
             return (playlists: scenes, tracks: tracks)
         }
 
-        let playlists = (try? await recommendedSonglists(platform: platform, limit: limit)) ?? []
-        let candidates = variety ? Array(playlists.shuffled().prefix(3)) : Array(playlists.prefix(3))
+        let page = 1 + (rotation % 5)
+        let playlists = (try? await recommendedSonglists(platform: platform, limit: limit, page: page)) ?? []
+
+        // 官方推荐歌曲优先：QQ 每日30首（需登录）、酷狗每日推荐。
+        var officialTracks: [Track] = []
+        var officialEndpoint = ""
+        switch platform {
+        case .tx:
+            officialEndpoint = "music.srfDissInfo.aiDissInfo/uniform_get_Dissinfo(dirid=202)"
+            if let cookie = await MainActor.run(body: { QQMusicSessionStore.shared.cookie }), !cookie.isEmpty {
+                officialTracks = await QQMusicAPI.shared.dailyRecommendTracks(cookie: cookie)
+            }
+        case .kg:
+            officialEndpoint = "/everyday/v1/get_song_recommend"
+            let cookie = await MainActor.run { KugouSessionStore.shared.cookie }
+            officialTracks = await KugouAPI.shared.everydayRecommendTracks(cookie: cookie)
+        default:
+            break
+        }
+        if !officialTracks.isEmpty {
+            // 每日推荐本身按天更新、批内稳定：刷新时窗口轮换
+            // 展示顺序，内容仍是官方当日推荐。
+            let windowed = rotatedWindow(officialTracks, start: rotation * 10, take: limit)
+            logSection(platform, page: "推荐", section: "推荐歌曲",
+                       endpoint: officialEndpoint, count: windowed.count)
+            logSection(platform, page: "推荐", section: "推荐歌单",
+                       endpoint: songlistEndpoint(platform), count: playlists.count)
+            return (playlists: playlists, tracks: windowed)
+        }
+
+        // 兜底派生：官方推荐歌单的歌曲轮流拼装（候选歌单按
+        // 代次轮换窗口、歌曲按歌单轮流取，避免第一张歌单刷满）。
+        let candidates = rotatedWindow(playlists, start: rotation * 3, take: 3)
         let groups = await withTaskGroup(of: [Track].self, returning: [[Track]].self) { group in
             for playlist in candidates {
                 group.addTask {
@@ -792,17 +873,38 @@ enum LXCatalogService {
             for await tracks in group { output.append(tracks) }
             return output
         }
-
         var seen = Set<String>()
-        var tracks = groups.flatMap { $0 }.filter {
-            seen.insert("\($0.name.lowercased())|\($0.artistNames.lowercased())").inserted
+        var tracks: [Track] = []
+        var round = 0
+        while tracks.count < limit {
+            var advanced = false
+            for groupTracks in groups where round < groupTracks.count {
+                advanced = true
+                let track = groupTracks[round]
+                if seen.insert("\(track.name.lowercased())|\(track.artistNames.lowercased())").inserted {
+                    tracks.append(track)
+                }
+                if tracks.count >= limit { break }
+            }
+            if !advanced { break }
+            round += 1
         }
+        logSection(platform, page: "推荐", section: "推荐歌曲",
+                   endpoint: "派生自官方推荐歌单歌曲(\(songlistEndpoint(platform)))", count: tracks.count)
+        logSection(platform, page: "推荐", section: "推荐歌单",
+                   endpoint: songlistEndpoint(platform), count: playlists.count)
+        return (playlists: playlists, tracks: tracks)
+    }
 
-        if variety { tracks.shuffle() }
-        // If a platform exposes only the playlist feed temporarily, keep the
-        // page honest rather than filling it with a fixed hot-search query.
-        // The next pull-to-refresh will request the live source feed again.
-        return (variety ? playlists.shuffled() : playlists, Array(tracks.prefix(limit)))
+    /// 各平台推荐歌单的官方端点名（日志用）。
+    private static func songlistEndpoint(_ platform: LXCatalogPlatform) -> String {
+        switch platform {
+        case .wy: return "/api/personalized/playlist"
+        case .tx: return "playlist.PlayListPlazaServer/get_playlist_by_tag"
+        case .kg: return "yueku/v9/special/getSpecial"
+        case .sd: return "/luna/pc/feed/mode"
+        case .aggregate: return "-"
+        }
     }
 
     static func recommendedTracks(platform: LXCatalogPlatform, limit: Int = 30) async throws -> [Track] {
@@ -942,23 +1044,32 @@ enum LXCatalogService {
     /// Returns source-native recommended song lists.  This mirrors the
     /// `songList.getList()` calls in LX Mobile instead of turning a hot-search
     /// keyword into fake recommendations.
-    static func recommendedSonglists(platform: LXCatalogPlatform, limit: Int = 30)
+    /// 官方推荐歌单。`page` 是刷新轮换页码：QQ 走广场 sin 分页、
+    /// 酷狗走 getSpecial 的 p 分页、网易云取 100 张大池子按页
+    /// 窗口轮换；汽水场景列表本身稳定，页码不适用。
+    static func recommendedSonglists(platform: LXCatalogPlatform, limit: Int = 30, page: Int = 1)
         async throws -> [LXPlaylistSummary] {
         guard platform != .aggregate else { throw LXCatalogError.unsupported }
+        let safePage = max(1, page)
 
         switch platform {
         case .kg:
-            return (try? await recommendedKugouSonglists(limit: limit)) ?? []
+            return (try? await kugouSonglists(sortID: "6", page: safePage, limit: limit)) ?? []
         case .tx:
-            return (try? await recommendedQQSonglists(limit: limit)) ?? []
+            return (try? await recommendedQQSonglists(limit: limit, page: safePage)) ?? []
         case .wy:
-            let items = try await NeteaseAPI.personalizedPlaylists(limit: limit)
-            return items.map {
+            let poolLimit = safePage > 1 ? 100 : limit
+            let items = try await NeteaseAPI.personalizedPlaylists(
+                limit: poolLimit, bypassCache: safePage > 1)
+            let mapped = items.map {
                 LXPlaylistSummary(id: String($0.id), name: $0.name, coverURL: $0.coverURL,
                                   playCount: $0.playCount, trackCount: $0.trackCount,
                                   description: $0.copywriter, author: $0.creator?.nickname,
                                   source: .wy)
             }
+            return safePage > 1
+                ? rotatedWindow(mapped, start: (safePage - 1) * 12, take: limit)
+                : mapped
         case .sd:
             return (try? await qishuiFeedPlaylists(limit: limit)) ?? []
         case .aggregate:
@@ -997,8 +1108,8 @@ enum LXCatalogService {
     }
 
     /// 汽水没有公开的歌单广场，推荐页用场景电台，点进去就是这个场景的歌曲。
-    private static func qishuiFeedPlaylists(limit: Int) async throws -> [LXPlaylistSummary] {
-        let modes = try await QishuiCatalogService.feedModes()
+    private static func qishuiFeedPlaylists(limit: Int, bypassCache: Bool = false) async throws -> [LXPlaylistSummary] {
+        let modes = try await QishuiCatalogService.feedModes(bypassCache: bypassCache)
         return modes.prefix(max(1, limit)).map {
             LXPlaylistSummary(id: "feed:\($0.id)", name: $0.name, coverURL: $0.coverURL,
                               playCount: 0, trackCount: 0, description: $0.group,
@@ -1006,13 +1117,9 @@ enum LXCatalogService {
         }
     }
 
-    private static func recommendedKugouSonglists(limit: Int) async throws -> [LXPlaylistSummary] {
-        // The old recommendation endpoint now returns error 200101 for many
-        // clients. LX Mobile's hot catalogue is stable and is the correct
-        // source-native replacement for the KuGou home recommendation section.
-        return try await kugouSonglists(sortID: "6", page: 1, limit: limit)
-    }
-
+    // 酷狗旧推荐端点对许多客户端回 error 200101，歌单广场
+    // getSpecial（t=6 最热）是 LX 同款稳定官方来源，推荐歌单
+    // 与最新歌单（t=7）都走它，靠 p 分页轮换刷新内容。
     private static func kugouSonglists(sortID: String, page: Int,
                                        limit: Int) async throws -> [LXPlaylistSummary] {
         var components = URLComponents(string: "http://www2.kugou.kugou.com/yueku/v9/special/getSpecial")!
@@ -1037,8 +1144,12 @@ enum LXCatalogService {
         }
     }
 
+    /// QQ 官方歌单广场（get_playlist_by_tag）：`tagID` 是官方
+    /// 分类标签 id（10000000=全部），`order` 5=最热/推荐、2=最新，
+    /// sin/cur_page 分页。发现页曲风分类走这里按标签取歌单，
+    /// 不再用关键词搜索冒充分类。
     private static func recommendedQQSonglists(limit: Int, order: Int = 5,
-                                               page: Int = 1) async throws -> [LXPlaylistSummary] {
+                                               page: Int = 1, tagID: Int = 10000000) async throws -> [LXPlaylistSummary] {
         // Match LX Mobile's GET form. QQ accepts the same JSON envelope via
         // the `data` query item; posting the envelope returns HTTP 200 but an
         // empty playlist object on some regions.
@@ -1046,7 +1157,7 @@ enum LXCatalogService {
             "comm": ["cv": 1602, "ct": 20],
             "playlist": [
                 "method": "get_playlist_by_tag",
-                "param": ["id": 10000000, "sin": limit * max(0, page - 1), "size": limit, "order": order, "cur_page": page],
+                "param": ["id": tagID, "sin": limit * max(0, page - 1), "size": limit, "order": order, "cur_page": page],
                 "module": "playlist.PlayListPlazaServer",
             ],
         ]
@@ -1075,6 +1186,102 @@ enum LXCatalogService {
                                      trackCount: (item["song_ids"] as? [Any])?.count ?? 0,
                                      description: firstText(item["desc"], item["description"]), author: creator, source: .tx)
         }
+    }
+
+    /// QQ 官方歌单分类标签（名称 → 标签 id）。标签树整进程只拉
+    /// 一次并缓存：先走 musicu `get_playlist_tags`，失败再走
+    /// 网页版旧标签配置 fcg_get_diss_tag_conf，两路都失败返回
+    /// 空表，分类歌单退回官方关键词搜索。
+    private actor QQPlaylistTagCache {
+        var tags: [String: Int]?
+        func cached() -> [String: Int]? { tags }
+        func store(_ value: [String: Int]) { tags = value }
+    }
+
+    private static let qqTagCache = QQPlaylistTagCache()
+
+    private static func qqPlaylistTags() async -> [String: Int] {
+        if let cached = await qqTagCache.cached(), !cached.isEmpty { return cached }
+        var tags: [String: Int] = [:]
+        // musicu 标签树：data.v_group[].v_item[] {id, name}。
+        let request: [String: Any] = [
+            "comm": ["cv": 1602, "ct": 20],
+            "tags": [
+                "method": "get_playlist_tags",
+                "param": ["uin": 0],
+                "module": "playlist.PlayListPlazaServer",
+            ],
+        ]
+        if let encoded = try? JSONSerialization.data(withJSONObject: request) {
+            var components = URLComponents(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!
+            components.queryItems = [
+                URLQueryItem(name: "format", value: "json"),
+                URLQueryItem(name: "inCharset", value: "utf-8"),
+                URLQueryItem(name: "outCharset", value: "utf-8"),
+                URLQueryItem(name: "platform", value: "wk_v15.json"),
+                URLQueryItem(name: "data", value: String(data: encoded, encoding: .utf8)),
+            ]
+            if let root = try? await fetchObject(components.url!) as? [String: Any] {
+                collectQQTags(from: root, into: &tags)
+            }
+        }
+        // 网页版旧标签配置：data.categories[].items[] {categoryId, categoryName}。
+        if tags.isEmpty,
+           let url = URL(string: "https://c.y.qq.com/splcloud/fcgi-bin/fcg_get_diss_tag_conf.fcg?format=json&inCharset=utf8&outCharset=utf-8"),
+           let root = try? await fetchObject(url, headers: ["Referer": "https://y.qq.com/"]) as? [String: Any] {
+            collectQQTags(from: root, into: &tags)
+        }
+        if !tags.isEmpty { await qqTagCache.store(tags) }
+        logSection(.tx, page: "发现", section: "歌单分类标签",
+                   endpoint: "playlist.PlayListPlazaServer/get_playlist_tags", count: tags.count)
+        return tags
+    }
+
+    /// 递归收集标签 id/名称对（兼容 v_item 与 items 两种树形）。
+    private static func collectQQTags(from value: Any, into tags: inout [String: Int]) {
+        if let dict = value as? [String: Any] {
+            let name = firstText(dict["name"], dict["categoryName"], dict["tag_name"])
+            let id = firstInt(dict["id"], dict["categoryId"], dict["tag_id"])
+            if let name, !name.isEmpty, let id, id > 0, tags[name] == nil {
+                tags[name] = id
+            }
+            for child in dict.values { collectQQTags(from: child, into: &tags) }
+        } else if let array = value as? [Any] {
+            for child in array { collectQQTags(from: child, into: &tags) }
+        }
+    }
+
+    /// 按官方分类标签取歌单（发现页曲风分类）。QQ 走歌单广场
+    /// 标签分页；标签缺失或广场无结果时退回官方关键词搜索，
+    /// 保证分类页永远有真实目录数据。其他平台无等价公开标签
+    /// 广场（酷狗 getSpecial 的 c 分类 id 需另行维护标签树），
+    /// 直接走官方歌单搜索。
+    static func tagSonglists(platform: LXCatalogPlatform, category: String,
+                             page: Int = 1, limit: Int = 30) async throws -> [LXPlaylistSummary] {
+        guard platform == .tx else {
+            return try await searchSonglists(category, platform: platform, page: page, limit: limit)
+        }
+        if category == "全部" || category == "热门" {
+            let plaza = try await recommendedQQSonglists(limit: limit, order: 5, page: page, tagID: 10000000)
+            if !plaza.isEmpty { return plaza }
+            return try await searchSonglists(category, platform: platform, page: page, limit: limit)
+        }
+        let tags = await qqPlaylistTags()
+        let tagID = tags[category] ?? tags.first { $0.key.contains(category) || category.contains($0.key) }?.value
+        if let tagID {
+            let plaza = (try? await recommendedQQSonglists(limit: limit, order: 5, page: page, tagID: tagID)) ?? []
+            if !plaza.isEmpty {
+                logSection(.tx, page: "发现", section: "分类歌单·\(category)",
+                           endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(id=\(tagID))",
+                           count: plaza.count)
+                return plaza
+            }
+        }
+        let searched = try await searchSonglists(category, platform: platform, page: page, limit: limit)
+        logSection(.tx, page: "发现", section: "分类歌单·\(category)",
+                   endpoint: "music.search.SearchCgiService/DoSearchForQQMusicDesktop(search_type=3)",
+                   count: searched.count)
+        return searched
     }
 
     /// LX Search has two catalogue types: music and songlists. Songlists are
@@ -1747,10 +1954,30 @@ enum LXCatalogService {
 extension LXCatalogService {
     /// Each platform's own chart list (QQ 巅峰榜, 酷狗排行榜, 网易云榜单). Ids are prefixed with `top:` so
     /// `playlistDetail` can tell them from ordinary playlists.
-    static func officialToplists(platform: LXCatalogPlatform) async -> [LXPlaylistSummary] {
+    /// 官方榜单列表。`fresh`（下拉刷新）时绕过各平台榜单列表
+    /// 缓存真发请求；榜单歌曲在详情/预览时实时拉取。榜单列表
+    /// 本身更新慢，刷新后列表不变属官方行为。
+    static func officialToplists(platform: LXCatalogPlatform, fresh: Bool = false) async -> [LXPlaylistSummary] {
+        let result = await fetchOfficialToplists(platform: platform, fresh: fresh)
+        logSection(platform, page: "推荐/发现", section: "官方排行榜",
+                   endpoint: toplistEndpoint(platform), count: result.count)
+        return result
+    }
+
+    private static func toplistEndpoint(_ platform: LXCatalogPlatform) -> String {
+        switch platform {
+        case .wy: return "/api/toplist"
+        case .tx: return "musicToplist.ToplistInfoServer/GetAll"
+        case .kg: return "mobilecdnbj.kugou.com/api/v3/rank/list"
+        case .sd: return "/luna/pc/discover"
+        case .aggregate: return "-"
+        }
+    }
+
+    private static func fetchOfficialToplists(platform: LXCatalogPlatform, fresh: Bool) async -> [LXPlaylistSummary] {
         switch platform {
         case .wy:
-            let lists = (try? await NeteaseAPI.toplists()) ?? []
+            let lists = (try? await NeteaseAPI.toplists(bypassCache: fresh)) ?? []
             return lists.map {
                 LXPlaylistSummary(id: String($0.id), name: $0.name, coverURL: $0.coverImgUrl, playCount: $0.playCount,
                                   trackCount: 0, description: $0.updateFrequency, author: nil, source: .wy)
@@ -1783,7 +2010,7 @@ extension LXCatalogService {
                                          description: text(item["update_frequency"]), author: nil, source: .kg)
             }
         case .sd:
-            let charts = await QishuiCatalogService.charts()
+            let charts = await QishuiCatalogService.charts(bypassCache: fresh)
             return charts.map {
                 LXPlaylistSummary(id: "top:\($0.id)", name: $0.name, coverURL: $0.coverURL,
                                   playCount: 0, trackCount: 0, description: nil,
@@ -1913,14 +2140,25 @@ extension LXCatalogService {
         }
     }
 
-    /// 新碟上架。QQ 走 musicu `NewAlbumServer.get_new_album_info`；其余平台
-    /// 没有同等官方新碟接口，返回空（推荐页改用新歌速递分区）。
-    static func newAlbums(platform: LXCatalogPlatform, limit: Int = 12) async -> [LXAlbumSummary] {
+    /// 新碟上架。QQ 走 musicu `NewAlbumServer.get_new_album_info`，
+    /// 刷新时用 sin 偏移轮换批次（偏移批为空时退回第一批）；
+    /// 其余平台没有同等官方新碟接口，返回空（推荐页改用新歌
+    /// 速递分区，酷狗/汽水的新歌榜是其官方新歌来源）。
+    static func newAlbums(platform: LXCatalogPlatform, limit: Int = 12, generation: Int = 0) async -> [LXAlbumSummary] {
         guard platform == .tx else { return [] }
+        let sin = (max(0, generation) * max(1, limit)) % 60
+        let albums = await qqNewAlbums(limit: limit, sin: sin)
+        let result = albums.isEmpty && sin > 0 ? await qqNewAlbums(limit: limit, sin: 0) : albums
+        logSection(platform, page: "推荐", section: "新碟上架",
+                   endpoint: "newalbum.NewAlbumServer/get_new_album_info(sin=\(sin))", count: result.count)
+        return result
+    }
+
+    private static func qqNewAlbums(limit: Int, sin: Int) async -> [LXAlbumSummary] {
         let body = try? JSONSerialization.data(withJSONObject: [
             "comm": ["ct": 24, "cv": 0],
             "req": ["module": "newalbum.NewAlbumServer", "method": "get_new_album_info",
-                    "param": ["area": 1, "num": max(1, limit), "sin": 0] as [String: Any]],
+                    "param": ["area": 1, "num": max(1, limit), "sin": sin] as [String: Any]],
         ] as [String: Any])
         guard let root = try? await fetchObject(URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
                                                 method: "POST", body: body,
@@ -1943,40 +2181,28 @@ extension LXCatalogService {
         }
     }
 
-    /// 热门歌手（推荐页「推荐歌手」）。QQ 走 SingerListServer，酷狗走
-    /// KugouAPI 的歌手列表网关；其余平台返回空，由页面从推荐歌曲派生。
-    static func hotArtists(platform: LXCatalogPlatform, limit: Int = 12) async -> [LXArtistSummary] {
+    /// 热门歌手（推荐页「推荐歌手」）。QQ 走 SingerListServer
+    /// （sin 是分页起始下标，刷新时推进 sin 轮换批次，空批退回
+    /// 第一批），酷狗走歌手列表网关（一次返回热门歌手大列表，
+    /// 刷新时窗口轮换）；其余平台返回空，由页面从推荐歌曲派生。
+    static func hotArtists(platform: LXCatalogPlatform, limit: Int = 12, generation: Int = 0) async -> [LXArtistSummary] {
         switch platform {
         case .tx:
-            let body = try? JSONSerialization.data(withJSONObject: [
-                "comm": ["ct": 24, "cv": 0],
-                "req": ["module": "music.musichallSinger.SingerListServer", "method": "GetSingerList",
-                        "param": ["area": -100, "sex": -100, "genre": -100, "index": -100,
-                                  "sin": 0, "cur_page": 1] as [String: Any]],
-            ] as [String: Any])
-            guard let root = try? await fetchObject(URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
-                                                    method: "POST", body: body,
-                                                    headers: ["Content-Type": "application/json",
-                                                              "Referer": "https://y.qq.com/"]) as? [String: Any] else { return [] }
-            let data = ((root["req"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
-            let rows = (data["singerlist"] as? [[String: Any]])
-                ?? (data["singer_list"] as? [[String: Any]])
-                ?? (data["list"] as? [[String: Any]]) ?? []
-            var seen: Set<String> = []
-            return Array(rows.compactMap { row -> LXArtistSummary? in
-                guard let mid = firstText(row["singer_mid"], row["mid"], row["singermid"]),
-                      !mid.isEmpty, seen.insert(mid).inserted,
-                      let name = firstText(row["singer_name"], row["name"], row["singername"]),
-                      !name.isEmpty else { return nil }
-                let avatar = firstText(row["singer_pic"], row["pic"], row["avatar"])
-                    ?? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(mid).jpg"
-                return LXArtistSummary(id: mid, name: name,
-                                       avatarURL: normalizedImageURL(avatar), source: .tx)
-            }.prefix(max(1, limit)))
+            let sin = (max(0, generation) * max(1, limit)) % 72
+            var artists = await qqHotArtists(limit: limit, sin: sin)
+            if artists.isEmpty, sin > 0 { artists = await qqHotArtists(limit: limit, sin: 0) }
+            logSection(platform, page: "推荐", section: "推荐歌手",
+                       endpoint: "music.musichallSinger.SingerListServer/GetSingerList(sin=\(sin))",
+                       count: artists.count)
+            return artists
         case .kg:
             let cookie = await MainActor.run { KugouSessionStore.shared.cookie }
             let singers = (try? await KugouAPI.shared.hotSingers(cookie: cookie)) ?? []
-            return Array(singers.prefix(max(1, limit))).map {
+            let windowed = rotatedWindow(singers, start: max(0, generation) * max(1, limit),
+                                         take: max(1, limit))
+            logSection(platform, page: "推荐", section: "推荐歌手",
+                       endpoint: "gateway.kugou.com/ocean/v6/singer/list", count: windowed.count)
+            return windowed.map {
                 LXArtistSummary(id: $0.id, name: $0.name, avatarURL: $0.avatarURL, source: .kg)
             }
         default:
@@ -1984,21 +2210,57 @@ extension LXCatalogService {
         }
     }
 
-    /// 「根据你喜爱的歌曲为你推荐」的 LX 版：以本地红心歌曲的歌手为种子，
-    /// 用该平台官方搜索拉同歌手歌曲汇总（真实目录数据，不编造）。
-    static func likedSimilarTracks(platform: LXCatalogPlatform, seeds: [Track], limit: Int = 12) async -> [Track] {
+    private static func qqHotArtists(limit: Int, sin: Int) async -> [LXArtistSummary] {
+        let body = try? JSONSerialization.data(withJSONObject: [
+            "comm": ["ct": 24, "cv": 0],
+            "req": ["module": "music.musichallSinger.SingerListServer", "method": "GetSingerList",
+                    "param": ["area": -100, "sex": -100, "genre": -100, "index": -100,
+                              "sin": sin, "cur_page": 1] as [String: Any]],
+        ] as [String: Any])
+        guard let root = try? await fetchObject(URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
+                                                method: "POST", body: body,
+                                                headers: ["Content-Type": "application/json",
+                                                          "Referer": "https://y.qq.com/"]) as? [String: Any] else { return [] }
+        let data = ((root["req"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
+        let rows = (data["singerlist"] as? [[String: Any]])
+            ?? (data["singer_list"] as? [[String: Any]])
+            ?? (data["list"] as? [[String: Any]]) ?? []
+        var seen: Set<String> = []
+        return Array(rows.compactMap { row -> LXArtistSummary? in
+            guard let mid = firstText(row["singer_mid"], row["mid"], row["singermid"]),
+                  !mid.isEmpty, seen.insert(mid).inserted,
+                  let name = firstText(row["singer_name"], row["name"], row["singername"]),
+                  !name.isEmpty else { return nil }
+            let avatar = firstText(row["singer_pic"], row["pic"], row["avatar"])
+                ?? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(mid).jpg"
+            return LXArtistSummary(id: mid, name: name,
+                                   avatarURL: normalizedImageURL(avatar), source: .tx)
+        }.prefix(max(1, limit)))
+    }
+
+    /// 「根据你喜爱的歌曲为你推荐」的 LX 版：QQ/酷狗/汽水没有
+    /// 网易云 simiSong 那种公开相似歌曲接口，以本地红心歌曲的
+    /// 歌手为种子，用该平台官方搜索拉同歌手歌曲汇总（真实目录
+    /// 数据，不编造）。刷新时轮换种子歌手窗口与搜索页码，
+    /// 连续刷新不重复同一批。
+    static func likedSimilarTracks(platform: LXCatalogPlatform, seeds: [Track], limit: Int = 12,
+                                   generation: Int = 0) async -> [Track] {
         var artistNames: [String] = []
         for seed in seeds {
             for artist in seed.artists where !artist.name.isEmpty && !artistNames.contains(artist.name) {
                 artistNames.append(artist.name)
             }
-            if artistNames.count >= 4 { break }
         }
         guard !artistNames.isEmpty else { return [] }
+        let seedWindow = rotatedWindow(artistNames, start: max(0, generation) * 2, take: 4)
+        let searchPage = 1 + (max(0, generation) % 3)
         let seedKeys = Set(seeds.map(\.playbackKey))
         var buckets: [[Track]] = []
-        for name in artistNames.prefix(4) {
-            let results = (try? await search(name, platform: platform, limit: 10)) ?? []
+        for name in seedWindow {
+            var results = (try? await search(name, platform: platform, page: searchPage, limit: 10)) ?? []
+            if results.isEmpty, searchPage > 1 {
+                results = (try? await search(name, platform: platform, page: 1, limit: 10)) ?? []
+            }
             buckets.append(results.filter { !seedKeys.contains($0.playbackKey) })
         }
         var merged: [Track] = []
@@ -2015,6 +2277,8 @@ extension LXCatalogService {
             if !advanced { break }
             round += 1
         }
+        logSection(platform, page: "推荐", section: "根据喜爱推荐",
+                   endpoint: "派生自官方搜索(同歌手,page=\(searchPage))", count: merged.count)
         return merged
     }
 

@@ -4,47 +4,114 @@ import SwiftUI
 final class PlaylistDetailViewModel: ObservableObject {
     let playlistID: Int
     @Published var detail: PlaylistDetail?
-    @Published var tracks: [Track] = []
+    @Published var tracks: [Track] = [] {
+        didSet { rebuildSearchIndex() }
+    }
     @Published var privileges: [Int: TrackPrivilege] = [:]
     @Published var isLoading = true
     @Published var isLoadingMore = false
     @Published var errorMessage: String?
     @Published var filter = ""
 
+    /// Lowercased (name, artists, album) per track, rebuilt only when the
+    /// track list changes. `filteredTracks` is read several times per view
+    /// render; lowercasing three fields per track per read made filtering
+    /// large playlists hitch. Matching semantics are unchanged.
+    private var searchIndex: [(name: String, artists: String, album: String)] = []
+    private var cachedFilterQuery: String?
+    private var cachedFilteredTracks: [Track] = []
+
     init(playlistID: Int) {
         self.playlistID = playlistID
+    }
+
+    private func rebuildSearchIndex() {
+        searchIndex = tracks.map {
+            ($0.name.lowercased(), $0.artistNames.lowercased(), $0.album.name.lowercased())
+        }
+        cachedFilterQuery = nil
     }
 
     var filteredTracks: [Track] {
         let query = filter.trimmingCharacters(in: .whitespaces).lowercased()
         guard !query.isEmpty else { return tracks }
-        return tracks.filter {
-            $0.name.lowercased().contains(query)
-                || $0.artistNames.lowercased().contains(query)
-                || $0.album.name.lowercased().contains(query)
+        if cachedFilterQuery == query { return cachedFilteredTracks }
+        let result = zip(tracks, searchIndex).compactMap { track, index in
+            index.name.contains(query) || index.artists.contains(query)
+                || index.album.contains(query) ? track : nil
         }
+        cachedFilterQuery = query
+        cachedFilteredTracks = result
+        return result
     }
 
-    func load() async {
-        isLoading = tracks.isEmpty
+    /// Monotonic load generation: a superseded load (re-entry, manual
+    /// refresh, account switch) must never publish over a newer one.
+    private var loadGeneration = 0
+
+    /// Stale-while-revalidate: a cached detail paints instantly, then
+    /// the official response replaces it behind the scenes. The cache
+    /// is keyed by account uid because subscription state is
+    /// account-specific. `force` (manual refresh / error retry)
+    /// always hits the network.
+    func load(force: Bool = false) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        let started = Date()
+        let account = PlaylistAccountFingerprint.netease(
+            uid: AccountStore.shared.profile?.userId)
+        let cache = NeteasePlaylistDetailCache.shared
+
+        if !force, let entry = cache.entry(playlistID: playlistID, account: account) {
+            detail = entry.detail
+            tracks = entry.tracks
+            privileges = entry.privileges
+            errorMessage = nil
+            isLoading = false
+            PlaylistLoadTiming.log(
+                category: "歌单详情", message: "网易云歌单缓存命中",
+                detail: "歌单：\(playlistID) · 歌曲：\(entry.tracks.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · \(cache.isFresh(entry) ? "新鲜，跳过网络" : "已过期，后台刷新")")
+            if cache.isFresh(entry) { return }
+        } else {
+            isLoading = tracks.isEmpty
+        }
         errorMessage = nil
         do {
+            let networkStarted = Date()
             let response = try await NeteaseAPI.playlistDetail(id: playlistID)
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             detail = response.playlist
             tracks = response.playlist.tracks
             merge(privileges: response.privileges)
             isLoading = false
-            await loadRemainingTracks()
+            PlaylistLoadTiming.log(
+                category: "歌单详情", message: "网易云歌单首屏就绪",
+                detail: "歌单：\(playlistID) · 首屏歌曲：\(tracks.count)/\(response.playlist.trackIds.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+            await loadRemainingTracks(generation: generation)
+            guard generation == loadGeneration, !Task.isCancelled,
+                  let detail else { return }
+            cache.save(detail: detail, tracks: tracks,
+                       privileges: privileges, account: account)
         } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             isLoading = false
-            if tracks.isEmpty { errorMessage = error.localizedDescription }
+            if tracks.isEmpty {
+                errorMessage = error.localizedDescription
+            } else {
+                // A stale-but-valid page stays usable through a
+                // transient official outage.
+                PlaylistLoadTiming.warn(
+                    category: "歌单详情", message: "网易云歌单后台刷新失败，保留缓存",
+                    detail: "歌单：\(playlistID) · \(error.localizedDescription)")
+            }
         }
     }
 
-    private func loadRemainingTracks() async {
+    private func loadRemainingTracks(generation: Int) async {
         guard let detail, tracks.count < detail.trackIds.count else { return }
         isLoadingMore = true
         defer { isLoadingMore = false }
+        let started = Date()
         // `playlistDetail` already resolves every track it can, so the
         // remaining work is exactly the ids still missing — never assume
         // the loaded tracks are a prefix of `trackIds` (an unresolvable
@@ -60,17 +127,48 @@ final class PlaylistDetailViewModel: ObservableObject {
             }
         }
         guard !missing.isEmpty else { return }
+        let chunks = stride(from: 0, to: missing.count, by: 100)
+            .map { Array(missing.dropFirst($0).prefix(100)) }
+        let baseTracks = tracks
         var fetched: [Track] = []
-        for chunk in stride(from: 0, to: missing.count, by: 100)
-            .map({ Array(missing.dropFirst($0).prefix(100)) }) {
-            guard let response = try? await NeteaseAPI.songDetails(ids: chunk) else { break }
-            fetched += response.songs
-            merge(privileges: response.privileges)
+        // Chunks fetch bounded-parallel and publish as they land, so
+        // a large playlist fills in progressively instead of waiting
+        // for the slowest sequential round-trip.
+        _ = await PlaylistLoadConcurrency.mapProgressive(
+            chunks, maxConcurrent: 4
+        ) { chunk in
+            await Self.fetchChunk(chunk)
+        } onResult: { [weak self] _, chunkResult in
+            guard let self, generation == self.loadGeneration else { return }
+            fetched += chunkResult.songs
+            self.merge(privileges: chunkResult.privileges)
+            self.tracks = Self.orderedTracks(
+                base: baseTracks + fetched, order: detail.trackIds)
         }
-        guard !fetched.isEmpty else { return }
+        guard generation == loadGeneration, !Task.isCancelled else { return }
+        PlaylistLoadTiming.log(
+            category: "歌单详情", message: "网易云歌单补齐完成",
+            detail: "歌单：\(playlistID) · 分片：\(chunks.count) · 歌曲：\(tracks.count)/\(detail.trackIds.count) · 补齐耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+    }
+
+    private struct ChunkResult: Sendable {
+        let songs: [Track]
+        let privileges: [TrackPrivilege]?
+    }
+
+    private static func fetchChunk(_ chunk: [Int]) async -> ChunkResult {
+        guard let response = try? await NeteaseAPI.songDetails(ids: chunk) else {
+            return ChunkResult(songs: [], privileges: nil)
+        }
+        return ChunkResult(songs: response.songs, privileges: response.privileges)
+    }
+
+    /// Reassembles tracks in official `trackIds` order, honouring
+    /// duplicate occurrences of the same id.
+    private static func orderedTracks(base: [Track], order: [TrackIDRef]) -> [Track] {
         var pool: [Int: [Track]] = [:]
-        for track in tracks + fetched { pool[track.id, default: []].append(track) }
-        tracks = detail.trackIds.compactMap { ref in
+        for track in base { pool[track.id, default: []].append(track) }
+        return order.compactMap { ref in
             guard var bucket = pool[ref.id], !bucket.isEmpty else { return nil }
             let track = bucket.removeFirst()
             pool[ref.id] = bucket
@@ -181,7 +279,7 @@ struct PlaylistDetailView: View {
                             DetailLoadingState(text: "正在载入歌单")
                         } else if let message = model.errorMessage {
                             ErrorStateView(message: message) {
-                                Task { await model.load() }
+                                Task { await model.load(force: true) }
                             }
                             .frame(minHeight: 520)
                         }
@@ -308,7 +406,8 @@ struct PlaylistDetailView: View {
                     removableFromPlaylistID: isOwnPlaylist ? playlistID : nil,
                     onRemoved: { model.remove($0) },
                     showsSummary: false,
-                    showsBatchDownload: false
+                    showsBatchDownload: false,
+                    progressiveBatchSize: 80
                 )
                 .padding(.horizontal, 6)
             }
@@ -375,7 +474,7 @@ struct PlaylistDetailView: View {
             showsDividerBefore: true
         ) {
             Task {
-                await model.load()
+                await model.load(force: true)
                 syncCollectMirror()
             }
         })

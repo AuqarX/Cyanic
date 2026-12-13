@@ -938,7 +938,13 @@ enum NeteaseAPI {
             .first(where: { $0.id == id })
         // Per-tier evidence so a failed chain can be read back tier by tier
         // (no URL vs trial marker vs short returned duration).
-        let tierLine = "请求=\(level) 命中=\(data != nil) 返回level=\(data?.level ?? "-") hasURL=\(data?.url != nil) trial=\(data?.freeTrialInfo != nil) time=\(data?.time ?? 0) fee=\(data?.fee ?? 0) br=\(data?.br ?? 0)"
+        let outcome: String = {
+            guard let data else { return "无命中" }
+            if data.freeTrialInfo != nil { return "试听片段" }
+            if data.url == nil { return "无URL" }
+            return "成功"
+        }()
+        let tierLine = "请求=\(level) 命中=\(data != nil) 返回level=\(data?.level ?? "-") hasURL=\(data?.url != nil) trial=\(data?.freeTrialInfo != nil) time=\(data?.time ?? 0) fee=\(data?.fee ?? 0) br=\(data?.br ?? 0) 结果=\(outcome)"
         Task { @MainActor in
             DiagnosticLogStore.shared.append(level: .info, category: "网易云音源", message: "取流 \(level)", detail: tierLine)
         }
@@ -962,15 +968,57 @@ enum NeteaseAPI {
         for track: Track, quality: AudioQuality
     ) async throws -> SongURLData? {
         do {
+            // Step down tier by tier, judging each answer by the
+            // tier it really carries: NetEase can answer a master
+            // request with a silently downgraded stream, and
+            // accepting it at once would skip the Hi-Res / lossless
+            // / 320k requests that might serve more. A downgraded
+            // answer is kept as best-so-far while the chain keeps
+            // descending; the chain stops once the held tier is at
+            // least as good as the next candidate. Transport or
+            // business errors still abort the chain (MeloX rule).
+            var best: SongURLData?
+            var bestRank: Int?
+            var unknownFallback: SongURLData?
+            func tierRank(_ tier: AudioQuality?) -> Int? {
+                tier.flatMap { AudioQuality.allCases.firstIndex(of: $0) }
+            }
             for level in meloCandidateLevels(
                 for: quality, availability: track.audioAvailability
             ) {
-                // MeloX continues only on "no playable source" (a nil
-                // here); transport or business errors abort the chain.
-                if let data = try await requestPlaybackSource(id: track.id, level: level) {
+                let levelRank = tierRank(AudioQuality(neteaseLevel: level))
+                if let bestRank, let levelRank, levelRank >= bestRank { break }
+                guard let data = try await requestPlaybackSource(id: track.id, level: level) else {
+                    continue
+                }
+                let actual = officialQuality(for: data)
+                let actualRank = tierRank(actual)
+                let decision: String
+                if let actualRank, let levelRank, actualRank <= levelRank {
+                    decision = "命中"
+                } else if actualRank != nil {
+                    decision = "降级返回，保留为兜底并继续逐档下探"
+                } else {
+                    decision = "返回档位不可判定，保留为兜底并继续逐档下探"
+                }
+                let line = "请求=\(level) 返回level=\(data.level ?? "-") 返回档=\(actual?.lxType ?? "未知") br=\(data.br) 结果=\(decision)"
+                Task { @MainActor in
+                    DiagnosticLogStore.shared.append(level: decision == "命中" ? .info : .warning, category: "网易云音源", message: "取流判定 \(level)", detail: line)
+                }
+                if let actualRank, let levelRank, actualRank <= levelRank {
                     return data
                 }
+                if let actualRank {
+                    if bestRank == nil || actualRank < bestRank! {
+                        best = data
+                        bestRank = actualRank
+                    }
+                } else if unknownFallback == nil {
+                    unknownFallback = data
+                }
             }
+            if let best { return best }
+            if let unknownFallback { return unknownFallback }
             // Every candidate tier came back without a playable source.
             guard !client.isLoggedIn else { return nil }
             return SongURLData(
@@ -1416,10 +1464,10 @@ enum NeteaseAPI {
         try validate(response.code, message: response.message)
     }
 
-    static func similarSongs(id: Int, limit: Int = 30) async throws -> [Track] {
+    static func similarSongs(id: Int, limit: Int = 30, offset: Int = 0) async throws -> [Track] {
         let response: MeloXSimilarSongsResponse = try await client.weapi(
             "/api/v1/discovery/simiSong",
-            data: ["songid": id, "limit": limit, "offset": 0]
+            data: ["songid": id, "limit": limit, "offset": max(0, offset)]
         )
         return MeloXNeteaseAdapter.tracks(from: response.songs)
     }
@@ -1705,11 +1753,21 @@ enum NeteaseAPI {
 
     /// The public hot-song chart is a live catalogue feed. MeloX's playlist
     /// completion fills the whole chart from its track id list.
-    static func hotSongs(limit: Int = 30) async throws -> [Track] {
+    /// 热歌榜歌曲。`offset` 是榜单内的窗口起点（下拉刷新时轮换，
+    /// 窗口回绕保证每批都是满批官方榜单数据，而不是本地洗牌）。
+    static func hotSongs(limit: Int = 30, offset: Int = 0) async throws -> [Track] {
         do {
             let response = try await playlistDetail(id: 3_778_678)
             let tracks = response.playlist.tracks
-            if !tracks.isEmpty { return Array(tracks.prefix(limit)) }
+            if !tracks.isEmpty {
+                let count = tracks.count
+                let take = min(max(limit, 1), count)
+                let start = ((offset % count) + count) % count
+                if start + take <= count {
+                    return Array(tracks[start..<(start + take)])
+                }
+                return Array(tracks[start..<count] + tracks[0..<(take - (count - start))])
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {

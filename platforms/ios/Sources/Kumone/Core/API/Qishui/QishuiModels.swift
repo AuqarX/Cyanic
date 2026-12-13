@@ -136,8 +136,10 @@ enum QishuiFields {
 
         let uri = text(object["uri"])
         let template = text(object["template_prefix"])
-        // 已经给出完整图片地址时优先用它；只有「目录前缀」才需要和 uri 拼。
-        if let full = fullImageURL(in: object) { return full }
+        // uri + template 拼出的地址是确定性的（无签名参数），图片
+        // 缓存键稳定；url_list 里的完整地址常带每次变化的签名查询
+        // 参数，优先用它会让同一封面反复重下。能拼时先拼，拼不出
+        // 再退回完整地址。
         if let uri, !uri.contains("://") {
             if let prefix = basePrefix(in: object) {
                 var url = prefix + uri
@@ -150,6 +152,7 @@ enum QishuiFields {
                 return "https://p3-luna.douyinpic.com/img/\(uri)~\(template)-resize:\(size):\(size).png"
             }
         }
+        if let full = fullImageURL(in: object) { return full }
 
         for key in ["url_list", "urls"] {
             if let list = object[key] as? [Any] {

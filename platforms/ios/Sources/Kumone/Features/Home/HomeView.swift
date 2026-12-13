@@ -68,6 +68,9 @@ final class HomeViewModel: ObservableObject {
     @Published var lxLikedSimilarTracks: [Track] = []
     /// 部分分区加载失败时的页面提示（整页仍有内容时展示）。
     @Published var lxSectionError: String?
+    /// 下拉刷新代次：每次手动刷新递增，各分区据此推进官方
+    /// 分页/窗口/场景轮换；汽水独立分区的视图也靠它重拉。
+    @Published private(set) var refreshGeneration = 0
 
     /// LX 官方排行榜分页区实际展示的榜：已拉到预览的官方榜（最多 6 个）。
     var lxOfficialCharts: [LXPlaylistSummary] {
@@ -291,11 +294,14 @@ final class HomeViewModel: ObservableObject {
             state = .loading
         }
 
+        let rotation = variety ? max(refreshGeneration, 1) : refreshGeneration
+
         if mode == .lx {
             // LX recommendations are catalogue-only. The selected source is
             // still the only component allowed to resolve audio on iOS.
-            async let toplistsTask = LXCatalogService.officialToplists(platform: platform)
-            let content = await LXCatalogService.recommendedContent(platform: platform, limit: 30, variety: variety)
+            async let toplistsTask = LXCatalogService.officialToplists(platform: platform, fresh: variety)
+            let content = await LXCatalogService.recommendedContent(
+                platform: platform, limit: 30, variety: variety, generation: rotation)
             let charts = await toplistsTask
             guard generation == loadGeneration else { return }
             lxToplists = charts
@@ -308,20 +314,27 @@ final class HomeViewModel: ObservableObject {
             // case and normalize these tracks before they enter the queue so
             // playback still goes through the selected LX source.
             if platform == .wy {
-                var liveTracks = (try? await NeteaseAPI.hotSongs(limit: variety ? 100 : 30))?
+                // 推荐歌曲走官方热歌榜窗口轮换（offset 推进），
+                // 不再本地洗牌同一批前 30 首。
+                let liveTracks = (try? await NeteaseAPI.hotSongs(
+                    limit: 30, offset: rotation * 30))?
                     .map { $0.normalizedForLXPlayback() } ?? []
-                if variety { liveTracks = Array(liveTracks.shuffled().prefix(30)) }
                 if !liveTracks.isEmpty {
                     tracks = liveTracks
                 }
+                LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌曲",
+                    endpoint: "/api/v6/playlist/detail(热歌榜3778678,offset=\(rotation * 30))",
+                    count: tracks.count)
                 // LX 网易首页与网易模式共用同一套新分区（官方排行榜
                 // 分页、推荐歌单、雷达、红心相似推荐），数据一并拉。
-                await loadNetEaseHomeExtras(loggedIn: loggedIn, generation: generation)
+                await loadNetEaseHomeExtras(loggedIn: loggedIn, variety: variety,
+                                            rotation: rotation, generation: generation)
                 guard generation == loadGeneration else { return }
             }
             // 汽水的场景歌单解析失败时，用官方歌曲流补上「推荐歌曲」。
             if platform == .sd, tracks.isEmpty {
-                tracks = await QishuiCatalogService.freshRecommendedTracks(limit: 30)
+                tracks = await QishuiCatalogService.freshRecommendedTracks(
+                    limit: 30, generation: rotation)
             }
             recommendTracks = tracks
             dailyFirstCover = tracks.first?.album.picUrl
@@ -329,7 +342,8 @@ final class HomeViewModel: ObservableObject {
             // 非网易平台按网易推荐页的分区结构补齐：官方排行榜分页、
             // 最新歌单、红心相似推荐、新碟/新歌速递、推荐歌手。
             if platform != .wy {
-                await loadLXHomeExtras(platform: platform, variety: variety, generation: generation)
+                await loadLXHomeExtras(platform: platform, variety: variety,
+                                       rotation: rotation, generation: generation)
                 guard generation == loadGeneration else { return }
             }
             saveSnapshot()
@@ -344,10 +358,14 @@ final class HomeViewModel: ObservableObject {
         // Public NetEase recommendations are restored as a catalogue family.
         // No account or NetEase audio URL is used here; queued tracks are
         // resolved by the selected LX User API in PlayerService.
-        async let playlistsTask = fetchRecommendPlaylists(loggedIn: loggedIn)
-        async let hotSongsTask = try? NeteaseAPI.hotSongs(limit: variety ? 100 : 30)
-        async let toplistsTask = try? NeteaseAPI.toplists()
-        async let albumsTask = try? NeteaseAPI.newAlbums(limit: 20)
+        // 刷新时各分区都走官方接口重新拉取并推进分页/窗口：
+        // 推荐歌单大池子窗口、热歌榜 offset、新碟 offset、
+        // 歌手榜窗口、榜单列表绕缓存。
+        async let playlistsTask = fetchRecommendPlaylists(
+            loggedIn: loggedIn, variety: variety, rotation: rotation)
+        async let hotSongsTask = try? NeteaseAPI.hotSongs(limit: 30, offset: rotation * 30)
+        async let toplistsTask = try? NeteaseAPI.toplists(bypassCache: variety)
+        async let albumsTask = fetchNewAlbums(variety: variety, rotation: rotation)
         async let artistsTask = try? NeteaseAPI.topArtists()
 
         recommendPlaylists = await playlistsTask
@@ -357,28 +375,54 @@ final class HomeViewModel: ObservableObject {
         // Never replace a live recommendation feed with a fixed keyword
         // search. An empty response is shown as an empty state and can be
         // retried with pull-to-refresh.
-        var normalizedHot = hotSongs.map { $0.normalizedForLXPlayback() }
-        if variety { normalizedHot = Array(normalizedHot.shuffled().prefix(30)) }
-        recommendTracks = normalizedHot
+        recommendTracks = hotSongs.map { $0.normalizedForLXPlayback() }
+        LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌曲",
+            endpoint: "/api/v6/playlist/detail(热歌榜3778678,offset=\(rotation * 30))",
+            count: recommendTracks.count)
         guard generation == loadGeneration else { return }
         toplists = Self.orderedToplists(await toplistsTask ?? [])
-        newAlbums = await albumsTask ?? []
-        topArtists = Array((await artistsTask ?? []).prefix(12))
+        LXCatalogService.logSection(.wy, page: "推荐", section: "官方排行榜",
+            endpoint: "/api/toplist", count: toplists.count)
+        newAlbums = await albumsTask
+        LXCatalogService.logSection(.wy, page: "推荐", section: "新碟上架",
+            endpoint: "/api/album/new(offset=\(variety ? (rotation * 20) % 40 : 0))",
+            count: newAlbums.count)
+        let allArtists = await artistsTask ?? []
+        topArtists = variety
+            ? LXCatalogService.rotatedWindow(allArtists, start: rotation * 12, take: 12)
+            : Array(allArtists.prefix(12))
+        LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌手",
+            endpoint: "/api/toplist/artist", count: topArtists.count)
         guard generation == loadGeneration else { return }
         await loadChartPreviews(generation: generation)
         guard generation == loadGeneration else { return }
         if loggedIn {
-            if let daily = try? await NeteaseAPI.dailyRecommendSongs() {
+            // 每日推荐刷新时传 afresh，让官方按新一轮口味重算。
+            if let daily = try? await NeteaseAPI.dailyRecommendSongs(afresh: variety) {
                 dailyFirstCover = daily.first?.album.picUrl
+                LXCatalogService.logSection(.wy, page: "推荐", section: "每日推荐",
+                    endpoint: "/api/v3/discovery/recommend/songs(afresh=\(variety ? 1 : 0))",
+                    count: daily.count)
             }
             await loadRadarPlaylists()
-            await loadLikedSimilarTracks(generation: generation)
+            await loadLikedSimilarTracks(rotation: rotation, generation: generation)
         }
         saveSnapshot()
         state = recommendPlaylists.isEmpty && recommendTracks.isEmpty
             && newAlbums.isEmpty && toplists.isEmpty && topArtists.isEmpty
             ? .error("网易云推荐暂时不可用，请检查网络后重试")
             : .loaded
+    }
+
+    /// 新碟上架：刷新时用官方 offset 分页取下一批，偏移批为空
+    /// （已翻过最新一页）时退回第一批，不让分区消失。
+    private func fetchNewAlbums(variety: Bool, rotation: Int) async -> [AlbumSummary] {
+        let offset = variety ? (rotation * 20) % 40 : 0
+        let albums = (try? await NeteaseAPI.newAlbums(limit: 20, offset: offset)) ?? []
+        if albums.isEmpty, offset > 0 {
+            return (try? await NeteaseAPI.newAlbums(limit: 20, offset: 0)) ?? []
+        }
+        return albums
     }
 
     func reload(loggedIn: Bool, mode: HomeRecommendationMode,
@@ -391,6 +435,7 @@ final class HomeViewModel: ObservableObject {
         loadTask?.cancel()
         loadTask = nil
         wantsVariety = true
+        refreshGeneration += 1
         activeRequest = nil
         resetContent()
         lastLoadedAt = nil
@@ -420,6 +465,10 @@ final class HomeViewModel: ObservableObject {
             let subtitle = parts.count > 1 ? parts.dropLast().joined(separator: "|") : nil
             return RadarPlaylist(id: id, title: title, subtitle: subtitle, coverURL: brief.coverImgUrl)
         }
+        // 雷达是固定 10 个官方全局歌单 id，但歌单内容由官方按
+        // 登录账号实时生成（标题/封面每次现拉），不是本地固定内容。
+        LXCatalogService.logSection(.wy, page: "推荐", section: "雷达歌单",
+            endpoint: "/api/v6/playlist/detail(官方雷达歌单id)", count: radarPlaylists.count)
     }
 
     /// 官方四榜排最前（分页区靠它取榜），其余榜单随后补齐到 12 个，
@@ -432,31 +481,43 @@ final class HomeViewModel: ObservableObject {
 
     /// LX 网易分支补拉网易模式同款分区数据：官方榜 + 前 3 首
     /// 预览、推荐歌单、雷达歌单、红心相似推荐。
-    private func loadNetEaseHomeExtras(loggedIn: Bool, generation: Int) async {
-        async let playlistsTask = fetchRecommendPlaylists(loggedIn: loggedIn)
-        async let toplistsTask = try? NeteaseAPI.toplists()
+    private func loadNetEaseHomeExtras(loggedIn: Bool, variety: Bool, rotation: Int,
+                                       generation: Int) async {
+        async let playlistsTask = fetchRecommendPlaylists(
+            loggedIn: loggedIn, variety: variety, rotation: rotation)
+        async let toplistsTask = try? NeteaseAPI.toplists(bypassCache: variety)
         recommendPlaylists = await playlistsTask
         guard generation == loadGeneration else { return }
         toplists = Self.orderedToplists(await toplistsTask ?? [])
+        LXCatalogService.logSection(.wy, page: "推荐", section: "官方排行榜",
+            endpoint: "/api/toplist", count: toplists.count)
         guard generation == loadGeneration else { return }
         await loadChartPreviews(generation: generation)
         guard generation == loadGeneration else { return }
         if loggedIn {
             await loadRadarPlaylists()
-            await loadLikedSimilarTracks(generation: generation)
+            await loadLikedSimilarTracks(rotation: rotation, generation: generation)
         }
     }
 
     /// 非网易 LX 平台的网易式分区数据：官方排行榜前 3 首预览、
     /// 最新歌单（雷达等价位）、红心相似推荐、新碟上架（QQ）、
     /// 新歌速递（新歌榜）、推荐歌手。单分区失败只降级该分区并
-    /// 在页面顶部提示，不拖垮整页；刷新时 variety 轮换歌单页码。
-    private func loadLXHomeExtras(platform: LXCatalogPlatform, variety: Bool, generation: Int) async {
+    /// 在页面顶部提示，不拖垮整页；刷新时按代次推进各分区
+    /// 官方分页/窗口，连续刷新尽量不重复。
+    private func loadLXHomeExtras(platform: LXCatalogPlatform, variety: Bool, rotation: Int,
+                                  generation: Int) async {
         var failures = 0
 
-        // 官方排行榜预览 + 新歌速递：前 6 个官方榜各拉全榜，
-        // 预览取前 3 首，名字带「新歌」的榜顺带供新歌速递。
-        let charts = Array(lxToplists.prefix(6))
+        // 官方排行榜预览 + 新歌速递：取前 5 个官方榜，并确保
+        // 「新歌」榜在拉取集合里（新歌速递靠它供数，榜单排序
+        // 不保证它在前 6）。预览取前 3 首；新歌速递刷新时在
+        // 新歌榜内窗口轮换，避免永远是榜首那 8 首。
+        var charts = Array(lxToplists.prefix(5))
+        if let newSongChart = lxToplists.first(where: { $0.name.contains("新歌") }),
+           !charts.contains(where: { $0.id == newSongChart.id }) {
+            charts.append(newSongChart)
+        }
         if !charts.isEmpty {
             let fetched = await withTaskGroup(of: (String, [Track]).self) { group in
                 for chart in charts {
@@ -475,10 +536,18 @@ final class HomeViewModel: ObservableObject {
             guard generation == loadGeneration else { return }
             lxChartPreviews = fetched.mapValues { Array($0.prefix(3)) }
             if fetched.isEmpty { failures += 1 }
+            LXCatalogService.logSection(platform, page: "推荐", section: "排行榜预览",
+                endpoint: platform == .tx
+                    ? "musicToplist.ToplistInfoServer/GetDetail"
+                    : platform == .kg ? "mobilecdnbj.kugou.com/api/v3/rank/song" : "/luna/pc/charts/{id}",
+                count: fetched.values.reduce(0) { $0 + min($1.count, 3) })
             if let newSongChart = charts.first(where: { $0.name.contains("新歌") }),
                let tracks = fetched[newSongChart.id], !tracks.isEmpty {
-                lxNewSongs = Array(tracks.prefix(8))
+                lxNewSongs = LXCatalogService.rotatedWindow(
+                    tracks, start: rotation * 8, take: 8)
                 lxNewSongsFromChart = true
+                LXCatalogService.logSection(platform, page: "推荐", section: "新歌速递",
+                    endpoint: "官方新歌榜(\(newSongChart.name))", count: lxNewSongs.count)
             } else {
                 lxNewSongs = []
                 lxNewSongsFromChart = false
@@ -489,19 +558,30 @@ final class HomeViewModel: ObservableObject {
             lxNewSongsFromChart = false
         }
 
-        // 最新歌单（雷达等价位）；刷新时翻到第 2 页轮换内容。
+        // 最新歌单（雷达等价位）：刷新时按代次推进官方分页
+        // （1→5 轮换），不再只在第 1/2 页之间来回。
+        let hotPage = 1 + (rotation % 5)
         do {
             lxHotPlaylists = try await LXCatalogService.sortedSonglists(
-                platform: platform, category: "最新", page: variety ? 2 : 1, limit: 12)
+                platform: platform, category: "最新", page: hotPage, limit: 12)
         } catch {
             lxHotPlaylists = []
             failures += 1
         }
+        LXCatalogService.logSection(platform, page: "推荐", section: "最新歌单",
+            endpoint: platform == .tx
+                ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=\(hotPage))"
+                : platform == .kg ? "yueku/v9/special/getSpecial(t=7,p=\(hotPage))"
+                : "/luna/pc/search/playlist(最新,page=\(hotPage))",
+            count: lxHotPlaylists.count)
         guard generation == loadGeneration else { return }
 
-        // 新碟上架（QQ 官方新碟接口）与推荐歌手并行拉。
-        async let albumsTask = LXCatalogService.newAlbums(platform: platform, limit: 12)
-        async let artistsTask = LXCatalogService.hotArtists(platform: platform, limit: 12)
+        // 新碟上架（QQ 官方新碟接口，sin 轮换）与推荐歌手
+        // （官方歌手列表，sin/窗口轮换）并行拉。
+        async let albumsTask = LXCatalogService.newAlbums(
+            platform: platform, limit: 12, generation: rotation)
+        async let artistsTask = LXCatalogService.hotArtists(
+            platform: platform, limit: 12, generation: rotation)
         lxNewAlbums = await albumsTask
         var artists = await artistsTask
         guard generation == loadGeneration else { return }
@@ -509,14 +589,18 @@ final class HomeViewModel: ObservableObject {
             // 无官方歌手列表接口的平台（汽水）：从本轮
             // 官方推荐歌曲的歌手派生，数据仍是该平台真实目录。
             artists = Self.derivedArtists(from: recommendTracks, platform: platform)
+            LXCatalogService.logSection(platform, page: "推荐", section: "推荐歌手",
+                endpoint: "无官方接口,派生自官方推荐歌曲歌手", count: artists.count)
         }
         lxHotArtists = artists
 
-        // 红心相似推荐：本地红心歌曲（该平台）的歌手种子搜索汇总。
+        // 红心相似推荐：本地红心歌曲（该平台）的歌手种子搜索汇总，
+        // 刷新时轮换种子与搜索页码（见 LXCatalogService）。
         let seeds = FavoritesStore.shared.tracks.filter { ($0.source ?? "") == platform.rawValue }
         lxLikedSimilarTracks = seeds.isEmpty
             ? []
-            : await LXCatalogService.likedSimilarTracks(platform: platform, seeds: seeds)
+            : await LXCatalogService.likedSimilarTracks(
+                platform: platform, seeds: seeds, generation: rotation)
         guard generation == loadGeneration else { return }
 
         lxSectionError = failures > 0 ? "部分推荐内容加载失败，下拉可重试" : nil
@@ -560,22 +644,28 @@ final class HomeViewModel: ObservableObject {
         }
         guard generation == loadGeneration else { return }
         chartPreviews = previews
+        LXCatalogService.logSection(.wy, page: "推荐", section: "排行榜预览",
+            endpoint: "/api/v6/playlist/detail(官方四榜前3首)",
+            count: previews.values.reduce(0) { $0 + $1.count })
     }
 
-    /// 「根据你喜爱的歌曲为你推荐」：取几首红心歌曲走相似
-    /// 歌曲接口，汇总去重、剔除已红心的，封顶 12 首。没有
-    /// 红心歌曲时保持空，分区不出现。
-    private func loadLikedSimilarTracks(generation: Int) async {
+    /// 「根据你喜爱的歌曲为你推荐」：取几首红心歌曲走官方相似
+    /// 歌曲接口，汇总去重、剔除已红心的，封顶 12 首。刷新时
+    /// 轮换种子窗口与 simiSong 的 offset，避免永远同一批种子
+    /// 给出同一批结果。没有红心歌曲时保持空，分区不出现。
+    private func loadLikedSimilarTracks(rotation: Int, generation: Int) async {
         let liked = AccountStore.shared.likedTrackIDs
         guard !liked.isEmpty else {
             likedSimilarTracks = []
             return
         }
-        let seeds = Array(liked.prefix(6))
+        let likedList = Array(liked)
+        let seeds = LXCatalogService.rotatedWindow(likedList, start: rotation * 3, take: 6)
+        let offset = (rotation % 3) * 5
         let batches = await withTaskGroup(of: [Track].self) { group in
             for seed in seeds {
                 group.addTask {
-                    (try? await NeteaseAPI.similarSongs(id: seed, limit: 10)) ?? []
+                    (try? await NeteaseAPI.similarSongs(id: seed, limit: 10, offset: offset)) ?? []
                 }
             }
             var all: [[Track]] = []
@@ -598,18 +688,40 @@ final class HomeViewModel: ObservableObject {
             if merged.count >= 12 { break }
         }
         likedSimilarTracks = merged
+        LXCatalogService.logSection(.wy, page: "推荐", section: "根据喜爱推荐",
+            endpoint: "/api/v1/discovery/simiSong(offset=\(offset))", count: merged.count)
     }
 
-    private func fetchRecommendPlaylists(loggedIn: Bool) async -> [PlaylistSummary] {
+    /// 推荐歌单：登录时官方每日推荐歌单（recommend/resource，
+    /// 按天更新）打头 + 官方推荐歌单池（personalized）；刷新时
+    /// personalized 取 100 张大池子绕缓存并按代次窗口轮换，
+    /// 不再每次都是同一批前 30 张。
+    private func fetchRecommendPlaylists(loggedIn: Bool, variety: Bool, rotation: Int) async -> [PlaylistSummary] {
+        let poolLimit = variety ? 100 : 30
         if loggedIn {
             async let recommend = try? NeteaseAPI.recommendResource()
-            async let personalized = try? NeteaseAPI.personalizedPlaylists(limit: 30)
+            async let personalized = try? NeteaseAPI.personalizedPlaylists(
+                limit: poolLimit, bypassCache: variety)
             let head = await recommend ?? []
-            let tail = await personalized ?? []
+            let pool = await personalized ?? []
+            let tail = variety
+                ? LXCatalogService.rotatedWindow(pool, start: rotation * 12, take: 30)
+                : pool
             var seen = Set<Int>()
-            return (head + tail).filter { seen.insert($0.id).inserted }
+            let merged = (head + tail).filter { seen.insert($0.id).inserted }
+            LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌单",
+                endpoint: "/api/v1/discovery/recommend/resource+/api/personalized/playlist",
+                count: merged.count)
+            return merged
         }
-        return (try? await NeteaseAPI.personalizedPlaylists(limit: 30)) ?? []
+        let pool = (try? await NeteaseAPI.personalizedPlaylists(
+            limit: poolLimit, bypassCache: variety)) ?? []
+        let result = variety
+            ? LXCatalogService.rotatedWindow(pool, start: rotation * 12, take: 30)
+            : pool
+        LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌单",
+            endpoint: "/api/personalized/playlist", count: result.count)
+        return result
     }
 }
 
@@ -671,9 +783,8 @@ struct HomeView: View {
                                     selectHomePlatform(platform)
                                 } label: {
                                     HStack(spacing: 8) {
-                                        PlatformGlyph(platform: platform, contentMode: .fill)
-                                            .frame(width: 28, height: 28)
-                                            .clipShape(Circle())
+                                        PlatformGlyph(platform: platform, size: 28)
+                                            .foregroundStyle(.primary)
                                         Text(platform.displayName)
                                         if isHomePlatform(platform) {
                                             Image(systemName: "checkmark")
@@ -973,7 +1084,10 @@ struct HomeView: View {
 
         if model.activePlatform == .sd {
             // 汽水的场景入口改成「点一下随机播放」的卡片，不再依赖歌单封面。
+            // id 绑刷新代次：下拉刷新时重建该分区、重拉官方场景流，
+            // 不让它停留在首次加载的数据上。
             QishuiSceneRadio()
+                .id(model.refreshGeneration)
                 .padding(.top, 22)
         }
 
@@ -1039,10 +1153,15 @@ struct HomeView: View {
             }
         }
 
-        // 汽水没有歌单广场，用官方搜索补两条风格内容，避免只有场景电台。
+        // 汽水没有歌单广场：华语精选走官方搜索（刷新轮换
+        // cursor），新歌速递走官方新歌榜，不再用搜「新歌」
+        // 冒充新歌速递。两分区都绑刷新代次，下拉真重拉。
         if model.activePlatform == .sd {
-            QishuiDiscoverySection(keyword: "华语", title: "华语精选")
-            QishuiDiscoverySection(keyword: "新歌", title: "新歌速递")
+            QishuiDiscoverySection(keyword: "华语", title: "华语精选",
+                                   refreshToken: model.refreshGeneration)
+            QishuiDiscoverySection(keyword: "新歌", title: "新歌速递",
+                                   refreshToken: model.refreshGeneration,
+                                   chartName: "新歌")
         }
 
         if model.lxOfficialCharts.isEmpty, model.lxToplists.isEmpty,
@@ -1287,13 +1406,16 @@ struct HomeView: View {
                     Button {
                         selectHomePlatform(platform)
                     } label: {
-                        Text(platform.displayName)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(isHomePlatform(platform) ? .white : .primary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(isHomePlatform(platform) ? Theme.accent : Color.secondary.opacity(0.12))
-                            .clipShape(Capsule())
+                        HStack(spacing: 5) {
+                            PlatformGlyph(platform: platform, size: 16)
+                            Text(platform.displayName)
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(isHomePlatform(platform) ? .white : .primary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(isHomePlatform(platform) ? Theme.accent : Color.secondary.opacity(0.12))
+                        .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .frame(minHeight: 32)
@@ -1901,14 +2023,15 @@ struct HomePlatformBadge: View {
     var body: some View {
         ZStack {
             Circle().fill(.ultraThinMaterial)
-            PlatformGlyph(platform: platform, contentMode: .fill)
-                .frame(width: size, height: size)
-                .clipShape(Circle())
+            // 按钮本体显示当前平台的线条图标，切平台后随之更新；
+            // 前景色渲染，深色下白、浅色下黑。
+            PlatformGlyph(platform: platform, size: size * 0.58)
+                .foregroundStyle(.primary)
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
         .overlay {
-            Circle().strokeBorder(.white.opacity(0.55), lineWidth: 2.4)
+            Circle().strokeBorder(Color.primary.opacity(0.28), lineWidth: 1.4)
         }
         .fixedSize()
     }
@@ -2070,10 +2193,15 @@ private struct RemoteAnnouncementCard: View {
 }
 #endif
 
-/// 汽水音乐没有歌单广场，用官方搜索按风格补一条内容，避免推荐页只有场景电台。
+/// 汽水推荐页的风格分区：华语精选走官方搜索（刷新时轮换
+/// cursor 取下一批），新歌速递走官方新歌榜（chartName 非空
+/// 时）。task 绑 refreshToken：下拉刷新真重拉官方接口，
+/// 不再因「已有数据」短路而永远停在首屏那批。
 struct QishuiDiscoverySection: View {
     let keyword: String
     let title: String
+    var refreshToken: Int = 0
+    var chartName: String?
     @State private var tracks: [Track] = []
 
     var body: some View {
@@ -2094,9 +2222,28 @@ struct QishuiDiscoverySection: View {
                 .padding(.top, 10)
             }
         }
-        .task(id: keyword) {
-            guard tracks.isEmpty else { return }
-            tracks = (try? await QishuiCatalogService.search(keyword, limit: 20)) ?? []
+        .task(id: "\(keyword)-\(refreshToken)") {
+            let loaded = await loadTracks()
+            // 新数据落地才替换；刷新失败保留旧内容，不闪空。
+            if !loaded.isEmpty { tracks = loaded }
         }
+    }
+
+    private func loadTracks() async -> [Track] {
+        if let chartName {
+            let charts = await QishuiCatalogService.charts(bypassCache: refreshToken > 0)
+            if let chart = charts.first(where: { $0.name.contains(chartName) }),
+               let detail = try? await QishuiCatalogService.chartTracks(id: chart.id, limit: 20) {
+                LXCatalogService.logSection(.sd, page: "推荐", section: title,
+                    endpoint: "/luna/pc/charts/\(chart.id)(\(chart.name))", count: detail.tracks.count)
+                return detail.tracks
+            }
+        }
+        let offset = (refreshToken % 4) * 20
+        let searched = (try? await QishuiCatalogService.search(
+            keyword, limit: 20, offset: offset)) ?? []
+        LXCatalogService.logSection(.sd, page: "推荐", section: title,
+            endpoint: "/luna/pc/search/track(q=\(keyword),cursor=\(offset))", count: searched.count)
+        return searched
     }
 }

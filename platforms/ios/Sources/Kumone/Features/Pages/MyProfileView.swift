@@ -278,7 +278,7 @@ struct MyProfileView: View {
     private func platformProfileHeader(
         name: String?,
         avatar: String?,
-        brand: String,
+        platform: LXCatalogPlatform,
         title: String,
         loggedIn: Bool,
         level: Int,
@@ -295,7 +295,7 @@ struct MyProfileView: View {
     ) -> some View {
         // 账号信息平铺在页面背景上，不套液态玻璃卡片。
         VStack(spacing: 10) {
-            headerStatsRow(avatar: avatar, brand: brand, loggedIn: loggedIn,
+            headerStatsRow(avatar: avatar, platform: platform, loggedIn: loggedIn,
                            topLeading: topLeading, bottomLeading: bottomLeading,
                            topTrailing: topTrailing, bottomTrailing: bottomTrailing,
                            statsLink: statsLink, avatarAction: avatarAction)
@@ -350,7 +350,7 @@ struct MyProfileView: View {
 
     private func headerStatsRow(
         avatar: String?,
-        brand: String,
+        platform: LXCatalogPlatform,
         loggedIn: Bool,
         topLeading: HeaderSlot,
         bottomLeading: HeaderSlot,
@@ -368,10 +368,10 @@ struct MyProfileView: View {
             Group {
                 if loggedIn, let avatar {
                     CachedAsyncImage(url: avatar.resizedImageURL(384)) {
-                        BrandIconView(name: brand)
+                        PlatformMarkPlaceholder(platform: platform, size: 100)
                     }
                 } else {
-                    BrandIconView(name: brand)
+                    PlatformMarkPlaceholder(platform: platform, size: 100)
                 }
             }
             .frame(width: 100, height: 100)
@@ -418,11 +418,18 @@ struct MyProfileView: View {
         .accessibilityLabel("\(slot.label) \(slot.value.map(Self.groupedCount) ?? "暂无数据")")
     }
 
-    private static func groupedCount(_ value: Int) -> String {
+    /// Cached: NumberFormatter creation is comparatively expensive and this
+    /// runs for every profile header stat on each render. Never mutated
+    /// after creation, so concurrent use is safe.
+    private static let groupedCountFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
         formatter.groupingSeparator = ","
-        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+        return formatter
+    }()
+
+    private static func groupedCount(_ value: Int) -> String {
+        groupedCountFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
     // MARK: Per-platform headers
@@ -431,7 +438,7 @@ struct MyProfileView: View {
         platformProfileHeader(
             name: qqMusic.profileName,
             avatar: qqMusic.avatarURL,
-            brand: "BrandQQ",
+            platform: .tx,
             title: "QQ 音乐",
             loggedIn: qqMusic.isLoggedIn,
             level: qqMusic.level,
@@ -456,7 +463,7 @@ struct MyProfileView: View {
         platformProfileHeader(
             name: kugou.profileName,
             avatar: kugou.avatarURL,
-            brand: "BrandKugou",
+            platform: .kg,
             title: "酷狗音乐",
             loggedIn: kugou.isLoggedIn,
             level: kugou.level,
@@ -481,7 +488,7 @@ struct MyProfileView: View {
         platformProfileHeader(
             name: qishui.profileName,
             avatar: qishui.avatarURL,
-            brand: "BrandQishui",
+            platform: .sd,
             title: "汽水音乐",
             loggedIn: qishui.isLoggedIn,
             level: 0,
@@ -514,40 +521,136 @@ struct MyProfileView: View {
         }
     }
 
-    /// Loads the header's 歌单 / 喜欢 counts with the exact playlist APIs
-    /// (and the same de-duplication) the playlist sections below use, so
-    /// both numbers always agree. Failures leave the slots on "—".
+    /// Loads the header's 歌单 / 喜欢 counts from the same cached
+    /// playlist summaries the sections below render, so both numbers
+    /// always agree without a second network request: cached counts
+    /// paint instantly, the profile refresh and the list load run
+    /// concurrently, and the list request itself is coalesced with
+    /// the section's. Failures leave the slots on "—".
     @MainActor
     private func loadHeaderCounts(_ platform: LXCatalogPlatform) async {
+        let started = Date()
+        let cache = PlatformPlaylistListCache.shared
         switch platform {
         case .tx:
             guard qqMusic.isLoggedIn else { return }
-            await qqMusic.refreshProfile()
-            guard let cookie = qqMusic.cookie,
-                  let lists = try? await QQMusicAPI.shared.userPlaylists(cookie: cookie) else { return }
-            var seen = Set<String>()
-            let unique = lists.filter { seen.insert($0.id).inserted }
-            headerPlaylistCounts[.tx] = unique.count
-            headerLikedCounts[.tx] = unique.first { $0.name.contains("我喜欢") }?.count
+            let account = PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
+            applyHeaderCounts(platform: .tx, cache: cache, account: account, started: started)
+            async let profileRefresh: Void = qqMusic.refreshProfile()
+            async let summaries = loadHeaderSummaries(cache: cache, account: account) {
+                guard let cookie = qqMusic.cookie else { return nil }
+                let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
+                var seen = Set<String>()
+                return lists.filter { seen.insert($0.id).inserted }.map {
+                    CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                          coverURL: $0.coverURL, trackCount: $0.count)
+                }
+            }
+            _ = await profileRefresh
+            if let summaries = await summaries {
+                headerPlaylistCounts[.tx] = summaries.count
+                headerLikedCounts[.tx] = summaries.first { $0.name.contains("我喜欢") }?.trackCount
+                PlaylistLoadTiming.log(
+                    category: "我的页分区", message: "QQ 头部计数已加载",
+                    detail: "歌单数：\(summaries.count) · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+            }
         case .kg:
             guard kugou.isLoggedIn else { return }
-            await kugou.refreshProfile()
-            guard let cookie = await kugou.cookieWithDevice(),
-                  let lists = try? await KugouAPI.shared.userPlaylists(cookie: cookie) else { return }
-            var seen = Set<String>()
-            let unique = lists.filter { seen.insert($0.id).inserted }
-            headerPlaylistCounts[.kg] = unique.count
-            headerLikedCounts[.kg] = unique.first { $0.name.contains("我喜欢") }?.count
+            let account = PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie)
+            applyHeaderCounts(platform: .kg, cache: cache, account: account, started: started)
+            // Device registration gates the playlist API, so resolve
+            // the cookie first; profile and list then run together.
+            guard let cookie = await kugou.cookieWithDevice() else { return }
+            async let profileRefresh: Void = kugou.refreshProfile()
+            async let summaries = loadHeaderSummaries(cache: cache, account: account) {
+                let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
+                var seen = Set<String>()
+                return lists.filter { seen.insert($0.id).inserted }.map {
+                    CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                          coverURL: $0.coverURL, trackCount: $0.count)
+                }
+            }
+            _ = await profileRefresh
+            if let summaries = await summaries {
+                headerPlaylistCounts[.kg] = summaries.count
+                headerLikedCounts[.kg] = summaries.first { $0.name.contains("我喜欢") }?.trackCount
+                PlaylistLoadTiming.log(
+                    category: "我的页分区", message: "酷狗头部计数已加载",
+                    detail: "歌单数：\(summaries.count) · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+            }
         case .sd:
             guard qishui.isLoggedIn else { return }
-            await qishui.refreshProfile()
-            guard let credential = qishui.credential,
-                  let lists = try? await QishuiCatalogService.myPlaylists(credential: credential) else { return }
-            headerPlaylistCounts[.sd] = lists.count
-            headerLikedCounts[.sd] = lists.first { $0.isLiked }?.trackCount
+            let account = PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId)
+            applyHeaderCounts(platform: .sd, cache: cache, account: account, started: started)
+            async let profileRefresh: Void = qishui.refreshProfile()
+            async let summaries = loadHeaderSummaries(cache: cache, account: account) {
+                guard let credential = qishui.credential else { return nil }
+                let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
+                var seen = Set<String>()
+                return lists.filter { seen.insert($0.id).inserted }.map {
+                    CachedPlaylistSummary(id: $0.id, name: $0.name,
+                                          coverURL: $0.coverURL, trackCount: $0.trackCount,
+                                          ownerId: $0.ownerId, isLiked: $0.isLiked)
+                }
+            }
+            _ = await profileRefresh
+            if let summaries = await summaries {
+                headerPlaylistCounts[.sd] = summaries.count
+                headerLikedCounts[.sd] = summaries.first { $0.isLiked }?.trackCount
+                PlaylistLoadTiming.log(
+                    category: "我的页分区", message: "汽水头部计数已加载",
+                    detail: "歌单数：\(summaries.count) · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+            }
         default:
             break
         }
+    }
+
+    /// Paints header counts from cache before any network work.
+    @MainActor
+    private func applyHeaderCounts(platform: LXCatalogPlatform,
+                                   cache: PlatformPlaylistListCache,
+                                   account: String, started: Date) {
+        guard let entry = cache.entry(platform: platform, account: account) else { return }
+        headerPlaylistCounts[platform] = entry.summaries.count
+        headerLikedCounts[platform] = platform == .sd
+            ? entry.summaries.first { $0.isLiked }?.trackCount
+            : entry.summaries.first { $0.name.contains("我喜欢") }?.trackCount
+        PlaylistLoadTiming.log(
+            category: "我的页分区", message: "\(platform.displayName)头部计数缓存命中",
+            detail: "歌单数：\(entry.summaries.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
+    }
+
+    /// Fresh cache short-circuits; otherwise the load coalesces with
+    /// the section's request for the same platform + account.
+    @MainActor
+    private func loadHeaderSummaries(
+        cache: PlatformPlaylistListCache, account: String,
+        fetch: @escaping () async throws -> [CachedPlaylistSummary]?
+    ) async -> [CachedPlaylistSummary]? {
+        // The platform is recoverable from the account fingerprint
+        // prefix ("tx:…", "kg:…", "sd:…").
+        let platform: LXCatalogPlatform
+        if account.hasPrefix("tx:") { platform = .tx }
+        else if account.hasPrefix("kg:") { platform = .kg }
+        else if account.hasPrefix("sd:") { platform = .sd }
+        else { return nil }
+        if let entry = cache.entry(platform: platform, account: account),
+           cache.isFresh(entry) {
+            return entry.summaries
+        }
+        return try? await cache.load(platform: platform, account: account) {
+            guard let summaries = try await fetch() else {
+                throw HeaderCountError.missingCredential
+            }
+            return summaries
+        }
+    }
+
+    private enum HeaderCountError: LocalizedError {
+        case missingCredential
+
+        var errorDescription: String? { "登录凭证缺失" }
     }
 
     private func previewAvatar() {
@@ -1155,7 +1258,7 @@ private struct MoumusicProfileEditorView: View {
                     }
                     if appearance.cardBackground != nil {
                         VStack(spacing: 8) {
-                            Text(nickname.isEmpty ? "Echo Music 用户" : nickname).font(.headline)
+                            Text(nickname.isEmpty ? "Cyanic 用户" : nickname).font(.headline)
                             Text("个人 ID：\(server.displayID)").font(.caption).profileCardForeground(.secondary)
                         }
                         .frame(maxWidth: .infinity)
@@ -1188,7 +1291,7 @@ private struct MoumusicProfileEditorView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     }
 
-                    Text("保存后会用于 Echo Music 个人 ID 卡片。建议使用稳定的 HTTPS 图片地址。")
+                    Text("保存后会用于 Cyanic 个人 ID 卡片。建议使用稳定的 HTTPS 图片地址。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -1320,7 +1423,7 @@ private struct SupportView: View {
                 VStack(spacing: 8) {
                     Text("感谢支持")
                         .font(.system(size: 34, weight: .semibold, design: .serif))
-                    Text("如果 Echo Music 对你有帮助，欢迎请开发者喝一杯咖啡。")
+                    Text("如果 Cyanic 对你有帮助，欢迎请开发者喝一杯咖啡。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

@@ -618,17 +618,46 @@ actor KugouAPI {
     }
 
     /// Songs of one cloud playlist, as raw provider dictionaries (normalised by the caller).
-    func cloudPlaylistSongs(id: String, cookie: String) async throws -> [[String: Any]] {
+    ///
+    /// Pages through `begin_idx` in 300-song pages until a short page
+    /// ends the list — the previous single request silently truncated
+    /// playlists past 300 tracks. `onProgress` receives the
+    /// accumulated rows after each page so detail pages can paint the
+    /// first page while later pages are still in flight.
+    func cloudPlaylistSongs(id: String, cookie: String,
+                            onProgress: (@Sendable ([[String: Any]]) -> Void)? = nil
+    ) async throws -> [[String: Any]] {
         let fields = Self.cookieFields(cookie)
-        let root = try await androidRequest(
-            path: "/pubsongs/v2/get_other_list_file_nofilt", method: "GET",
-            query: ["area_code": "1", "begin_idx": "0", "plat": "1", "type": "1", "mode": "1",
-                    "personal_switch": "1", "extend_fields": "abtags,hot_cmt,popularization",
-                    "pagesize": "300", "global_collection_id": id,
-                    "userid": fields["userid"] ?? "0", "token": fields["token"] ?? ""],
-            body: nil, router: nil, fields: fields)
-        let payload = root["data"] as? [String: Any]
-        return (payload?["songs"] as? [[String: Any]]) ?? (payload?["info"] as? [[String: Any]]) ?? []
+        let pageSize = 300
+        var accumulated: [[String: Any]] = []
+        var lastPageSignature: String?
+        for page in 0..<20 {
+            if Task.isCancelled { throw CancellationError() }
+            let root = try await androidRequest(
+                path: "/pubsongs/v2/get_other_list_file_nofilt", method: "GET",
+                query: ["area_code": "1", "begin_idx": "\(page * pageSize)", "plat": "1", "type": "1", "mode": "1",
+                        "personal_switch": "1", "extend_fields": "abtags,hot_cmt,popularization",
+                        "pagesize": "\(pageSize)", "global_collection_id": id,
+                        "userid": fields["userid"] ?? "0", "token": fields["token"] ?? ""],
+                body: nil, router: nil, fields: fields)
+            let payload = root["data"] as? [String: Any]
+            let batch = (payload?["songs"] as? [[String: Any]])
+                ?? (payload?["info"] as? [[String: Any]]) ?? []
+            // If the gateway ever ignores begin_idx it would repeat
+            // page one forever; an identical page signature ends
+            // the walk instead of duplicating tracks.
+            func rowIdentity(_ row: [String: Any]?) -> String {
+                guard let row else { return "" }
+                return Self.text(in: row, keys: ["hash", "audio_id", "songname", "name", "filename"]) ?? ""
+            }
+            let signature = "\(batch.count)|\(rowIdentity(batch.first))|\(rowIdentity(batch.last))"
+            if signature == lastPageSignature { break }
+            lastPageSignature = signature
+            accumulated += batch
+            onProgress?(accumulated)
+            if batch.count < pageSize { break }
+        }
+        return accumulated
     }
     // MARK: - 官方收藏 / 关注
 
@@ -930,6 +959,55 @@ actor KugouAPI {
                 .replacingOccurrences(of: "http://", with: "https://")
             return SingerSummary(id: id, name: name, avatarURL: avatar)
         }
+    }
+
+    // MARK: - 每日推荐（推荐页官方数据）
+
+    /// 酷狗官方每日推荐：gateway `/everyday/v1/get_song_recommend`
+    /// （x-router: everyday.kugou.com，与 KuGouMusicApi 的
+    /// everyday_recommend 同路由）。未登录也能拉（按设备 mid
+    /// 出推荐），登录后带 token/userid 出个性化结果。路由被拒
+    /// 时再试一次不带 x-router 的同路径；两路都空则返回空，
+    /// 由推荐页退回歌单广场派生。歌曲行复用目录层解析，
+    /// 与榜单/搜索同一套 Track 形态。
+    func everydayRecommendTracks(cookie: String?) async -> [Track] {
+        let fields = cookie.map { Self.cookieFields($0) } ?? [:]
+        for router in ["everyday.kugou.com", nil] as [String?] {
+            do {
+                let root = try await androidRequest(
+                    path: "/everyday/v1/get_song_recommend", method: "GET",
+                    query: ["platform": "ios"], body: nil, router: router, fields: fields)
+                let data = root["data"] as? [String: Any] ?? [:]
+                let rows = (data["song_list"] as? [[String: Any]])
+                    ?? (data["list"] as? [[String: Any]])
+                    ?? (data["songs"] as? [[String: Any]])
+                    ?? (data["info"] as? [[String: Any]])
+                    ?? (root["song_list"] as? [[String: Any]]) ?? []
+                var seen: Set<String> = []
+                let tracks: [Track] = rows.compactMap { row in
+                    var item = row
+                    // 每日推荐行与榜单行同形：filename 是「歌手 - 歌名」。
+                    let parts = (Self.text(in: row, keys: ["filename"]) ?? "").components(separatedBy: " - ")
+                    if parts.count >= 2 {
+                        item["singername"] = parts[0]
+                        item["songname"] = parts.dropFirst().joined(separator: " - ")
+                    }
+                    if let hash = Self.text(in: row, keys: ["320hash"]), !hash.isEmpty { item["hash_320"] = hash }
+                    if let hash = Self.text(in: row, keys: ["sqhash"]), !hash.isEmpty { item["hash_flac"] = hash }
+                    if let cover = Self.text(in: row, keys: ["album_sizable_cover"]) { item["img"] = cover }
+                    return LXCatalogService.parseTrack(item, source: .kg)
+                }.filter { seen.insert($0.playbackKey).inserted }
+                Task { @MainActor in
+                    DiagnosticLogStore.shared.append(level: tracks.isEmpty ? .warning : .info, category: "Kugou", message: "每日推荐(everyday)", detail: "interface=/everyday/v1/get_song_recommend router=\(router ?? "none") rows=\(rows.count) parsed=\(tracks.count) dataKeys=\(data.keys.sorted().joined(separator: ","))")
+                }
+                if !tracks.isEmpty { return tracks }
+            } catch {
+                Task { @MainActor in
+                    DiagnosticLogStore.shared.append(level: .warning, category: "Kugou", message: "每日推荐(everyday)失败", detail: "interface=/everyday/v1/get_song_recommend router=\(router ?? "none") error=\(error.localizedDescription)")
+                }
+            }
+        }
+        return []
     }
 
     private func baseParameters(clientTime: Int) -> [String: String] {

@@ -469,6 +469,8 @@ final class DiscoverViewModel: ObservableObject {
             if effectiveGeneration == 0 {
                 let playlists = try await NeteaseAPI.personalizedPlaylists(
                     limit: 50, bypassCache: rotating)
+                LXCatalogService.logSection(.wy, page: "发现", section: "推荐歌单",
+                    endpoint: "/api/personalized/playlist", count: playlists.count)
                 return (playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
             }
             let pool = try await NeteaseAPI.personalizedPlaylists(
@@ -493,9 +495,13 @@ final class DiscoverViewModel: ObservableObject {
                 picked += Self.seededShuffle(previous, seed: seed &+ 2)
             }
             next.cycleReset = unseen.count < 50
+            LXCatalogService.logSection(.wy, page: "发现", section: "推荐歌单",
+                endpoint: "/api/personalized/playlist(limit=100池轮换)", count: min(picked.count, 50))
             return (Array(picked.prefix(50)), [], next)
         case "排行榜":
             let toplists = try await NeteaseAPI.toplists(bypassCache: rotating)
+            LXCatalogService.logSection(.wy, page: "发现", section: "排行榜",
+                endpoint: "/api/toplist", count: toplists.count)
             return (toplists.map(Item.toplist), [], next)
         case "精品歌单":
             // 刷新用上次响应给的游标取下一批；非刷新重载用
@@ -514,6 +520,9 @@ final class DiscoverViewModel: ObservableObject {
             } else {
                 next.highQualityNextBefore = 0
             }
+            LXCatalogService.logSection(.wy, page: "发现", section: "精品歌单",
+                endpoint: "/api/playlist/highquality/list(lasttime=\(before))",
+                count: response.playlists.count)
             return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
         default:
             var offset = state.topOffset
@@ -530,6 +539,9 @@ final class DiscoverViewModel: ObservableObject {
             next.topTotal = response.total ?? state.topTotal
             // offset 窗口不重叠推进；回绕到 0 即新周期。
             next.cycleReset = rotating && offset == 0 && state.topOffset != 0
+            LXCatalogService.logSection(.wy, page: "发现", section: "分类歌单·\(category)",
+                endpoint: "/api/playlist/list(cat=\(category),offset=\(offset))",
+                count: response.playlists.count)
             return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
         }
     }
@@ -544,30 +556,38 @@ final class DiscoverViewModel: ObservableObject {
     private func fetchRecommended(rotating: Bool, state: RotationState) async throws
         -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
         // 空结果的重试统一在 load() 里做，这里只取一次。
-        // 刷新时 variety=true：推荐流本身确定性返回，靠它换
-        // 一批/换顺序，否则连刷两次一模一样。
-        let content = await LXCatalogService.recommendedContent(
-            platform: platform, limit: 30, variety: rotating)
+        // 刷新时把轮换代次传给目录层：官方广场分页/官方日推
+        // 窗口/汽水场景都按代次推进，连刷不重复同一批。
         var next = state
         next.generation = rotating ? state.generation + 1 : state.generation
+        let content = await LXCatalogService.recommendedContent(
+            platform: platform, limit: 30, variety: rotating, generation: next.generation)
         if content.playlists.isEmpty, platform == .sd {
             let feed = (try? await QishuiCatalogService.feed(
-                preference: rotating ? "fresh" : nil, limit: 30)) ?? []
+                preference: rotating ? "fresh" : nil, limit: 30,
+                sessionCount: next.generation + 1)) ?? []
             return ([], feed.isEmpty ? content.tracks : feed, next)
         }
-        // 汽水推荐是场景卡（服务端顺序固定）：刷新时按代次
-        // 播种洗牌轮换，其余平台 variety 已换批/换序。
+        // 汽水推荐是官方场景卡（服务端顺序固定，场景列表本身
+        // 稳定属官方行为）：刷新时按代次播种洗牌轮换展示顺序，
+        // 场景内歌曲每次点开都现拉官方推荐流。其余平台已按
+        // 代次推进官方分页。
         let playlists = rotating && platform == .sd
             ? Self.seededShuffle(
                 content.playlists,
                 seed: Self.rotationSeed(key: cacheKey("推荐歌单"), generation: next.generation))
             : content.playlists
+        LXCatalogService.logSection(platform, page: "发现", section: "推荐歌单",
+            endpoint: platform == .sd ? "/luna/pc/feed/mode" : "官方歌单广场(page=\(1 + (next.generation % 5)))",
+            count: playlists.count)
         return (playlists.map(Item.playlist), [], next)
     }
 
     private func fetchToplists(rotating: Bool, state: RotationState) async throws
         -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
-        let charts = await LXCatalogService.officialToplists(platform: platform)
+        // 刷新时绕过榜单列表缓存真发请求；榜单列表本身更新
+        // 慢，内容不变属官方行为（榜单歌曲在详情页实时拉）。
+        let charts = await LXCatalogService.officialToplists(platform: platform, fresh: rotating)
         var next = state
         next.generation = rotating ? state.generation + 1 : state.generation
         return (charts.map(Item.playlist), [], next)
@@ -576,9 +596,24 @@ final class DiscoverViewModel: ObservableObject {
     private func fetchFeatured(rotating: Bool, state: RotationState) async throws
         -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
         if platform == .sd {
-            return try await fetchGenre(keyword: "精品", rotating: rotating, state: state)
+            // 汽水没有精品歌单广场：精品位用官方发现页热歌
+            // （discover_top_song_list），刷新时窗口轮换批次，
+            // 不再搜「精品」关键词冒充精选。
+            var next = state
+            next.generation = rotating ? state.generation + 1 : state.generation
+            let pool = await QishuiCatalogService.discoverTopTracks(limit: 90)
+            if pool.isEmpty {
+                return try await fetchGenre(keyword: "精品", rotating: rotating, state: state)
+            }
+            let windowed = LXCatalogService.rotatedWindow(
+                pool, start: next.generation * 30, take: 30)
+            next.cycleReset = rotating && next.generation * 30 >= pool.count
+            LXCatalogService.logSection(.sd, page: "发现", section: "精品歌单",
+                endpoint: "/luna/pc/discover(discover_top_song_list)", count: windowed.count)
+            return ([], windowed, next)
         }
-        // 精品按页轮换：刷新取下一页，超过第 5 页回绕到第 1 页。
+        // QQ/酷狗没有网易云式精品歌单官方分类：精品位派生自
+        // 官方歌单广场「最热」分页，刷新取下一页、超 5 页回绕。
         var page = state.lxPage
         if rotating {
             page = state.lxPage + 1
@@ -590,6 +625,11 @@ final class DiscoverViewModel: ObservableObject {
         next.generation = rotating ? state.generation + 1 : state.generation
         next.lxPage = sorted.isEmpty && page != 1 ? 1 : page
         next.cycleReset = rotating && page == 1 && state.lxPage != 1
+        LXCatalogService.logSection(platform, page: "发现", section: "精品歌单",
+            endpoint: platform == .tx
+                ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=5,page=\(page))"
+                : "yueku/v9/special/getSpecial(t=6,p=\(page))",
+            count: sorted.count)
         return (sorted.map(Item.playlist), [], next)
     }
 
@@ -608,20 +648,28 @@ final class DiscoverViewModel: ObservableObject {
                 keyword, limit: 30, offset: offset)) ?? []
             next.qishuiOffset = songs.isEmpty && offset != 0 ? 0 : offset
             next.cycleReset = rotating && offset == 0 && state.qishuiOffset != 0
+            LXCatalogService.logSection(.sd, page: "发现", section: "分类歌曲·\(keyword)",
+                endpoint: "/luna/pc/search/track(q=\(keyword),cursor=\(offset))", count: songs.count)
             return ([], songs, next)
         }
-        // 首屏保持原样：合并前两页。刷新只发一发请求，取轮换页。
+        // 曲风分类走官方分类数据：QQ 按官方歌单标签走广场
+        // 分页（tagSonglists，标签缺失时退回官方搜索），酷狗
+        // 走官方歌单搜索。首屏合并前两页，刷新只发一发请求
+        // 取轮换页。
         if !rotating, state.generation == 0 {
             var merged: [LXPlaylistSummary] = []
             var seen = Set<String>()
             for page in 1...2 {
-                let batch = try await LXCatalogService.searchSonglists(
-                    keyword, platform: platform, page: page, limit: 30)
+                let batch = try await LXCatalogService.tagSonglists(
+                    platform: platform, category: keyword, page: page, limit: 30)
                 for playlist in batch where seen.insert("\(playlist.source.rawValue)|\(playlist.id)").inserted {
                     merged.append(playlist)
                 }
                 if batch.count < 30 { break }
             }
+            LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
+                endpoint: platform == .tx ? "playlist.PlayListPlazaServer/get_playlist_by_tag" : "msearchretry.kugou.com/api/v3/search/special",
+                count: merged.count)
             return (merged.map(Item.playlist), [], next)
         }
         var page = state.lxPage
@@ -629,10 +677,13 @@ final class DiscoverViewModel: ObservableObject {
             page = state.lxPage + 1
             if page > 4 { page = 1 }
         }
-        let batch = try await LXCatalogService.searchSonglists(
-            keyword, platform: platform, page: page, limit: 30)
+        let batch = try await LXCatalogService.tagSonglists(
+            platform: platform, category: keyword, page: page, limit: 30)
         next.lxPage = batch.isEmpty && page != 1 ? 1 : page
         next.cycleReset = rotating && page == 1 && state.lxPage != 1
+        LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
+            endpoint: platform == .tx ? "playlist.PlayListPlazaServer/get_playlist_by_tag(page=\(page))" : "msearchretry.kugou.com/api/v3/search/special(page=\(page))",
+            count: batch.count)
         return (batch.map(Item.playlist), [], next)
     }
 }
@@ -669,9 +720,8 @@ struct DiscoverView: View {
                                 settings.homeRecommendationPlatform = platform
                             } label: {
                                 HStack(spacing: 8) {
-                                    PlatformGlyph(platform: platform, contentMode: .fill)
-                                        .frame(width: 28, height: 28)
-                                        .clipShape(Circle())
+                                    PlatformGlyph(platform: platform, size: 28)
+                                        .foregroundStyle(.primary)
                                     Text(platform.displayName)
                                     if barPlatform == platform {
                                         Image(systemName: "checkmark")
