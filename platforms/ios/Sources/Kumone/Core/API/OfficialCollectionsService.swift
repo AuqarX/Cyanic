@@ -1,15 +1,12 @@
 import Foundation
 
-/// Unified official-collections layer for the six account platforms
-/// （网易云 / QQ / 酷狗 / 汽水 / 酷我 / 咪咕）.
+/// Unified official-collections layer for the four account platforms
+/// （网易云 / QQ / 酷狗 / 汽水）.
 ///
 /// Reads and writes go through each provider's official endpoints with the
 /// signed-in session. Every write is verified by reading the official state
 /// back; only then is the local `FavoritesStore` mirror updated, so the
-/// local state never pretends an official change succeeded. Kuwo has no
-/// account system and Migu exposes no verified official collection
-/// endpoints, so both report `hasOfficialAccount == false` and callers fall
-/// back to local-only收藏 with honest copy.
+/// local state never pretends an official change succeeded.
 @MainActor
 enum OfficialCollectionsService {
 
@@ -83,7 +80,7 @@ enum OfficialCollectionsService {
     static func hasOfficialAccount(_ platform: LXCatalogPlatform) -> Bool {
         switch platform {
         case .wy, .tx, .kg, .sd: return true
-        case .kw, .mg, .aggregate: return false
+        case .aggregate: return false
         }
     }
 
@@ -93,7 +90,7 @@ enum OfficialCollectionsService {
         case .tx: return QQMusicSessionStore.shared.isLoggedIn
         case .kg: return KugouSessionStore.shared.isLoggedIn
         case .sd: return QishuiSessionStore.shared.isLoggedIn
-        case .kw, .mg, .aggregate: return false
+        case .aggregate: return false
         }
     }
 
@@ -194,7 +191,7 @@ enum OfficialCollectionsService {
                 albumError: albumError, artistError: artistError, playlistError: playlistError)
             logCollections("汽水收藏读取完成", detail: "albums=\(result.albums.count) artists=\(result.artists.count) playlists=\(result.playlists.count) errors=\(result.failedSectionNames.joined(separator: "/"))", failed: result.hasAnySectionError)
             return result
-        case .kw, .mg, .aggregate:
+        case .aggregate:
             return Collections()
         }
     }
@@ -224,7 +221,7 @@ enum OfficialCollectionsService {
                 guard let credential = QishuiSessionStore.shared.credential else { return nil }
                 let artists = try await QishuiCatalogService.collectedArtists(credential: credential)
                 return artists.contains { $0.id == artistID || $0.name == name }
-            case .kw, .mg, .aggregate:
+            case .aggregate:
                 return nil
             }
         } catch {
@@ -276,7 +273,7 @@ enum OfficialCollectionsService {
             // QishuiCatalogService verifies by reading back internally.
             try await QishuiCatalogService.setArtistCollected(id: artistID, collected: followed,
                                                               credential: credential)
-        case .kw, .mg, .aggregate:
+        case .aggregate:
             throw ServiceError.message("\(platform.displayName)暂无官方关注接口")
         }
         mirrorArtist(platform: platform, artistID: artistID, name: name,
@@ -317,7 +314,7 @@ enum OfficialCollectionsService {
                 let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
                 guard let match = lists.first(where: { $0.id == playlistID }) else { return false }
                 return match.isOwned || match.isLiked
-            case .kw, .mg, .aggregate:
+            case .aggregate:
                 return nil
             }
         } catch {
@@ -347,7 +344,7 @@ enum OfficialCollectionsService {
                 guard let credential = QishuiSessionStore.shared.credential else { return nil }
                 let lists = try await QishuiCatalogService.collectedPlaylists(credential: credential)
                 return lists.contains { $0.id == playlistID }
-            case .kw, .mg, .aggregate:
+            case .aggregate:
                 return nil
             }
         } catch {
@@ -399,7 +396,7 @@ enum OfficialCollectionsService {
             // QishuiCatalogService verifies by reading back internally.
             try await QishuiCatalogService.setPlaylistCollected(id: playlistID, collected: collected,
                                                                 credential: credential)
-        case .kw, .mg, .aggregate:
+        case .aggregate:
             throw ServiceError.message("\(platform.displayName)暂无官方收藏接口")
         }
         mirrorPlaylist(platform: platform, playlistID: playlistID, name: name,

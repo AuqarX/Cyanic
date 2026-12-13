@@ -184,7 +184,7 @@ extension EnvironmentValues {
 /// 所有歌手详情页共用的背景：由当前歌手照片生成。
 /// 照片模糊铺满整页给页面染色，取色渐变垫底，再压一层深色融合，
 /// Hero 里的清晰照片底部渐隐到这层背景上，没有矩形边界、
-/// 没有固定色背景。网易版与 LX 版（QQ/酷狗/酷我/咪咕/汽水等）
+/// 没有固定色背景。网易版与 LX 版（QQ/酷狗/汽水等）
 /// 都走这里，入口不同、背景规则一致。
 struct ArtistFusedBackground: View {
     let imageURL: URL?

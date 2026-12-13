@@ -80,7 +80,7 @@ final class DiscoverViewModel: ObservableObject {
         case failed(String)
     }
 
-    @Published var platform: LXCatalogPlatform = .kw
+    @Published var platform: LXCatalogPlatform = .wy
     @Published var category = "推荐歌单"
     @Published var items: [Item] = []
     /// 汽水曲风分类的歌曲结果（没有歌单广场时出歌曲）。
@@ -341,9 +341,7 @@ final class DiscoverViewModel: ObservableObject {
                 if rotating, requested == "排行榜" {
                     // 榜单本身稳定：以更新时间作为刷新反馈，
                     // 榜单歌曲在详情页实时取最新。
-                    let formatter = DateFormatter()
-                    formatter.dateFormat = "HH:mm"
-                    ToastCenter.shared.show("榜单已更新 · \(formatter.string(from: Date()))")
+                    ToastCenter.shared.show("榜单已更新 · \(Formatters.clockTime(Date()))")
                 } else if rotating, hadContent, identical {
                     ToastCenter.shared.show("已是最新内容")
                 }
@@ -678,18 +676,6 @@ struct DiscoverView: View {
                                     if barPlatform == platform {
                                         Image(systemName: "checkmark")
                                     }
-                                }
-                            }
-                        }
-                        if settings.bilibiliMode != .disabled {
-                            Button {
-                                UserDefaults.standard.set(true, forKey: "moumusic.home.bilibiliActive")
-                            } label: {
-                                HStack(spacing: 8) {
-                                    BrandIconView(name: "BrandBilibili", contentMode: .fill)
-                                        .frame(width: 28, height: 28)
-                                        .clipShape(Circle())
-                                    Text("哔哩哔哩")
                                 }
                             }
                         }

@@ -313,33 +313,6 @@ struct TrackRow: View, Equatable {
         }
     }
 
-    private var sourceName: String {
-        LXCatalogPlatform.displayName(for: track.source ?? track.sourceMetadata["source"])
-    }
-
-    private var qualityName: String {
-        if isCurrent, let served = servedQuality {
-            return AudioQuality.resolvedDisplayName(served)
-        }
-        // A global playback preference is only a request. It must not be
-        // shown as this song's actual quality before the LX source resolves
-        // the URL. Catalogue metadata can provide a conservative hint; if it
-        // cannot, wait until playback reports the served quality.
-        for lxType in ["flac24bit", "flac", "320k", "128k"]
-            where hasQualitySize(lxType) {
-            return AudioQuality(lxType: lxType)?.sourceDisplayName ?? lxType
-        }
-        return "待检测"
-    }
-
-    private func hasQualitySize(_ lxType: String) -> Bool {
-        guard let raw = track.sourceMetadata["lx.quality.\(lxType).size"] else { return false }
-        let numeric = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .prefix { $0.isNumber || $0 == "." }
-        guard let value = Double(String(numeric)) else { return false }
-        return value > 0
-    }
-
     @ViewBuilder
     private var contextMenuItems: some View {
         Button("播放") { onPlay() }

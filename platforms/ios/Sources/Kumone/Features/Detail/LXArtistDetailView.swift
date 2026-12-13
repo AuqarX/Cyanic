@@ -36,7 +36,7 @@ private final class LXArtistDetailViewModel: ObservableObject {
             if !exactMatches.isEmpty {
                 tracks = exactMatches
             } else {
-                // QQ/KuGou/Kuwo sometimes return artist aliases or omit the
+                // QQ/KuGou sometimes return artist aliases or omit the
                 // artist field on part of a valid result. Keeping the
                 // provider-ranked response is preferable to a blank artist
                 // page, and it still stays inside the selected source.
@@ -64,7 +64,7 @@ private final class LXArtistDetailViewModel: ObservableObject {
 /// Layout mirrors the NetEase artist page (full-bleed hero, glass buttons,
 /// preview list). Follow syncs through the platform's official endpoint
 /// where one exists （网易云/QQ/酷狗/汽水） and mirrors into the local
-///收藏歌手 list; 酷我/咪咕 have no official follow endpoint and stay
+///收藏歌手 list; sources without an official follow endpoint stay
 /// local-only with honest copy. Sections without LX data behind them
 /// (latest-release/albums/similar) are dropped rather than faked.
 struct LXArtistDetailView: View {
@@ -273,7 +273,7 @@ struct LXArtistDetailView: View {
             }
         case .tx, .kg:
             resolvedArtistID = await LXCatalogService.resolveArtistID(source: source, name: artistName)
-        case .kw, .mg, .aggregate:
+        case .aggregate:
             break
         }
     }
@@ -331,7 +331,7 @@ struct LXArtistDetailView: View {
                     name: artistName, coverURL: resolvedImageURL?.absoluteString,
                     subtitle: source.displayName, collected: target)
                 followState = target
-                let note = source == .mg ? "咪咕官方关注接口未开放" : "\(source.displayName)暂无官方同步"
+                let note = "\(source.displayName)暂无官方同步"
                 ToastCenter.shared.show(target ? "已关注歌手到本地 · \(note)" : "已取消关注")
             }
         }

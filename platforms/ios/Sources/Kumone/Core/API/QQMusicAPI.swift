@@ -1592,14 +1592,6 @@ actor QQMusicAPI {
             && normalized.lowercased() != "undefined"
     }
 
-    private static func credentialKey(in fields: [String: String]) -> String {
-        for key in ["qqmusic_key", "qm_keyst", "musickey", "music_key", "p_skey", "skey",
-                    "psrf_access_token", "psrf_qq_access_token"] {
-            if let value = fields[key], !value.isEmpty { return value }
-        }
-        return ""
-    }
-
     /// Credential used for g_tk hashing: every key `hasMusicCredential`
     /// accepts, in the web client's preference order. Missing `qm_keyst`
     /// here hashed an empty string and made the legacy collection cgi

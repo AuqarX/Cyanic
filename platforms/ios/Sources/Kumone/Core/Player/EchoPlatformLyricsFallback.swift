@@ -2,19 +2,15 @@ import Foundation
 
 /// Echo platform lyric supply feeding the MeloX engine when MeloX's own
 /// sources (NetEase / AMLL TTML / QQ Music / custom source) find nothing:
-/// Bilibili subtitle tracks, LX user-API scripts, LX catalogues
-/// (Kuwo / Kugou / QQ / Migu / Qishui) and cross-platform catalogue
-/// matches. All texts are parsed with MeloX's `LyricParser`; LX verbatim
-/// payloads (`[mm:ss.xxx]<offsetMs,durMs>word`) are first converted to
+/// LX user-API scripts, LX catalogues (Kugou / QQ / Qishui) and
+/// cross-platform catalogue matches. All texts are parsed with MeloX's
+/// `LyricParser`; LX verbatim payloads
+/// (`[mm:ss.xxx]<offsetMs,durMs>word`) are first converted to
 /// NetEase YRC so MeloX's syllable parser can read them.
 nonisolated enum EchoPlatformLyricsFallback {
     static func lines(for track: Track) async -> [LyricLine] {
         let sourceKey = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
         #if os(iOS)
-        if sourceKey == "bili" {
-            let lines = await bilibiliLines(for: track)
-            if !lines.isEmpty { return lines }
-        }
         if !sourceKey.isEmpty,
            await LXSourceStore.shared.selectedSource != nil,
            let lx = try? await LXUserAPIService.shared.resolveLyrics(for: track) {
@@ -28,7 +24,7 @@ nonisolated enum EchoPlatformLyricsFallback {
             let lines = parse(native: native)
             if !lines.isEmpty { return lines }
         }
-        for platform in ["tx", "wy", "kw", "kg", "mg"] where platform != sourceKey {
+        for platform in ["tx", "wy", "kg"] where platform != sourceKey {
             guard let matched = await LXCatalogService.matchingTrack(track, on: platform),
                   let native = try? await LXCatalogService.nativeLyrics(for: matched) else {
                 continue
@@ -130,62 +126,4 @@ nonisolated enum EchoPlatformLyricsFallback {
         }
         return milliseconds
     }
-
-    #if os(iOS)
-    /// Bilibili videos: the video's own subtitle track becomes the lyric
-    /// sheet (Chinese first, then AI, then translated), line-synchronized.
-    private static func bilibiliLines(for track: Track) async -> [LyricLine] {
-        let cookie = await BilibiliSessionStore.shared.cookie
-        let bvid = track.sourceMetadata["bvid"] ?? track.sourceMetadata["songmid"] ?? ""
-        guard let video = try? await BilibiliAPI.shared.videoDetail(bvid: bvid, cookie: cookie),
-              let cid = video.cid else {
-            await DiagnosticLogStore.shared.append(
-                level: .warning, category: "哔哩哔哩播放",
-                message: "听视频：读取视频详情失败，无法获取字幕", detail: bvid)
-            return []
-        }
-        var tracks = video.subtitles
-        if let extra = try? await BilibiliAPI.shared.subtitleTracks(
-            bvid: video.bvid, aid: video.aid, cid: cid, cookie: cookie) {
-            for item in extra where !tracks.contains(where: {
-                $0.language == item.language
-                    && $0.isAIGenerated == item.isAIGenerated
-                    && $0.isTranslated == item.isTranslated
-            }) { tracks.append(item) }
-        }
-        let ranked = tracks.sorted { lhs, rhs in
-            func score(_ s: BilibiliAPI.Subtitle) -> Int {
-                (s.language.lowercased().contains("zh") ? 0 : 4)
-                    + (s.isAIGenerated ? 1 : 0)
-                    + (s.isTranslated ? 2 : 0)
-            }
-            return score(lhs) < score(rhs)
-        }
-        if ranked.isEmpty {
-            await DiagnosticLogStore.shared.append(
-                level: .info, category: "哔哩哔哩播放",
-                message: "听视频：该视频没有字幕",
-                detail: video.bvid + (cookie == nil ? "（未登录，AI 字幕需要登录账号）" : ""))
-        }
-        for chosen in ranked {
-            guard let cues = try? await BilibiliAPI.shared.subtitleCues(for: chosen, cookie: cookie),
-                  !cues.isEmpty else { continue }
-            let sorted = cues
-                .map { (start: $0.start, text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                .filter { !$0.text.isEmpty }
-                .sorted { $0.start < $1.start }
-            guard !sorted.isEmpty else { continue }
-            return sorted.enumerated().map { index, cue in
-                let nextStart = index + 1 < sorted.count ? sorted[index + 1].start : cue.start + 4
-                return LyricLine(
-                    id: "bili:\(index)",
-                    time: cue.start,
-                    duration: max(nextStart - cue.start, 0.1),
-                    timingKind: .lineSynchronized,
-                    text: cue.text)
-            }
-        }
-        return []
-    }
-    #endif
 }

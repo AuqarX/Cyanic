@@ -2,8 +2,7 @@ import SwiftUI
 
 /// 「我的收藏」：右上角切换平台，查看各平台官方收藏
 /// （收藏专辑 / 关注歌手 / 收藏歌单，数据走官方接口）。
-/// 酷我无账号体系、咪咕官方收藏接口未开放，这两个平台显示本地收藏
-/// 并在页面顶部明说；「本地」平台保留原有本地收藏口径。
+/// 「本地」平台保留原有本地收藏口径。
 struct CollectionsView: View {
     private enum Tab: String, CaseIterable, Identifiable {
         case albums = "专辑"
@@ -14,7 +13,7 @@ struct CollectionsView: View {
     }
 
     private enum CollectionPlatform: String, CaseIterable, Identifiable {
-        case wy, tx, kg, sd, kw, mg, local
+        case wy, tx, kg, sd, local
 
         var id: String { rawValue }
 
@@ -59,10 +58,6 @@ struct CollectionsView: View {
                 .frame(maxWidth: 340)
                 .padding(.horizontal, Theme.Layout.contentInset)
                 .padding(.top, 12)
-
-                if let notice = localNotice {
-                    noticeBanner(notice)
-                }
 
                 if loadState == .loaded, collections.hasAnySectionError {
                     sectionErrorBanner
@@ -132,14 +127,6 @@ struct CollectionsView: View {
         .accessibilityLabel("切换收藏平台，当前\(platform.displayName)")
     }
 
-    private var localNotice: String? {
-        switch platform {
-        case .kw: return "酷我暂无账号登录，显示本地收藏"
-        case .mg: return "咪咕官方收藏接口未开放，显示本地收藏"
-        default: return nil
-        }
-    }
-
     /// One or more official sections failed while the rest loaded: say so
     /// up front (the affected tab shows the detailed error) and offer retry.
     private var sectionErrorBanner: some View {
@@ -164,19 +151,6 @@ struct CollectionsView: View {
             Task { await load() }
         }
         .frame(minHeight: 300)
-    }
-
-    private func noticeBanner(_ text: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "info.circle")
-            Text(text)
-                .font(.footnote)
-            Spacer(minLength: 0)
-        }
-        .foregroundStyle(.secondary)
-        .padding(12)
-        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .padding(.horizontal, Theme.Layout.contentInset)
     }
 
     // MARK: - Loading

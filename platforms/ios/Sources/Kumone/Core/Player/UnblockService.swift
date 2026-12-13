@@ -9,8 +9,7 @@ import os.log
 ///
 /// Provider order mirrors UnblockNeteaseMusic/server:
 /// 1. pyncmd — GD Studio API, resolves by the ORIGINAL NetEase id (best fidelity)
-/// 2. kuwo   — fuzzy search + duration match (±5 s), then convert_url
-/// 3. kugou  — fuzzy search + duration match, tracker URL
+/// 2. kugou  — fuzzy search + duration match, tracker URL
 enum UnblockService {
     private static let log = Logger(subsystem: "im.missuo.kumone", category: "unblock")
 
@@ -23,14 +22,8 @@ enum UnblockService {
         if let url = await pyncmd(track) {
             return Resolved(url: url, source: "pyncmd")
         }
-        // kugou before kuwo: kuwo's convert_url increasingly serves a
-        // "请在酷我音乐APP播放" promo clip instead of the real audio, so keep it
-        // as the last resort rather than the first fallback (#44).
         if let url = await kugou(track) {
             return Resolved(url: url, source: String(localized: "酷狗音乐"))
-        }
-        if let url = await kuwo(track) {
-            return Resolved(url: url, source: String(localized: "酷我音乐"))
         }
         return nil
     }
@@ -71,42 +64,6 @@ enum UnblockService {
               let br = obj["br"] as? Int, br > 0,
               let urlValue = obj["url"] as? String,
               let url = URL(string: urlValue.replacingOccurrences(of: "http://", with: "https://"))
-        else { return nil }
-        return url
-    }
-
-    // MARK: - kuwo
-
-    private static func kuwo(_ track: Track) async -> URL? {
-        let query = keyword(for: track)
-            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        let searchURL = "https://search.kuwo.cn/r.s?&correct=1&vipver=1&stype=comprehensive&encoding=utf8"
-            + "&rformat=json&mobi=1&show_copyright_off=1&searchapi=6&all=\(query)"
-        guard let data = await get(searchURL),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let content = obj["content"] as? [[String: Any]], content.count >= 2,
-              let musicpage = content[1]["musicpage"] as? [String: Any],
-              let abslist = musicpage["abslist"] as? [[String: Any]], !abslist.isEmpty
-        else { return nil }
-
-        struct KuwoSong {
-            let rid: String
-            let durationMS: Int
-        }
-        let songs: [KuwoSong] = abslist.compactMap { item in
-            guard let musicrid = item["MUSICRID"] as? String,
-                  let rid = musicrid.components(separatedBy: "_").last else { return nil }
-            let duration = Int((item["DURATION"] as? String) ?? "") ?? (item["DURATION"] as? Int ?? 0)
-            return KuwoSong(rid: rid, durationMS: duration * 1000)
-        }
-        guard let match = selectMatch(songs, durationMS: track.durationMS, duration: \.durationMS)
-        else { return nil }
-
-        let convertURL = "https://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_\(match.rid)"
-        guard let body = await get(convertURL, userAgent: "okhttp/3.10.0"),
-              let text = String(data: body, encoding: .utf8),
-              let range = text.range(of: #"http[^\s$"]+"#, options: .regularExpression),
-              let url = URL(string: String(text[range]))
         else { return nil }
         return url
     }

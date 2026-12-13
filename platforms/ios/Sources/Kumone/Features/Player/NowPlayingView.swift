@@ -39,7 +39,6 @@ struct NowPlayingView: View {
     }
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject private var playerAmbience = PlayerAmbienceStore.shared
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
     #endif
 
@@ -399,12 +398,7 @@ struct NowPlayingView: View {
             #if os(iOS)
             MoumusicAmbientGlow(
                 colors: colors,
-                isPlaying: player.isPlaying,
-                isEnabled: playerAmbience.isEnabled,
-                breath: playerAmbience.breath,
-                dustMode: playerAmbience.dustMode,
-                dustDensity: playerAmbience.dustDensity,
-                dustSize: playerAmbience.dustSize
+                isPlaying: player.isPlaying
             )
             #endif
             RadialGradient(
@@ -480,7 +474,7 @@ struct NowPlayingView: View {
         }
         if let loaded = await ImageCache.shared.image(for: url) {
             guard player.currentTrack?.playbackKey == playbackKey else { return }
-            // Video covers (e.g. Bilibili 16:9) are center-cropped to a
+            // Wide video covers (e.g. 16:9) are center-cropped to a
             // square so they never overflow the artwork slot.
             let image: UIImage = {
                 let w = loaded.size.width, h = loaded.size.height
@@ -1315,14 +1309,29 @@ struct NowPlayingView: View {
         QualityPreferenceMenu(appliesToCurrentTrack: true) {
             Group {
                 if compact {
-                    Image(systemName: "waveform")
-                        .frame(width: 30, height: 30)
-                        .background(.white.opacity(0.10), in: Circle())
+                    if #available(iOS 26.0, macOS 26.0, *) {
+                        Image(systemName: "waveform")
+                            .frame(width: 30, height: 30)
+                            .glassEffect(.regular.interactive(), in: Circle())
+                    } else {
+                        Image(systemName: "waveform")
+                            .frame(width: 30, height: 30)
+                            .artistGlass(interactive: true, in: Circle())
+                            .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
+                    }
                 } else {
-                    Label(shelfQualityText, systemImage: "waveform")
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(.white.opacity(0.10), in: Capsule())
+                    if #available(iOS 26.0, macOS 26.0, *) {
+                        Label(shelfQualityText, systemImage: "waveform")
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .glassEffect(.regular.interactive(), in: Capsule())
+                    } else {
+                        Label(shelfQualityText, systemImage: "waveform")
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .artistGlass(interactive: true, in: Capsule())
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
+                    }
                 }
             }
             .font(.system(size: 12, weight: .semibold))
@@ -3493,11 +3502,24 @@ struct NowPlayingScrubber: View {
                     // 音质选择走系统原生菜单（液态玻璃胀开），
                     // 不再弹 sheet；选中后当前歌曲按新档位重新取流。
                     QualityPreferenceMenu(appliesToCurrentTrack: true) {
-                        Label(qualityDisplayName, systemImage: "waveform")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.78))
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                        Group {
+                            if #available(iOS 26.0, macOS 26.0, *) {
+                                Label(qualityDisplayName, systemImage: "waveform")
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .glassEffect(.regular.interactive(), in: Capsule())
+                            } else {
+                                Label(qualityDisplayName, systemImage: "waveform")
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .artistGlass(interactive: true, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
+                            }
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .accessibilityLabel("选择播放音质，当前为\(qualityDisplayName)")
                 }

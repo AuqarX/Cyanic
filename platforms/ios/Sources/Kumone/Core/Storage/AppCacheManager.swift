@@ -3,8 +3,8 @@ import Foundation
 /// Owns disposable application caches without touching user-owned downloads,
 /// playlists, settings, or account credentials.
 ///
-/// The Bilibili player writes signed-url staging files to `tmp`, while image
-/// and other transient data live under `Library/Caches`. Both locations are
+/// Signed-url staging files land in `tmp`, while image and other
+/// transient data live under `Library/Caches`. Both locations are
 /// included here, so the Settings screen can report and clear them together.
 actor AppCacheManager {
     static let shared = AppCacheManager()
@@ -127,8 +127,8 @@ actor AppCacheManager {
         roots.append(fileManager.temporaryDirectory)
 
         // Keep Application Support intact by only including directories that
-        // are explicitly named as cache/temp. In particular, saved Bilibili
-        // files under BilibiliDownloads are intentionally preserved.
+        // are explicitly named as cache/temp. User-saved downloads stored
+        // there are intentionally preserved.
         if let applicationSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             let support = applicationSupport.appendingPathComponent("EchoMusic", isDirectory: true)
             if let children = try? fileManager.contentsOfDirectory(

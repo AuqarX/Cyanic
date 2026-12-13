@@ -4,7 +4,7 @@ import Foundation
 ///
 /// A source-owned playlist can take several network requests to resolve. Keep
 /// the last successful detail keyed by both platform and source-owned ID so a
-/// Kuwo/QQ/Kugou ID can never collide with a NetEase ID.
+/// QQ/Kugou/Qishui ID can never collide with a NetEase ID.
 @MainActor
 final class LXPlaylistDetailCache {
     static let shared = LXPlaylistDetailCache()

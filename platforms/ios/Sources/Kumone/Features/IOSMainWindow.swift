@@ -10,7 +10,6 @@ public struct IOSMainWindow: View {
     @StateObject private var settings = SettingsManager.shared
     @StateObject private var qqMusic = QQMusicSessionStore.shared
     @StateObject private var kugou = KugouSessionStore.shared
-    @StateObject private var bilibili = BilibiliSessionStore.shared
     @StateObject private var qishui = QishuiSessionStore.shared
     @StateObject private var toasts = ToastCenter.shared
     @StateObject private var startup = IOSStartupCoordinator.shared
@@ -42,8 +41,6 @@ public struct IOSMainWindow: View {
     @State private var padShelfActive = true
     /// 左侧功能栏折叠后完全隐藏，播放页占满整窗（可随时展开）。
     @AppStorage("moumusic.padSidebarCollapsed") private var padSidebarCollapsed = false
-    @AppStorage("moumusic.home.bilibiliActive") private var bilibiliActive = false
-    @AppStorage("moumusic.home.bilibiliSurface") private var bilibiliSurface = "videos"
     /// 「搜索」是独立小球：选中即弹出全屏搜索，再退回上一个功能页
     @State private var showSearch = false
     @State private var lastPrimaryTab: IOSTab = .home
@@ -65,7 +62,6 @@ public struct IOSMainWindow: View {
             .environmentObject(settings)
             .environmentObject(qqMusic)
             .environmentObject(kugou)
-            .environmentObject(bilibili)
             .environmentObject(toasts)
             // MeloX 歌词体系的 @Observable 环境在 App 根注入一份（镜像
             // MeloX 在 App 根注入 AppSettings 的做法）：任何 sheet、
@@ -179,21 +175,6 @@ public struct IOSMainWindow: View {
                        count < entryDepth {
                         dockVisibility.clearPlaylistChain(for: tab)
                     }
-                }
-            }
-            .onChange(of: bilibiliActive) { active in
-                guard active, settings.bilibiliMode != .disabled else { return }
-                if selectedTab == .explore || selectedTab == .playlists {
-                    bilibiliSurface = "videos"
-                    selectedTab = .home
-                }
-            }
-            .onChange(of: bilibiliSurface) { value in
-                guard bilibiliActive, settings.bilibiliMode != .disabled else { return }
-                switch value {
-                case "live": selectedTab = .explore
-                case "dynamic": selectedTab = .playlists
-                default: selectedTab = .home
                 }
             }
             .onChange(of: player.pendingDestination) { destination in
@@ -375,16 +356,12 @@ public struct IOSMainWindow: View {
 
     private var padAvatarURL: URL? {
         let avatar: String?
-        if bilibiliChrome {
-            avatar = bilibili.isLoggedIn ? bilibili.avatarURL : nil
-        } else {
-            switch padHomePlatform {
-            case .wy: avatar = account.isLoggedIn ? account.profile?.avatarUrl : nil
-            case .tx: avatar = qqMusic.isLoggedIn ? qqMusic.avatarURL : nil
-            case .kg: avatar = kugou.isLoggedIn ? kugou.avatarURL : nil
-            case .sd: avatar = qishui.isLoggedIn ? qishui.avatarURL : nil
-            default: avatar = nil
-            }
+        switch padHomePlatform {
+        case .wy: avatar = account.isLoggedIn ? account.profile?.avatarUrl : nil
+        case .tx: avatar = qqMusic.isLoggedIn ? qqMusic.avatarURL : nil
+        case .kg: avatar = kugou.isLoggedIn ? kugou.avatarURL : nil
+        case .sd: avatar = qishui.isLoggedIn ? qishui.avatarURL : nil
+        default: avatar = nil
         }
         return avatar?.resizedImageURL(160)
     }
@@ -400,16 +377,10 @@ public struct IOSMainWindow: View {
     private var padSidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Group {
-                    if bilibiliChrome {
-                        BrandIconView(name: "BrandBilibili", contentMode: .fill)
-                    } else {
-                        PlatformGlyph(platform: padHomePlatform, contentMode: .fill)
-                    }
-                }
+                PlatformGlyph(platform: padHomePlatform, contentMode: .fill)
                 .frame(width: 32, height: 32)
                 .clipShape(Circle())
-                .accessibilityLabel(bilibiliChrome ? "哔哩哔哩" : padHomePlatform.displayName)
+                .accessibilityLabel(padHomePlatform.displayName)
 
                 Spacer(minLength: 0)
 
@@ -669,10 +640,8 @@ public struct IOSMainWindow: View {
             return .playlist(id)
         }
         switch source {
-        case "kw", "kuwo": return .lxPlaylist(source: .kw, id: item.providerID)
         case "kg", "kugou": return .lxPlaylist(source: .kg, id: item.providerID)
         case "tx", "qq", "qqmusic", "qq-music": return .lxPlaylist(source: .tx, id: item.providerID)
-        case "mg", "migu": return .lxPlaylist(source: .mg, id: item.providerID)
         case "sd", "soda", "qishui": return .lxPlaylist(source: .sd, id: item.providerID)
         default: return nil
         }
@@ -688,16 +657,6 @@ public struct IOSMainWindow: View {
         }
     }
 
-    private func openPlaylist(_ id: Int) {
-        padShelfActive = false
-        selectedTab = .playlists
-        // 切 tab 的同一帧里 NavigationStack 还在重建，立刻 append 会被吞掉，
-        // 等下一帧栈就位后再推入歌单页，点击才能马上切过去。
-        playlistsPath = NavigationPath()
-        DispatchQueue.main.async {
-            playlistsPath.append(Destination.playlist(id))
-        }
-    }
 
     private var padSidebarToggle: some View {
         Button {
@@ -1001,33 +960,21 @@ public struct IOSMainWindow: View {
     @available(iOS 26.0, *)
     private var iOS26TabView: some View {
         TabView(selection: tabSelection) {
-            Tab(bilibiliChrome ? "视频" : "推荐", systemImage: bilibiliChrome ? "play.rectangle" : "house", value: .home) {
+            Tab("推荐", systemImage: "house", value: .home) {
                 tabStack(.home) {
-                    if bilibiliChrome {
-                        BilibiliContentView(locked: .videos, showsPlatformSwitcher: true)
-                    } else {
-                        HomeView()
-                    }
+                    HomeView()
                 }
             }
 
-            Tab(bilibiliChrome ? "直播" : "发现", systemImage: bilibiliChrome ? "dot.radiowaves.left.and.right" : "safari", value: .explore) {
+            Tab("发现", systemImage: "safari", value: .explore) {
                 tabStack(.explore) {
-                    if bilibiliChrome {
-                        BilibiliContentView(locked: .live, showsPlatformSwitcher: true)
-                    } else {
-                        DiscoverView()
-                    }
+                    DiscoverView()
                 }
             }
 
-            Tab(bilibiliChrome ? "动态" : "歌单", systemImage: bilibiliChrome ? "bolt.horizontal.circle" : "music.note.list", value: .playlists) {
+            Tab("歌单", systemImage: "music.note.list", value: .playlists) {
                 tabStack(.playlists) {
-                    if bilibiliChrome {
-                        BilibiliContentView(locked: .dynamic, showsPlatformSwitcher: true)
-                    } else {
-                        LocalPlaylistsView()
-                    }
+                    LocalPlaylistsView()
                 }
             }
 
@@ -1088,33 +1035,21 @@ public struct IOSMainWindow: View {
     @ViewBuilder
     private var homePage: some View {
         tabStack(.home) {
-            if bilibiliChrome {
-                BilibiliContentView(locked: .videos, showsPlatformSwitcher: true)
-            } else {
-                HomeView()
-            }
+            HomeView()
         }
     }
 
     @ViewBuilder
     private var explorePage: some View {
         tabStack(.explore) {
-            if bilibiliChrome {
-                BilibiliContentView(locked: .live, showsPlatformSwitcher: true)
-            } else {
-                DiscoverView()
-            }
+            DiscoverView()
         }
     }
 
     @ViewBuilder
     private var playlistsPage: some View {
         tabStack(.playlists) {
-            if bilibiliChrome {
-                BilibiliContentView(locked: .dynamic, showsPlatformSwitcher: true)
-            } else {
-                LocalPlaylistsView()
-            }
+            LocalPlaylistsView()
         }
     }
 
@@ -1266,16 +1201,8 @@ extension IOSMainWindow {
         .init(tab: .profile, title: "我的", icon: "person.crop.circle"),
     ]
 
-    private var bilibiliChrome: Bool { bilibiliActive && settings.bilibiliMode != .disabled }
-
     private var barItems: [BarItem] {
-        guard bilibiliChrome else { return Self.tabItems }
-        return [
-            .init(tab: .home, title: "视频", icon: "play.rectangle"),
-            .init(tab: .explore, title: "直播", icon: "dot.radiowaves.left.and.right"),
-            .init(tab: .playlists, title: "动态", icon: "bolt.horizontal.circle"),
-            .init(tab: .profile, title: "我的", icon: "person.crop.circle"),
-        ]
+        Self.tabItems
     }
 }
 

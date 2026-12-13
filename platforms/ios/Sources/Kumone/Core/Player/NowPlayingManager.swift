@@ -32,131 +32,24 @@ final class NowPlayingManager {
         }
     }
 
-    // MARK: External sessions (Bilibili videos)
-
-    struct ExternalHandler {
-        let play: () -> Void
-        let pause: () -> Void
-        let toggle: () -> Void
-        let seek: (Double) -> Void
-        let skip: (Double) -> Void
-    }
-
-    /// While a video owns the system player, remote commands go to it and music metadata
-    /// updates are held back; the music info is restored when the video ends.
-    private(set) var external: ExternalHandler?
-    private var savedMusicInfo: [String: Any]?
-    private var externalCover: String?
-    /// Last elapsed/rate written for the external (video) session,
-    /// so an artwork-only republish can refresh the anchor instead
-    /// of rewinding the video progress to the stale write.
-    private var lastExternalElapsedWrite: (elapsed: Double, rate: Double, at: Date)?
-
-    func updateExternal(title: String, artist: String, coverURL: String?, elapsed: Double,
-                        duration: Double, rate: Double, handler: ExternalHandler) {
-        if external == nil { savedMusicInfo = info }
-        external = handler
-        refreshLikeState()
-        var videoInfo: [String: Any] = [
-            MPMediaItemPropertyTitle: title,
-            MPMediaItemPropertyArtist: artist,
-            MPMediaItemPropertyAlbumTitle: "哔哩哔哩",
-            MPMediaItemPropertyPlaybackDuration: duration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
-            MPNowPlayingInfoPropertyPlaybackRate: rate,
-            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue
-        ]
-        if let artwork = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork],
-           externalCover == coverURL {
-            videoInfo[MPMediaItemPropertyArtwork] = artwork
-        }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = videoInfo
-        lastExternalElapsedWrite = (elapsed, rate, Date())
-        MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
-        let center = MPRemoteCommandCenter.shared()
-        center.skipForwardCommand.isEnabled = true
-        center.skipBackwardCommand.isEnabled = true
-        center.skipForwardCommand.preferredIntervals = [15]
-        center.skipBackwardCommand.preferredIntervals = [15]
-        if externalCover != coverURL {
-            externalCover = coverURL
-            if let coverURL, let url = coverURL.resizedImageURL(768) {
-                Task { @MainActor in
-                    guard let image = await ImageCache.shared.image(for: url), self.external != nil,
-                          self.externalCover == coverURL else { return }
-                    var current = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-                    current[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-                    // Refresh the elapsed anchor: the dictionary read
-                    // back still carries the elapsed from the last
-                    // updateExternal write, and republishing it as-is
-                    // would rewind the video progress.
-                    if let last = self.lastExternalElapsedWrite {
-                        let projected = last.elapsed
-                            + Date().timeIntervalSince(last.at) * last.rate
-                        current[MPNowPlayingInfoPropertyElapsedPlaybackTime] = projected
-                        current[MPNowPlayingInfoPropertyPlaybackRate] = last.rate
-                        self.lastExternalElapsedWrite = (projected, last.rate, Date())
-                    }
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = current
-                }
-            }
-        }
-    }
-
-    func endExternal() {
-        guard external != nil else { return }
-        external = nil
-        externalCover = nil
-        lastExternalElapsedWrite = nil
-        let center = MPRemoteCommandCenter.shared()
-        center.skipForwardCommand.isEnabled = false
-        center.skipBackwardCommand.isEnabled = false
-        if let savedMusicInfo { info = savedMusicInfo }
-        applyTitleArtist()
-        publishNowPlayingInfo()
-        MPNowPlayingInfoCenter.default().playbackState = player?.isPlaying == true ? .playing : .paused
-        savedMusicInfo = nil
-        refreshLikeState()
-        // The restored snapshot predates the video session: artwork work
-        // that finished (or a lock-screen switch flipped) while the video
-        // owned Now Playing updated `info` but was overwritten above.
-        // Re-apply from the cached cover so the animated keys and static
-        // size reflect the current track and settings; a cache hit makes
-        // this cheap.
-        applyImmersiveSettingNow()
-    }
-
     func attach(to player: PlayerService) {
         self.player = player
         let center = MPRemoteCommandCenter.shared()
 
         center.skipForwardCommand.isEnabled = false
         center.skipBackwardCommand.isEnabled = false
-        center.skipForwardCommand.addTarget { [weak self] event in
-            guard let external = self?.external else { return .noActionableNowPlayingItem }
-            external.skip((event as? MPSkipIntervalCommandEvent)?.interval ?? 15)
-            return .success
-        }
-        center.skipBackwardCommand.addTarget { [weak self] event in
-            guard let external = self?.external else { return .noActionableNowPlayingItem }
-            external.skip(-((event as? MPSkipIntervalCommandEvent)?.interval ?? 15))
-            return .success
-        }
-        center.playCommand.addTarget { [weak player, weak self] _ in
-            if let external = self?.external { external.play(); return .success }
+        center.playCommand.addTarget { [weak player] _ in
             guard let player, player.resumeLastPlayback() else {
                 return .noActionableNowPlayingItem
             }
             return .success
         }
-        center.pauseCommand.addTarget { [weak player, weak self] _ in
-            if let external = self?.external { external.pause(); return .success }
+        center.pauseCommand.addTarget { [weak player] _ in
             guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
             if player.isPlaying { player.togglePlayPause() }
             return .success
         }
-        center.togglePlayPauseCommand.addTarget { [weak player, weak self] _ in
-            if let external = self?.external { external.toggle(); return .success }
+        center.togglePlayPauseCommand.addTarget { [weak player] _ in
             guard let player else { return .noActionableNowPlayingItem }
             if !player.hasCurrentTrack {
                 return player.resumeLastPlayback() ? .success : .noActionableNowPlayingItem
@@ -172,16 +65,15 @@ final class NowPlayingManager {
             player?.previous()
             return .success
         }
-        center.changePlaybackPositionCommand.addTarget { [weak player, weak self] event in
+        center.changePlaybackPositionCommand.addTarget { [weak player] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            if let external = self?.external { external.seek(event.positionTime); return .success }
             player?.seek(to: event.positionTime)
             return .success
         }
 
         center.likeCommand.localizedTitle = "本地收藏"
         center.likeCommand.addTarget { [weak self] event in
-            guard let self, self.external == nil, let track = self.currentTrack,
+            guard let self, let track = self.currentTrack,
                   let event = event as? MPFeedbackCommandEvent else { return .noActionableNowPlayingItem }
             // MPFeedbackCommandEvent reports whether this request negates the like.
             let target = !event.isNegative
@@ -197,25 +89,11 @@ final class NowPlayingManager {
     /// Reflects the current track's hearted state on the like command.
     func refreshLikeState() {
         let command = MPRemoteCommandCenter.shared().likeCommand
-        command.isEnabled = external == nil && currentTrack != nil
+        command.isEnabled = currentTrack != nil
         command.isActive = currentTrack.map { FavoritesStore.shared.contains($0) } ?? false
     }
 
-    /// A song starting while a video still owns the system player: hand Now Playing back to the
-    /// music (drop the video session without restoring the stale pre-video info).
-    private func musicTakesOver() {
-        guard external != nil else { return }
-        external = nil
-        externalCover = nil
-        lastExternalElapsedWrite = nil
-        savedMusicInfo = nil
-        let center = MPRemoteCommandCenter.shared()
-        center.skipForwardCommand.isEnabled = false
-        center.skipBackwardCommand.isEnabled = false
-    }
-
     func updateMetadata(for track: Track, duration: TimeInterval) {
-        musicTakesOver()
         // Same-track calls are duration corrections mid-playback:
         // the publish below must keep the real position, not reset
         // the anchor to 0. A genuinely new track starts at 0.
@@ -541,7 +419,6 @@ final class NowPlayingManager {
     /// metadata-only update (lyric line, artwork, settings flip)
     /// never moves the progress anchor.
     private func publishNowPlayingInfo(elapsedOverride: TimeInterval? = nil) {
-        guard external == nil else { return }
         if let player, currentTrack != nil {
             let rate = player.isPlaying ? Double(player.playbackRate) : 0
             let elapsed = elapsedOverride ?? player.progress
@@ -570,7 +447,7 @@ final class NowPlayingManager {
         // never shows a stale lyric line. The lyric itself only changes
         // through updateCurrentLyric's line-change guard.
         applyTitleArtist()
-        if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
         lastElapsedWrite = (elapsed, rate, Date())
     }

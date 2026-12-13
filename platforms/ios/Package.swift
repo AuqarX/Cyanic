@@ -27,7 +27,7 @@ let package = Package(
             // basenames collide with the real MeloX files in Core/Lyrics
             // and Features/Player/MeloXLyrics/Shared ("Multiple commands
             // produce ...stringsdata").
-            exclude: ["Resources", "Core/Player/Lyrics", "Core/Player/LockScreenAnimatedArtwork.swift", "Features/Player/MeloXLyrics/Skyline", "Features/Player/MeloXLyrics/EVA", "Features/Player/MeloXLyrics/TextPV"],
+            exclude: ["Resources", "Core/Player/Lyrics", "Core/Player/LockScreenAnimatedArtwork.swift", "Features/Player/MeloXLyrics/Skyline", "Features/Player/MeloXLyrics/EVA", "Features/Player/MeloXLyrics/TextPV", "Core/API/BilibiliAPI.swift", "Core/Storage/BilibiliSessionStore.swift", "Core/Storage/MiguSessionStore.swift", "Features/Pages/BilibiliContentView.swift", "Core/API/KuwoAPI.swift", "Core/API/MiguAPI.swift", "Core/Storage/BilibiliDownloadManager.swift", "Features/Pages/BilibiliBeansAccount.swift", "Features/Pages/BilibiliDownloadSheet.swift", "Features/Pages/BilibiliHLS.swift", "Features/Pages/BilibiliLiveDanmaku.swift", "Features/Pages/BilibiliLiveView.swift", "Features/Pages/BilibiliLoginSheet.swift", "Features/Pages/BilibiliMessagesViews.swift", "Features/Pages/BilibiliNativePlayer.swift", "Features/Pages/BilibiliSearchEmbedded.swift", "Features/Pages/BilibiliSearchSuggestions.swift", "Features/Pages/BilibiliSettingsView.swift", "Core/API/LXCommentsService.swift", "Core/Storage/PlayerAmbienceStore.swift"],
             resources: [
                 .copy("LXUserAPIPreload.js"),
                 .copy("QishuiVerification"),

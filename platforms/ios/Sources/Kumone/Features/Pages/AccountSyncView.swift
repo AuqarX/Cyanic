@@ -28,9 +28,7 @@ struct AccountSyncView: View {
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @EnvironmentObject private var kugou: KugouSessionStore
 #if os(iOS)
-    @EnvironmentObject private var bilibili: BilibiliSessionStore
     @ObservedObject private var qishui = QishuiSessionStore.shared
-    @ObservedObject private var migu = MiguSessionStore.shared
 #endif
     @StateObject private var syncStore = ListeningSyncStore.shared
     @EnvironmentObject private var player: PlayerService
@@ -39,15 +37,13 @@ struct AccountSyncView: View {
     @State private var showQQMusicLogin = false
     @State private var showKugouLogin = false
 #if os(iOS)
-    @State private var showBilibiliLogin = false
     @State private var showQishuiLogin = false
-    @State private var showMiguLogin = false
 #endif
     @State private var logoutTarget: LogoutTarget?
 
     /// 「平台账号」分区内各平台的退出登录确认目标。
     private enum LogoutTarget: String, Identifiable {
-        case netease, qq, kugou, qishui, migu, bilibili
+        case netease, qq, kugou, qishui
 
         var id: String { rawValue }
 
@@ -57,8 +53,6 @@ struct AccountSyncView: View {
             case .qq: return "QQ 音乐"
             case .kugou: return "酷狗音乐"
             case .qishui: return "汽水音乐"
-            case .migu: return "咪咕音乐"
-            case .bilibili: return "哔哩哔哩"
             }
         }
     }
@@ -86,7 +80,6 @@ struct AccountSyncView: View {
                 AccountCloudPlatformSection(kind: .qq)
                 AccountCloudPlatformSection(kind: .kugou)
                 AccountCloudPlatformSection(kind: .qishui)
-                AccountCloudPlatformSection(kind: .bilibili)
 #endif
                 if !anyPlatformLoggedIn {
                     cloudPlaylistsLoginHint
@@ -142,19 +135,8 @@ struct AccountSyncView: View {
                 .environmentObject(kugou)
         }
 #if os(iOS)
-        .sheet(isPresented: $showBilibiliLogin) {
-            BilibiliLoginSheet()
-                .environmentObject(bilibili)
-        }
         .sheet(isPresented: $showQishuiLogin) {
             QishuiLoginSheet()
-        }
-        .sheet(isPresented: $showMiguLogin) {
-            ProviderWebLoginSheet(provider: .migu) { cookie in
-                try await MainActor.run {
-                    try MiguSessionStore.shared.signIn(cookie: cookie)
-                }
-            }
         }
 #endif
         .confirmationDialog(
@@ -196,7 +178,7 @@ struct AccountSyncView: View {
     private var anyPlatformLoggedIn: Bool {
 #if os(iOS)
         account.isLoggedIn || qqMusic.isLoggedIn || kugou.isLoggedIn
-            || qishui.isLoggedIn || bilibili.isLoggedIn
+            || qishui.isLoggedIn
 #else
         account.isLoggedIn || qqMusic.isLoggedIn || kugou.isLoggedIn
 #endif
@@ -207,7 +189,7 @@ struct AccountSyncView: View {
         VStack(alignment: .leading, spacing: 10) {
             Label("云端歌单", systemImage: "music.note.list")
                 .font(.headline)
-            Text("登录网易云、QQ 音乐、酷狗、汽水或哔哩哔哩后，这里会按平台列出各自的云端歌单，可选择加入本地歌单并自动保持更新。")
+            Text("登录网易云、QQ 音乐、酷狗或汽水后，这里会按平台列出各自的云端歌单，可选择加入本地歌单并自动保持更新。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -296,30 +278,6 @@ struct AccountSyncView: View {
                 login: { showQishuiLogin = true },
                 logoutTarget: .qishui
             )
-            Divider().padding(.leading, 52)
-            platformAccountRow(
-                platformName: "咪咕音乐",
-                nickname: migu.profileName,
-                avatarURL: nil,
-                brand: "BrandMigu",
-                loggedInDetail: "已登录 · 账号会话已保存",
-                loggedOutDetail: "未登录 · 网页登录",
-                isLoggedIn: migu.isLoggedIn,
-                login: { showMiguLogin = true },
-                logoutTarget: .migu
-            )
-            Divider().padding(.leading, 52)
-            platformAccountRow(
-                platformName: "哔哩哔哩",
-                nickname: bilibili.profileName,
-                avatarURL: bilibili.avatarURL,
-                brand: "BrandBilibili",
-                loggedInDetail: "已登录 · \(bilibili.membershipTitle ?? "普通账号")",
-                loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
-                isLoggedIn: bilibili.isLoggedIn,
-                login: { showBilibiliLogin = true },
-                logoutTarget: .bilibili
-            )
 #endif
         }
         .padding(16)
@@ -354,10 +312,6 @@ struct AccountSyncView: View {
             syncCapabilityRow(
                 title: "汽水音乐",
                 detail: qishui.isLoggedIn ? "云端歌单：可同步到本地歌单；听歌时长云同步：无法同步" : "未登录：登录后可同步云端歌单"
-            )
-            syncCapabilityRow(
-                title: "哔哩哔哩",
-                detail: bilibili.isLoggedIn ? "收藏夹：可同步为本地歌单；听歌时长云同步：无法同步" : "未登录：登录后可同步收藏夹"
             )
 #endif
         }
@@ -472,12 +426,8 @@ struct AccountSyncView: View {
 #if os(iOS)
         case .qishui:
             qishui.signOut()
-        case .migu:
-            migu.signOut()
-        case .bilibili:
-            bilibili.signOut()
 #else
-        case .qishui, .migu, .bilibili:
+        case .qishui:
             break
 #endif
         case nil:
@@ -491,7 +441,7 @@ struct AccountSyncView: View {
             Label("网易云账号与同步", systemImage: "lock.shield.fill")
                 .font(.headline)
                 .foregroundStyle(Theme.accent)
-            Text("登录网易云后可以同步账号资料、每日推荐、云端歌单、播放记录和听歌时长。QQ 音乐、酷狗、汽水与哔哩哔哩的云端歌单可在上方「同步选项」中按平台同步到本地歌单。")
+            Text("登录网易云后可以同步账号资料、每日推荐、云端歌单、播放记录和听歌时长。QQ 音乐、酷狗与汽水的云端歌单可在上方「同步选项」中按平台同步到本地歌单。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -812,21 +762,20 @@ struct RemotePlaylistPickerView: View {
 }
 
 #if os(iOS)
-/// 账号与平台页的单平台云端歌单分区（QQ 音乐 / 酷狗 / 汽水 / 哔哩哔哩）：
+/// 账号与平台页的单平台云端歌单分区（QQ 音乐 / 酷狗 / 汽水）：
 /// 已登录平台恒显示分区，区内加载中 / 读取失败可重试 / 暂无歌单 /
 /// 歌单卡四态，与「我的」页 PlatformPlaylistSection 同口径；
 /// 同步动作复用 PlatformCloudPlaylistsCard（勾选加入本地歌单、
 /// 已加入的自动保持更新）。网易云分区走 AccountStore 既有卡片。
 private struct AccountCloudPlatformSection: View {
     enum Kind {
-        case qq, kugou, qishui, bilibili
+        case qq, kugou, qishui
 
         var title: String {
             switch self {
             case .qq: return "QQ 音乐"
             case .kugou: return "酷狗音乐"
             case .qishui: return "汽水音乐"
-            case .bilibili: return "哔哩哔哩"
             }
         }
 
@@ -835,12 +784,11 @@ private struct AccountCloudPlatformSection: View {
             case .qq: return "qq"
             case .kugou: return "kugou"
             case .qishui: return "qishui"
-            case .bilibili: return "bilibili"
             }
         }
 
         var sourceName: String {
-            self == .bilibili ? "哔哩哔哩收藏夹" : title
+            title
         }
     }
 
@@ -848,7 +796,6 @@ private struct AccountCloudPlatformSection: View {
 
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @EnvironmentObject private var kugou: KugouSessionStore
-    @EnvironmentObject private var bilibili: BilibiliSessionStore
     @ObservedObject private var qishui = QishuiSessionStore.shared
 
     @State private var items: [CloudPlaylistItem] = []
@@ -861,7 +808,6 @@ private struct AccountCloudPlatformSection: View {
         case .qq: return qqMusic.isLoggedIn
         case .kugou: return kugou.isLoggedIn
         case .qishui: return qishui.isLoggedIn
-        case .bilibili: return bilibili.isLoggedIn
         }
     }
 
@@ -877,8 +823,6 @@ private struct AccountCloudPlatformSection: View {
             return "kugou-\(kugou.isLoggedIn)-\(kugou.sessionRevision)-\(reloadNonce)"
         case .qishui:
             return "qishui-\(qishui.isLoggedIn)-\(qishui.sessionRevision)-\(reloadNonce)"
-        case .bilibili:
-            return "bilibili-\(bilibili.isLoggedIn)-\(reloadNonce)"
         }
     }
 
@@ -923,8 +867,6 @@ private struct AccountCloudPlatformSection: View {
             PlatformSectionGlyph(platform: .kg)
         case .qishui:
             PlatformSectionGlyph(platform: .sd)
-        case .bilibili:
-            BrandIconView(name: "BrandBilibili")
         }
     }
 
@@ -1045,22 +987,6 @@ private struct AccountCloudPlatformSection: View {
                             id: list.id, ownerId: list.ownerId, limit: 1000,
                             credential: credential
                         ).tracks
-                    }
-                }
-            case .bilibili:
-                let cookie = bilibili.cookie
-                let folders = try await BilibiliAPI.shared.favoriteFolders(cookie: cookie)
-                items = folders.map { folder in
-                    CloudPlaylistItem(id: String(folder.id), name: folder.title,
-                                      coverURL: folder.coverURL, count: folder.mediaCount) {
-                        var videos: [BilibiliAPI.Video] = []
-                        for page in 1...8 {
-                            let batch = try await BilibiliAPI.shared.favoriteVideos(
-                                folderID: folder.id, page: page, pageSize: 30, cookie: cookie)
-                            videos += batch
-                            if batch.count < 30 { break }
-                        }
-                        return videos.map { Track.bilibili($0) }
                     }
                 }
             }

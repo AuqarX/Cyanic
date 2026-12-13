@@ -11,10 +11,7 @@ struct MyProfileView: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @EnvironmentObject private var kugou: KugouSessionStore
-    @EnvironmentObject private var bilibili: BilibiliSessionStore
     @ObservedObject private var qishui = QishuiSessionStore.shared
-    @ObservedObject private var migu = MiguSessionStore.shared
-    @StateObject private var syncStore = ListeningSyncStore.shared
     @StateObject private var moumusicServer = MoumusicServerStore.shared
     @State private var showDownloads = false
     @State private var showSettings = false
@@ -25,11 +22,8 @@ struct MyProfileView: View {
     @State private var showQQMusicLogin = false
     @State private var showKugouLogin = false
     @State private var showQishuiLogin = false
-    @State private var showMiguLogin = false
-    @State private var showBilibiliLogin = false
     @State private var showMoumusicProfileEditor = false
     @State private var previewImage: PreviewImage?
-    @AppStorage("moumusic.home.bilibiliActive") private var bilibiliActive = false
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var appearance = ProfileAppearanceStore.shared
     @ObservedObject private var stats = ListeningStatsStore.shared
@@ -40,7 +34,7 @@ struct MyProfileView: View {
     /// the section header below it. Missing = not loaded / failed.
     @State private var headerPlaylistCounts: [LXCatalogPlatform: Int] = [:]
     @State private var headerLikedCounts: [LXCatalogPlatform: Int] = [:]
-    private enum SignedInTarget: String, Identifiable { case qq, kugou, bilibili; var id: String { rawValue } }
+    private enum SignedInTarget: String, Identifiable { case qq, kugou; var id: String { rawValue } }
     private enum ProfileMoreRoute: String, Identifiable, Hashable {
         case rank, report, workout, support, devices
         var id: String { rawValue }
@@ -48,38 +42,19 @@ struct MyProfileView: View {
 
 
     var body: some View {
-        Group {
-            if bilibiliActive, settings.bilibiliMode != .disabled {
-                // 哔哩哔哩平台的「我的」直接就是账号个人信息页。
-                if bilibili.isLoggedIn {
-                    BilibiliContentView(locked: .account)
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
-                            bilibiliProfile
-                            PlayerClearanceSpacer()
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 10)
-                    }
-                    .scrollIndicators(.hidden)
-                }
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        // 平台切换入口在发现/推荐页；切换后强制重建整段主页，
-                        // 避免 SwiftUI 复用上一平台的歌单/头像状态，
-                        // 出现「已经是新平台但还显示旧歌单」。
-                        platformHome
-                            .id("\(activeProfilePlatform.rawValue)-\(bilibiliActive)")
-                        PlayerClearanceSpacer()
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
-                }
-                .scrollIndicators(.hidden)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                // 平台切换入口在发现/推荐页；切换后强制重建整段主页，
+                // 避免 SwiftUI 复用上一平台的歌单/头像状态，
+                // 出现「已经是新平台但还显示旧歌单」。
+                platformHome
+                    .id(activeProfilePlatform.rawValue)
+                PlayerClearanceSpacer()
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
         }
+        .scrollIndicators(.hidden)
         .task {
             _ = await moumusicServer.start()
             await DeviceReporter.shared.reportHeartbeat()
@@ -93,7 +68,6 @@ struct MyProfileView: View {
         }
         // 系统原生大标题：顶部左上大字，滚动折叠成导航栏里
         // 居中的小标题（灵动岛下方那一行），滚回顶部恢复。
-        // 哔哩哔哩已登录分支若自带标题会覆盖这里的，不叠双标题。
         .navigationTitle("我的")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
@@ -151,17 +125,6 @@ struct MyProfileView: View {
         .sheet(isPresented: $showQishuiLogin) {
             QishuiLoginSheet()
         }
-        .sheet(isPresented: $showMiguLogin) {
-            ProviderWebLoginSheet(provider: .migu) { cookie in
-                try await MainActor.run {
-                    try MiguSessionStore.shared.signIn(cookie: cookie)
-                }
-            }
-        }
-        .sheet(isPresented: $showBilibiliLogin) {
-            BilibiliLoginSheet()
-                .environmentObject(bilibili)
-        }
         .navigationDestination(isPresented: $showAccountPlaylists) {
             AccountPlaylistsView()
         }
@@ -171,8 +134,6 @@ struct MyProfileView: View {
                 PlatformAccountPage(platform: .tx).environmentObject(qqMusic).environmentObject(kugou).environmentObject(player)
             case .kugou:
                 PlatformAccountPage(platform: .kg).environmentObject(qqMusic).environmentObject(kugou).environmentObject(player)
-            case .bilibili:
-                BilibiliAccountPage().environmentObject(bilibili).environmentObject(player)
             }
         }
         .sheet(isPresented: $showMoumusicProfileEditor) {
@@ -181,237 +142,9 @@ struct MyProfileView: View {
         }
     }
 
-    /// One compact card: who you are, account state and listening totals. The
-    /// large profile card lives behind the "名片" button.
-    private func signedInTitle(_ target: SignedInTarget) -> String {
-        switch target {
-        case .qq: return "QQ 音乐"
-        case .kugou: return "酷狗音乐"
-        case .bilibili: return "哔哩哔哩"
-        }
-    }
 
-    private var accountCard: some View {
-        MouGlassCard(cornerRadius: 28) {
-            HStack(spacing: 14) {
-                if let profile = account.profile {
-                    CachedAsyncImage(url: profile.avatarUrl?.resizedImageURL(192)) {
-                        Image(systemName: "person.crop.circle.fill")
-                            .font(.system(size: 52))
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(width: 68, height: 68)
-                    .clipShape(Circle())
-                } else {
-                    Image(systemName: "person.crop.circle.fill")
-                        .font(.system(size: 50))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 68, height: 68)
-                }
 
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(account.profile?.nickname ?? "未登录")
-                        .font(.title3.weight(.bold))
-                        .lineLimit(1)
-                    Text(account.isLoggedIn ? "账号资料与歌单已同步" : "登录后同步歌单与播放记录")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-                Spacer(minLength: 8)
-            }
-        }
-    }
 
-    private var moumusicIdentityCardLegacy: some View {
-#if false
-        MouGlassCard(cornerRadius: 28) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 14) {
-                    if let value = moumusicServer.profile?.avatarURL, let url = URL(string: value) {
-                        AsyncImage(url: url) { phase in
-                            if case .success(let image) = phase {
-                                image.resizable().scaledToFill()
-                            } else {
-                                Image(systemName: "person.crop.circle.fill")
-                                    .font(.system(size: 48))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .frame(width: 64, height: 64)
-                        .clipShape(Circle())
-                    } else {
-                        Image(systemName: "person.crop.circle.fill")
-                            .font(.system(size: 50))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 64, height: 64)
-                    }
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(moumusicServer.profile?.nickname ?? "Echo Music 用户")
-                            .font(.title3.weight(.bold))
-                            .lineLimit(1)
-                        Text("ID 闂?\(moumusicServer.displayID)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Image(systemName: moumusicServer.isAdmin ? "checkmark.seal.fill" : "person.crop.circle.badge.checkmark")
-                        .font(.title2)
-                        .foregroundStyle(moumusicServer.isAdmin ? .orange : Theme.accent)
-                }
-
-                Divider()
-                HStack {
-                    Label("个人资料服务", systemImage: "server.rack")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text(moumusicServer.statusText)
-                        .font(.caption)
-                        .foregroundStyle(moumusicServer.config == nil ? .secondary : Theme.accent)
-                        .lineLimit(1)
-                }
-
-                if moumusicServer.isAdmin {
-                    Toggle(isOn: Binding(
-                        get: { moumusicServer.config?.downloadsEnabled ?? true },
-                        set: { value in Task { await moumusicServer.setDownloadsEnabled(value) } }
-                    )) {
-                        Label("允许公开下载", systemImage: "arrow.down.circle")
-                            .font(.subheadline)
-                    }
-                    .tint(Theme.accent)
-                }
-            }
-        }
-
-#endif
-        return EmptyView()
-    }
-
-    private var moumusicIdentityCard: some View {
-        MouGlassCard(cornerRadius: 28) {
-            ZStack {
-                if appearance.cardBackground == nil, !appearance.cardBackgroundHidden,
-                   let background = moumusicServer.profile?.backgroundURL,
-                   let url = URL(string: background), !background.isEmpty {
-                    AsyncImage(url: url) { phase in
-                        if case .success(let image) = phase {
-                            image.resizable().scaledToFill()
-                        } else {
-                            Color.clear
-                        }
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 180, maxHeight: 260)
-                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    .overlay(Color.black.opacity(0.26))
-                    .allowsHitTesting(false)
-                }
-
-                VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 14) {
-                    if let avatar = moumusicServer.profile?.avatarURL, let url = URL(string: avatar) {
-                        AsyncImage(url: url) { phase in
-                            if case .success(let image) = phase {
-                                image.resizable().scaledToFill()
-                            } else {
-                                Image(systemName: "person.crop.circle.fill")
-                                    .font(.system(size: 48))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .frame(width: 64, height: 64)
-                        .clipShape(Circle())
-                    } else {
-                        Image(systemName: "person.crop.circle.fill")
-                            .font(.system(size: 50))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 64, height: 64)
-                    }
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(moumusicServer.profile?.nickname ?? "Echo Music 用户")
-                            .font(.title3.weight(.bold))
-                            .lineLimit(1)
-                        Text("个人 ID：\(moumusicServer.displayID)")
-                            .font(.caption.monospaced())
-                            .profileCardForeground(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button {
-                        showMoumusicProfileEditor = true
-                    } label: {
-                        Image(systemName: "pencil")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(width: 36, height: 36)
-                            .mouMaterialBackground(.regularMaterial, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("编辑个人资料")
-                    Image(systemName: moumusicServer.isAdmin ? "checkmark.seal.fill" : "person.crop.circle.badge.checkmark")
-                        .font(.title2)
-                        .profileCardForeground(moumusicServer.isAdmin ? .orange : Theme.accent)
-                }
-
-                Divider()
-                HStack {
-                    Label("Echo Music 服务", systemImage: "server.rack")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text(moumusicServer.statusText)
-                        .font(.caption)
-                        .profileCardForeground(moumusicServer.config == nil ? .secondary : Theme.accent)
-                        .lineLimit(1)
-                }
-
-                if let info = moumusicServer.config?.serverInfo {
-                    VStack(alignment: .leading, spacing: 4) {
-                        if let ipv4 = info.ipv4 { Text("IPv4  \(ipv4)") }
-                        if let ipv6 = info.ipv6 { Text("IPv6  \(ipv6)") }
-                        HStack(spacing: 12) {
-                            if let cpu = info.cpuCores { Text("CPU  \(cpu) cores") }
-                            if let memory = info.memoryMB { Text("RAM  \(memory) MB") }
-                        }
-                        HStack(spacing: 12) {
-                            if let storage = info.storageGB { Text("Storage  \(storage) GB") }
-                            if let network = info.networkPortMbps { Text("Network  \(network) Mbps") }
-                        }
-                    }
-                    .font(.caption.monospaced())
-                    .profileCardForeground(.secondary)
-                    .textSelection(.enabled)
-                }
-
-                if moumusicServer.isAdmin {
-                    Toggle(isOn: Binding(
-                        get: { moumusicServer.config?.downloadsEnabled ?? true },
-                        set: { value in Task { await moumusicServer.setDownloadsEnabled(value) } }
-                    )) {
-                            Label("允许公开下载", systemImage: "arrow.down.circle")
-                            .font(.subheadline)
-                    }
-                    .tint(Theme.accent)
-                    Button {
-                        showMoumusicAdminUsers = true
-                    } label: {
-                        Label("管理用户资料与 ID", systemImage: "person.2.badge.gearshape")
-                    }
-                    .profileCardForeground(Theme.accent)
-                } else {
-                    Button("管理员登录") {
-                        showMoumusicAdminLogin = true
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .profileCardForeground(Theme.accent)
-                }
-                }
-                .padding(.bottom, 32)
-            }
-            .editableProfileCardBackground("moumusic", cornerRadius: 22)
-        }
-    }
 
     private var activeProfilePlatform: LXCatalogPlatform {
         settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform
@@ -419,40 +152,33 @@ struct MyProfileView: View {
 
     @ViewBuilder
     private var platformHome: some View {
-        if bilibiliActive, settings.bilibiliMode != .disabled {
-            bilibiliProfile
-            quickLinks
-        } else {
-            switch activeProfilePlatform {
-            case .wy:
-                neteaseProfile
-            case .kg:
-                kugouProfile
-            case .tx:
-                qqProfile
-            case .sd:
-                qishuiProfile
-                if qishui.isLoggedIn {
-                    QishuiAccountLibrary()
-                }
-            case .mg:
-                miguProfile
-            default:
-                MouGlassCard {
-                    Text("\(activeProfilePlatform.displayName) 还没有个人主页，下面这些是本机记录。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
+        switch activeProfilePlatform {
+        case .wy:
+            neteaseProfile
+        case .kg:
+            kugouProfile
+        case .tx:
+            qqProfile
+        case .sd:
+            qishuiProfile
+            if qishui.isLoggedIn {
+                QishuiAccountLibrary()
             }
-            // 分区歌单与当前平台解耦：只要平台已登录就列出
-            // 该平台的歌单分区，不管当前平台是哪一个；
-            // 未登录平台整区不出现（各区自带登录判断）。
-            quickLinks
-            PlatformPlaylistSection(platform: .wy)
-            PlatformPlaylistSection(platform: .tx)
-            PlatformPlaylistSection(platform: .kg)
-            PlatformPlaylistSection(platform: .sd)
+        default:
+            MouGlassCard {
+                Text("\(activeProfilePlatform.displayName) 还没有个人主页，下面这些是本机记录。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
         }
+        // 分区歌单与当前平台解耦：只要平台已登录就列出
+        // 该平台的歌单分区，不管当前平台是哪一个；
+        // 未登录平台整区不出现（各区自带登录判断）。
+        quickLinks
+        PlatformPlaylistSection(platform: .wy)
+        PlatformPlaylistSection(platform: .tx)
+        PlatformPlaylistSection(platform: .kg)
+        PlatformPlaylistSection(platform: .sd)
     }
 
     private var neteaseProfile: some View {
@@ -772,57 +498,6 @@ struct MyProfileView: View {
         .task(id: headerLoadKey(.sd)) { await loadHeaderCounts(.sd) }
     }
 
-    /// 咪咕音乐：登录走官方网页并保存会话；曲库与播放仍使用公开接口，
-    /// 账号统计暂无接口来源，四槽位如实显示「—」。
-    private var miguProfile: some View {
-        platformProfileHeader(
-            name: migu.profileName,
-            avatar: nil,
-            brand: "BrandMigu",
-            title: "咪咕音乐",
-            loggedIn: migu.isLoggedIn,
-            level: 0,
-            membershipBadge: nil,
-            membershipText: migu.isLoggedIn ? "账号会话已保存" : "登录后可保存咪咕账号会话",
-            topLeading: HeaderSlot(label: "关注", value: nil),
-            bottomLeading: HeaderSlot(label: "歌单", value: nil),
-            topTrailing: HeaderSlot(label: "粉丝", value: nil),
-            bottomTrailing: HeaderSlot(label: "听歌", value: nil),
-            caption: "咪咕音乐使用公开曲库搜索与播放；登录只保存账号会话，歌单同步暂未开放。",
-            avatarAction: {},
-            login: { showMiguLogin = true }
-        )
-    }
-
-    private var bilibiliProfile: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            platformProfileHeader(
-                name: bilibili.profileName,
-                avatar: bilibili.avatarURL,
-                brand: "BrandBilibili",
-                title: "哔哩哔哩",
-                loggedIn: bilibili.isLoggedIn,
-                level: bilibili.level,
-                membershipBadge: bilibili.isLoggedIn ? bilibili.membershipTitle : nil,
-                membershipText: bilibili.isLoggedIn
-                    ? (bilibili.membershipTitle == nil ? "非会员" : nil)
-                    : "登录后同步账号资料",
-                topLeading: HeaderSlot(label: "关注", value: bilibili.isLoggedIn ? bilibili.following : nil),
-                bottomLeading: HeaderSlot(label: "收藏夹", value: bilibili.favoriteFolderCount),
-                topTrailing: HeaderSlot(label: "粉丝", value: bilibili.isLoggedIn ? bilibili.fans : nil),
-                bottomTrailing: HeaderSlot(label: "投稿", value: bilibili.archiveCount),
-                avatarAction: {
-                    if bilibili.isLoggedIn { signedInTarget = .bilibili } else { showBilibiliLogin = true }
-                },
-                login: { showBilibiliLogin = true }
-            )
-            .task(id: "bilibili-\(bilibili.isLoggedIn)") {
-                if bilibili.isLoggedIn { await bilibili.refreshProfile() }
-            }
-            BilibiliCloudPlaylistsCard()
-        }
-    }
-
     // MARK: Header count loading
 
     /// Keyed on login state only: loadHeaderCounts calls refreshProfile,
@@ -1029,23 +704,6 @@ struct MyProfileView: View {
         .buttonStyle(.plain)
     }
 
-    private var appearanceCard: some View {
-        MouGlassCard {
-            VStack(alignment: .leading, spacing: 12) {
-                Label("外观", systemImage: "circle.lefthalf.filled")
-                    .font(.headline.weight(.semibold))
-                Picker("外观", selection: $settings.appearance) {
-                    ForEach(AppAppearance.allCases) { appearance in
-                        Text(appearance.displayName).tag(appearance)
-                    }
-                }
-                .pickerStyle(.segmented)
-                Text("外观设置会同步应用、播放器和设置页面。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
 
 }
 
@@ -1265,13 +923,18 @@ private struct ListeningRibbon: View {
         return "\(month)月\(day)日 \(names[(weekday - 1) % 7])"
     }
 
+    private static let rangeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter
+    }()
+
     private var rangeText: String {
         guard !days.isEmpty else { return "" }
         let start = date(at: 0)
         let end = date(at: days.count - 1)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "M月d日"
+        let formatter = Self.rangeFormatter
         if calendar.isDate(start, equalTo: end, toGranularity: .month) {
             return "\(formatter.string(from: start)) – \(calendar.component(.day, from: end))日"
         }
@@ -1407,24 +1070,7 @@ private struct ListeningReportView: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private func reportMetric(_ title: String, _ value: String) -> some View {
-        VStack(spacing: 4) {
-            Text(value)
-                .font(.system(size: 16, weight: .bold, design: .rounded))
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-    }
 
-    private var reportDivider: some View {
-        Rectangle()
-            .fill(Color.primary.opacity(0.08))
-            .frame(width: 1, height: 28)
-    }
 
     private var blockTitle: String {
         switch blockSpan {
@@ -1467,10 +1113,6 @@ private struct ListeningReportView: View {
     private var averageMinutes: Double { week.isEmpty ? 0 : weekMinutes / Double(week.count) }
     private var peakMinutes: Double { week.map(\.minutes).max() ?? 0 }
 
-    private func barHeight(_ minutes: Double) -> CGFloat {
-        let peak = max(week.map(\.minutes).max() ?? 0, 1)
-        return max(4, CGFloat(minutes / peak) * 86)
-    }
 
     private func minutesText(_ minutes: Double) -> String {
         let total = Int(minutes.rounded())
@@ -1478,15 +1120,6 @@ private struct ListeningReportView: View {
         return "\(total)分钟"
     }
 
-    /// Bar values are stored in minutes; the tap label needs the leftover seconds.
-    private func durationText(_ minutes: Double) -> String {
-        let total = max(0, Int((minutes * 60).rounded()))
-        let hours = total / 3600
-        let mins = (total % 3600) / 60
-        let secs = total % 60
-        if hours > 0 { return "\(hours)时\(mins)分\(secs)秒" }
-        return "\(mins)分\(secs)秒"
-    }
 }
 
 private struct MoumusicProfileEditorView: View {

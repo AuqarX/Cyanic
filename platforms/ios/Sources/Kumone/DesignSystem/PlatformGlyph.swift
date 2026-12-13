@@ -4,7 +4,7 @@ import UIKit
 #endif
 
 /// Vector platform marks. They are drawn as SwiftUI shapes (no bitmap
-/// assets); the NetEase and Bilibili outlines come from Simple Icons (CC0).
+/// assets); the NetEase outline comes from Simple Icons (CC0).
 struct SVGPathShape: Shape {
     let data: String
     var viewBox: CGFloat = 24
@@ -244,10 +244,6 @@ struct PlatformGlyph: View {
             brandImage("BrandQQ")
         case .kg:
             brandImage("BrandKugou")
-        case .kw:
-            brandImage("BrandKuwo")
-        case .mg:
-            brandImage("BrandMigu")
         case .sd:
             brandImage("BrandQishui")
         case .aggregate:
@@ -263,21 +259,6 @@ struct PlatformGlyph: View {
         BrandIconView(name: name, contentMode: contentMode)
     }
 
-    /// 汽水官方标是青色底上的白色音符。官网没有单独的图标文件，这里按同一图形绘制。
-    private var qishuiMark: some View {
-        brandImage("BrandQishui")
-    }
-
-    private func letterMark(_ letter: String, _ color: Color) -> some View {
-        GeometryReader { proxy in
-            ZStack {
-                Circle().fill(color)
-                Text(letter)
-                    .font(.system(size: proxy.size.height * 0.58, weight: .heavy, design: .rounded))
-                    .foregroundStyle(.white)
-            }
-        }
-    }
 }
 
 /// Official platform artwork bundled with the app (loaded from the package bundle).

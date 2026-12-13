@@ -6,8 +6,8 @@ nonisolated enum LyricSource: String, Hashable, Sendable {
     case qqMusic
     case custom
     case local
-    /// Echo seam: lyrics supplied by Echo's platform layer (Bilibili
-    /// subtitles, LX scripts/catalogues, Qishui) when MeloX's own sources
+    /// Echo seam: lyrics supplied by Echo's platform layer (LX
+    /// scripts/catalogues, Qishui) when MeloX's own sources
     /// find nothing. Not a MeloX case.
     case echoPlatform
 

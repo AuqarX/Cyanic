@@ -321,9 +321,6 @@ final class PlayerService: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let destination: Destination
         switch source {
-        case "bili":
-            ToastCenter.shared.show("哔哩哔哩 UP 主请在 B 站页面里查看")
-            return
         case "", "wy", "163", "netease", "neteasecloudmusic", "cloudmusic":
             destination = artist.id > 0
                 ? .artist(artist.id)
@@ -514,8 +511,6 @@ final class PlayerService: ObservableObject {
                                                   "neteasecloudmusic", "cloudmusic"].contains(source)
         let isQQMusic = ["tx", "qq", "qqmusic", "qq-music"].contains(source)
         let isKugou = ["kg", "kugou"].contains(source)
-        let isMigu = ["mg", "migu"].contains(source)
-        let isKuwo = ["kw", "kuwo"].contains(source)
         var qualityTasks: [Task<[String], Never>] = []
         if playbackMode != .official {
             qualityTasks.append(Task { @MainActor in
@@ -547,18 +542,6 @@ final class PlayerService: ObservableObject {
            isKugou {
             qualityTasks.append(Task { @MainActor in
                 await officialQualityNames(for: track)
-            })
-        }
-        if playbackMode != .thirdParty, isMigu,
-           let copyrightId = track.sourceMetadata["copyrightId"], !copyrightId.isEmpty {
-            qualityTasks.append(Task {
-                await MiguAPI.shared.availableQualities(copyrightId: copyrightId)
-            })
-        }
-        if playbackMode != .thirdParty, isKuwo,
-           let songID = track.sourceMetadata["songmid"], !songID.isEmpty {
-            qualityTasks.append(Task {
-                await KuwoAPI.shared.availableQualities(songID: songID)
             })
         }
         // The picker is a convenience probe, not a reason to hold the sheet
@@ -946,7 +929,6 @@ final class PlayerService: ObservableObject {
         engine.actionAtItemEnd = .pause
         sleepTimer.onDeadlineReached = { [weak self] in
             self?.pause()
-            // Bilibili videos / lives play through their own player.
             NotificationCenter.default.post(name: .moumusicSleepTimerFired, object: nil)
         }
 #if os(iOS)
@@ -2020,7 +2002,6 @@ final class PlayerService: ObservableObject {
         let isLXCatalogTrack = track.source != nil
 #endif
         var resolvedURL: URL?
-        var biliAudioDash: BiliDashTrack?
         var servedByLXQuality: String?
         var servedBySourceLabel: String?
         var servedByPlatform: String?
@@ -2036,26 +2017,6 @@ final class PlayerService: ObservableObject {
             resolvedURL = local.fileURL
             servedByLXQuality = local.quality
             servedBySourceLabel = "本地下载"
-        } else if (track.source ?? "").lowercased() == "bili" {
-            // Bilibili "listen" mode: the video's audio stream plays through the
-            // same player as every other song.
-            do {
-                let cookie = BilibiliSessionStore.shared.cookie
-                // Listening only needs the cid and the audio streams: two small requests instead of the full
-                // video page plus its subtitle lookup.
-                let bvid = track.sourceMetadata["bvid"] ?? ""
-                let cid = try await BilibiliAPI.shared.firstCID(bvid: bvid, cookie: cookie)
-                let audio = try await BilibiliAPI.shared.audioPlayback(bvid: bvid, cid: cid, cookie: cookie)
-                resolvedURL = audio.url
-                biliAudioDash = audio.dash
-                servedByLXQuality = audio.quality.title
-                servedBySourceLabel = "哔哩哔哩"
-            } catch {
-                guard !Task.isCancelled, generation == resolveGeneration else { return }
-                ToastCenter.shared.show("《\(track.name)》音频读取失败：\(error.localizedDescription)")
-                isPlaying = false
-                return
-            }
         } else {
             let sourceValue = (track.source ?? track.sourceMetadata["source"] ?? "")
                 .lowercased()
@@ -2063,9 +2024,6 @@ final class PlayerService: ObservableObject {
                                                            "neteasecloudmusic", "cloudmusic"].contains(sourceValue)
             let isQQMusic = ["tx", "qq", "qqmusic", "qq-music"].contains(sourceValue)
             let isKugou = ["kg", "kugou"].contains(sourceValue)
-            // Migu's public listen route needs no account.
-            let isMigu = ["mg", "migu"].contains(sourceValue)
-            let isKuwo = ["kw", "kuwo"].contains(sourceValue)
             // Qishui uses its own car protocol. Public reads work anonymously;
             // a signed-in VIP account unlocks full tracks of protected songs.
             let isQishui = ["sd", "qishui", "soda", "sodamusic", "soda-music"].contains(sourceValue)
@@ -2073,8 +2031,6 @@ final class PlayerService: ObservableObject {
             let hasOfficialAccount = (isNativeNetease && MeloXNeteaseDirectClient.shared.isLoggedIn)
                 || (isQQMusic && QQMusicSessionStore.shared.isLoggedIn)
                 || (isKugou && KugouSessionStore.shared.isLoggedIn)
-                || isMigu
-                || isKuwo
                 || isQishui
             let hasLXSource = !LXSourceStore.shared.playbackSources.isEmpty
             // Automatic mode with an enabled LX source goes to the source first (one fast request); the account is
@@ -2235,7 +2191,7 @@ final class PlayerService: ObservableObject {
         guard generation == resolveGeneration else { return }
 
         // Keep the legacy desktop-only fallback isolated from iOS. iOS must
-        // never silently turn a failed source request into a Kuwo URL.
+        // never silently turn a failed source request into another URL.
         if resolvedURL == nil || data?.freeTrialInfo != nil, SettingsManager.shared.enableUnblock {
             if let unblocked = await UnblockService.resolve(track) {
                 guard generation == resolveGeneration else { return }
@@ -2288,30 +2244,13 @@ final class PlayerService: ObservableObject {
         // requests never resolve a track — those play untapped and the UI falls
         // back to its decorative animation.
         let asset: AVURLAsset
-        if (track.source ?? "").lowercased() == "bili" {
-            let biliUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-#if os(iOS)
-            // Listen mode plays the DASH audio as audio-only HLS (like the video player does): a raw .m4s URL
-            // handed to AVPlayer often never loads (time stays at 0:00), and gives no real duration or seeking.
-            if let biliAudioDash {
-                asset = BiliHLSLoader.audioAsset(for: biliAudioDash, userAgent: biliUserAgent)
-            } else {
-                asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": [
-                    "Referer": "https://www.bilibili.com/", "User-Agent": biliUserAgent]])
-            }
-#else
-            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": [
-                "Referer": "https://www.bilibili.com/", "User-Agent": biliUserAgent]])
-#endif
+        // Precise timing only for MP3 (VBR seeks otherwise land on an estimated byte offset and the
+        // lyrics drift); on other remote formats it makes AVPlayer scan the stream first, which froze
+        // loading and fast scrubbing.
+        if Self.needsPreciseTiming(url) {
+            asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         } else {
-            // Precise timing only for MP3 (VBR seeks otherwise land on an estimated byte offset and the
-            // lyrics drift); on other remote formats it makes AVPlayer scan the stream first, which froze
-            // loading and fast scrubbing.
-            if Self.needsPreciseTiming(url) {
-                asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-            } else {
-                asset = AVURLAsset(url: url)
-            }
+            asset = AVURLAsset(url: url)
         }
         // Start streaming immediately: AVPlayer buffers while it plays. The audio track is
         // probed in the background afterwards (spectrum tap + verified quality) instead of
@@ -2756,42 +2695,6 @@ final class PlayerService: ObservableObject {
             }
         }
 
-        if ["mg", "migu"].contains(source) {
-            let copyrightId = track.sourceMetadata["copyrightId"] ?? ""
-            if !copyrightId.isEmpty {
-                var attempted = Set<String>()
-                for candidate in requestedCandidates {
-                    let token = candidate.lxType
-                    guard attempted.insert(token).inserted,
-                          let resolved = try? await MiguAPI.shared.musicURL(
-                            copyrightId: copyrightId, contentId: nil, quality: token
-                          ),
-                          let actual = AudioQuality(lxType: resolved.quality) else { continue }
-                    return OfficialAudio(
-                        url: resolved.url,
-                        quality: actual.lxType,
-                        sourceLabel: "咪咕音乐官方接口"
-                    )
-                }
-            }
-        }
-
-        if ["kw", "kuwo"].contains(source),
-           let songID = track.sourceMetadata["songmid"], !songID.isEmpty {
-            var attempted = Set<String>()
-            for candidate in requestedCandidates {
-                let token = candidate.lxType
-                guard attempted.insert(token).inserted,
-                      let resolved = try? await KuwoAPI.shared.musicURL(songID: songID, quality: token),
-                      let actual = AudioQuality(lxType: resolved.quality) else { continue }
-                return OfficialAudio(
-                    url: resolved.url,
-                    quality: actual.lxType,
-                    sourceLabel: "酷我音乐官方接口"
-                )
-            }
-        }
-
         return nil
     }
 
@@ -3081,8 +2984,8 @@ final class PlayerService: ObservableObject {
     /// MeloX lyric loading: resolve the NetEase id MeloX's sources key on,
     /// run MeloX's own source race (NetEase / AMLL TTML / QQ Music /
     /// custom source, ranked by MeloX's merger), and only when that finds
-    /// nothing fall back to Echo's platform supply (Bilibili subtitles, LX
-    /// scripts and catalogues, Qishui), parsed by MeloX's parser.
+    /// nothing fall back to Echo's platform supply (LX scripts and
+    /// catalogues, Qishui), parsed by MeloX's parser.
     private func loadLyrics(for track: Track, generation: Int) async {
         guard generation == resolveGeneration else { return }
         let requestID = UUID()
@@ -3128,30 +3031,6 @@ final class PlayerService: ObservableObject {
         return matched?.id
     }
 
-    /// Reject obvious provider audition files before they become the active
-    /// player item. A normal song's catalogue duration is available locally;
-    /// a finite 30-second asset for a multi-minute track is never a valid
-    /// high-quality fallback.
-    private func isLikelyPreviewURL(_ url: URL, expectedDuration: TimeInterval) async -> Bool {
-        guard expectedDuration >= 60 else { return false }
-        let asset = AVURLAsset(url: url)
-        let loadedDuration: TimeInterval? = await withTaskGroup(of: TimeInterval?.self) { group in
-            group.addTask {
-                guard let value = try? await asset.load(.duration) else { return nil }
-                let seconds = value.seconds
-                return seconds.isFinite && seconds > 0 ? seconds : nil
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(4))
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
-        }
-        guard let loadedDuration else { return false }
-        return loadedDuration <= 35 || loadedDuration < expectedDuration * 0.6
-    }
 
 #endif
 

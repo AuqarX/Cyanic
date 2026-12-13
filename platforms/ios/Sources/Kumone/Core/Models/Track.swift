@@ -112,7 +112,7 @@ struct Track: Codable, Hashable, Identifiable, Sendable {
     var subtitle: String? { transNames.first ?? alias.first }
 
     /// Queue identity must include the catalogue platform. NetEase, QQ and
-    /// Kuwo commonly reuse the same numeric IDs, so comparing `id` alone can
+    /// Kugou commonly reuse the same numeric IDs, so comparing `id` alone can
     /// make a rapid tap jump to (or keep) the wrong song.
     var playbackKey: String {
         let sourceKey = source?.lowercased() ?? sourceMetadata["source"]?.lowercased() ?? "wy"
@@ -245,10 +245,8 @@ struct Track: Codable, Hashable, Identifiable, Sendable {
         let normalized: String
         switch rawSource.lowercased() {
         case "163", "netease", "neteasecloudmusic", "netease-cloud-music", "cloudmusic": normalized = "wy"
-        case "kuwo": normalized = "kw"
         case "kugou": normalized = "kg"
         case "qq", "qqmusic", "qq-music": normalized = "tx"
-        case "migu": normalized = "mg"
         case "sd", "soda", "sodamusic", "soda-music", "qishui", "qishui-music": normalized = "sd"
         default: normalized = rawSource.lowercased()
         }
@@ -256,7 +254,7 @@ struct Track: Codable, Hashable, Identifiable, Sendable {
         copy.source = normalized
         var metadata = sourceMetadata
         switch normalized {
-        case "wy", "kw", "tx", "mg", "sd":
+        case "wy", "tx", "sd":
             metadata["songmid"] = metadata["songmid"] ?? String(id)
         default: break
         }

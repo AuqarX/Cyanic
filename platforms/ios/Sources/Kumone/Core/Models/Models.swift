@@ -705,20 +705,51 @@ enum Formatters {
         return String(localized: "\(total / 60) 分钟")
     }
 
+    /// Cached: creating a DateFormatter per row is a known scroll hitch.
+    /// The formatter is never mutated after creation, so concurrent
+    /// `string(from:)` calls are safe.
+    private static let dayFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt
+    }()
+
     static func date(fromMS ms: Int) -> String {
         guard ms > 0 else { return "" }
         let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000)
+        return dayFormatter.string(from: date)
+    }
+
+    private static let clockFormatter: DateFormatter = {
         let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        return fmt.string(from: date)
+        fmt.dateFormat = "HH:mm"
+        return fmt
+    }()
+
+    static func clockTime(_ date: Date) -> String {
+        clockFormatter.string(from: date)
     }
 }
 
 extension String {
+    /// Memoized results for `resizedImageURL`: the transform runs a regex
+    /// and view bodies call it per row per render. The mapping is a pure
+    /// function of (string, size), so caching cannot change behavior.
+    private static let resizedImageURLCache = ResizedImageURLCache()
+
     /// Applies NetEase's resize query only to NetEase URLs. Other providers
-    /// either encode the size in the path (Kuwo/Kugou) or ignore the query,
+    /// either encode the size in the path (Kugou) or ignore the query,
     /// and some of them reject the extra `param` item altogether.
     func resizedImageURL(_ size: Int) -> URL? {
+        if let cached = Self.resizedImageURLCache.value(for: self, size: size) {
+            return cached
+        }
+        let result = computeResizedImageURL(size)
+        Self.resizedImageURLCache.store(result, for: self, size: size)
+        return result
+    }
+
+    private func computeResizedImageURL(_ size: Int) -> URL? {
         var s = replacingOccurrences(of: "http://", with: "https://")
             .replacingOccurrences(of: "{size}", with: String(size))
         if s.contains("music.126.net") {
@@ -739,6 +770,26 @@ extension String {
     }
 }
 
+
+/// Bounded, lock-guarded memo for `String.resizedImageURL`.
+private final class ResizedImageURLCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: URL] = [:]
+
+    func value(for string: String, size: Int) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage["\(size)|\(string)"]
+    }
+
+    func store(_ url: URL?, for string: String, size: Int) {
+        guard let url else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        if storage.count >= 1024 { storage.removeAll(keepingCapacity: true) }
+        storage["\(size)|\(string)"] = url
+    }
+}
 
 /// Builds a NetEase artwork URL from a numeric picture id, for responses
 /// that carry `picId` without a ready `picUrl`. The id is XORed with a

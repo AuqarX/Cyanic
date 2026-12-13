@@ -8,11 +8,9 @@ import CoreFoundation
 /// playback, lyrics and artwork resolution.
 enum LXCatalogPlatform: String, CaseIterable, Identifiable {
     case aggregate
-    case kw
     case kg
     case tx
     case wy
-    case mg
     case sd
 
     /// Catalogue adapters that are actually supported by the app UI.
@@ -26,22 +24,18 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .aggregate: return "聚合"
-        case .kw: return "酷我音乐"
         case .kg: return "酷狗音乐"
         case .tx: return "QQ 音乐"
         case .wy: return "网易云音乐"
-        case .mg: return "咪咕音乐"
         case .sd: return "汽水音乐"
         }
     }
     var sourceID: String? {
         switch self {
         case .aggregate: return nil
-        case .kw: return "kw"
         case .kg: return "kg"
         case .tx: return "tx"
         case .wy: return "wy"
-        case .mg: return "mg"
         case .sd: return "sd"
         }
     }
@@ -54,10 +48,8 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable {
         switch value {
         case "wy", "163", "netease", "neteasecloudmusic", "netease-cloud-music", "cloudmusic":
             return "网易云"
-        case "kw", "kuwo": return "酷我"
         case "kg", "kugou": return "酷狗"
         case "tx", "qq", "qqmusic", "qq-music": return "QQ 音乐"
-        case "mg", "migu": return "咪咕音乐"
         case "sd", "soda", "sodamusic", "soda-music", "qishui", "qishui-music": return "汽水音乐"
         case "": return "未知"
         default: return rawValue ?? "未知"
@@ -162,11 +154,9 @@ enum LXCatalogService {
     private static func searchOnce(_ keyword: String, platform: LXCatalogPlatform,
                                    page: Int, limit: Int) async throws -> [Track] {
         switch platform {
-        case .kw: return try await searchKuwo(keyword, page: page, limit: limit)
         case .kg: return try await searchKugou(keyword, page: page, limit: limit)
         case .tx: return try await searchQQ(keyword, page: page, limit: limit)
         case .wy: return try await searchNetease(keyword, page: page, limit: limit)
-        case .mg: return try await searchMigu(keyword, page: page, limit: limit)
         case .sd:
             return try await QishuiCatalogService.search(keyword,
                                                          limit: limit,
@@ -177,7 +167,7 @@ enum LXCatalogService {
 
     /// Find the same song on another catalogue platform before asking the LX
     /// User API to resolve it. Reusing the original platform's ID is unsafe:
-    /// a Kuwo RID is not a Kugou hash, QQ mid, or NetEase song ID, and doing so
+    /// a Kugou hash is not a QQ mid or NetEase song ID, and doing so
     /// is what makes a cross-platform fallback return the wrong song.
     static func matchingTrack(_ sourceTrack: Track, on platform: String) async -> Track? {
         guard let platform = LXCatalogPlatform(rawValue: platform), platform != .aggregate else {
@@ -251,7 +241,7 @@ enum LXCatalogService {
         switch source {
         case .tx:
             return firstText(track.sourceMetadata["albumMid"], track.sourceMetadata["albumId"])
-        case .kw, .kg, .mg:
+        case .kg:
             return firstText(track.sourceMetadata["albumId"],
                              track.album.id > 0 ? String(track.album.id) : nil)
         case .wy, .aggregate, .sd:
@@ -287,50 +277,6 @@ enum LXCatalogService {
         let result = try await NeteaseAPI.search(keyword, type: .songs,
                                                  limit: limit, offset: max(0, page - 1) * limit)
         return (result.songs ?? []).map { $0.withSource("wy") }
-    }
-
-    private static func searchKuwo(_ keyword: String, page: Int, limit: Int) async throws -> [Track] {
-        var components = URLComponents(string: "https://search.kuwo.cn/r.s")!
-        components.queryItems = [
-            URLQueryItem(name: "client", value: "kt"),
-            URLQueryItem(name: "all", value: keyword),
-            URLQueryItem(name: "pn", value: String(max(0, page - 1))),
-            URLQueryItem(name: "rn", value: String(limit)),
-            URLQueryItem(name: "uid", value: "794762570"),
-            URLQueryItem(name: "ver", value: "kwplayer_ar_9.2.2.1"),
-            URLQueryItem(name: "vipver", value: "1"),
-            URLQueryItem(name: "show_copyright_off", value: "1"),
-            URLQueryItem(name: "newver", value: "1"),
-            URLQueryItem(name: "ft", value: "music"),
-            URLQueryItem(name: "cluster", value: "0"),
-            URLQueryItem(name: "strategy", value: "2012"),
-            URLQueryItem(name: "encoding", value: "utf8"),
-            URLQueryItem(name: "rformat", value: "json"),
-            URLQueryItem(name: "vermerge", value: "1"),
-            URLQueryItem(name: "mobi", value: "1"),
-            URLQueryItem(name: "issubtitle", value: "1"),
-        ]
-        let root = try await fetchObject(components.url!) as? [String: Any]
-        let items = dictionaryArray(root, keys: ["abslist", "playlist", "list", "data"])
-        return items.compactMap { item in
-            guard let rawID = text(item["MUSICRID"]),
-                  let id = Int(rawID.replacingOccurrences(of: "MUSIC_", with: "")) else { return nil }
-            let image = kuwoImageURL(item["web_albumpic_short"] ?? item["albumpic"]
-                                     ?? item["MVPIC"] ?? item["PICPATH"])
-            var metadata = [
-                "songmid": String(id),
-                "albumId": text(item["ALBUMID"]) ?? "",
-            ]
-            addQualityMetadata(&metadata, from: item, source: .kw)
-            if let image { metadata["coverURL"] = image }
-            return Track(id: id,
-                         name: text(item["SONGNAME"]) ?? "",
-                         artists: artists(from: text(item["ARTIST"])),
-                         album: AlbumRef(id: Int(text(item["ALBUMID"]) ?? "") ?? 0,
-                                         name: text(item["ALBUM"]) ?? "", picUrl: image),
-                         durationMS: seconds(item["DURATION"]) * 1000,
-                         source: "kw", sourceMetadata: metadata)
-        }
     }
 
     private static func searchKugou(_ keyword: String, page: Int, limit: Int) async throws -> [Track] {
@@ -401,46 +347,6 @@ enum LXCatalogService {
         }
 
         throw LXCatalogError.invalidResponse
-    }
-
-    private static func searchMigu(_ keyword: String, page: Int, limit: Int) async throws -> [Track] {
-        let timestamp = String(Int(Date().timeIntervalSince1970 * 1000))
-        let deviceID = "963B7AA0D21511ED807EE5846EC87D20"
-        let signature = md5("\(keyword)6cdc72a439cef99a3418d2a78aa28c73yyapp2d16148780a1dcc7408e06336b98cfd50\(deviceID)\(timestamp)")
-        var components = URLComponents(string: "https://jadeite.migu.cn/music_search/v3/search/searchAll")!
-        components.queryItems = [
-            URLQueryItem(name: "isCorrect", value: "0"),
-            URLQueryItem(name: "isCopyright", value: "1"),
-            URLQueryItem(name: "searchSwitch", value: "{\"song\":1,\"album\":0,\"singer\":0,\"tagSong\":1,\"mvSong\":0,\"bestShow\":1,\"songlist\":0}"),
-            URLQueryItem(name: "pageSize", value: String(limit)),
-            URLQueryItem(name: "text", value: keyword),
-            URLQueryItem(name: "pageNo", value: String(page)),
-            URLQueryItem(name: "sort", value: "0"),
-            URLQueryItem(name: "sid", value: "USS"),
-        ]
-        let object = try await fetchObject(components.url!, headers: [
-            "uiVersion": "A_music_3.6.1", "deviceId": deviceID,
-            "timestamp": timestamp, "sign": signature, "channel": "0146921",
-            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X)",
-        ]) as? [String: Any]
-        let songResult = object?["songResultData"] as? [String: Any]
-        let pages = songResult?["resultList"] as? [[Any]] ?? []
-        return pages.flatMap { $0 }.compactMap { value in
-            guard let item = value as? [String: Any],
-                  let rawID = text(item["songId"]), let id = Int(rawID), id > 0 else { return nil }
-            let image = text(item["img3"]) ?? text(item["img2"]) ?? text(item["img1"])
-            let imageURL = miguImageURL(image)
-            var metadata = ["songmid": rawID,
-                            "copyrightId": text(item["copyrightId"]) ?? ""]
-            addQualityMetadata(&metadata, from: item, source: .mg)
-            return Track(id: id, name: text(item["name"]) ?? "",
-                         artists: artists(from: text(item["singerList"])),
-                         album: AlbumRef(id: int(item["albumId"]) ?? 0,
-                                        name: text(item["album"]) ?? "", picUrl: imageURL),
-                         durationMS: seconds(item["duration"]) * 1000,
-                         source: "mg",
-                         sourceMetadata: metadata)
-        }
     }
 
     private static func searchQQ(_ keyword: String, page: Int, limit: Int) async throws -> [Track] {
@@ -566,21 +472,6 @@ enum LXCatalogService {
         return try JSONSerialization.jsonObject(with: Data(json.utf8))
     }
 
-    private static func fetchData(_ url: URL, method: String = "GET", body: Data? = nil,
-                                  headers: [String: String] = [:]) async throws -> Data {
-        var request = URLRequest(url: secureURL(url))
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.httpMethod = method
-        request.httpBody = body
-        request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
-        headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw LXCatalogError.invalidResponse
-        }
-        return data
-    }
-
     private static func fetchText(_ url: URL) async throws -> String {
         var request = URLRequest(url: secureURL(url))
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -631,17 +522,6 @@ enum LXCatalogService {
         return nil
     }
 
-    private static func decodeGB18030(_ data: Data) -> String? {
-        #if canImport(CoreFoundation)
-        let encoding = CFStringConvertEncodingToNSStringEncoding(
-            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
-        )
-        return String(data: data, encoding: String.Encoding(rawValue: encoding))
-        #else
-        return String(data: data, encoding: .utf8)
-        #endif
-    }
-
     private static func parseKugouLRC(_ raw: String) -> String {
         let pattern = #/^\[(\d+),(\d+)\](.*)$/#
         return raw.components(separatedBy: .newlines).compactMap { line in
@@ -663,8 +543,6 @@ enum LXCatalogService {
               !value.isEmpty else { return nil }
         if value.hasPrefix("//") { value = "https:" + value }
         value = value.replacingOccurrences(of: "http://", with: "https://")
-        // Kuwo's CDN host name has no valid certificate over https; the same files are served from *.kuwo.cn.
-        value = value.replacingOccurrences(of: ".kwcdn.kuwo.cn", with: ".kuwo.cn")
         value = value.replacingOccurrences(of: "{size}", with: String(size))
         return URL(string: value) == nil ? nil : value
     }
@@ -681,8 +559,8 @@ enum LXCatalogService {
         }
 
         // VIP marker, only where the provider's own data says so: QQ `pay.pay_month/pay_play`, Kugou
-        // `privilege == 10` (even the 128k file needs VIP). Kuwo flags nearly every song and Migu sends
-        // nothing usable, so those two get no badge rather than a guessed one.
+        // `privilege == 10` (even the 128k file needs VIP). Platforms without
+        // a usable marker get no badge rather than a guessed one.
         switch source {
         case .tx:
             let pay = item["pay"] as? [String: Any]
@@ -693,19 +571,6 @@ enum LXCatalogService {
         }
 
         switch source {
-        case .kw:
-            let pattern = #"bitrate:(\d+),format:\w+,size:([\w.]+)"#
-            for part in (text(item["N_MINFO"]) ?? "").split(separator: ";") {
-                guard let bitrate = firstCapture(#"bitrate:(\d+)"#, in: String(part)),
-                      let size = firstCapture(pattern, in: String(part)) else { continue }
-                switch bitrate {
-                case "4000": set("flac24bit", size)
-                case "2000": set("flac", size)
-                case "320": set("320k", size)
-                case "128": set("128k", size)
-                default: break
-                }
-            }
         case .kg:
             let audio = item["audio_info"] as? [String: Any]
             set("128k", item["FileSize"] ?? item["filesize"] ?? audio?["filesize"])
@@ -718,17 +583,6 @@ enum LXCatalogService {
             set("320k", file?["size_320mp3"] ?? file?["size_320"] ?? item["size_320mp3"])
             set("flac", file?["size_flac"] ?? file?["size_lossless"] ?? item["size_flac"])
             set("flac24bit", file?["size_hires"] ?? file?["size_flac24"] ?? item["size_hires"])
-        case .mg:
-            guard let formats = item["newRateFormats"] as? [[String: Any]] else { return }
-            for format in formats {
-                switch text(format["formatType"]) {
-                case "PQ": set("128k", format["size"] ?? format["androidSize"])
-                case "HQ": set("320k", format["size"] ?? format["androidSize"])
-                case "SQ": set("flac", format["size"] ?? format["androidSize"])
-                case "ZQ": set("flac24bit", format["size"] ?? format["androidSize"])
-                default: break
-                }
-            }
         case .wy, .aggregate, .sd: break
         }
     }
@@ -741,20 +595,6 @@ enum LXCatalogService {
         return value
     }
 
-    private static func kuwoImageURL(_ value: Any?, size: Int = 500) -> String? {
-        guard let raw = text(value), !raw.isEmpty else { return nil }
-        if raw.contains("://") || raw.hasPrefix("//") {
-            return normalizedImageURL(raw, size: size)
-        }
-
-        var path = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let parts = path.split(separator: "/", maxSplits: 1).map(String.init)
-        if parts.count == 2, Int(parts[0]) != nil {
-            path = "\(size)/\(parts[1])"
-        }
-        return normalizedImageURL("https://img1.kuwo.cn/star/albumcover/\(path)", size: size)
-    }
-
     private static func kugouImageURL(_ item: [String: Any], size: Int = 500) -> String? {
         let transParam = item["trans_param"] as? [String: Any]
         return normalizedImageURL(
@@ -763,12 +603,6 @@ enum LXCatalogService {
                 ?? text(transParam?["union_cover"]),
             size: size
         )
-    }
-
-    private static func miguImageURL(_ value: String?, size: Int = 500) -> String? {
-        guard var value else { return nil }
-        if value.hasPrefix("/") { value = "https://d.musicapp.migu.cn\(value)" }
-        return normalizedImageURL(value, size: size)
     }
 
     private static func text(_ value: Any?) -> String? {
@@ -994,11 +828,9 @@ enum LXCatalogService {
         let source = (track.source ?? track.sourceMetadata["source"] ?? "")
             .lowercased()
         switch source {
-        case "kw", "kuwo": return try await nativeKuwoLyrics(for: track)
         case "kg", "kugou": return try await nativeKugouLyrics(for: track)
         case "tx", "qq", "qqmusic": return try await nativeQQLyrics(for: track)
         case "wy", "netease", "163": return try await nativeNeteaseLyrics(for: track)
-        case "mg", "migu": return try await nativeMiguLyrics(for: track)
         default: throw LXCatalogError.unsupported
         }
     }
@@ -1012,30 +844,6 @@ enum LXCatalogService {
                             tlyric: response.tlyric?.lyric,
                             rlyric: response.romalrc?.lyric,
                             lxlyric: response.yrc?.lyric)
-    }
-
-    private static func nativeKuwoLyrics(for track: Track) async throws -> NativeLyrics {
-        let id = track.sourceMetadata["songmid"] ?? String(track.id)
-        let params = "user=12345,web,web,web&requester=localhost&req=1&rid=MUSIC_\(id)&lrcx=1"
-        let key = Array("yeelion".utf8)
-        let encoded = Data(params.utf8).enumerated().map { $0.element ^ key[$0.offset % key.count] }
-        let query = Data(encoded).base64EncodedString()
-        let url = URL(string: "https://newlyric.kuwo.cn/newlyric.lrc?\(query)")!
-        let data = try await fetchData(url)
-        guard let delimiter = data.range(of: Data("\r\n\r\n".utf8)) else {
-            throw LXCatalogError.invalidResponse
-        }
-        guard let inflated = inflateZlib(Data(data[delimiter.upperBound...])),
-              let encodedLyric = String(data: inflated, encoding: .utf8),
-              let lyricData = Data(base64Encoded: encodedLyric,
-                                   options: .ignoreUnknownCharacters) else {
-            throw LXCatalogError.invalidResponse
-        }
-        let decoded = lyricData.enumerated().map { $0.element ^ key[$0.offset % key.count] }
-        guard let lyric = decodeGB18030(Data(decoded)), !lyric.isEmpty else {
-            throw LXCatalogError.invalidResponse
-        }
-        return NativeLyrics(lyric: lyric, tlyric: nil, rlyric: nil, lxlyric: nil)
     }
 
     private static func nativeKugouLyrics(for track: Track) async throws -> NativeLyrics {
@@ -1129,25 +937,6 @@ enum LXCatalogService {
         return NativeLyrics(lyric: lyric, tlyric: translation, rlyric: nil, lxlyric: nil)
     }
 
-    private static func nativeMiguLyrics(for track: Track) async throws -> NativeLyrics {
-        let resourceID = track.sourceMetadata["copyrightId"]
-            ?? track.sourceMetadata["songmid"]
-            ?? String(track.id)
-        let url = URL(string: "https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceType=2")!
-        let encodedID = resourceID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? resourceID
-        let root = try await fetchObject(url, method: "POST",
-                                         body: Data("resourceId=\(encodedID)".utf8),
-                                         headers: ["Content-Type": "application/x-www-form-urlencoded",
-                                                   "Referer": "https://app.c.nf.migu.cn/"]) as? [String: Any]
-        let data = root?["data"] as? [String: Any]
-        let resource = (data?["resource"] as? [[String: Any]])?.first
-        if let lrcURL = text(resource?["lrcUrl"]), !lrcURL.isEmpty {
-            let lyric = try await fetchText(URL(string: lrcURL)!)
-            if !lyric.isEmpty { return NativeLyrics(lyric: lyric, tlyric: nil, rlyric: nil, lxlyric: nil) }
-        }
-        throw LXCatalogError.invalidResponse
-    }
-
     // MARK: - Songlists
 
     /// Returns source-native recommended song lists.  This mirrors the
@@ -1158,8 +947,6 @@ enum LXCatalogService {
         guard platform != .aggregate else { throw LXCatalogError.unsupported }
 
         switch platform {
-        case .kw:
-            return (try? await recommendedKuwoSonglists(limit: limit)) ?? []
         case .kg:
             return (try? await recommendedKugouSonglists(limit: limit)) ?? []
         case .tx:
@@ -1172,8 +959,6 @@ enum LXCatalogService {
                                   description: $0.copywriter, author: $0.creator?.nickname,
                                   source: .wy)
             }
-        case .mg:
-            return (try? await recommendedMiguSonglists(limit: limit)) ?? []
         case .sd:
             return (try? await qishuiFeedPlaylists(limit: limit)) ?? []
         case .aggregate:
@@ -1189,12 +974,6 @@ enum LXCatalogService {
                                 page: Int = 1, limit: Int = 30) async throws -> [LXPlaylistSummary] {
         guard platform != .aggregate else { throw LXCatalogError.unsupported }
         switch platform {
-        case .kw:
-            let order = category == "最新" ? "new" : "hot"
-            let result = try await recommendedKuwoSonglists(limit: limit, order: order, page: page)
-            return result.isEmpty
-                ? try await searchSonglists(category, platform: platform, page: page, limit: limit)
-                : result
         case .kg:
             let sortID = category == "最新" ? "7" : "6"
             let result = try await kugouSonglists(sortID: sortID, page: page, limit: limit)
@@ -1209,15 +988,6 @@ enum LXCatalogService {
                 : result
         case .wy:
             return try await searchSonglists(category, platform: platform, page: page, limit: limit)
-        case .mg:
-            // LX's current Migu adapter exposes a recommendation feed but no
-            // independent hot/new sort endpoint. Keep both tabs on that real
-            // feed instead of sending “最新” as a search keyword, which is
-            // what produced malformed empty cards in the old implementation.
-            let result = try await recommendedMiguSonglists(limit: limit, page: page)
-            return result.isEmpty
-                ? try await searchSonglists(category, platform: platform, page: page, limit: limit)
-                : result
         case .sd:
             // 汽水没有歌单广场：最热 / 最新也用官方搜索的真实歌单，而不是场景。
             return try await searchQishuiSonglists(category, page: page, limit: limit)
@@ -1233,42 +1003,6 @@ enum LXCatalogService {
             LXPlaylistSummary(id: "feed:\($0.id)", name: $0.name, coverURL: $0.coverURL,
                               playCount: 0, trackCount: 0, description: $0.group,
                               author: "汽水音乐", source: .sd)
-        }
-    }
-
-    private static func recommendedKuwoSonglists(limit: Int, order: String = "hot",
-                                                 page: Int = 1) async throws -> [LXPlaylistSummary] {
-        var components = URLComponents(string: "https://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList")!
-        components.queryItems = [
-            URLQueryItem(name: "loginUid", value: "0"),
-            URLQueryItem(name: "loginSid", value: "0"),
-            URLQueryItem(name: "appUid", value: "76039576"),
-            URLQueryItem(name: "pn", value: String(page)),
-            URLQueryItem(name: "rn", value: String(limit)),
-            // LX uses the source's textual sort id. Numeric values return an
-            // HTTP 200 response with an empty data array.
-            URLQueryItem(name: "order", value: order),
-        ]
-        let root = try await fetchObject(components.url!) as? [String: Any]
-        let items = dictionaryArray(root, keys: ["data", "list", "rows", "playlist", "abslist"])
-        return items.compactMap { item in
-            guard let rawID = text(item["id"]) ?? text(item["playlistid"]) else { return nil }
-            let id: String
-            if let digest = text(item["digest"]), !digest.isEmpty {
-                // LX keeps the digest because Kuwo playlist ids can resolve
-                // through different detail adapters (digest 5/8/13).
-                id = "digest-\(digest)__\(rawID)"
-            } else {
-                id = rawID
-            }
-            return LXPlaylistSummary(id: id,
-                                      name: firstText(item["name"], item["title"], item["playlistname"]) ?? "",
-                                      coverURL: kuwoImageURL(item["img"] ?? item["pic"] ?? item["cover"]),
-                                     playCount: int(item["listencnt"]) ?? int(item["playcnt"]) ?? int(item["playCount"]) ?? 0,
-                                     trackCount: int(item["total"]) ?? int(item["songnum"]) ?? int(item["song_count"]) ?? 0,
-                                     description: firstText(item["desc"], item["intro"], item["description"]),
-                                     author: firstText(item["uname"], item["nickname"], item["creator"]),
-                                      source: .kw)
         }
     }
 
@@ -1343,30 +1077,6 @@ enum LXCatalogService {
         }
     }
 
-    private static func recommendedMiguSonglists(limit: Int, page: Int = 1) async throws -> [LXPlaylistSummary] {
-        let url = URL(string: "https://app.c.nf.migu.cn/pc/bmw/page-data/playlist-square-recommend/v1.0?templateVersion=2&pageNo=\(page)")!
-        let root = try await fetchObject(url, headers: ["Referer": "https://m.music.migu.cn/"]) as? [String: Any]
-        let contents = dictionaryArray(root, keys: ["contents", "content", "list", "result", "data"])
-        var output: [LXPlaylistSummary] = []
-        var seen = Set<String>()
-
-        func visit(_ item: [String: Any]) {
-            let nested = dictionaryArray(item, keys: ["contents", "content", "items", "children"])
-            if !nested.isEmpty {
-                nested.forEach(visit)
-            } else if text(item["resType"]) == "2021",
-                      let id = firstText(item["resId"], item["contentId"]), seen.insert(id).inserted {
-                output.append(LXPlaylistSummary(id: id,
-                                                 name: firstText(item["txt"], item["name"], item["title"]) ?? "",
-                                                 coverURL: firstText(item["img"], item["image"], item["cover"]), playCount: 0,
-                                                 trackCount: int(item["contentCount"]) ?? 0,
-                                                 description: firstText(item["txt2"], item["description"]), author: firstText(item["userName"], item["nickname"]), source: .mg))
-            }
-        }
-        contents.forEach(visit)
-        return Array(output.prefix(limit))
-    }
-
     /// LX Search has two catalogue types: music and songlists. Songlists are
     /// intentionally not delegated to NetEase except for the WY adapter.
     static func searchSonglists(_ keyword: String, platform: LXCatalogPlatform,
@@ -1391,11 +1101,9 @@ enum LXCatalogService {
         }
 
         switch platform {
-        case .kw: return try await searchKuwoSonglists(keyword, page: page, limit: limit)
         case .kg: return try await searchKugouSonglists(keyword, page: page, limit: limit)
         case .tx: return try await searchQQSonglists(keyword, page: page, limit: limit)
         case .wy: return try await searchNeteaseSonglists(keyword, page: page, limit: limit)
-        case .mg: return try await searchMiguSonglists(keyword, page: page, limit: limit)
         case .sd: return try await searchQishuiSonglists(keyword, page: page, limit: limit)
         case .aggregate: throw LXCatalogError.unsupported
         }
@@ -1448,30 +1156,6 @@ enum LXCatalogService {
             LXPlaylistSummary(id: String($0.id), name: $0.name, coverURL: $0.coverURL,
                               playCount: $0.playCount, trackCount: $0.trackCount,
                               description: $0.copywriter, author: $0.creator?.nickname, source: .wy)
-        }
-    }
-
-    private static func searchKuwoSonglists(_ keyword: String, page: Int, limit: Int) async throws -> [LXPlaylistSummary] {
-        var components = URLComponents(string: "https://search.kuwo.cn/r.s")!
-        components.queryItems = [
-            URLQueryItem(name: "all", value: keyword),
-            URLQueryItem(name: "pn", value: String(max(0, page - 1))),
-            URLQueryItem(name: "rn", value: String(limit)),
-            URLQueryItem(name: "rformat", value: "json"),
-            URLQueryItem(name: "encoding", value: "utf8"),
-            URLQueryItem(name: "ft", value: "playlist"),
-        ]
-        let root = try await fetchObject(components.url!) as? [String: Any]
-        let items = dictionaryArray(root, keys: ["abslist", "playlist", "list", "data"])
-        return items.compactMap { item in
-            guard let id = text(item["playlistid"]) ?? text(item["id"]) else { return nil }
-            return LXPlaylistSummary(id: id,
-                                      name: firstText(item["name"], item["title"], item["playlistname"]) ?? "",
-                                      coverURL: kuwoImageURL(item["pic"] ?? item["img"] ?? item["cover"]),
-                                     playCount: int(item["playcnt"]) ?? int(item["playCount"]) ?? 0,
-                                     trackCount: int(item["songnum"]) ?? int(item["songcount"]) ?? 0,
-                                     description: firstText(item["intro"], item["desc"], item["description"]),
-                                     author: firstText(item["nickname"], item["uname"], item["creator"]), source: .kw)
         }
     }
 
@@ -1563,38 +1247,6 @@ enum LXCatalogService {
                                      trackCount: int(item["song_count"]) ?? 0,
                                      description: firstText(item["introduction"], item["desc"], item["description"]),
                                      author: firstText(item["creator"], item["nickname"]), source: .tx)
-        }
-    }
-
-    private static func searchMiguSonglists(_ keyword: String, page: Int, limit: Int) async throws -> [LXPlaylistSummary] {
-        let timestamp = String(Int(Date().timeIntervalSince1970 * 1000))
-        let deviceID = "963B7AA0D21511ED807EE5846EC87D20"
-        let signature = md5("\(keyword)6cdc72a439cef99a3418d2a78aa28c73yyapp2d16148780a1dcc7408e06336b98cfd50\(deviceID)\(timestamp)")
-        var components = URLComponents(string: "https://jadeite.migu.cn/music_search/v3/search/searchAll")!
-        components.queryItems = [
-            URLQueryItem(name: "isCorrect", value: "1"),
-            URLQueryItem(name: "isCopyright", value: "1"),
-            URLQueryItem(name: "searchSwitch", value: "{\"song\":0,\"album\":0,\"singer\":0,\"tagSong\":0,\"mvSong\":0,\"bestShow\":0,\"songlist\":1,\"lyricSong\":0}"),
-            URLQueryItem(name: "pageSize", value: String(limit)),
-            URLQueryItem(name: "text", value: keyword),
-            URLQueryItem(name: "pageNo", value: String(page)),
-            URLQueryItem(name: "sort", value: "0"),
-            URLQueryItem(name: "sid", value: "USS"),
-        ]
-        let root = try await fetchObject(components.url!, headers: [
-            "uiVersion": "A_music_3.6.1", "deviceId": deviceID,
-            "timestamp": timestamp, "sign": signature, "channel": "0146921",
-        ]) as? [String: Any]
-        let items = dictionaryArray(root, keys: ["result", "songListResultData", "songlist", "list", "data"])
-        return items.compactMap { item in
-            guard let id = text(item["id"]) else { return nil }
-            return LXPlaylistSummary(id: id,
-                                      name: firstText(item["name"], item["title"], item["listName"]) ?? "",
-                                      coverURL: miguImageURL(firstText(item["musicListPicUrl"], item["img"], item["cover"])),
-                                     playCount: int(item["playNum"]) ?? int(item["playCount"]) ?? 0,
-                                     trackCount: int(item["musicNum"]) ?? int(item["songCount"]) ?? 0,
-                                     description: firstText(item["description"], item["summary"]),
-                                     author: firstText(item["userName"], item["nickname"]), source: .mg)
         }
     }
 
@@ -1847,10 +1499,6 @@ enum LXCatalogService {
         }
 
         switch platform {
-        case .kw:
-            let url = URL(string: "http://hotword.kuwo.cn/hotword.s?prod=kwplayer_ar_9.3.0.1&corp=kuwo&newver=2&vipver=9.3.0.1&source=kwplayer_ar_9.3.0.1_40.apk&p2p=1&notrace=0&uid=0&plat=kwplayer_ar&rformat=json&encoding=utf8&tabid=1")!
-            let root = try await fetchObject(url) as? [String: Any]
-            return (root?["tagvalue"] as? [[String: Any]])?.compactMap { text($0["key"]) } ?? []
         case .kg:
             let url = URL(string: "http://gateway.kugou.com/api/v3/search/hot_tab?signature=ee44edb9d7155821412d220bcaf509dd&appid=1005&clientver=10026&plat=0")!
             let root = try await fetchObject(url, headers: ["x-router": "msearch.kugou.com", "kg-rc": "1"]) as? [String: Any]
@@ -1869,11 +1517,6 @@ enum LXCatalogService {
         case .wy:
             let result = try await NeteaseAPI.searchDefaultKeyword()
             return result.map { [$0] } ?? []
-        case .mg:
-            let root = try await fetchObject(URL(string: "http://jadeite.migu.cn:7090/music_search/v3/search/hotword")!) as? [String: Any]
-            let groups = (((root?["data"] as? [String: Any])?["hotwords"] as? [[String: Any]]) ?? [])
-            return groups.flatMap { ($0["hotwordList"] as? [[String: Any]]) ?? [] }
-                .filter { text($0["resourceType"]) == "song" }.compactMap { text($0["word"]) }
         case .sd:
             return []
         case .aggregate: throw LXCatalogError.unsupported
@@ -1923,75 +1566,6 @@ enum LXCatalogService {
                                     author: response.playlist.creator?.nickname,
                                     playCount: response.playlist.playCount,
                                     tracks: tracks.map { $0.withSource("wy") }, source: .wy)
-        case .kw:
-            let parts = id.components(separatedBy: "__")
-            let listID = parts.last ?? id
-            let digest = parts.first?.hasPrefix("digest-") == true
-                ? parts.first?.replacingOccurrences(of: "digest-", with: "")
-                : nil
-
-            // LX's Kuwo adapter has two detail families. Digest 8 uses the
-            // playlist id directly; digest 5 (and old/unknown digest values)
-            // first resolves the public node through qukudata. Sending the
-            // original id directly makes those valid lists look malformed.
-            let detailID: String
-            if let digest, digest != "8" {
-                var resolver = URLComponents(string: "https://qukudata.kuwo.cn/q.k")!
-                resolver.queryItems = [
-                    URLQueryItem(name: "op", value: "query"),
-                    URLQueryItem(name: "cont", value: "ninfo"),
-                    URLQueryItem(name: "node", value: listID),
-                    URLQueryItem(name: "pn", value: "0"),
-                    URLQueryItem(name: "rn", value: "1"),
-                    URLQueryItem(name: "fmt", value: "json"),
-                    URLQueryItem(name: "src", value: "mbox"),
-                    URLQueryItem(name: "level", value: "2"),
-                ]
-                let resolverRoot = try await fetchObject(resolver.url!) as? [String: Any]
-                let children = resolverRoot?["child"] as? [[String: Any]] ?? []
-                guard let sourceID = text(children.first?["sourceid"]), !sourceID.isEmpty else {
-                    throw LXCatalogError.invalidResponse
-                }
-                detailID = sourceID
-            } else {
-                detailID = listID
-            }
-
-            var components = URLComponents(string: "https://nplserver.kuwo.cn/pl.svc")!
-            components.queryItems = [
-                URLQueryItem(name: "op", value: "getlistinfo"),
-                URLQueryItem(name: "pid", value: detailID),
-                URLQueryItem(name: "pn", value: "0"),
-                URLQueryItem(name: "rn", value: "1000"),
-                URLQueryItem(name: "encode", value: "utf8"),
-                URLQueryItem(name: "keyset", value: "pl2012"),
-                URLQueryItem(name: "identity", value: "kuwo"),
-                URLQueryItem(name: "pcmp4", value: "1"),
-                URLQueryItem(name: "vipver", value: "MUSIC_9.0.5.0_W1"),
-                URLQueryItem(name: "newver", value: "1"),
-            ]
-            let root = try await fetchObject(components.url!) as? [String: Any]
-            guard text(root?["result"]) == nil || text(root?["result"]) == "ok" else {
-                throw LXCatalogError.invalidResponse
-            }
-            let rawTracks = dictionaryArray(root, keys: ["musiclist", "songlist", "tracks", "list", "data"])
-            guard !rawTracks.isEmpty else { throw LXCatalogError.invalidResponse }
-            // Rows without a cover get one from Kuwo's picture service (same as the charts).
-            let missing = rawTracks.compactMap { row -> String? in
-                let hasPic = [row["albumpic"], row["web_albumpic_short"], row["MVPIC"], row["PICPATH"]].contains { !(text($0) ?? "").isEmpty }
-                return hasPic ? nil : text(row["id"]) ?? text(row["songmid"])
-            }
-            let extraCovers = missing.isEmpty ? [:] : await kuwoCovers(ids: missing)
-            let tracks = rawTracks.compactMap { row -> Track? in
-                var item = row
-                if let rid = text(row["id"]) ?? text(row["songmid"]), let cover = extraCovers[rid] { item["albumpic"] = cover }
-                return track(from: item, source: .kw)
-            }
-            guard !tracks.isEmpty else { throw LXCatalogError.invalidResponse }
-            return LXPlaylistDetail(id: id, name: text(root?["name"]) ?? text(root?["title"]) ?? "酷我歌单",
-                                    coverURL: kuwoImageURL(root?["pic"]) ?? tracks.first?.album.picUrl, description: text(root?["intro"]),
-                                    author: text(root?["uname"]), playCount: int(root?["playnum"]) ?? 0,
-                                    tracks: tracks, source: .kw)
         case .tx:
             let url = URL(string: "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&new_format=1&disstid=\(id)&loginUin=0&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0")!
             let root = try await fetchObject(url, headers: [
@@ -2009,20 +1583,6 @@ enum LXCatalogService {
                                     coverURL: normalizedImageURL(text(cd?["logo"])), description: text(cd?["desc"]),
                                     author: text(cd?["nickname"]), playCount: int(cd?["visitnum"]) ?? 0,
                                     tracks: tracks, source: .tx)
-        case .mg:
-            let url = URL(string: "https://app.c.nf.migu.cn/MIGUM3.0/resource/playlist/song/v2.0?pageNo=1&pageSize=1000&playlistId=\(id)")!
-            let root = try await fetchObject(url, headers: ["Referer": "https://m.music.migu.cn/"]) as? [String: Any]
-            let rawTracks = dictionaryArray(root, keys: ["songList", "songlist", "tracks", "list", "data"])
-            guard !rawTracks.isEmpty else { throw LXCatalogError.invalidResponse }
-            let tracks = rawTracks.compactMap { track(from: $0, source: .mg) }
-            guard !tracks.isEmpty else { throw LXCatalogError.invalidResponse }
-            let infoObject = try? await fetchObject(URL(string: "https://c.musicapp.migu.cn/MIGUM3.0/resource/playlist/v2.0?playlistId=\(id)")!, headers: ["Referer": "https://m.music.migu.cn/"])
-            let info = (infoObject as? [String: Any])?["data"] as? [String: Any]
-            return LXPlaylistDetail(id: id, name: text(info?["title"]) ?? "咪咕歌单",
-                                    coverURL: normalizedImageURL(text((info?["imgItem"] as? [String: Any])?["img"])),
-                                    description: text(info?["summary"]), author: text(info?["ownerName"]),
-                                    playCount: int((info?["opNumItem"] as? [String: Any])?["playNum"]) ?? 0,
-                                    tracks: tracks, source: .mg)
         case .kg:
             let cleanID = id.replacingOccurrences(of: "id_", with: "")
             // This is the endpoint used by LX Mobile's Kugou adapter. The
@@ -2083,18 +1643,6 @@ enum LXCatalogService {
         var metadata: [String: String] = [:]
 
         switch source {
-        case .kw:
-            rawID = text(item["id"]) ?? text(item["songmid"])
-            name = text(item["name"]) ?? text(item["SONGNAME"]) ?? ""
-            artistText = text(item["artist"]) ?? text(item["ARTIST"])
-            albumID = int(item["albumid"]) ?? int(item["ALBUMID"]) ?? 0
-            albumName = text(item["album"]) ?? text(item["ALBUM"]) ?? ""
-            durationValue = item["duration"] ?? item["DURATION"]
-            albumImageURL = kuwoImageURL(item["albumpic"] ?? item["web_albumpic_short"]
-                                         ?? item["MVPIC"] ?? item["PICPATH"])
-            if let rawID { metadata["songmid"] = rawID; metadata["albumId"] = String(albumID) }
-            addQualityMetadata(&metadata, from: item, source: source)
-            if let albumImageURL { metadata["coverURL"] = albumImageURL }
         case .kg:
             let hash = firstText(item["hash"], item["FileHash"], nestedAudio?["hash"]) ?? ""
             rawID = firstText(item["audio_id"], item["Audioid"], item["songid"],
@@ -2152,22 +1700,6 @@ enum LXCatalogService {
             metadata["albumId"] = albumMid
             addQualityMetadata(&metadata, from: item, source: source)
             if let albumImageURL { metadata["coverURL"] = albumImageURL }
-        case .mg:
-            rawID = text(item["songId"]) ?? text(item["copyrightId"]) ?? text(item["contentId"])
-            name = text(item["songName"]) ?? text(item["name"]) ?? ""
-            artistText = text(item["singerName"]) ?? text(item["singerList"])
-            albumID = int(item["albumId"]) ?? 0
-            albumName = text(item["albumName"]) ?? text(item["album"]) ?? ""
-            durationValue = item["duration"] ?? item["length"]
-            albumImageURL = miguImageURL(text(item["img3"]) ?? text(item["img2"]) ?? text(item["img1"])
-                                         ?? text(item["albumPicUrl"]) ?? text(item["cover"]))
-            if let rawID { metadata["songmid"] = rawID }
-            metadata["copyrightId"] = text(item["copyrightId"]) ?? ""
-            for key in ["lrcUrl", "mrcUrl", "trcUrl"] {
-                if let value = text(item[key]), !value.isEmpty { metadata[key] = value }
-            }
-            addQualityMetadata(&metadata, from: item, source: source)
-            if let albumImageURL { metadata["coverURL"] = albumImageURL }
         case .aggregate, .wy, .sd:
             return nil
         }
@@ -2213,8 +1745,8 @@ enum LXCatalogService {
 // MARK: - Official toplists
 
 extension LXCatalogService {
-    /// Each platform's own chart list (QQ 巅峰榜, 酷狗 / 酷我 排行榜, 网易云 榜单). Ids are prefixed with `top:` so
-    /// `playlistDetail` can tell them from ordinary playlists. Migu has no verified chart endpoint: returns [].
+    /// Each platform's own chart list (QQ 巅峰榜, 酷狗排行榜, 网易云榜单). Ids are prefixed with `top:` so
+    /// `playlistDetail` can tell them from ordinary playlists.
     static func officialToplists(platform: LXCatalogPlatform) async -> [LXPlaylistSummary] {
         switch platform {
         case .wy:
@@ -2250,15 +1782,6 @@ extension LXCatalogService {
                                          playCount: int(item["play_times"]) ?? 0, trackCount: 0,
                                          description: text(item["update_frequency"]), author: nil, source: .kg)
             }
-        case .kw:
-            guard let root = try? await fetchObject(URL(string: "http://qukudata.kuwo.cn/q.k?op=query&cont=tree&node=2&pn=0&rn=1000&fmt=json&level=2")!) as? [String: Any],
-                  let children = root["child"] as? [[String: Any]] else { return [] }
-            return children.compactMap { item in
-                guard let id = firstText(item["sourceid"]), !id.isEmpty, let name = firstText(item["disname"], item["name"]) else { return nil }
-                return LXPlaylistSummary(id: "top:\(id)", name: name, coverURL: normalizedImageURL(text(item["pic"])),
-                                         playCount: int(item["listen"]) ?? 0, trackCount: 0,
-                                         description: text(item["info"]), author: nil, source: .kw)
-            }
         case .sd:
             let charts = await QishuiCatalogService.charts()
             return charts.map {
@@ -2266,51 +1789,9 @@ extension LXCatalogService {
                                   playCount: 0, trackCount: 0, description: nil,
                                   author: nil, source: .sd)
             }
-        case .mg:
-            return await miguToplists()
         case .aggregate:
             return []
         }
-    }
-
-    private static let miguRankHeaders: [String: String] = [
-        "appid": "h5", "channel": "014X031", "subchannel": "014X031",
-        "platform": "H5", "ua": "Android_migu", "version": "6.8.8",
-        "Referer": "https://music.migu.cn/",
-    ]
-
-    /// 咪咕官方排行榜列表（rank-index v2，失败回退 PC v1）。
-    private static func miguToplists() async -> [LXPlaylistSummary] {
-        let urls = [
-            "https://app.u.nf.migu.cn/bmw/rank/rank-index/v2.0",
-            "https://app.c.nf.migu.cn/pc/bmw/rank/rank-index/v1.0",
-        ]
-        for urlString in urls {
-            guard let url = URL(string: urlString),
-                  let root = try? await fetchObject(url, headers: miguRankHeaders) as? [String: Any] else { continue }
-            var charts: [LXPlaylistSummary] = []
-            var seen: Set<String> = []
-            func collect(_ value: Any) {
-                if let dict = value as? [String: Any] {
-                    if let rankID = firstText(dict["rankId"], dict["rank_id"]),
-                       let name = firstText(dict["rankName"], dict["rank_name"], dict["name"]),
-                       !rankID.isEmpty, !name.isEmpty, seen.insert(rankID).inserted {
-                        charts.append(LXPlaylistSummary(
-                            id: "top:\(rankID)", name: name,
-                            coverURL: normalizedImageURL(firstText(dict["imageUrl"], dict["img"], dict["pic"])),
-                            playCount: 0, trackCount: 0,
-                            description: firstText(dict["updateFrequency"], dict["description"]),
-                            author: nil, source: .mg))
-                    }
-                    for child in dict.values { collect(child) }
-                } else if let array = value as? [Any] {
-                    for child in array { collect(child) }
-                }
-            }
-            collect(root["data"] ?? root)
-            if !charts.isEmpty { return charts }
-        }
-        return []
     }
 
     /// Songs of one official chart (`id` without the `top:` prefix).
@@ -2358,72 +1839,14 @@ extension LXCatalogService {
                                     coverURL: normalizedImageURL(firstText(meta?["imgurl"], meta?["img_cover"])),
                                     description: text(meta?["intro"]), author: nil, playCount: int(meta?["play_times"]) ?? 0,
                                     tracks: tracks, source: .kg)
-        case .kw:
-            let url = URL(string: "http://kbangserver.kuwo.cn/ksong.s?from=pc&fmt=json&type=bang&data=content&id=\(id)&pn=0&rn=100&show_copyright_off=0&pcmp4=1&isbang=1&userid=0&httpsStatus=1&plat=web_www")!
-            let root = try await fetchObject(url) as? [String: Any]
-            let rows = root?["musiclist"] as? [[String: Any]] ?? []
-            let covers = await kuwoCovers(ids: rows.compactMap { text($0["id"]) })
-            let tracks: [Track] = rows.compactMap { row in
-                var item = row
-                if let seconds = text(row["song_duration"]) { item["duration"] = seconds }   // `duration` is the chart delta here
-                if let id = text(row["id"]), let cover = covers[id] { item["albumpic"] = cover }
-                return track(from: item, source: .kw)
-            }
-            guard !tracks.isEmpty else { throw LXCatalogError.invalidResponse }
-            return LXPlaylistDetail(id: "top:\(id)", name: text(root?["name"]) ?? "酷我排行榜",
-                                    coverURL: normalizedImageURL(firstText(root?["pic"], root?["v9_pic2"])),
-                                    description: text(root?["info"]), author: nil, playCount: 0,
-                                    tracks: tracks, source: .kw)
         case .sd:
             let chart = try await QishuiCatalogService.chartTracks(id: id, limit: 100)
             return LXPlaylistDetail(id: "top:\(id)", name: chart.name ?? "汽水榜单",
                                     coverURL: nil, description: nil, author: nil, playCount: 0,
                                     tracks: chart.tracks, source: .sd)
-        case .mg:
-            var tracks: [Track] = []
-            var seen: Set<String> = []
-            var chartName: String?
-            for page in 1...2 {
-                guard let url = URL(string: "https://app.c.nf.migu.cn/pc/bmw/rank/rank-info/v1.0?rankId=\(id)&pageNo=\(page)&pageSize=50"),
-                      let root = try? await fetchObject(url, headers: miguRankHeaders) as? [String: Any] else { break }
-                let data = root["data"] as? [String: Any] ?? [:]
-                if chartName == nil {
-                    chartName = firstText(data["rankName"], data["name"], root["rankName"])
-                }
-                let rows = (data["contents"] as? [[String: Any]])
-                    ?? (data["list"] as? [[String: Any]]) ?? []
-                for row in rows {
-                    guard let track = miguChartTrack(row), seen.insert(track.playbackKey).inserted else { continue }
-                    tracks.append(track)
-                }
-                if rows.count < 50 { break }
-            }
-            guard !tracks.isEmpty else { throw LXCatalogError.invalidResponse }
-            return LXPlaylistDetail(id: "top:\(id)", name: chartName ?? "咪咕排行榜",
-                                    coverURL: tracks.first?.album.picUrl, description: nil, author: nil,
-                                    playCount: 0, tracks: tracks, source: .mg)
         case .wy, .aggregate:
             throw LXCatalogError.unsupported
         }
-    }
-
-    /// Maps one咪咕 rank-info row onto the mg search-row shape `track(from:)` eats.
-    private static func miguChartTrack(_ row: [String: Any]) -> Track? {
-        var item: [String: Any] = [:]
-        item["songId"] = firstText(row["contentId"], row["resId"], row["songId"], row["id"])
-        item["copyrightId"] = firstText(row["copyrightId"], row["contentId"])
-        item["songName"] = firstText(row["name"], row["songName"], row["title"])
-        let singerNames = (row["singers"] as? [[String: Any]] ?? [])
-            .compactMap { firstText($0["name"], $0["singerName"]) }
-        item["singerName"] = firstText(row["singerName"], row["singer"], row["artist"])
-            ?? (singerNames.isEmpty ? nil : singerNames.joined(separator: " / "))
-            ?? firstText((row["singer"] as? [String: Any])?["name"])
-        let albumDict = row["album"] as? [String: Any]
-        item["albumName"] = firstText(row["albumName"], albumDict?["name"], row["album"])
-        item["albumId"] = firstText(row["albumId"], albumDict?["id"])
-        item["img3"] = firstText(row["imageUrl"], row["img"], row["img3"], row["cover"], row["albumPicUrl"])
-        item["duration"] = row["duration"] ?? row["length"]
-        return track(from: item, source: .mg)
     }
 
     // MARK: - 歌手 ID 解析 / 新碟 / 热门歌手（推荐页与关注同步用）
@@ -2593,34 +2016,6 @@ extension LXCatalogService {
             round += 1
         }
         return merged
-    }
-
-    /// Kuwo chart rows carry no cover; its picture service answers with the image URL for a song id. Fetched
-    /// together, with a short overall deadline so a slow answer never holds the chart page back.
-    private static func kuwoCovers(ids: [String]) async -> [String: String] {
-        await withTaskGroup(of: (String, String)?.self) { group in
-            for id in ids {
-                group.addTask {
-                    guard let url = URL(string: "https://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=500&size=500&rid=\(id)"),
-                          let data = try? await fetchData(url),
-                          let body = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          body.hasPrefix("http") else { return nil }
-                    return (id, body)
-                }
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                return ("", "")
-            }
-            var found: [String: String] = [:]
-            for await item in group {
-                guard let item else { continue }
-                if item.0.isEmpty { group.cancelAll(); break }
-                found[item.0] = item.1
-                if found.count == ids.count { group.cancelAll(); break }
-            }
-            return found
-        }
     }
 
     /// QQ's newer playlist endpoint (the one y.qq.com itself uses now). It returns the same song shape as the old

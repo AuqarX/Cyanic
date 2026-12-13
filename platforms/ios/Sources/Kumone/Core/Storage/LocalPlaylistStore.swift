@@ -40,7 +40,7 @@ enum PlaylistImportError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .emptyInput: return "请输入歌单链接、文字或 JSON 文件内容"
-        case .unsupportedLink: return "无法识别歌单链接；支持网易云、QQ、酷狗、酷我、咪咕和汽水公开歌单"
+        case .unsupportedLink: return "无法识别歌单链接；支持网易云、QQ、酷狗和汽水公开歌单"
         case .invalidFormat: return "无法识别歌单格式"
         case .noTracks: return "歌单中没有可导入的歌曲"
         }
@@ -520,20 +520,6 @@ private enum PlaylistImportService {
                 normalizedID = id
             }
             return RemotePlaylistReference(platform: .catalog(.kg), id: normalizedID)
-        }
-
-        if host.contains("kuwo.cn") {
-            let id = query["pid"] ?? query["playlistid"] ?? query["playlist_id"]
-                ?? firstID(after: ["playlist_detail", "playlist", "songlist"])
-            guard let id, !id.isEmpty else { return nil }
-            return RemotePlaylistReference(platform: .catalog(.kw), id: id)
-        }
-
-        if host.contains("migu.cn") {
-            let id = query["playlistid"] ?? query["playlist_id"]
-                ?? firstID(after: ["collection", "playlist"])
-            guard let id, !id.isEmpty else { return nil }
-            return RemotePlaylistReference(platform: .catalog(.mg), id: id)
         }
 
         return nil

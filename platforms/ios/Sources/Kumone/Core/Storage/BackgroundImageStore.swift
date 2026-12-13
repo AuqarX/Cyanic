@@ -230,104 +230,68 @@ struct MoumusicWallpaperView: View {
 }
 
 /// A low-frequency artwork glow migrated from Beans' AmbientGlowView.
-/// It pauses when audio is stopped, floating dust is disabled, or Reduce
-/// Motion is enabled. The glow is intentionally artwork-driven rather than a
-/// second global wallpaper layer.
+/// The glow is artwork-driven rather than a second global wallpaper layer,
+/// and is drawn as a static frame (the former ambience settings were
+/// removed; this keeps the previous default look).
 struct MoumusicAmbientGlow: View {
     let colors: ArtworkColors
     let isPlaying: Bool
-    var isEnabled: Bool = true
-    var breath: Double = 0.6
-    var dustMode: MoumusicPlayerDustMode = .off
-    var dustDensity: Double = 1.0
-    var dustSize: Double = 1.0
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
-            if isEnabled {
-                TimelineView(.animation(minimumInterval: 1 / 30, paused: !isPlaying || dustMode != .snow || reduceMotion)) { timelineContext in
-                    Canvas { context, size in
-                    guard size.width > 0, size.height > 0 else { return }
-                    let time = dustMode == .snow && !reduceMotion
-                        ? timelineContext.date.timeIntervalSinceReferenceDate
-                        : 1.7
-                    let primaryCenter = CGPoint(
-                        x: size.width * (0.5 + 0.18 * sin(time * 0.25)),
-                        y: size.height * (0.30 + 0.12 * cos(time * 0.20))
-                    )
-                    let secondaryXOffset = 0.20 * cos(time * 0.22 + 1.7)
-                    let secondaryYOffset = 0.12 * sin(time * 0.18 + 2.3)
-                    let secondaryCenter = CGPoint(
-                        x: size.width * (0.5 + secondaryXOffset),
-                        y: size.height * (0.72 + secondaryYOffset)
-                    )
-                    let primaryRadius = min(size.width, size.height) * 0.55
-                    let secondaryRadius = min(size.width, size.height) * 0.42
-                    let safeBreath = max(0, min(1, breath))
-                    let breathing = 0.85 + 0.15 * sin(time * 1.1)
+        Canvas { context, size in
+            guard size.width > 0, size.height > 0 else { return }
+            let time = 1.7
+            let primaryCenter = CGPoint(
+                x: size.width * (0.5 + 0.18 * sin(time * 0.25)),
+                y: size.height * (0.30 + 0.12 * cos(time * 0.20))
+            )
+            let secondaryXOffset = 0.20 * cos(time * 0.22 + 1.7)
+            let secondaryYOffset = 0.12 * sin(time * 0.18 + 2.3)
+            let secondaryCenter = CGPoint(
+                x: size.width * (0.5 + secondaryXOffset),
+                y: size.height * (0.72 + secondaryYOffset)
+            )
+            let primaryRadius = min(size.width, size.height) * 0.55
+            let secondaryRadius = min(size.width, size.height) * 0.42
+            let safeBreath = 0.6
+            let breathing = 0.85 + 0.15 * sin(time * 1.1)
 
-                    context.fill(
-                        Path(ellipseIn: CGRect(
-                            x: primaryCenter.x - primaryRadius,
-                            y: primaryCenter.y - primaryRadius,
-                            width: primaryRadius * 2,
-                            height: primaryRadius * 2
-                        )),
-                        with: .radialGradient(
-                            Gradient(colors: [
-                                colors.primary.opacity(0.20 * breathing * safeBreath),
-                                colors.primary.opacity(0)
-                            ]),
-                            center: primaryCenter,
-                            startRadius: 0,
-                            endRadius: primaryRadius
-                        )
-                    )
-                    context.fill(
-                        Path(ellipseIn: CGRect(
-                            x: secondaryCenter.x - secondaryRadius,
-                            y: secondaryCenter.y - secondaryRadius,
-                            width: secondaryRadius * 2,
-                            height: secondaryRadius * 2
-                        )),
-                        with: .radialGradient(
-                            Gradient(colors: [
-                                colors.secondary.opacity(0.16 * safeBreath),
-                                colors.secondary.opacity(0)
-                            ]),
-                            center: secondaryCenter,
-                            startRadius: 0,
-                            endRadius: secondaryRadius
-                        )
-                    )
-
-                    if dustMode == .snow && !reduceMotion {
-                        let count = max(8, min(80, Int((26 * max(0, min(3, dustDensity))).rounded())))
-                        let sizeScale = max(0.6, min(3.2, dustSize))
-                        for index in 0..<count {
-                            let seed = Double(index)
-                            let drift = sin(time * 0.35 + seed * 1.9) * 18
-                            let rawX = size.width * (0.08 + (seed * 0.137).truncatingRemainder(dividingBy: 0.84)) + drift
-                            let x = rawX.truncatingRemainder(dividingBy: max(size.width, 1))
-                            let fall = (time * (18 + seed.truncatingRemainder(dividingBy: 9)) + seed * 47)
-                                .truncatingRemainder(dividingBy: max(size.height + 60, 1)) - 30
-                            let twinkle = 0.55 + 0.45 * sin(time * 1.2 + seed)
-                            let radius = (1.15 + 1.55 * twinkle) * sizeScale
-                            context.fill(
-                                Path(ellipseIn: CGRect(x: x - radius, y: fall - radius, width: radius * 2, height: radius * 2)),
-                                with: .color(.white.opacity(0.055 + 0.055 * twinkle))
-                            )
-                        }
-                    }
-                    }
-                    .drawingGroup()
-                }
-            } else {
-                Color.clear
-            }
+            context.fill(
+                Path(ellipseIn: CGRect(
+                    x: primaryCenter.x - primaryRadius,
+                    y: primaryCenter.y - primaryRadius,
+                    width: primaryRadius * 2,
+                    height: primaryRadius * 2
+                )),
+                with: .radialGradient(
+                    Gradient(colors: [
+                        colors.primary.opacity(0.20 * breathing * safeBreath),
+                        colors.primary.opacity(0)
+                    ]),
+                    center: primaryCenter,
+                    startRadius: 0,
+                    endRadius: primaryRadius
+                )
+            )
+            context.fill(
+                Path(ellipseIn: CGRect(
+                    x: secondaryCenter.x - secondaryRadius,
+                    y: secondaryCenter.y - secondaryRadius,
+                    width: secondaryRadius * 2,
+                    height: secondaryRadius * 2
+                )),
+                with: .radialGradient(
+                    Gradient(colors: [
+                        colors.secondary.opacity(0.16 * safeBreath),
+                        colors.secondary.opacity(0)
+                    ]),
+                    center: secondaryCenter,
+                    startRadius: 0,
+                    endRadius: secondaryRadius
+                )
+            )
         }
+        .drawingGroup()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

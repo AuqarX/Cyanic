@@ -1,7 +1,7 @@
 #if os(iOS)
 import SwiftUI
 
-/// One account playlist of a platform (QQ 音乐 / 酷狗 / 哔哩哔哩 收藏夹) that can be
+/// One account playlist of a platform (QQ 音乐 / 酷狗) that can be
 /// mirrored into the local playlist page, exactly like the NetEase cloud playlists.
 struct CloudPlaylistItem: Identifiable {
     let id: String
@@ -286,43 +286,4 @@ struct PlatformCloudPlaylistPicker: View {
     }
 }
 
-/// Bilibili 收藏夹 as cloud playlists (videos become tracks played through the music player).
-struct BilibiliCloudPlaylistsCard: View {
-    @EnvironmentObject private var bilibili: BilibiliSessionStore
-    @State private var folders: [BilibiliAPI.FavoriteFolder] = []
-
-    private var items: [CloudPlaylistItem] {
-        let cookie = bilibili.cookie
-        return folders.map { folder in
-            CloudPlaylistItem(id: String(folder.id), name: folder.title, coverURL: folder.coverURL, count: folder.mediaCount) {
-                var videos: [BilibiliAPI.Video] = []
-                for page in 1...8 {
-                    let batch = try await BilibiliAPI.shared.favoriteVideos(folderID: folder.id, page: page, pageSize: 30, cookie: cookie)
-                    videos += batch
-                    if batch.count < 30 { break }
-                }
-                return videos.map { Track.bilibili($0) }
-            }
-        }
-    }
-
-    var body: some View {
-        Group {
-            if !folders.isEmpty {
-                PlatformCloudPlaylistsCard(source: "bilibili", sourceName: "哔哩哔哩收藏夹", items: items) {
-                    await load()
-                }
-            }
-        }
-        .task(id: bilibili.isLoggedIn) {
-            await load()
-            await CloudPlaylistSync.refreshMirrored(source: "bilibili", sourceName: "哔哩哔哩收藏夹", items: items)
-        }
-    }
-
-    private func load() async {
-        guard bilibili.isLoggedIn else { folders = []; return }
-        folders = (try? await BilibiliAPI.shared.favoriteFolders(cookie: bilibili.cookie)) ?? folders
-    }
-}
 #endif

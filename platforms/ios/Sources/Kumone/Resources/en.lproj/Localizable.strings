@@ -199,7 +199,6 @@
 "高解析" = "Hi-Res";
 "无损与 Hi-Res 需要黑胶 VIP，未开通时自动回落到可用音质" = "Lossless and Hi-Res require VIP; falls back automatically otherwise";
 "灰色歌曲解锁" = "Unblock Gray Tracks";
-"无版权 / 下架歌曲自动从第三方音源（酷我、酷狗等）匹配播放" = "Unavailable tracks are matched from third-party sources (Kuwo, Kugou, etc.)";
 "外观" = "Appearance";
 "主题" = "Theme";
 "跟随系统" = "System";
@@ -245,7 +244,6 @@
 "已使用第三方音源：%@" = "Playing from third-party source: %@";
 "《%@》无法播放%@" = "“%@” can’t be played%@";
 "VIP 歌曲，当前为试听片段" = "VIP song — playing a trial clip";
-"酷我音乐" = "Kuwo Music";
 "酷狗音乐" = "Kugou Music";
 
 /* Track playability */

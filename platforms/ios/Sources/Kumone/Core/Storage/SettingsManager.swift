@@ -75,7 +75,7 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// The tier's name on the song's own platform (QQ 臻品 / 酷狗 蝰蛇 / 咪咕 PQ·HQ·SQ·ZQ ...); NetEase and
+    /// The tier's name on the song's own platform (QQ 臻品 / 酷狗 蝰蛇 ...); NetEase and
     /// anything else keep the app's generic names.
     func platformLabel(_ source: String?) -> String {
         switch (source ?? "").lowercased() {
@@ -98,22 +98,6 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
             case .hires: return "Hi-Res 超清音质"
             case .lossless: return "无损音质"
             case .exhigh, .higher: return "高品质"
-            case .standard: return "标准音质"
-            }
-        case "mg", "migu":
-            switch self {
-            case .master: return "ZQ 臻品母带"
-            case .atmos, .dolby, .surround: return "3D 臻品全景声"
-            case .hires: return "ZQ Hi-Res"
-            case .lossless: return "SQ 无损"
-            case .exhigh, .higher: return "HQ 高品"
-            case .standard: return "PQ 标准"
-            }
-        case "kw", "kuwo":
-            switch self {
-            case .master, .atmos, .dolby, .surround, .hires: return "Hi-Res 无损"
-            case .lossless: return "无损音质"
-            case .exhigh, .higher: return "超品音质"
             case .standard: return "标准音质"
             }
         default:
@@ -354,57 +338,6 @@ enum HomeRecommendationMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// Selects which Bilibili client feed supplies the recommendation page.
-///
-/// The app option follows the public mobile feed used by PiliPlus. It does
-/// not embed PiliPlus or send account credentials to another service.
-enum BilibiliRecommendationSource: String, CaseIterable, Identifiable, Sendable {
-    case web
-    case app
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .web: return String(localized: "网页版推荐")
-        case .app: return String(localized: "App 端推荐（PiliPlus）")
-        }
-    }
-
-    var explanation: String {
-        switch self {
-        case .web:
-            return String(localized: "使用 B 站网页版推荐流；登录后会结合账号 Cookie")
-        case .app:
-            return String(localized: "使用 PiliPlus 采用的 B 站移动端推荐流；登录后可获得更贴近客户端的内容")
-        }
-    }
-}
-
-/// Beans-style Bilibili mode. Watch and listen are deliberately mutually exclusive.
-enum BilibiliMode: String, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
-    case disabled
-    case watch
-    case listen
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .disabled: return "关闭"
-        case .watch: return "看哔哩哔哩"
-        case .listen: return "听哔哩哔哩"
-        }
-    }
-
-    var explanation: String {
-        switch self {
-        case .disabled: return "不显示 B 站入口，也不会加载 B 站推荐。"
-        case .watch: return "显示视频、直播、动态与 B 站视频播放器。"
-        case .listen: return "保留 B 站音频播放；视频入口会切换为音频播放，不同时开启两个模式。"
-        }
-    }
-}
 @MainActor
 final class SettingsManager: ObservableObject {
     static let shared = SettingsManager()
@@ -434,9 +367,6 @@ final class SettingsManager: ObservableObject {
         static let autoPauseOnRouteChange = "settings.autoPauseOnRouteChange"
         static let resumePlaybackPosition = "settings.resumePlaybackPosition"
         static let vocalSeparation = "settings.vocalSeparation"
-        static let bilibiliMode = "settings.bilibiliMode"
-        static let bilibiliRecommendationSource = "settings.bilibiliRecommendationSource"
-        static let bilibiliDanmakuEnabled = "settings.bilibiliDanmakuEnabled"
     }
 
     /// Legacy single-tier preference. Kept as a mirror of the Wi-Fi
@@ -626,41 +556,20 @@ final class SettingsManager: ObservableObject {
         }
     }
 
-    /// The Bilibili capability is one mutually-exclusive mode. The current
-    /// settings schema intentionally has no migration path for older builds:
-    /// a fresh install defaults to the video experience, and the selected mode
-    /// is the only source of truth for the Bilibili UI and player.
-    @Published var bilibiliMode: BilibiliMode {
-        didSet { UserDefaults.standard.set(bilibiliMode.rawValue, forKey: Keys.bilibiliMode) }
-    }
-    /// Which Bilibili client feed is used by the Bilibili recommendation page.
-    /// Show scrolling danmaku when a Bilibili video exposes the public XML feed.
-    @Published var bilibiliDanmakuEnabled: Bool {
-        didSet { UserDefaults.standard.set(bilibiliDanmakuEnabled, forKey: Keys.bilibiliDanmakuEnabled) }
-    }
-    @Published var bilibiliRecommendationSource: BilibiliRecommendationSource {
-        didSet {
-            UserDefaults.standard.set(bilibiliRecommendationSource.rawValue,
-                                      forKey: Keys.bilibiliRecommendationSource)
-        }
-    }
-
     private init() {
         let defaults = UserDefaults.standard
-        audioQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init(rawValue:)) ?? .exhigh
+        // Read the legacy single tier into a local first: reading
+        // `self.audioQuality` while initializing the per-network tiers
+        // uses self before every stored property is initialized.
+        let legacyQuality = defaults.string(forKey: Keys.quality)
+            .flatMap(AudioQuality.init(rawValue:)) ?? .exhigh
+        audioQuality = legacyQuality
         // Per-network tiers migrate from the legacy single tier.
         wifiAudioQuality = defaults.string(forKey: Keys.wifiQuality)
-            .flatMap(AudioQuality.init(rawValue:)) ?? audioQuality
+            .flatMap(AudioQuality.init(rawValue:)) ?? legacyQuality
         cellularAudioQuality = defaults.string(forKey: Keys.cellularQuality)
-            .flatMap(AudioQuality.init(rawValue:)) ?? audioQuality
+            .flatMap(AudioQuality.init(rawValue:)) ?? legacyQuality
         alwaysHighestQuality = defaults.object(forKey: Keys.alwaysHighestQuality) as? Bool ?? false
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
-            Task { @MainActor [weak self] in
-                self?.isCellularConnection = cellular
-            }
-        }
-        pathMonitor.start(queue: DispatchQueue(label: "moumusic.network-path"))
         playbackSourceMode = defaults.string(forKey: Keys.playbackSourceMode)
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) ?? .auto
@@ -692,11 +601,16 @@ final class SettingsManager: ObservableObject {
         vocalSeparationEnabled = storedVocalSeparation
         // 关闭状态下把音频侧的分量也归零，避免残留上次的分离程度。
         if !storedVocalSeparation { MoumusicEqualizer.shared.setVocalSteps(0) }
-        bilibiliMode = defaults.string(forKey: Keys.bilibiliMode)
-            .flatMap(BilibiliMode.init(rawValue:)) ?? .watch
-        bilibiliDanmakuEnabled = defaults.object(forKey: Keys.bilibiliDanmakuEnabled) as? Bool ?? true
-        bilibiliRecommendationSource = defaults.string(forKey: Keys.bilibiliRecommendationSource)
-            .flatMap(BilibiliRecommendationSource.init(rawValue:)) ?? .app
+        // Start path monitoring only after every stored property is
+        // initialized: the handler captures self, which is illegal
+        // mid-initialization.
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            Task { @MainActor [weak self] in
+                self?.isCellularConnection = cellular
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "moumusic.network-path"))
     }
 
     /// Reloads the published values after an app-data backup has restored
@@ -740,11 +654,6 @@ final class SettingsManager: ObservableObject {
         vocalSeparationEnabled = storedVocalSeparation
         // 关闭状态下把音频侧的分量也归零，避免残留上次的分离程度。
         if !storedVocalSeparation { MoumusicEqualizer.shared.setVocalSteps(0) }
-        bilibiliMode = defaults.string(forKey: Keys.bilibiliMode)
-            .flatMap(BilibiliMode.init(rawValue:)) ?? .watch
-        bilibiliDanmakuEnabled = defaults.object(forKey: Keys.bilibiliDanmakuEnabled) as? Bool ?? true
-        bilibiliRecommendationSource = defaults.string(forKey: Keys.bilibiliRecommendationSource)
-            .flatMap(BilibiliRecommendationSource.init(rawValue:)) ?? .app
     }
 }
 

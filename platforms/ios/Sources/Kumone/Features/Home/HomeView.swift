@@ -506,7 +506,7 @@ final class HomeViewModel: ObservableObject {
         var artists = await artistsTask
         guard generation == loadGeneration else { return }
         if artists.isEmpty {
-            // 无官方歌手列表接口的平台（酷我/咪咕/汽水）：从本轮
+            // 无官方歌手列表接口的平台（汽水）：从本轮
             // 官方推荐歌曲的歌手派生，数据仍是该平台真实目录。
             artists = Self.derivedArtists(from: recommendTracks, platform: platform)
         }
@@ -618,8 +618,6 @@ struct HomeView: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var settings: SettingsManager
 #if os(iOS)
-    /// Bilibili is one more home platform: the window swaps the bottom tabs while this is on.
-    @AppStorage("moumusic.home.bilibiliActive") private var bilibiliActive = false
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @EnvironmentObject private var kugou: KugouSessionStore
     @State private var showPlatformAccount = false
@@ -683,24 +681,12 @@ struct HomeView: View {
                                     }
                                 }
                             }
-                            if settings.bilibiliMode != .disabled {
-                                Button {
-                                    bilibiliActive = true
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        BrandIconView(name: "BrandBilibili", contentMode: .fill)
-                                            .frame(width: 28, height: 28)
-                                            .clipShape(Circle())
-                                        Text("哔哩哔哩")
-                                    }
-                                }
-                            }
                         }
                     } label: {
                         HomePlatformBadge(platform: selectedHomePlatform)
                     }
                     .accessibilityLabel("当前首页平台：\(selectedHomePlatform.displayName)，点击切换")
-                    .accessibilityHint("选择首页推荐平台或打开哔哩哔哩")
+                    .accessibilityHint("选择首页推荐平台")
                 }
                 .echoCircleItem()
                 if selectedHomePlatform == .tx || selectedHomePlatform == .kg {
@@ -1070,7 +1056,6 @@ struct HomeView: View {
 
     private var lxHotPlaylistsTitle: LocalizedStringKey {
         switch model.activePlatform {
-        case .mg: return "更多推荐歌单"
         case .sd: return "更多歌单"
         default: return "最新歌单"
         }
@@ -1354,17 +1339,6 @@ struct HomeView: View {
         .fixedSize()
     }
 
-    private func platformMenuIcon(_ platform: LXCatalogPlatform) -> String {
-        switch platform {
-        case .wy: return "cloud.fill"
-        case .kw: return "music.note"
-        case .kg: return "headphones"
-        case .tx: return "music.note.list"
-        case .mg: return "waveform"
-        case .sd: return "drop.fill"
-        case .aggregate: return "music.note.house.fill"
-        }
-    }
 #endif
 
     private func isHomePlatform(_ platform: LXCatalogPlatform) -> Bool {
@@ -1374,9 +1348,6 @@ struct HomeView: View {
     }
 
     private func selectHomePlatform(_ platform: LXCatalogPlatform) {
-#if os(iOS)
-        bilibiliActive = false
-#endif
         // Set the mode first: .task(id:) reads both, and a half-updated pair would
         // start a load for the wrong source.
         settings.homeRecommendationMode = platform == .wy ? .netease : .lx
@@ -1940,30 +1911,6 @@ struct HomePlatformBadge: View {
             Circle().strokeBorder(.white.opacity(0.55), lineWidth: 2.4)
         }
         .fixedSize()
-    }
-
-    private var iconName: String {
-        switch platform {
-        case .wy: return "cloud.fill"
-        case .kw: return "waveform"
-        case .kg: return "headphones"
-        case .tx: return "music.note.list"
-        case .mg: return "music.note"
-        case .sd: return "drop.fill"
-        case .aggregate: return "square.stack.3d.up.fill"
-        }
-    }
-
-    private var tint: Color {
-        switch platform {
-        case .wy: return .red
-        case .kw: return .orange
-        case .kg: return .blue
-        case .tx: return .green
-        case .mg: return .purple
-        case .sd: return .pink
-        case .aggregate: return Theme.accent
-        }
     }
 }
 #endif

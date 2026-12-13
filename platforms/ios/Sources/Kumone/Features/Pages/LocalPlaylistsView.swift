@@ -114,20 +114,6 @@ struct LocalPlaylistsView: View {
                                 }
                             }
                         }
-#if os(iOS)
-                        if settings.bilibiliMode != .disabled {
-                            Button {
-                                UserDefaults.standard.set(true, forKey: "moumusic.home.bilibiliActive")
-                            } label: {
-                                HStack(spacing: 8) {
-                                    BrandIconView(name: "BrandBilibili", contentMode: .fill)
-                                        .frame(width: 28, height: 28)
-                                        .clipShape(Circle())
-                                    Text("哔哩哔哩")
-                                }
-                            }
-                        }
-#endif
                     }
                 } label: {
                     HomePlatformBadge(
@@ -291,14 +277,10 @@ struct LocalPlaylistsView: View {
             return .playlist(id)
         }
         switch source {
-        case "kw", "kuwo":
-            return .lxPlaylist(source: .kw, id: item.providerID)
         case "kg", "kugou":
             return .lxPlaylist(source: .kg, id: item.providerID)
         case "tx", "qq", "qqmusic", "qq-music":
             return .lxPlaylist(source: .tx, id: item.providerID)
-        case "mg", "migu":
-            return .lxPlaylist(source: .mg, id: item.providerID)
         case "sd", "soda", "qishui":
             return .lxPlaylist(source: .sd, id: item.providerID)
         default:
@@ -481,7 +463,6 @@ private struct ImportedPlaylistCover: View {
 
     private enum Badge {
         case catalog(LXCatalogPlatform)
-        case bilibili
     }
 
     @ViewBuilder
@@ -489,8 +470,6 @@ private struct ImportedPlaylistCover: View {
         switch badge {
         case .catalog(let platform):
             PlatformGlyph(platform: platform, contentMode: .fill)
-        case .bilibili:
-            BrandIconView(name: "BrandBilibili", contentMode: .fill)
         }
     }
 
@@ -499,13 +478,10 @@ private struct ImportedPlaylistCover: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return nil }
         let key = raw.lowercased()
-        if key.contains("bilibili") || raw.contains("哔哩") { return .bilibili }
         let aliases: [String: LXCatalogPlatform] = [
             "wy": .wy, "netease": .wy, "网易云": .wy, "网易云音乐": .wy,
-            "kw": .kw, "kuwo": .kw, "酷我": .kw, "酷我音乐": .kw,
             "kg": .kg, "kugou": .kg, "酷狗": .kg, "酷狗音乐": .kg,
             "tx": .tx, "qq": .tx, "qq音乐": .tx, "qq 音乐": .tx,
-            "mg": .mg, "migu": .mg, "咪咕": .mg, "咪咕音乐": .mg,
             "sd": .sd, "qishui": .sd, "汽水": .sd, "汽水音乐": .sd
         ]
         if let platform = aliases[key] ?? aliases[raw] { return .catalog(platform) }
@@ -905,7 +881,7 @@ struct ImportPlaylistSheet: View {
                         .font(.body)
                         .overlay(alignment: .topLeading) {
                             if input.isEmpty {
-                                Text("粘贴任意支持平台的歌单链接，或粘贴包含链接的整段文字。也支持其他音乐软件导出的歌单 JSON；网易云、QQ、酷狗、酷我和咪咕歌曲会保留原平台标识，并由已选 LX 音源负责播放。")
+                                Text("粘贴任意支持平台的歌单链接，或粘贴包含链接的整段文字。也支持其他音乐软件导出的歌单 JSON；网易云、QQ 和酷狗歌曲会保留原平台标识，并由已选 LX 音源负责播放。")
                                     .foregroundStyle(.tertiary)
                                     .padding(.top, 8)
                                     .padding(.trailing, 8)
@@ -943,7 +919,7 @@ struct ImportPlaylistSheet: View {
                 }
 
                 Section("说明") {
-                    Text("歌单只保存到本机，不会修改原音乐软件。支持网易云、QQ、酷狗、酷我和咪咕的公开歌单链接，也支持从分享文本中自动识别链接及导入 JSON。在线目录只读取公开信息，实际播放仍使用你自己添加的 LX 音源。")
+                    Text("歌单只保存到本机，不会修改原音乐软件。支持网易云、QQ 和酷狗的公开歌单链接，也支持从分享文本中自动识别链接及导入 JSON。在线目录只读取公开信息，实际播放仍使用你自己添加的 LX 音源。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1213,8 +1189,7 @@ struct LocalPlaylistDetailView: View {
 
     /// 同步到本地的官方「我喜欢」歌单副本：按来源平台与
     /// 官方歌单名判定（自建本地歌单 remoteSource 为空，
-    /// 不会误判）。哔哩哔哩收藏夹不是加爱心喜欢歌单，
-    /// 不参与判定。
+    /// 不会误判）。
     private var isMirroredLikedPlaylist: Bool {
         guard let playlist, let source = playlist.remoteSource?.lowercased() else { return false }
         switch source {

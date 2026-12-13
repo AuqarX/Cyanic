@@ -350,10 +350,6 @@ struct LXPlaylistDetailView: View {
             } else if OfficialCollectionsService.hasOfficialAccount(source)
                         && !OfficialCollectionsService.isLoggedIn(source) {
                 ToastCenter.shared.show("已收藏歌单到本地 · 登录\(source.displayName)后可同步官方")
-            } else if source == .mg {
-                ToastCenter.shared.show("已收藏歌单到本地 · 咪咕官方收藏接口未开放")
-            } else if source == .kw {
-                ToastCenter.shared.show("已收藏歌单到本地 · 酷我暂无官方同步")
             } else {
                 ToastCenter.shared.show("已收藏歌单到本地")
             }
@@ -385,7 +381,7 @@ struct LXPlaylistDetailView: View {
     /// 拉该平台账号歌单列表，按与 LikedSongsView 相同的
     /// 识别口径找到喜欢歌单，再比对 id——只认账号自己的
     /// 官方喜欢歌单，目录里的公开歌单不会误判。
-    /// 咪咕/酷我无账号喜欢歌单入口，不参与判定。
+    /// 无账号喜欢歌单入口的来源不参与判定。
     @MainActor
     private func resolveLikedPlaylist() async {
         #if os(iOS)

@@ -385,10 +385,8 @@ struct SearchView: View {
 #if os(iOS)
     /// 底栏搜索框里的输入；底栏和搜索页共用这一份，谁改都能同步。
     @ObservedObject private var searchDock = SearchDockStore.shared
-    @EnvironmentObject private var bilibili: BilibiliSessionStore
     @EnvironmentObject private var settings: SettingsManager
     @FocusState private var searchFieldFocused: Bool
-    @State private var biliSelected = false
     @EnvironmentObject private var player: PlayerService
 #endif
     init(query: String, onClose: (() -> Void)? = nil, usesSystemSearchField: Bool = true) {
@@ -404,15 +402,7 @@ struct SearchView: View {
                 qualityRow
                 if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     platformPicker
-                    #if os(iOS)
-                    if biliSelected, settings.bilibiliMode != .disabled {
-                        BilibiliSearchResults(keyword: searchText)
-                    } else {
-                        musicSearchContent
-                    }
-                    #else
                     musicSearchContent
-                    #endif
                 } else {
                     emptySearchPrompt
                 }
@@ -532,20 +522,41 @@ struct SearchView: View {
                 .foregroundStyle(.tertiary)
             Spacer()
             QualityPreferenceMenu {
-                HStack(spacing: 6) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(settings.alwaysHighestQuality
-                         ? "总是最高"
-                         : settings.effectiveAudioQuality.displayName)
-                        .font(.system(size: 13, weight: .semibold))
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .bold))
+                Group {
+                    if #available(iOS 26.0, macOS 26.0, *) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(settings.alwaysHighestQuality
+                                 ? "总是最高"
+                                 : settings.effectiveAudioQuality.displayName)
+                                .font(.system(size: 13, weight: .semibold))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(settings.alwaysHighestQuality
+                                 ? "总是最高"
+                                 : settings.effectiveAudioQuality.displayName)
+                                .font(.system(size: 13, weight: .semibold))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .artistGlass(interactive: true, in: Capsule())
+                        .overlay(Capsule().strokeBorder(.primary.opacity(0.16), lineWidth: 0.8))
+                        .contentShape(Capsule())
+                    }
                 }
-                .foregroundStyle(Theme.accent)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 44)
-                .compatGlass(interactive: true, in: Capsule())
             }
         }
         .padding(.horizontal, Theme.Layout.contentInset)
@@ -639,7 +650,7 @@ struct SearchView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(biliSelected ? "哔哩哔哩" : model.platform.displayName)
+                Text(model.platform.displayName)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.accent)
             }
@@ -649,25 +660,22 @@ struct SearchView: View {
                 HStack(spacing: 10) {
                     ForEach(LXCatalogPlatform.switcherCases) { platform in
                         Button {
-                            #if os(iOS)
-                            biliSelected = false
-                            #endif
                             model.setPlatform(platform)
                             resignSearchInput()
                         } label: {
                             HStack(spacing: 5) {
-                                if model.platform == platform, !biliSelected {
+                                if model.platform == platform {
                                     Image(systemName: "checkmark")
                                         .font(.caption2.weight(.bold))
                                 }
                                 Text(platform.displayName)
                             }
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(model.platform == platform && !biliSelected ? .white : .primary)
+                            .foregroundStyle(model.platform == platform ? .white : .primary)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 9)
                             .background(
-                                model.platform == platform && !biliSelected
+                                model.platform == platform
                                     ? Theme.accent
                                     : Color.secondary.opacity(0.12),
                                 in: Capsule()
@@ -676,31 +684,6 @@ struct SearchView: View {
                         .buttonStyle(.plain)
                         .frame(minHeight: 44)
                     }
-#if os(iOS)
-                    if settings.bilibiliMode != .disabled {
-                    Button {
-                        biliSelected = true
-                        searchFieldFocused = false
-                    } label: {
-                        HStack(spacing: 5) {
-                            if biliSelected {
-                                Image(systemName: "checkmark")
-                                    .font(.caption2.weight(.bold))
-                            }
-                            BrandIconView(name: "BrandBilibili")
-                                .frame(width: 16, height: 16)
-                            Text("哔哩哔哩")
-                        }
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(biliSelected ? .white : .primary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(biliSelected ? Theme.accent : Color.secondary.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .frame(minHeight: 44)
-                    }
-#endif
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
             }

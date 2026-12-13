@@ -52,13 +52,9 @@ struct SettingsView: View {
     @StateObject private var lxStore = LXSourceStore.shared
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @EnvironmentObject private var kugou: KugouSessionStore
-    @EnvironmentObject private var bilibili: BilibiliSessionStore
     @ObservedObject private var qishui = QishuiSessionStore.shared
-    @ObservedObject private var migu = MiguSessionStore.shared
-    @AppStorage("moumusic.home.bilibiliActive") private var bilibiliActive = false
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
-    @ObservedObject private var playerAmbience = PlayerAmbienceStore.shared
 #endif
     @State private var cacheSize = "计算中…"
 
@@ -262,17 +258,8 @@ struct SettingsView: View {
     }
 
     /// 当前平台口径与 MyProfileView.activeProfilePlatform 一致：
-    /// 哔哩哔哩模式开启时以哔哩哔哩为准，其余按平台切换所选平台。
+    /// 按平台切换所选平台。
     private var accountRowInfo: AccountRowInfo {
-        if bilibiliActive, settings.bilibiliMode != .disabled {
-            return AccountRowInfo(
-                nickname: bilibili.isLoggedIn ? (bilibili.profileName ?? "哔哩哔哩") : "未登录",
-                subtitle: bilibili.isLoggedIn
-                    ? "哔哩哔哩账号 · 账号与平台"
-                    : "点击登录哔哩哔哩，同步收藏与资料",
-                avatarURL: bilibili.isLoggedIn ? bilibili.avatarURL : nil,
-                brand: "BrandBilibili")
-        }
         let platform = settings.homeRecommendationMode == .netease
             ? LXCatalogPlatform.wy : settings.homeRecommendationPlatform
         switch platform {
@@ -308,14 +295,6 @@ struct SettingsView: View {
                     : "点击登录汽水音乐，同步歌单与收藏",
                 avatarURL: qishui.isLoggedIn ? qishui.avatarURL : nil,
                 brand: "BrandQishui")
-        case .mg:
-            return AccountRowInfo(
-                nickname: migu.isLoggedIn ? (migu.profileName ?? "咪咕音乐") : "未登录",
-                subtitle: migu.isLoggedIn
-                    ? "咪咕音乐账号 · 账号与平台"
-                    : "点击登录咪咕音乐，保存账号会话",
-                avatarURL: nil,
-                brand: "BrandMigu")
         default:
             return AccountRowInfo(
                 nickname: "未登录",
@@ -337,7 +316,7 @@ struct SettingsView: View {
                 restoreRow
             }
             .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-            Text("播放、歌词、界面、壁纸、氛围与锁屏设置回到默认值")
+            Text("播放、歌词、界面、壁纸与锁屏设置回到默认值")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 14)
@@ -488,7 +467,7 @@ struct SettingsView: View {
                     Button("恢复默认设置") {
                         showRestoreConfirm = true
                     }
-                    Text("播放、歌词、界面、壁纸、氛围与锁屏设置回到默认值；不影响账号登录与收藏、歌单、下载数据。")
+                    Text("播放、歌词、界面、壁纸与锁屏设置回到默认值；不影响账号登录与收藏、歌单、下载数据。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -509,10 +488,11 @@ struct SettingsView: View {
         switch page {
         case .playbackAudio:
             playbackAudioGroup
+            qualityTierGroup
             playbackBehaviorGroup
         case .playerInterface:
             playerInterfaceGroup
-            wallpaperAmbienceGroup
+            wallpaperGroup
         case .lyrics, .systemLyrics, .floatingLyrics:
             // iOS 上由 settingsDetailPage 直接呈现 MeloX 页；
             // 此处仅 macOS 内联占位。
@@ -601,8 +581,6 @@ struct SettingsView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
-
-            qualityTierSection
 
             Text("自动模式先尝试对应平台已登录账号的官方音源；账号不可用时再按顺序回退到 LX。最终显示以接口实际返回的音质为准，不会把请求档位当成真实音质。")
                 .font(.caption)
@@ -710,14 +688,11 @@ struct SettingsView: View {
         }
     }
 
-    /// 期望音质分区：无线 / 蜂窝两行横条，滑动条在低→高
+    /// 音质选择独立分区：无线 / 蜂窝两行横条，滑动条在低→高
     /// 档位间吸附选择，当前网络那行带「当前网络」徽标；
     /// 「总是最高」打开时两行暂不生效。
-    private var qualityTierSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("期望音质")
-                .font(.headline)
-
+    private var qualityTierGroup: some View {
+        settingsGroupCard("音质选择") {
             Toggle("总是最高音质", isOn: $settings.alwaysHighestQuality)
             Text("打开后不分网络，始终请求最高档位；歌曲或账号不支持时自动降级。")
                 .font(.caption)
@@ -746,7 +721,7 @@ struct SettingsView: View {
             .disabled(settings.alwaysHighestQuality)
             .opacity(settings.alwaysHighestQuality ? 0.55 : 1)
 
-            Text("按当前网络使用对应的期望音质（标准 128k、极高 320k、无损 16bit、Hi-Res 24bit，不足时降级，超清母带为音源可提供的最高音质），下一首开始生效。音质受歌曲版权和账号权限限制；均衡器、左右声道或人声分离开启时，为保证实时处理最高按 320k 播放。无法判断网络类型时按无线网络档位播放。")
+            Text("按当前网络使用对应的音质选择（标准 128k、极高 320k、无损 16bit、Hi-Res 24bit，不足时降级，超清母带为音源可提供的最高音质），下一首开始生效。音质受歌曲版权和账号权限限制；均衡器、左右声道或人声分离开启时，为保证实时处理最高按 320k 播放。无法判断网络类型时按无线网络档位播放。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -862,8 +837,8 @@ struct SettingsView: View {
         }
     }
 
-    private var wallpaperAmbienceGroup: some View {
-        settingsGroupCard("壁纸与氛围") {
+    private var wallpaperGroup: some View {
+        settingsGroupCard("壁纸") {
 #if os(iOS)
             Toggle("启用动态壁纸", isOn: Binding(
                 get: { dynamicWallpaper.isEnabled },
@@ -941,51 +916,8 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Divider()
-            Text("播放器氛围")
-                .font(.subheadline.weight(.semibold))
-            Toggle("封面动态氛围", isOn: $playerAmbience.isEnabled)
-            Text("来自 Beans 的封面主色光晕；它和全局动态壁纸是两套独立效果。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack {
-                Text("呼吸光晕")
-                Slider(value: $playerAmbience.breath, in: 0...1)
-                Text(String(format: "%.0f%%", playerAmbience.breath * 100))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 48, alignment: .trailing)
-            }
-
-            Picker("背景浮尘", selection: $playerAmbience.dustMode) {
-                ForEach(MoumusicPlayerDustMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            if playerAmbience.dustMode == .snow {
-                HStack {
-                    Text("浮尘密度")
-                    Slider(value: $playerAmbience.dustDensity, in: 0.25...2.5)
-                    Text(String(format: "%.1fx", playerAmbience.dustDensity))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 48, alignment: .trailing)
-                }
-                HStack {
-                    Text("浮尘大小")
-                    Slider(value: $playerAmbience.dustSize, in: 0.6...3.2)
-                    Text(String(format: "%.1fx", playerAmbience.dustSize))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 48, alignment: .trailing)
-                }
-            }
 #else
-            Text("壁纸与氛围设置在 iOS 上提供。")
+            Text("壁纸设置在 iOS 上提供。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 #endif
@@ -1051,22 +983,7 @@ struct SettingsView: View {
             Text("音源管理是独立页面：可导入文件或在线链接、切换当前音源，并测试 musicUrl 接口。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Divider()
 #endif
-            NavigationLink {
-                NavigationStack {
-                    BilibiliSettingsView()
-                        .environmentObject(settings)
-                        .background(FullScreenPopGestureInstaller())
-                }
-            } label: {
-                Label("打开 B 站独立设置", systemImage: "slider.horizontal.3")
-            }
-            .frame(minHeight: 44)
-            Text("视频、音频和首页推荐客户端已移到独立页面，不再和全局音源设置混在一起。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -1358,9 +1275,6 @@ struct SettingsView: View {
         settings.autoPauseOnRouteChange = true
         settings.resumePlaybackPosition = true
         settings.vocalSeparationEnabled = false
-        settings.bilibiliMode = .watch
-        settings.bilibiliDanmakuEnabled = true
-        settings.bilibiliRecommendationSource = .app
         settings.objectWillChange.send()
 
 #if os(iOS)
@@ -1400,11 +1314,6 @@ struct SettingsView: View {
         backgroundStore.syncToPlayer = true
         backgroundStore.blurRadius = 8
 
-        playerAmbience.isEnabled = true
-        playerAmbience.breath = 0.6
-        playerAmbience.dustMode = .off
-        playerAmbience.dustDensity = 1
-        playerAmbience.dustSize = 1
 #endif
         ToastCenter.shared.show("已恢复默认设置")
     }
@@ -1439,7 +1348,7 @@ struct SettingsView: View {
     private var isAccountRowVisible: Bool {
         let query = normalizedQuery
         guard !query.isEmpty else { return true }
-        return "账号 网易云 QQ 酷狗 汽水 哔哩哔哩 咪咕 登录 平台 同步 歌单".contains(query)
+        return "账号 网易云 QQ 酷狗 汽水 登录 平台 同步 歌单".contains(query)
     }
 
     private var isRestoreRowVisible: Bool {
@@ -1449,14 +1358,15 @@ struct SettingsView: View {
     }
 
     private static let settingsKeywords: [String: String] = [
-        "播放与音频": "播放来源 播放音质 第三方音源 回退 切换平台 均衡器 声道 人声分离 会员 vip 降级 网络 wifi 蜂窝",
+        "播放与音频": "播放来源 第三方音源 回退 切换平台 均衡器 声道 人声分离 会员 vip 降级",
+        "音质选择": "音质 期望音质 播放音质 无线 蜂窝 网络 wifi 总是最高 母带 无损",
         "播放行为": "与其他音频同时播放 淡入淡出 启动自动播放 断点续播 耳机暂停 迷你播放器 滑动切歌 睡眠 定时",
         "播放器界面": "播放器模式 唱片 布局 封面 歌词布局",
-        "壁纸与氛围": "动态壁纸 自定义壁纸 图片背景 背景 同步 氛围 光晕 浮尘 呼吸 模糊 metal 流体 云层",
+        "壁纸": "动态壁纸 自定义壁纸 图片背景 背景 同步 模糊 metal 流体 云层",
         "歌词": "样式 逐字 翻译 注音 偏移 提前 同步 来源 amll qq 自定义 悬浮窗 实时活动 通知 外观 内容 交互 动画 字号 字重 刷新率 跟随 对唱 长按 辉光 间奏 melisma",
         "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态封面 动态效果 低分辨率",
         "悬浮窗歌词": "悬浮窗 画中画 pip 翻译 下一句 字号",
-        "音乐插件源": "lx 音源 脚本 导入 b站 bilibili 视频",
+        "音乐插件源": "lx 音源 脚本 导入",
         "存储管理": "缓存 清理 下载 空间",
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
         "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能",
@@ -1527,11 +1437,11 @@ struct SettingsView: View {
         var summary: String {
             switch self {
             case .playbackAudio: return "播放来源、音质、均衡器与人声分离"
-            case .playerInterface: return "播放器模式、壁纸与氛围"
+            case .playerInterface: return "播放器模式、壁纸"
             case .lyrics: return "外观、内容、交互与动画"
             case .systemLyrics: return "锁屏与控制中心歌词、实时活动与通知"
             case .floatingLyrics: return "画中画悬浮歌词的显示与字号"
-            case .plugins: return "LX 音源与 B 站设置"
+            case .plugins: return "LX 音源设置"
             case .storage: return "缓存、下载与数据备份"
             case .pageAndTabBar: return "底栏、液态模式与刷新率"
             case .general: return "主题、强调色、语言与字体"
@@ -1541,8 +1451,8 @@ struct SettingsView: View {
 
         var groups: [String] {
             switch self {
-            case .playbackAudio: return ["播放与音频", "播放行为"]
-            case .playerInterface: return ["播放器界面", "壁纸与氛围"]
+            case .playbackAudio: return ["播放与音频", "音质选择", "播放行为"]
+            case .playerInterface: return ["播放器界面", "壁纸"]
             case .lyrics: return ["歌词"]
             case .systemLyrics: return ["系统歌词显示"]
             case .floatingLyrics: return ["悬浮窗歌词"]
@@ -1650,7 +1560,7 @@ struct SettingsView: View {
                 restoreDefaultSettings()
             }
         } message: {
-            Text("将把播放、歌词、界面、壁纸、氛围与锁屏等设置恢复为默认值。账号登录、收藏、歌单与下载数据不会受影响。")
+            Text("将把播放、歌词、界面、壁纸与锁屏等设置恢复为默认值。账号登录、收藏、歌单与下载数据不会受影响。")
         }
     }
 

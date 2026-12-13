@@ -64,9 +64,9 @@ final class MoumusicSmoke: XCTestCase {
         if app.buttons["完成"].firstMatch.waitForExistence(timeout: 3) { app.buttons["完成"].firstMatch.tap() }
         app.buttons["发现"].firstMatch.tap()
         sleep(4)
-        pick(app, "酷我")
+        pick(app, "酷狗")
         sleep(8)
-        save("20-explore-kuwo-before")
+        save("20-explore-kugou-before")
         app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.27, dy: 0.40)).tap()
         sleep(6)
         save("21-playlist-open")
@@ -88,7 +88,7 @@ final class MoumusicSmoke: XCTestCase {
         sleep(4)
         save("01-home-wy")
 
-        for (index, name) in ["QQ 音乐", "酷狗", "酷我", "咪咕", "网易云"].enumerated() {
+        for (index, name) in ["QQ 音乐", "酷狗", "汽水", "网易云"].enumerated() {
             if pick(app, name) {
                 sleep(9)
                 save("02-home-\(index)-\(name)")
@@ -100,7 +100,7 @@ final class MoumusicSmoke: XCTestCase {
         app.buttons["发现"].firstMatch.tap()
         sleep(8)
         save("03-explore-initial")
-        for (index, name) in ["QQ 音乐", "酷狗", "酷我", "咪咕"].enumerated() {
+        for (index, name) in ["QQ 音乐", "酷狗", "汽水"].enumerated() {
             if pick(app, name) {
                 sleep(8)
                 save("04-explore-\(index)-\(name)")
