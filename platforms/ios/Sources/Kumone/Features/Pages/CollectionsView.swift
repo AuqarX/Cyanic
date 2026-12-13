@@ -64,6 +64,10 @@ struct CollectionsView: View {
                     noticeBanner(notice)
                 }
 
+                if loadState == .loaded, collections.hasAnySectionError {
+                    sectionErrorBanner
+                }
+
                 content
                 PlayerClearanceSpacer()
             }
@@ -134,6 +138,32 @@ struct CollectionsView: View {
         case .mg: return "咪咕官方收藏接口未开放，显示本地收藏"
         default: return nil
         }
+    }
+
+    /// One or more official sections failed while the rest loaded: say so
+    /// up front (the affected tab shows the detailed error) and offer retry.
+    private var sectionErrorBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle")
+            Text("\(collections.failedSectionNames.joined(separator: "、"))读取失败，其他收藏已正常显示")
+                .font(.footnote)
+            Spacer(minLength: 0)
+            Button("重试") {
+                Task { await load() }
+            }
+            .font(.footnote.weight(.semibold))
+        }
+        .foregroundStyle(.secondary)
+        .padding(12)
+        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    private func sectionErrorView(_ message: String) -> some View {
+        ErrorStateView(message: message) {
+            Task { await load() }
+        }
+        .frame(minHeight: 300)
     }
 
     private func noticeBanner(_ text: String) -> some View {
@@ -220,7 +250,9 @@ struct CollectionsView: View {
             EmptyStateView(icon: "square.stack", title: "酷狗官方未提供收藏专辑列表")
                 .frame(minHeight: 300)
         } else if let lx = platform.lxPlatform, OfficialCollectionsService.hasOfficialAccount(lx) {
-            if collections.albums.isEmpty {
+            if let albumError = collections.albumError, collections.albums.isEmpty {
+                sectionErrorView(albumError)
+            } else if collections.albums.isEmpty {
                 EmptyStateView(icon: "square.stack", title: "还没有收藏专辑")
                     .frame(minHeight: 300)
             } else {
@@ -281,7 +313,9 @@ struct CollectionsView: View {
     @ViewBuilder
     private var artistsContent: some View {
         if let lx = platform.lxPlatform, OfficialCollectionsService.hasOfficialAccount(lx) {
-            if collections.artists.isEmpty {
+            if let artistError = collections.artistError, collections.artists.isEmpty {
+                sectionErrorView(artistError)
+            } else if collections.artists.isEmpty {
                 EmptyStateView(icon: "music.microphone", title: "还没有关注歌手")
                     .frame(minHeight: 300)
             } else {
@@ -343,7 +377,9 @@ struct CollectionsView: View {
     @ViewBuilder
     private var savedContent: some View {
         if let lx = platform.lxPlatform, OfficialCollectionsService.hasOfficialAccount(lx) {
-            if collections.playlists.isEmpty {
+            if let playlistError = collections.playlistError, collections.playlists.isEmpty {
+                sectionErrorView(playlistError)
+            } else if collections.playlists.isEmpty {
                 EmptyStateView(icon: "heart", title: "还没有收藏歌单")
                     .frame(minHeight: 300)
             } else {

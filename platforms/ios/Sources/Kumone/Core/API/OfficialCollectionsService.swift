@@ -48,6 +48,24 @@ enum OfficialCollectionsService {
         var albums: [AlbumItem] = []
         var artists: [ArtistItem] = []
         var playlists: [PlaylistItem] = []
+        /// Per-section read failures. One section failing (e.g. QQ albums
+        /// answering code 4000) must not blank the other two sections:
+        /// the page shows the error inside the affected tab instead.
+        var albumError: String? = nil
+        var artistError: String? = nil
+        var playlistError: String? = nil
+
+        var hasAnySectionError: Bool {
+            albumError != nil || artistError != nil || playlistError != nil
+        }
+
+        var failedSectionNames: [String] {
+            var names: [String] = []
+            if albumError != nil { names.append("专辑") }
+            if artistError != nil { names.append("歌手") }
+            if playlistError != nil { names.append("歌单") }
+            return names
+        }
     }
 
     enum ServiceError: LocalizedError {
@@ -103,32 +121,42 @@ enum OfficialCollectionsService {
             guard let cookie = QQMusicSessionStore.shared.cookie else {
                 throw ServiceError.message("请先登录 QQ 音乐")
             }
-            async let albums = QQMusicAPI.shared.collectedAlbums(cookie: cookie)
-            async let singers = QQMusicAPI.shared.followedSingers(cookie: cookie)
-            async let playlists = QQMusicAPI.shared.collectedPlaylists(cookie: cookie)
-            return Collections(
-                albums: try await albums.map {
+            logCollections("QQ 收藏读取开始", detail: "sections=专辑/歌手/歌单")
+            async let albumsAttempt = attempt { try await QQMusicAPI.shared.collectedAlbums(cookie: cookie) }
+            async let singersAttempt = attempt { try await QQMusicAPI.shared.followedSingers(cookie: cookie) }
+            async let playlistsAttempt = attempt { try await QQMusicAPI.shared.collectedPlaylists(cookie: cookie) }
+            let (albums, albumError) = await albumsAttempt
+            let (singers, artistError) = await singersAttempt
+            let (playlists, playlistError) = await playlistsAttempt
+            let result = Collections(
+                albums: (albums ?? []).map {
                     AlbumItem(id: $0.mid, name: $0.name, coverURL: $0.coverURL,
                               artistName: $0.artistName, source: .tx)
                 },
-                artists: try await singers.map {
+                artists: (singers ?? []).map {
                     ArtistItem(id: $0.mid, name: $0.name, avatarURL: $0.avatarURL, source: .tx)
                 },
-                playlists: try await playlists.map {
+                playlists: (playlists ?? []).map {
                     PlaylistItem(id: $0.id, name: $0.name, coverURL: $0.coverURL,
                                  trackCount: $0.count, source: .tx)
-                })
+                },
+                albumError: albumError, artistError: artistError, playlistError: playlistError)
+            logCollections("QQ 收藏读取完成", detail: "albums=\(result.albums.count) artists=\(result.artists.count) playlists=\(result.playlists.count) errors=\(result.failedSectionNames.joined(separator: "/"))", failed: result.hasAnySectionError)
+            return result
         case .kg:
             guard let cookie = await kugouCookie() else {
                 throw ServiceError.message("请先登录酷狗音乐")
             }
-            async let singers = KugouAPI.shared.followedSingers(cookie: cookie)
-            async let rows = KugouAPI.shared.accountListRows(cookie: cookie)
-            let collected = try await rows.filter { !$0.isOwn }
-            return Collections(
+            logCollections("酷狗收藏读取开始", detail: "sections=歌手/歌单（专辑官方未提供）")
+            async let singersAttempt = attempt { try await KugouAPI.shared.followedSingers(cookie: cookie) }
+            async let rowsAttempt = attempt { try await KugouAPI.shared.accountListRows(cookie: cookie) }
+            let (singers, artistError) = await singersAttempt
+            let (rows, playlistError) = await rowsAttempt
+            let collected = (rows ?? []).filter { !$0.isOwn }
+            let result = Collections(
                 // Kugou exposes no verified official collected-album endpoint.
                 albums: [],
-                artists: try await singers.map {
+                artists: (singers ?? []).map {
                     ArtistItem(id: $0.id, name: $0.name, avatarURL: $0.avatarURL, source: .kg)
                 },
                 playlists: collected.map {
@@ -136,26 +164,36 @@ enum OfficialCollectionsService {
                                  name: $0.name, coverURL: $0.coverURL,
                                  trackCount: $0.count, source: .kg,
                                  cloudGID: $0.createListID.isEmpty ? $0.gid : nil)
-                })
+                },
+                artistError: artistError, playlistError: playlistError)
+            logCollections("酷狗收藏读取完成", detail: "artists=\(result.artists.count) playlists=\(result.playlists.count) errors=\(result.failedSectionNames.joined(separator: "/"))", failed: result.hasAnySectionError)
+            return result
         case .sd:
             guard let credential = QishuiSessionStore.shared.credential else {
                 throw ServiceError.message("请先登录汽水音乐")
             }
-            async let albums = QishuiCatalogService.collectedAlbums(credential: credential)
-            async let artists = QishuiCatalogService.collectedArtists(credential: credential)
-            async let playlists = QishuiCatalogService.collectedPlaylists(credential: credential)
-            return Collections(
-                albums: try await albums.map {
+            logCollections("汽水收藏读取开始", detail: "sections=专辑/歌手/歌单")
+            async let albumsAttempt = attempt { try await QishuiCatalogService.collectedAlbums(credential: credential) }
+            async let artistsAttempt = attempt { try await QishuiCatalogService.collectedArtists(credential: credential) }
+            async let playlistsAttempt = attempt { try await QishuiCatalogService.collectedPlaylists(credential: credential) }
+            let (albums, albumError) = await albumsAttempt
+            let (artists, artistError) = await artistsAttempt
+            let (playlists, playlistError) = await playlistsAttempt
+            let result = Collections(
+                albums: (albums ?? []).map {
                     AlbumItem(id: $0.id, name: $0.name, coverURL: $0.coverURL,
                               artistName: $0.artistName, source: .sd)
                 },
-                artists: try await artists.map {
+                artists: (artists ?? []).map {
                     ArtistItem(id: $0.id, name: $0.name, avatarURL: $0.avatarURL, source: .sd)
                 },
-                playlists: try await playlists.map {
+                playlists: (playlists ?? []).map {
                     PlaylistItem(id: $0.id, name: $0.name, coverURL: $0.coverURL,
                                  trackCount: $0.trackCount, source: .sd)
-                })
+                },
+                albumError: albumError, artistError: artistError, playlistError: playlistError)
+            logCollections("汽水收藏读取完成", detail: "albums=\(result.albums.count) artists=\(result.artists.count) playlists=\(result.playlists.count) errors=\(result.failedSectionNames.joined(separator: "/"))", failed: result.hasAnySectionError)
+            return result
         case .kw, .mg, .aggregate:
             return Collections()
         }
@@ -377,6 +415,21 @@ enum OfficialCollectionsService {
     }
 
     // MARK: - Helpers
+
+    /// Runs one collection section and converts failure into a message so
+    /// the remaining sections still load. Errors are converted to text
+    /// inside the child task; only Sendable values cross back.
+    private static func attempt<T: Sendable>(_ body: @Sendable () async throws -> T) async -> (T?, String?) {
+        do {
+            return (try await body(), nil)
+        } catch {
+            return (nil, error.localizedDescription)
+        }
+    }
+
+    private static func logCollections(_ message: String, detail: String, failed: Bool = false) {
+        DiagnosticLogStore.shared.append(level: failed ? .warning : .info, category: "我的收藏", message: message, detail: detail)
+    }
 
     private static func kugouCookie() async -> String? {
         await KugouSessionStore.shared.cookieWithDevice() ?? KugouSessionStore.shared.cookie

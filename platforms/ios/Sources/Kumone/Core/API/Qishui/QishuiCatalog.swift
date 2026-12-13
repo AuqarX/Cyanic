@@ -133,7 +133,10 @@ enum QishuiCatalogService {
     }
 
     static func myPlaylists(credential: QishuiCredential? = nil) async throws -> [PlaylistSummary] {
-        guard credential != nil else { return [] }
+        guard credential != nil else {
+            collectionLog("歌单列表跳过（无凭证）", detail: "myPlaylists", failed: true)
+            return []
+        }
         var items: [PlaylistSummary] = []
         var lastError: Error?
         let sources: [(String, String, Bool, [String: String])] = [
@@ -150,18 +153,23 @@ enum QishuiCatalogService {
                     extras["cursor"] = cursor
                     extras["count"] = "50"
                     let root = try await accountGet(path: path, extras: extras, credential: credential)
-                    for row in QishuiFields.objects(root[field]) {
-                        if let summary = playlistSummary(from: row, owned: owned) { items.append(summary) }
+                    let batch = QishuiFields.objects(root[field])
+                    var parsed = 0
+                    for row in batch {
+                        if let summary = playlistSummary(from: row, owned: owned) { items.append(summary); parsed += 1 }
                     }
+                    collectionLog("歌单列表分页", detail: "path=\(path) field=\(field) rows=\(batch.count) parsed=\(parsed) has_more=\(QishuiFields.bool(root["has_more"]) ? "1" : "0") rootKeys=\(root.keys.sorted().joined(separator: ","))")
                     guard QishuiFields.bool(root["has_more"]) else { break }
                     let next = QishuiFields.text(root["next_cursor"]) ?? ""
                     guard !next.isEmpty, !seen.contains(next) else { break }
                     cursor = next
                 }
             } catch {
+                collectionLog("歌单列表读取失败", detail: "path=\(path) \(error.localizedDescription)", failed: true)
                 lastError = error
             }
         }
+        collectionLog("歌单列表汇总", detail: "items=\(items.count) lastError=\(lastError?.localizedDescription ?? "-")", failed: items.isEmpty && lastError != nil)
         if items.isEmpty, let lastError { throw lastError }
         var seen: Set<String> = []
         return items.filter { seen.insert($0.id).inserted }
@@ -220,11 +228,17 @@ enum QishuiCatalogService {
         let avatarURL: String?
     }
 
+    private static func collectionLog(_ message: String, detail: String, failed: Bool = false) {
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(level: failed ? .warning : .info, category: "汽水", message: message, detail: detail)
+        }
+    }
+
     /// 「我的 → 音乐收藏」里的专辑。PC 端把图片放在 `url_cover`、歌手放在 `artists`。
     static func collectedAlbums(limit: Int = 100,
                                 credential: QishuiCredential? = nil) async throws -> [AlbumSummary] {
         let rows = try await collectionRows(kind: "album", credential: credential)
-        return Array(rows.compactMap { raw -> AlbumSummary? in
+        let albums: [AlbumSummary] = rows.compactMap { raw -> AlbumSummary? in
             let album = (raw["album"] as? [String: Any]) ?? raw
             guard let id = QishuiFields.text(album["id"]), !id.isEmpty else { return nil }
             let name = QishuiFields.text(album["name"] ?? album["title"]) ?? "汽水专辑"
@@ -237,14 +251,16 @@ enum QishuiCatalogService {
                 artistName: artists.joined(separator: " / "),
                 trackCount: QishuiFields.int(album["count_tracks"]) ?? 0
             )
-        }.prefix(max(1, limit)))
+        }
+        collectionLog("收藏专辑解析", detail: "rows=\(rows.count) parsed=\(albums.count) rowKeys=\((rows.first ?? [:]).keys.sorted().joined(separator: ","))")
+        return Array(albums.prefix(max(1, limit)))
     }
 
     /// 「我的 → 音乐收藏」里的歌手。歌手收藏走单独的 `/luna/me/collection/artist`。
     static func collectedArtists(limit: Int = 100,
                                  credential: QishuiCredential? = nil) async throws -> [ArtistSummary] {
         let rows = try await collectionRows(kind: "artist", credential: credential)
-        return Array(rows.compactMap { raw -> ArtistSummary? in
+        let artists: [ArtistSummary] = rows.compactMap { raw -> ArtistSummary? in
             let artist = (raw["artist"] as? [String: Any]) ?? raw
             guard let id = QishuiFields.text(artist["id"]), !id.isEmpty else { return nil }
             let name = QishuiFields.text(artist["name"] ?? artist["simple_display_name"])
@@ -256,12 +272,17 @@ enum QishuiCatalogService {
                 avatarURL: QishuiFields.imageURL(artist["url_avatar"] ?? artist["avatar_url"]
                                                  ?? artist["avatar"] ?? artist["url_cover"])
             )
-        }.prefix(max(1, limit)))
+        }
+        collectionLog("收藏歌手解析", detail: "rows=\(rows.count) parsed=\(artists.count) rowKeys=\((rows.first ?? [:]).keys.sorted().joined(separator: ","))")
+        return Array(artists.prefix(max(1, limit)))
     }
 
     /// 收藏的歌单（官方收藏、非自建、非「我喜欢」）。
     static func collectedPlaylists(credential: QishuiCredential? = nil) async throws -> [PlaylistSummary] {
-        try await myPlaylists(credential: credential).filter { !$0.isOwned && !$0.isLiked }
+        let all = try await myPlaylists(credential: credential)
+        let collected = all.filter { !$0.isOwned && !$0.isLiked }
+        collectionLog("收藏歌单筛选", detail: "all=\(all.count) collected=\(collected.count) owned=\(all.filter(\.isOwned).count) liked=\(all.filter(\.isLiked).count)")
+        return collected
     }
 
     /// 关注 / 取消关注歌手（`/luna/pc/me/collection/artist`）。
@@ -296,24 +317,35 @@ enum QishuiCatalogService {
 
     private static func collectionRows(kind: String,
                                        credential: QishuiCredential?) async throws -> [[String: Any]] {
-        guard let credential else { return [] }
+        guard let credential else {
+            collectionLog("收藏读取跳过（无凭证）", detail: "kind=\(kind)", failed: true)
+            return []
+        }
         let path = kind == "artist" ? "/luna/me/collection/artist" : "/luna/me/collection/mixed"
         var rows: [[String: Any]] = []
         var cursor = ""
         var seen: Set<String> = []
-        for _ in 0..<20 {
-            seen.insert(cursor)
-            var extras = ["cursor": cursor, "count": "100"]
-            if kind != "artist" { extras["item_types"] = kind }
-            let root = try await accountGet(path: path, extras: extras, credential: credential)
-            let field = kind == "artist" ? "artists" : "mixed_collections"
-            let batch = QishuiFields.objects(root[field])
-                .isEmpty ? QishuiFields.objects(root["artist_collections"]) : QishuiFields.objects(root[field])
-            rows += batch
-            guard QishuiFields.bool(root["has_more"]) else { break }
-            let next = QishuiFields.text(root["next_cursor"]) ?? ""
-            guard !next.isEmpty, !seen.contains(next) else { break }
-            cursor = next
+        var pages = 0
+        do {
+            for _ in 0..<20 {
+                seen.insert(cursor)
+                var extras = ["cursor": cursor, "count": "100"]
+                if kind != "artist" { extras["item_types"] = kind }
+                let root = try await accountGet(path: path, extras: extras, credential: credential)
+                pages += 1
+                let field = kind == "artist" ? "artists" : "mixed_collections"
+                let batch = QishuiFields.objects(root[field])
+                    .isEmpty ? QishuiFields.objects(root["artist_collections"]) : QishuiFields.objects(root[field])
+                rows += batch
+                collectionLog("收藏读取分页", detail: "kind=\(kind) path=\(path) page=\(pages) rows=\(batch.count) total=\(rows.count) has_more=\(QishuiFields.bool(root["has_more"]) ? "1" : "0") rootKeys=\(root.keys.sorted().joined(separator: ","))")
+                guard QishuiFields.bool(root["has_more"]) else { break }
+                let next = QishuiFields.text(root["next_cursor"]) ?? ""
+                guard !next.isEmpty, !seen.contains(next) else { break }
+                cursor = next
+            }
+        } catch {
+            collectionLog("收藏读取失败", detail: "kind=\(kind) path=\(path) pages=\(pages) rows=\(rows.count) \(error.localizedDescription)", failed: true)
+            throw error
         }
         return rows
     }

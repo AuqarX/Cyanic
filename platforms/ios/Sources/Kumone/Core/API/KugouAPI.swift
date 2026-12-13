@@ -668,6 +668,15 @@ actor KugouAPI {
             query: ["plat": "1", "userid": auth.userID, "token": auth.token],
             body: body, router: "cloudlist.service.kugou.com", fields: auth.fields)
         let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+        let status = Self.integer(root["status"])
+        let errorCode = Self.integer(root["error_code"]) ?? -1
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(level: status == 1 ? .info : .warning, category: "Kugou", message: "收藏歌单读取(get_all_list)",
+                                             detail: "status=\(status.map(String.init) ?? "-") error_code=\(errorCode) rows=\(rows.count) keys=\((rows.first ?? [:]).keys.sorted().joined(separator: ","))")
+        }
+        if let status, status != 1 {
+            throw APIError.serverMessage("酷狗收藏歌单读取失败（error_code \(errorCode)）")
+        }
         return rows.compactMap { item in
             guard let name = Self.text(in: item, keys: ["name", "listname"]), !name.isEmpty else { return nil }
             let createUserID = Self.text(in: item, keys: ["list_create_userid", "create_userid", "userid"]) ?? ""
@@ -706,17 +715,22 @@ actor KugouAPI {
         let root = try await androidRequest(
             path: "/v4/follow_list", method: "POST", query: ["plat": "1"],
             body: body, router: "relationuser.kugou.com", fields: auth.fields)
-        if let status = Self.integer(root["status"]), status != 1 {
-            let code = Self.integer(root["error_code"]) ?? -1
-            throw APIError.serverMessage("酷狗关注歌手列表读取失败（error_code \(code)）")
-        }
+        let status = Self.integer(root["status"])
+        let errorCode = Self.integer(root["error_code"]) ?? -1
         let data = root["data"] as? [String: Any] ?? [:]
         let rows = (data["info"] as? [[String: Any]])
             ?? (data["list"] as? [[String: Any]])
             ?? (data["follow_list"] as? [[String: Any]])
             ?? (root["info"] as? [[String: Any]]) ?? []
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(level: status == 1 ? .info : .warning, category: "Kugou", message: "关注歌手读取(follow_list)",
+                                             detail: "status=\(status.map(String.init) ?? "-") error_code=\(errorCode) rows=\(rows.count) dataKeys=\(data.keys.sorted().joined(separator: ",")) rowKeys=\((rows.first ?? [:]).keys.sorted().joined(separator: ","))")
+        }
+        if let status, status != 1 {
+            throw APIError.serverMessage("酷狗关注歌手列表读取失败（error_code \(errorCode)）")
+        }
         var seen: Set<String> = []
-        return rows.compactMap { item in
+        let singers: [SingerSummary] = rows.compactMap { item in
             guard let id = Self.text(in: item, keys: ["singerid", "singer_id", "id"]),
                   !id.isEmpty, id != "0", seen.insert(id).inserted else { return nil }
             let name = Self.text(in: item, keys: ["singername", "nickname", "name", "singer_name"]) ?? "酷狗歌手"
@@ -725,6 +739,10 @@ actor KugouAPI {
                 .replacingOccurrences(of: "http://", with: "https://")
             return SingerSummary(id: id, name: name, avatarURL: avatar)
         }
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(level: .info, category: "Kugou", message: "关注歌手解析", detail: "parsed=\(singers.count) rows=\(rows.count)")
+        }
+        return singers
     }
 
     /// 关注 / 取消关注歌手（`/followservice/v3/follow_singer|unfollow_singer`）。
@@ -751,8 +769,14 @@ actor KugouAPI {
             path: followed ? "/followservice/v3/follow_singer" : "/followservice/v3/unfollow_singer",
             method: "POST", query: ["clienttime": String(clientTime)],
             body: body, router: nil, fields: auth.fields)
-        if Self.integer(root["status"]) == 1 { return }
-        let code = Self.integer(root["error_code"]) ?? -1
+        let writeStatus = Self.integer(root["status"])
+        let writeCode = Self.integer(root["error_code"]) ?? -1
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(level: writeStatus == 1 ? .info : .warning, category: "Kugou", message: followed ? "关注歌手写入" : "取消关注歌手写入",
+                                             detail: "status=\(writeStatus.map(String.init) ?? "-") error_code=\(writeCode)")
+        }
+        if writeStatus == 1 { return }
+        let code = writeCode
         if code == 20028 {
             throw APIError.serverMessage("酷狗要求人机验证，暂时无法\(followed ? "关注" : "取消关注")歌手；可在酷狗官方 App 操作后回到这里刷新")
         }
@@ -840,9 +864,14 @@ actor KugouAPI {
             let root = try await androidRequest(
                 path: "/cloudlist.service/v5/add_list", method: "POST",
                 query: [:], body: body, router: nil, fields: auth.fields)
-            if Self.integer(root["status"]) == 1 { return }
-            let code = Self.integer(root["error_code"]) ?? -1
-            throw APIError.serverMessage("酷狗收藏歌单失败（error_code \(code)）")
+            let addStatus = Self.integer(root["status"])
+            let addCode = Self.integer(root["error_code"]) ?? -1
+            Task { @MainActor in
+                DiagnosticLogStore.shared.append(level: addStatus == 1 ? .info : .warning, category: "Kugou", message: "收藏歌单写入(add_list)",
+                                                 detail: "status=\(addStatus.map(String.init) ?? "-") error_code=\(addCode)")
+            }
+            if addStatus == 1 { return }
+            throw APIError.serverMessage("酷狗收藏歌单失败（error_code \(addCode)）")
         }
 
         let rows = try await accountListRows(cookie: cookie)
