@@ -68,7 +68,10 @@ struct LyricsPanel: View {
                 }
                 .onAppear {
                     if let id = player.highlightedLyricID {
-                        DispatchQueue.main.async {
+                        // ScrollViewProxy is main-actor bound; hop via a
+                        // MainActor task instead of a GCD closure, which
+                        // is a nonisolated @Sendable context.
+                        Task { @MainActor in
                             proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: 0.36))
                         }
                     }

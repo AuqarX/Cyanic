@@ -228,6 +228,9 @@ private struct LyricsNotificationContentPreferences:
     let supplementaryContent:
         LyricsNotificationSupplementaryContent
 
+    // LyricsNotificationPreferences is @MainActor, so the snapshot
+    // init is main-actor isolated too (call sites are in the view body).
+    @MainActor
     init(preferences: LyricsNotificationPreferences) {
         showsSubtitle = preferences.showsSubtitle
         showsArtwork = preferences.showsArtwork
@@ -244,6 +247,9 @@ private struct LyricsNotificationDeliveryPreferences:
     let showsInBackground: Bool
     let removesWhenPaused: Bool
 
+    // LyricsNotificationPreferences is @MainActor, so the snapshot
+    // init is main-actor isolated too (call sites are in the view body).
+    @MainActor
     init(preferences: LyricsNotificationPreferences) {
         showsTrackInfoWhenLyricsUnavailable =
             preferences.showsTrackInfoWhenLyricsUnavailable

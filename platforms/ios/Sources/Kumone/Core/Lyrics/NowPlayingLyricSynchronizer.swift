@@ -19,6 +19,10 @@ struct NowPlayingLyricSynchronizer: View {
             }
     }
 
+    // PlayerStore and AppSettings are @MainActor; View helpers are
+    // not isolated by default, so these members are too. Every call
+    // site is inside `body` (onChange / .task), which is main-actor.
+    @MainActor
     private var synchronizationTrigger: LyricSynchronizationTrigger {
         let advanceTime = settings.effectiveLyricsAdvanceTime(
             for: lyrics
@@ -34,6 +38,7 @@ struct NowPlayingLyricSynchronizer: View {
         )
     }
 
+    @MainActor
     private func synchronizeImmediately() {
         let advanceTime = settings.effectiveLyricsAdvanceTime(
             for: lyrics
@@ -45,6 +50,7 @@ struct NowPlayingLyricSynchronizer: View {
         updateHighlightedLyric(to: position.highlightedLyricID)
     }
 
+    @MainActor
     private func synchronizeAtLyricTransitions() async {
         let synchronizedLyrics = lyrics
         let advanceTime = settings.effectiveLyricsAdvanceTime(
