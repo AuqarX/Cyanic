@@ -15,7 +15,7 @@ ICON_COMPOSER="$IOS_ROOT/AppIcon.icon/Assets"
 decode() {
   local name="$1" dest="$2" expected="$3"
   mkdir -p "$(dirname "$dest")"
-  base64 -d "$B64_DIR/$name.b64.txt" > "$dest"
+  base64 -D -i "$B64_DIR/$name.b64.txt" -o "$dest"
   local actual
   actual="$(shasum -a 256 "$dest" | awk '{print $1}')"
   if [ "$actual" != "$expected" ]; then
