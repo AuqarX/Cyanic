@@ -5,14 +5,6 @@ name: iOS unsigned IPAs
 #   compat : platforms/ios + platforms/ios15 (same sources, iOS 15-18)
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "platforms/ios/**"
-      - "platforms/ios15/**"
-      - "platforms/ios-compat/**"
-      - ".github/workflows/ios-build.yml"
-      - ".github/scripts/**"
 
 permissions:
   contents: read
