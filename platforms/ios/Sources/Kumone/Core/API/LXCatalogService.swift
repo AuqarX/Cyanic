@@ -1598,6 +1598,165 @@ enum LXCatalogService {
         }
     }
 
+    // MARK: - QQ dynamic cover (lock screen)
+
+    /// Dynamic-cover video IDs for one QQ track. `portraitVID` feeds the
+    /// 3:4 lock-screen variant, `squareVID` the 1:1 variant; either may
+    /// be nil when QQ only published one shape.
+    struct QQDynamicCoverVIDs {
+        let portraitVID: String?
+        let squareVID: String?
+        let albumMid: String?
+    }
+
+    /// Resolves a QQ track's dynamic-cover VIDs. The song-level lookup
+    /// (`vs[25]` full-size / `vs[10]` square) wins over the album-level
+    /// one (`dynamicCoverVid` / `headVideoVid`) per variant; the album
+    /// lookup only fills variants the song level left empty, and is
+    /// skipped entirely when `includeAlbum` is false (album negative
+    /// cache). Throws when a request fails so callers can tell "lookup
+    /// failed" apart from a definitive "no dynamic cover" (both VIDs
+    /// nil). Anonymous: no QQ login state is involved.
+    static func qqDynamicCoverVIDs(songMid: String, songID: Int, albumMid: String?,
+                                   includeAlbum: Bool) async throws -> QQDynamicCoverVIDs {
+        var portrait: String?
+        var square: String?
+        var resolvedAlbumMid = firstText(albumMid)
+
+        // Song level first: it is the cover published for this exact song.
+        let songData = try await qqMusicuData(
+            module: "music.pf_song_detail_svr", method: "get_song_detail_yqq",
+            param: ["song_mid": songMid, "songMid": songMid])
+        let songList = (songData?["songList"] as? [[String: Any]]) ?? []
+        if let song = songList.first {
+            let vs = qqVideoIDList(song["vs"])
+            if vs.indices.contains(25) { portrait = vs[25] }
+            if vs.indices.contains(10) { square = vs[10] }
+            if resolvedAlbumMid == nil {
+                let album = song["album"] as? [String: Any]
+                resolvedAlbumMid = firstText(album?["mid"], album?["album_mid"], song["albummid"])
+            }
+        }
+
+        if includeAlbum, portrait == nil || square == nil {
+            if resolvedAlbumMid == nil, songID > 0 {
+                resolvedAlbumMid = try await qqAlbumMid(songID: songID)
+            }
+            if let albumMid = resolvedAlbumMid {
+                let albumData = try await qqMusicuData(
+                    module: "music.musichallAlbum.AlbumInfoServer", method: "GetAlbumDetail",
+                    param: ["albumMid": albumMid])
+                let basic = albumData?["basicInfo"] as? [String: Any]
+                if portrait == nil {
+                    portrait = firstText(basic?["dynamicCoverVid"])
+                        ?? qqHeadMediaVID(basic?["headMediaList"])
+                }
+                if square == nil {
+                    square = firstText(basic?["headVideoVid"])
+                }
+            }
+        }
+
+        return QQDynamicCoverVIDs(portraitVID: portrait, squareVID: square,
+                                  albumMid: resolvedAlbumMid)
+    }
+
+    /// Resolves a dynamic-cover VID to a downloadable MP4 URL: the
+    /// highest `filetype` tier that answered `code == 0` and fits
+    /// `maxBytes` (tiers without a reported size are accepted and left
+    /// to the download cap). Returns nil when no tier is usable; throws
+    /// only when the lookup request itself fails.
+    static func qqDynamicCoverURL(vid: String, maxBytes: Int64) async throws -> URL? {
+        let data = try await qqMusicuData(
+            module: "music.stream.MvUrlProxy", method: "GetMvUrls",
+            param: ["vids": [vid], "request_type": 10003, "addrtype": 3, "format": 264])
+        guard let entry = data?[vid] as? [String: Any],
+              let tiers = entry["mp4"] as? [[String: Any]] else { return nil }
+        let usable = tiers
+            .filter { int($0["code"]) == 0 }
+            .sorted { (int($0["filetype"]) ?? 0) > (int($1["filetype"]) ?? 0) }
+        for tier in usable {
+            if let size = qqTierSize(tier), size > maxBytes { continue }
+            guard let raw = firstText(tier["freeflow_url"], tier["url"], tier["comm_url"]),
+                  let url = normalizedImageURL(raw).flatMap(URL.init(string:)) else { continue }
+            return url
+        }
+        return nil
+    }
+
+    /// One anonymous musicu.fcg call for the dynamic-cover chain. The
+    /// cover endpoints answer the `ct: 24` client profile; the envelope
+    /// and headers otherwise match the catalogue's other QQ calls.
+    /// Returns the `data` object, or nil when the call succeeded with an
+    /// empty payload; throws on transport or business failure.
+    private static func qqMusicuData(module: String, method: String,
+                                     param: [String: Any]) async throws -> [String: Any]? {
+        let payload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 1859, "uin": "0"],
+            "req": ["module": module, "method": method, "param": param],
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        var request = URLRequest(url: URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw LXCatalogError.invalidResponse
+        }
+        if let code = int(root["code"]), code != 0 { throw LXCatalogError.invalidResponse }
+        guard let req = (root["req"] as? [String: Any]) ?? (root["req_1"] as? [String: Any]) else {
+            throw LXCatalogError.invalidResponse
+        }
+        if let code = int(req["code"]), code != 0 { throw LXCatalogError.invalidResponse }
+        return req["data"] as? [String: Any]
+    }
+
+    /// Reverse-looks-up a QQ album MID from the numeric song id, for
+    /// tracks whose catalogue row carried no `albumMid`.
+    private static func qqAlbumMid(songID: Int) async throws -> String? {
+        let data = try await qqMusicuData(
+            module: "music.trackInfo.UniformRuleCtrl", method: "CgiGetTrackInfo",
+            param: ["ids": [songID]])
+        let tracks = (data?["tracks"] as? [[String: Any]]) ?? []
+        guard let track = tracks.first else { return nil }
+        let album = track["album"] as? [String: Any]
+        return firstText(album?["mid"], album?["album_mid"], track["albummid"])
+    }
+
+    /// The song detail `vs` list mixes VID strings with empty slots (and
+    /// occasionally objects); keep positions intact so index 25 / 10
+    /// keep their meaning.
+    private static func qqVideoIDList(_ value: Any?) -> [String?] {
+        guard let list = value as? [Any] else { return [] }
+        return list.map { item in
+            if let dict = item as? [String: Any] {
+                return firstText(dict["vid"], dict["id"], dict["videoVid"])
+            }
+            return firstText(item)
+        }
+    }
+
+    private static func qqHeadMediaVID(_ value: Any?) -> String? {
+        guard let list = value as? [[String: Any]] else { return nil }
+        for item in list {
+            if let vid = firstText(item["vid"], item["id"]) { return vid }
+        }
+        return nil
+    }
+
+    private static func qqTierSize(_ tier: [String: Any]) -> Int64? {
+        guard let size = firstInt(tier["fileSize"], tier["size"], tier["filesize"]),
+              size > 0 else { return nil }
+        return Int64(size)
+    }
+
     // MARK: - Hot search
 
     static func hotKeywords(platform: LXCatalogPlatform) async throws -> [String] {

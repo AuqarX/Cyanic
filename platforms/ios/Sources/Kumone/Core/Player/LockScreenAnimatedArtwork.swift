@@ -8,16 +8,36 @@ import UIKit
 /// Still covers become seamless 3:4 and 1:1 loops for the system lock screen.
 @available(iOS 26.0, *)
 enum LockScreenAnimatedArtwork {
-    private static let renderVersion = "v3-overscan"
+    // v4: the preview image now renders the video's first frame exactly
+    // (fill × 1.05 zoom, zero drift) instead of a plain aspect-fill, so the
+    // system crossfade from preview to video has no visible jump. The bump
+    // also gives the corrected preview a fresh artworkID.
+    private static let renderVersion = "v4-firstframe"
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Kumone", category: "AnimatedArtwork")
     private static let cache = VideoCache()
 
-    private static func variants(lowResolution: Bool) -> [(name: String, size: CGSize)] {
+    /// Zoom factor of frame 0 relative to aspect-fill. `renderVideo` derives
+    /// every frame from this same value (frame 0 has phase 0 and drift 0),
+    /// and the preview image is rendered with it, so preview and first video
+    /// frame are pixel-identical in framing.
+    private static let firstFrameZoom: CGFloat = 1.05
+    /// Total on-disk budget for rendered loops, enforced alongside the
+    /// 16-file count cap (whichever binds first).
+    private static let maxCacheBytes: Int64 = 64 * 1024 * 1024
+
+    private struct Variant {
+        let name: String
+        /// The official Now Playing info key this variant is published under.
+        let infoKey: String
+        let size: CGSize
+    }
+
+    private static func variants(lowResolution: Bool) -> [Variant] {
         lowResolution
-            ? [("3x4", CGSize(width: 480, height: 640)),
-               ("1x1", CGSize(width: 720, height: 720))]
-            : [("3x4", CGSize(width: 720, height: 960)),
-               ("1x1", CGSize(width: 960, height: 960))]
+            ? [Variant(name: "3x4", infoKey: MPNowPlayingInfoProperty3x4AnimatedArtwork, size: CGSize(width: 480, height: 640)),
+               Variant(name: "1x1", infoKey: MPNowPlayingInfoProperty1x1AnimatedArtwork, size: CGSize(width: 720, height: 720))]
+            : [Variant(name: "3x4", infoKey: MPNowPlayingInfoProperty3x4AnimatedArtwork, size: CGSize(width: 720, height: 960)),
+               Variant(name: "1x1", infoKey: MPNowPlayingInfoProperty1x1AnimatedArtwork, size: CGSize(width: 960, height: 960))]
     }
 
     static func artworks(for image: UIImage, key: String,
@@ -38,12 +58,15 @@ enum LockScreenAnimatedArtwork {
                                        identifier: "\(resourceID)-\(variants[1].name)", lowResolution: lowResolution)
         let leases = await [first, second]
         guard !Task.isCancelled else { return [:] }
+        // Keyed by the official Now Playing info constants; the caller
+        // publishes each entry only if the system lists that key in
+        // `MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys`.
         var result: [String: MPMediaItemAnimatedArtwork] = [:]
         for (variant, lease) in zip(variants, leases) {
             guard let lease else { continue }
             let identifier = "\(resourceID)-\(variant.name)"
-            let preview = aspectFill(image, size: variant.size)
-            result[variant.name] = MPMediaItemAnimatedArtwork(
+            let preview = firstFramePreview(cgImage, size: variant.size)
+            result[variant.infoKey] = MPMediaItemAnimatedArtwork(
                 artworkID: identifier,
                 previewImageRequestHandler: { _ in
                     // Both handlers retain the lease as long as the system retains the artwork.
@@ -57,6 +80,62 @@ enum LockScreenAnimatedArtwork {
             )
         }
         logger.info("Artwork ready variants=\(result.count) ms=\(elapsed(since: started))")
+        return result
+    }
+
+    // MARK: - Real dynamic covers
+
+    /// One lock-screen variant a real dynamic cover must be produced for.
+    struct RealVariantSpec: Sendable {
+        let name: String
+        let infoKey: String
+        let size: CGSize
+    }
+
+    static func realVariantSpecs(lowResolution: Bool) -> [RealVariantSpec] {
+        variants(lowResolution: lowResolution).map {
+            RealVariantSpec(name: $0.name, infoKey: $0.infoKey, size: $0.size)
+        }
+    }
+
+    /// A finished real-cover variant file plus its first-frame preview,
+    /// ready to be leased and published. `artworkID` is the variant's
+    /// cache key, so changed cover content naturally gets a fresh ID.
+    struct RealVariant: @unchecked Sendable {
+        let infoKey: String
+        let fileURL: URL
+        let artworkID: String
+        let preview: UIImage
+    }
+
+    /// Directory real-cover exports share with the synthetic loops, so
+    /// one trim policy bounds both.
+    static var artworkCacheDirectory: URL { directory }
+
+    /// Publishes real dynamic-cover files under the same official keys
+    /// and lease discipline as the synthetic loops: each file is leased
+    /// through `VideoCache`, so trim can never delete a cover the system
+    /// is currently showing.
+    static func realArtworks(from variants: [RealVariant]) async -> [String: MPMediaItemAnimatedArtwork] {
+        var result: [String: MPMediaItemAnimatedArtwork] = [:]
+        for variant in variants {
+            guard !Task.isCancelled,
+                  let lease = await cache.leaseExisting(url: variant.fileURL) else { continue }
+            let identifier = variant.artworkID
+            let preview = variant.preview
+            result[variant.infoKey] = MPMediaItemAnimatedArtwork(
+                artworkID: identifier,
+                previewImageRequestHandler: { _ in
+                    logger.info("System preview request id=\(identifier, privacy: .public) file=\(lease.url.lastPathComponent, privacy: .public)")
+                    return preview
+                },
+                videoAssetFileURLRequestHandler: { _ in
+                    logger.info("System video request id=\(identifier, privacy: .public)")
+                    return lease.url
+                }
+            )
+        }
+        logger.info("Real artwork ready variants=\(result.count)")
         return result
     }
 
@@ -135,7 +214,7 @@ enum LockScreenAnimatedArtwork {
             guard !Task.isCancelled, let url else { return nil }
             retained[url, default: 0] += 1
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
-            trim(keeping: 16)
+            trim(keeping: 16, maxBytes: maxCacheBytes)
             return VideoLease(url: url)
         }
 
@@ -152,36 +231,107 @@ enum LockScreenAnimatedArtwork {
             }
         }
 
+        /// Leases a file that already exists in the cache directory (a
+        /// real dynamic-cover export) so trim treats it exactly like a
+        /// rendered loop: retained while an artwork holds it, LRU-bounded
+        /// afterwards.
+        func leaseExisting(url: URL) -> VideoLease? {
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            retained[url, default: 0] += 1
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+            trim(keeping: 16, maxBytes: maxCacheBytes)
+            return VideoLease(url: url)
+        }
+
         func release(_ url: URL) {
             if let count = retained[url], count > 1 { retained[url] = count - 1 }
             else { retained[url] = nil }
-            trim(keeping: 16)
+            trim(keeping: 16, maxBytes: maxCacheBytes)
         }
 
-        func clear() { trim(keeping: 0) }
+        func clear() { trim(keeping: 0, maxBytes: 0) }
 
-        private func trim(keeping keep: Int) {
+        /// Keeps the newest `keep` unretained files within a total byte
+        /// budget, evicting least-recently-used first. Files held by a live
+        /// lease or an in-flight render are never deleted, but their bytes
+        /// still count against the budget so the directory stays bounded.
+        private func trim(keeping keep: Int, maxBytes: Int64) {
             let fm = FileManager.default
             guard let files = try? fm.contentsOfDirectory(at: directory,
-                                                          includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+                                                          includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { return }
             // Temporary files belong to their renderer and are removed by its defer.
-            let eligible = files.filter {
-                $0.pathExtension == "mp4" && !$0.lastPathComponent.hasSuffix(".tmp.mp4") &&
-                    retained[$0] == nil && flights[$0.deletingPathExtension().lastPathComponent] == nil
-            }.sorted {
+            let finished = files.filter {
+                $0.pathExtension == "mp4" && !$0.lastPathComponent.hasSuffix(".tmp.mp4")
+            }
+            func size(of url: URL) -> Int64 {
+                Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            }
+            var totalBytes: Int64 = 0
+            var eligible: [URL] = []
+            for file in finished {
+                if retained[file] == nil && flights[file.deletingPathExtension().lastPathComponent] == nil {
+                    eligible.append(file)
+                } else {
+                    totalBytes += size(of: file)
+                }
+            }
+            eligible.sort {
                 let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 return a > b
             }
-            for file in eligible.dropFirst(keep) { try? fm.removeItem(at: file) }
+            var kept = 0
+            for file in eligible {
+                let fileSize = size(of: file)
+                if kept < keep && totalBytes + fileSize <= maxBytes {
+                    kept += 1
+                    totalBytes += fileSize
+                } else {
+                    try? fm.removeItem(at: file)
+                }
+            }
         }
     }
 
-    private static func aspectFill(_ image: UIImage, size: CGSize) -> UIImage {
+    /// Draws one loop frame: aspect-fill scaled by `zoomFactor`, centered,
+    /// shifted vertically by `drift`. Both the video renderer and the
+    /// preview image go through here so their framing cannot drift apart.
+    private static func drawFrame(into context: CGContext, cgImage: CGImage, size: CGSize,
+                                  zoomFactor: CGFloat, drift: CGFloat) {
+        let imageWidth = CGFloat(cgImage.width), imageHeight = CGFloat(cgImage.height)
+        let fill = max(size.width / imageWidth, size.height / imageHeight)
+        let zoom = fill * zoomFactor
+        let drawWidth = imageWidth * zoom, drawHeight = imageHeight * zoom
+        context.setFillColor(UIColor.black.cgColor)
+        context.fill(CGRect(origin: .zero, size: size))
+        context.interpolationQuality = .high
+        // Preserve the existing correct orientation; do not flip the context.
+        context.draw(cgImage, in: CGRect(x: (size.width - drawWidth) / 2,
+                                         y: (size.height - drawHeight) / 2 + drift,
+                                         width: drawWidth, height: drawHeight))
+    }
+
+    /// The preview the system shows before (and between) video frames.
+    /// Apple requires it to match the video's first frame, so it renders
+    /// frame 0's exact transform — zoom `firstFrameZoom`, drift 0 — through
+    /// the same bitmap format the encoder consumes. Falls back to a plain
+    /// aspect-fill only if the bitmap context cannot be created.
+    private static func firstFramePreview(_ cgImage: CGImage, size: CGSize) -> UIImage {
+        let width = Int(size.width), height = Int(size.height)
+        if let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) {
+            drawFrame(into: context, cgImage: cgImage, size: size,
+                      zoomFactor: firstFrameZoom, drift: 0)
+            if let rendered = context.makeImage() { return UIImage(cgImage: rendered) }
+        }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         return UIGraphicsImageRenderer(size: size, format: format).image { _ in
-            let ratio = max(size.width / image.size.width, size.height / image.size.height)
+            let image = UIImage(cgImage: cgImage)
+            let ratio = max(size.width / image.size.width, size.height / image.size.height) * firstFrameZoom
             let drawSize = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
             image.draw(in: CGRect(x: (size.width - drawSize.width) / 2, y: (size.height - drawSize.height) / 2,
                                   width: drawSize.width, height: drawSize.height))
@@ -257,8 +407,6 @@ enum LockScreenAnimatedArtwork {
             let fps: Int32 = 24
             let frames = 144
             let cgImage = source.image
-            let imageWidth = CGFloat(cgImage.width), imageHeight = CGFloat(cgImage.height)
-            let fill = max(CGFloat(width) / imageWidth, CGFloat(height) / imageHeight)
             var writtenFrames = 0
             for index in 0..<frames {
                 let waitingSince = ProcessInfo.processInfo.systemUptime
@@ -284,17 +432,13 @@ enum LockScreenAnimatedArtwork {
                     ) else { return false }
                     let angle = 2 * Double.pi * Double(index) / Double(frames)
                     let phase = 0.5 - 0.5 * cos(angle)
-                    // 5% overscan exceeds the 2% vertical drift at every zoom phase.
-                    let zoom = fill * CGFloat(1.05 + 0.14 * phase)
-                    let drawWidth = imageWidth * zoom, drawHeight = imageHeight * zoom
+                    // Frame 0: phase 0, drift 0, zoom firstFrameZoom — the
+                    // exact transform firstFramePreview renders. The 5%
+                    // overscan exceeds the 2% vertical drift at every phase.
+                    let zoomFactor = firstFrameZoom + CGFloat(0.14 * phase)
                     let drift = CGFloat(height) * 0.02 * CGFloat(sin(angle))
-                    context.setFillColor(UIColor.black.cgColor)
-                    context.fill(CGRect(origin: .zero, size: size))
-                    context.interpolationQuality = .high
-                    // Preserve the existing correct orientation; do not flip the pixel-buffer context.
-                    context.draw(cgImage, in: CGRect(x: (CGFloat(width) - drawWidth) / 2,
-                                                     y: (CGFloat(height) - drawHeight) / 2 + drift,
-                                                     width: drawWidth, height: drawHeight))
+                    drawFrame(into: context, cgImage: cgImage, size: size,
+                              zoomFactor: zoomFactor, drift: drift)
                     return true
                 }()
                 guard drewFrame, adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(index), timescale: fps)) else { return nil }

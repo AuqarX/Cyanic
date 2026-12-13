@@ -13,6 +13,40 @@ import Foundation
 /// daily recommended-playlist resource) keep their NetEase routes but run
 /// over the MeloX transport with MeloX's weapi → authenticated-eapi
 /// empty-body fallback.
+/// Tolerant model for `/api/songplay/dynamic-cover`. Every field is
+/// optional: songs without a dynamic cover answer `code` 200 with an
+/// empty or missing `data`, and the dimension fields (`height` /
+/// `weight` / `width`) come and go between responses.
+struct NeteaseSongDynamicCoverResponse: Decodable {
+    struct Body: Decodable {
+        let videoPlayUrl: String?
+        let height: Int?
+        let weight: Int?
+        let width: Int?
+        let needTransition: Bool?
+    }
+
+    let code: Int?
+    let message: String?
+    let msg: String?
+    let data: Body?
+
+    private enum CodingKeys: String, CodingKey {
+        case code, message, msg, data
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // The business code arrives as a JSON number here, but accept the
+        // string form other NetEase routes use.
+        code = (try? container.decode(Int.self, forKey: .code))
+            ?? (try? container.decode(String.self, forKey: .code)).flatMap(Int.init)
+        message = try? container.decode(String.self, forKey: .message)
+        msg = try? container.decode(String.self, forKey: .msg)
+        data = try? container.decode(Body.self, forKey: .data)
+    }
+}
+
 enum NeteaseAPI {
     private static var client: MeloXNeteaseDirectClient { .shared }
 
@@ -1071,6 +1105,27 @@ enum NeteaseAPI {
         // the requested level after downgrading an account, so leave the
         // result unknown instead of claiming Master/Atmos/Lossless.
         return nil
+    }
+
+    // MARK: - Dynamic cover (lock screen)
+
+    /// Returns the signed dynamic-cover video URL for a song, or nil when
+    /// NetEase definitively has no dynamic cover for it (`code` 200 with an
+    /// empty `data`). Transport and business failures throw, so callers can
+    /// tell "no cover" (safe to negative-cache) apart from "lookup failed"
+    /// (retry next play). The URL expires; download it immediately.
+    static func songDynamicCover(id: Int) async throws -> URL? {
+        guard id > 0 else { return nil }
+        let response = try await client.dynamicArtwork(songID: id)
+        if let code = response.code {
+            try validate(code, message: response.message ?? response.msg)
+        }
+        guard let raw = response.data?.videoPlayUrl,
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let url = securePlaybackURL(from: raw) else {
+            return nil
+        }
+        return url
     }
 
     // MARK: - Lyrics and comments

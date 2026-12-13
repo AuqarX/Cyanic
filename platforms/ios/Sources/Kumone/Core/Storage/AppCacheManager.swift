@@ -158,6 +158,12 @@ actor AppCacheManager {
                 guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
                     continue
                 }
+                // Lock-screen animated artwork videos are lease-managed by
+                // LockScreenAnimatedArtwork (the system may be displaying a
+                // file right now); deleting them here would bypass that
+                // protection. They are cleared through
+                // LockScreenAnimatedArtwork.clearCache() on full clear.
+                if file.pathComponents.contains("LockScreenArtwork") { continue }
                 result.append(file)
             }
         }

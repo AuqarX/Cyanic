@@ -835,7 +835,7 @@ struct SettingsView: View {
 
     // MARK: - 2. 系统与扩展歌词
 
-    /// Echo 锁屏外观设置（沉浸封面 / 动态效果 / 低分辨率）：非歌词
+    /// Echo 锁屏外观设置（沉浸封面 / 动态封面 / 低分辨率）：非歌词
     /// 设置，按「非歌词设置内容不变」保留，附加在 MeloX 系统歌词
     /// 显示页（SystemPlaybackSettingsView）下方。旧锁屏歌词开关与
     /// 位置（lockScreenLyricsEnabled / lockScreenLyricPosition）已由
@@ -844,10 +844,10 @@ struct SettingsView: View {
     private var lockScreenAppearanceGroup: some View {
         MeloXSettingsCard(
             title: "锁屏外观",
-            footerText: "动态锁屏封面只影响锁屏与灵动岛展示，不会改变实际播放的音质。低电量模式下系统可能自动停用动态效果。"
+            footerText: "锁屏动态封面只影响锁屏与灵动岛展示，不会改变实际播放的音质。关闭后只显示静态封面，不再生成动态封面。低电量模式下系统可能自动停用动态封面。"
         ) {
             Toggle("锁屏沉浸式封面", isOn: $settings.lockScreenImmersiveArtwork)
-            Toggle("锁屏动态效果", isOn: $settings.lockScreenAnimatedArtworkAutoPlay)
+            Toggle("锁屏动态封面", isOn: $settings.lockScreenAnimatedArtworkAutoPlay)
             if settings.lockScreenAnimatedArtworkAutoPlay {
                 Toggle("动态封面使用低分辨率", isOn: $settings.lockScreenAnimatedArtworkLowResolution)
                     .padding(.leading, 12)
@@ -1266,7 +1266,7 @@ struct SettingsView: View {
         "播放器界面": "播放器模式 唱片 布局 封面 歌词布局",
         "壁纸与氛围": "动态壁纸 自定义壁纸 图片背景 背景 同步 氛围 光晕 浮尘 呼吸 模糊 metal 流体 云层",
         "歌词": "样式 逐字 翻译 注音 偏移 提前 同步 来源 amll qq 自定义 悬浮窗 实时活动 通知 外观 内容 交互 动画 字号 字重 刷新率 跟随 对唱 长按 辉光 间奏 melisma",
-        "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态效果 低分辨率",
+        "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态封面 动态效果 低分辨率",
         "悬浮窗歌词": "悬浮窗 画中画 pip 翻译 下一句 字号",
         "音乐插件源": "lx 音源 脚本 导入 b站 bilibili 视频",
         "存储管理": "缓存 清理 下载 空间",
@@ -1452,7 +1452,7 @@ struct SettingsView: View {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "设置",
                 message: "设置页已打开",
-                detail: "动态封面：\(settings.lockScreenImmersiveArtwork ? "开" : "关")，自动播放：\(settings.lockScreenAnimatedArtworkAutoPlay ? "开" : "关")"
+                detail: "沉浸封面：\(settings.lockScreenImmersiveArtwork ? "开" : "关")，锁屏动态封面：\(settings.lockScreenAnimatedArtworkAutoPlay ? "开" : "关")"
             )
             updateCacheSize()
         }
@@ -1646,6 +1646,13 @@ struct SettingsView: View {
                         cacheProgress = value
                     }
                 }
+                // Rendered lock-screen loops live in their own cache with
+                // lease protection; clear them through their owner so a
+                // file the system is currently displaying is never deleted
+                // out from under it.
+                #if os(iOS)
+                if #available(iOS 26.0, *) { LockScreenAnimatedArtwork.clearCache() }
+                #endif
             }
             updateCacheSize()
             cacheProgress = nil

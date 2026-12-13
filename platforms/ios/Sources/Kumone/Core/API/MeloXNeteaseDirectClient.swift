@@ -270,6 +270,25 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         return try decode(data: data, response: response)
     }
 
+    /// Lock-screen dynamic cover (`/api/songplay/dynamic-cover`): a plain
+    /// form POST on the web host with the full login cookie header. The
+    /// weapi transport would rewrite the path to `/weapi/...`, which this
+    /// endpoint does not answer, so it goes through `send` directly with
+    /// the processed web cookie profile. The returned `videoPlayUrl` is
+    /// signed and short-lived; callers must download it immediately and
+    /// never cache the URL itself.
+    func dynamicArtwork(songID: Int) async throws -> NeteaseSongDynamicCoverResponse {
+        guard let url = URL(string: "https://music.163.com/api/songplay/dynamic-cover") else {
+            throw NeteaseAPIError.decoding("request encoding")
+        }
+        return try await send(
+            url: url,
+            form: ["songId": String(songID)],
+            referer: "https://music.163.com",
+            cookieHeaderOverride: processedWeapiCookieHeader(for: "/api/songplay/dynamic-cover")
+        )
+    }
+
     private func send<Response: Decodable>(
         url: URL,
         form: [String: String],

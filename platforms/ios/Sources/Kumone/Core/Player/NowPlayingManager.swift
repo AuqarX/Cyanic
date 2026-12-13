@@ -100,6 +100,13 @@ final class NowPlayingManager {
         MPNowPlayingInfoCenter.default().playbackState = player?.isPlaying == true ? .playing : .paused
         savedMusicInfo = nil
         refreshLikeState()
+        // The restored snapshot predates the video session: artwork work
+        // that finished (or a lock-screen switch flipped) while the video
+        // owned Now Playing updated `info` but was overwritten above.
+        // Re-apply from the cached cover so the animated keys and static
+        // size reflect the current track and settings; a cache hit makes
+        // this cheap.
+        applyImmersiveSettingNow()
     }
 
     func attach(to player: PlayerService) {
@@ -255,7 +262,12 @@ final class NowPlayingManager {
         let on = SettingsManager.shared.lockScreenImmersiveArtwork
         let shown = on ? image : Self.downscaled(image, side: 256)
         info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: shown.size) { _ in shown }
-        if #available(iOS 26.0, *), !on {
+        // Clear the animated keys synchronously whenever they should not be
+        // showing (immersive off, or the animated-cover switch off), so the
+        // write below never republishes a stale loop while the async
+        // re-apply is still in flight.
+        if #available(iOS 26.0, *),
+           !(on && SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay) {
             for key in MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys { info[key] = nil }
         }
         if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
@@ -332,17 +344,47 @@ final class NowPlayingManager {
             if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
             return
         }
-        let artworks = await LockScreenAnimatedArtwork.artworks(
-            for: image,
-            key: track.playbackKey,
+        // Real provider dynamic covers first (NetEase, then QQ); the
+        // synthetic loop is the fallback when a track has none. Both
+        // share the one lock-screen switch above, and both revalidate
+        // generation / track / switches before publishing.
+        let realArtworks = await DynamicCoverResolver.artworks(
+            for: track,
+            fallbackPreview: image,
             lowResolution: settings.lockScreenAnimatedArtworkLowResolution
         )
         guard !Task.isCancelled, artworkGeneration == generation,
               currentTrack?.playbackKey == track.playbackKey,
               settings.lockScreenImmersiveArtwork,
               settings.lockScreenAnimatedArtworkAutoPlay else { return }
-        for (name, artwork) in artworks {
-            if let key = keys.first(where: { $0.lowercased().contains(name) }) { info[key] = artwork }
+        let artworks: [String: MPMediaItemAnimatedArtwork]
+        let artworkSource: String
+        if !realArtworks.isEmpty {
+            artworks = realArtworks
+            artworkSource = "真动态封面（平台发布）"
+        } else {
+            artworks = await LockScreenAnimatedArtwork.artworks(
+                for: image,
+                key: track.playbackKey,
+                lowResolution: settings.lockScreenAnimatedArtworkLowResolution
+            )
+            artworkSource = "合成动态封面（静态图循环）"
+            guard !Task.isCancelled, artworkGeneration == generation,
+                  currentTrack?.playbackKey == track.playbackKey,
+                  settings.lockScreenImmersiveArtwork,
+                  settings.lockScreenAnimatedArtworkAutoPlay else { return }
+        }
+        // Publish under the official constants only, and only where the
+        // system declares support; LockScreenAnimatedArtwork keys its
+        // results by these same constants.
+        let supported = Set(keys)
+        if let artwork = artworks[MPNowPlayingInfoProperty3x4AnimatedArtwork],
+           supported.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
+            info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = artwork
+        }
+        if let artwork = artworks[MPNowPlayingInfoProperty1x1AnimatedArtwork],
+           supported.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
+            info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = artwork
         }
         DiagnosticLogStore.shared.append(
             level: artworks.isEmpty ? .warning : .info,
@@ -350,6 +392,7 @@ final class NowPlayingManager {
             message: artworks.isEmpty ? "动态封面未生成，锁屏只显示静态封面" : "动态封面已交给系统",
             detail: [
                 "歌曲：\(track.name)",
+                "封面来源：\(artworks.isEmpty ? "无（未生成）" : artworkSource)",
                 "生成/缓存耗时：\(String(format: "%.2f", Date().timeIntervalSince(started)))s",
                 "系统支持：\(keys.isEmpty ? "无（当前系统不支持动态封面）" : keys.joined(separator: ", "))",
                 "已生成：\(artworks.isEmpty ? "无" : artworks.keys.sorted().joined(separator: ", "))",
