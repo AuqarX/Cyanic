@@ -1,4 +1,5 @@
 #if os(iOS)
+import Accelerate
 import AVFoundation
 import CryptoKit
 import MediaPlayer
@@ -34,6 +35,14 @@ enum DynamicCoverResolver {
     /// loops the file, so 30 s is plenty for a cover.
     private static let maxDurationSeconds: Double = 30
     private static let negativeTTL: TimeInterval = 7 * 24 * 60 * 60
+    /// Cooldown after a downloaded cover fails to materialize
+    /// (probe or both export paths): the same bad source is not
+    /// retried on every launch/track change for this long, so a
+    /// failure can never turn into a retry loop. Transport
+    /// failures never set it — they keep the immediate-retry
+    /// semantics above. Independent of the 7-day "no cover"
+    /// negative cache.
+    private static let materializeFailTTL: TimeInterval = 60 * 60
     private static let neteaseMaxBytes: Int64 = 50 * 1024 * 1024
     private static let qqMaxBytes: Int64 = 20 * 1024 * 1024
     /// Total on-disk budget for cover videos (real + synthetic),
@@ -296,6 +305,14 @@ enum DynamicCoverResolver {
 
         for source in sources {
             guard !Task.isCancelled else { break }
+            // A source that already downloaded fine but failed to
+            // materialize sits out its cooldown: skip straight to
+            // the synthetic fallback instead of re-running the
+            // failing path on every launch and track change.
+            if isFailureCooledDown(source.cacheKey) {
+                logger.info("Real cover materialize failure cooled down, skipping id=\(source.cacheKey, privacy: .public)")
+                continue
+            }
             let fileURL = directory.appendingPathComponent("\(source.cacheKey).mp4")
             if await isValidRealVideo(at: fileURL, spec: source.spec) {
                 try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
@@ -314,9 +331,17 @@ enum DynamicCoverResolver {
                 }
                 guard await materialize(localSource: local, to: fileURL, spec: source.spec,
                                         lowResolution: lowResolution) else {
-                    logger.info("Real cover materialize failed id=\(source.cacheKey, privacy: .public)")
+                    // Downloaded but unusable (probe failed, both
+                    // export paths failed, or the result did not
+                    // validate): cool this source down so the
+                    // failure is not retried on every play.
+                    // Download/lookup failures above never reach
+                    // here and keep retrying as before.
+                    setFailureCooldown(source.cacheKey)
+                    logger.info("Real cover materialize failed, cooling down id=\(source.cacheKey, privacy: .public)")
                     continue
                 }
+                clearFailureCooldown(source.cacheKey)
             }
             guard let preview = await previewImage(for: fileURL, spec: source.spec,
                                                    fallback: fallbackPreview) else { continue }
@@ -493,6 +518,11 @@ enum DynamicCoverResolver {
     /// renderer's writer settings (3 Mb/s high tier, 1.2 Mb/s low).
     /// Frames above the target rate are dropped by presentation time;
     /// the reader's time range truncates to 30 s; audio is not read.
+    /// The reader only decodes: `AVAssetReaderTrackOutput` accepts
+    /// pixel-format keys only and throws an uncatchable
+    /// NSInvalidArgumentException for scaling keys, so the
+    /// aspect-fill crop/scale happens on the CPU (vImage) between
+    /// the reader and the writer's pixel-buffer adaptor.
     private static func exportWithReaderWriter(localSource: URL, probe: Probe, to destination: URL,
                                                spec: VariantSpec,
                                                lowResolution: Bool) async -> Bool {
@@ -516,11 +546,12 @@ enum DynamicCoverResolver {
         }
         reader.timeRange = timeRange
         let width = Int(spec.size.width), height = Int(spec.size.height)
+        // Pixel format only. Size and scaling keys belong to the
+        // writer side; handing them to the reader throws
+        // NSInvalidArgumentException at init, which Swift error
+        // handling cannot catch.
         let output = AVAssetReaderTrackOutput(track: sourceTrack, outputSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            AVVideoWidthKey: width,
-            AVVideoHeightKey: height,
-            AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill,
         ])
         guard reader.canAdd(output) else { return false }
         reader.add(output)
@@ -542,6 +573,16 @@ enum DynamicCoverResolver {
                 AVVideoExpectedSourceFrameRateKey: targetFPS,
             ],
         ])
+        // Frames arrive already cropped/scaled to the variant size
+        // (see scaledFrame), so the writer consumes pooled pixel
+        // buffers exactly like the synthetic renderer does.
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ])
         guard writer.canAdd(input) else { return false }
         writer.add(input)
         guard reader.startReading(), writer.startWriting() else {
@@ -566,15 +607,24 @@ enum DynamicCoverResolver {
             let ptsSeconds = pts.seconds
             guard ptsSeconds.isFinite else { continue }
             if started, ptsSeconds - lastKeptSeconds < frameInterval - 0.001 { continue }
+            // Decode output is at the source's natural size; crop
+            // and scale it to the variant size on the CPU. A frame
+            // that cannot be converted is skipped, exactly like a
+            // frame whose timing copy failed before.
+            guard let imageBuffer = CMSampleBufferGetImageBuffer(sample),
+                  let pool = adaptor.pixelBufferPool,
+                  let scaled = Self.scaledFrame(from: imageBuffer, targetWidth: width,
+                                                targetHeight: height, pool: pool) else { continue }
             if !started {
                 // Rebase onto a zero-based timeline so the published
                 // file's first frame sits at time zero, where the
-                // preview generator looks for it.
+                // preview generator looks for it. Anchored on the
+                // first frame that actually converts, so a skipped
+                // first frame cannot leave a gap at time zero.
                 firstPTS = pts
                 writer.startSession(atSourceTime: .zero)
                 started = true
             }
-            guard let rebased = Self.rebased(sample, by: firstPTS) else { continue }
             // Stall timeout aligned with renderSyntheticVideo: an
             // encoder that stops accepting data without erroring
             // must not spin here until the track changes.
@@ -589,7 +639,8 @@ enum DynamicCoverResolver {
                 }
                 try? await Task.sleep(nanoseconds: 4_000_000)
             }
-            guard input.append(rebased) else {
+            let rebasedPTS = pts - firstPTS
+            guard adaptor.append(scaled, withPresentationTime: rebasedPTS) else {
                 reader.cancelReading()
                 writer.cancelWriting()
                 try? fm.removeItem(at: temporary)
@@ -597,8 +648,7 @@ enum DynamicCoverResolver {
             }
             writtenFrames += 1
             lastKeptSeconds = ptsSeconds
-            let rebasedPTS = CMSampleBufferGetPresentationTimeStamp(rebased)
-            let sampleDuration = CMSampleBufferGetDuration(rebased)
+            let sampleDuration = CMSampleBufferGetDuration(sample)
             lastEndTime = sampleDuration.isNumeric ? rebasedPTS + sampleDuration : rebasedPTS
         }
         guard started, writtenFrames > 0, reader.status == .completed,
@@ -624,22 +674,68 @@ enum DynamicCoverResolver {
         }
     }
 
-    /// Copies a sample buffer shifted by `offset` so the export
-    /// timeline starts at zero.
-    private static func rebased(_ sample: CMSampleBuffer, by offset: CMTime) -> CMSampleBuffer? {
-        let decode = CMSampleBufferGetDecodeTimeStamp(sample)
-        var timing = CMSampleTimingInfo(
-            duration: CMSampleBufferGetDuration(sample),
-            presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sample) - offset,
-            decodeTimeStamp: decode.isNumeric ? decode - offset : .invalid)
-        var copy: CMSampleBuffer?
-        let status = CMSampleBufferCreateCopyWithNewTiming(
-            allocator: nil,
-            sampleBuffer: sample,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
-            sampleBufferOut: &copy)
-        return status == noErr ? copy : nil
+    /// Aspect-fill center-crop + scale of one decoded frame into a
+    /// pooled target-size buffer — the ResizeAspectFill semantics
+    /// the reader cannot perform. Runs on the CPU via vImage, so
+    /// it stays safe while the app is backgrounded behind the lock
+    /// screen (no GPU context involved). This path only ever sees
+    /// upright sources (the dispatcher sends rotated ones to the
+    /// composition export), so the buffer's pixel size is the
+    /// source's display size and the crop rectangle is computed
+    /// straight from it. BGRA is scaled as four 8-bit channels;
+    /// channel order does not affect per-channel resampling, and
+    /// decoded video frames are opaque.
+    private static func scaledFrame(from source: CVPixelBuffer, targetWidth: Int,
+                                    targetHeight: Int, pool: CVPixelBufferPool) -> CVPixelBuffer? {
+        let sourceWidth = CVPixelBufferGetWidth(source)
+        let sourceHeight = CVPixelBufferGetHeight(source)
+        guard sourceWidth > 0, sourceHeight > 0, targetWidth > 0, targetHeight > 0,
+              !CVPixelBufferIsPlanar(source) else { return nil }
+
+        // Center-crop rectangle with the target aspect, in source
+        // pixels: keep the full extent on the axis that is
+        // relatively shorter, trim the other symmetrically.
+        let sourceAspect = Double(sourceWidth) / Double(sourceHeight)
+        let targetAspect = Double(targetWidth) / Double(targetHeight)
+        var cropWidth = sourceWidth
+        var cropHeight = sourceHeight
+        if sourceAspect > targetAspect {
+            cropWidth = Int((Double(sourceHeight) * targetAspect).rounded())
+        } else if sourceAspect < targetAspect {
+            cropHeight = Int((Double(sourceWidth) / targetAspect).rounded())
+        }
+        cropWidth = max(1, min(sourceWidth, cropWidth))
+        cropHeight = max(1, min(sourceHeight, cropHeight))
+        let cropX = (sourceWidth - cropWidth) / 2
+        let cropY = (sourceHeight - cropHeight) / 2
+
+        var destination: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &destination) == kCVReturnSuccess,
+              let destination else { return nil }
+        guard CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(destination, []) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(destination, []) }
+        guard let sourceBase = CVPixelBufferGetBaseAddress(source),
+              let destinationBase = CVPixelBufferGetBaseAddress(destination) else { return nil }
+        let sourceRowBytes = CVPixelBufferGetBytesPerRow(source)
+        // The crop is a view into the source: same row stride,
+        // base advanced to the crop origin (4 bytes per BGRA pixel).
+        var sourceView = vImage_Buffer(
+            data: sourceBase.advanced(by: cropY * sourceRowBytes + cropX * 4),
+            height: vImagePixelCount(cropHeight),
+            width: vImagePixelCount(cropWidth),
+            rowBytes: sourceRowBytes)
+        var destinationView = vImage_Buffer(
+            data: destinationBase,
+            height: vImagePixelCount(targetHeight),
+            width: vImagePixelCount(targetWidth),
+            rowBytes: CVPixelBufferGetBytesPerRow(destination))
+        // Lanczos resampling to match the quality of the
+        // VideoToolbox scaling this replaces.
+        let error = vImageScale_ARGB8888(&sourceView, &destinationView, nil,
+                                         vImage_Flags(kvImageHighQualityResampling))
+        return error == kvImageNoError ? destination : nil
     }
 
     /// Composition export for rotated sources: scale-to-fill into the
@@ -1039,9 +1135,17 @@ enum DynamicCoverResolver {
     // MARK: - Negative cache (UserDefaults, 7-day TTL)
 
     private static func isNegativeCached(_ key: String) -> Bool {
+        isTimestampCached(key, ttl: negativeTTL)
+    }
+
+    /// Shared timestamp check behind the 7-day "no cover" negative
+    /// cache and the shorter materialize-failure cooldown; the
+    /// TTLs stay independent so neither changes the other's
+    /// semantics.
+    private static func isTimestampCached(_ key: String, ttl: TimeInterval) -> Bool {
         let stamp = UserDefaults.standard.double(forKey: key)
         guard stamp > 0 else { return false }
-        if Date().timeIntervalSince1970 - stamp < negativeTTL { return true }
+        if Date().timeIntervalSince1970 - stamp < ttl { return true }
         UserDefaults.standard.removeObject(forKey: key)
         return false
     }
@@ -1052,6 +1156,24 @@ enum DynamicCoverResolver {
 
     private static func clearNegativeCache(_ key: String) {
         UserDefaults.standard.removeObject(forKey: key)
+    }
+
+    // MARK: - Materialize-failure cooldown (UserDefaults, 1-hour TTL)
+
+    private static func failureCooldownKey(_ cacheKey: String) -> String {
+        "dynamicCover.fail.\(cacheKey)"
+    }
+
+    private static func isFailureCooledDown(_ cacheKey: String) -> Bool {
+        isTimestampCached(failureCooldownKey(cacheKey), ttl: materializeFailTTL)
+    }
+
+    private static func setFailureCooldown(_ cacheKey: String) {
+        setNegativeCache(failureCooldownKey(cacheKey))
+    }
+
+    private static func clearFailureCooldown(_ cacheKey: String) {
+        clearNegativeCache(failureCooldownKey(cacheKey))
     }
 
     // MARK: - File cache (leases + trim)

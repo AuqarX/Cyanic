@@ -42,6 +42,11 @@ public struct IOSMainWindow: View {
     /// 由系统接管，状态归主窗口持有，搜索页只镜像读写）。
     @State private var searchQuery = ""
     @FocusState private var searchFocused: Bool
+    /// 抑制下一次系统自动聚焦：searchTabSelection 激活搜索时
+    /// 会连带聚焦弹键盘；切到搜索 tab 的那一跳先立此旗，
+    /// 焦点一到就辞退（呈现保持、键盘不升），底栏形变动画
+    /// 完整呈现，用户随后点搜索条再由系统自然聚焦。
+    @State private var suppressNextSearchFocus = false
     /// iPad 双栏：右侧默认常驻唱片架，点左侧功能项才换成对应页面。
     @State private var padShelfActive = true
     /// 左侧功能栏折叠后完全隐藏，播放页占满整窗（可随时展开）。
@@ -951,6 +956,12 @@ public struct IOSMainWindow: View {
                     if newValue != .search { popToRoot(newValue) }
                 } else {
                     if newValue != .search { lastPrimaryTab = newValue }
+                    // 切到搜索 tab 的这一跳只形变不弹键盘：
+                    // 先立抑制旗，系统激活带来的自动聚焦会被
+                    // searchFocused 的 onChange 辞退。同值重选
+                    // .search（已在搜索 tab 再点搜索球）不走这
+                    // 里，那是用户主动聚焦意图，不抑制。
+                    if newValue == .search { suppressNextSearchFocus = true }
                     selectedTab = newValue
                 }
             }
@@ -985,9 +996,15 @@ public struct IOSMainWindow: View {
             // 文字重影（#52 录屏）。
             .searchable(text: $searchQuery, prompt: "搜索歌曲、歌手、专辑或歌单")
             .searchFocused($searchFocused)
-            // 选中搜索 tab 即激活搜索（形变 + 弹键盘），取消
-            // 搜索时系统自动切回上一个 tab；iOS 27 起该行为
-            // 需显式开启，写死它两代系统一致。
+            // 选中搜索 tab 即激活搜索：底栏形变为底部搜索条，
+            // 但不自动弹键盘——激活连带的自动聚焦由下方
+            // searchFocused 的 onChange 辞退（只辞退键盘
+            // 焦点、搜索呈现保持，与 scrollDismissesKeyboard
+            // 同机制），形变动画完整呈现；用户随后点搜索条，
+            // 系统自然聚焦弹键盘。取消搜索时系统自动切回上
+            // 一个 tab；iOS 27 起该行为需显式开启，写死它两
+            // 代系统一致（.automatic 在 iOS 27 上搜索 tab 留
+            // 在栏内、字段在顶部，没有底部形变，不可用）。
             .tabViewSearchActivation(.searchTabSelection)
             // 搜索激活时不隐藏导航栏内容：顶部 inset 全程
             // 恒定，返回按钮与内容标题不再在过渡中重叠。
@@ -1005,6 +1022,17 @@ public struct IOSMainWindow: View {
             // 播放器的恢复衔接不打架。
             .onChange(of: searchPath.count) { count in
                 if count > 0 { searchFocused = false }
+            }
+            // 切到搜索 tab 时辞退系统激活带来的自动聚焦：
+            // searchFocused 置 false 只收键盘、搜索呈现与底
+            // 栏形变保持，用户点搜索条后系统自然聚焦。pop
+            // 回搜索根不设焦点（SearchView tabBar 形态
+            // onAppear 不聚焦），不会误弹键盘。
+            .onChange(of: searchFocused) { focused in
+                if focused && suppressNextSearchFocus {
+                    suppressNextSearchFocus = false
+                    searchFocused = false
+                }
             }
     }
 
@@ -1046,8 +1074,9 @@ public struct IOSMainWindow: View {
             }
 
             // 搜索球（系统搜索角色）：点开后底栏液态玻璃形变为
-            // 底部搜索条并自动弹键盘；搜索页内容与原来一致，
-            // 左上角返回走 closeSearch 回到打开搜索前的 tab。
+            // 底部搜索条，不自动弹键盘，点搜索条才聚焦弹键盘；
+            // 搜索页内容与原来一致，左上角返回走 closeSearch
+            // 回到打开搜索前的 tab。
             Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
                 tabStack(.search) {
                     SearchView(query: "", onClose: closeSearch, fieldMode: .tabBar,
@@ -1071,12 +1100,17 @@ public struct IOSMainWindow: View {
     private func openSearch() {
         // 先清查询与搜索栈（此时搜索页不可见，无闪烁），再切
         // tab：TabView 层 searchable 随选中自动形变激活，
-        // 不手写动画、不手写聚焦时序。
+        // 不手写动画。激活连带的自动聚焦由抑制旗辞退，
+        // 形变呈现但不弹键盘，用户点搜索条再聚焦。
         searchQuery = ""
         SearchDockStore.shared.query = ""
         popToRoot(.search)
         if selectedTab != .search { lastPrimaryTab = selectedTab }
         padShelfActive = false
+        // 只在真正切 tab 时立抑制旗：已在搜索 tab 时没有
+        // 新的激活聚焦可辞退，立旗会残留并误吞用户随后
+        // 点搜索条的主动聚焦。
+        suppressNextSearchFocus = selectedTab != .search
         selectedTab = .search
     }
 
@@ -1084,7 +1118,9 @@ public struct IOSMainWindow: View {
         // 先解除搜索呈现（系统反向形变 + 键盘下落），再切回
         // 打开搜索前的主 tab；不包自定义动画，让 TabView 走
         // 自己的形变曲线。清栈延后到切 tab 动画结束，避免
-        // 搜索页还可见时内容闪空。
+        // 搜索页还可见时内容闪空。抑制旗一并清掉，避免残留
+        // 到下一次用户主动聚焦。
+        suppressNextSearchFocus = false
         searchFocused = false
         selectedTab = lastPrimaryTab
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
@@ -1099,6 +1135,7 @@ public struct IOSMainWindow: View {
     /// 这里只做幂等收尾。
     private func handleSearchPresentationEnded() {
         guard searchPath.isEmpty else { return }
+        suppressNextSearchFocus = false
         if selectedTab == .search {
             selectedTab = lastPrimaryTab
         }
@@ -1488,8 +1525,44 @@ struct IOSMiniPlayerBar: View {
 
     /// 行内窄形态（accessory 收进底栏行）：收起下一首、控件
     /// 取窄宽，与旧 inlineAccessory 呈现同一套压缩规则。
+    /// 封面/字号/间距等指标一律由它驱动：accessory 行内态
+    /// presentation 是 .bottomAccessory，只看 presentation
+    /// 会漏掉行内压缩（#55 真机反馈：44 高胶囊里仍用展开
+    /// 态指标，挤且不居中）。
     private var isInlinePlacement: Bool {
         presentation.isInline || accessoryPlacement == .inline
+    }
+
+    /// 是否 accessory 呈现（高度由 accessoryHeight 钉死）：
+    /// 只有这条路径改垂直居中与内边距，collapsed/
+    /// legacyOverlay 保持原布局不动。
+    private var isAccessoryPresentation: Bool {
+        presentation == .bottomAccessory || presentation == .inlineAccessory
+    }
+
+    /// 摘要区与播放控件的高度：accessory 呈现下与胶囊同高
+    /// （44/52），内容在胶囊里垂直居中；其余呈现保持 44。
+    private var summaryHeight: CGFloat {
+        isAccessoryPresentation ? accessoryHeight : 44
+    }
+
+    /// 内容内边距：accessory 呈现下垂直 padding 为 0（高度
+    /// 已由 frame 钉死，再留 padding 会让固定高按钮溢出
+    /// 错位）；水平方向展开态 leading 12、行内态 leading
+    /// 10（窄胶囊里不贴边），trailing 均为 6。其余呈现
+    /// 保持原 lerp 数值（morph 恒 0，即 12/6/4）。
+    private var contentLeadingPadding: CGFloat {
+        if isAccessoryPresentation { return isInlinePlacement ? 10 : 12 }
+        return lerp(12, 9)
+    }
+
+    private var contentTrailingPadding: CGFloat {
+        if isAccessoryPresentation { return 6 }
+        return lerp(6, 3)
+    }
+
+    private var contentVerticalPadding: CGFloat {
+        isAccessoryPresentation ? 0 : 4
     }
     /// 旧自定义 dock 的下沉形变进度已随系统底栏迁移移除；
     /// morph 恒为 0（浮动态布局），lerp 退化为取浮动态数值，
@@ -1626,8 +1699,10 @@ struct IOSMiniPlayerBar: View {
     }
 
     /// 胶囊水平内边距合计：实测宽度加上它才是整颗胶囊的宽。
+    /// 与 content 实际用的 padding 同源，行内/展开切换时
+    /// capsuleWidth 测量保持准确。
     private var horizontalPadding: CGFloat {
-        lerp(12, 9) + lerp(6, 3)
+        contentLeadingPadding + contentTrailingPadding
     }
 
     private var content: some View {
@@ -1644,7 +1719,7 @@ struct IOSMiniPlayerBar: View {
                         // 而不是逐帧改字号，避免形变期重排。
                         .scaleEffect(lerp(1, 0.9))
                         .foregroundStyle(.primary)
-                        .frame(width: controlWidth, height: 44)
+                        .frame(width: controlWidth, height: summaryHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
@@ -1658,13 +1733,13 @@ struct IOSMiniPlayerBar: View {
                         Image(systemName: "forward.fill")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 38, height: 44)
+                            .frame(width: 38, height: summaryHeight)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.pressable)
                     .accessibilityLabel("下一首")
                     .accessibilityHidden(morph > 0.5)
-                    .frame(width: 40 * (1 - morph), height: 44, alignment: .trailing)
+                    .frame(width: 40 * (1 - morph), height: summaryHeight, alignment: .trailing)
                     .clipped()
                     .opacity(1 - morph)
                     .allowsHitTesting(morph < 0.5)
@@ -1674,9 +1749,9 @@ struct IOSMiniPlayerBar: View {
             .onAppear { capsuleWidth = geo.size.width + horizontalPadding }
             .onChange(of: geo.size.width) { capsuleWidth = $0 + horizontalPadding }
         }
-        .padding(.leading, lerp(12, 9))
-        .padding(.trailing, lerp(6, 3))
-        .padding(.vertical, 4)
+        .padding(.leading, contentLeadingPadding)
+        .padding(.trailing, contentTrailingPadding)
+        .padding(.vertical, contentVerticalPadding)
         .frame(maxWidth: .infinity)
         // 切歌滑出/滑入期间控件不响应点按，落定后恢复；
         // 外层拖动手势不受影响（仍可识别但被提交状态挡住）。
@@ -1689,7 +1764,11 @@ struct IOSMiniPlayerBar: View {
     /// 分页预览邻条。
     private var summaryButton: some View {
         Button(action: showNowPlaying) {
-            HStack(alignment: .top, spacing: lerp(8, 6)) {
+            // accessory 呈现下封面与文字块在胶囊里垂直居中
+            // （.center + 下方 VStack 的 .leading）；其余呈现
+            // 保持原顶对齐，视觉不变。
+            HStack(alignment: isAccessoryPresentation ? .center : .top,
+                   spacing: lerp(8, 6)) {
                 CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
                     .frame(width: artworkSize, height: artworkSize)
                     .clipShape(coverShape)
@@ -1709,14 +1788,15 @@ struct IOSMiniPlayerBar: View {
                         uiFont: artistUIFont
                     )
                 }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity,
+                       alignment: isAccessoryPresentation ? .leading : .topLeading)
             }
             .contentShape(Rectangle())
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.plain)
         .frame(maxWidth: .infinity)
-        .frame(height: 44)
+        .frame(height: summaryHeight)
         .accessibilityLabel(nowPlayingAccessibilityLabel)
         .accessibilityHint("打开正在播放")
         .accessibilityAction(named: Text("上一首")) { slideToTrack(goNext: false) }
@@ -1724,7 +1804,8 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var controlWidth: CGFloat {
-        if isInlinePlacement || presentation.isCompact { return 40 }
+        if presentation.isCompact { return 40 }
+        if isInlinePlacement { return 36 }
         return lerp(38, 30)
     }
 
@@ -1742,14 +1823,14 @@ struct IOSMiniPlayerBar: View {
     /// Collapsed, inline and docked covers stay circular; the floating bar keeps the rounded square.
     /// dock 形变时圆角随进度连续长大到正圆，不瞬间换形状。
     private var coverShape: AnyShape {
-        return presentation.isCompact || presentation.isInline
+        return presentation.isCompact || isInlinePlacement
             ? AnyShape(Circle())
             : AnyShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
     }
 
     private var artworkSize: CGFloat {
-        if presentation.isInline { return 28 }
         if presentation.isCompact { return 26 }
+        if isInlinePlacement { return 28 }
         return lerp(36, 30)
     }
 
@@ -1757,14 +1838,14 @@ struct IOSMiniPlayerBar: View {
     // 每帧重排，是收缩动画卡顿的来源之一；下沉后胶囊高 52pt，
     // 浮动态字号放得下，固定字号观感也更稳。
     private var titleUIFont: UIFont {
-        .systemFont(ofSize: presentation.isInline ? 10
-                    : (presentation.isCompact ? 12 : 13.5),
+        .systemFont(ofSize: presentation.isCompact ? 12
+                    : (isInlinePlacement ? 12 : 13.5),
                     weight: .semibold)
     }
 
     private var artistUIFont: UIFont {
-        .systemFont(ofSize: presentation.isInline ? 8
-                    : (presentation.isCompact ? 9 : 10.5))
+        .systemFont(ofSize: presentation.isCompact ? 9
+                    : (isInlinePlacement ? 9.5 : 10.5))
     }
 
     private var titleFont: Font {
@@ -1776,8 +1857,8 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var metadataSpacing: CGFloat {
-        if presentation.isInline { return 6 }
         if presentation.isCompact { return 12 }
+        if isInlinePlacement { return 2 }
         return 3
     }
 
