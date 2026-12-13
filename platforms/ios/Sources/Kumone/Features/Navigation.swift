@@ -381,6 +381,8 @@ struct NeteaseSocialUserView: View {
 
 /// Registers all shared navigation destinations on a stack.
 struct DestinationsModifier: ViewModifier {
+    @Environment(\.echoDockHidden) private var dockHidden
+
     func body(content: Content) -> some View {
         content.navigationDestination(for: Destination.self) { destination in
             Group {
@@ -433,6 +435,10 @@ struct DestinationsModifier: ViewModifier {
                 }
             }
             .playerContentInset()
+            // push 的下级页接力隐藏系统底栏：歌单详情链/设置
+            // 期间整条链都不露底栏，退出链后 echoDockHidden
+            // 复位、底栏自动回来。
+            .toolbar(dockHidden ? .hidden : .automatic, for: .tabBar)
         }
     }
 }
@@ -484,16 +490,13 @@ extension View {
 /// Trailing spacer for scrollable pages so the last row clears the
 /// floating player bar.
 struct PlayerClearanceSpacer: View {
-    @Environment(\.echoDockHidden) private var dockHidden
 
     var body: some View {
         #if os(iOS)
-        // 悬浮底栏 64 + 下边距 6，再加底栏上方那条迷你播放器 52 + 间距 8，
-        // 最后一行才不会被挡。收起态高度一样，滚动时内容不会跳。
-        // 底栏整组隐藏（设置页 / 歌单详情链）时回收到 8pt 小间距，
-        // 页面底部不留一整块空白；动画与 dock 同一条弹簧。
-        Color.clear.frame(height: dockHidden ? 8 : 136)
-            .animation(.spring(response: 0.38, dampingFraction: 0.9), value: dockHidden)
+        // 系统底栏 + accessory 的高度由 TabView 的 safe area
+        // 自动给滚动内容留出，最后一行能滚到可见区；这里只留
+        // 8pt 收尾间距，不再按旧悬浮 dock 的 136pt 预留。
+        Color.clear.frame(height: 8)
         #else
         Color.clear.frame(height: Theme.Layout.playerChromeClearance + 8)
         #endif

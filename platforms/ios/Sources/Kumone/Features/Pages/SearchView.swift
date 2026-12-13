@@ -359,6 +359,17 @@ extension EnvironmentValues {
     }
 }
 
+/// 搜索查询的共享状态：主窗口程序化打开搜索时清空它，
+/// SearchView 与它双向同步（系统搜索条的输入最终落到
+/// SearchView.searchText，这里是跨视图的同一份查询）。
+final class SearchDockStore: ObservableObject {
+    static let shared = SearchDockStore()
+
+    @Published var query: String = ""
+
+    private init() {}
+}
+
 struct SearchView: View {
     @StateObject private var model: SearchViewModel
     @StateObject private var history = SearchHistoryStore.shared
@@ -409,17 +420,18 @@ struct SearchView: View {
             .padding(.top, 8)
         }
         #if os(iOS)
-        // 全屏盖层用系统自带搜索框（下拉才出现）；内嵌在底栏里时输入框在底栏上，
-        // 这里就不再叠一个，免得屏幕上下各一个输入框。被 push 进已有栈时
-        // （usesSystemSearchField == false）同样不用系统搜索框，改用顶部
+        // 系统搜索框只在栈根形态用（搜索 tab 根 / 全屏盖层根）：
+        // 搜索 tab 里它形变进底栏。被 push 进已有栈时
+        // （usesSystemSearchField == false）不用系统搜索框，改用顶部
         // 自绘搜索条，避免与栈内其他 searchable 冲突崩溃。
+        // onClose 只决定左上角返回走哪条路，与搜索框形态无关。
         .modifier(SearchDockFieldModifier(
-            isEnabled: onClose == nil && usesSystemSearchField,
+            isEnabled: usesSystemSearchField,
             text: $searchText,
             focused: $searchFieldFocused
         ))
         .safeAreaInset(edge: .top) {
-            if onClose == nil && !usesSystemSearchField {
+            if !usesSystemSearchField {
                 searchBar
                     .padding(.bottom, 8)
                     .background(.ultraThinMaterial)
@@ -938,9 +950,12 @@ private struct SearchDockFieldModifier: ViewModifier {
     func body(content: Content) -> some View {
         if isEnabled {
             content
+                // placement 用系统默认：在搜索角色 tab 里搜索条
+                // 形变进底栏（贴键盘上方），在全屏盖层里落回
+                // 导航栏抽屉。写死 navigationBarDrawer 会把搜索
+                // tab 的搜索条钉在顶部、形变不出来。
                 .searchable(
                     text: $text,
-                    placement: .navigationBarDrawer(displayMode: .automatic),
                     prompt: "搜索歌曲、歌手、专辑或歌单"
                 )
                 .searchFocused(focused)

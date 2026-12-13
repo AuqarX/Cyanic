@@ -56,10 +56,7 @@ struct MyProfileView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
-                        .modifier(BeansScrollCollapseTracker())
                     }
-                    .coordinateSpace(name: BeansScrollCollapse.coordinateSpace)
-                    .modifier(BeansScrollCollapseScrollModifier())
                     .scrollIndicators(.hidden)
                 }
             } else {
@@ -74,10 +71,7 @@ struct MyProfileView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 10)
-                    .modifier(BeansScrollCollapseTracker())
                 }
-                .coordinateSpace(name: BeansScrollCollapse.coordinateSpace)
-                .modifier(BeansScrollCollapseScrollModifier())
                 .scrollIndicators(.hidden)
             }
         }

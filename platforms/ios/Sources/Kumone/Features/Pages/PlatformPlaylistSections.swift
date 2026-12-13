@@ -327,7 +327,6 @@ private struct ProfilePlaylistAllView: View {
 
     var body: some View {
         ScrollView {
-            Color.clear.frame(height: 0).bottomDockScrollProbe()
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 150), spacing: 16, alignment: .top)],
                 spacing: 20

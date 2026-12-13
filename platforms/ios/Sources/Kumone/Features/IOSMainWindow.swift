@@ -15,7 +15,6 @@ public struct IOSMainWindow: View {
     @StateObject private var toasts = ToastCenter.shared
     @StateObject private var startup = IOSStartupCoordinator.shared
     @ObservedObject private var deviceReporter = DeviceReporter.shared
-    @StateObject private var bottomCollapse = BottomBarCollapseStore.shared
     @StateObject private var dockVisibility = BottomDockVisibilityStore.shared
     @StateObject private var workoutChrome = WorkoutChrome.shared
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
@@ -39,8 +38,6 @@ public struct IOSMainWindow: View {
     }
 
     @State private var selectedTab: IOSTab = .home
-    /// 用过一次的 tab 就留在层级里（切回来不重建），没点开过的绝不预构建。
-    @State private var visitedTabs: Set<IOSTab> = [.home]
     /// iPad 双栏：右侧默认常驻唱片架，点左侧功能项才换成对应页面。
     @State private var padShelfActive = true
     /// 左侧功能栏折叠后完全隐藏，播放页占满整窗（可随时展开）。
@@ -126,7 +123,6 @@ public struct IOSMainWindow: View {
             }
             .onChange(of: selectedTab) { newTab in
                 Haptics.tap()
-                visitedTabs.insert(newTab)
                 CrashCatcher.mark("选中 tab \(String(describing: selectedTab))")
             }
             .task(id: padPlaylistKey) {
@@ -929,24 +925,33 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var tabInterface: some View {
-        // 底栏固定走下面这套自定义 dock：搜索球要能长成搜索框、迷你播放器要能
-        // 沉到 tab 那一行里，系统 TabView 的底栏做不了这种收放，所以各版本统一。
-        customTabInterface
+        // 底栏走 iOS 26 系统原生 TabView（用户 2026-12-13 选定
+        // 「原生·搜索球形变」）：搜索是独立搜索球，点开后底栏
+        // 液态玻璃形变为底部搜索条；迷你播放器挂 tabBarAccessory；
+        // 下滚收缩由 tabBarMinimizeBehavior 接管。部署目标
+        // iOS 26.0，这套 API 恒可用，不再保留自定义 dock。
+        iOS26TabInterface
         .background { openSearchRequest }
-        .onChange(of: selectedTab) { newValue in
-            if newValue == .search {
-                // 全站搜索：留在同级搜索页上（pagesLayer 里的 page(.search)，
-                // 带保活），底栏进搜索态（搜索框形态）。发现页不再
-                // 有自己的半屏搜索，所有 tab 统一走全站搜索。
-                showSearch = true
-            } else {
-                lastPrimaryTab = newValue
-                if showSearch { showSearch = false }
-            }
-        }
     }
 
-    /// Keep the mini player's surface independent of the system tab bar.
+    /// TabView 选中绑定：重复点已选中的 tab 时回根（系统底栏
+    /// 不保证替我们 pop）；切到非搜索 tab 时记下它，供搜索页
+    /// 返回按钮与系统取消搜索后回到打开搜索前的页面。
+    private var tabSelection: Binding<IOSTab> {
+        Binding(
+            get: { selectedTab },
+            set: { newValue in
+                if newValue == selectedTab {
+                    popToRoot(newValue)
+                } else {
+                    if newValue != .search { lastPrimaryTab = newValue }
+                    selectedTab = newValue
+                }
+            }
+        )
+    }
+
+    /// 系统底栏 + 滚动收缩（设置里的「滚动时收起底栏」开关控制）。
     @available(iOS 26.0, *)
     private var iOS26TabInterface: some View {
         iOS26TabView
@@ -961,12 +966,17 @@ public struct IOSMainWindow: View {
     ) -> some View {
         tabStack(tab, content)
             .modifier(MiniPlayerAccessoryModifier(
-                // 与自定义 dock 同一门控：设置/歌单详情链隐藏
-                // 期间系统 accessory 迷你条也不出现。
-                isActive: player.hasCurrentTrack && selectedTab == tab
-                    && !dockVisibility.dockHidden(for: tab),
-                isExploreTab: tab == .explore,
-                hidesPlayer: workoutChrome.active,
+                // 每个 tab 各挂一份 accessory，系统只显示当前
+                // tab 的，切换不闪。门控：无当前歌曲、锻炼模式、
+                // 设置/歌单详情链隐藏期间不出现；搜索呈现期间
+                // （搜索 tab 且停在搜索根页：搜索条展开、键盘
+                // 弹起或收起都算）也不出现，底部只留系统搜索条
+                // 贴在键盘上方；从搜索 push 进详情页后恢复
+                // （歌单详情链仍按自己的规则隐藏）。
+                isActive: player.hasCurrentTrack
+                    && !workoutChrome.active
+                    && !dockVisibility.dockHidden(for: tab)
+                    && !(tab == .search && searchPath.isEmpty),
                 transitionNamespace: nowPlayingTransition,
                 colorScheme: resolvedColorScheme
             ))
@@ -974,7 +984,7 @@ public struct IOSMainWindow: View {
 
     @available(iOS 26.0, *)
     private var iOS26TabView: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: tabSelection) {
             Tab(bilibiliChrome ? "视频" : "推荐", systemImage: bilibiliChrome ? "play.rectangle" : "house", value: .home) {
                 iOS26PlayerTab(.home) {
                     if bilibiliChrome {
@@ -1009,92 +1019,14 @@ public struct IOSMainWindow: View {
                 iOS26PlayerTab(.profile) { MyProfileView() }
             }
 
-            // 搜索小球：全站搜索（发现页与其它 tab 一致）。
+            // 搜索球（系统搜索角色）：点开后底栏液态玻璃形变为
+            // 底部搜索条并自动弹键盘；搜索页内容与原来一致，
+            // 左上角返回走 closeSearch 回到打开搜索前的 tab。
             Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
-                Color.clear
+                iOS26PlayerTab(.search) {
+                    SearchView(query: "", onClose: closeSearch)
+                }
             }
-        }
-        .toolbarBackground(.hidden, for: .tabBar)
-        .background(Color.clear)
-    }
-
-    private var customTabInterface: some View {
-        ZStack(alignment: .bottom) {
-            // 页面按需构建、构建过的保活：切 tab 回来滚动位置还在，
-            // 又不会在启动时把五个页面树一起拉起来。
-            pagesLayer
-
-            // 搜索页是同级页面（page(.search)），不再叠在页面上面：
-            // 叠加的 NavigationStack 在真机上没正常呈现，点搜索球后
-            // 底栏进了搜索态、搜索页却出不来。底栏始终在最上。
-            bottomDock
-                .zIndex(2)
-        }
-        .animation(.easeInOut(duration: 0.24), value: showSearch)
-        .animation(AppAnimation.standard, value: player.hasCurrentTrack)
-    }
-
-    /// 每个用过一次的页面留一份，切回来不重建。
-    @ViewBuilder
-    private var pagesLayer: some View {
-        ZStack {
-            if visitedTabs.contains(.home) {
-                page(.home) { homePage }
-            }
-            if visitedTabs.contains(.explore) {
-                page(.explore) { explorePage }
-            }
-            if visitedTabs.contains(.playlists) {
-                page(.playlists) { playlistsPage }
-            }
-            if visitedTabs.contains(.profile) {
-                page(.profile) { profilePage }
-            }
-            if visitedTabs.contains(.settings) {
-                page(.settings) { settingsPage }
-            }
-            if visitedTabs.contains(.search) {
-                // 搜索页是同级页面：左上角返回走 onClose 回到之前的 tab；
-                // onClose 非空时搜索页不再叠系统搜索框，输入框只在底栏上。
-                page(.search) { tabStack(.search) { SearchView(query: "", onClose: closeSearch) } }
-            }
-        }
-    }
-
-    /// 底栏 + 迷你播放器：搜索球展开、迷你播放器下沉都在这一套里。
-    /// 进设置页（从「我的」push 进去，含设置的子页面）或进歌单
-    /// 详情链（歌单详情页及其下级页面）整组底栏滑出隐藏，退出
-    /// 恢复；隐藏按 tab 判断，其他 tab 照常显示。保持挂载只做
-    /// 位移 + 透明度过渡，不重建 dock，回来不闪烁、状态不丢。
-    /// EchoBottomDock 内部的迷你播放器与底栏同属这一棵视图，
-    /// 随整组 offset/opacity 一起隐藏。
-    @ViewBuilder
-    private var bottomDock: some View {
-        if workoutChrome.active {
-            EmptyView()
-        } else {
-            let dockHidden = dockVisibility.dockHidden(for: selectedTab)
-            EchoBottomDock(
-                items: barItems,
-                selection: $selectedTab,
-                representativeTab: (showSearch || selectedTab == .search)
-                    ? lastPrimaryTab : selectedTab,
-                searching: $showSearch,
-                transitionNamespace: nowPlayingTransition,
-                onReselect: { tab in popToRoot(tab) },
-                onSearchTap: { openSearch() },
-                onCloseSearch: { closeSearch() }
-            )
-            .offset(y: dockHidden ? 150 : 0)
-            .opacity(dockHidden ? 0 : 1)
-            .allowsHitTesting(!dockHidden)
-            .accessibilityHidden(dockHidden)
-            .animation(.spring(response: 0.38, dampingFraction: 0.9), value: dockHidden)
-            // dock 隐藏时全屏返回手势不再排除底部区域（设置页
-            // 里没有迷你播放器要保护，返回手势全屏有效）。
-            .onAppear { BottomDockFrameStore.shared.isVisible = !dockHidden }
-            .onChange(of: dockHidden) { BottomDockFrameStore.shared.isVisible = !$0 }
-            .onDisappear { BottomDockFrameStore.shared.isVisible = false }
         }
     }
 
@@ -1109,101 +1041,20 @@ public struct IOSMainWindow: View {
 
     private func openSearch() {
         SearchDockStore.shared.query = ""
-        lastPrimaryTab = selectedTab
-        // 切到同级搜索页（pagesLayer 里的 page(.search)，带保活）；
-        // onChange(of: selectedTab) 会把底栏切进搜索态。
+        if selectedTab != .search { lastPrimaryTab = selectedTab }
+        padShelfActive = false
+        // 选中搜索 tab：系统搜索球随之形变为底部搜索条。
         selectedTab = .search
     }
 
     private func closeSearch() {
-        // 回到打开搜索前的主 tab；onChange 会把底栏退出搜索态。
+        // 回到打开搜索前的主 tab，并把搜索栈清回根，下次打开
+        // 搜索是干净的搜索页。
         let target = lastPrimaryTab
         withAnimation(.easeInOut(duration: 0.24)) {
-            showSearch = false
             selectedTab = target
         }
         popToRoot(.search)
-    }
-
-    /// 折叠后的当前页小球（点击展开底栏）
-    private var collapsedTabBall: some View {
-        Button {
-            Haptics.tap()
-            bottomCollapse.expandByUser()
-        } label: {
-            Image(systemName: currentTabIcon)
-                .font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(Theme.accent)
-                .frame(width: 52, height: 52)
-                .compatGlass(interactive: true, in: Circle())
-                .clipShape(Circle())
-                .compositingGroup()
-                .overlay { Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
-                .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(currentTabTitle)
-    }
-
-    /// 独立悬浮搜索小球（与胶囊底栏分离）
-    private func searchBall(size: CGFloat, routeExploreWhenCollapsed: Bool = false) -> some View {
-        Button {
-            Haptics.tap()
-            showSearch = true
-        } label: {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: size > 52 ? 20 : 18, weight: .semibold))
-                .foregroundStyle(Theme.accent)
-                .frame(width: size, height: size)
-                .compatGlass(interactive: true, in: Circle())
-                .contentShape(Circle())
-                .overlay { Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5) }
-                .shadow(color: .black.opacity(0.10), radius: 8, y: 3)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("搜索")
-    }
-
-    /// On Explore the collapsed search ball grows into a wide query affordance.
-    private var exploreExpandedSearchBar: some View {
-        Button {
-            Haptics.tap()
-            openSearch()
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 17, weight: .semibold))
-                Text("搜索歌曲、歌单或歌手")
-                    .font(.system(size: 14, weight: .medium))
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 18)
-            .frame(maxWidth: .infinity)
-            .frame(height: 52)
-            .compatGlass(interactive: true, in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("搜索音乐")
-    }
-
-    private var currentTabIcon: String {
-        barItems.first { $0.tab == selectedTab }?.icon ?? "house"
-    }
-
-    private var currentTabTitle: String {
-        barItems.first { $0.tab == selectedTab }?.title ?? "推荐"
-    }
-
-    private var isBarCollapsed: Bool {
-        tabBarMinimizes && bottomCollapse.isCollapsed
-    }
-
-    private var isExploreSearchDock: Bool {
-        isBarCollapsed && selectedTab == .explore && !bilibiliChrome
     }
 
     @ViewBuilder
@@ -1326,22 +1177,19 @@ public struct IOSMainWindow: View {
         // 导航栏背景走系统默认：顶部透明、滚动时系统毛玻璃，
         // 大标题折叠后的小标题由系统放在导航栏行，天然避开灵动岛。
         .modifier(SoftScrollEdgeModifier())
+        // 设置页 / 歌单详情链期间整组隐藏系统底栏（accessory
+        // 迷你播放器随底栏一起隐藏，且 accessory 内容另有
+        // isActive 门控兜底）；push 的下级页由 appDestinations
+        // 里的同名修饰符接力，保证整条链都不露底栏。
+        .toolbar(dockVisibility.dockHidden(for: tab) || workoutChrome.active
+                 ? .hidden : .automatic,
+                 for: .tabBar)
         .background(Color.clear)
         // 把该 tab 的底栏隐藏状态注入栈内页面（含 push 的详情页）：
-        // PlayerClearanceSpacer 据此回收尾部留白。主窗口观察
-        // dockVisibility，状态变化时这里重算、环境随之更新。
-        .environment(\.echoDockHidden, dockVisibility.dockHidden(for: tab))
-    }
-
-    @ViewBuilder
-    private func page<Content: View>(
-        _ tab: IOSTab,
-        @ViewBuilder _ content: () -> Content
-    ) -> some View {
-        content()
-            .opacity(selectedTab == tab ? 1 : 0)
-            .allowsHitTesting(selectedTab == tab)
-            .zIndex(selectedTab == tab ? 1 : 0)
+        // appDestinations 据此给下级页接力隐藏系统底栏。主窗口
+        // 观察 dockVisibility，状态变化时这里重算、环境随之更新。
+        .environment(\.echoDockHidden,
+                     dockVisibility.dockHidden(for: tab) || workoutChrome.active)
     }
 
     private func binding(for tab: IOSTab) -> Binding<NavigationPath> {
@@ -1373,8 +1221,17 @@ private enum PadSidebarPalette {
     static let separator = Color(uiColor: .separator)
 }
 
+/// iPad 侧栏功能项（手机底栏已换系统 TabView，tab 定义在
+/// iOS26TabView 里；这里只服务 iPad 左侧功能栏）。
+struct BarItem: Identifiable {
+    let tab: IOSTab
+    let title: String
+    let icon: String
+    var id: IOSTab { tab }
+}
+
 extension IOSMainWindow {
-    static let tabItems: [GlassTabBar.Item] = [
+    static let tabItems: [BarItem] = [
         .init(tab: .home, title: "推荐", icon: "house"),
         .init(tab: .explore, title: "发现", icon: "safari"),
         .init(tab: .playlists, title: "歌单", icon: "music.note.list"),
@@ -1383,7 +1240,7 @@ extension IOSMainWindow {
 
     private var bilibiliChrome: Bool { bilibiliActive && settings.bilibiliMode != .disabled }
 
-    private var barItems: [GlassTabBar.Item] {
+    private var barItems: [BarItem] {
         guard bilibiliChrome else { return Self.tabItems }
         return [
             .init(tab: .home, title: "视频", icon: "play.rectangle"),
@@ -1396,127 +1253,6 @@ extension IOSMainWindow {
 
 private enum NowPlayingTransitionID {
     static let surface = "now-playing-surface"
-}
-
-// MARK: - 底栏折叠追踪
-
-enum BeansScrollCollapse {
-    static let coordinateSpace = "beans.bottomBarScroll"
-    /// 内容确实滑下去一截的判定线（精选搜索走哪套界面看这个）。
-    static let triggerOffset: CGFloat = 14
-    /// 往下滚过这条线就触发收缩（弹簧形变，不再跟手 scrub：
-    /// scrub 时每帧改 @Published 进度，整棵 dock 树跟着滚动一起
-    /// 重渲染，多层玻璃同帧改尺寸，真机上明显卡顿；阈值触发的
-    /// 弹簧和搜索展开同一条动画路径，那个手感是丝滑的）。
-    static let collapseThreshold: CGFloat = 56
-    /// 回到顶部判定：偏移落到这条线以内才展开，往回滚不展开。
-    static let topEpsilon: CGFloat = 1
-}
-
-/// 底栏收缩状态。`collapseProgress`（0 展开、1 收起）只由弹簧
-/// 动画驱动：往下滚过阈值收起，往回滚保持收起，滚回顶部才展开
-/// （和 Apple Music 一致）。滚动过程中不写任何 @Published，
-/// dock 不参与滚动帧渲染，收缩动画走和搜索展开相同的弹簧路径。
-/// `isCollapsed` 是落定状态，给搜索路由等布尔判断用。
-final class BottomBarCollapseStore: ObservableObject {
-    static let shared = BottomBarCollapseStore()
-
-    @Published private(set) var isCollapsed = false
-    /// 连续收缩进度 0...1，底栏所有 frame 由它插值；只在弹簧
-    /// 动画里变化，滚动本身不直接写它。
-    @Published private(set) var collapseProgress: CGFloat = 0
-    /// 内容确实滑过一截。手动展开底栏时它仍为真，用来判断精选搜索小球该走哪套界面。
-    @Published private(set) var hasScrolledDown = false
-    /// 用户点小球手动展开后先保持展开；同一页面再往下滚过一段
-    /// 行程（从展开时的偏移再往下 collapseThreshold）才重新收起。
-    private var userExpanded = false
-    private var expandAnchorOffset: CGFloat = 0
-    /// 上一次上报偏移的滚动源和它的偏移：换页面/进详情时按新源
-    /// 的绝对偏移同步状态，避免把两个页面的偏移差误判成滚动。
-    private var lastSource: UUID?
-    private var lastOffset: CGFloat?
-    /// 迷你播放器拖移期间的三态锁定：滚动上报只记位置、
-    /// 不触发收缩/展开形变，避免胶囊跟手时底栏同时形变打架；
-    /// 用户显式展开/收起（点圆按钮、下滑胶囊）不受锁定影响。
-    private(set) var isMorphLocked = false
-
-    func setMorphLocked(_ locked: Bool) {
-        if isMorphLocked != locked { isMorphLocked = locked }
-    }
-
-    func update(offset: CGFloat, source: UUID? = nil) {
-        guard offset.isFinite else { return }
-        let down = offset > BeansScrollCollapse.triggerOffset
-        if hasScrolledDown != down { hasScrolledDown = down }
-
-        if isMorphLocked {
-            // 拖移期间只同步滚动位置，解锁后按最新位置判定，
-            // 不补触发一次形变。
-            if let source { lastSource = source }
-            lastOffset = offset
-            return
-        }
-
-        let sourceChanged = source != nil && source != lastSource
-        if sourceChanged || lastOffset == nil {
-            // 换了滚动源（切 tab、进/出详情页）：按新源的绝对位置
-            // 同步落定状态，弹簧过渡。已滑下去的页面保持收起，
-            // 在顶部的页面展开。
-            lastSource = source
-            lastOffset = offset
-            expandAnchorOffset = offset
-            if offset <= BeansScrollCollapse.topEpsilon {
-                userExpanded = false
-                animateProgress(to: 0)
-            } else if down && !userExpanded {
-                animateProgress(to: 1)
-            }
-            return
-        }
-        lastOffset = offset
-
-        // 回到顶部（含下拉过冲）才展开；往回滚的中间过程不展开。
-        if offset <= BeansScrollCollapse.topEpsilon {
-            userExpanded = false
-            animateProgress(to: 0)
-            return
-        }
-        guard !isCollapsed else { return }
-        if userExpanded {
-            // 手动展开后同一页面再往下滚过一段行程，重新收起。
-            if offset > expandAnchorOffset + BeansScrollCollapse.collapseThreshold {
-                userExpanded = false
-                animateProgress(to: 1)
-            }
-        } else if offset > BeansScrollCollapse.collapseThreshold {
-            animateProgress(to: 1)
-        }
-    }
-
-    func expandByUser() {
-        // 显式用户操作优先于拖移锁定。
-        isMorphLocked = false
-        userExpanded = true
-        expandAnchorOffset = lastOffset ?? 0
-        animateProgress(to: 0)
-    }
-
-    /// 下滑迷你播放器：直接收起底栏。之后滚回顶部或点圆按钮展开。
-    func collapseByUser() {
-        // 显式用户操作优先于拖移锁定。
-        isMorphLocked = false
-        userExpanded = false
-        animateProgress(to: 1)
-    }
-
-    private func animateProgress(to target: CGFloat) {
-        let collapsed = target >= 0.5
-        guard target != collapseProgress || collapsed != isCollapsed else { return }
-        withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) {
-            collapseProgress = target
-            isCollapsed = collapsed
-        }
-    }
 }
 
 /// 设置页是否在前台：进设置页整组底栏隐藏，退出恢复。设置页是
@@ -1594,86 +1330,6 @@ final class BottomDockVisibilityStore: ObservableObject {
     }
 }
 
-/// 放在各页 ScrollView 内容上，读取滚动偏移并驱动底栏折叠。
-/// iOS 18 起改用 `onScrollGeometryChange`（见 `BeansScrollCollapseScrollModifier`），
-/// 因为 LazyVStack 的 background 几何在滚动中并不可靠，精选页会永远停在展开态。
-struct BeansScrollCollapseTracker: ViewModifier {
-    @State private var sourceID = UUID()
-
-    func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
-            content
-        } else {
-            content.background {
-                GeometryReader { proxy in
-                    let minY = proxy.frame(in: .named(BeansScrollCollapse.coordinateSpace)).minY
-                    Color.clear
-                        .onAppear {
-                            BottomBarCollapseStore.shared.update(offset: -minY, source: sourceID)
-                        }
-                        .onChange(of: minY) { value in
-                            BottomBarCollapseStore.shared.update(offset: -value, source: sourceID)
-                        }
-                }
-            }
-        }
-    }
-}
-
-/// 挂在 ScrollView 本身，用系统滚动几何驱动底栏折叠（iOS 18+）：
-/// 只上报绝对偏移，收起/展开由阈值和是否回到顶部决定。
-struct BeansScrollCollapseScrollModifier: ViewModifier {
-    @State private var sourceID = UUID()
-
-    func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
-            content
-                .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                    geometry.contentOffset.y + geometry.contentInsets.top
-                } action: { _, offset in
-                    BottomBarCollapseStore.shared.update(offset: offset, source: sourceID)
-                }
-        } else {
-            content
-        }
-    }
-}
-
-/// 放在 ScrollView 内容的最顶上（一行就够）：用全局坐标读出内容被推上去多少，
-/// 再交给 `BottomBarCollapseStore` 决定底栏要不要下沉。
-/// 详情页这类滚动容器不用改结构、也不用 coordinateSpace，插一行就能接上。
-struct BottomDockScrollProbe: ViewModifier {
-    @State private var originY: CGFloat?
-    @State private var sourceID = UUID()
-
-    func body(content: Content) -> some View {
-        content.background {
-            GeometryReader { proxy in
-                let y = proxy.frame(in: .global).minY
-                Color.clear
-                    .onAppear {
-                        if originY == nil { originY = y }
-                    }
-                    .onChange(of: y) { newValue in
-                        let base = originY ?? newValue
-                        if originY == nil { originY = newValue }
-                        BottomBarCollapseStore.shared.update(
-                            offset: base - newValue,
-                            source: sourceID
-                        )
-                    }
-            }
-        }
-    }
-}
-
-extension View {
-    /// 详情页一行接入：放在 ScrollView 内容最上面即可随滚动驱动底栏。
-    func bottomDockScrollProbe() -> some View {
-        modifier(BottomDockScrollProbe())
-    }
-}
-
 /// Replaces the hard scroll-edge line with a soft blur that fades out.
 private struct SoftScrollEdgeModifier: ViewModifier {
     func body(content: Content) -> some View {
@@ -1687,77 +1343,29 @@ private struct SoftScrollEdgeModifier: ViewModifier {
 
 // MARK: - Mini player bar for iOS
 
+/// 系统底栏 accessory 迷你播放器：内容沿用 IOSMiniPlayerBar
+/// （封面、歌名、第二行实时歌词、播放/暂停、下一首、整胶囊
+/// 拖移切歌、上滑打开播放页）。底栏下滚收缩时系统把
+/// accessory 收成行内窄形态，内容靠自身布局压缩（标题跑马灯
+/// 截断、窄宽时收起下一首），不裁切不重叠。isActive 为假时
+/// 内容为空，accessory 区域整体塌陷，不留空白条。
 @available(iOS 26.0, *)
 private struct MiniPlayerAccessoryModifier: ViewModifier {
     let isActive: Bool
-    let isExploreTab: Bool
-    let hidesPlayer: Bool
     let transitionNamespace: Namespace.ID
     let colorScheme: ColorScheme
-    @ObservedObject private var bottomCollapse = BottomBarCollapseStore.shared
-    @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
 
     func body(content: Content) -> some View {
         content
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if isActive && !hidesPlayer {
-                    // Explore keeps the full transport visible while its
-                    // search control expands; other tabs use the compact dock.
-                    let collapsed = tabBarMinimizes && bottomCollapse.isCollapsed
-                    if collapsed && isExploreTab {
-                        // 精选页滑下去后：完整播放器 + 展开的搜索横条，
-                        // 与旧系统折叠态的底部 dock 保持同一套观感。
-                        VStack(spacing: 8) {
-                            IOSMiniPlayerBar(presentation: .legacyOverlay)
-                                .nowPlayingTransitionSource(in: transitionNamespace)
-                                .environment(\.colorScheme, colorScheme)
-                            ExploreSearchPill()
-                                .environment(\.colorScheme, colorScheme)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+            .tabBarAccessory {
+                if isActive {
+                    IOSMiniPlayerBar(presentation: .bottomAccessory)
+                        .nowPlayingTransitionSource(in: transitionNamespace)
+                        .environment(\.colorScheme, colorScheme)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    } else {
-                        IOSMiniPlayerBar(presentation: collapsed ? .collapsed : .legacyOverlay)
-                            .nowPlayingTransitionSource(in: transitionNamespace)
-                            .environment(\.colorScheme, colorScheme)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    }
                 }
             }
-            // 迷你条出现/消失（切歌、进出歌单详情链等）与自定义
-            // dock 同一条弹簧，safeAreaInset 高度随之平滑收放。
             .animation(.spring(response: 0.38, dampingFraction: 0.9), value: isActive)
-    }
-}
-
-/// iOS 26 发现页收起后的搜索横条。点击打开全站搜索。
-private struct ExploreSearchPill: View {
-    var body: some View {
-        Button {
-            Haptics.tap()
-            NotificationCenter.default.post(name: .echoOpenSearch, object: nil)
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 17, weight: .semibold))
-                Text("搜索歌曲、歌单或歌手")
-                    .font(.system(size: 14, weight: .medium))
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 18)
-            .frame(maxWidth: .infinity)
-            .frame(height: 48)
-            .compatGlass(interactive: true, in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("搜索音乐")
     }
 }
 
@@ -1784,20 +1392,14 @@ struct IOSMiniPlayerBar: View {
         case inlineAccessory
         case legacyOverlay
         case collapsed
-        /// 下沉态：跟底栏 tab 排在同一行里的窄胶囊（封面 + 歌名 + 暂停）。
-        /// 参考视频里下沉态没有下一首；左右滑照样切歌。
-        case docked
-
         var isInline: Bool { self == .inlineAccessory }
         /// 折叠态：最精简的迷你播放器（封面 + 歌名 + 播放/暂停）
         var isCompact: Bool { self == .collapsed }
-        var isDocked: Bool { self == .docked }
-        var drawsBackground: Bool { self == .legacyOverlay || self == .collapsed || self == .docked }
+        var drawsBackground: Bool { self == .legacyOverlay || self == .collapsed }
         /// 一条写死的高度，保证底栏换形态时这一行的总高不变。
         var fixedHeight: CGFloat? {
             switch self {
             case .legacyOverlay: return 52
-            case .docked: return 52
             case .collapsed: return 44
             case .bottomAccessory, .inlineAccessory: return nil
             }
@@ -1805,19 +1407,12 @@ struct IOSMiniPlayerBar: View {
     }
 
     @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var bottomCollapse = BottomBarCollapseStore.shared
     @AppStorage("moumusic.miniPlayerSwipeTracks") private var swipeTracksEnabled = true
     let presentation: Presentation
-    /// 底栏 dock 形变进度：0 是浮在底栏上方的整宽条，1 是落进
-    /// 底栏行的窄胶囊。非空时内部布局（高度、封面尺寸/圆角、
-    /// 下一首按钮宽度）随进度连续插值，同一个视图实例从头
-    /// 到尾，内容不换一套、不淡出；为空时沿用 presentation 的
-    /// 固定形态（系统 accessory 等旧路径）。
-    var dockMorphProgress: CGFloat? = nil
-
-    private var morph: CGFloat {
-        min(max(dockMorphProgress ?? (presentation.isDocked ? 1 : 0), 0), 1)
-    }
+    /// 旧自定义 dock 的下沉形变进度已随系统底栏迁移移除；
+    /// morph 恒为 0（浮动态布局），lerp 退化为取浮动态数值，
+    /// accessory 收成行内窄形态时靠宽度门控收起下一首。
+    private var morph: CGFloat { 0 }
 
     private func lerp(_ from: CGFloat, _ to: CGFloat) -> CGFloat {
         from + (to - from) * morph
@@ -1827,7 +1422,7 @@ struct IOSMiniPlayerBar: View {
     /// 再装着新歌从另一侧滑入；不够阈值弹簧滑回原位。
     @State private var capsuleOffset: CGFloat = 0
     /// 切歌滑出/滑入进行中：期间忽略新拖动与控件点按，避免
-    /// 排位错乱；底栏三态同时锁定，落定后解锁。
+    /// 排位错乱。
     @State private var isCommittingDrag = false
     /// 胶囊实测宽度（内容区 + 水平内边距），切歌阈值与滑出
     /// 距离按它算；浮动态整宽与下沉态窄胶囊各按自身宽度走。
@@ -1855,7 +1450,6 @@ struct IOSMiniPlayerBar: View {
                     dragAxis = nil
                     ignoreCurrentDrag = false
                     if !isCommittingDrag {
-                        bottomCollapse.setMorphLocked(false)
                         withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
                             capsuleOffset = 0
                         }
@@ -1873,8 +1467,6 @@ struct IOSMiniPlayerBar: View {
                 }
                 if isDragging {
                     ignoreCurrentDrag = true
-                } else {
-                    bottomCollapse.setMorphLocked(false)
                 }
             }
             .onDisappear {
@@ -1883,7 +1475,6 @@ struct IOSMiniPlayerBar: View {
                 dragAxis = nil
                 ignoreCurrentDrag = false
                 capsuleOffset = 0
-                bottomCollapse.setMorphLocked(false)
             }
     }
 
@@ -1891,11 +1482,7 @@ struct IOSMiniPlayerBar: View {
     private var playerBarSurface: some View {
         if presentation.drawsBackground {
             content
-                // dock 形变时浮动态与下沉态同为 52pt 高，
-                // 下沉后和 52pt 圆按钮/搜索球同高同线。
-                .frame(height: dockMorphProgress != nil
-                       ? 52
-                       : presentation.fixedHeight)
+                .frame(height: presentation.fixedHeight)
                 .liquidGlass(in: Capsule())
                 // iOS 26 原生玻璃自带边缘高光，不叠自绘描边；
                 // 旧系统材质留一圈细边分清边界。
@@ -1980,7 +1567,7 @@ struct IOSMiniPlayerBar: View {
                 .buttonStyle(.pressable)
                 .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
-                if !presentation.isInline && !presentation.isCompact {
+                if !presentation.isInline && !presentation.isCompact && geo.size.width >= 220 {
                     // 下一首不整颗消失：宽度随形变连续收窄到 0 并裁剪，
                     // 容器变窄时它被挤出去，而不是中途淡出换布局。
                     // 宽度里含原来它与暂停键之间的 2pt 间距。
@@ -2072,13 +1659,7 @@ struct IOSMiniPlayerBar: View {
     /// Collapsed, inline and docked covers stay circular; the floating bar keeps the rounded square.
     /// dock 形变时圆角随进度连续长大到正圆，不瞬间换形状。
     private var coverShape: AnyShape {
-        if dockMorphProgress != nil {
-            return AnyShape(RoundedRectangle(
-                cornerRadius: lerp(Theme.Radius.small, 15),
-                style: .continuous
-            ))
-        }
-        return presentation.isCompact || presentation.isInline || presentation.isDocked
+        return presentation.isCompact || presentation.isInline
             ? AnyShape(Circle())
             : AnyShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
     }
@@ -2138,9 +1719,6 @@ struct IOSMiniPlayerBar: View {
                 // upward expansion when the finger curves before release.
                 if dragAxis == nil {
                     dragAxis = abs(dx) >= abs(dy) ? .horizontal : .vertical
-                    // 拖动期间锁定底栏三态：滚动不再触发下沉/展开
-                    // 形变，胶囊跟手与底栏形变不打架。
-                    bottomCollapse.setMorphLocked(true)
                 }
                 guard dragAxis == .horizontal, swipeDragEnabled,
                       !isCommittingDrag else { return }
@@ -2153,7 +1731,6 @@ struct IOSMiniPlayerBar: View {
                 defer { dragAxis = nil }
                 if ignoreCurrentDrag {
                     ignoreCurrentDrag = false
-                    bottomCollapse.setMorphLocked(false)
                     return
                 }
                 if axis == .horizontal {
@@ -2162,24 +1739,17 @@ struct IOSMiniPlayerBar: View {
                             translation: dx,
                             predicted: value.predictedEndTranslation.width
                         )
-                    } else if !isCommittingDrag {
-                        bottomCollapse.setMorphLocked(false)
                     }
                     return
                 }
-                // 纵向手势先解锁三态，下滑收起/上滑展开照常触发。
-                bottomCollapse.setMorphLocked(false)
                 if capsuleOffset != 0 {
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
                         capsuleOffset = 0
                     }
                 }
-                // 下滑迷你播放器收起底栏：精选页会同时把搜索小球展开成横条。
-                if dy > 26, !bottomCollapse.isCollapsed {
-                    Haptics.tap()
-                    bottomCollapse.collapseByUser()
-                    return
-                }
+                // 下滑不再收起底栏：系统底栏的收缩由滚动驱动
+                // （tabBarMinimizeBehavior），下滑迷你播放器
+                // 无动作；上滑仍打开播放页。
                 guard NowPlayingPresentationMetrics.shouldExpandFromMiniPlayer(
                     translation: dy,
                     predictedTranslation: value.predictedEndTranslation.height
@@ -2209,7 +1779,6 @@ struct IOSMiniPlayerBar: View {
     }
 
     private func springBackToRest() {
-        bottomCollapse.setMorphLocked(false)
         withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
             capsuleOffset = 0
         }
@@ -2218,14 +1787,13 @@ struct IOSMiniPlayerBar: View {
     /// 整颗胶囊滑出 -> 切歌 -> 新胶囊从另一侧滑入落定。
     /// 滑出与滑入同方向（左滑切下一首：旧胶囊向左滑出、
     /// 新胶囊从右侧向左滑入），衔接连续；换内容全程在
-    /// 屏外完成，落定瞬间不闪。全程锁定底栏三态，落定解锁。
+    /// 屏外完成，落定瞬间不闪。
     private func slideToTrack(goNext: Bool) {
         let hasNeighbor = goNext ? canGoNext : canGoPrevious
         guard swipeDragEnabled, !isCommittingDrag, hasNeighbor else { return }
         isCommittingDrag = true
         commitGeneration += 1
         let generation = commitGeneration
-        bottomCollapse.setMorphLocked(true)
         Haptics.tap()
 
         // 滑出距离：胶囊自身宽度再加一段行程，整颗离开
@@ -2255,7 +1823,6 @@ struct IOSMiniPlayerBar: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
                 guard generation == commitGeneration else { return }
                 isCommittingDrag = false
-                bottomCollapse.setMorphLocked(false)
             }
         }
     }

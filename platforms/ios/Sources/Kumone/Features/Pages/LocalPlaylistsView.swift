@@ -82,10 +82,7 @@ struct LocalPlaylistsView: View {
             }
             .padding(.top, 14)
             PlayerClearanceSpacer()
-            .modifier(BeansScrollCollapseTracker())
         }
-        .coordinateSpace(name: BeansScrollCollapse.coordinateSpace)
-        .modifier(BeansScrollCollapseScrollModifier())
         // 系统原生大标题：顶部左上大字，滚动折叠成导航栏里
         // 居中的小标题（灵动岛下方那一行），滚回顶部恢复。
         .navigationTitle("本地歌单")

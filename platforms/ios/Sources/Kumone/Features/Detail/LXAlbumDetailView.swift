@@ -86,7 +86,6 @@ struct LXAlbumDetailView: View {
                 ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight)
 
                 ScrollView {
-                    Color.clear.frame(height: 0).bottomDockScrollProbe()
                     VStack(alignment: .leading, spacing: 22) {
                         content(pageWidth: geometry.size.width,
                                 topInset: geometry.safeAreaInsets.top)

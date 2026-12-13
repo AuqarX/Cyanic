@@ -653,10 +653,7 @@ struct DiscoverView: View {
                 }
                 .padding(.horizontal, horizontalPadding(width: geo.size.width))
                 .padding(.bottom, 28)
-                .modifier(BeansScrollCollapseTracker())
             }
-            .coordinateSpace(name: BeansScrollCollapse.coordinateSpace)
-            .modifier(BeansScrollCollapseScrollModifier())
         }
         .refreshable { await model.refresh() }
         // 系统原生大标题：顶部左上大字，滚动折叠成导航栏里
@@ -1083,7 +1080,6 @@ struct ToplistsView: View {
 
     var body: some View {
         ScrollView {
-            Color.clear.frame(height: 0).bottomDockScrollProbe()
             VStack(spacing: 0) {
                 ToplistGrid(toplists: toplists)
                     .padding(Theme.Layout.contentInset)

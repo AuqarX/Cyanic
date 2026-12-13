@@ -85,7 +85,6 @@ struct ArtistDetailView: View {
                 ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
 
                 ScrollView {
-                    Color.clear.frame(height: 0).bottomDockScrollProbe()
                     VStack(alignment: .leading, spacing: 26) {
                         if let artist {
                             content(artist, pageWidth: geometry.size.width)

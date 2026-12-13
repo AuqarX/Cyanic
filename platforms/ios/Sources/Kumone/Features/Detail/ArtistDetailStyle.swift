@@ -1154,7 +1154,6 @@ struct ArtistAllSongsView: View {
     var body: some View {
         ZStack {
             ScrollView {
-                Color.clear.frame(height: 0).bottomDockScrollProbe()
                 LazyVStack(spacing: 0) {
                     ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
                         let isCurrent = track.playbackKey == player.currentTrack?.playbackKey
@@ -1205,7 +1204,6 @@ struct ArtistAlbumGridView: View {
     var body: some View {
         ZStack {
             ScrollView {
-                Color.clear.frame(height: 0).bottomDockScrollProbe()
                 LazyVGrid(columns: columns, spacing: 22) {
                     ForEach(albums) { album in
                         ArtistAlbumShelfCard(album: album)

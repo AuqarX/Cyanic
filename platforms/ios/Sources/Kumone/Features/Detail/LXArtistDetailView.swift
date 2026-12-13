@@ -139,7 +139,6 @@ struct LXArtistDetailView: View {
                 ArtistFusedBackground(imageURL: resolvedImageURL, isLight: $immersiveIsLight)
 
                 ScrollView {
-                    Color.clear.frame(height: 0).bottomDockScrollProbe()
                     LazyVStack(alignment: .leading, spacing: 26) {
                         hero(pageWidth: geometry.size.width)
 

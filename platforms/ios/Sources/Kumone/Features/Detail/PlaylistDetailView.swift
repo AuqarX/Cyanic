@@ -139,7 +139,6 @@ struct PlaylistDetailView: View {
                 ArtistFusedBackground(imageURL: model.detail?.coverImgUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
 
                 ScrollView {
-                    Color.clear.frame(height: 0).bottomDockScrollProbe()
                     VStack(alignment: .leading, spacing: 22) {
                         if let detail = model.detail {
                             content(detail, pageWidth: geometry.size.width,

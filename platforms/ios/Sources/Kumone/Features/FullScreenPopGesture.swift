@@ -44,27 +44,6 @@ struct FullScreenPopGestureInstaller: UIViewControllerRepresentable {
 
 private final class FullScreenPopPanGestureRecognizer: UIPanGestureRecognizer {}
 
-/// 底栏 + 迷你播放器在窗口坐标系中的实际 frame，由 dock 布局实时
-/// 上报（见 EchoBottomDock），dock 隐藏（设置页/锻炼模式）时
-/// `isVisible` 为 false。全屏返回手势据此排除这块区域：落在
-/// dock 上的触摸归迷你播放器滑切歌和底栏横滑，祖先 pan 不
-/// 接管、不取消它们的手势。
-final class BottomDockFrameStore {
-    static let shared = BottomDockFrameStore()
-
-    var frame: CGRect?
-    var isVisible = false
-
-    private init() {}
-
-    /// 窗口坐标点是否落在 dock 区域内（外扩 8pt 边距，盖住
-    /// dock 底部 padding 和三态之间的高度差）。
-    func contains(_ windowPoint: CGPoint) -> Bool {
-        guard isVisible, let frame else { return false }
-        return frame.insetBy(dx: -8, dy: -8).contains(windowPoint)
-    }
-}
-
 private enum FullScreenPopGesture {
     private static var coordinatorKey: UInt8 = 0
 
@@ -101,13 +80,12 @@ private enum FullScreenPopGesture {
             self.navigationController = navigationController
         }
 
-        /// dock 区域（迷你播放器 + 底栏）的触摸根本不进这个
-        /// 手势：触摸一落下就排除，迷你播放器的滑切歌和底栏
-        /// 横滑在自己的手势里完整走完，不会被祖先 pan 抢走
-        /// 或取消。坐标取窗口系，与 dock 上报的全局 frame 对齐。
+        /// 系统底栏与 accessory 迷你播放器在导航控制器视图
+        /// 之外（TabView 的 chrome 层），触摸根本落不到这个
+        /// pan 上，不需要再按 dock frame 排除。
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldReceive touch: UITouch) -> Bool {
-            !BottomDockFrameStore.shared.contains(touch.location(in: nil))
+            true
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -116,10 +94,6 @@ private enum FullScreenPopGesture {
             // 根页面无处可退；转场进行中不重复接管。
             guard navigationController.viewControllers.count > 1,
                   navigationController.transitionCoordinator == nil else { return false }
-
-            // 双保险：shouldReceive 已排除 dock 触摸，这里再按
-            // 当前位置拦一次（手势候选期间 dock 刚显形等情况）。
-            guard !BottomDockFrameStore.shared.contains(pan.location(in: nil)) else { return false }
 
             // 横向意图明确才接管：向右且横向速度占主导，竖滑留给滚动。
             let velocity = pan.velocity(in: navigationController.view)

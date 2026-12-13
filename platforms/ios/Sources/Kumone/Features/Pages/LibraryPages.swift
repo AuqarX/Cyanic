@@ -11,7 +11,6 @@ struct RecentsView: View {
 
     var body: some View {
         ScrollView {
-            Color.clear.frame(height: 0).bottomDockScrollProbe()
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     Text("按本机最近播放排序")
@@ -85,7 +84,6 @@ struct CloudView: View {
 
     var body: some View {
         ScrollView {
-            Color.clear.frame(height: 0).bottomDockScrollProbe()
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     if let sizeInfo {
