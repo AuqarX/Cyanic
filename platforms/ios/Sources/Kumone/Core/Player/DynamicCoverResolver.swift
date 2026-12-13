@@ -244,14 +244,15 @@ enum DynamicCoverResolver {
         // stable URL (scheme + host + path) so a re-issued signature for
         // the same cover still hits the cache.
         let pathHash = sha256Hex(Data(stableURLString(url).utf8))
-        // v2 keys: materialize now detects and crops baked
-        // letterbox bars before framing, so v1 exports of a barred
-        // source would keep their flat bars; fresh keys re-export
+        // v3 keys: v2 cropped baked bars before framing; v3
+        // additionally feather-blends the blurred-extension
+        // fill boundary, so v2 exports of a barred source would
+        // keep their visible seam line; fresh keys re-export
         // every NetEase cover once under the fixed framing.
         return specs.map { spec in
             VariantSource(
                 spec: spec,
-                cacheKey: "netease-dynamic-v2-\(songID)-\(pathHash)-\(spec.name)-\(lowResolution ? "lo" : "hi")",
+                cacheKey: "netease-dynamic-v3-\(songID)-\(pathHash)-\(spec.name)-\(lowResolution ? "lo" : "hi")",
                 maxBytes: neteaseMaxBytes,
                 remote: .url(url),
                 sourceLabel: "网易云视频",
@@ -323,13 +324,15 @@ enum DynamicCoverResolver {
         }
         logDiag("QQ 真动态封面已定位", detail: "歌曲：\(track.name)\n竖版视频：\(portraitVID != nil ? "有" : "无")，方版视频：\(squareVID != nil ? "有" : "无")（歌曲级 vs \(vids.songVSCount) 条，专辑级\(vids.albumChecked ? "已查" : "未查")）")
         let owner = sanitized(effectiveAlbumMid ?? songMid)
-        // v3 keys: QQ's portrait video is commonly the square cover
+        // v4 keys: QQ's portrait video is commonly the square cover
         // padded with baked solid bars (verified live 2026-12-13:
         // 天外来物 1080×1440 = 1080×1080 content + 180 px bars).
-        // v2 reused that file as-is for the 3:4 variant, so the
-        // lock screen showed a square band between flat fills
-        // instead of an immersive cover. Materialize now crops the
-        // bars and reframes; fresh keys discard the v2 exports.
+        // v3 cropped the bars and reframed with blurred-extension
+        // fill, but pasted the fitted foreground with a hard edge,
+        // so a seam line showed where sharp content met blur
+        // (device-verified 2026-12-13). The composite now
+        // feather-blends that boundary; fresh keys discard the
+        // v3 exports.
         // Each variant also carries the other shape's VID as a
         // fallback so a single unresolvable VID cannot drop the
         // 3:4 variant (which is what makes the lock screen fall
@@ -338,7 +341,7 @@ enum DynamicCoverResolver {
             vid == vids.portraitVID ? "QQ 竖版VID" : "QQ 方版VID"
         }
         func key(for vid: String, spec: VariantSpec) -> String {
-            "qq-dynamic-v3-\(owner)-\(sanitized(vid))-\(spec.name)-\(lowResolution ? "lo" : "hi")"
+            "qq-dynamic-v4-\(owner)-\(sanitized(vid))-\(spec.name)-\(lowResolution ? "lo" : "hi")"
         }
         return specs.compactMap { spec in
             let primary = spec.name == "3x4" ? portraitVID : squareVID
@@ -611,7 +614,7 @@ enum DynamicCoverResolver {
             switch self {
             case .directReuse: return "源视频直用"
             case .cropFill: return "裁切填充"
-            case .extensionFill: return "模糊延展填充（主体完整）"
+            case .extensionFill: return "模糊延展填充（羽化融合）"
             }
         }
     }
@@ -1067,8 +1070,10 @@ enum DynamicCoverResolver {
     /// the bar-cropped content rect is either aspect-fill
     /// center-cropped (`.cropFill` — the ResizeAspectFill
     /// semantics the reader cannot perform) or aspect-fit over a
-    /// blurred aspect-fill copy of itself (`.extensionFill`), so
-    /// the subject stays whole inside a full-bleed frame. Runs on
+    /// blurred aspect-fill copy of itself (`.extensionFill`,
+    /// feather-blended at the fit boundary so no seam line
+    /// shows), so the subject stays whole inside a full-bleed
+    /// frame. Runs on
     /// the CPU via vImage, so it stays safe while the app is
     /// backgrounded behind the lock screen (no GPU context
     /// involved). This path only ever sees upright sources (the
@@ -1198,19 +1203,102 @@ enum DynamicCoverResolver {
                     rowBytes: fittedRowBytes)
                 fitOK = scale(&content, to: &fittedView)
                 if fitOK {
-                    let offsetX = (targetWidth - fitWidth) / 2
-                    let offsetY = (targetHeight - fitHeight) / 2
-                    let rowCopyBytes = fitWidth * 4
-                    for row in 0..<fitHeight {
-                        destinationBase
-                            .advanced(by: (offsetY + row) * destinationRowBytes + offsetX * 4)
-                            .copyMemory(from: fittedBase.advanced(by: row * fittedRowBytes),
-                                        byteCount: rowCopyBytes)
-                    }
+                    compositeFeatheredForeground(
+                        fittedBase: fittedBase, fittedRowBytes: fittedRowBytes,
+                        fitWidth: fitWidth, fitHeight: fitHeight,
+                        destinationBase: destinationBase,
+                        destinationRowBytes: destinationRowBytes,
+                        targetWidth: targetWidth, targetHeight: targetHeight)
                 }
             }
             CVPixelBufferUnlockBaseAddress(fitted, [])
             return fitOK ? destination : nil
+        }
+    }
+
+    /// Composites the aspect-fit foreground over the blurred
+    /// background already in the destination, feathering the fit
+    /// boundary. A hard rectangular paste steps brightness,
+    /// color and sharpness at the fit edge — on the lock screen
+    /// that step read as a visible seam line across the cover
+    /// (verified on device 2026-12-13, QQ 天外来物). Instead,
+    /// within a transition band straddling each fit edge the
+    /// foreground fades in with a smoothstep ramp: outside the
+    /// fit rect the foreground sample is edge-clamped, so the
+    /// blend runs from pure background, through the foreground's
+    /// edge color, to the untouched foreground, and every
+    /// quantity crosses the boundary continuously. The band
+    /// geometry derives only from the fit rect, so all frames
+    /// of a clip blend identically and the loop cannot flicker;
+    /// interior pixels copy verbatim. BGRA: the three color
+    /// channels blend, alpha stays opaque (decoded cover frames
+    /// are opaque).
+    private static func compositeFeatheredForeground(
+        fittedBase: UnsafeMutableRawPointer, fittedRowBytes: Int,
+        fitWidth: Int, fitHeight: Int,
+        destinationBase: UnsafeMutableRawPointer, destinationRowBytes: Int,
+        targetWidth: Int, targetHeight: Int
+    ) {
+        let offsetX = (targetWidth - fitWidth) / 2
+        let offsetY = (targetHeight - fitHeight) / 2
+        // Feather half-width: ~72 px at the 720-wide tier (a
+        // 144 px transition), scaled down with the variant and
+        // never wider than the fill band it softens or a third
+        // of the fitted extent, so the subject's interior is
+        // never blended.
+        func featherHalf(fillBand: Int, fitLength: Int) -> Int {
+            guard fillBand > 0 else { return 0 }
+            let base = max(16, min(72, min(targetWidth, targetHeight) / 10))
+            return max(8, min(base, max(fillBand, 8), max(fitLength / 3, 8)))
+        }
+        // Per-axis foreground weight: 1 deep inside the fit rect,
+        // 0 in the fill band, smoothstep across the feather
+        // band centered on the fit edge. A zero half-width (the
+        // fit spans the target on this axis) is all ones.
+        func axisAlpha(length: Int, offset: Int, fitLength: Int, half: Int) -> [Float] {
+            guard half > 0 else { return [Float](repeating: 1, count: length) }
+            let lastInside = offset + fitLength - 1
+            return (0..<length).map { index in
+                let depth = min(index - offset, lastInside - index)
+                let t = min(1, max(0, (Float(depth) + Float(half)) / Float(2 * half)))
+                return t * t * (3 - 2 * t)
+            }
+        }
+        let halfX = featherHalf(fillBand: offsetX, fitLength: fitWidth)
+        let halfY = featherHalf(fillBand: offsetY, fitLength: fitHeight)
+        let alphaX = axisAlpha(length: targetWidth, offset: offsetX, fitLength: fitWidth, half: halfX)
+        let alphaY = axisAlpha(length: targetHeight, offset: offsetY, fitLength: fitHeight, half: halfY)
+        for y in 0..<targetHeight {
+            let rowAlpha = alphaY[y]
+            if rowAlpha <= 0 { continue }
+            let sourceY = min(max(y - offsetY, 0), fitHeight - 1)
+            let destinationRow = destinationBase.advanced(by: y * destinationRowBytes)
+            let sourceRow = fittedBase.advanced(by: sourceY * fittedRowBytes)
+            if rowAlpha >= 1, halfX == 0 {
+                destinationRow.advanced(by: offsetX * 4)
+                    .copyMemory(from: sourceRow, byteCount: fitWidth * 4)
+                continue
+            }
+            let destination = destinationRow.assumingMemoryBound(to: UInt8.self)
+            let source = sourceRow.assumingMemoryBound(to: UInt8.self)
+            for x in 0..<targetWidth {
+                let alpha = rowAlpha * alphaX[x]
+                if alpha <= 0 { continue }
+                let sourceX = min(max(x - offsetX, 0), fitWidth - 1)
+                let di = x * 4
+                let si = sourceX * 4
+                if alpha >= 1 {
+                    destination[di] = source[si]
+                    destination[di + 1] = source[si + 1]
+                    destination[di + 2] = source[si + 2]
+                } else {
+                    let inverse = 1 - alpha
+                    destination[di] = UInt8(min(255, Float(source[si]) * alpha + Float(destination[di]) * inverse + 0.5))
+                    destination[di + 1] = UInt8(min(255, Float(source[si + 1]) * alpha + Float(destination[di + 1]) * inverse + 0.5))
+                    destination[di + 2] = UInt8(min(255, Float(source[si + 2]) * alpha + Float(destination[di + 2]) * inverse + 0.5))
+                }
+                destination[di + 3] = 255
+            }
         }
     }
 
