@@ -92,21 +92,24 @@ struct CollectionsView: View {
     private var platformMenu: some View {
         Menu {
             ForEach(CollectionPlatform.allCases) { option in
+                // 菜单行：图标在前、文字在后（Label 形态），
+                // 不加对勾；选中态以文字加粗 + 图标强调色区分。
+                let selected = option == platform
                 Button {
                     platform = option
                 } label: {
-                    HStack(spacing: 8) {
+                    Label {
+                        Text(option.displayName)
+                            .font(.body.weight(selected ? .bold : .regular))
+                    } icon: {
                         if let lx = option.lxPlatform {
                             PlatformGlyph(platform: lx, size: 20)
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(selected ? Theme.accent : .primary)
                         } else {
                             Image(systemName: "iphone")
                                 .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(selected ? Theme.accent : .primary)
                                 .frame(width: 20, height: 20)
-                        }
-                        Text(option.displayName)
-                        if option == platform {
-                            Image(systemName: "checkmark")
                         }
                     }
                 }

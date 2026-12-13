@@ -183,7 +183,41 @@ final class PlayerService: ObservableObject {
     @Published private(set) var duration: TimeInterval = 0
     /// True when the shown tier was checked against the audio file itself (not just the source's label).
     @Published private(set) var servedQualityMeasured = false
+    /// Single source of truth for the quality badge: the canonical LX
+    /// type (`AudioQuality.lxType`) of the tier the current stream is
+    /// actually playing at, or nil while the tier is still unresolved
+    /// (badge shows 检测中). Every write goes through
+    /// `publishServedQuality`, which normalizes provider vocabularies
+    /// (LX types, NetEase levels, bitrate labels) to this form, so the
+    /// badge, the menu hint and the log can never disagree about what
+    /// is playing. The menu checkmark is the separate selection truth
+    /// (`currentQuality` / `trackQualityOverride`).
     @Published private(set) var servedQuality: String?
+    /// The tier label exactly as the source returned it (before
+    /// normalization), kept for the menu hint and the four-value log.
+    @Published private(set) var servedQualityProviderLabel: String?
+    /// Canonical tier measured from the audio itself (track probe or
+    /// file header); nil when nothing could be measured yet.
+    @Published private(set) var servedQualityMeasuredTier: String?
+    /// User selection in force when the current stream was resolved
+    /// (pre-cap snapshot: per-track override or the effective tier,
+    /// including 总是最高 resolving to `.master`).
+    @Published private(set) var qualitySelectionTier: AudioQuality?
+    /// Tier the current resolve actually requested, after the
+    /// realtime-processing 320k guard. Downgrade判定 compares the
+    /// served tier against this snapshot, never against a live
+    /// selection that may have changed since the resolve started.
+    @Published private(set) var requestedQualityTier: AudioQuality?
+    /// True when the realtime-processing guard capped
+    /// `requestedQualityTier` below `qualitySelectionTier` for the
+    /// current stream. The badge still shows the capped tier that is
+    /// really playing; the menu hint explains the protection.
+    @Published private(set) var qualityCappedForProcessing = false
+    /// Set when a cap-causing action (explicit tier pick, processing
+    /// turned on) should surface one protection toast at the next
+    /// settled resolve; consumed there so track auto-advance stays
+    /// quiet while the menu hint keeps explaining.
+    private var pendingQualityCapNotice = false
     /// The route that supplied the playable URL for the current track. This
     /// is intentionally separate from `servedQuality`: a third-party source
     /// can advertise a tier that the logged-in account does not own.
@@ -192,9 +226,12 @@ final class PlayerService: ObservableObject {
     /// next to the label prevents a late resolver from making the next song
     /// appear to have the previous song's quality.
     @Published private(set) var servedQualityTrackKey: String?
-    /// A selection made from the now-playing quality picker applies only to
-    /// this playing track. The Settings value remains the default for the
-    /// next track and is never overwritten by an in-player tap.
+    /// Tier pinned to the playing track by an in-player pick. The
+    /// menu also writes the pick to the network preference (so later
+    /// tracks follow it), but the override keeps this track's
+    /// selection — and therefore the menu checkmark — stable if the
+    /// settings tier or network changes mid-track. Cleared when a
+    /// different track starts.
     @Published private(set) var trackQualityOverride: AudioQuality?
     @Published private(set) var unblockSource: String?
     @Published private(set) var isTrial = false
@@ -455,6 +492,171 @@ final class PlayerService: ObservableObject {
         trackQualityOverride ?? SettingsManager.shared.effectiveAudioQuality
     }
 
+    /// The tier the current stream is actually playing at, normalized
+    /// through `AudioQuality(lxType:)`. Nil while unresolved or when
+    /// the stored result belongs to another track (a late resolver
+    /// must never label the next song with the previous tier).
+    var currentServedQuality: AudioQuality? {
+        guard servedQualityTrackKey == currentTrack?.playbackKey,
+              let servedQuality else { return nil }
+        return AudioQuality(lxType: servedQuality)
+    }
+
+    /// Badge text for the player quality capsule. Both player
+    /// surfaces read this one value so they can never diverge:
+    /// the served tier's display name, or 检测中 before the resolve
+    /// (and its measurement) settles.
+    var servedQualityBadgeText: String {
+        currentServedQuality?.sourceDisplayName ?? "检测中"
+    }
+
+    /// Persistent explanation shown in the quality menu when the
+    /// playing tier differs from the selection, so a transient toast
+    /// is not the only place the mismatch is explained. Anchored to
+    /// the resolve-time snapshots: a source downgrade against the
+    /// requested tier (cap noted when both apply), then the
+    /// processing protection cap, then selection drift (settings or
+    /// network changed after this stream resolved).
+    var qualityPlaybackNotice: String? {
+        guard currentTrack != nil else { return nil }
+        guard let served = currentServedQuality else {
+            // Still resolving this track: say so instead of leaving
+            // the checkmark next to a 检测中 badge unexplained. A
+            // failed resolve stops playback, so no hint then.
+            return isPlaying ? "正在按所选音质解析当前歌曲…" : nil
+        }
+        let servedRank = Self.qualityTierRank(served)
+        let selection = qualitySelectionTier ?? currentQuality
+        if let requested = requestedQualityTier,
+           servedRank > Self.qualityTierRank(requested) {
+            var notice = "这首歌没有「\(requested.displayName)」音源，当前按 \(served.sourceDisplayName) 播放"
+            if qualityCappedForProcessing {
+                notice += "；均衡器 / 声道 / 人声分离处理保护中，所选「\(selection.displayName)」需关闭处理后恢复"
+            }
+            return notice
+        }
+        if qualityCappedForProcessing,
+           servedRank > Self.qualityTierRank(selection) {
+            return "均衡器 / 声道 / 人声分离处理中：当前按 \(served.sourceDisplayName) 播放以保证处理生效，所选「\(selection.displayName)」将在处理关闭后恢复"
+        }
+        let liveSelection = currentQuality
+        if servedRank > Self.qualityTierRank(liveSelection) {
+            let requestedName = requestedQualityTier?.displayName ?? served.displayName
+            return "当前歌曲以「\(requestedName)」播放；所选「\(liveSelection.displayName)」将在下一首生效"
+        }
+        return nil
+    }
+
+    /// Position in the highest-to-lowest quality order (smaller =
+    /// better), compared by LX type so the legacy 320k alias
+    /// (.higher) ranks with .exhigh. Platform-independent twin of
+    /// the iOS-only `qualityRank(_:)` used by the resolvers.
+    nonisolated static func qualityTierRank(_ tier: AudioQuality) -> Int {
+        AudioQuality.allCases.firstIndex { $0.lxType == tier.lxType } ?? .max
+    }
+
+    /// Canonical LX type for any provider vocabulary: LX types,
+    /// NetEase level names, and numeric bitrate labels. Returns nil
+    /// for "unknown" and anything unmappable, so an unverifiable
+    /// label shows 检测中 instead of leaking raw text ("EXHIGH",
+    /// "未知（音源未返回音质字段）") into the badge. Numeric labels
+    /// bucket at the same 224 kbps threshold the stream measurement
+    /// uses; the raw label survives in `servedQualityProviderLabel`
+    /// and the log.
+    nonisolated static func canonicalQualityType(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        if let quality = AudioQuality(lxType: raw) { return quality.lxType }
+        if let quality = AudioQuality(neteaseLevel: raw) { return quality.lxType }
+        let numeric = raw.lowercased()
+            .replacingOccurrences(of: "kbps", with: "")
+            .replacingOccurrences(of: "k", with: "")
+        if let kbps = Int(numeric), kbps > 0 {
+            return kbps >= 224 ? "320k" : "128k"
+        }
+        return nil
+    }
+
+    /// The one write path for the badge truth. Normalizes the
+    /// display tier, records the provider label and measured tier
+    /// beside it, and logs the four-value对照 (请求档 / 解析档 /
+    /// 实测档 / 显示档 + 判定依据) whenever the badge value changes.
+    private func publishServedQuality(displayRaw: String?,
+                                      providerLabel: String?,
+                                      measuredTier: String?,
+                                      basis: String,
+                                      for track: Track) {
+        let display = Self.canonicalQualityType(displayRaw)
+        let measured = Self.canonicalQualityType(measuredTier)
+        let previousDisplay = servedQualityTrackKey == track.playbackKey ? servedQuality : nil
+        servedQualityProviderLabel = providerLabel
+        servedQualityMeasuredTier = measured
+        servedQualityMeasured = measured != nil
+        servedQuality = display
+        servedQualityTrackKey = track.playbackKey
+        NowPlayingManager.shared.updateResolvedQuality(display, for: track)
+        if display != previousDisplay {
+            logServedQualityBadge(track: track, providerLabel: providerLabel,
+                                  measuredTier: measured, display: display, basis: basis)
+        }
+    }
+
+    /// Clears the badge truth for a new resolve (track change or
+    /// re-resolve after a pick), logging the visible reset to 检测中
+    /// so a stale tier can be traced if one ever survives.
+    private func clearServedQuality(for track: Track) {
+        let previousDisplay = servedQuality
+        servedQuality = nil
+        servedQualityProviderLabel = nil
+        servedQualityMeasuredTier = nil
+        servedQualityMeasured = false
+        servedSourceLabel = nil
+        servedQualityTrackKey = nil
+        if previousDisplay != nil {
+            logServedQualityBadge(track: track, providerLabel: nil,
+                                  measuredTier: nil, display: nil,
+                                  basis: "新解析开始，旧徽标已清除")
+        }
+    }
+
+    /// Four-value对照 log for every badge update: what was selected,
+    /// what the resolve requested (after the processing cap), what
+    /// the source returned, what the file measured, and what the
+    /// badge now shows, with the判定依据.
+    private func logServedQualityBadge(track: Track,
+                                       providerLabel: String?,
+                                       measuredTier: String?,
+                                       display: String?,
+                                       basis: String) {
+        let selection = qualitySelectionTier ?? currentQuality
+        let requested = requestedQualityTier ?? selection
+        let capNote = qualityCappedForProcessing
+            ? "（处理保护封顶：所选「\(selection.displayName)」→ 请求「\(requested.displayName)」）"
+            : ""
+        let providerCanonical = Self.canonicalQualityType(providerLabel)
+        let providerLine: String = {
+            guard let providerLabel else { return "无" }
+            if let providerCanonical, providerCanonical != providerLabel {
+                return "\(providerLabel) → 规范化 \(providerCanonical)"
+            }
+            return providerLabel
+        }()
+        let displayLine = display.flatMap(AudioQuality.init(lxType:))?.sourceDisplayName ?? "检测中"
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "播放音质",
+            message: "徽标更新：《\(track.name)》→ \(displayLine)",
+            detail: [
+                "歌曲：\(track.name) · \(track.artistNames)",
+                "所选音质：\(selection.displayName)（\(selection.lxType)）",
+                "请求档：\(requested.displayName)（\(requested.lxType)）\(capNote)",
+                "解析档（音源返回）：\(providerLine)",
+                "实测档：\(measuredTier ?? "未测出")",
+                "显示档：\(displayLine)\(display.map { "（\($0)）" } ?? "")",
+                "判定依据：\(basis)",
+            ].joined(separator: "\n")
+        )
+    }
+
 #if os(iOS)
     /// Whether the current item's spectrum-tap probe has finished. Until it
     /// settles, `audioMix == nil` only means "not probed yet", not "this
@@ -486,6 +688,10 @@ final class PlayerService: ObservableObject {
               currentItemTapSettled,
               engine.currentItem?.audioMix == nil else { return }
         processingRestartTrackKey = track.playbackKey
+        // The re-resolve will request the capped 320k tier; surface
+        // one protection toast when it settles so the badge change
+        // is explained at the moment processing turns on.
+        pendingQualityCapNotice = true
         startPlaying(track, indexUnchanged: true, resumeAt: progress,
                      preserveTrackQualityOverride: true)
     }
@@ -632,6 +838,13 @@ final class PlayerService: ObservableObject {
         // Store the menu tier (.higher is the legacy 320k alias) so
         // the picker's checkmark compares equal to the selection.
         trackQualityOverride = quality.menuTier
+        // An explicit pick that the processing guard caps must say
+        // so once, at the moment the new stream settles.
+        pendingQualityCapNotice = true
+        // Re-resolve the playing track at the new tier right away:
+        // startPlaying clears the badge to 检测中, snapshots the
+        // selection/request, and the resolver republishes the
+        // served tier (provider label first, measurement after).
         startPlaying(
             track,
             indexUnchanged: true,
@@ -1856,19 +2069,21 @@ final class PlayerService: ObservableObject {
         // next/previous tap can replace the current track and its override
         // before the old task gets scheduled, making the new song inherit the
         // previous song's lossless request.
-        let requestedQuality: AudioQuality = {
-            let selected = currentQuality
+        let selectionTier = currentQuality
+        var requestedQuality = selectionTier
+        var cappedForProcessing = false
 #if os(iOS)
-            // 实时音频处理（均衡器 / 声道平衡 / 人声分离）依赖可处理的 PCM 流。
-            // 无损 / 杜比等流挂音频 tap 可能直接无声，任一处理开启时按 320k
-            // 播放，保证处理始终生效。
-            if realtimeAudioProcessingActive,
-               Self.qualityNeedsTapDowngrade(selected) {
-                return .exhigh
-            }
+        // 实时音频处理（均衡器 / 声道平衡 / 人声分离）依赖可处理的 PCM 流。
+        // 无损 / 杜比等流挂音频 tap 可能直接无声，任一处理开启时按 320k
+        // 播放，保证处理始终生效。封顶只改请求档：所选档快照与菜单
+        // 对勾仍是用户选择，徽标显示封顶后真实播放的 320k，菜单
+        // 提示与日志负责说明保护中。
+        if realtimeAudioProcessingActive,
+           Self.qualityNeedsTapDowngrade(selectionTier) {
+            requestedQuality = .exhigh
+            cappedForProcessing = true
+        }
 #endif
-            return selected
-        }()
         // Stop and detach the previous item before starting an asynchronous
         // URL/lyric resolution. Otherwise a fast next/previous tap leaves the
         // old AVPlayerItem audible until the new source responds.
@@ -1920,9 +2135,14 @@ final class PlayerService: ObservableObject {
         seekRetryCount = 0
         seekInFlight = false
         isScrubbing = false
-        servedQuality = nil
-        servedSourceLabel = nil
-        servedQualityTrackKey = nil
+        // Snapshot the selection/request for this resolve and reset
+        // the badge truth in the same synchronous step as the track
+        // change, so no frame can show the previous tier (or a
+        // checkmark/hint pair from different resolves).
+        qualitySelectionTier = selectionTier
+        requestedQualityTier = requestedQuality
+        qualityCappedForProcessing = cappedForProcessing
+        clearServedQuality(for: track)
         unblockSource = nil
         isTrial = false
         highlightedLyricID = nil
@@ -2242,14 +2462,17 @@ final class PlayerService: ObservableObject {
 #if os(iOS)
         // Do not publish the requested/provider-advertised tier yet.  Some
         // sources return an Atmos/Master capability label for a URL that is
-        // actually ordinary Hi-Res or even 320K.  The player UI will receive
-        // the verified result after AVFoundation has loaded the audio track.
-        servedQuality = nil
+        // actually ordinary Hi-Res or even 320K.  The badge stays at
+        // 检测中 (cleared in startPlaying) until the interim publish
+        // below, and receives the verified result after AVFoundation
+        // has loaded the audio track.
         servedSourceLabel = servedBySourceLabel
-        servedQualityTrackKey = nil
 #else
-        servedQuality = servedByLXQuality ?? data?.level
-        servedQualityTrackKey = track.playbackKey
+        publishServedQuality(displayRaw: servedByLXQuality ?? data?.level,
+                             providerLabel: servedByLXQuality ?? data?.level,
+                             measuredTier: nil,
+                             basis: "音源返回标签（macOS 无文件实测）",
+                             for: track)
         if data?.freeTrialInfo != nil {
             isTrial = true
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
@@ -2276,13 +2499,24 @@ final class PlayerService: ObservableObject {
         guard generation == resolveGeneration else { return }
 
 #if os(iOS)
-        servedQualityMeasured = false
-        servedQuality = verifiedServedQuality(
+        // Interim badge: the provider label, normalized, until the
+        // stream measurement settles. Semantic tiers (Master /
+        // Atmos / Hi-Res …) and unmappable labels stay at 检测中 —
+        // verifiedServedQuality withholds them, and canonicalization
+        // drops "unknown" — so the badge never repeats a capability
+        // claim the file has not backed yet.
+        let interimDisplay = verifiedServedQuality(
             providerQuality: servedByLXQuality,
             audioTrack: nil
         )
-        servedQualityTrackKey = track.playbackKey
-        NowPlayingManager.shared.updateResolvedQuality(servedQuality, for: track)
+        publishServedQuality(
+            displayRaw: interimDisplay,
+            providerLabel: servedByLXQuality,
+            measuredTier: nil,
+            basis: Self.canonicalQualityType(interimDisplay) == nil && servedByLXQuality != nil
+                ? "音源返回语义档位或不明标签，待文件实测确认，先显示检测中"
+                : "音源返回标签（待文件实测）",
+            for: track)
 #endif
 
         let item = AVPlayerItem(asset: asset)
@@ -2446,9 +2680,25 @@ final class PlayerService: ObservableObject {
             let urlTier = providerUnknown ? Self.tierFromURL(url) : nil
             let shown = measured ?? fileTier ?? urlTier ?? providerQualitySnapshot
             guard generation == self.resolveGeneration, self.engine.currentItem === item else { return }
-            self.servedQualityMeasured = (measured != nil || fileTier != nil)
-            self.servedQuality = shown
-            self.servedQualityTrackKey = track.playbackKey
+            // Which evidence decided the displayed tier, so a wrong
+            // label can be traced to probe vs header vs source label.
+            let shownBasis: String = {
+                if measured != nil { return "音频轨道实测" }
+                if fileTier != nil { return "文件头实测" }
+                if urlTier != nil { return "地址文件名推断（音源未返回标签）" }
+                if providerQualitySnapshot != nil { return "音源返回标签（文件未测出码率，不按 128k 处理）" }
+                return "无可用证据"
+            }()
+            // Settled badge truth: measured tier wins, then the file
+            // header, then URL inference, then the provider label —
+            // normalized in one place so the badge, hint, downgrade
+            //判定 and log all read the same tier.
+            self.publishServedQuality(displayRaw: shown,
+                                      providerLabel: providerQualitySnapshot,
+                                      measuredTier: measured ?? fileTier,
+                                      basis: shownBasis,
+                                      for: track)
+            let canonicalShown = Self.canonicalQualityType(shown)
             // One log entry per played song: what was asked, what the source said, what the file really is.
             let facts: StreamFacts? = await {
                 guard let probed else { return nil }
@@ -2466,21 +2716,27 @@ final class PlayerService: ObservableObject {
                 let rateLine = $0.bitrate > 0 ? "\(Int($0.bitrate / 1000)) kbps" : "码率未读到"
                 return "\(fourCC($0.format)) · \(Int($0.sampleRate)) Hz · \($0.bits > 0 ? "\($0.bits) bit · " : "")\($0.channels) 声道 · \(rateLine)"
             } ?? "无法读取（沿用音源标签）"
-            // Which evidence decided the displayed tier, so a wrong
-            // label can be traced to probe vs header vs source label.
-            let shownBasis: String = {
-                if measured != nil { return "音频轨道实测" }
-                if fileTier != nil { return "文件头实测" }
-                if urlTier != nil { return "地址文件名推断（音源未返回标签）" }
-                if providerQualitySnapshot != nil { return "音源返回标签（文件未测出码率，不按 128k 处理）" }
-                return "无可用证据"
-            }()
             let requestedLabel = requestedQuality.platformLabel(track.source)
-            let usedLabel = shown.flatMap(AudioQuality.init(lxType:))?.platformLabel(track.source) ?? (shown ?? "未知")
+            // Rank and label from the canonical tier: a provider
+            // vocabulary the LX initializer cannot read (NetEase
+            // levels, bitrate labels) must not silently disable the
+            // downgrade判定 or leak raw text into the toast.
+            let usedLabel = canonicalShown.flatMap(AudioQuality.init(lxType:))?.platformLabel(track.source) ?? "未知"
             let wasDowngraded: Bool = {
                 guard let wantedRank = Self.qualityRank(requestedQuality.lxType),
-                      let gotRank = Self.qualityRank(shown) else { return false }
+                      let gotRank = Self.qualityRank(canonicalShown) else { return false }
                 return gotRank > wantedRank
+            }()
+            // Protection cap: the request snapshot is already capped,
+            // so wasDowngraded stays false while the badge (320k)
+            // differs from the selection. Compare against the
+            // selection snapshot to name the cap explicitly.
+            let selectionTierSnapshot = self.qualitySelectionTier ?? requestedQuality
+            let cappedDowngrade: Bool = {
+                guard self.qualityCappedForProcessing,
+                      let selectionRank = Self.qualityRank(selectionTierSnapshot.lxType),
+                      let gotRank = Self.qualityRank(canonicalShown) else { return false }
+                return gotRank > selectionRank
             }()
             // A played file that is longer / shorter than the catalogue entry is another version of the song:
             // lyrics written for the original then run early or late. Say so in the log.
@@ -2522,36 +2778,48 @@ final class PlayerService: ObservableObject {
                 guard let served = servedPlatformSnapshot, served != ownPlatform else { return "" }
                 return "（这首歌在\(ownPlatform)没有该音质，音频取自 \(served) 平台的同一首歌）"
             }()
+            // The facts/duration awaits above can outlive a track
+            // change: a stale settle must not log or toast for a song
+            // that is no longer playing (the badge publish above was
+            // already generation-guarded).
+            guard generation == self.resolveGeneration, self.engine.currentItem === item else { return }
             DiagnosticLogStore.shared.append(
-                level: wasDowngraded ? .warning : .info,
+                level: (wasDowngraded || cappedDowngrade) ? .warning : .info,
                 category: "播放音质",
-                message: "\(track.name) → \(usedLabel)\(wasDowngraded ? "（已降级）" : "")",
+                message: "\(track.name) → \(usedLabel)\(wasDowngraded ? "（已降级）" : (cappedDowngrade ? "（处理保护封顶）" : ""))",
                 detail: [
                     "歌曲：\(track.name) · \(track.artistNames)",
                     "平台：\(track.source ?? "wy")　来源：\(sourceLabelSnapshot ?? "-")" + platformNote,
                     "播放模式：\(SettingsManager.shared.playbackSourceMode.rawValue)",
-                    "请求音质：\(requestedLabel)",
-                    "音源返回标签：\(providerQualitySnapshot ?? "无")",
+                    "所选音质：\(selectionTierSnapshot.displayName)（\(selectionTierSnapshot.lxType)）",
+                    "请求档：\(requestedLabel)（\(requestedQuality.lxType)）\(self.qualityCappedForProcessing ? "（处理保护封顶）" : "")",
+                    "解析档（音源返回标签）：\(providerQualitySnapshot ?? "无")",
+                    "实测档：\(self.servedQualityMeasuredTier ?? "未测出")",
                     "文件实测：\(factsLine)",
                     "文件头实测：\(fileTier ?? "无")",
                     "判定依据：\(shownBasis)",
-                    "实际使用：\(usedLabel)",
+                    "显示档（实际使用）：\(usedLabel)\(canonicalShown.map { "（\($0)）" } ?? "")",
                     "地址：\(urlHost) · .\(urlExtension)",
                     String(format: "解析耗时：%.2f 秒", resolveSeconds),
                     audioLengthLine,
                 ].joined(separator: "\n")
             )
-            // Downgrade notice: compare against the tier this resolve
-            // actually requested (`requestedQuality` snapshot, already
-            // capped by the realtime-processing 320k guard), not the
-            // live selection, and report the tier really playing.
-            // "音质降级时提示" in settings turns this notice off (the
-            // log entry and the picker still say it).
-            if wasDowngraded,
-               UserDefaults.standard.object(forKey: "moumusic.qualityDowngradeNotice") as? Bool ?? true {
+            // Notices compare against resolve-time snapshots, never
+            // the live selection: a source downgrade is measured
+            // against the requested tier, the processing cap against
+            // the selection snapshot. "音质降级时提示" in settings
+            // turns both toasts off (the log entry and the menu hint
+            // still say it).
+            let qualityNoticeEnabled = UserDefaults.standard.object(forKey: "moumusic.qualityDowngradeNotice") as? Bool ?? true
+            if wasDowngraded, qualityNoticeEnabled {
                 ToastCenter.shared.show("这首歌没有「\(requestedQuality.displayName)」音源（需歌曲本身提供且账号有对应会员），已按 \(usedLabel) 播放")
+            } else if cappedDowngrade, qualityNoticeEnabled, self.pendingQualityCapNotice {
+                // One toast when the cap first bites after a pick or
+                // processing turn-on; afterwards the menu hint
+                // carries the explanation without repeating per song.
+                ToastCenter.shared.show("均衡器 / 声道 / 人声分离处理中，已按 \(usedLabel) 播放以保证处理生效（所选「\(selectionTierSnapshot.displayName)」将在处理关闭后恢复）")
             }
-            NowPlayingManager.shared.updateResolvedQuality(self.servedQuality, for: track)
+            self.pendingQualityCapNotice = false
 #endif
             // The spectrum tap also carries EQ / balance / vocal processing:
             // attach it only to plain stereo lossy streams. On lossless /
@@ -2966,8 +3234,8 @@ final class PlayerService: ObservableObject {
             .replacingOccurrences(of: " ", with: "")
         let requiresTechnicalVerification = [
             "master", "jymaster", "master_quality", "master-quality",
-            "atmos", "immersive", "dolby", "dolby-atmos", "dolbyatmos",
-            "surround", "spatial", "spatial-audio",
+            "atmos", "immersive", "jyeffect", "dolby", "dolby-atmos", "dolbyatmos",
+            "surround", "spatial", "spatial-audio", "sky",
             "flac24bit", "flac24", "hires", "highres",
         ].contains(normalizedProvider ?? "")
 

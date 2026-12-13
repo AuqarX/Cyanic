@@ -370,6 +370,112 @@ final class SearchDockStore: ObservableObject {
     private init() {}
 }
 
+#if os(iOS)
+/// 搜索页侧滑返回的下层快照：主窗口切到搜索 tab 之前抓取
+/// 当前窗口的真实画面（打开搜索前那个 tab 的页面），侧滑时
+/// 铺在搜索页下层并带视差滑入，效果与系统 interactive pop
+/// 露出上一页一致。系统 TabView 只渲染选中 tab，无法把上
+/// 一个 tab 的活视图层叠到搜索页下面（再实例化一份根页会
+/// 与 TabView 里那份共享导航栈、重复触发页面任务），故用
+/// 进入搜索前一刻的窗口快照——像素与用户离开时完全一致，
+/// 完成切换时下层快照与切回的真实 tab 页面重合，无跳变。
+/// 快照裁掉底部系统底栏条：侧滑期间底栏位置由系统搜索条
+/// 占据，留着快照里的底栏会与搜索条玻璃叠玻璃；裁掉后
+/// 该条带露出壁纸层，与搜索静止时一致。
+@MainActor
+final class SearchReturnSnapshotStore: ObservableObject {
+    static let shared = SearchReturnSnapshotStore()
+
+    @Published private(set) var image: UIImage?
+    /// 快照内容高度（pt，已裁掉底栏条）；与 windowSize 同比
+    /// 还原到任意容器尺寸时保持纵横比。
+    @Published private(set) var contentHeight: CGFloat = 0
+    @Published private(set) var windowSize: CGSize = .zero
+    /// 抓取时主窗口解析出的外观：搜索 tab 内的环境 colorScheme
+    /// 可能被系统搜索态改写（见 IOSMainWindow #31 注释），
+    /// 壁纸深浅图按抓取时这份选，与下层快照像素一致。
+    @Published private(set) var colorScheme: ColorScheme = .light
+
+    private init() {}
+
+    /// 非隔离入口：TabView selection 绑定等回调恒在主线程，
+    /// 但不依赖这一假设——主线程直接抓取，非主线程同步跳回
+    /// 主线程抓取，避免 assumeIsolated 在意外线程上断言崩溃。
+    nonisolated static func captureFromCurrentContext(colorScheme: ColorScheme) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                shared.captureCurrentWindow(colorScheme: colorScheme)
+            }
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    shared.captureCurrentWindow(colorScheme: colorScheme)
+                }
+            }
+        }
+    }
+
+    /// 切到搜索 tab 前调用：此时窗口仍显示上一个 tab，
+    /// afterScreenUpdates: false 抓到的正是切换前的画面。
+    /// 抓取失败时清空快照，衬底回退壁纸层（不回退黑底）。
+    func captureCurrentWindow(colorScheme: ColorScheme) {
+        self.colorScheme = colorScheme
+        guard let window = Self.keyWindow() else {
+            image = nil
+            return
+        }
+        let bounds = window.bounds
+        guard bounds.width > 0, bounds.height > 0 else {
+            image = nil
+            return
+        }
+        let renderer = UIGraphicsImageRenderer(size: bounds.size)
+        let fullImage = renderer.image { _ in
+            window.drawHierarchy(in: bounds, afterScreenUpdates: false)
+        }
+        let cropHeight = Self.tabBarTop(in: window) ?? bounds.height
+        windowSize = bounds.size
+        contentHeight = cropHeight
+        if cropHeight < bounds.height,
+           let cgImage = fullImage.cgImage?.cropping(
+               to: CGRect(x: 0, y: 0,
+                          width: bounds.width * fullImage.scale,
+                          height: cropHeight * fullImage.scale)) {
+            image = UIImage(cgImage: cgImage, scale: fullImage.scale,
+                            orientation: fullImage.imageOrientation)
+        } else {
+            image = fullImage
+        }
+    }
+
+    private static func keyWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive }
+            ?? scenes.first
+        return scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first
+    }
+
+    /// 系统底栏在窗口坐标中的上沿：快照裁到此处为止，
+    /// 迷你播放器 accessory 在底栏上方、保留在快照内。
+    private static func tabBarTop(in window: UIWindow) -> CGFloat? {
+        func search(_ view: UIView) -> UITabBar? {
+            if let tabBar = view as? UITabBar { return tabBar }
+            for subview in view.subviews {
+                if let found = search(subview) { return found }
+            }
+            return nil
+        }
+        guard let tabBar = search(window), !tabBar.isHidden, tabBar.alpha > 0.01 else {
+            return nil
+        }
+        let frame = tabBar.convert(tabBar.bounds, to: window)
+        guard frame.minY > 0, frame.minY < window.bounds.height else { return nil }
+        return frame.minY
+    }
+}
+#endif
+
 struct SearchView: View {
     @StateObject private var model: SearchViewModel
     @StateObject private var history = SearchHistoryStore.shared
@@ -396,12 +502,29 @@ struct SearchView: View {
     @State private var swipeBackCompleting = false
     /// 容器宽度（背景测量），用于阈值、进度与滑出目标。
     @State private var swipeContainerWidth: CGFloat = 0
+    /// 侧滑下层快照（打开搜索前 tab 的真实画面）。
+    @ObservedObject private var returnSnapshot = SearchReturnSnapshotStore.shared
+    /// 滑动页背景与衬底底带共用的壁纸层数据源，与主窗口
+    /// containerBackground 的壁纸同一套，保证滑动前后连续。
+    @ObservedObject private var backgroundStore = BackgroundImageStore.shared
+    @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
 #endif
     init(query: String, onClose: (() -> Void)? = nil, usesSystemSearchField: Bool = true) {
         _model = StateObject(wrappedValue: SearchViewModel(query: query))
         _searchText = State(initialValue: query)
         self.onClose = onClose
         self.usesSystemSearchField = usesSystemSearchField
+    }
+
+    /// 侧滑返回进行中（页面已离开原位）：工具栏返回按钮
+    /// 随页面一起「滑走」——系统导航栏不跟随内容位移，
+    /// 不隐藏的话按钮会悬在露出的下层页面上。
+    private var swipeBackInFlight: Bool {
+        #if os(iOS)
+        swipeBackOffset > 0
+        #else
+        false
+        #endif
     }
 
     var body: some View {
@@ -479,19 +602,24 @@ struct SearchView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                Button {
-                    if let onClose {
-                        onClose()
-                    } else if let dismissSearchAction {
-                        dismissSearchAction()
-                    } else {
-                        dismiss()
+                // 侧滑进行中隐藏返回按钮：导航栏是系统 chrome、
+                // 不随内容位移，按钮留在原地会悬在下层页面上；
+                // 只摘按钮不摘整条导航栏，安全区不变、页面不跳。
+                if !swipeBackInFlight {
+                    Button {
+                        if let onClose {
+                            onClose()
+                        } else if let dismissSearchAction {
+                            dismissSearchAction()
+                        } else {
+                            dismiss()
+                        }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 16, weight: .semibold))
                     }
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 16, weight: .semibold))
+                    .accessibilityLabel("返回")
                 }
-                .accessibilityLabel("返回")
             }
         }
         // One cancellable trigger for query, tab and platform (MeloX's
@@ -516,9 +644,12 @@ struct SearchView: View {
         #if os(iOS)
         // 跟手侧滑返回的视觉层：页面（内容 + 背景）跟随手指
         // 右移，前缘带阴影，与系统 interactive pop 一致；
-        // 背景随位移渐变为不透明，避免透出静止的壁纸。
+        // 背景用与静止时 containerBackground 相同的壁纸层，
+        // 随位移渐变为不透明——滑出的整页带着自己的壁纸走，
+        // 不会在滑动中途从壁纸变成纯色底。
         .background {
-            Color(uiColor: .systemBackground)
+            swipeWallpaperLayer
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .opacity(swipeSheetBackgroundOpacity)
                 .ignoresSafeArea()
         }
@@ -533,7 +664,8 @@ struct SearchView: View {
 
 #if os(iOS)
     /// 跟手侧滑返回（系统 interactive pop 手感）：左边缘起手、
-    /// 横向主导时接管，页面 1:1 跟随手指右移，衬底随进度变亮；
+    /// 横向主导时接管，页面 1:1 跟随手指右移，下层露出打开
+    /// 搜索前 tab 的真实页面并带视差滑入；
     /// 松手过阈值（或快速右甩）滑出并切回打开搜索前的 tab，
     /// 未过阈值弹簧回弹。方向锁定仲裁：纵向先占主导即放弃
     /// 本次手势（滚动照常），非边缘起手永不接管（横向货架
@@ -602,11 +734,77 @@ struct SearchView: View {
         min(1, Double(swipeBackOffset) / 56)
     }
 
-    /// 滑出时露出的衬底：模拟上一页被压暗，进度越大越亮。
+    /// 滑出时露出的下层：打开搜索前 tab 的真实页面快照
+    /// （进入搜索前一刻抓取，见 SearchReturnSnapshotStore），
+    /// 带系统 interactive pop 式视差——下层从偏左 30% 屏宽
+    /// 处随进度滑回原位，完成时与切回的真实 tab 页面重合。
+    /// 不叠任何黑色压暗：用户要的是真实页面本身，前缘分离
+    /// 感由搜索页自己的阴影承担。快照底部裁掉了系统底栏
+    /// 条，该条带露出壁纸层，系统搜索条悬在其上不叠玻璃；
+    /// 快照缺失（抓取失败）时整层回退壁纸，仍不回退黑底。
     private var swipeBackBackdrop: some View {
-        Color(uiColor: .systemBackground)
-            .overlay(Color.black.opacity(0.24 * (1 - Double(swipeBackProgress))))
-            .ignoresSafeArea()
+        GeometryReader { proxy in
+            ZStack(alignment: .top) {
+                swipeWallpaperLayer
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let image = returnSnapshot.image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .frame(width: proxy.size.width,
+                               height: swipeBackdropImageHeight(
+                                   containerHeight: proxy.size.height))
+                        .offset(x: swipeBackdropParallaxOffset(
+                            containerWidth: proxy.size.width))
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height,
+                   alignment: .top)
+            .clipped()
+        }
+        .ignoresSafeArea()
+        .accessibilityHidden(true)
+    }
+
+    /// 快照在容器中的高度：按抓取时窗口尺寸同比还原，
+    /// 保持纵横比与顶部对齐（导航栏位置与真实页面一致）。
+    private func swipeBackdropImageHeight(containerHeight: CGFloat) -> CGFloat {
+        let windowHeight = returnSnapshot.windowSize.height
+        guard windowHeight > 0, returnSnapshot.contentHeight > 0 else {
+            return containerHeight
+        }
+        return containerHeight * returnSnapshot.contentHeight / windowHeight
+    }
+
+    /// 下层视差位移：进度 0 时偏左 30% 屏宽，进度 1 时归零。
+    private func swipeBackdropParallaxOffset(containerWidth: CGFloat) -> CGFloat {
+        -(1 - swipeBackProgress) * containerWidth * 0.30
+    }
+
+    /// 与主窗口 containerBackground 相同的壁纸层（动态壁纸 /
+    /// 用户壁纸 / 系统底色三选一，参数与 IOSMainWindow 的
+    /// wallpaperLayer 逐项一致）：滑动页背景与衬底底带共用，
+    /// 保证页面静止、滑动、露出下层三种状态底色连续。
+    /// 深浅图按快照抓取时主窗口解析的外观选（搜索 tab 内
+    /// 环境 colorScheme 可能被系统搜索态改写）。
+    @ViewBuilder
+    private var swipeWallpaperLayer: some View {
+        if dynamicWallpaper.isEnabled, dynamicWallpaper.syncToApp {
+            MoumusicDynamicWallpaperView(
+                kind: dynamicWallpaper.kind,
+                speed: dynamicWallpaper.speed,
+                intensity: dynamicWallpaper.intensity
+            )
+            .overlay(Color.black.opacity(0.08).ignoresSafeArea())
+        } else if backgroundStore.syncToApp,
+                  let image = backgroundStore.image(for: returnSnapshot.colorScheme) {
+            MoumusicWallpaperView(
+                image: image,
+                blurRadius: backgroundStore.blurRadius,
+                dimAmount: 0.16
+            )
+        } else {
+            Color(uiColor: .systemBackground)
+        }
     }
 
     private var swipeWidthMeasurer: some View {
@@ -728,11 +926,10 @@ struct SearchView: View {
                         } label: {
                             HStack(spacing: 5) {
                                 PlatformGlyph(platform: platform, size: 16)
+                                // 选中态不用对勾：胶囊变强调色 +
+                                // 文字加粗区分（图标随前景色变白）。
                                 Text(platform.displayName)
-                                if model.platform == platform {
-                                    Image(systemName: "checkmark")
-                                        .font(.caption2.weight(.bold))
-                                }
+                                    .font(.system(size: 13, weight: model.platform == platform ? .bold : .medium))
                             }
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(model.platform == platform ? .white : .primary)
@@ -1089,6 +1286,18 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
 
     var body: some View {
         Menu {
+            // Persistent explanation when the playing tier differs
+            // from the selection (source downgrade, processing
+            // protection cap, or a selection changed after this
+            // stream resolved). The badge shows what is playing,
+            // the checkmark what was selected; this line says why
+            // they differ instead of leaving a transient toast as
+            // the only explanation.
+            if appliesToCurrentTrack, let notice = player.qualityPlaybackNotice {
+                Section {
+                    Label(notice, systemImage: "waveform")
+                }
+            }
             ForEach(QualitySupport.menuTiers(for: settings.playbackSourceMode)) { tier in
                 Button {
                     pick(tier)
@@ -1104,7 +1313,7 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
             Button {
                 pickAlwaysHighest()
             } label: {
-                if settings.alwaysHighestQuality {
+                if isAlwaysHighestSelected {
                     Label("总是最高", systemImage: "checkmark")
                 } else {
                     Text("总是最高")
@@ -1116,16 +1325,31 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
         .accessibilityLabel("选择播放音质")
     }
 
+    /// The checkmark follows the selection actually in force, never
+    /// the served tier: badge = what is playing, checkmark = what
+    /// was selected. On the player page a per-track pick pins this
+    /// track's selection; picking 总是最高 stores a `.master`
+    /// override, so that pair reads as 总是最高, while a concrete
+    /// override under a later 总是最高 settings toggle still shows
+    /// the concrete tier this track is actually playing under.
+    /// Comparing by LX type keeps the legacy 320k alias (.higher)
+    /// on the same stop as .exhigh.
     private func isSelected(_ tier: AudioQuality) -> Bool {
+        if appliesToCurrentTrack, let override = player.trackQualityOverride {
+            if settings.alwaysHighestQuality, override == .master { return false }
+            return override.lxType == tier.lxType
+        }
         guard !settings.alwaysHighestQuality else { return false }
-        // The checkmark follows the selection actually in force:
-        // on the player page that is the per-track override when
-        // one is set (`player.currentQuality`), elsewhere the
-        // effective tier for the current network. Comparing by
-        // LX type keeps the legacy 320k alias (.higher) on the
-        // same stop as .exhigh.
         let actual = appliesToCurrentTrack ? player.currentQuality : settings.effectiveAudioQuality
         return actual.lxType == tier.lxType
+    }
+
+    private var isAlwaysHighestSelected: Bool {
+        if appliesToCurrentTrack, let override = player.trackQualityOverride,
+           override != .master {
+            return false
+        }
+        return settings.alwaysHighestQuality
     }
 
     private func tierLabel(_ tier: AudioQuality) -> String {
@@ -1153,6 +1377,10 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
     private func pick(_ tier: AudioQuality) {
         settings.applyQualityChoice(tier)
         if appliesToCurrentTrack {
+            // selectQuality pins the tier to this track and
+            // re-resolves it immediately: the badge drops to 检测中,
+            // then republishes the new served tier (provider label
+            // first, file measurement after).
             player.selectQuality(tier)
         }
     }

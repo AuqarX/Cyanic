@@ -715,17 +715,19 @@ struct DiscoverView: View {
                 Menu {
                     Section("切换平台") {
                         ForEach(LXCatalogPlatform.catalogueCases.filter { $0 != .aggregate }) { platform in
+                            // 菜单行：图标在前、文字在后（Label 形态），
+                            // 不加对勾；选中态以文字加粗 + 图标强调色区分。
+                            let selected = barPlatform == platform
                             Button {
                                 settings.homeRecommendationMode = platform == .wy ? .netease : .lx
                                 settings.homeRecommendationPlatform = platform
                             } label: {
-                                HStack(spacing: 8) {
-                                    PlatformGlyph(platform: platform, size: 28)
-                                        .foregroundStyle(.primary)
+                                Label {
                                     Text(platform.displayName)
-                                    if barPlatform == platform {
-                                        Image(systemName: "checkmark")
-                                    }
+                                        .font(.body.weight(selected ? .bold : .regular))
+                                } icon: {
+                                    PlatformGlyph(platform: platform, size: 20)
+                                        .foregroundStyle(selected ? Theme.accent : .primary)
                                 }
                             }
                         }

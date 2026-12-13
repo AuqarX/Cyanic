@@ -377,13 +377,12 @@ public struct IOSMainWindow: View {
     private var padSidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                ZStack {
-                    Circle().fill(PadSidebarPalette.circle)
-                    PlatformGlyph(platform: padHomePlatform, size: 20)
-                        .foregroundStyle(PadSidebarPalette.primaryText)
-                }
-                .frame(width: 32, height: 32)
-                .accessibilityLabel(padHomePlatform.displayName)
+                // 当前平台裸图标：不套圆底，primaryText 即
+                // Color.primary，深浅随 App 内切换同步变化。
+                PlatformGlyph(platform: padHomePlatform, size: 24)
+                    .foregroundStyle(PadSidebarPalette.primaryText)
+                    .frame(width: 32, height: 32)
+                    .accessibilityLabel(padHomePlatform.displayName)
 
                 Spacer(minLength: 0)
 
@@ -922,6 +921,12 @@ public struct IOSMainWindow: View {
                     popToRoot(newValue)
                 } else {
                     if newValue != .search { lastPrimaryTab = newValue }
+                    if newValue == .search {
+                        // 切换前窗口仍显示当前 tab：先抓快照，
+                        // 搜索页侧滑返回时铺在下层露出真实页面。
+                        SearchReturnSnapshotStore.captureFromCurrentContext(
+                            colorScheme: resolvedColorScheme)
+                    }
                     selectedTab = newValue
                 }
             }
@@ -1006,7 +1011,13 @@ public struct IOSMainWindow: View {
 
     private func openSearch() {
         SearchDockStore.shared.query = ""
-        if selectedTab != .search { lastPrimaryTab = selectedTab }
+        if selectedTab != .search {
+            lastPrimaryTab = selectedTab
+            // 同 tabSelection：切走前抓当前 tab 快照作侧滑下层；
+            // 已在搜索页时不抓，避免把搜索页自己拍进下层。
+            SearchReturnSnapshotStore.captureFromCurrentContext(
+                colorScheme: resolvedColorScheme)
+        }
         padShelfActive = false
         // 选中搜索 tab：系统搜索球随之形变为底部搜索条。
         selectedTab = .search

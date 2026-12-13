@@ -1405,11 +1405,10 @@ struct NowPlayingView: View {
     }
 
     private var shelfQualityText: String {
-        if player.servedQualityTrackKey == player.currentTrack?.playbackKey,
-           let served = player.servedQuality {
-            return AudioQuality.resolvedDisplayName(served)
-        }
-        return "音质"
+        // Single source of truth in PlayerService: the served tier
+        // actually playing (normalized), or 检测中 while resolving.
+        // The menu checkmark separately shows the user's selection.
+        player.servedQualityBadgeText
     }
 
     private func shelfTransportButton(_ icon: String, size: CGFloat,
@@ -3600,14 +3599,11 @@ struct NowPlayingScrubber: View {
     }
 
     private var qualityDisplayName: String {
-        // A resolver finishes asynchronously.  Do not let a late result from
-        // the previous track leak into the compact player while the new URL
-        // is still being resolved.
-        if player.servedQualityTrackKey == player.currentTrack?.playbackKey,
-           let served = player.servedQuality {
-            return AudioQuality.resolvedDisplayName(served)
-        }
-        return "检测中"
+        // Single source of truth in PlayerService: the served tier
+        // actually playing (normalized), or 检测中 while resolving.
+        // PlayerService guards the track key internally, so a late
+        // result from the previous track cannot leak in here.
+        player.servedQualityBadgeText
     }
 }
 

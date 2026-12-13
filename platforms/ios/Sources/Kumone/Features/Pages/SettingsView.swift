@@ -402,7 +402,7 @@ struct SettingsView: View {
         .accessibilityLabel("关闭设置")
     }
 
-    /// 头部图标：用户深浅两版波浪图（SettingsHeaderIcon），
+    /// 头部图标：Cyanic 深浅两版新图标（SettingsHeaderIcon），
     /// 尺寸与圆角对齐 MeloX 头部（28×28、连续圆角 7）。
     private var appIconImage: some View {
         SettingsHeaderIconView()

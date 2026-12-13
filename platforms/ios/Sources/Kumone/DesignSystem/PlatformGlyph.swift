@@ -1,17 +1,22 @@
+import Foundation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
 
-/// 平台线条图标：网易云 / QQ / 酷狗 / 汽水各一枚简约线条标，
-/// SwiftUI Shape 矢量绘制（不新增图片资源），24 网格统一
-/// 线宽（尺寸的 8.2%）、圆角端点与连接、单色。
+/// 平台线条图标：按用户提供的字形图重绘四枚简约线条标——
+/// 酷狗 = 圆圈内字母 K、QQ = 八分音符、网易云 = 螺旋唱片纹、
+/// 汽水 = 水滴。SwiftUI Shape 矢量绘制（不新增图片资源），
+/// 24 网格统一线宽（尺寸的 8.2%）、圆角端点与连接、单色。
+/// 图标裸显示，不自带圆圈衬底或玻璃容器（酷狗的圆是字形
+/// 本身）；按钮的系统玻璃形态由调用处的工具栏/菜单负责。
 ///
-/// 颜色不写死：描边与填充都走前景色语义（foregroundStyle），
-/// 深色场景下为白、浅色场景下为黑，菜单内跟随系统菜单前景色；
-/// 需要固定颜色的场景（封面角标、选中胶囊等）由调用处
-/// 显式设置 foregroundStyle。平台切换按钮本体与菜单内各行
-/// 共用同一套图标，切平台后按钮图标随之更新。
+/// 颜色不写死：描边走前景色语义（foregroundStyle），调用处
+/// 以 .primary 渲染时浅色模式为黑、深色模式为白，并随 App
+/// 内手动深浅切换（preferredColorScheme）同步变化；选中态
+/// （强调色胶囊、菜单强调色、封面角标等）由调用处显式设置
+/// foregroundStyle。平台切换按钮本体与菜单内各行共用同一套
+/// 图标，切平台后按钮图标随之更新。
 struct PlatformGlyph: View {
     let platform: LXCatalogPlatform
     /// 图标边长（pt）。菜单小图标与按钮图标两档由调用处传入，
@@ -22,44 +27,39 @@ struct PlatformGlyph: View {
         Group {
             switch platform {
             case .aggregate:
-                // 聚合不是真实平台品牌，保持原有系统图标。
+                // 聚合不是真实平台品牌，保持原有系统图标；
+                // 颜色同样走前景色语义，不再写死强调色。
                 Image(systemName: "square.stack.3d.up.fill")
                     .resizable()
                     .scaledToFit()
                     .frame(width: size, height: size)
-                    .foregroundStyle(Theme.accent)
             default:
-                ZStack {
-                    PlatformLineShape(platform: platform)
-                        .stroke(style: StrokeStyle(
-                            lineWidth: size * 0.082,
-                            lineCap: .round,
-                            lineJoin: .round
-                        ))
-                    PlatformLineDotsShape(platform: platform)
-                        .fill()
-                }
-                .frame(width: size, height: size)
+                PlatformLineShape(platform: platform)
+                    .stroke(style: StrokeStyle(
+                        lineWidth: size * 0.082,
+                        lineCap: .round,
+                        lineJoin: .round
+                    ))
+                    .frame(width: size, height: size)
             }
         }
         .accessibilityHidden(true)
     }
 }
 
-/// 未登录 / 头像加载中时替代平台头像的占位：浅色圆底 +
-/// 居中线条图标，按前景色渲染（深色模式白、浅色模式黑）。
+/// 未登录 / 头像加载中时替代平台头像的占位：裸线条图标
+/// 居中，不画圆形衬底；调用处的圆形裁剪是头像照片的
+/// 裁剪语义，与图标容器无关。按 .primary 渲染，深色
+/// 模式白、浅色模式黑，随 App 内深浅切换同步变化。
 struct PlatformMarkPlaceholder: View {
     let platform: LXCatalogPlatform
     let size: CGFloat
 
     var body: some View {
-        ZStack {
-            Circle().fill(Color.secondary.opacity(0.14))
-            PlatformGlyph(platform: platform, size: size * 0.58)
-                .foregroundStyle(.primary)
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
+        PlatformGlyph(platform: platform, size: size * 0.72)
+            .foregroundStyle(.primary)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 
@@ -97,18 +97,18 @@ private struct PlatformLineGrid {
         ))
     }
 
-    func roundedRect(x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, r: CGFloat) -> Path {
-        Path(roundedRect: CGRect(
-            x: originX + x * scale,
-            y: originY + y * scale,
-            width: w * scale,
-            height: h * scale
-        ), cornerRadius: r * scale)
+    func ellipse(cx: CGFloat, cy: CGFloat, rx: CGFloat, ry: CGFloat) -> Path {
+        Path(ellipseIn: CGRect(
+            x: originX + (cx - rx) * scale,
+            y: originY + (cy - ry) * scale,
+            width: 2 * rx * scale,
+            height: 2 * ry * scale
+        ))
     }
 }
 
-/// 线条轮廓（描边部分）：网易云唱片纹、QQ 企鹅轮廓、
-/// 酷狗耳机与狗耳、汽水气泡。
+/// 四枚平台字形（描边线条）：酷狗圆内 K、QQ 八分音符、
+/// 网易云螺旋唱片纹、汽水水滴。
 private struct PlatformLineShape: Shape {
     let platform: LXCatalogPlatform
 
@@ -116,91 +116,61 @@ private struct PlatformLineShape: Shape {
         let g = PlatformLineGrid(rect: rect)
         var path = Path()
         switch platform {
-        case .wy:
-            // 唱片：外圈 + 纹路内圈（中心点在填充层）。
-            path.addPath(g.circle(cx: 12, cy: 12, r: 9.3))
-            path.addPath(g.circle(cx: 12, cy: 12, r: 5.9))
-        case .tx:
-            // 企鹅：头身一体轮廓 + 肚皮弧 + 围巾弧 + 喙 + 脚。
-            path.move(to: g.point(12, 3.0))
-            path.addCurve(to: g.point(6.8, 7.6),
-                          control1: g.point(9.2, 3.0), control2: g.point(6.8, 5.0))
-            path.addCurve(to: g.point(6.2, 14.5),
-                          control1: g.point(6.8, 10.2), control2: g.point(6.2, 12.2))
-            path.addCurve(to: g.point(12, 20.2),
-                          control1: g.point(6.6, 17.8), control2: g.point(9.0, 20.2))
-            path.addCurve(to: g.point(17.8, 14.5),
-                          control1: g.point(15.0, 20.2), control2: g.point(17.4, 17.8))
-            path.addCurve(to: g.point(17.2, 7.6),
-                          control1: g.point(17.8, 12.2), control2: g.point(17.2, 10.2))
-            path.addCurve(to: g.point(12, 3.0),
-                          control1: g.point(17.2, 5.0), control2: g.point(14.8, 3.0))
-            path.closeSubpath()
-            // 肚皮
-            path.move(to: g.point(8.6, 19.6))
-            path.addCurve(to: g.point(12, 14.4),
-                          control1: g.point(8.4, 16.6), control2: g.point(9.8, 14.4))
-            path.addCurve(to: g.point(15.4, 19.6),
-                          control1: g.point(14.2, 14.4), control2: g.point(15.6, 16.6))
-            // 围巾
-            path.move(to: g.point(7.7, 12.1))
-            path.addCurve(to: g.point(16.3, 12.1),
-                          control1: g.point(9.8, 13.3), control2: g.point(14.2, 13.3))
-            // 喙
-            path.move(to: g.point(10.8, 9.2))
-            path.addLine(to: g.point(12, 10.3))
-            path.addLine(to: g.point(13.2, 9.2))
-            // 脚
-            path.move(to: g.point(8.3, 21.3))
-            path.addLine(to: g.point(11.0, 21.3))
-            path.move(to: g.point(13.0, 21.3))
-            path.addLine(to: g.point(15.7, 21.3))
         case .kg:
-            // 耳机：头梁 + 两侧耳罩，头梁上两只狗耳。
-            path.move(to: g.point(5.2, 16.5))
-            path.addLine(to: g.point(5.2, 12.8))
-            path.addCurve(to: g.point(12, 5.6),
-                          control1: g.point(5.2, 8.6), control2: g.point(8.2, 5.6))
-            path.addCurve(to: g.point(18.8, 12.8),
-                          control1: g.point(15.8, 5.6), control2: g.point(18.8, 8.6))
-            path.addLine(to: g.point(18.8, 16.5))
-            path.addPath(g.roundedRect(x: 3.1, y: 13.0, w: 4.2, h: 6.8, r: 2.0))
-            path.addPath(g.roundedRect(x: 16.7, y: 13.0, w: 4.2, h: 6.8, r: 2.0))
-            // 狗耳
-            path.move(to: g.point(7.4, 6.6))
-            path.addLine(to: g.point(8.4, 3.6))
-            path.addLine(to: g.point(10.4, 5.4))
-            path.move(to: g.point(16.6, 6.6))
-            path.addLine(to: g.point(15.6, 3.6))
-            path.addLine(to: g.point(13.6, 5.4))
-        case .sd:
-            // 气泡：大小三枚错落上升（小气泡点在填充层）。
-            path.addPath(g.circle(cx: 10.2, cy: 14.6, r: 5.6))
-            path.addPath(g.circle(cx: 16.8, cy: 8.6, r: 3.3))
-            path.addPath(g.circle(cx: 18.3, cy: 15.7, r: 2.2))
-        case .aggregate:
-            break
-        }
-        return path
-    }
-}
-
-/// 线条图标的填充点：唱片中心、企鹅眼睛、汽水小气泡。
-private struct PlatformLineDotsShape: Shape {
-    let platform: LXCatalogPlatform
-
-    func path(in rect: CGRect) -> Path {
-        let g = PlatformLineGrid(rect: rect)
-        var path = Path()
-        switch platform {
-        case .wy:
-            path.addPath(g.circle(cx: 12, cy: 12, r: 1.5))
+            // 酷狗：圆圈（字形本身）+ 圈内字母 K。
+            path.addPath(g.circle(cx: 12, cy: 12, r: 9.3))
+            // K 竖画
+            path.move(to: g.point(9.0, 7.0))
+            path.addLine(to: g.point(9.0, 17.0))
+            // K 上斜画
+            path.move(to: g.point(9.0, 12.3))
+            path.addLine(to: g.point(15.4, 7.0))
+            // K 下斜画
+            path.move(to: g.point(10.0, 11.7))
+            path.addLine(to: g.point(15.6, 17.0))
         case .tx:
-            path.addPath(g.circle(cx: 9.7, cy: 7.7, r: 0.85))
-            path.addPath(g.circle(cx: 14.3, cy: 7.7, r: 0.85))
+            // QQ：八分音符——符头椭圆 + 斜符干 + 旗形叶。
+            path.addPath(g.ellipse(cx: 9.7, cy: 17.0, rx: 5.1, ry: 3.8))
+            // 符干：符头右上斜升至旗根
+            path.move(to: g.point(14.3, 15.8))
+            path.addLine(to: g.point(16.6, 4.6))
+            // 旗：上沿扫向右上尖端，下沿回落符干中段
+            path.move(to: g.point(16.6, 4.6))
+            path.addCurve(to: g.point(21.9, 3.1),
+                          control1: g.point(18.6, 4.4), control2: g.point(20.4, 3.8))
+            path.addCurve(to: g.point(17.0, 11.6),
+                          control1: g.point(20.6, 5.8), control2: g.point(18.6, 9.2))
+        case .wy:
+            // 网易云：螺旋唱片纹。外端起于左上（225°），
+            // 逆时针向内绕 630°（1.75 圈），半径 9.4→2.5，
+            // 内端收在中心右上，中心留唱片孔。采样折线
+            // 逼近阿基米德螺旋，圆角连接保证平滑。
+            let steps = 120
+            for step in 0...steps {
+                let t = CGFloat(step) / CGFloat(steps)
+                let angle = (225.0 - 630.0 * Double(t)) * Double.pi / 180.0
+                let radius = 9.4 - 6.9 * t
+                let point = g.point(12 + radius * CGFloat(cos(angle)),
+                                    12.4 + radius * CGFloat(sin(angle)))
+                if step == 0 {
+                    path.move(to: point)
+                } else {
+                    path.addLine(to: point)
+                }
+            }
         case .sd:
-            path.addPath(g.circle(cx: 6.8, cy: 6.6, r: 1.1))
-        case .kg, .aggregate:
+            // 汽水：水滴——尖端在上、圆腹在下。
+            path.move(to: g.point(12.7, 3.0))
+            path.addCurve(to: g.point(19.6, 15.4),
+                          control1: g.point(16.8, 7.6), control2: g.point(19.6, 11.0))
+            path.addCurve(to: g.point(12.0, 20.6),
+                          control1: g.point(19.6, 18.6), control2: g.point(16.4, 20.6))
+            path.addCurve(to: g.point(4.6, 15.4),
+                          control1: g.point(7.6, 20.6), control2: g.point(4.6, 18.6))
+            path.addCurve(to: g.point(12.7, 3.0),
+                          control1: g.point(4.6, 11.0), control2: g.point(8.2, 7.4))
+            path.closeSubpath()
+        case .aggregate:
             break
         }
         return path

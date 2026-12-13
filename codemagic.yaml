@@ -55,7 +55,7 @@ workflows:
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/${APP_NAME}.app
           plutil -p dist/Payload/${APP_NAME}.app/Info.plist | grep -E "CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion"
-          ditto -c -k --sequesterRsrc --keepParent dist/Payload dist/EchoMusic-full-ios26-unsigned.ipa
+          ditto -c -k --sequesterRsrc --keepParent dist/Payload dist/Cyanic-full-ios26-unsigned.ipa
     artifacts:
       - platforms/ios/ios/dist/*.ipa
       - platforms/ios/ios/build.log

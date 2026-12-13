@@ -102,14 +102,19 @@ struct LocalPlaylistsView: View {
                 Menu {
                     Section("切换平台") {
                         ForEach(LXCatalogPlatform.switcherCases) { platform in
+                            // 菜单行：图标在前、文字在后（Label 形态），
+                            // 不加对勾；选中态以文字加粗 + 图标强调色区分。
+                            let selected = platform == (settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform)
                             Button {
                                 settings.homeRecommendationMode = platform == .wy ? .netease : .lx
                                 settings.homeRecommendationPlatform = platform
                             } label: {
-                                HStack(spacing: 8) {
-                                    PlatformGlyph(platform: platform, size: 28)
-                                        .foregroundStyle(.primary)
+                                Label {
                                     Text(platform.displayName)
+                                        .font(.body.weight(selected ? .bold : .regular))
+                                } icon: {
+                                    PlatformGlyph(platform: platform, size: 20)
+                                        .foregroundStyle(selected ? Theme.accent : .primary)
                                 }
                             }
                         }
@@ -442,10 +447,10 @@ private struct ImportedPlaylistCover: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             if let badge = Self.badge(for: playlist) {
+                // 来源角标裸图标：不套圆底/描边圈，靠阴影在
+                // 封面上保持可读。
                 badgeView(badge)
                     .frame(width: 18, height: 18)
-                    .clipShape(Circle())
-                    .overlay { Circle().strokeBorder(.white, lineWidth: 1) }
                     .padding(4)
             }
         }
@@ -468,13 +473,11 @@ private struct ImportedPlaylistCover: View {
     private func badgeView(_ badge: Badge) -> some View {
         switch badge {
         case .catalog(let platform):
-            // 来源角标压在封面上：深色圆底 + 白色线条图标，
-            // 任意封面下都看得清。
-            ZStack {
-                Circle().fill(.black.opacity(0.45))
-                PlatformGlyph(platform: platform, size: 12)
-                    .foregroundStyle(.white)
-            }
+            // 来源角标压在封面上：裸白色线条图标 + 阴影，
+            // 不套圆形衬底，任意封面下靠阴影保持可读。
+            PlatformGlyph(platform: platform, size: 13)
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.55), radius: 2, y: 0.5)
         }
     }
 
@@ -572,11 +575,10 @@ struct LikedSongsView: View {
                                 Image(systemName: "iphone")
                                     .font(.system(size: 13, weight: .semibold))
                             }
+                            // 选中态不用对勾：胶囊变强调色 +
+                            // 文字加粗区分（图标随前景色变白）。
                             Text(option.rawValue)
-                            if selected {
-                                Image(systemName: "checkmark")
-                                    .font(.caption2.weight(.bold))
-                            }
+                                .font(.system(size: 13, weight: selected ? .bold : .medium))
                         }
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(selected ? .white : .primary)

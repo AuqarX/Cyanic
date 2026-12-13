@@ -779,16 +779,18 @@ struct HomeView: View {
                     Menu {
                         Section("首页推荐平台") {
                             ForEach(homePlatforms) { platform in
+                                // 菜单行：图标在前、文字在后（Label 形态），
+                                // 不加对勾；选中态以文字加粗 + 图标强调色区分。
+                                let selected = isHomePlatform(platform)
                                 Button {
                                     selectHomePlatform(platform)
                                 } label: {
-                                    HStack(spacing: 8) {
-                                        PlatformGlyph(platform: platform, size: 28)
-                                            .foregroundStyle(.primary)
+                                    Label {
                                         Text(platform.displayName)
-                                        if isHomePlatform(platform) {
-                                            Image(systemName: "checkmark")
-                                        }
+                                            .font(.body.weight(selected ? .bold : .regular))
+                                    } icon: {
+                                        PlatformGlyph(platform: platform, size: 20)
+                                            .foregroundStyle(selected ? Theme.accent : .primary)
                                     }
                                 }
                             }
@@ -1408,7 +1410,10 @@ struct HomeView: View {
                     } label: {
                         HStack(spacing: 5) {
                             PlatformGlyph(platform: platform, size: 16)
+                            // 选中态不用对勾：胶囊变强调色 +
+                            // 文字加粗区分（图标随前景色变白）。
                             Text(platform.displayName)
+                                .font(.system(size: 13, weight: isHomePlatform(platform) ? .bold : .medium))
                         }
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(isHomePlatform(platform) ? .white : .primary)
@@ -2017,23 +2022,19 @@ struct FeatureCard: View {
 #if os(iOS)
 struct HomePlatformBadge: View {
     let platform: LXCatalogPlatform
-    /// Stays under the 44pt bar height, so the badge stays a circle.
+    /// 按钮本体占位边长（工具栏 44pt 高度内）；图标裸显示，
+    /// 不自绘圆底/描边圈，系统玻璃形态由工具栏项负责。
     var size: CGFloat = 42
 
     var body: some View {
-        ZStack {
-            Circle().fill(.ultraThinMaterial)
-            // 按钮本体显示当前平台的线条图标，切平台后随之更新；
-            // 前景色渲染，深色下白、浅色下黑。
-            PlatformGlyph(platform: platform, size: size * 0.58)
-                .foregroundStyle(.primary)
-        }
-        .frame(width: size, height: size)
-        .clipShape(Circle())
-        .overlay {
-            Circle().strokeBorder(Color.primary.opacity(0.28), lineWidth: 1.4)
-        }
-        .fixedSize()
+        // 按钮本体显示当前平台的线条图标，切平台后随之更新；
+        // .primary 渲染，深色下白、浅色下黑，随 App 内
+        // 手动深浅切换同步变化。
+        PlatformGlyph(platform: platform, size: size * 0.62)
+            .foregroundStyle(.primary)
+            .frame(width: size, height: size)
+            .contentShape(Rectangle())
+            .fixedSize()
     }
 }
 #endif

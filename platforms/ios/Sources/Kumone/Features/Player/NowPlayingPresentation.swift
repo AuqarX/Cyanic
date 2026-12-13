@@ -90,6 +90,13 @@ enum NowPlayingPresentationMetrics {
     /// 轻甩即可收回。
     static let edgeDismissDistance: CGFloat = 72
     static let edgeDismissVelocity: CGFloat = 550
+    /// 方向锁定距离：手指移动达到此距离即判定方向并
+    /// 接管/放弃。必须小于 UIScrollView pan 与系统 zoom
+    /// 交互收回 pan 的起步阈值（约 10pt），边缘 pan 才
+    /// 能在仲裁中先 begin、让对方 fail；竖向主导时在
+    /// 此距离即 fail，歌词滚动在原有阈值处照常开始，
+    /// 不增加可感知延迟。
+    static let edgeDismissLockDistance: CGFloat = 8
 
     static func shouldEdgeDismiss(
         translation: CGFloat,
@@ -319,13 +326,80 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     }
 }
 
-/// 左边缘侧滑收回的 UIKit pan 安装器：手势挂在窗口上，
-/// 只接收左边缘触发带（edgeDismissWidth，整高）内起手
-/// 的触摸，带外横滑（切歌、货架、进度拖动）完全不经
-/// 过这条手势；横向主导才接管，竖滑留给歌词滚动。
-/// 上层盖着 sheet/歌手页/弹窗时顶层 VC 不是播放页宿
-/// 主，不接管，侧滑只作用于播放页本身。接管后把位移
-/// 与速度回给呈现层做跟手与松手判定。
+/// 带早期方向锁定的 pan：移动达到 edgeDismissLockDistance
+/// 即按累计位移判定方向——右向横向主导立刻 begin，竖向
+/// 主导或左滑立刻 fail。普通 UIPanGestureRecognizer 在
+/// 约 10pt 处才 begin，与 UIScrollView pan、系统 zoom
+/// 交互收回 pan 同阈值竞速且通常落败（对方先 begin 后
+/// 本手势被 fail，整段触摸再无机会）；用瞬时速度在
+/// gestureRecognizerShouldBegin 里判方向同样不可靠，
+/// begin 决策瞬间速度常接近 0 或被纵向抖动主导。方向
+/// 锁改用累计位移并提前到 8pt，先于对方 begin，靠
+/// simultaneous=false 让对方 fail；竖滑在 8pt 处 fail，
+/// 滚动仍在原阈值开始。begin 后交回 super 维护位移与
+/// 速度采样，跟手与松手判定不变。
+private final class EdgeDismissPanGestureRecognizer: UIPanGestureRecognizer {
+    private var startLocation: CGPoint?
+    private var directionLocked = false
+    /// 方向锁定瞬间的横向累计位移。锁定那一帧不调用
+    /// super.touchesMoved（保住 began 的单独投递），
+    /// pan.translation 在 began 回调时尚未更新到锁定
+    /// 点，协调器以此值作跟手零点，页面从 0 平滑跟起。
+    private(set) var lockTranslationX: CGFloat = 0
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        directionLocked = false
+        lockTranslationX = 0
+        startLocation = touches.first?.location(in: view)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        if directionLocked {
+            super.touchesMoved(touches, with: event)
+            return
+        }
+        guard touches.count == 1,
+              let startLocation,
+              let touch = touches.first else {
+            state = .failed
+            return
+        }
+        let location = touch.location(in: view)
+        let dx = location.x - startLocation.x
+        let dy = location.y - startLocation.y
+        guard max(abs(dx), abs(dy)) >= NowPlayingPresentationMetrics.edgeDismissLockDistance else {
+            return
+        }
+        directionLocked = true
+        if dx > 0, dx >= abs(dy) {
+            lockTranslationX = dx
+            state = .began
+        } else {
+            state = .failed
+        }
+    }
+
+    override func reset() {
+        super.reset()
+        startLocation = nil
+        directionLocked = false
+        lockTranslationX = 0
+    }
+}
+
+/// 左边缘侧滑收回的 UIKit pan 安装器：手势挂在播放页
+/// 宿主视图（顶层 presented VC 的 view）上，与系统
+/// zoom 收回 pan 同层级，再靠早期方向锁赢下仲裁；
+/// 挂窗口层级太浅，歌词滚动与系统收回 pan 都更深、
+/// 先 begin，窗口 pan 恒被 fail（#76 真机侧滑全失效
+/// 的主因）。只接收左边缘触发带（edgeDismissWidth，
+/// 整高）内起手的触摸，带外横滑（切歌、货架、进度
+/// 拖动）完全不经过这条手势；横向主导才接管，竖滑
+/// 留给歌词滚动。sheet/歌手页/弹窗盖在上层时其视图
+/// 不在宿主视图子树内，触摸根本落不到这条手势，另
+/// 有顶层守卫双保险。接管后把位移与速度回给呈现层
+/// 做跟手与松手判定。
 private struct NowPlayingEdgeDismissInstaller: UIViewControllerRepresentable {
     var onDragChanged: (CGFloat) -> Void
     var onDragEnded: (CGFloat, CGFloat) -> Void
@@ -360,8 +434,8 @@ private struct NowPlayingEdgeDismissInstaller: UIViewControllerRepresentable {
 
     final class InstallerViewController: UIViewController {
         weak var coordinator: Coordinator?
-        private var pan: UIPanGestureRecognizer?
-        private weak var installedWindow: UIWindow?
+        private var pan: EdgeDismissPanGestureRecognizer?
+        private weak var installedView: UIView?
 
         override func viewDidLoad() {
             super.viewDidLoad()
@@ -379,26 +453,54 @@ private struct NowPlayingEdgeDismissInstaller: UIViewControllerRepresentable {
             installIfNeeded()
         }
 
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            // 入窗即装：didMove 时 view.window 常为 nil，
+            // 只靠 didMove/viewDidAppear/update 三处重试仍
+            // 可能错过窗口已就绪而 SwiftUI 不再 update 的
+            // 时机；viewDidMoveToWindow 是入窗的确定回调。
+            if view.window != nil {
+                installIfNeeded()
+            }
+        }
+
         func installIfNeeded() {
-            guard pan == nil, let coordinator, let window = view.window else { return }
-            let recognizer = UIPanGestureRecognizer(
+            guard pan == nil, let coordinator, let targetView = resolveTargetView() else { return }
+            let recognizer = EdgeDismissPanGestureRecognizer(
                 target: coordinator,
                 action: #selector(Coordinator.handlePan(_:))
             )
             recognizer.delegate = coordinator
             recognizer.maximumNumberOfTouches = 1
-            window.addGestureRecognizer(recognizer)
+            targetView.addGestureRecognizer(recognizer)
             pan = recognizer
-            installedWindow = window
+            installedView = targetView
             coordinator.installerView = view
         }
 
         func uninstall() {
             if let pan {
-                installedWindow?.removeGestureRecognizer(pan)
+                (installedView ?? pan.view)?.removeGestureRecognizer(pan)
             }
             pan = nil
-            installedWindow = nil
+            installedView = nil
+        }
+
+        /// 手势挂载点：顶层 presented VC 的 view（播放页
+        /// 宿主视图）。与系统 zoom 收回 pan 同层级、且
+        /// sheet 等上层呈现的视图不在其子树内，天然隔
+        /// 离；解析不到（呈现链异常）时退回窗口，靠顶层
+        /// 守卫兜底，行为不劣于旧实现。
+        private func resolveTargetView() -> UIView? {
+            guard let window = view.window else { return nil }
+            var top = window.rootViewController
+            while let presented = top?.presentedViewController {
+                top = presented
+            }
+            if let topView = top?.view, view.isDescendant(of: topView) {
+                return topView
+            }
+            return window
         }
     }
 
@@ -407,22 +509,23 @@ private struct NowPlayingEdgeDismissInstaller: UIViewControllerRepresentable {
         var onDragEnded: ((CGFloat, CGFloat) -> Void)?
         var onDragCancelled: (() -> Void)?
         weak var installerView: UIView?
-        /// pan 接管瞬间的累计位移：跟手位移以它为零点，
-        /// 页面从 0 平滑跟起，不跳 pan 的起步阈值那一截。
+        /// 方向锁定瞬间的横向累计位移：跟手位移以它为
+        /// 零点，页面从 0 平滑跟起，不跳锁定距离那一截。
         private var beginTranslationX: CGFloat = 0
 
         @objc func handlePan(_ pan: UIPanGestureRecognizer) {
-            guard let window = pan.view else { return }
-            let translation = pan.translation(in: window)
+            guard let hostView = pan.view else { return }
+            let translation = pan.translation(in: hostView)
             switch pan.state {
             case .began:
-                beginTranslationX = translation.x
+                beginTranslationX = (pan as? EdgeDismissPanGestureRecognizer)?.lockTranslationX
+                    ?? translation.x
             case .changed:
                 onDragChanged?(translation.x - beginTranslationX)
             case .ended:
                 onDragEnded?(
                     translation.x - beginTranslationX,
-                    pan.velocity(in: window).x
+                    pan.velocity(in: hostView).x
                 )
             case .cancelled, .failed:
                 onDragCancelled?()
@@ -435,50 +538,58 @@ private struct NowPlayingEdgeDismissInstaller: UIViewControllerRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldReceive touch: UITouch
         ) -> Bool {
-            guard let window = gestureRecognizer.view else { return false }
+            guard let hostView = gestureRecognizer.view else { return false }
+            // 顶层守卫在收触摸时判定：sheet/歌手页/弹窗
+            // 覆盖时直接不参与本段触摸的仲裁，不拖慢上层
+            // 页面的滚动与返回手势。
+            guard isPlayerTopmost(hostView: hostView) else { return false }
             // 只接左边缘触发带内起手的触摸：起手点在带外
             // 的横滑不进入这条手势，切歌/货架/进度不受影
-            // 响；触发带整高，任意纵向位置起手均可。
-            return touch.location(in: window).x
+            // 响；触发带整高，任意纵向位置起手均可。宿主
+            // 视图满屏且不随跟手位移移动（位移在 SwiftUI
+            // 内容层），坐标即屏幕坐标。
+            return touch.location(in: hostView).x
                 <= NowPlayingPresentationMetrics.edgeDismissWidth
         }
 
         func gestureRecognizerShouldBegin(
             _ gestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
-                  let window = pan.view as? UIWindow else { return false }
-            // 上层盖着 sheet/歌手页/弹窗时不接管；呈现转
-            // 场进行中也不重复接管。
-            guard isPlayerTopmost(in: window) else { return false }
-            // 横向意图明确才接管：向右且横向速度占主导，
-            // 竖滑留给歌词滚动，左滑不收回。
-            let velocity = pan.velocity(in: window)
-            return velocity.x > 0 && abs(velocity.x) > abs(velocity.y)
+            // 方向已由 EdgeDismissPanGestureRecognizer 的
+            // 累计位移锁判定（右向横向主导才置 began），
+            // 这里不再用瞬时速度二次判方向——begin 决策
+            // 瞬间速度常接近 0 或被纵向抖动主导，旧实现
+            // 的速度门是侧滑大面积失效的另一主因。只复核
+            // 顶层守卫，防收触摸到 begin 之间上层呈现变化。
+            guard let hostView = gestureRecognizer.view else { return false }
+            return isPlayerTopmost(hostView: hostView)
         }
 
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
+            // 不与任何手势同时识别：本手势靠 8pt 方向锁
+            // 先于滚动/系统收回 pan begin，begin 后对方被
+            // fail；竖滑时本手势在 8pt 处先 fail，对方照
+            // 常 begin。歌词纵向滚动、下滑收回、带外切歌
+            // 均不受影响。
             false
         }
 
-        /// 顶层 VC 的视图是安装器视图的祖先，才说明播放
-        /// 页宿主就是当前顶层（无 sheet/歌手页覆盖）。
-        private func isPlayerTopmost(in window: UIWindow) -> Bool {
-            guard let installerView else { return false }
+        /// 顶层 presented VC 的视图包含安装器视图，才说
+        /// 明播放页宿主就是当前顶层（无 sheet/歌手页覆
+        /// 盖）；呈现转场进行中不接管。手势挂在宿主视
+        /// 图上时上层呈现的触摸本就落不到这里，此守卫
+        /// 覆盖退回窗口挂载与呈现链变化的情形。
+        private func isPlayerTopmost(hostView: UIView) -> Bool {
+            guard let installerView, let window = hostView.window else { return false }
             var top = window.rootViewController
             while let presented = top?.presentedViewController {
                 top = presented
             }
             guard let top, top.transitionCoordinator == nil else { return false }
-            var current: UIView? = installerView
-            while let view = current {
-                if view === top.view { return true }
-                current = view.superview
-            }
-            return false
+            return installerView.isDescendant(of: top.view)
         }
     }
 }
