@@ -536,9 +536,12 @@ struct MyProfileView: View {
             guard qqMusic.isLoggedIn else { return }
             let account = PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
             applyHeaderCounts(platform: .tx, cache: cache, account: account, started: started)
+            // Capture on the main actor: the fetch closure is
+            // nonisolated and cannot touch the session store.
+            let qqCookie = qqMusic.cookie
             async let profileRefresh: Void = qqMusic.refreshProfile()
             async let summaries = loadHeaderSummaries(cache: cache, account: account) {
-                guard let cookie = qqMusic.cookie else { return nil }
+                guard let cookie = qqCookie else { return nil }
                 let lists = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
                 var seen = Set<String>()
                 return lists.filter { seen.insert($0.id).inserted }.map {
@@ -582,9 +585,12 @@ struct MyProfileView: View {
             guard qishui.isLoggedIn else { return }
             let account = PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId)
             applyHeaderCounts(platform: .sd, cache: cache, account: account, started: started)
+            // Capture on the main actor: the fetch closure is
+            // nonisolated and cannot touch the session store.
+            let qishuiCredential = qishui.credential
             async let profileRefresh: Void = qishui.refreshProfile()
             async let summaries = loadHeaderSummaries(cache: cache, account: account) {
-                guard let credential = qishui.credential else { return nil }
+                guard let credential = qishuiCredential else { return nil }
                 let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
                 var seen = Set<String>()
                 return lists.filter { seen.insert($0.id).inserted }.map {
