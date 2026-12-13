@@ -287,52 +287,6 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     }
 }
 
-/// Japanese lyric annotation mode. The legacy boolean is migrated below so
-/// existing installations keep their previous romaji preference.
-enum LyricsAnnotation: String, CaseIterable, Identifiable {
-    case off
-    case romaji
-    case furigana
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .off: return String(localized: "关闭")
-        case .romaji: return String(localized: "罗马音")
-        case .furigana: return String(localized: "汉字读音")
-        }
-    }
-}
-
-/// Controls how synced lyric lines are rendered. The AMLL option follows the
-/// Apple Music-style presentation: larger focused lines, softer surrounding
-/// lines, and a live word-timed fill when the source provides word timings.
-enum LyricsDisplayStyle: String, CaseIterable, Identifiable {
-    case standard
-    case amll
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .standard: return String(localized: "标准歌词")
-        case .amll: return String(localized: "Apple Music / AMLL")
-        }
-    }
-
-    var explanation: String {
-        switch self {
-        case .standard: return String(localized: "保持当前歌词布局与逐字高亮")
-        case .amll: return String(localized: "Apple Music 风格聚焦歌词；长按歌词区域可快速切换")
-        }
-    }
-
-    mutating func toggle() {
-        self = self == .standard ? .amll : .standard
-    }
-}
-
 #if os(iOS)
 enum NowPlayingMode: String, CaseIterable, Identifiable {
     case classic
@@ -362,28 +316,6 @@ enum NowPlayingMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// Where the live lyric line sits on the system Now Playing surface
-/// (lock screen, Control Center, Dynamic Island).
-enum LockScreenLyricPosition: String, CaseIterable, Identifiable {
-    /// Lyric takes the title row; 「歌名·歌手名」 moves to the artist row.
-    case titleBar
-    /// 「歌名·歌手名」 stays in the title row; lyric takes the artist row.
-    case artistBar
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .titleBar: return "歌名栏（推荐，兼容多数车机）"
-        case .artistBar: return "歌手栏（保留原歌名）"
-        }
-    }
-}
-#endif
-
-/// The home page has one recommendation family at a time. The platform used
-/// by LX recommendations is configured separately so aggregate search never
-/// accidentally becomes the home page provider.
 enum HomeRecommendationMode: String, CaseIterable, Identifiable {
     case lx
     case netease
@@ -462,17 +394,7 @@ final class SettingsManager: ObservableObject {
         static let lockScreenImmersiveArtwork = "settings.lockScreenImmersiveArtwork"
         static let lockScreenAnimatedAutoPlay = "settings.lockScreenAnimatedAutoPlay"
         static let lockScreenAnimatedLowResolution = "settings.lockScreenAnimatedLowResolution"
-        static let lockScreenLyrics = "settings.lockScreenLyrics"
-        static let lockScreenLyricPosition = "settings.lockScreenLyricPosition"
         #endif
-        static let showTranslation = "settings.showLyricsTranslation"
-        static let showRomaji = "settings.showLyricsRomaji"
-        static let lyricsAnnotation = "settings.lyricsAnnotation"
-        static let lyricsDisplayStyle = "settings.lyricsDisplayStyle"
-        static let verbatimLyrics = "settings.verbatimLyrics"
-        static let lyricsOffset = "settings.lyricsOffset"
-        static let lyricsCurrentColor = "settings.lyricsCurrentColor"
-        static let lyricsInactiveColor = "settings.lyricsInactiveColor"
         static let volume = "settings.volume"
         static let fmMode = "settings.fmMode"
         static let unblock = "settings.enableUnblock"
@@ -536,29 +458,7 @@ final class SettingsManager: ObservableObject {
         }
     }
 
-    /// 锁屏与灵动岛实时歌词：开启后当前歌词行随播放滚动写进系统
-    /// Now Playing 信息（锁屏播放器、控制中心、灵动岛同一份数据）。
-    /// 默认开 + 歌手栏，与此前「歌词显示在歌手行」的既有行为一致。
-    @Published var lockScreenLyricsEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(lockScreenLyricsEnabled, forKey: Keys.lockScreenLyrics)
-            NowPlayingManager.shared.refreshLockScreenMetadata()
-        }
-    }
-
-    /// 实时歌词落在歌名栏还是歌手栏；切换后立即重写锁屏信息。
-    @Published var lockScreenLyricPosition: LockScreenLyricPosition {
-        didSet {
-            UserDefaults.standard.set(lockScreenLyricPosition.rawValue,
-                                      forKey: Keys.lockScreenLyricPosition)
-            NowPlayingManager.shared.refreshLockScreenMetadata()
-        }
-    }
     #endif
-
-    @Published var showLyricsTranslation: Bool {
-        didSet { UserDefaults.standard.set(showLyricsTranslation, forKey: Keys.showTranslation) }
-    }
 
     /// Check for updates on launch. When off, no update sheet appears
     /// automatically; the user can still check manually (#42).
@@ -569,41 +469,6 @@ final class SettingsManager: ObservableObject {
             UpdaterManager.shared.setAutomaticChecks(autoCheckUpdates)
             #endif
         }
-    }
-
-    /// Romaji line above Japanese lyrics.
-    @Published var showLyricsRomaji: Bool {
-        didSet { UserDefaults.standard.set(showLyricsRomaji, forKey: Keys.showRomaji) }
-    }
-
-    @Published var lyricsAnnotation: LyricsAnnotation {
-        didSet { UserDefaults.standard.set(lyricsAnnotation.rawValue, forKey: Keys.lyricsAnnotation) }
-    }
-
-    @Published var lyricsDisplayStyle: LyricsDisplayStyle {
-        didSet { UserDefaults.standard.set(lyricsDisplayStyle.rawValue, forKey: Keys.lyricsDisplayStyle) }
-    }
-
-    /// Karaoke-style word-by-word highlighting when the song has verbatim
-    /// (yrc) lyrics; falls back to line highlighting when it doesn't.
-    @Published var verbatimLyrics: Bool {
-        didSet { UserDefaults.standard.set(verbatimLyrics, forKey: Keys.verbatimLyrics) }
-    }
-
-    /// Positive values move the displayed lyric forward to compensate for a
-    /// source whose timestamps arrive slightly behind its audio.
-    @Published var lyricsOffset: Double {
-        didSet { UserDefaults.standard.set(lyricsOffset, forKey: Keys.lyricsOffset) }
-    }
-
-    /// 正在唱的那一句的颜色（十六进制，如 #FFFFFF）。
-    @Published var lyricsCurrentColorHex: String = "#FFFFFF" {
-        didSet { UserDefaults.standard.set(lyricsCurrentColorHex, forKey: Keys.lyricsCurrentColor) }
-    }
-
-    /// 未唱到 / 已唱完的歌词颜色。
-    @Published var lyricsInactiveColorHex: String = "#B8B8B8" {
-        didSet { UserDefaults.standard.set(lyricsInactiveColorHex, forKey: Keys.lyricsInactiveColor) }
     }
 
     /// Resolve gray tracks from third-party sources (UnblockNeteaseMusic-style).
@@ -696,21 +561,7 @@ final class SettingsManager: ObservableObject {
         lockScreenImmersiveArtwork = defaults.object(forKey: Keys.lockScreenImmersiveArtwork) as? Bool ?? true
         lockScreenAnimatedArtworkAutoPlay = defaults.object(forKey: Keys.lockScreenAnimatedAutoPlay) as? Bool ?? true
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false
-        lockScreenLyricsEnabled = defaults.object(forKey: Keys.lockScreenLyrics) as? Bool ?? true
-        lockScreenLyricPosition = defaults.string(forKey: Keys.lockScreenLyricPosition)
-            .flatMap(LockScreenLyricPosition.init) ?? .artistBar
         #endif
-        showLyricsTranslation = defaults.object(forKey: Keys.showTranslation) as? Bool ?? true
-        showLyricsRomaji = defaults.object(forKey: Keys.showRomaji) as? Bool ?? false
-        let legacyRomaji = defaults.object(forKey: Keys.showRomaji) as? Bool ?? false
-        lyricsAnnotation = defaults.string(forKey: Keys.lyricsAnnotation)
-            .flatMap(LyricsAnnotation.init) ?? (legacyRomaji ? .romaji : .off)
-        lyricsDisplayStyle = defaults.string(forKey: Keys.lyricsDisplayStyle)
-            .flatMap(LyricsDisplayStyle.init) ?? .amll
-        verbatimLyrics = defaults.object(forKey: Keys.verbatimLyrics) as? Bool ?? true
-        lyricsOffset = defaults.object(forKey: Keys.lyricsOffset) as? Double ?? 0
-        lyricsCurrentColorHex = defaults.string(forKey: Keys.lyricsCurrentColor) ?? "#FFFFFF"
-        lyricsInactiveColorHex = defaults.string(forKey: Keys.lyricsInactiveColor) ?? "#B8B8B8"
         enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? false
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
@@ -753,21 +604,7 @@ final class SettingsManager: ObservableObject {
         lockScreenImmersiveArtwork = defaults.object(forKey: Keys.lockScreenImmersiveArtwork) as? Bool ?? true
         lockScreenAnimatedArtworkAutoPlay = defaults.object(forKey: Keys.lockScreenAnimatedAutoPlay) as? Bool ?? true
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false
-        lockScreenLyricsEnabled = defaults.object(forKey: Keys.lockScreenLyrics) as? Bool ?? true
-        lockScreenLyricPosition = defaults.string(forKey: Keys.lockScreenLyricPosition)
-            .flatMap(LockScreenLyricPosition.init) ?? .artistBar
 #endif
-        showLyricsTranslation = defaults.object(forKey: Keys.showTranslation) as? Bool ?? true
-        showLyricsRomaji = defaults.object(forKey: Keys.showRomaji) as? Bool ?? false
-        let legacyRomaji = defaults.object(forKey: Keys.showRomaji) as? Bool ?? false
-        lyricsAnnotation = defaults.string(forKey: Keys.lyricsAnnotation)
-            .flatMap(LyricsAnnotation.init) ?? (legacyRomaji ? .romaji : .off)
-        lyricsDisplayStyle = defaults.string(forKey: Keys.lyricsDisplayStyle)
-            .flatMap(LyricsDisplayStyle.init) ?? .amll
-        verbatimLyrics = defaults.object(forKey: Keys.verbatimLyrics) as? Bool ?? true
-        lyricsOffset = defaults.object(forKey: Keys.lyricsOffset) as? Double ?? 0
-        lyricsCurrentColorHex = defaults.string(forKey: Keys.lyricsCurrentColor) ?? "#FFFFFF"
-        lyricsInactiveColorHex = defaults.string(forKey: Keys.lyricsInactiveColor) ?? "#B8B8B8"
         enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? false
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
@@ -791,18 +628,6 @@ final class SettingsManager: ObservableObject {
         bilibiliDanmakuEnabled = defaults.object(forKey: Keys.bilibiliDanmakuEnabled) as? Bool ?? true
         bilibiliRecommendationSource = defaults.string(forKey: Keys.bilibiliRecommendationSource)
             .flatMap(BilibiliRecommendationSource.init(rawValue:)) ?? .app
-    }
-}
-
-// MARK: - 歌词颜色
-
-extension SettingsManager {
-    var lyricsCurrentColor: Color {
-        Color(hexString: lyricsCurrentColorHex) ?? .white
-    }
-
-    var lyricsInactiveColor: Color {
-        Color(hexString: lyricsInactiveColorHex) ?? .white.opacity(0.45)
     }
 }
 

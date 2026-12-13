@@ -120,6 +120,22 @@ public struct IOSMainWindow: View {
             .task(id: padPlaylistKey) {
                 await loadPadPlatformPlaylists()
             }
+            // MeloX floating lyrics: the PiP source layer lives at the app
+            // root (96x32, hit-testing off); the controller's monitor task
+            // keeps the floating window in sync, and a restoration request
+            // (tapping the PiP window) reopens the player.
+            .background(alignment: .topLeading) {
+                FloatingLyricsPictureInPictureSource(controller: player.floatingLyricsController)
+                    .frame(width: 96, height: 32)
+                    .allowsHitTesting(false)
+            }
+            .task {
+                await player.floatingLyricsController.monitor()
+            }
+            .onChange(of: player.floatingLyricsController.restorationRequestID) { _ in
+                player.showNowPlaying = true
+                player.floatingLyricsController.completeRestoration(success: true)
+            }
             .onChange(of: bilibiliActive) { active in
                 guard active, settings.bilibiliMode != .disabled else { return }
                 if selectedTab == .explore || selectedTab == .playlists {
@@ -1641,9 +1657,6 @@ struct IOSMiniPlayerBar: View {
     }
 
     @EnvironmentObject private var player: PlayerService
-    /// 第二行实时歌词随游标推进更新，需要单独观察游标
-    /// （currentLyricLine 读游标下标，player 本身不会因行变化刷新）。
-    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
     @ObservedObject private var bottomCollapse = BottomBarCollapseStore.shared
     @AppStorage("moumusic.miniPlayerSwipeTracks") private var swipeTracksEnabled = true
     let presentation: Presentation
@@ -1897,14 +1910,13 @@ struct IOSMiniPlayerBar: View {
         return lerp(38, 30)
     }
 
-    /// 迷你播放器第二行：实时显示当前歌词行，无歌词或
-    /// 当前行为空时回退歌手名。直接读游标下标，与
-    /// @ObservedObject 的订阅对应，行推进时立即刷新。
+    /// 迷你播放器第二行：实时显示 MeloX 引擎的当前歌词行，无歌词或
+    /// 当前行为空时回退歌手名。currentLyricText 是 @Published，
+    /// 行推进时立即刷新。
     private var miniPlayerSecondLine: String {
-        if let index = lyricsCursor.activeIndex,
-           let lines = player.lyrics?.lines, lines.indices.contains(index) {
-            let text = lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { return text }
+        if let text = player.currentLyricText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty {
+            return text
         }
         return player.currentTrack?.artistNames ?? ""
     }

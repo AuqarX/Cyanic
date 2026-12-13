@@ -128,8 +128,6 @@ private struct DesktopLyricsSurface: View {
 
 private struct DesktopLyricsBox: View {
     @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
-    @EnvironmentObject private var settings: SettingsManager
 
     private var currentLine: LyricLine? {
         guard player.isPlaying || PlayerService.shared.progress > 0 else { return nil }
@@ -142,17 +140,19 @@ private struct DesktopLyricsBox: View {
                 // The box itself stays put; only the text crossfades and the
                 // capsule width eases to the new line's size.
                 VStack(spacing: 5) {
-                    KaraokeLyricLine(line: line,
-                        words: settings.verbatimLyrics && line.hasVerbatimTimings ? (line.words ?? []) : [],
-                        size: 26, weight: .bold, alignment: .center, rounded: true,
-                        revision: lyricsCursor.seekRevision,
-                        playing: settings.verbatimLyrics && player.isPlaying)
+                    Text(line.text)
+                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
                         .frame(maxWidth: 720)
                         .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
-                    if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
-                        Text(romaji).font(.system(size: 14)).foregroundStyle(.white.opacity(0.72))
+                    if AppSettings.shared.lyricsRomanizationEnabled,
+                       let romanization = line.romanizationText,
+                       !romanization.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(romanization).font(.system(size: 14)).foregroundStyle(.white.opacity(0.72))
                     }
-                    if settings.showLyricsTranslation, let translation = line.translation {
+                    if AppSettings.shared.lyricsTranslationEnabled,
+                       let translation = line.translation,
+                       !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(translation)
                             .font(.system(size: 16, weight: .semibold, design: .rounded))
                             .foregroundStyle(.white.opacity(0.78))

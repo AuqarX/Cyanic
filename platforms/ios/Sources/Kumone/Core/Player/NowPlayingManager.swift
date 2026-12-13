@@ -406,40 +406,26 @@ final class NowPlayingManager {
     }
     #endif
 
-    /// 「歌名·歌手名」：the system-surface title format. An empty side is
-    /// dropped so the separator never dangles.
-    private static func displayTitle(name: String, artist: String) -> String {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedName.isEmpty { return trimmedArtist }
-        if trimmedArtist.isEmpty { return trimmedName }
-        return trimmedName + "·" + trimmedArtist
-    }
-
     /// Assembles the title/artist rows shown by the lock screen, Control
-    /// Center and the Dynamic Island (all read this one Now Playing info):
-    /// - live lyrics off (or no lyric line yet): title = 歌名,
-    ///   artist = 歌手名 (the standard two rows, never merged).
-    /// - on + 歌名栏： title = current lyric line, artist = 歌名·歌手名
-    ///   (the merged format is used only in this slot).
-    /// - on + 歌手栏： title = 歌名·歌手名, artist = current lyric line.
+    /// Center and the Dynamic Island (all read this one Now Playing info)
+    /// with MeloX's `NowPlayingLyricsFormatter`: the title and subtitle
+    /// format strings from MeloX's system-lyrics settings render the
+    /// current lyric line, song title and artist tokens. With system
+    /// lyrics off (or no lyric line yet) the standard two rows show.
     /// Album, duration, elapsed and rate are untouched here.
     private func applyTitleArtist() {
         #if os(iOS)
-        let settings = SettingsManager.shared
-        if settings.lockScreenLyricsEnabled, !currentLyric.isEmpty {
-            switch settings.lockScreenLyricPosition {
-            case .titleBar:
-                info[MPMediaItemPropertyTitle] = currentLyric
-                info[MPMediaItemPropertyArtist] = Self.displayTitle(name: baseTitle, artist: baseArtist)
-            case .artistBar:
-                info[MPMediaItemPropertyTitle] = Self.displayTitle(name: baseTitle, artist: baseArtist)
-                info[MPMediaItemPropertyArtist] = currentLyric
-            }
-        } else {
-            info[MPMediaItemPropertyTitle] = baseTitle
-            info[MPMediaItemPropertyArtist] = baseArtist
-        }
+        let settings = AppSettings.shared
+        let metadata = NowPlayingLyricsFormatter.metadata(
+            songTitle: baseTitle,
+            songArtist: baseArtist,
+            currentLyric: currentLyric.isEmpty ? nil : currentLyric,
+            settings: NowPlayingLyricsDisplaySettings(
+                isEnabled: settings.systemNowPlayingLyricsEnabled,
+                titleFormat: settings.systemNowPlayingLyricsTitleFormat,
+                subtitleFormat: settings.systemNowPlayingLyricsSubtitleFormat))
+        info[MPMediaItemPropertyTitle] = metadata.title
+        info[MPMediaItemPropertyArtist] = metadata.subtitle
         #else
         info[MPMediaItemPropertyTitle] = baseTitle
         info[MPMediaItemPropertyArtist] = baseArtist

@@ -1,33 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-only
-// Adapted from MeloX, GPL-3.0-only. See ThirdPartyNotices/MeloX.md.
-import CoreGraphics
-
-struct LyricsScrollInterfaceVisibilityTracker {
-    private var downwardDistance: CGFloat = 0
-    private var isInterfaceVisible = true
-
-    mutating func begin(isInterfaceVisible: Bool) {
-        downwardDistance = 0
-        self.isInterfaceVisible = isInterfaceVisible
-    }
-
-    mutating func update(offsetDelta: CGFloat, hideThreshold: CGFloat) -> Bool? {
-        guard offsetDelta.isFinite, hideThreshold.isFinite else { return nil }
-        if offsetDelta < 0 {
-            downwardDistance = 0
-            guard !isInterfaceVisible else { return nil }
-            isInterfaceVisible = true
-            return true
-        }
-        guard offsetDelta > 0, isInterfaceVisible else { return nil }
-        downwardDistance += offsetDelta
-        guard downwardDistance >= max(hideThreshold, 1) else { return nil }
-        downwardDistance = 0
-        isInterfaceVisible = false
-        return false
-    }
-
-    mutating func end() {
-        downwardDistance = 0
-    }
-}
+// Retired: the Coda lyrics engine was replaced by the MeloX lyrics system
+// (Core/Lyrics, Features/Player/MeloXLyrics). This file is kept as an
+// empty stub because the repository push flow cannot delete files.

@@ -27,7 +27,6 @@ struct NowPlayingView: View {
     }
 
     @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
     @EnvironmentObject private var settings: SettingsManager
     @ObservedObject private var favorites = FavoritesStore.shared
     #if os(iOS)
@@ -60,7 +59,9 @@ struct NowPlayingView: View {
     /// 唱片架当前聚焦（滑动选中）的曲目下标：只换标题/歌词，不播放。
     @State private var shelfFocus: Int?
     /// 聚焦到非当前播放曲目时，单独取一份歌词做预览。
-    @State private var shelfFocusLyrics: [Int: ParsedLyrics] = [:]
+    @State private var shelfFocusLyrics: [Int: [LyricLine]] = [:]
+    /// MeloX Skyline (full-screen horizon lyrics) presentation.
+    @State private var showsSkylineLyrics = false
     @State private var shelfFocusLoading: Set<Int> = []
     #endif
 
@@ -146,6 +147,34 @@ struct NowPlayingView: View {
                         .buttonStyle(.pressable)
                     }
 
+                    #if os(iOS)
+                    if !player.lyricsStore.lyrics.isEmpty {
+                        Button {
+                            showsSkylineLyrics = true
+                        } label: {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .background(.white.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.pressable)
+                        .accessibilityLabel("全屏天际歌词")
+
+                        Button {
+                            player.floatingLyricsController.toggle()
+                        } label: {
+                            Image(systemName: player.floatingLyricsController.isActive ? "pip.exit" : "pip.enter")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(player.floatingLyricsController.isActive ? Theme.accent : .white)
+                                .frame(width: 36, height: 36)
+                                .background(.white.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.pressable)
+                        .accessibilityLabel("悬浮歌词")
+                    }
+                    #endif
+
                     if !(isCompact && settings.nowPlayingMode == .immersive) {
                         nowPlayingMoreMenu
                     }
@@ -154,6 +183,18 @@ struct NowPlayingView: View {
                 .padding(.trailing, 20)
             }
             #if os(iOS)
+            .overlay {
+                if showsSkylineLyrics, let track = player.currentTrack {
+                    SkylineLyricsView(
+                        artworkURL: Song(track: track, neteaseID: player.resolvedNeteaseLyricID).meloXArtworkURL,
+                        lyrics: player.lyricsStore.lyrics,
+                        errorMessage: player.lyricsStore.errorMessage,
+                        highlightedLyricID: player.highlightedLyricID,
+                        onExit: { showsSkylineLyrics = false })
+                    .environment(AppSettings.shared)
+                }
+            }
+            .modifier(FloatingLyricsAlertModifier(player: player))
             .overlay {
                 if settings.nowPlayingMode == .minimal && showQueueOnMobile {
                     Color.clear
@@ -248,7 +289,7 @@ struct NowPlayingView: View {
             case .lyricPoster:
                 #if os(iOS)
                 if let track = player.currentTrack {
-                    LyricPosterSheet(track: track, lyrics: player.lyrics?.lines ?? [], currentTime: player.lyricsCursor.playbackTime)
+                    LyricPosterSheet(track: track, lyrics: player.lyricsStore.lyrics, currentTime: player.karaokeTime)
                 } else {
                     EmptyView()
                 }
@@ -270,8 +311,8 @@ struct NowPlayingView: View {
     }
 
     private var hasLyricsColumn: Bool {
-        if let lyrics = player.lyrics, !lyrics.isEmpty { return true }
-        return player.lyrics == nil // still loading — keep layout stable
+        if !player.lyricsStore.lyrics.isEmpty { return true }
+        return player.lyricsStore.isLoading // still loading — keep layout stable
     }
 
     private func close() {
@@ -905,25 +946,29 @@ struct NowPlayingView: View {
     private var shelfSideLyrics: some View {
         let isCurrent = shelfFocusTrack?.id == player.currentTrack?.id
         return Group {
-            if isCurrent, let lyrics = player.lyrics, !lyrics.isEmpty {
-                AppleMusicLyricsColumn(lyrics: lyrics)
-                    .environment(\.nowPlayingLyricsPresented, player.showNowPlaying)
-            } else if let track = shelfFocusTrack, let parsed = shelfFocusLyrics[track.id] {
-                // Static preview of a non-playing track: same row rendering,
-                // no cursor, no seek.
+            if isCurrent {
+                MeloXLyricsHost(player: player, presentation: .landscape)
+            } else if let track = shelfFocusTrack, let lines = shelfFocusLyrics[track.id] {
+                // Static preview of a non-playing track: plain rows, no seek.
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
-                        if parsed.isEmpty {
+                        if lines.isEmpty {
                             Text("暂无歌词")
-                                .foregroundStyle(settings.lyricsInactiveColor)
+                                .foregroundStyle(.white.opacity(0.45))
                         } else {
-                            ForEach(Array(parsed.lines.enumerated()), id: \.offset) { index, line in
+                            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                                 VStack(alignment: .leading, spacing: 3) {
-                                    LyricText(line: line,
-                                              size: index == 0 ? playerLayout.lyricsCurrentLineFontSize : playerLayout.lyricsInactiveLineFontSize,
-                                              weight: index == 0 ? .semibold : .regular,
-                                              color: index == 0 ? settings.lyricsCurrentColor : settings.lyricsInactiveColor)
-                                    LyricSupplementalText(line: line, isActive: index == 0)
+                                    Text(line.text)
+                                        .font(.system(
+                                            size: index == 0 ? playerLayout.lyricsCurrentLineFontSize : playerLayout.lyricsInactiveLineFontSize,
+                                            weight: index == 0 ? .semibold : .regular))
+                                        .foregroundStyle(index == 0 ? .white : .white.opacity(0.55))
+                                    if let translation = line.translation,
+                                       !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        Text(translation)
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(.white.opacity(index == 0 ? 0.7 : 0.35))
+                                    }
                                 }
                                 .opacity(index == 0 ? 1 : 0.55)
                                 .lineLimit(2)
@@ -937,7 +982,7 @@ struct NowPlayingView: View {
                 }
             } else {
                 Text("歌词加载中")
-                    .foregroundStyle(settings.lyricsInactiveColor)
+                    .foregroundStyle(.white.opacity(0.45))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -1019,7 +1064,6 @@ struct NowPlayingView: View {
                         Spacer(minLength: 8)
                         shelfQualityButton(compact: false)
                     }
-                    .codaLyricsContent()
                     .padding(.horizontal, 24)
                 } else {
                     shelfTransportControls
@@ -1044,6 +1088,7 @@ struct NowPlayingView: View {
     }
 
     /// 聚焦到非当前播放曲目时，单独拉一份歌词做预览（只展示，不播放）。
+    /// Goes through MeloX's source race first, then Echo's platform supply.
     private func loadShelfFocusLyrics() async {
         guard let track = shelfFocusTrack,
               track.id != player.currentTrack?.id,
@@ -1051,34 +1096,29 @@ struct NowPlayingView: View {
               !shelfFocusLoading.contains(track.id) else { return }
         shelfFocusLoading.insert(track.id)
         defer { shelfFocusLoading.remove(track.id) }
-        let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
-        var parsed: ParsedLyrics?
-        if source.isEmpty || ["wy", "netease", "163"].contains(source),
-           let response = try? await NeteaseAPI.lyric(id: track.id) {
-            parsed = LyricsParser.parse(response)
+        let sourceKey = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
+        var neteaseID: Int? = ["wy", "netease", "163", ""].contains(sourceKey) ? track.id : nil
+        if neteaseID == nil {
+            neteaseID = try? await NeteaseAPI.matchingSong(for: track, requireDuration: false)?.id
         }
-        if parsed?.isEmpty != false,
-           let native = try? await LXCatalogService.nativeLyrics(for: track) {
-            parsed = LyricsParser.parseLX(lyric: native.lyric,
-                                          tlyric: native.tlyric,
-                                          rlyric: native.rlyric,
-                                          lxlyric: native.lxlyric)
+        var lines = (try? await player.lyricsStore.fetch(for: Song(track: track, neteaseID: neteaseID))) ?? []
+        if lines.isEmpty {
+            lines = await EchoPlatformLyricsFallback.lines(for: track)
         }
-        guard !Task.isCancelled, let parsed else { return }
-        // Keep the parsed model: the shelf renders it with the same row
-        // views as the playing column (static mode), translations included.
-        shelfFocusLyrics[track.id] = parsed
+        guard !Task.isCancelled else { return }
+        shelfFocusLyrics[track.id] = lines
     }
 
     /// 唱片架下方的歌词预览：上一句 / 当前句 / 下一句，跟随聚焦的唱片。
     private func shelfLyricsPreview(landscape: Bool) -> some View {
         let focusTrack = shelfFocusTrack
         let isCurrent = focusTrack?.id == player.currentTrack?.id
-        let parsed: ParsedLyrics? = isCurrent ? player.lyrics
-            : focusTrack.flatMap { shelfFocusLyrics[$0.id] }
-        let lines = parsed?.lines ?? []
-        let active = isCurrent ? (lyricsCursor.activeIndex ?? 0) : 0
-        let loading = !isCurrent && parsed == nil
+        let lines: [LyricLine] = isCurrent ? player.lyricsStore.lyrics
+            : (focusTrack.flatMap { shelfFocusLyrics[$0.id] } ?? [])
+        let active = isCurrent
+            ? (player.currentLyricLine.flatMap { current in lines.firstIndex { $0.id == current.id } } ?? 0)
+            : 0
+        let loading = !isCurrent && focusTrack != nil && shelfFocusLyrics[focusTrack!.id] == nil
         let bigSize: CGFloat = shelfIsPad ? 20 : (landscape ? 15 : 16)
         let activeScale = playerLayout.lyricsCurrentLineFontSize / 30
         let inactiveScale = playerLayout.lyricsInactiveLineFontSize / 30
@@ -1087,26 +1127,15 @@ struct NowPlayingView: View {
             ForEach(-1...1, id: \.self) { offset in
                 let index = active + offset
                 let scale = offset == 0 ? activeScale : inactiveScale
-                let lineColor = offset == 0 ? settings.lyricsCurrentColor : settings.lyricsInactiveColor
                 Group {
                     if lines.indices.contains(index) {
-                        let line = lines[index]
-                        if isCurrent {
-                            LyricMainText(line: line, isActive: offset == 0,
-                                          size: bigSize * scale, weight: .semibold,
-                                          verbatim: settings.verbatimLyrics,
-                                          inactiveOpacity: 0.58, color: lineColor,
-                                          alignment: .center)
-                        } else {
-                            // Static preview row: no cursor, no wipe.
-                            LyricText(line: line, size: bigSize * scale,
-                                      weight: .semibold, color: lineColor,
-                                      alignment: .center)
-                        }
+                        Text(lines[index].text)
+                            .font(.system(size: bigSize * scale, weight: .semibold))
+                            .foregroundStyle(.white)
                     } else {
                         Text(lines.isEmpty && offset == 0 ? (loading ? "歌词加载中" : "暂无歌词") : " ")
                             .font(.system(size: bigSize * scale))
-                            .foregroundStyle(lineColor)
+                            .foregroundStyle(.white.opacity(0.45))
                     }
                 }
                     .opacity(offset == 0 ? 1 : 0.58)
@@ -1519,7 +1548,7 @@ struct NowPlayingView: View {
     }
 
     private func toggleMinimalLyrics() {
-        guard showLyricsOnMobile || player.lyrics?.isEmpty == false else { return }
+        guard showLyricsOnMobile || !player.lyricsStore.lyrics.isEmpty else { return }
         showLyricsOnMobile.toggle()
     }
 
@@ -1755,40 +1784,21 @@ struct NowPlayingView: View {
     }
 
     private var lyricsStyleMenu: some View {
-        Menu {
-            ForEach(LyricsDisplayStyle.allCases) { style in
-                Button {
-                    withAnimation(AppAnimation.standard) {
-                        settings.lyricsDisplayStyle = style
-                    }
-                } label: {
-                    lyricsStyleRow(style)
-                }
-            }
-        } label: {
-            Label("歌词样式：\(settings.lyricsDisplayStyle.displayName)", systemImage: "textformat")
-        }
-    }
-
-    private func lyricsStyleRow(_ style: LyricsDisplayStyle) -> some View {
-        HStack {
-            Text(style.displayName)
-            if style == settings.lyricsDisplayStyle {
-                Image(systemName: "checkmark")
-            }
-        }
+        MeloXLyricsStyleMenu()
     }
 
     @ViewBuilder
     private var nowPlayingLyricsActions: some View {
         lyricsStyleMenu
-        LyricsSourceMenu()
+        MeloXLyricsSourceMenu()
         Button {
             activeSheet = .lyricsOptions
         } label: {
             Label("歌词设置…", systemImage: "slider.horizontal.3")
         }
-        Toggle("逐字歌词", isOn: $settings.verbatimLyrics)
+        Toggle("逐字歌词", isOn: Binding(
+            get: { AppSettings.shared.lyricsWordByWord },
+            set: { AppSettings.shared.lyricsWordByWord = $0 }))
     }
 
     @ViewBuilder
@@ -1890,45 +1900,16 @@ struct NowPlayingView: View {
 
     // MARK: - Lyrics column
 
-    @ViewBuilder
     private var lyricsColumn: some View {
-        if let lyrics = player.lyrics, !lyrics.isEmpty {
-            // Coda's Apple Music column owns scrolling, focus cascade,
-            // browsing suppression and tap-to-seek (via seek(toLyricLine:)).
-            AppleMusicLyricsColumn(lyrics: lyrics)
-                .environment(\.nowPlayingLyricsPresented, player.showNowPlaying)
+        // MeloX's lyric page owns scrolling, focus cascade, browsing and
+        // tap-to-seek; Echo only hosts it.
+        MeloXLyricsHost(player: player, presentation: .portrait)
             .onLongPressGesture(minimumDuration: 0.45) {
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                    settings.lyricsDisplayStyle.toggle()
+                    AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
                 }
-                ToastCenter.shared.show(settings.lyricsDisplayStyle.displayName)
+                ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
             }
-        } else if player.lyrics != nil, player.lyrics?.isInstrumental != true {
-            VStack(spacing: 10) {
-                Image(systemName: "quote.bubble")
-                    .font(.system(size: 32, weight: .light))
-                    .foregroundStyle(.white.opacity(0.45))
-                Text("暂无歌词")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.white.opacity(0.65))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if player.lyrics?.isInstrumental == true {
-            VStack(spacing: 10) {
-                Image(systemName: "music.quarternote.3")
-                    .font(.system(size: 36, weight: .light))
-                    .foregroundStyle(.white.opacity(0.4))
-                Text("纯音乐，请欣赏")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.white.opacity(0.6))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ProgressView()
-                .controlSize(.small)
-                .tint(.white)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
     }
 
 }
@@ -1945,273 +1926,32 @@ private extension View {
 }
 #endif
 
-/// Shared secondary lyric rows. Keeping this in one view prevents the full,
-/// immersive and compact player modes from drifting apart when the user
-/// changes translation or Japanese annotation settings.
-struct LyricSupplementalText: View {
-    let line: LyricLine
-    let isActive: Bool
-
-    @EnvironmentObject private var settings: SettingsManager
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            if settings.lyricsAnnotation == .romaji,
-               let romaji = line.romaji,
-               !romaji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(romaji)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.white.opacity(isActive ? 0.7 : 0.35))
-            }
-            if settings.showLyricsTranslation,
-               let translation = line.translation,
-               !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(translation)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(.white.opacity(isActive ? 0.7 : 0.35))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-}
-
-/// Player-page lyric controls.  These belong next to the lyrics because the
-/// useful choice is per listening session, not a buried global setting.
-/// Lyrics-source picker shared by the classic, immersive and minimal
-/// overflow menus. The checkmark follows the requested mode
-/// (`player.lyricsSource`): with lyrics on screen it only moves once the
-/// new source actually delivers, mirroring Coda's menu.
-private struct LyricsSourceMenu: View {
-    @EnvironmentObject private var player: PlayerService
-
-    private var selectedSourceTitle: String {
-        let mode = LyricsSource.saved(for: player.currentTrack?.playbackKey ?? "")
-        if mode == .automatic && player.lyricsSourceLoading { return "自动优选中…" }
-        guard let source = player.resolvedLyricsSource else { return "" }
-        let format = player.lyrics?.isInstrumental == true ? "纯音乐"
-            : (player.lyrics?.hasVerbatimTimings == true ? "逐字歌词" : "逐行歌词")
-        return "当前：\(source.title) · \(format)"
-    }
-
-    var body: some View {
-        Menu {
-            ForEach(LyricsSource.allCases) { source in
-                Button {
-                    player.selectLyricsSource(source)
-                } label: {
-                    if source == player.lyricsSource {
-                        Label(source.title, systemImage: "checkmark")
-                    } else {
-                        Text(source.title)
-                    }
-                }
-            }
-            if !selectedSourceTitle.isEmpty {
-                Divider()
-                Text(selectedSourceTitle)
-            }
-        } label: {
-            Label(player.lyricsSourceLoading ? "歌词来源（加载中…）" : "歌词来源", systemImage: "quote.bubble")
-        }
-        .disabled(player.currentTrack == nil)
-        .accessibilityIdentifier("lyricsSourceMenu")
-    }
-}
-
+/// Player-page lyric settings: MeloX's own settings hub (style, word
+/// timing, translation, annotation, offset, colors, layout, source),
+/// replacing the retired Coda presentation sheet.
 private struct LyricPresentationSheet: View {
     @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var settings: SettingsManager
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 16) {
-                    glassSection {
-                        Text("歌词样式")
-                            .font(.headline)
-
-                        ForEach(LyricsDisplayStyle.allCases) { style in
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    settings.lyricsDisplayStyle = style
-                                }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: style == .amll ? "text.quote" : "text.alignleft")
-                                        .font(.system(size: 17, weight: .semibold))
-                                        .foregroundStyle(style == settings.lyricsDisplayStyle ? Theme.accent : .secondary)
-                                        .frame(width: 28)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(style.displayName)
-                                            .font(.body.weight(.semibold))
-                                        Text(style.explanation)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .multilineTextAlignment(.leading)
-                                    }
-                                    Spacer(minLength: 8)
-                                    if style == settings.lyricsDisplayStyle {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(Theme.accent)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                                .padding(.vertical, 8)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    glassSection {
-                        Toggle("逐字歌词（仅使用真实时间轴）", isOn: $settings.verbatimLyrics)
-                        Toggle("显示歌词翻译", isOn: $settings.showLyricsTranslation)
-
-                        Picker("日文歌词注音", selection: $settings.lyricsAnnotation) {
-                            ForEach(LyricsAnnotation.allCases) { annotation in
-                                Text(annotation.displayName).tag(annotation)
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("歌词同步")
-                                Spacer()
-                                Text(String(format: "%+.2f 秒", settings.lyricsOffset))
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                            }
-                            Slider(value: $settings.lyricsOffset, in: -2...2, step: 0.05)
-                            HStack(spacing: 10) {
-                                Button("歌词提前 0.1 秒") {
-                                    settings.lyricsOffset = min(2, settings.lyricsOffset + 0.1)
-                                }
-                                Button("歌词延后 0.1 秒") {
-                                    settings.lyricsOffset = max(-2, settings.lyricsOffset - 0.1)
-                                }
-                                Button("重置") { settings.lyricsOffset = 0 }
-                            }
-                            .font(.footnote)
-                            .buttonStyle(.bordered)
-                            Text("正值提前，负值延后。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("本曲微调")
-                                Spacer()
-                                Text(String(format: "%+.1f 秒", player.lyricsTimeOffset - settings.lyricsOffset))
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                            }
-                            HStack(spacing: 10) {
-                                Button("提前 0.2 秒") { player.adjustLyricsTiming(by: 2) }
-                                Button("延后 0.2 秒") { player.adjustLyricsTiming(by: -2) }
-                                Button("还原") { player.setLyricsTiming(steps: 0) }
-                            }
-                            .font(.footnote)
-                            .buttonStyle(.bordered)
-                            Text("只对当前歌曲生效，与上方全局偏移叠加。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    glassSection {
-                        HStack(spacing: 8) {
-                            Label("歌词来源", systemImage: "quote.bubble")
-                                .font(.headline)
-                            if player.lyricsSourceLoading {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("加载中…")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        ForEach(LyricsSource.allCases) { source in
-                            Button {
-                                player.selectLyricsSource(source)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Text(source.title)
-                                        .font(.body.weight(.semibold))
-                                    Spacer(minLength: 8)
-                                    if source == player.lyricsSource {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(Theme.accent)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                                .padding(.vertical, 8)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(player.currentTrack == nil)
-                        }
-
-                        if !lyricsSourceInfo.isEmpty {
-                            Text(lyricsSourceInfo)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    glassSection {
-                        Label(
-                            player.lyrics?.hasVerbatimTimings == true
-                                ? "当前歌曲已提供逐字时间轴"
-                                : "当前歌曲没有逐字时间轴",
-                            systemImage: player.lyrics?.hasVerbatimTimings == true
-                                ? "checkmark.circle"
-                                : "info.circle"
-                        )
-                        .foregroundStyle(player.lyrics?.hasVerbatimTimings == true ? .green : .secondary)
-                        Text("AMLL 负责显示样式；逐字进度只使用音源真实返回的 YRC/LX 时间轴。没有真实时间轴时不会按字符平均切分，避免歌词越播越错位。网易云没有时会优先回退到 QQ 音乐歌词。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+            LyricsSettingsView()
+                .environment(AppSettings.shared)
+                .environment(player.meloPlayerStore)
+                #if os(iOS)
+                .environment(player.lyricsNotificationController)
+                .environment(player.floatingLyricsController)
+                #endif
+                .navigationTitle("歌词设置")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }
                     }
                 }
-                .padding(16)
-            }
-            .navigationTitle("歌词设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
         }
         .preferredColorScheme(.dark)
         .presentationDetents([.medium, .large])
-        .onChange(of: settings.lyricsOffset) { _ in
-            player.refreshLyricsCursor()
-        }
-    }
-
-    /// "当前：<源> · 逐字/逐行/纯音乐" for the provider that supplied the
-    /// displayed lyrics; automatic loads in flight say so instead.
-    private var lyricsSourceInfo: String {
-        let mode = LyricsSource.saved(for: player.currentTrack?.playbackKey ?? "")
-        if mode == .automatic && player.lyricsSourceLoading { return "自动优选中…" }
-        guard let source = player.resolvedLyricsSource else { return "" }
-        let format = player.lyrics?.isInstrumental == true ? "纯音乐"
-            : (player.lyrics?.hasVerbatimTimings == true ? "逐字歌词" : "逐行歌词")
-        return "当前：\(source.title) · \(format)"
-    }
-
-    @ViewBuilder
-    private func glassSection<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12, content: content)
-            .padding(16)
-            .mouMaterialBackground(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .stroke(.white.opacity(0.16), lineWidth: 1)
-            }
     }
 }
 
@@ -2400,47 +2140,16 @@ private struct QualityPickerSheet: View {
 #if os(iOS)
 private struct IOSImmersiveLyricsColumn: View {
     @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var settings: SettingsManager
 
     var body: some View {
-        Group {
-            if let lyrics = player.lyrics, !lyrics.isEmpty {
-                AppleMusicLyricsColumn(lyrics: lyrics)
-                    .environment(\.nowPlayingLyricsPresented, player.showNowPlaying)
-                    .onLongPressGesture(minimumDuration: 0.45) {
-                        withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                            settings.lyricsDisplayStyle.toggle()
-                        }
-                        ToastCenter.shared.show(settings.lyricsDisplayStyle.displayName)
-            }
-            } else if player.lyrics != nil, player.lyrics?.isInstrumental != true {
-                VStack(spacing: 10) {
-                    Image(systemName: "quote.bubble")
-                        .font(.system(size: 32, weight: .light))
-                        .foregroundStyle(.white.opacity(0.45))
-                    Text("暂无歌词")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.white.opacity(0.65))
+        MeloXLyricsHost(player: player, presentation: .portrait)
+            .onLongPressGesture(minimumDuration: 0.45) {
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                    AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if player.lyrics?.isInstrumental == true {
-                VStack(spacing: 10) {
-                    Image(systemName: "music.quarternote.3")
-                        .font(.system(size: 36, weight: .light))
-                        .foregroundStyle(.white.opacity(0.4))
-                    Text("纯音乐，请欣赏")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.white.opacity(0.6))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(.white)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
             }
-        }
-        .accessibilityIdentifier("syncedLyricsScroll")
+            .accessibilityIdentifier("syncedLyricsScroll")
     }
 }
 
@@ -2597,27 +2306,9 @@ private struct CompactTrackHeader: View {
                     }
 #endif
 
-                    Menu {
-                        ForEach(LyricsDisplayStyle.allCases) { style in
-                            Button {
-                                withAnimation(AppAnimation.standard) {
-                                    settings.lyricsDisplayStyle = style
-                                }
-                            } label: {
-                                HStack {
-                                    Text(style.displayName)
-                                    if style == settings.lyricsDisplayStyle {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Label("歌词样式：\(settings.lyricsDisplayStyle.displayName)", systemImage: "textformat")
-                    }
+                    MeloXLyricsStyleMenu()
 
-                    LyricsSourceMenu()
-
+                    MeloXLyricsSourceMenu()
             // 沉浸模式也要能直接换播放器样式（唱片架 / 简洁 / 黑胶等）。
             Menu {
                 ForEach(NowPlayingMode.pickerCases) { mode in
@@ -2682,9 +2373,9 @@ private struct CompactTrackHeader: View {
         .contentShape(Rectangle())
         .onLongPressGesture(minimumDuration: 0.45) {
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                settings.lyricsDisplayStyle.toggle()
+                AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
             }
-            ToastCenter.shared.show(settings.lyricsDisplayStyle.displayName)
+            ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
         }
         .accessibilityHint(String(localized: "长按歌曲信息切换歌词样式"))
         .sheet(item: $activeSheet) { sheet in
@@ -2698,7 +2389,7 @@ private struct CompactTrackHeader: View {
             case .lyricPoster:
                 #if os(iOS)
                 if let track = player.currentTrack {
-                    LyricPosterSheet(track: track, lyrics: player.lyrics?.lines ?? [], currentTime: player.lyricsCursor.playbackTime)
+                    LyricPosterSheet(track: track, lyrics: player.lyricsStore.lyrics, currentTime: player.karaokeTime)
                 } else {
                     EmptyView()
                 }
@@ -3217,64 +2908,29 @@ private struct QueueDragPreview: View {
 
 private struct IOSMinimalLyricsColumn: View {
     @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var settings: SettingsManager
 
-    // Kept for call-site compatibility; Coda's column sizes type from its
-    // width, so these no longer drive the rendering.
+    // Kept for call-site compatibility; MeloX's page sizes type from its
+    // width and settings, so these no longer drive the rendering.
     var fontSize: CGFloat = 26
     var inactiveFontSize: CGFloat = 26
     let onClose: () -> Void
 
     var body: some View {
-        // The minimal column's center-line selection (drag to a guide line,
-        // then tap the selected row to seek) has no counterpart in Coda's
-        // column and is retired: browsing follows Coda's scroll behaviour
-        // and every row seeks directly on tap.
-        Group {
-            if let lyrics = player.lyrics, !lyrics.isEmpty {
-                AppleMusicLyricsColumn(lyrics: lyrics)
-                    .environment(\.nowPlayingLyricsPresented, player.showNowPlaying)
-            } else if player.lyrics != nil, player.lyrics?.isInstrumental != true {
-                VStack(spacing: 10) {
-                    Image(systemName: "quote.bubble")
-                        .font(.system(size: 32, weight: .light))
-                        .foregroundStyle(.white.opacity(0.45))
-                    Text("暂无歌词")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.white.opacity(0.65))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if player.lyrics?.isInstrumental == true {
-                VStack(spacing: 10) {
-                    Image(systemName: "music.quarternote.3")
-                        .font(.system(size: 36, weight: .light))
-                        .foregroundStyle(.white.opacity(0.4))
-                    Text("纯音乐，请欣赏")
-                        .font(.system(size: 15))
-                        .foregroundStyle(.white.opacity(0.6))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(.white)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        MeloXLyricsHost(player: player, presentation: .portrait)
+            .background {
+                // Tap on empty space still closes the minimal lyrics page;
+                // row taps seek and scroll gestures browse, as before.
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onClose)
             }
-        }
-        .background {
-            // Tap on empty space still closes the minimal lyrics page;
-            // row taps seek and scroll gestures browse, as before.
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture(perform: onClose)
-        }
-        .onLongPressGesture(minimumDuration: 0.45) {
-            withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                settings.lyricsDisplayStyle.toggle()
+            .onLongPressGesture(minimumDuration: 0.45) {
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                    AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
+                }
+                ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
             }
-            ToastCenter.shared.show(settings.lyricsDisplayStyle.displayName)
-        }
-        .accessibilityIdentifier("syncedLyricsScroll")
+            .accessibilityIdentifier("syncedLyricsScroll")
     }
 }
 
@@ -3396,26 +3052,9 @@ private struct MinimalTrackInfoRow: View {
 
             PlayerPlaybackModeMenu()
 
-            Menu {
-                ForEach(LyricsDisplayStyle.allCases) { style in
-                    Button {
-                        withAnimation(AppAnimation.standard) {
-                            settings.lyricsDisplayStyle = style
-                        }
-                    } label: {
-                        HStack {
-                            Text(style.displayName)
-                            if style == settings.lyricsDisplayStyle {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Label("歌词样式", systemImage: "textformat")
-            }
+            MeloXLyricsStyleMenu()
 
-            LyricsSourceMenu()
+            MeloXLyricsSourceMenu()
 
             Button {
                 showLyricsOptions = true
@@ -4030,18 +3669,17 @@ struct MiniLyricsView: View {
     let onOpen: () -> Void
 
     @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var settings: SettingsManager
-    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
     #if os(iOS)
     @ObservedObject private var playerLayout = PlayerLayoutStore.shared
     #endif
 
     private var lines: (previous: LyricLine?, current: LyricLine?, next: LyricLine?) {
-        guard let lyrics = player.lyrics, !lyrics.isEmpty else { return (nil, nil, nil) }
-        guard let index = lyricsCursor.activeIndex else {
-            return (nil, nil, lyrics.lines.first)
+        let all = player.lyricsStore.lyrics
+        guard !all.isEmpty else { return (nil, nil, nil) }
+        guard let current = player.currentLyricLine,
+              let index = all.firstIndex(where: { $0.id == current.id }) else {
+            return (nil, nil, all.first)
         }
-        let all = lyrics.lines
         return (
             index > 0 ? all[index - 1] : nil,
             all[index],
@@ -4063,9 +3701,9 @@ struct MiniLyricsView: View {
                 .onTapGesture(perform: onOpen)
                 .onLongPressGesture(minimumDuration: 0.45) {
                     withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                        settings.lyricsDisplayStyle.toggle()
+                        AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
                     }
-                    ToastCenter.shared.show(settings.lyricsDisplayStyle.displayName)
+                    ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
                 }
                 .animation(.spring(response: 0.4, dampingFraction: 0.85), value: current?.id)
             } else {
@@ -4075,8 +3713,8 @@ struct MiniLyricsView: View {
 
     }
 
-    /// The old renderer scaled its 30pt base by the layout store's lyric
-    /// sizes; keep that so the layout editor still drives the mini rows.
+    /// The layout editor still drives the mini rows' size via the layout
+    /// store's lyric sizes (30 pt base).
     private func layoutScale(emphasized: Bool) -> CGFloat {
         #if os(iOS)
         (emphasized ? playerLayout.lyricsCurrentLineFontSize
@@ -4090,19 +3728,10 @@ struct MiniLyricsView: View {
     private func line(_ line: LyricLine?, emphasized: Bool) -> some View {
         Group {
             if let line, !line.text.isEmpty {
-                // The compact player used to render plain Text here, so long
-                // pressing to switch Apple Music/AMLL style only changed the
-                // full lyrics page. Reuse the same renderer in every player
-                // surface.
-                LyricMainText(
-                    line: line,
-                    isActive: emphasized,
-                    size: (emphasized ? 17 : 14) * layoutScale(emphasized: emphasized),
-                    weight: emphasized ? .bold : .medium,
-                    verbatim: settings.verbatimLyrics,
-                    inactiveOpacity: 0.45,
-                    alignment: .center
-                )
+                Text(line.text)
+                    .font(.system(size: (emphasized ? 17 : 14) * layoutScale(emphasized: emphasized),
+                                  weight: emphasized ? .bold : .medium))
+                    .foregroundStyle(.white.opacity(emphasized ? 1 : 0.45))
             } else {
                 Text(" ")
                     .font(.system(size: emphasized ? 17 : 14,
@@ -4110,9 +3739,6 @@ struct MiniLyricsView: View {
                     .foregroundStyle(.white.opacity(emphasized ? 1 : 0.45))
             }
         }
-        .font(.system(size: emphasized ? 17 : 14,
-                      weight: emphasized ? .bold : .medium))
-        .foregroundStyle(.white.opacity(emphasized ? 1 : 0.45))
         .lineLimit(1)
         .multilineTextAlignment(.center)
         .padding(.horizontal, 28)

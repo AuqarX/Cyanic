@@ -3,14 +3,8 @@ import SwiftUI
 // MARK: - Lyrics panel
 
 struct LyricsPanel: View {
-    #if os(iOS)
-    @ObservedObject private var lyricsLayout = PlayerLayoutStore.shared
-    #endif
     @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
-    @EnvironmentObject private var settings: SettingsManager
 
-    @State private var activeIndex: Int?
     @State private var isUserScrolling = false
     @State private var resumeTask: Task<Void, Never>?
 
@@ -32,15 +26,8 @@ struct LyricsPanel: View {
 
     private var header: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("歌词")
-                    .font(.headline)
-                if let contributor = player.lyrics?.contributor {
-                    Text("贡献者：\(contributor)")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
-                }
-            }
+            Text("歌词")
+                .font(.headline)
             Spacer()
             Button {
                 player.activePanel = nil
@@ -59,36 +46,35 @@ struct LyricsPanel: View {
 
     @ViewBuilder
     private var content: some View {
-        if let lyrics = player.lyrics, !lyrics.isEmpty {
+        let lines = player.lyricsStore.lyrics
+        if !lines.isEmpty {
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: CodaLyricsLayout.spacing) {
+                    LazyVStack(alignment: .leading, spacing: 18) {
                         Color.clear.frame(height: 120)
-                        ForEach(lyrics.lines) { line in
-                            lyricLine(line, isActive: line.id == activeIndex)
+                        ForEach(lines) { line in
+                            lyricLine(line, isActive: line.id == player.highlightedLyricID)
                                 .id(line.id)
-                                .codaLyricRow(line.id, active: activeIndex, browsing: isUserScrolling)
                         }
                         Color.clear.frame(height: 160)
                     }
-                    .codaLyricsContent()
                     .padding(.horizontal, 20)
                 }
-                .codaLyricsColumn(active: activeIndex)
-                .onChange(of: lyricsCursor.activeIndex) { index in
-                    guard index != activeIndex else { return }
-                    activeIndex = index
-                    guard !isUserScrolling, let index else { return }
-                    withAnimation(CodaLyricsTiming.animation(to: activeIndex)) {
-                        proxy.scrollTo(index, anchor: UnitPoint(x: 0.5, y: 0.36))
+                .onChange(of: player.highlightedLyricID) { id in
+                    guard !isUserScrolling, let id else { return }
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                        proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: 0.36))
                     }
                 }
                 .onAppear {
-                    adoptCursor(proxy: proxy)
+                    if let id = player.highlightedLyricID {
+                        DispatchQueue.main.async {
+                            proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: 0.36))
+                        }
+                    }
                 }
                 .onChange(of: player.currentTrack?.id) { _ in
-                    activeIndex = nil
-                    proxy.scrollTo(0, anchor: .top)
+                    proxy.scrollTo(lines.first?.id, anchor: .top)
                 }
                 .simultaneousGesture(
                     DragGesture().onChanged { _ in
@@ -102,11 +88,14 @@ struct LyricsPanel: View {
                     }
                 )
             }
-        } else if player.lyrics != nil, player.lyrics?.isInstrumental != true {
-            EmptyStateView(icon: "quote.bubble", title: "暂无歌词")
-        } else if player.lyrics?.isInstrumental == true {
-            EmptyStateView(icon: "music.quarternote.3", title: "纯音乐", subtitle: "请欣赏")
-        } else if player.hasCurrentTrack {
+        } else if player.lyricsStore.plainText != nil {
+            ScrollView(showsIndicators: false) {
+                Text(player.lyricsStore.plainText ?? "")
+                    .font(.system(size: 15))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(20)
+            }
+        } else if player.lyricsStore.isLoading {
             VStack(spacing: 10) {
                 ProgressView().controlSize(.small)
                 Text("歌词加载中…")
@@ -119,35 +108,24 @@ struct LyricsPanel: View {
         }
     }
 
-
-    /// Jump straight to the line the song is on. Used when the view appears,
-    /// where waiting for the next line change would leave the lyrics parked at
-    /// the top. Scrolling is deferred a turn: the list has not laid out yet
-    /// while `onAppear` runs, and `scrollTo` on an unlaid list does nothing.
-    private func adoptCursor(proxy: ScrollViewProxy) {
-        let index = lyricsCursor.activeIndex
-        activeIndex = index
-        guard let index else { return }
-        DispatchQueue.main.async {
-            proxy.scrollTo(index, anchor: UnitPoint(x: 0.5, y: 0.36))
-        }
-    }
-
     private func lyricLine(_ line: LyricLine, isActive: Bool) -> some View {
         Button {
             player.seek(toLyricLine: line)
         } label: {
             VStack(alignment: .leading, spacing: 3) {
-                if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
-                    Text(romaji)
+                if AppSettings.shared.lyricsRomanizationEnabled,
+                   let romanization = line.romanizationText,
+                   !romanization.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(romanization)
                         .font(.system(size: 12))
                         .foregroundStyle(isActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
                 }
-                LyricMainText(line: line, isActive: isActive,
-                    size: 20, weight: .bold,
-                    verbatim: settings.verbatimLyrics, inactiveOpacity: 0.75,
-                    color: .primary)
-                if settings.showLyricsTranslation, let translation = line.translation {
+                Text(line.text)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.primary)
+                if AppSettings.shared.lyricsTranslationEnabled,
+                   let translation = line.translation,
+                   !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(translation)
                         .font(.system(size: 13))
                         .foregroundStyle(isActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))

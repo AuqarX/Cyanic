@@ -170,6 +170,7 @@ struct EchoWidgetBundle: WidgetBundle {
     var body: some Widget {
         EchoNowPlayingWidget()
         EchoOpenWidget()
+        LyricsLiveActivityWidget()
     }
 }
 

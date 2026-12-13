@@ -24,6 +24,10 @@
     <array>
         <string>audio</string>
     </array>
+    <key>NSSupportsLiveActivities</key>
+    <true/>
+    <key>NSSupportsLiveActivitiesFrequentUpdates</key>
+    <true/>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

@@ -144,10 +144,10 @@ final class PlaybackClock: ObservableObject {
     @Published var progress: TimeInterval = 0
 }
 
-// The lyric synchronization engine is Coda's `LyricsCursor`
-// (Core/Player/LyricsCursor.swift): PlayerService is its only sample
-// feeder, and lyric views read focus from it instead of deriving the
-// current line themselves.
+// The lyric engine is MeloX's (Core/Lyrics): PlayerService owns the
+// `LyricsStore`, feeds it Echo tracks, and keeps the seek-target hold and
+// system-surface lyric feed; lyric views derive focus from the MeloX
+// synchronizer over `PlayerStore`.
 
 @MainActor
 final class PlayerService: ObservableObject {
@@ -159,43 +159,7 @@ final class PlayerService: ObservableObject {
     @Published private(set) var shuffledQueue: [Track] = []
     @Published private(set) var playNextList: [Track] = []
     @Published private(set) var currentIndex = -1
-    @Published private(set) var currentTrack: Track? {
-        didSet {
-            guard currentTrack?.playbackKey != oldValue?.playbackKey else { return }
-            lyricsTimingSteps = currentTrack.map {
-                UserDefaults.standard.integer(forKey: "lyrics.timing.\($0.playbackKey)")
-            } ?? 0
-        }
-    }
-    /// Per-track lyric timing adjustment in tenths of a second (Coda
-    /// semantics, persisted as `lyrics.timing.<playbackKey>`; Echo keys by
-    /// playbackKey because numeric ids collide across catalogues).
-    /// Positive values display lyrics earlier.
-    @Published private(set) var lyricsTimingSteps = 0 {
-        didSet {
-            updateLyricsCursor(at: livePlaybackTime)
-            lyricsCursor.seekRevision &+= 1
-        }
-    }
-    /// Total lyric time offset fed to the cursor: the user's global
-    /// `lyricsOffset` setting plus this track's per-track adjustment. The
-    /// 0.2 s line lead is separate (`advanceTime`), so the two never stack.
-    var lyricsTimeOffset: TimeInterval {
-        SettingsManager.shared.lyricsOffset + Double(lyricsTimingSteps) / 10
-    }
-
-    func adjustLyricsTiming(by steps: Int) {
-        setLyricsTiming(steps: lyricsTimingSteps + steps)
-    }
-
-    func setLyricsTiming(steps: Int) {
-        guard let track = currentTrack else { return }
-        lyricsTimingSteps = steps
-        scheduleLyricsResync()
-        let key = "lyrics.timing.\(track.playbackKey)"
-        if steps == 0 { UserDefaults.standard.removeObject(forKey: key) }
-        else { UserDefaults.standard.set(steps, forKey: key) }
-    }
+    @Published private(set) var currentTrack: Track?
     @Published private(set) var source: PlaySource = .none
     @Published private(set) var isPlaying = false {
         didSet {
@@ -210,11 +174,11 @@ final class PlayerService: ObservableObject {
             }
 #endif
             publishWidgetSnapshot()
-            updateLyricsCursor(at: livePlaybackTime)
+            updateSystemLyric()
         }
     }
     @Published private(set) var isBuffering = false {
-        didSet { updateLyricsCursor(at: livePlaybackTime) }
+        didSet { updateSystemLyric() }
     }
     @Published private(set) var duration: TimeInterval = 0
     /// True when the shown tier was checked against the audio file itself (not just the source's label).
@@ -235,7 +199,36 @@ final class PlayerService: ObservableObject {
     @Published private(set) var unblockSource: String?
     @Published private(set) var isTrial = false
     let clock = PlaybackClock()
-    let lyricsCursor = LyricsCursor()
+    /// MeloX lyric engine state (Core/Lyrics). PlayerService owns the store
+    /// and feeds it Echo tracks; lyric views observe the store directly.
+    let lyricsStore = LyricsStore(service: LyricsService(
+        settings: AppSettings.shared,
+        neteaseLyrics: EchoLyricsSupplyAdapter.neteaseLyrics))
+    /// Bridge consumed by the MeloX lyric views
+    /// (`@Environment(PlayerStore.self)`).
+    lazy var meloPlayerStore = PlayerStore(service: self)
+    /// Bumped whenever the lyric time basis jumps (seek, scrub end, track
+    /// change, rate change) so MeloX's synchronizer re-anchors immediately.
+    @Published private(set) var lyricSeekRevision = 0
+    /// Current lyric line identity from the MeloX timeline; drives the mini
+    /// player second line and the system surfaces.
+    @Published private(set) var highlightedLyricID: LyricLine.ID?
+    @Published private(set) var currentLyricText: String?
+    /// NetEase id resolved for lyric lookup (own id for NetEase tracks, a
+    /// metadata match otherwise). Read by PlayerStore's Song mapping.
+    @Published private(set) var resolvedNeteaseLyricID: Int?
+    #if os(iOS)
+    let lyricsLiveActivityController = LyricsLiveActivityController()
+    let lyricsNotificationController = LyricsNotificationController()
+    /// MeloX floating-lyrics (PiP) controller; the app root hosts its
+    /// picture-in-picture source and the player exposes the toggle.
+    lazy var floatingLyricsController = FloatingLyricsController(
+        player: meloPlayerStore, settings: AppSettings.shared, lyricsStore: lyricsStore)
+    #endif
+    private var lyricArtworkData: Data?
+    private var lyricArtworkKey: String?
+    private var lastSystemLyricPlaying = false
+    private var lastLiveActivityPushAt = Date.distantPast
     let sleepTimer = SleepTimer()
     /// Passthrough to the clock so existing `progress` reads/writes keep working.
     var progress: TimeInterval {
@@ -286,7 +279,8 @@ final class PlayerService: ObservableObject {
             UserDefaults.standard.set(Double(playbackRate), forKey: "player.playbackRate")
             guard isPlaying else { return }
             engine.rate = playbackRate
-            updateLyricsCursor(at: lyricsSeekTarget?.target ?? livePlaybackTime)
+            lyricSeekRevision &+= 1
+            updateSystemLyric()
             NowPlayingManager.shared.updateElapsed(progress, rate: Double(playbackRate))
         }
     }
@@ -299,29 +293,20 @@ final class PlayerService: ObservableObject {
     /// Songs actually started on this device, newest first. Separate from the
     /// NetEase play-count ranking and from `recentContexts`, which stores places.
     @Published private(set) var recentTracks: [Track] = []
-    @Published private(set) var lyrics: ParsedLyrics? {
-        didSet { updateLyricsCursor(at: livePlaybackTime) }
-    }
-    /// Manual lyrics-source selection: the requested mode the checkmark
-    /// follows, the provider that actually supplied the displayed lyrics,
-    /// and whether a source load is in flight. The default automatic mode
-    /// keeps the sequential supply waterfall; a concrete source (picked
-    /// now or remembered for this track) loads through
-    /// AlternativeLyricsAPI instead.
-    @Published private(set) var lyricsSource: LyricsSource = .automatic
-    @Published private(set) var resolvedLyricsSource: LyricsSource?
-    @Published private(set) var lyricsSourceLoading = false
-    /// Whether the current lyrics render word-timed (verbatim on and a real
-    /// word axis exists); drives the cursor's 0 / 0.2 s lead.
-    var lyricsWordTimed: Bool {
-        SettingsManager.shared.verbatimLyrics && (lyrics?.hasVerbatimTimings ?? false)
-    }
-    /// The lyric line under the cursor focus, for the mini player and other
-    /// compact surfaces. Nil before the first line or without lyrics.
+    /// The lyric line under the MeloX timeline focus, for the mini player
+    /// and other compact surfaces. Nil before the first line or without
+    /// lyrics.
     var currentLyricLine: LyricLine? {
-        guard let index = lyricsCursor.activeIndex,
-              let lines = lyrics?.lines, lines.indices.contains(index) else { return nil }
-        return lines[index]
+        guard let highlightedLyricID else { return nil }
+        return lyricsStore.lyrics.first { $0.id == highlightedLyricID }
+    }
+    /// The time basis MeloX lyric views render against: the scrub preview
+    /// while dragging, the seek target while AVPlayer catches up, and the
+    /// engine position otherwise.
+    var karaokeTime: TimeInterval {
+        if isScrubbing { return progress }
+        if let lyricSeekTarget { return lyricSeekTarget.target }
+        return livePlaybackTime
     }
     @Published var activePanel: RightPanel?
     @Published var showNowPlaying = false
@@ -627,113 +612,143 @@ final class PlayerService: ObservableObject {
         return t.isFinite ? t : progress
     }
 
-    // MARK: - Lyrics synchronization (Coda host wiring)
+    // MARK: - Lyrics synchronization (MeloX host wiring)
     //
-    // PlayerService is the only feeder of `LyricsCursor`: a 33 ms sampling
-    // loop plus immediate feeds on state changes call
-    // `updateLyricsCursor(at:)`, which hands the cursor one engine sample
-    // (position, rate, playing with buffering/seek/scrub gates applied,
-    // duration, line lead, user offset). The cursor owns projection between
-    // samples and publishes focus; nothing else computes lyric time.
+    // MeloX's views derive focus from `PlayerStore.estimatedProgress()`
+    // (this service's `karaokeTime`) plus the synchronizer's transition
+    // scheduling. PlayerService only owns the seek-target hold (so lyrics
+    // stay on the requested position while AVPlayer catches up), the
+    // seek-revision bumps that re-anchor the synchronizer, and the system
+    // surfaces' current-line feed (lock screen / Live Activity / lyrics
+    // notifications), computed with MeloX's own timeline.
 
-    /// Seek target the engine has not landed on yet. While set, the cursor
-    /// stays optimistically anchored at the target (playing gate closed) and
-    /// engine samples are ignored, mirroring Coda's `pendingSeek`. The
-    /// deadline is a backstop: a seek that never lands releases the target
-    /// instead of pinning lyrics forever.
-    private var lyricsSeekTarget: (target: TimeInterval, deadline: Date)?
-    private var lyricsSamplingTask: Task<Void, Never>?
-    private var lyricsResyncTask: Task<Void, Never>?
-    private var lyricsSettingsCancellables: Set<AnyCancellable> = []
-    private var lyricsFocusCancellable: AnyCancellable?
+    /// Seek target the engine has not landed on yet. While set, lyric time
+    /// stays optimistically anchored at the target and engine samples are
+    /// ignored for the time basis. The deadline is a backstop: a seek that
+    /// never lands releases the target instead of pinning lyrics forever.
+    private var lyricSeekTarget: (target: TimeInterval, deadline: Date)?
+    private var lyricSamplingTask: Task<Void, Never>?
     /// Double guard with `resolveGeneration` for lyric loads: a superseded
     /// request may not publish even within the same track generation.
     private var lyricsRequestID = UUID()
 
-    /// Recomputes the current lyric line, publishing only on a change.
-    /// Uses the same media-time basis as karaoke word highlighting.
-    private func updateLyricsCursor(at seconds: TimeInterval, wordByWord: Bool? = nil) {
-        let wordTimed = (wordByWord ?? SettingsManager.shared.verbatimLyrics)
-            && lyrics?.lines.contains(where: { $0.words?.isEmpty == false }) == true
-        // Line lyrics lead by 0.2s. Authored word timing uses its original timestamps.
-        lyricsCursor.synchronize(
-            lyrics: lyrics, at: seconds,
-            playing: isPlaying && !isBuffering && !isScrubbing
-                && lyricsSeekTarget == nil && engine.currentItem != nil,
-            rate: Double(playbackRate), duration: duration,
-            advanceTime: wordTimed ? 0 : 0.2, timeOffset: lyricsTimeOffset)
+    /// Optimistic lyric alignment for a seek: anchor lyric time at the
+    /// target now; the sampling loop releases the hold once the engine
+    /// lands (or the deadline passes).
+    private func beginLyricSeek(to seconds: TimeInterval) {
+        guard seconds.isFinite, seconds >= 0 else { return }
+        lyricSeekTarget = (seconds, Date().addingTimeInterval(5))
+        lyricSeekRevision &+= 1
+        updateSystemLyric()
     }
 
-    /// 33 ms engine sampling: the cursor's projection smooths between
-    /// samples, so this loop only re-anchors it.
-    private func sampleLyricsClock() {
+    /// Re-anchors lyric surfaces at the engine position and forces the
+    /// MeloX synchronizer to recompute focus immediately.
+    func refreshLyricsSync() {
+        lyricSeekRevision &+= 1
+        updateSystemLyric()
+    }
+
+    /// 100 ms sampling: releases landed seek holds and keeps the system
+    /// lyric surfaces on the current line. The in-player views run on
+    /// MeloX's own synchronizer; this loop only feeds system surfaces.
+    private func sampleLyricClock() {
         guard !isScrubbing else { return }
         let seconds = engine.currentTime().seconds
         guard seconds.isFinite else { return }
-        if let pending = lyricsSeekTarget {
+        if let pending = lyricSeekTarget {
             if Date() > pending.deadline {
-                // The seek never landed: void its completion, hand time back
-                // to the engine, and keep draining queued targets.
-                lyricsSeekTarget = nil
+                // The seek never landed: void its completion and hand time
+                // back to the engine.
+                lyricSeekTarget = nil
                 if seekInFlight {
                     seekGeneration &+= 1
                     seekInFlight = false
                     drainSeek()
                 }
-                updateLyricsCursor(at: seconds)
+                lyricSeekRevision &+= 1
             } else if !seekInFlight, !isRestoringSeek, abs(seconds - pending.target) <= 0.35 {
-                lyricsSeekTarget = nil
-                updateLyricsCursor(at: seconds)
-            }
-            return
-        }
-        updateLyricsCursor(at: seconds)
-    }
-
-    /// After a user adjustment (seek, lyrics timing, quality switch), wait
-    /// until the engine is actually rendering again, then re-anchor the
-    /// lyrics to its media time. Follow-up checks at 0/400/1200/3000 ms
-    /// catch a stream that settles late; they only force a redraw when the
-    /// lyric clock has drifted more than 0.12 s.
-    private func scheduleLyricsResync() {
-        lyricsResyncTask?.cancel()
-        lyricsResyncTask = Task { @MainActor [weak self] in
-            let deadline = ContinuousClock.now + .seconds(20)
-            while ContinuousClock.now < deadline {
-                guard !Task.isCancelled, let self else { return }
-                if self.lyricsSeekTarget == nil, !self.isBuffering, !self.isScrubbing,
-                   self.engine.currentItem != nil { break }
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            for (index, delay) in [0, 400, 1200, 3000].enumerated() {
-                if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
-                guard !Task.isCancelled, let self else { return }
-                self.resyncLyricsToPlayback(force: index == 0)
+                lyricSeekTarget = nil
+                lyricSeekRevision &+= 1
             }
         }
+        updateSystemLyric()
     }
 
-    private func resyncLyricsToPlayback(force: Bool) {
-        guard !isScrubbing, lyricsSeekTarget == nil, !isBuffering,
-              engine.currentItem != nil else { return }
-        let seconds = livePlaybackTime
-        let drift = abs(lyricsCursor.playbackTime - lyricsTimeOffset - seconds)
-        updateLyricsCursor(at: seconds)
-        if force || drift > 0.12 {
-            lyricsCursor.seekRevision &+= 1
-            NowPlayingManager.shared.updateElapsed(seconds, rate: isPlaying ? Double(playbackRate) : 0)
+    /// Computes the highlighted line with MeloX's timeline and, on change
+    /// (or a play/pause flip), feeds the lock screen, Live Activity and
+    /// lyrics notifications. Before the first timed line starts, falls
+    /// back to the first line so system surfaces never show a stale
+    /// placeholder.
+    private func updateSystemLyric() {
+        let lines = lyricsStore.lyrics
+        let advance = AppSettings.shared.effectiveLyricsAdvanceTime(for: lines)
+        let position = LyricPlaybackTimeline.position(at: karaokeTime + advance, in: lines)
+        let newID = position.highlightedLyricID
+        let newText = newID.flatMap { id in lines.first { $0.id == id }?.text }
+            ?? lines.first?.text
+        let lineChanged = newID != highlightedLyricID || newText != currentLyricText
+        let playingChanged = isPlaying != lastSystemLyricPlaying
+        // Assign only on change: these are @Published and the sampler runs
+        // at 10 Hz.
+        if highlightedLyricID != newID { highlightedLyricID = newID }
+        if currentLyricText != newText { currentLyricText = newText }
+        lastSystemLyricPlaying = isPlaying
+        #if os(iOS)
+        if lineChanged {
+            NowPlayingManager.shared.updateCurrentLyric(newText)
+        }
+        // Live Activity progress is state-driven: refresh it on line and
+        // play-state changes, plus a slow heartbeat while playing.
+        let heartbeatDue = isPlaying
+            && Date().timeIntervalSince(lastLiveActivityPushAt) >= 4
+        if lineChanged || playingChanged || heartbeatDue {
+            pushSystemLyricSurfaces(lines: lines, highlightedID: newID)
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    private func pushSystemLyricSurfaces(lines: [LyricLine], highlightedID: LyricLine.ID?) {
+        lastLiveActivityPushAt = Date()
+        let song = currentTrack.map { Song(track: $0, neteaseID: resolvedNeteaseLyricID) }
+        // MeloX resolves highlights (and the Live Activity compact scroll)
+        // against advance-adjusted time; feed the same basis here.
+        let adjustedProgress = karaokeTime
+            + AppSettings.shared.effectiveLyricsAdvanceTime(for: lines)
+        lyricsLiveActivityController.update(
+            song: song, lyrics: lines, highlightedID: highlightedID,
+            isPlaying: isPlaying, progress: adjustedProgress, duration: duration,
+            artworkData: lyricArtworkData, settings: AppSettings.shared)
+        lyricsNotificationController.update(
+            song: song, lyrics: lines, highlightedID: highlightedID,
+            isPlaying: isPlaying, settings: AppSettings.shared)
+    }
+
+    /// Forces a Live Activity / notification refresh (artwork arrived,
+    /// settings flipped) without waiting for the next line change.
+    func refreshSystemLyricSurfaces() {
+        pushSystemLyricSurfaces(lines: lyricsStore.lyrics, highlightedID: highlightedLyricID)
+        NowPlayingManager.shared.refreshLockScreenMetadata()
+    }
+
+    private func fetchLyricArtwork(for track: Track) {
+        guard lyricArtworkKey != track.playbackKey else { return }
+        lyricArtworkKey = track.playbackKey
+        lyricArtworkData = nil
+        Task { [weak self] in
+            guard let url = track.album.picUrl?.resizedImageURL(256),
+                  let image = await ImageCache.shared.image(for: url),
+                  let data = image.jpegData(compressionQuality: 0.8) else { return }
+            await MainActor.run {
+                guard let self, self.currentTrack?.playbackKey == track.playbackKey else { return }
+                self.lyricArtworkData = data
+                self.refreshSystemLyricSurfaces()
+            }
         }
     }
+    #endif
 
-    /// Optimistic lyric alignment for a seek: anchor the cursor at the
-    /// target now; the resync checks re-anchor once the engine lands.
-    private func beginLyricsSeek(to seconds: TimeInterval) {
-        guard seconds.isFinite, seconds >= 0 else { return }
-        lyricsSeekTarget = (seconds, Date().addingTimeInterval(5))
-        updateLyricsCursor(at: seconds)
-        lyricsCursor.seekRevision &+= 1
-        scheduleLyricsResync()
-    }
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
@@ -743,7 +758,6 @@ final class PlayerService: ObservableObject {
     /// several source requests, AVAsset probes and lyric parsers alive at once.
     private var resolveTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
-    private var translationTask: Task<Void, Never>?
     private struct QualityAvailabilityCacheEntry {
         let expiresAt: Date
         let qualities: [AudioQuality]
@@ -855,9 +869,8 @@ final class PlayerService: ObservableObject {
                 self.publishWidgetSnapshot()
                 // Reanchor from the engine after background suspension; a
                 // projected clock may span missed engine events.
-                self.sampleLyricsClock()
-                self.updateLyricsCursor(at: self.livePlaybackTime)
-                self.lyricsCursor.seekRevision &+= 1
+                self.sampleLyricClock()
+                self.refreshLyricsSync()
                 // After suspension (e.g. LiveContainer) the lock-screen
                 // lyric may lag the engine; rewrite the current line once
                 // from the reanchored cursor.
@@ -914,7 +927,7 @@ final class PlayerService: ObservableObject {
                     // 视为拖动已结束，交还引擎，避免歌词时钟冻结在拖动位置。
                     guard Date().timeIntervalSince(self.lastScrubPreviewAt) > 5 else { return }
                     self.isScrubbing = false
-                    self.updateLyricsCursor(at: self.livePlaybackTime)
+                    self.refreshLyricsSync()
                 }
                 let seconds = self.engine.currentTime().seconds
                 guard seconds.isFinite else { return }
@@ -927,7 +940,7 @@ final class PlayerService: ObservableObject {
                         self.engine.volume = 1
                         // 暂停落定后以引擎实际位置冻结歌词，避免停在淡出前的位置。
                         self.progress = self.livePlaybackTime
-                        self.updateLyricsCursor(at: self.livePlaybackTime)
+                        self.updateSystemLyric()
                     } else if self.isPlaying, self.engine.volume < 0.99 {
                         self.engine.volume = 1
                     }
@@ -951,7 +964,7 @@ final class PlayerService: ObservableObject {
                 // second is still smoother than the eye needs. While a seek
                 // is in flight the thumb stays at the requested target
                 // instead of bouncing back to the pre-seek position.
-                let displayPosition = self.lyricsSeekTarget?.target ?? seconds
+                let displayPosition = self.lyricSeekTarget?.target ?? seconds
                 if abs(displayPosition - self.progress) > 0.45 {
                     self.progress = displayPosition
                     NowPlayingManager.shared.updateElapsed(
@@ -971,52 +984,20 @@ final class PlayerService: ObservableObject {
                 self.updateListeningTime()
                 self.isBuffering = self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 if self.engine.timeControlStatus == .playing, !self.isBuffering,
-                   !self.isScrubbing, self.lyricsSeekTarget == nil {
-                    self.scheduleLyricsResync()
+                   !self.isScrubbing, self.lyricSeekTarget == nil {
+                    self.lyricSeekRevision &+= 1
+                    self.updateSystemLyric()
                 }
             }
         }
 
-        lyricsSamplingTask = Task { @MainActor [weak self] in
+        lyricSamplingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(33))
+                try? await Task.sleep(for: .milliseconds(100))
                 guard !Task.isCancelled else { return }
-                self?.sampleLyricsClock()
+                self?.sampleLyricClock()
             }
         }
-
-        // Cursor focus is the lock-screen / Live Activity lyric source.
-        // Before the first timed line starts, fall back to the first line so
-        // the system surface never shows a stale placeholder.
-        lyricsFocusCancellable = lyricsCursor.$activeIndex
-            .sink { [weak self] index in
-                guard let self else { return }
-                let text = index.flatMap { idx -> String? in
-                    guard let lines = self.lyrics?.lines, lines.indices.contains(idx) else { return nil }
-                    return lines[idx].text
-                } ?? self.lyrics?.lines.first?.text
-                #if os(iOS)
-                NowPlayingManager.shared.updateCurrentLyric(text)
-                #endif
-            }
-
-        SettingsManager.shared.$verbatimLyrics
-            .removeDuplicates().dropFirst().sink { [weak self] enabled in
-                guard let self else { return }
-                // This switch changes presentation and lead time, not the
-                // authored source timeline. @Published delivers before the
-                // setting is stored, so use its incoming value explicitly.
-                self.updateLyricsCursor(at: self.livePlaybackTime, wordByWord: enabled)
-                self.lyricsCursor.seekRevision &+= 1
-            }
-            .store(in: &lyricsSettingsCancellables)
-        SettingsManager.shared.$lyricsOffset
-            .removeDuplicates().dropFirst().sink { [weak self] _ in
-                guard let self else { return }
-                self.updateLyricsCursor(at: self.livePlaybackTime)
-                self.lyricsCursor.seekRevision &+= 1
-            }
-            .store(in: &lyricsSettingsCancellables)
 
         NowPlayingManager.shared.attach(to: self)
         restoreState()
@@ -1050,7 +1031,7 @@ final class PlayerService: ObservableObject {
             engine.play()
             engine.rate = playbackRate
             isPlaying = true
-            updateLyricsCursor(at: lyricsSeekTarget?.target ?? livePlaybackTime)
+            refreshLyricsSync()
             NowPlayingManager.shared.updateElapsed(progress, rate: Double(playbackRate))
         @unknown default:
             break
@@ -1185,7 +1166,7 @@ final class PlayerService: ObservableObject {
         engine.play()
         engine.rate = playbackRate
         isPlaying = true
-        updateLyricsCursor(at: lyricsSeekTarget?.target ?? livePlaybackTime)
+        refreshLyricsSync()
         NowPlayingManager.shared.updateElapsed(progress, rate: Double(playbackRate))
         persistState()
         return true
@@ -1224,8 +1205,8 @@ final class PlayerService: ObservableObject {
     private func pauseWithFade() {
         isPlaying = false
         AudioSpectrum.shared.reset()
-        // 暂停即以当前位置冻结 lyric clock 的速率，避免歌词在暂停后继续外推。
-        updateLyricsCursor(at: livePlaybackTime)
+        // 暂停即以当前位置冻结歌词，避免暂停后继续外推。
+        updateSystemLyric()
         fadeVolume(to: 0, duration: 0.25) { [weak self] in
             guard let self, !self.isPlaying else { return }
             self.engine.pause()
@@ -1233,7 +1214,7 @@ final class PlayerService: ObservableObject {
             // 淡出期间引擎还在走：暂停落定后以实际位置冻结歌词与进度，
             // 否则暂停状态下高亮停在淡出开始前的位置。
             self.progress = self.livePlaybackTime
-            self.updateLyricsCursor(at: self.livePlaybackTime)
+            self.updateSystemLyric()
         }
     }
 
@@ -1243,8 +1224,8 @@ final class PlayerService: ObservableObject {
         engine.play()
         engine.rate = playbackRate
         isPlaying = true
-        // 恢复播放时以当前引擎位置重锚歌词时钟，避免用暂停前的旧锚点外推。
-        updateLyricsCursor(at: livePlaybackTime)
+        // 恢复播放时以当前引擎位置重锚歌词，避免用暂停前的旧锚点外推。
+        refreshLyricsSync()
         fadeVolume(to: 1, duration: 0.45)
     }
 
@@ -1294,126 +1275,25 @@ final class PlayerService: ObservableObject {
         startPlaying(activeQueue[idx])
     }
 
-    /// Re-anchors the lyric cursor at the engine position and forces a
-    /// redraw. Settings surfaces call this after offset changes; the
-    /// settings subscriptions in `startRuntime` cover the same changes, so
-    /// this remains as an explicit public entry point.
-    func refreshLyricsCursor() {
-        updateLyricsCursor(at: lyricsSeekTarget?.target ?? livePlaybackTime)
-        lyricsCursor.seekRevision &+= 1
-    }
-
-    /// While the scrubber is dragged, the engine still reports the old media
-    /// position. The preview position is fed to the cursor with the playing
-    /// gate closed (see `updateLyricsCursor`), so focus and word progress
-    /// preview the drag target and freeze there until the seek lands.
+    /// While the scrubber is dragged, the engine still reports the old
+    /// media position. The preview position becomes the lyric time basis
+    /// (`karaokeTime`) so focus and word progress preview the drag target
+    /// and freeze there until the seek lands.
     func updateScrubPreview(_ seconds: TimeInterval) {
         guard seconds.isFinite, seconds >= 0 else { return }
         lastScrubPreviewAt = Date()
         let target = min(seconds, duration > 0 ? duration : seconds)
         progress = target
-        updateLyricsCursor(at: target)
-        lyricsCursor.seekRevision &+= 1
+        updateSystemLyric()
     }
 
-    /// Seeks so the tapped lyric line becomes current. The cursor displays
-    /// lyrics `lyricsTimeOffset` early, so the media target is
-    /// `line.time - lyricsTimeOffset`; views must use this entry point (or
+    /// Seeks so the tapped lyric line becomes current. MeloX displays
+    /// lyrics `effectiveLyricsAdvanceTime` early, so the media target is
+    /// `line.time - advance`; views must use this entry point (or
     /// replicate the subtraction) instead of seeking to `line.time`.
     func seek(toLyricLine line: LyricLine, completion: (@MainActor () -> Void)? = nil) {
-        seek(to: max(line.time - lyricsTimeOffset, 0), completion: completion)
-    }
-
-    private var realignedLyricsGeneration: Int?
-
-    private func publishLyrics(_ parsed: ParsedLyrics, for track: Track, generation: Int,
-                               requestID: UUID? = nil, isRealignment: Bool = false,
-                               force: Bool = false) {
-        guard !Task.isCancelled, generation == resolveGeneration,
-              requestID == nil || requestID == lyricsRequestID,
-              currentTrack?.id == track.id, currentTrack?.source == track.source,
-              currentTrack?.sourceMetadata == track.sourceMetadata else { return }
-        // A manual source selection publishes with force: the user's pick
-        // must replace even verbatim lyrics with a line-timed source, and
-        // must not be held back by an earlier realignment. The requestID
-        // guard above still voids every superseded load.
-        if !force, !isRealignment, realignedLyricsGeneration == generation {
-            if parsed.hasVerbatimTimings, let existing = lyrics, !existing.hasVerbatimTimings,
-               let aligned = LyricsParser.alignVerbatim(parsed, to: existing) {
-                publishLyrics(aligned, for: track, generation: generation, requestID: requestID, isRealignment: true)
-            }
-            return
-        }
-        if !force, let existing = lyrics, existing.hasVerbatimTimings, !parsed.hasVerbatimTimings { return }
-        if force { realignedLyricsGeneration = nil }
-        if isRealignment { realignedLyricsGeneration = generation }
-        lyrics = parsed
-        DiagnosticLogStore.shared.append(
-            level: .info, category: "歌词", message: parsed.hasVerbatimTimings ? "逐字歌词" : "逐句歌词",
-            detail: "\(track.name) · 来源 \(track.source ?? "wy") · \(parsed.lines.count) 行")
-
-        // Many source adapters provide the original lyrics but omit the
-        // translation field. Enrich the already-visible lyrics from a public
-        // NetEase metadata match so English/Japanese songs can show a
-        // translation when one exists, without delaying first paint.
-        guard parsed.lines.contains(where: { $0.translation == nil }) else { return }
-        translationTask?.cancel()
-        // Pin the enrichment to this publish's request: a source switch
-        // mints a new requestID, and a stale enrichment must never write
-        // its old base back over the newly selected lyrics.
-        let enrichmentRequestID = requestID ?? lyricsRequestID
-        translationTask = Task { [weak self] in
-            await self?.enrichTranslation(for: track, base: parsed, generation: generation,
-                                          requestID: enrichmentRequestID)
-        }
-    }
-
-    /// Lyric payloads of other catalogues that carry a translation for the same song.
-    private func translationSources(for track: Track) async -> [ParsedLyrics] {
-        var sources: [ParsedLyrics] = []
-        let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
-        let neteaseTrack: Track? = ["wy", "netease", "163"].contains(source)
-            ? track
-            : (try? await NeteaseAPI.matchingSong(for: track, requireDuration: false))
-        if let neteaseTrack, let response = try? await NeteaseAPI.lyric(id: neteaseTrack.id) {
-            let metadata = LyricsParser.parse(response, track: neteaseTrack, includeVerbatim: false)
-            if !metadata.isEmpty { sources.append(metadata) }
-        }
-        let qqTrack: Track? = ["tx", "qq", "qqmusic"].contains(source)
-            ? track
-            : await LXCatalogService.matchingTrack(track, on: "tx")
-        if let qqTrack, let native = try? await LXCatalogService.nativeLyrics(for: qqTrack),
-           let translated = native.tlyric, !translated.isEmpty {
-            let parsed = LyricsParser.parseLX(lyric: native.lyric, tlyric: translated, track: qqTrack)
-            if !parsed.isEmpty { sources.append(parsed) }
-        }
-        return sources
-    }
-
-    private func enrichTranslation(for track: Track, base: ParsedLyrics,
-                                   generation: Int, requestID: UUID) async {
-        let sources = await translationSources(for: track)
-        guard !sources.isEmpty, generation == resolveGeneration,
-              requestID == lyricsRequestID else { return }
-
-        var merged = base
-        var changed = false
-        for index in merged.lines.indices where merged.lines[index].translation == nil {
-            for metadata in sources {
-                guard let nearest = metadata.lines.min(by: {
-                    abs($0.time - merged.lines[index].time) < abs($1.time - merged.lines[index].time)
-                }), abs(nearest.time - merged.lines[index].time) < 1.2,
-                      let translation = nearest.translation, !translation.isEmpty else { continue }
-                merged.setTranslation(translation, at: index)
-                changed = true
-                break
-            }
-        }
-        guard changed, generation == resolveGeneration,
-              requestID == lyricsRequestID else { return }
-        // Assigning `lyrics` re-feeds the cursor via its didSet, so the
-        // widget and Live Activity pick up the enriched line as well.
-        lyrics = merged
+        let advance = AppSettings.shared.effectiveLyricsAdvanceTime(for: lyricsStore.lyrics)
+        seek(to: max(line.time - advance, 0), completion: completion)
     }
 
     private var seekInFlight = false
@@ -1440,8 +1320,7 @@ final class PlayerService: ObservableObject {
             // 回调也排队，条目就绪放声时一并执行。歌词先乐观锚到目标，
             // 续播定位落地时再复核。
             pendingSeek = seconds
-            updateLyricsCursor(at: seconds)
-            lyricsCursor.seekRevision &+= 1
+            beginLyricSeek(to: seconds)
             NowPlayingManager.shared.updateElapsed(
                 seconds,
                 rate: isPlaying ? Double(playbackRate) : 0
@@ -1451,7 +1330,7 @@ final class PlayerService: ObservableObject {
         }
         // 引擎要过一会儿才真的跳过去：先让歌词乐观锚在目标时间，
         // 落地后由 resync 复核漂移。
-        beginLyricsSeek(to: seconds)
+        beginLyricSeek(to: seconds)
         NowPlayingManager.shared.updateElapsed(
             seconds,
             rate: isPlaying ? Double(playbackRate) : 0
@@ -1493,12 +1372,13 @@ final class PlayerService: ObservableObject {
                 if self.queuedSeekTarget == nil {
                     // seek 完成后歌词落回引擎实际位置；resync 检查已在
                     // seek 开始时排好，会按漂移决定是否强制重画。
-                    if let pending = self.lyricsSeekTarget {
+                    if let pending = self.lyricSeekTarget {
                         let landed = self.engine.currentTime().seconds
                         let resolved = landed.isFinite ? landed : pending.target
-                        self.lyricsSeekTarget = nil
+                        self.lyricSeekTarget = nil
                         self.progress = resolved
-                        self.updateLyricsCursor(at: resolved)
+                        self.lyricSeekRevision &+= 1
+                        self.updateSystemLyric()
                     }
                     let completions = self.queuedSeekCompletions
                     self.queuedSeekCompletions = []
@@ -1707,7 +1587,7 @@ final class PlayerService: ObservableObject {
                     // 队列自然播完：把进度归零再持久化，下次启动不会又停在
                     // 结尾位置（否则会显示成上一次听完时的进度）。
                     progress = 0
-                    updateLyricsCursor(at: 0)
+                    refreshLyricsSync()
                     NowPlayingManager.shared.updateElapsed(0, rate: 0)
                     savePlaybackProgress()
                 }
@@ -1723,7 +1603,7 @@ final class PlayerService: ObservableObject {
         scrobbleIfNeeded(completed: true)
         if sleepTimer.consumeEndOfCurrentTrack() {
             progress = duration
-            updateLyricsCursor(at: duration)
+            updateSystemLyric()
             pause()
             engine.replaceCurrentItem(with: nil)
             return
@@ -1802,7 +1682,6 @@ final class PlayerService: ObservableObject {
                               preserveTrackQualityOverride: Bool = false) {
         resolveTask?.cancel()
         lyricsTask?.cancel()
-        translationTask?.cancel()
         let track = track.normalizedForLXPlayback()
         if !preserveTrackQualityOverride {
             trackQualityOverride = nil
@@ -1856,10 +1735,8 @@ final class PlayerService: ObservableObject {
             progress = 0
             pendingSeek = nil
         }
-        // 换歌时清掉上一首的定位状态，并把歌词时钟归零（续播会重新锚到恢复位置）。
-        lyricsResyncTask?.cancel()
-        lyricsResyncTask = nil
-        lyricsSeekTarget = nil
+        // 换歌时清掉上一首的定位状态，并把歌词状态归零（续播会重新锚到恢复位置）。
+        lyricSeekTarget = nil
         lyricsRequestID = UUID()
         // Seek completions belong to the previous AVItem/track. Do not let a
         // late completion unlock or consume a target for the new song.
@@ -1878,18 +1755,19 @@ final class PlayerService: ObservableObject {
         servedQualityTrackKey = nil
         unblockSource = nil
         isTrial = false
-        lyrics = nil
-        // The new track starts from its remembered source (automatic when
-        // none was saved); the previous track's resolved provider and any
-        // in-flight source load do not carry over.
-        lyricsSource = LyricsSource.saved(for: track.playbackKey)
-        resolvedLyricsSource = nil
-        lyricsSourceLoading = false
+        highlightedLyricID = nil
+        currentLyricText = nil
+        resolvedNeteaseLyricID = nil
         resetListeningSession()
         isPlaying = true
-        // Clearing `lyrics` re-feeds the cursor with no lines, which drops
-        // the focus; the revision bump forces word-timed views to redraw.
-        lyricsCursor.seekRevision &+= 1
+        // Drop the previous track's lyric focus; the revision bump forces
+        // word-timed views to redraw against the new track.
+        lyricSeekRevision &+= 1
+        #if os(iOS)
+        NowPlayingManager.shared.updateCurrentLyric(nil)
+        lyricsLiveActivityController.stop()
+        lyricsNotificationController.stop()
+        #endif
         // Before the URL is even resolved: holds the bars still rather than
         // letting them fall back to the decorative animation for the moment it
         // takes to find out whether this source can be tapped.
@@ -1914,7 +1792,7 @@ final class PlayerService: ObservableObject {
             // A lyric lookup that came back empty is often just a failed request: try again twice more.
             for delay in [2_500_000_000, 6_000_000_000] as [UInt64] {
                 guard !Task.isCancelled, generation == self.resolveGeneration,
-                      self.lyrics == nil || self.lyrics?.isEmpty == true else { return }
+                      self.lyricsStore.lyrics.isEmpty, self.lyricsStore.plainText == nil else { return }
                 try? await Task.sleep(nanoseconds: delay)
                 guard !Task.isCancelled, generation == self.resolveGeneration else { return }
                 await self.loadLyrics(for: track, generation: generation)
@@ -2311,7 +2189,7 @@ final class PlayerService: ObservableObject {
             isRestoringSeek = true
             // 续播：引擎在 seek 生效前一直报 0 秒，先把歌词乐观锚在恢复位置，
             // 落地后由 resync 复核。
-            beginLyricsSeek(to: seekPosition)
+            beginLyricSeek(to: seekPosition)
             let gate = PlaybackStartGate()
             let startPlayback: @MainActor (Bool) -> Void = { [weak self] seekLanded in
                 guard let self, gate.take(),
@@ -2322,16 +2200,16 @@ final class PlayerService: ObservableObject {
                 if seekLanded {
                     let landed = self.engine.currentTime().seconds
                     if landed.isFinite {
-                        self.lyricsSeekTarget = nil
+                        self.lyricSeekTarget = nil
                         self.progress = landed
-                        self.updateLyricsCursor(at: landed)
-                        self.scheduleLyricsResync()
+                        self.lyricSeekRevision &+= 1
+                        self.updateSystemLyric()
                         return
                     }
                 }
                 // 兜底放声时 seek 可能还没落地：歌词继续停在恢复位置，
                 // 采样环会在引擎走近目标（或兜底时限）后交还。
-                self.updateLyricsCursor(at: self.lyricsSeekTarget?.target ?? self.progress)
+                self.updateSystemLyric()
             }
             engine.seek(to: CMTime(seconds: seekPosition, preferredTimescale: 600),
                         toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
@@ -2921,29 +2799,23 @@ final class PlayerService: ObservableObject {
         return facts.bitrate >= 224_000 ? "320k" : "128k"
     }
 
-    /// Lyrics of the same song from the platform that actually served the audio (its cut can differ in length).
+    /// Lyrics of the same song from the platform that actually served the
+    /// audio (its cut can differ in length). Replaces the displayed lyrics
+    /// with the served platform's version, parsed by MeloX's parser.
     private func realignLyrics(for track: Track, servedPlatform: String, generation: Int) async {
 #if os(iOS)
-        // A concrete lyrics source is the user's explicit choice for this
-        // track; aligning to the served platform must not override it.
-        guard lyricsSource == .automatic,
+        // A concrete MeloX source preference is the user's explicit choice;
+        // aligning to the served platform must not override it.
+        guard AppSettings.shared.lyricsSourcePreference == .automatic,
               let matched = await LXCatalogService.matchingTrack(track, on: servedPlatform),
               let native = try? await LXCatalogService.nativeLyrics(for: matched) else { return }
-        var parsed = LyricsParser.parseLX(lyric: native.lyric, tlyric: native.tlyric,
-                                           rlyric: native.rlyric, lxlyric: native.lxlyric,
-                                           track: matched)
-        guard !parsed.isEmpty, !Task.isCancelled, generation == resolveGeneration,
-              currentTrack?.id == track.id, currentTrack?.source == track.source,
-              currentTrack?.sourceMetadata == track.sourceMetadata else { return }
-        if let existing = lyrics, existing.hasVerbatimTimings, !parsed.hasVerbatimTimings {
-            guard let aligned = LyricsParser.alignVerbatim(existing, to: parsed) else { return }
-            parsed = aligned
-        }
-        // Realignment is guarded by generation + track identity rather than
-        // one load attempt's requestID: it must supersede a retrying
-        // loadLyrics for the same track, and realignedLyricsGeneration then
-        // blocks later non-realignment publishes.
-        publishLyrics(parsed, for: track, generation: generation, isRealignment: true)
+        let lines = EchoPlatformLyricsFallback.parse(native: native)
+        guard !lines.isEmpty, !Task.isCancelled, generation == resolveGeneration,
+              currentTrack?.playbackKey == track.playbackKey else { return }
+        lyricsStore.publishExternal(
+            lines: lines, plainText: nil, source: .echoPlatform,
+            songID: lyricsStore.songID ?? 0)
+        updateSystemLyric()
         DiagnosticLogStore.shared.append(level: .info, category: "歌词", message: "\(track.name)：歌词改用 \(servedPlatform) 平台的版本",
                                          detail: "音频取自 \(servedPlatform)，与歌曲自身平台的版本时长不同，歌词按实际播放的版本对齐。")
 #endif
@@ -2955,296 +2827,52 @@ final class PlayerService: ObservableObject {
         return url.pathExtension.lowercased() == "flac" ? "flac" : nil
     }
 
-    /// Manual lyrics-source selection: the choice is remembered for this
-    /// track first, then loaded. Playback and stream resolution are
-    /// untouched — only the lyric supply changes.
-    func selectLyricsSource(_ source: LyricsSource) {
+    /// Reloads lyrics for the current track (lyric source preference or
+    /// custom source changed in settings).
+    func reloadLyrics() {
         guard let track = currentTrack else { return }
         lyricsTask?.cancel()
-        translationTask?.cancel()
-        source.save(for: track.playbackKey)
         let generation = resolveGeneration
         lyricsTask = Task { [weak self] in
-            guard let self else { return }
-            await self.loadLyricsFromSource(source, for: track, generation: generation, userInitiated: true)
-            self.scheduleLyricsResync()
+            await self?.loadLyrics(for: track, generation: generation)
         }
     }
 
-    /// Loads lyrics from one source (or the automatic race) through
-    /// AlternativeLyricsAPI. With lyrics already on screen the checkmark
-    /// stays on the old source until the new one delivers; a failure keeps
-    /// the displayed lyrics, rolls the remembered choice back, and says so.
-    private func loadLyricsFromSource(_ source: LyricsSource, for track: Track,
-                                      generation: Int, userInitiated: Bool) async {
-        guard generation == resolveGeneration,
-              currentTrack?.playbackKey == track.playbackKey else { return }
-        let requestID = UUID()
-        lyricsRequestID = requestID
-        if lyrics == nil { lyricsSource = source }
-        lyricsSourceLoading = true
-        defer { if lyricsRequestID == requestID { lyricsSourceLoading = false } }
-        do {
-            let selection = try await AlternativeLyricsAPI.resolve(track: track, source: source, onUpdate: { [weak self] interim in
-                await MainActor.run {
-                    guard let self, self.lyricsRequestID == requestID,
-                          self.resolveGeneration == generation,
-                          self.currentTrack?.playbackKey == track.playbackKey else { return }
-                    self.publishLyrics(LyricsParser.parse(interim.response, track: track),
-                                       for: track, generation: generation, requestID: requestID, force: true)
-                    self.lyricsSource = source
-                    self.resolvedLyricsSource = interim.source
-                }
-            })
-            guard !Task.isCancelled, lyricsRequestID == requestID,
-                  generation == resolveGeneration,
-                  currentTrack?.playbackKey == track.playbackKey else { return }
-            publishLyrics(LyricsParser.parse(selection.response, track: track),
-                          for: track, generation: generation, requestID: requestID, force: true)
-            lyricsSource = source
-            resolvedLyricsSource = selection.source
-        } catch {
-            guard !Task.isCancelled, lyricsRequestID == requestID,
-                  generation == resolveGeneration,
-                  currentTrack?.playbackKey == track.playbackKey else { return }
-            // Keep the displayed lyrics and their selection if a replacement fails.
-            if lyrics != nil { lyricsSource.save(for: track.playbackKey) }
-            if let message = source.failureToast(for: error, userInitiated: userInitiated,
-                                                 keptLyrics: !(lyrics?.isEmpty ?? true)) {
-                ToastCenter.shared.show(message)
-            }
-            if lyrics == nil {
-                // Nothing was on screen: settle into the empty state instead
-                // of leaving the lyric panel loading forever.
-                publishLyrics(ParsedLyrics(), for: track, generation: generation,
-                              requestID: requestID, force: true)
-            }
-        }
-    }
-
+    /// MeloX lyric loading: resolve the NetEase id MeloX's sources key on,
+    /// run MeloX's own source race (NetEase / AMLL TTML / QQ Music /
+    /// custom source, ranked by MeloX's merger), and only when that finds
+    /// nothing fall back to Echo's platform supply (Bilibili subtitles, LX
+    /// scripts and catalogues, Qishui), parsed by MeloX's parser.
     private func loadLyrics(for track: Track, generation: Int) async {
         guard generation == resolveGeneration else { return }
-        // A remembered concrete source loads through AlternativeLyricsAPI;
-        // automatic (or no memory) keeps the sequential waterfall below,
-        // so the default behavior is unchanged.
-        let savedSource = LyricsSource.saved(for: track.playbackKey)
-        if savedSource != .automatic {
-            await loadLyricsFromSource(savedSource, for: track, generation: generation, userInitiated: false)
-            return
-        }
         let requestID = UUID()
         lyricsRequestID = requestID
-#if os(iOS)
-        guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
         let sourceKey = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
-        // Keep a usable line-timed result, but continue searching for a real
-        // word-timed payload.  The latter is what AMLL needs; a line-only LRC
-        // must never be split into invented per-character timings.
-        var lineTimedFallback: ParsedLyrics?
-
-        // Bilibili videos: use the video's own subtitle track as lyrics.
-        if sourceKey == "bili" {
-            let cookie = BilibiliSessionStore.shared.cookie
-            let bvid = track.sourceMetadata["bvid"] ?? track.sourceMetadata["songmid"] ?? ""
-            if let video = try? await BilibiliAPI.shared.videoDetail(bvid: bvid, cookie: cookie),
-               let cid = video.cid {
-                // The detail call already carries the subtitle list; ask the player API as well
-                // (it is the one that lists AI subtitles) and merge, Chinese first.
-                var tracks = video.subtitles
-                if let extra = try? await BilibiliAPI.shared.subtitleTracks(bvid: video.bvid, aid: video.aid, cid: cid, cookie: cookie) {
-                    for item in extra where !tracks.contains(where: { $0.language == item.language && $0.isAIGenerated == item.isAIGenerated && $0.isTranslated == item.isTranslated }) { tracks.append(item) }
-                }
-                let ranked = tracks.sorted { lhs, rhs in
-                    func score(_ s: BilibiliAPI.Subtitle) -> Int {
-                        (s.language.lowercased().contains("zh") ? 0 : 4) + (s.isAIGenerated ? 1 : 0) + (s.isTranslated ? 2 : 0)
-                    }
-                    return score(lhs) < score(rhs)
-                }
-                if ranked.isEmpty {
-                    DiagnosticLogStore.shared.append(level: .info, category: "哔哩哔哩播放", message: "听视频：该视频没有字幕",
-                                                     detail: video.bvid + (cookie == nil ? "（未登录，AI 字幕需要登录账号）" : ""))
-                }
-                for chosen in ranked {
-                    guard let cues = try? await BilibiliAPI.shared.subtitleCues(for: chosen, cookie: cookie), !cues.isEmpty else { continue }
-                    guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
-                    let parsed = LyricsSupplyAdapter.parsedLyrics(
-                        fromCues: cues.map { (start: $0.start, text: $0.text) })
-                    guard !parsed.isEmpty else { continue }
-                    publishLyrics(parsed, for: track, generation: generation, requestID: requestID)
-                    return
-                }
-            } else {
-                DiagnosticLogStore.shared.append(level: .warning, category: "哔哩哔哩播放", message: "听视频：读取视频详情失败，无法获取字幕", detail: bvid)
-            }
+        var neteaseID: Int? = ["wy", "netease", "163", ""].contains(sourceKey) ? track.id : nil
+        if neteaseID == nil {
+            neteaseID = try? await NeteaseAPI.matchingSong(for: track, requireDuration: false)?.id
         }
-
-        // Word-by-word lyrics come from QQ Music first (QRC), whatever platform the song is from.
-        if SettingsManager.shared.verbatimLyrics {
-            var qqID: String? = sourceKey == "tx" || sourceKey == "qq" ? track.sourceMetadata["id"] : nil
-            if qqID == nil, let matched = await LXCatalogService.matchingTrack(track, on: "tx") {
-                qqID = matched.sourceMetadata["id"]
-            }
-            guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
-            if let qqID, !qqID.isEmpty,
-               let response = await QQQRCLyrics.lyricResponse(musicID: qqID) {
-                guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
-                var parsed = LyricsParser.parse(response, track: track)
-                if !parsed.isEmpty, !["tx", "qq"].contains(sourceKey) {
-                    // Catalogue matches can have a different intro. Align only
-                    // when repeated text anchors establish a stable shift.
-                    if let native = try? await LXCatalogService.nativeLyrics(for: track) {
-                        let reference = LyricsParser.parseLX(lyric: native.lyric, track: track)
-                        parsed = LyricsParser.alignVerbatim(parsed, to: reference) ?? ParsedLyrics()
-                    } else {
-                        parsed = ParsedLyrics()
-                    }
-                }
-                if !parsed.isEmpty {
-                    publishLyrics(parsed, for: track, generation: generation, requestID: requestID)
-                    return
-                }
-            }
-        }
-
-        if ["wy", "netease", "163"].contains(sourceKey),
-           let response = try? await NeteaseAPI.lyric(id: track.id) {
-            guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
-            let parsed = LyricsParser.parse(response, track: track)
-            if !parsed.isEmpty {
-                if parsed.hasVerbatimTimings {
-                    publishLyrics(parsed, for: track, generation: generation, requestID: requestID)
-                    return
-                }
-                lineTimedFallback = parsed
-            }
-        }
-
-        // Prefer the selected LX source's own lyric action. It may expose
-        // yrc/lxlyric word timings that the catalogue adapters do not have.
-        if !sourceKey.isEmpty,
-           LXSourceStore.shared.selectedSource != nil,
-           let lx = try? await LXUserAPIService.shared.resolveLyrics(for: track) {
-            guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
-            let parsed = LyricsParser.parseLX(lyric: lx.lyric, tlyric: lx.tlyric,
-                                               rlyric: lx.rlyric, lxlyric: lx.lxlyric,
-                                               yrc: lx.yrc, track: track)
-            if !parsed.isEmpty {
-                if parsed.hasVerbatimTimings {
-                    publishLyrics(parsed, for: track, generation: generation, requestID: requestID)
-                    return
-                }
-                lineTimedFallback = lineTimedFallback ?? parsed
-            }
-        }
-
-        // Catalogue lyrics are metadata only. Playback is still resolved by
-        // the selected LX User API source in resolveAndLoad(_:generation:requestedQuality:).
-        if !sourceKey.isEmpty,
-           let native = try? await LXCatalogService.nativeLyrics(for: track) {
-            guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
-            let parsed = LyricsParser.parseLX(lyric: native.lyric, tlyric: native.tlyric,
-                                               rlyric: native.rlyric, lxlyric: native.lxlyric,
-                                               track: track)
-            if !parsed.isEmpty {
-                if parsed.hasVerbatimTimings {
-                    publishLyrics(parsed, for: track, generation: generation, requestID: requestID)
-                    return
-                }
-                lineTimedFallback = lineTimedFallback ?? parsed
-            }
-        }
-
-        // If this platform has no lyric endpoint or no result, search every
-        // supported catalogue platform by metadata. IDs are never reused
-        // across platforms, so a matched track is required before fetching.
-        let platformReference = lineTimedFallback
-        let fallbackPlatforms = ["tx", "wy", "kw", "kg", "mg"]
-        for platform in fallbackPlatforms where platform != sourceKey {
-            guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
-            guard let matched = await LXCatalogService.matchingTrack(track, on: platform),
-                  let native = try? await LXCatalogService.nativeLyrics(for: matched) else {
-                continue
-            }
-            let parsed = LyricsParser.parseLX(lyric: native.lyric,
-                                               tlyric: native.tlyric,
-                                               rlyric: native.rlyric,
-                                               lxlyric: native.lxlyric,
-                                               track: matched)
-            if !parsed.isEmpty {
-                guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
-                if parsed.hasVerbatimTimings {
-                    guard let platformReference,
-                          let aligned = LyricsParser.alignVerbatim(parsed, to: platformReference) else { continue }
-                    publishLyrics(aligned, for: track, generation: generation, requestID: requestID)
-                    return
-                }
-                lineTimedFallback = lineTimedFallback ?? parsed
-            }
-        }
-
-        // LX catalogue IDs are platform-specific. If the selected source has
-        // no lyric implementation, use a public NetEase catalogue match only
-        // for lyric metadata; audio still comes exclusively from LX.
-        if !sourceKey.isEmpty {
-            if let candidate = try? await NeteaseAPI.matchingSong(for: track),
-               let response = try? await NeteaseAPI.lyric(id: candidate.id) {
-                // NetEase YRC is the preferred cross-platform fallback for
-                // real word timing.  AMLL renders it; it is not safe to
-                // fabricate timings when only line-level LRC exists.
-                let parsed = LyricsParser.parse(response, track: candidate, includeVerbatim: true)
-                if !parsed.isEmpty {
-                    guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
-                    if parsed.hasVerbatimTimings {
-                        if let platformReference,
-                           let aligned = LyricsParser.alignVerbatim(parsed, to: platformReference) {
-                            publishLyrics(aligned, for: track, generation: generation, requestID: requestID)
-                            return
-                        }
-                    } else {
-                        lineTimedFallback = lineTimedFallback ?? parsed
-                    }
-                }
-            }
-        }
-
-        // Do not leave the lyric panel in a permanent loading state when no
-        // provider has lyrics for this track.
-        guard generation == resolveGeneration, requestID == lyricsRequestID else { return }
-        if let lineTimedFallback {
-            publishLyrics(lineTimedFallback, for: track, generation: generation, requestID: requestID)
-            return
-        }
-        publishLyrics(ParsedLyrics(), for: track, generation: generation, requestID: requestID)
-        return
-#else
-        // macOS: the LX catalogue adapters are iOS-only in this target, so
-        // lyrics come from NetEase directly for NetEase tracks and from a
-        // NetEase metadata match otherwise. LX platform IDs are never sent
-        // to NetEase directly.
-        if track.source == nil {
-            if let response = try? await NeteaseAPI.lyric(id: track.id) {
-                guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
-                let parsed = LyricsParser.parse(response, track: track)
-                if !parsed.isEmpty {
-                    publishLyrics(parsed, for: track, generation: generation, requestID: requestID)
-                    return
-                }
-            }
-        } else if let candidate = try? await NeteaseAPI.matchingSong(for: track),
-                  let response = try? await NeteaseAPI.lyric(id: candidate.id) {
-            guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID else { return }
-            let parsed = LyricsParser.parse(response, track: candidate)
-            if !parsed.isEmpty {
-                publishLyrics(parsed, for: track, generation: generation, requestID: requestID)
-                return
-            }
-        }
-#endif
-
-        guard generation == resolveGeneration, requestID == lyricsRequestID else { return }
-        // A completed lookup should render an empty state instead of leaving
-        // the lyric panel in an infinite loading spinner.
-        publishLyrics(ParsedLyrics(), for: track, generation: generation, requestID: requestID)
+        guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID,
+              currentTrack?.playbackKey == track.playbackKey else { return }
+        resolvedNeteaseLyricID = neteaseID
+        let song = Song(track: track, neteaseID: neteaseID)
+        await lyricsStore.load(for: song)
+        guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID,
+              currentTrack?.playbackKey == track.playbackKey else { return }
+        updateSystemLyric()
+        #if os(iOS)
+        fetchLyricArtwork(for: track)
+        #endif
+        guard lyricsStore.lyrics.isEmpty, lyricsStore.plainText == nil else { return }
+        let fallback = await EchoPlatformLyricsFallback.lines(for: track)
+        guard !Task.isCancelled, generation == resolveGeneration, requestID == lyricsRequestID,
+              currentTrack?.playbackKey == track.playbackKey, !fallback.isEmpty else { return }
+        lyricsStore.publishExternal(
+            lines: fallback, plainText: nil, source: .echoPlatform, songID: song.id)
+        updateSystemLyric()
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "歌词", message: "平台歌词兜底",
+            detail: "\(track.name) · 来源 \(track.source ?? "wy") · \(fallback.count) 行")
     }
 
     // MARK: - Scrobble

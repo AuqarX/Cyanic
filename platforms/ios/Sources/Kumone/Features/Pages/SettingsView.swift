@@ -11,12 +11,20 @@ import PhotosUI
 /// FullScreenPopGestureInstaller 驱动系统 pop（只挂根页面一份，
 /// 不与系统边缘手势双重触发）。入口在「我的」页齿轮与 iPad 侧栏。
 struct SettingsSheetView: View {
+    @EnvironmentObject private var player: PlayerService
+
     var body: some View {
         NavigationStack {
             SettingsView()
                 .appDestinations()
                 .background(FullScreenPopGestureInstaller())
         }
+        .environment(AppSettings.shared)
+        // MeloX settings subpages read the player bridge and the two
+        // system-lyric controllers from the environment.
+        .environment(player.meloPlayerStore)
+        .environment(player.lyricsNotificationController)
+        .environment(player.floatingLyricsController)
         .presentationDetents([.fraction(0.93)])
         .presentationCornerRadius(28)
         .presentationDragIndicator(.hidden)
@@ -116,7 +124,7 @@ struct SettingsView: View {
 #if os(iOS)
     private var settingsHome: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 32) {
                 if isAccountRowVisible {
                     accountRow
                 }
@@ -125,7 +133,7 @@ struct SettingsView: View {
                         settingsSection(section.title) {
                             ForEach(Array(section.pages.enumerated()), id: \.offset) { index, page in
                                 if index > 0 {
-                                    Divider().padding(.leading, 62)
+                                    Divider().padding(.leading, 58)
                                 }
                                 settingsPageRow(page)
                             }
@@ -143,7 +151,7 @@ struct SettingsView: View {
                         settingsSection("搜索结果") {
                             ForEach(Array(matchedPages.enumerated()), id: \.offset) { index, page in
                                 if index > 0 {
-                                    Divider().padding(.leading, 62)
+                                    Divider().padding(.leading, 58)
                                 }
                                 settingsPageRow(page)
                             }
@@ -151,14 +159,12 @@ struct SettingsView: View {
                     }
                 }
                 if isRestoreRowVisible {
-                    settingsSection("还原") {
-                        restoreRow
-                    }
+                    restoreSection
                 }
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, 16)
             .padding(.top, 14)
-            .padding(.bottom, 110)
+            .padding(.bottom, 88)
         }
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)
@@ -187,71 +193,77 @@ struct SettingsView: View {
     /// 顶部账号行：网易云主账号头像 + 昵称，点击进账号与平台页。
     private var accountRow: some View {
         NavigationLink(value: Destination.accountSync) {
-            HStack(spacing: 14) {
+            HStack(spacing: 16) {
                 CachedAsyncImage(url: account.profile?.avatarUrl?.resizedImageURL(160)) {
                     Image(systemName: "person.crop.circle.fill")
-                        .font(.system(size: 52))
+                        .font(.system(size: 60))
                         .foregroundStyle(.secondary)
                 }
-                .frame(width: 52, height: 52)
+                .frame(width: 60, height: 60)
                 .clipShape(Circle())
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text(account.profile?.nickname ?? "未登录")
-                        .font(.headline)
+                        .font(.title3.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(account.isLoggedIn
                          ? "网易云账号 · 账号与平台"
                          : "点击登录网易云，同步歌单与播放记录")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
+                .layoutPriority(1)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.forward")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 76)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
+            .frame(minHeight: 100)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.8)
+        .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+    }
+
+    /// 还原分区：对齐 MeloX 还原卡（标题 .headline、卡片圆角 26、
+    /// 说明文字 .footnote 位于卡片下方）。
+    private var restoreSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("还原")
+                .font(.headline)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+            VStack(alignment: .leading, spacing: 0) {
+                restoreRow
+            }
+            .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            Text("播放、歌词、界面、壁纸、氛围与锁屏设置回到默认值")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
         }
-        .shadow(color: .black.opacity(0.04), radius: 10, y: 4)
     }
 
     private var restoreRow: some View {
-        Button {
+        Button(role: .destructive) {
             showRestoreConfirm = true
         } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "arrow.counterclockwise.circle.fill")
-                    .font(.system(size: 15, weight: .semibold))
+            HStack(spacing: 14) {
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.title3.weight(.medium))
                     .foregroundStyle(.red)
-                    .frame(width: 34, height: 34)
-                    .background(Color.red.opacity(0.12),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("恢复默认设置")
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(.red)
-                    Text("播放、歌词、界面、壁纸、氛围与锁屏设置回到默认值")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .frame(width: 30)
+                Text("恢复默认设置")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.red)
+                Spacer(minLength: 8)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 62)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+            .frame(minHeight: 60)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -259,29 +271,29 @@ struct SettingsView: View {
 
     private func settingsPageRow(_ page: SettingsPage) -> some View {
         NavigationLink(value: page) {
-            HStack(spacing: 12) {
+            HStack(spacing: 14) {
                 Image(systemName: page.icon)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.title3.weight(.medium))
                     .foregroundStyle(Theme.accent)
-                    .frame(width: 34, height: 34)
-                    .background(Theme.accent.opacity(0.13),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
+                    .frame(width: 30)
+                VStack(alignment: .leading, spacing: 3) {
                     Text(page.title)
-                        .font(.body.weight(.medium))
+                        .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
                     Text(page.summary)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
+                .layoutPriority(1)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.forward")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 62)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 13)
+            .frame(minHeight: 68)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -292,63 +304,32 @@ struct SettingsView: View {
         _ title: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(.footnote.weight(.semibold))
+                .font(.headline)
                 .foregroundStyle(.secondary)
-                .padding(.leading, 4)
+                .padding(.horizontal, 14)
             VStack(alignment: .leading, spacing: 0) {
                 content()
             }
-            .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.8)
-            }
-            .shadow(color: .black.opacity(0.04), radius: 10, y: 4)
+            .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         }
     }
 
+    /// 关闭钮对齐 MeloX 主页工具栏（系统 xmark 图标钮，无自绘圆底）。
     private var closeButton: some View {
         Button {
             dismiss()
         } label: {
             Image(systemName: "xmark")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(.secondary)
-                .frame(width: 30, height: 30)
-                .background(Color.primary.opacity(0.06), in: Circle())
         }
-        .buttonStyle(.plain)
         .accessibilityLabel("关闭设置")
     }
 
+    /// 头部图标：用户深浅两版波浪图（SettingsHeaderIcon），
+    /// 尺寸与圆角对齐 MeloX 头部（28×28、连续圆角 7）。
     private var appIconImage: some View {
-        Group {
-            if let icon = Self.bundleAppIcon {
-                Image(uiImage: icon)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Theme.accent)
-                    .overlay {
-                        Image(systemName: "music.note")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-            }
-        }
-        .frame(width: 26, height: 26)
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-    }
-
-    private static var bundleAppIcon: UIImage? {
-        guard let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
-              let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
-              let files = primary["CFBundleIconFiles"] as? [String],
-              let name = files.last else { return nil }
-        return UIImage(named: name)
+        SettingsHeaderIconView()
     }
 #endif
 
@@ -356,36 +337,46 @@ struct SettingsView: View {
 
 #if os(iOS)
     private func settingsDetailPage(_ page: SettingsPage) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                pageGroups(page)
-                if !page.groups.contains(where: { isGroupVisible($0) }) {
-                    Text("没有找到匹配的设置项")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 40)
+        Group {
+            switch page {
+            case .lyrics:
+                LyricsSettingsView()
+            case .systemLyrics:
+                SystemPlaybackSettingsView {
+                    lockScreenAppearanceGroup
                 }
+            case .skylineLyrics:
+                SkylineLyricsSettingsView()
+            case .floatingLyrics:
+                FloatingLyricsSettingsView()
+            default:
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 32) {
+                        pageGroups(page)
+                        if !page.groups.contains(where: { isGroupVisible($0) }) {
+                            Text("没有找到匹配的设置项")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.top, 40)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 88)
+                }
+                .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+                .background(Color.clear)
+                .tint(Theme.accent)
+                .overlay(alignment: .bottom) {
+                    SettingsFloatingSearchBar(query: $settingsQuery)
+                }
+                .navigationTitle(page.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .background(settingsPageFill)
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
-            .padding(.bottom, 110)
         }
-        .scrollIndicators(.hidden)
-        .scrollDismissesKeyboard(.interactively)
-        .background(Color.clear)
-        .tint(Theme.accent)
-        .overlay(alignment: .bottom) {
-            SettingsFloatingSearchBar(query: $settingsQuery)
-        }
-        .navigationTitle(page.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                closeButton
-            }
-        }
-        .background(settingsPageFill)
     }
 #endif
 
@@ -394,7 +385,7 @@ struct SettingsView: View {
     /// 组内容与 iOS 二级页共用同一套构建函数。
     private var settingsMacContent: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 32) {
                 ForEach(SettingsPage.allCases) { page in
                     pageGroups(page)
                 }
@@ -408,7 +399,7 @@ struct SettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, 16)
             .padding(.top, 14)
             .padding(.bottom, 30)
         }
@@ -427,10 +418,14 @@ struct SettingsView: View {
         case .playerInterface:
             playerInterfaceGroup
             wallpaperAmbienceGroup
-        case .lyrics:
-            lyricsGroup
-        case .lockScreen:
-            lockScreenGroup
+        case .lyrics, .systemLyrics, .skylineLyrics, .floatingLyrics:
+            // iOS 上由 settingsDetailPage 直接呈现 MeloX 页；
+            // 此处仅 macOS 内联占位。
+            settingsGroupCard(page.title) {
+                Text("歌词设置在 iOS 上提供。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         case .plugins:
             pluginsGroup
         case .storage:
@@ -455,23 +450,18 @@ struct SettingsView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         if isGroupVisible(title) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 Text(title)
-                    .font(.footnote.weight(.semibold))
+                    .font(.headline)
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 4)
+                    .padding(.horizontal, 14)
                 VStack(alignment: .leading, spacing: 14) {
                     content()
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 18)
                 .padding(.vertical, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.8)
-                }
-                .shadow(color: .black.opacity(0.04), radius: 10, y: 4)
+                .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             }
         }
     }
@@ -837,79 +827,40 @@ struct SettingsView: View {
     }
 #endif
 
-    private var lyricsGroup: some View {
-        settingsGroupCard("歌词") {
-            Text("歌词样式、逐字歌词、翻译和同步偏移请在歌曲播放页的“歌词设置”中调整。播放页会优先使用音源提供的真实逐字时间轴，没有时间轴时只做整行高亮。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Picker("歌词样式", selection: $settings.lyricsDisplayStyle) {
-                ForEach(LyricsDisplayStyle.allCases) { style in
-                    Text(style.displayName).tag(style)
-                }
-            }
-            Toggle("显示逐字歌词", isOn: $settings.verbatimLyrics)
-            Toggle("显示歌词翻译", isOn: $settings.showLyricsTranslation)
-            Picker("日文歌词注音", selection: $settings.lyricsAnnotation) {
-                ForEach(LyricsAnnotation.allCases) { annotation in
-                    Text(annotation.displayName).tag(annotation)
-                }
-            }
-            HStack {
-                Text("歌词同步")
-                Spacer()
-                Text(String(format: "%+.2f 秒", settings.lyricsOffset))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-            Slider(value: $settings.lyricsOffset, in: -2...2, step: 0.05)
-            LyricsColorSettingsView()
-#if os(macOS)
-            Toggle("桌面歌词", isOn: $settings.showDesktopLyrics)
-            Toggle("桌面歌词水平居中", isOn: $settings.desktopLyricsCentered)
-                Text("开启后仅保留垂直位置，桌面歌词始终位于屏幕水平中心。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-#endif
-        }
-    }
-
     // MARK: - 2. 系统与扩展歌词
 
-    private var lockScreenGroup: some View {
-        settingsGroupCard("锁屏与灵动岛") {
+    /// Echo 锁屏外观设置（沉浸封面 / 动态效果 / 低分辨率）：非歌词
+    /// 设置，按「非歌词设置内容不变」保留，附加在 MeloX 系统歌词
+    /// 显示页（SystemPlaybackSettingsView）下方。旧锁屏歌词开关与
+    /// 位置（lockScreenLyricsEnabled / lockScreenLyricPosition）已由
+    /// MeloX 系统歌词与实时活动设置取代，不再呈现。
 #if os(iOS)
-            LockScreenSettingsView()
-#else
-            Text("锁屏与灵动岛设置在 iOS 上提供。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-#endif
+    private var lockScreenAppearanceGroup: some View {
+        MeloXSettingsCard(
+            title: "锁屏外观",
+            footerText: "动态锁屏封面只影响锁屏与灵动岛展示，不会改变实际播放的音质。低电量模式下系统可能自动停用动态效果。"
+        ) {
+            Toggle("锁屏沉浸式封面", isOn: $settings.lockScreenImmersiveArtwork)
+            Toggle("锁屏动态效果", isOn: $settings.lockScreenAnimatedArtworkAutoPlay)
+            if settings.lockScreenAnimatedArtworkAutoPlay {
+                Toggle("动态封面使用低分辨率", isOn: $settings.lockScreenAnimatedArtworkLowResolution)
+                    .padding(.leading, 12)
+            }
         }
     }
+#endif
 
     // MARK: - 3. 内容与存储
 
     private var pluginsGroup: some View {
         settingsGroupCard("音乐插件源") {
-            NavigationLink(value: Destination.accountSync) {
-                Label("账号与平台", systemImage: "person.crop.circle.badge.checkmark")
-            }
-            .frame(minHeight: 44)
-            Text("网易云登录、歌单与播放记录同步都在这里。QQ、酷狗等其他平台的登录在「我的」页账号区。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
 #if os(iOS)
-            Divider()
             sourceManagerRow
             Text("音源管理是独立页面：可导入文件或在线链接、切换当前音源，并测试 musicUrl 接口。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-#endif
-
             Divider()
+#endif
             NavigationLink {
                 NavigationStack {
                     BilibiliSettingsView()
@@ -1202,21 +1153,11 @@ struct SettingsView: View {
         settings.lockScreenImmersiveArtwork = true
         settings.lockScreenAnimatedArtworkAutoPlay = true
         settings.lockScreenAnimatedArtworkLowResolution = false
-        settings.lockScreenLyricsEnabled = true
-        settings.lockScreenLyricPosition = .artistBar
+        // 歌词设置已换 MeloX AppSettings，统一走其重置入口。
+        AppSettings.shared.resetLyrics()
 #endif
-        settings.showLyricsTranslation = true
-        settings.showLyricsRomaji = false
-        settings.lyricsAnnotation = .off
-        settings.lyricsDisplayStyle = .amll
-        settings.verbatimLyrics = true
-        settings.lyricsOffset = 0
-        settings.lyricsCurrentColorHex = "#FFFFFF"
-        settings.lyricsInactiveColorHex = "#B8B8B8"
         settings.enableUnblock = false
         settings.autoCheckUpdates = true
-        settings.showDesktopLyrics = false
-        settings.desktopLyricsCentered = false
         settings.homeRecommendationMode = .lx
         settings.homeRecommendationPlatform = .wy
         settings.enableSourcePlatformFallback = true
@@ -1318,9 +1259,11 @@ struct SettingsView: View {
         "播放行为": "与其他音频同时播放 淡入淡出 启动自动播放 断点续播 耳机暂停 迷你播放器 滑动切歌 睡眠 定时",
         "播放器界面": "播放器模式 唱片 布局 封面 歌词布局",
         "壁纸与氛围": "动态壁纸 自定义壁纸 图片背景 背景 同步 氛围 光晕 浮尘 呼吸 模糊 metal 流体 云层",
-        "歌词": "逐字 偏移 注音 翻译 同步 颜色 样式 桌面歌词",
-        "锁屏与灵动岛": "锁屏 灵动岛 实时歌词 沉浸封面 动态效果 低分辨率 控制中心",
-        "音乐插件源": "账号 平台 登录 网易云 qq 酷狗 同步 lx 音源 脚本 导入 b站 bilibili 视频",
+        "歌词": "样式 逐字 翻译 注音 偏移 提前 同步 来源 amll qq 自定义 天际 悬浮窗 实时活动 通知 外观 内容 交互 动画 字号 字重 刷新率 跟随 对唱 长按 辉光 间奏 melisma textpv",
+        "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态效果 低分辨率",
+        "天际歌词": "天际 横屏 全屏 悬浮 氛围 常亮 字号 倾斜 漂移",
+        "悬浮窗歌词": "悬浮窗 画中画 pip 翻译 下一句 字号",
+        "音乐插件源": "lx 音源 脚本 导入 b站 bilibili 视频",
         "存储管理": "缓存 清理 下载 空间",
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
         "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能",
@@ -1338,7 +1281,7 @@ struct SettingsView: View {
 
     private static let sections: [SettingsSection] = [
         SettingsSection(title: "播放器", pages: [.playbackAudio, .playerInterface, .lyrics]),
-        SettingsSection(title: "系统与扩展歌词", pages: [.lockScreen]),
+        SettingsSection(title: "系统与扩展歌词", pages: [.systemLyrics, .skylineLyrics, .floatingLyrics]),
         SettingsSection(title: "内容与存储", pages: [.plugins, .storage]),
         SettingsSection(title: "界面与应用", pages: [.pageAndTabBar, .general]),
         SettingsSection(title: "关于与开发", pages: [.about])
@@ -1348,7 +1291,9 @@ struct SettingsView: View {
         case playbackAudio
         case playerInterface
         case lyrics
-        case lockScreen
+        case systemLyrics
+        case skylineLyrics
+        case floatingLyrics
         case plugins
         case storage
         case pageAndTabBar
@@ -1362,7 +1307,9 @@ struct SettingsView: View {
             case .playbackAudio: return "播放与音频"
             case .playerInterface: return "播放器界面"
             case .lyrics: return "歌词"
-            case .lockScreen: return "锁屏与灵动岛"
+            case .systemLyrics: return "系统歌词显示"
+            case .skylineLyrics: return "天际歌词"
+            case .floatingLyrics: return "悬浮窗歌词"
             case .plugins: return "音乐插件源"
             case .storage: return "存储管理"
             case .pageAndTabBar: return "页面与标签栏"
@@ -1375,8 +1322,10 @@ struct SettingsView: View {
             switch self {
             case .playbackAudio: return "speaker.wave.3.fill"
             case .playerInterface: return "slider.horizontal.3"
-            case .lyrics: return "quote.bubble.fill"
-            case .lockScreen: return "lock.fill"
+            case .lyrics: return "quote.bubble"
+            case .systemLyrics: return "lock.display"
+            case .skylineLyrics: return "rectangle.landscape.rotate"
+            case .floatingLyrics: return "pip"
             case .plugins: return "puzzlepiece.extension.fill"
             case .storage: return "internaldrive.fill"
             case .pageAndTabBar: return "rectangle.bottomthird.inset.filled"
@@ -1389,9 +1338,11 @@ struct SettingsView: View {
             switch self {
             case .playbackAudio: return "播放来源、音质、均衡器与人声分离"
             case .playerInterface: return "播放器模式、壁纸与氛围"
-            case .lyrics: return "样式、逐字、翻译与颜色"
-            case .lockScreen: return "实时歌词、沉浸封面与动态效果"
-            case .plugins: return "账号与平台、LX 音源与 B 站设置"
+            case .lyrics: return "外观、内容、交互与动画"
+            case .systemLyrics: return "锁屏与控制中心歌词、实时活动与通知"
+            case .skylineLyrics: return "横屏全屏歌词的布局与动效"
+            case .floatingLyrics: return "画中画悬浮歌词的显示与字号"
+            case .plugins: return "LX 音源与 B 站设置"
             case .storage: return "缓存、下载与数据备份"
             case .pageAndTabBar: return "底栏、液态模式与刷新率"
             case .general: return "主题、强调色、语言与字体"
@@ -1404,7 +1355,9 @@ struct SettingsView: View {
             case .playbackAudio: return ["播放与音频", "播放行为"]
             case .playerInterface: return ["播放器界面", "壁纸与氛围"]
             case .lyrics: return ["歌词"]
-            case .lockScreen: return ["锁屏与灵动岛"]
+            case .systemLyrics: return ["系统歌词显示"]
+            case .skylineLyrics: return ["天际歌词"]
+            case .floatingLyrics: return ["悬浮窗歌词"]
             case .plugins: return ["音乐插件源"]
             case .storage: return ["存储管理", "数据备份与恢复"]
             case .pageAndTabBar: return ["页面与标签栏"]
@@ -1700,78 +1653,6 @@ struct SettingsView: View {
             cacheClearMessage = category.map { "已清理 \($0.displayName) · \(result.fileCount) 个文件" }
                 ?? "已清理全部缓存 · \(result.fileCount) 个文件"
             ToastCenter.shared.show("缓存已清除")
-        }
-    }
-}
-
-private struct LyricsColorSettingsView: View {
-    @EnvironmentObject private var settings: SettingsManager
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            ColorPicker("正在唱的歌词颜色", selection: Binding(
-                get: { settings.lyricsCurrentColor },
-                set: { settings.lyricsCurrentColorHex = $0.hexString }
-            ), supportsOpacity: false)
-            ColorPicker("其他歌词颜色", selection: Binding(
-                get: { settings.lyricsInactiveColor },
-                set: { settings.lyricsInactiveColorHex = $0.hexString }
-            ), supportsOpacity: false)
-        }
-    }
-}
-
-#if os(iOS)
-private struct LockScreenSettingsView: View {
-    @EnvironmentObject private var settings: SettingsManager
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("锁屏歌词设置")
-                    .font(.headline)
-                Text("控制锁屏播放器、控制中心与灵动岛上显示的歌词与歌曲信息。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Toggle(isOn: $settings.lockScreenLyricsEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("锁屏与灵动岛实时歌词")
-                    Text("在锁屏播放器、控制中心与灵动岛实时滚动显示当前歌词（兼容 LiveContainer，暂停自动恢复）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            // 标签单独成行左侧固定：Picker 选中项文案很长，
-            // 与标签同排时会把标签挤没（实机截图出现过）。
-            HStack(spacing: 8) {
-                Text("锁屏歌词位置")
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                Spacer(minLength: 8)
-                Picker("", selection: $settings.lockScreenLyricPosition) {
-                    ForEach(LockScreenLyricPosition.allCases) { position in
-                        Text(position.displayName)
-                            .tag(position)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("锁屏歌词位置")
-            Toggle("锁屏沉浸式封面", isOn: $settings.lockScreenImmersiveArtwork)
-            Toggle("锁屏动态效果", isOn: $settings.lockScreenAnimatedArtworkAutoPlay)
-            if settings.lockScreenAnimatedArtworkAutoPlay {
-                Toggle("动态封面使用低分辨率", isOn: $settings.lockScreenAnimatedArtworkLowResolution)
-                    .padding(.leading, 12)
-            }
-            Text("动态锁屏封面只影响锁屏与灵动岛展示，不会改变实际播放的音质。低电量模式下系统可能自动停用动态效果。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

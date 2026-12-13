@@ -11,12 +11,14 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.5"),
+        .package(url: "https://github.com/kmgcc/melismakit.git", exact: "0.5.2"),
     ],
     targets: [
         .target(
             name: "KumoneCore",
             dependencies: [
                 .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS])),
+                .product(name: "MelismaKit", package: "melismakit"),
             ],
             path: "Sources/Kumone",
             exclude: ["Resources"],
