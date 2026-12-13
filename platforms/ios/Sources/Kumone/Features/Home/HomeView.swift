@@ -1068,7 +1068,7 @@ struct HomeView: View {
         }
     }
 
-    private var lxHotPlaylistsTitle: String {
+    private var lxHotPlaylistsTitle: LocalizedStringKey {
         switch model.activePlatform {
         case .mg: return "更多推荐歌单"
         case .sd: return "更多歌单"
