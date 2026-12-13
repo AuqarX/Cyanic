@@ -1,6 +1,6 @@
 import Foundation
 
-enum LyricParser {
+nonisolated enum LyricParser {
     static func parse(
         yrc: String,
         lrc: String,

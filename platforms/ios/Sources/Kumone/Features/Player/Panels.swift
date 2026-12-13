@@ -158,14 +158,26 @@ struct QueuePanel: View {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         sectionLabel("正在播放")
-                        QueueRow(track: current, isCurrent: true)
+                        QueueRow(
+                            track: current, isCurrent: true,
+                            isPlayingCurrent: player.isPlaying,
+                            onJump: {},
+                            onRemove: {}
+                        )
+                        .equatable()
 
                         if !player.upcomingTracks.isEmpty {
                             sectionLabel("即将播放")
                                 .padding(.top, 10)
                             ForEach(Array(player.upcomingTracks.prefix(100).enumerated()),
                                     id: \.offset) { _, track in
-                                QueueRow(track: track, isCurrent: false)
+                                QueueRow(
+                                    track: track, isCurrent: false,
+                                    isPlayingCurrent: false,
+                                    onJump: { player.jumpTo(track) },
+                                    onRemove: { player.removeFromUpcoming(track) }
+                                )
+                                .equatable()
                             }
                         }
                     }
@@ -218,17 +230,27 @@ struct QueuePanel: View {
     }
 }
 
-private struct QueueRow: View {
+private struct QueueRow: View, Equatable {
     let track: Track
     let isCurrent: Bool
+    /// Snapshot inputs: the row no longer observes PlayerService, so a
+    /// lyric-line publish does not re-render the whole queue.
+    let isPlayingCurrent: Bool
+    let onJump: () -> Void
+    let onRemove: () -> Void
 
-    @EnvironmentObject private var player: PlayerService
+    static func == (lhs: QueueRow, rhs: QueueRow) -> Bool {
+        lhs.track == rhs.track
+            && lhs.isCurrent == rhs.isCurrent
+            && lhs.isPlayingCurrent == rhs.isPlayingCurrent
+    }
+
     @State private var isHovering = false
 
     var body: some View {
         Button {
             guard !isCurrent else { return }
-            player.jumpTo(track)
+            onJump()
         } label: {
             HStack(spacing: 10) {
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(96), animated: false)
@@ -249,10 +271,10 @@ private struct QueueRow: View {
                 }
                 Spacer(minLength: 0)
                 if isCurrent {
-                    PlayingIndicator(animating: player.isPlaying)
+                    PlayingIndicator(animating: isPlayingCurrent)
                 } else if isHovering {
                     Button {
-                        player.removeFromUpcoming(track)
+                        onRemove()
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 9, weight: .semibold))

@@ -194,7 +194,16 @@ struct ArtistFusedBackground: View {
                 )
 
                 if let imageURL {
-                    CachedAsyncImage(url: imageURL, animated: false) {
+                    // The backdrop is blurred at radius 90, so a
+                    // 1024px source is visually identical to the
+                    // full-resolution photo while decoding far less;
+                    // drawingGroup rasterizes the blur once instead of
+                    // re-filtering the full-screen layer while the
+                    // page scrolls over it.
+                    CachedAsyncImage(
+                        url: imageURL.absoluteString.resizedImageURL(1024) ?? imageURL,
+                        animated: false
+                    ) {
                         Color.clear
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
@@ -202,6 +211,7 @@ struct ArtistFusedBackground: View {
                     .blur(radius: 90)
                     .saturation(1.15)
                     .opacity(0.62)
+                    .drawingGroup()
                     .scaleEffect(1.3)
                 }
 
@@ -1138,6 +1148,8 @@ struct ArtistAllSongsView: View {
     var backgroundURL: URL?
 
     @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
 
     var body: some View {
         ZStack {
@@ -1145,9 +1157,20 @@ struct ArtistAllSongsView: View {
                 Color.clear.frame(height: 0).bottomDockScrollProbe()
                 LazyVStack(spacing: 0) {
                     ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
-                        TrackRow(track: track, index: index + 1, style: .artist) {
+                        let isCurrent = track.playbackKey == player.currentTrack?.playbackKey
+                        TrackRow(
+                            track: track, index: index + 1, style: .artist,
+                            isCurrent: isCurrent,
+                            isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                            servedQuality: isCurrent ? player.servedQuality : nil,
+                            isLocallyFavorite: favorites.contains(track),
+                            isCloudFavorite: cloudFavorites.contains(track),
+                            onPlayNext: { player.addToPlayNext(track) },
+                            onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
+                        ) {
                             player.play(tracks: tracks, source: source, startAt: track, context: context)
                         }
+                        .equatable()
                         if index < tracks.count - 1 {
                             Divider()
                                 .padding(.leading, 78)

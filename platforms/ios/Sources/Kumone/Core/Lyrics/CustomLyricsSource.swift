@@ -1,6 +1,6 @@
 import Foundation
 
-struct CustomLyricsSource: Codable, Hashable, Identifiable {
+nonisolated struct CustomLyricsSource: Codable, Hashable, Identifiable, Sendable {
     var id = UUID()
     var name = ""
     var template = ""

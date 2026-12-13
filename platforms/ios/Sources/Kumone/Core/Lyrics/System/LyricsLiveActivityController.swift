@@ -91,6 +91,25 @@ private struct LyricsLiveActivityPublicationSignature: Equatable {
     let artworkDataFingerprint: Int?
     let preferences: LyricsLiveActivityPreferences
     let durationMilliseconds: Int
+
+    /// Everything except the compact-scroll distance: two signatures
+    /// that differ only in scroll travel describe the same visible
+    /// content at a different scroll position.
+    func isEqualIgnoringScrollDistance(
+        _ other: LyricsLiveActivityPublicationSignature
+    ) -> Bool {
+        songID == other.songID
+            && currentLyricID == other.currentLyricID
+            && nextLyricID == other.nextLyricID
+            && isPlaying == other.isPlaying
+            && title == other.title
+            && subtitle == other.subtitle
+            && compactText == other.compactText
+            && artworkURL == other.artworkURL
+            && artworkDataFingerprint == other.artworkDataFingerprint
+            && preferences == other.preferences
+            && durationMilliseconds == other.durationMilliseconds
+    }
 }
 
 @MainActor
@@ -114,6 +133,12 @@ final class LyricsLiveActivityController {
     private var publishedPublication:
         LyricsLiveActivityPublication?
     private let artworkStore = LyricsLiveActivityArtworkStore()
+
+    /// True only while the current line's compact text overflows its
+    /// region and has not finished travelling. The widget animates
+    /// between pushed scroll distances but cannot advance the scroll
+    /// itself, so the caller heartbeats pushes only while this is set.
+    private(set) var needsCompactScrollHeartbeat = false
 
     init() {
         currentActivity =
@@ -139,6 +164,7 @@ final class LyricsLiveActivityController {
         guard let song,
               settings.lyricsLiveActivityEnabled,
               isPlaying else {
+            needsCompactScrollHeartbeat = false
             publish(.inactive, snapshot: nil)
             return
         }
@@ -174,6 +200,20 @@ final class LyricsLiveActivityController {
                 progress: progress,
                 preferences: preferences
             )
+        needsCompactScrollHeartbeat =
+            preferences.scrollsCompactText
+            && currentLyric != nil
+            && LyricsLiveActivityCompactLayout.requiresScrolling(
+                text: displayText.compact,
+                pointSize: preferences.compactTextSize.pointSize
+            )
+            && compactScrollDistance
+                < LyricsLiveActivityCompactLayout
+                    .scrollDistanceToRevealEnd(
+                        text: displayText.compact,
+                        pointSize:
+                            preferences.compactTextSize.pointSize
+                    )
         let signature = LyricsLiveActivityPublicationSignature(
             songID: song.id,
             currentLyricID: currentLyric?.id,
@@ -226,15 +266,29 @@ final class LyricsLiveActivityController {
     }
 
     func stop() {
+        needsCompactScrollHeartbeat = false
         publish(.inactive, snapshot: nil)
     }
 
     // MARK: - Publication dedup (ported from MeloX PlayerStore)
 
+    /// Minimum scroll travel (points) worth an ActivityKit update on
+    /// its own. Smaller heartbeat steps accumulate against the last
+    /// published distance until they cross this threshold.
+    private static let scrollPublishThresholdPoints = 4
+
     private func publish(
         _ publication: LyricsLiveActivityPublication,
         snapshot: LyricsLiveActivitySnapshot?
     ) {
+        if case .content(let new) = publication,
+           case .content(let published) = publishedPublication,
+           new.isEqualIgnoringScrollDistance(published),
+           abs(new.compactScrollDistancePoints
+               - published.compactScrollDistancePoints)
+               < Self.scrollPublishThresholdPoints {
+            return
+        }
         guard publication != publishedPublication else {
             return
         }

@@ -84,7 +84,7 @@ final class LyricsService {
             if song.id > 0, let payload = try? await neteaseLyrics(song.id) {
                 sources.netease = payload
                 publish(
-                    LyricSourceMerger.resolve(sources, preference: .netease),
+                    await resolveOffMain(sources, preference: .netease, song: song),
                     into: &latest,
                     onUpdate: onUpdate
                 )
@@ -114,14 +114,14 @@ final class LyricsService {
 
                     for await event in group {
                         guard !Task.isCancelled, let event else { continue }
-                        merge(event, into: &sources, song: song)
+                        merge(event, into: &sources)
                     }
                 }
                 try Task.checkCancellation()
             }
 
             publish(
-                LyricSourceMerger.resolve(sources, preference: .automatic),
+                await resolveOffMain(sources, preference: .automatic, song: song),
                 into: &latest,
                 onUpdate: onUpdate
             )
@@ -152,13 +152,14 @@ final class LyricsService {
 
                 for await event in group {
                     guard !Task.isCancelled, let event else { continue }
-                    guard merge(event, into: &sources, song: song) else {
+                    guard merge(event, into: &sources) else {
                         continue
                     }
                     publish(
-                        LyricSourceMerger.resolve(
+                        await resolveOffMain(
                             sources,
-                            preference: preference
+                            preference: preference,
+                            song: song
                         ),
                         into: &latest,
                         onUpdate: onUpdate
@@ -173,21 +174,37 @@ final class LyricsService {
         return latest
     }
 
+    /// Parsing (TTML/YRC/LRC/QRC) is the heavy part of a lyric load and
+    /// must not run on the main actor: it lands exactly on the
+    /// track-change frame. The whole parse graph is nonisolated and
+    /// the inputs/outputs are Sendable values, so resolution hops to a
+    /// detached task and only the result comes back for publishing.
+    private func resolveOffMain(
+        _ sources: LyricSourceCollection,
+        preference: LyricSourcePreference,
+        song: LyricsSongMetadata
+    ) async -> ResolvedLyrics? {
+        await Task.detached(priority: .userInitiated) {
+            var sources = sources
+            // AMLL is keyed by the NetEase song ID, but a few files in
+            // its database carry different metadata. Never let a
+            // mismatched TTML win automatic priority.
+            if let ttml = sources.amllTTML,
+               let metadata = AMLLLyricMetadata(ttml: ttml),
+               !metadata.matches(song: song) {
+                sources.amllTTML = nil
+            }
+            return LyricSourceMerger.resolve(sources, preference: preference)
+        }.value
+    }
+
     @discardableResult
     private func merge(
         _ event: FetchEvent,
-        into sources: inout LyricSourceCollection,
-        song: LyricsSongMetadata
+        into sources: inout LyricSourceCollection
     ) -> Bool {
         switch event {
         case .amll(let ttml):
-            // AMLL is keyed by the NetEase song ID, but a few files in its
-            // database carry different metadata. Never let a mismatched TTML
-            // win automatic priority.
-            if let metadata = AMLLLyricMetadata(ttml: ttml),
-               !metadata.matches(song: song) {
-                return false
-            }
             sources.amllTTML = ttml
         case .netease(let payload):
             sources.netease = payload

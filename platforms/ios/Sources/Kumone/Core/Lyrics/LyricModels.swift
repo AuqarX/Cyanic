@@ -1,6 +1,6 @@
 import Foundation
 
-struct LyricSyllable: Identifiable, Hashable, Sendable {
+nonisolated struct LyricSyllable: Identifiable, Hashable, Sendable {
     let text: String
     let startTime: TimeInterval
     let endTime: TimeInterval
@@ -10,7 +10,7 @@ struct LyricSyllable: Identifiable, Hashable, Sendable {
     }
 }
 
-enum LyricLineTimingKind: Hashable, Sendable {
+nonisolated enum LyricLineTimingKind: Hashable, Sendable {
     /// The line carries an authored content duration, usually from YRC.
     case precise
 
@@ -19,24 +19,24 @@ enum LyricLineTimingKind: Hashable, Sendable {
     case lineSynchronized
 }
 
-enum LyricAgentAlignment: Hashable, Sendable {
+nonisolated enum LyricAgentAlignment: Hashable, Sendable {
     case normal
     case flipped
 }
 
-enum LyricAgentKind: Hashable, Sendable {
+nonisolated enum LyricAgentKind: Hashable, Sendable {
     case person
     case group
 }
 
-struct LyricAgent: Hashable, Sendable {
+nonisolated struct LyricAgent: Hashable, Sendable {
     let identifier: String
     let displayName: String
     let kind: LyricAgentKind
     let alignment: LyricAgentAlignment
 }
 
-enum LyricVocalistsType: Hashable, Sendable {
+nonisolated enum LyricVocalistsType: Hashable, Sendable {
     case single
     case duet
     case group
@@ -56,12 +56,12 @@ enum LyricVocalistsType: Hashable, Sendable {
     }
 }
 
-enum LyricBackgroundVocalsPosition: Hashable, Sendable {
+nonisolated enum LyricBackgroundVocalsPosition: Hashable, Sendable {
     case beforePrimary
     case afterPrimary
 }
 
-struct LyricBackgroundVocal: Hashable, Sendable {
+nonisolated struct LyricBackgroundVocal: Hashable, Sendable {
     let time: TimeInterval
     let duration: TimeInterval?
     let text: String
@@ -85,7 +85,7 @@ struct LyricBackgroundVocal: Hashable, Sendable {
     }
 }
 
-struct LyricLine: Identifiable, Hashable, Sendable {
+nonisolated struct LyricLine: Identifiable, Hashable, Sendable {
     let id: String
     let time: TimeInterval
     let duration: TimeInterval?

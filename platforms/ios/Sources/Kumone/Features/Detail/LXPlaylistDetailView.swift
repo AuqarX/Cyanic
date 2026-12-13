@@ -126,6 +126,9 @@ struct LXPlaylistDetailView: View {
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
+        // 歌单详情链入口：进页隐藏底栏 + 迷你播放器，
+        // 下级页面靠栈深维持，返回列表恢复。
+        .playlistChainEntry()
         .task {
             await model.load(source: source, playlistID: playlistID)
         }

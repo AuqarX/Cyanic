@@ -2,7 +2,7 @@ import Foundation
 
 /// Metadata embedded in the AMLL TTML header. It lets the loader reject a
 /// document that was keyed to the wrong track before it can win priority.
-struct AMLLLyricMetadata: Sendable {
+nonisolated struct AMLLLyricMetadata: Sendable {
     let ncmMusicID: Int?
     let qqMusicID: Int64?
     let musicName: String?

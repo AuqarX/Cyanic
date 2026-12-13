@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum TrackRowStyle {
+enum TrackRowStyle: Equatable {
     /// Artwork + album column (playlists, search, daily).
     case full
     /// Track number, no artwork (album pages).
@@ -17,7 +17,15 @@ enum TrackRowStyle {
 
 // MARK: - Row
 
-struct TrackRow: View {
+/// Shared favorite toggle for track rows: rows receive favorite
+/// snapshots and report the tap upward instead of observing the store.
+@MainActor
+func toggleTrackFavoriteWithToast(_ track: Track) {
+    let isLiked = FavoritesStore.shared.toggle(track)
+    ToastCenter.shared.show(isLiked ? "已加入本地收藏" : "已取消本地收藏")
+}
+
+struct TrackRow: View, Equatable {
     let track: Track
     let index: Int
     var style: TrackRowStyle = .full
@@ -26,13 +34,37 @@ struct TrackRow: View {
     var trailingText: String?
     /// Set when the row lives inside a user's own playlist (enables 删除).
     var removableFromPlaylistID: Int?
+    /// Playback/favorite snapshots resolved by the parent list. The row
+    /// deliberately does not observe PlayerService or the favorite
+    /// stores: PlayerService is an ObservableObject that republishes on
+    /// every lyric-line change, which used to re-render every visible
+    /// row in every list. Parents observe once and pass plain values;
+    /// Equatable then skips rows whose snapshot did not change.
+    var isCurrent = false
+    var isPlayingCurrent = false
+    var servedQuality: String?
+    var isLocallyFavorite = false
+    var isCloudFavorite = false
     var onRemoved: (() -> Void)?
+    var onPlayNext: () -> Void = {}
+    var onToggleFavorite: () -> Void = {}
     let onPlay: () -> Void
 
-    @EnvironmentObject private var player: PlayerService
-    @EnvironmentObject private var account: AccountStore
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
+    static func == (lhs: TrackRow, rhs: TrackRow) -> Bool {
+        lhs.track == rhs.track
+            && lhs.index == rhs.index
+            && lhs.style == rhs.style
+            && lhs.playability == rhs.playability
+            && lhs.trailingText == rhs.trailingText
+            && lhs.removableFromPlaylistID == rhs.removableFromPlaylistID
+            && lhs.isCurrent == rhs.isCurrent
+            && lhs.isPlayingCurrent == rhs.isPlayingCurrent
+            && lhs.servedQuality == rhs.servedQuality
+            && lhs.isLocallyFavorite == rhs.isLocallyFavorite
+            && lhs.isCloudFavorite == rhs.isCloudFavorite
+            && (lhs.onRemoved == nil) == (rhs.onRemoved == nil)
+    }
+
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ScaledMetric(relativeTo: .body) private var compactArtworkSize: CGFloat = 48
     @ScaledMetric(relativeTo: .body) private var compactRowHeight: CGFloat = 64
@@ -41,12 +73,7 @@ struct TrackRow: View {
     @State private var showAddToPlaylist = false
     #if os(iOS)
     @State private var showDownloadOptions = false
-    @ObservedObject private var lxStore = LXSourceStore.shared
     #endif
-
-    private var isCurrent: Bool { player.currentTrack?.playbackKey == track.playbackKey }
-    private var isLocallyFavorite: Bool { favorites.contains(track) }
-    private var isCloudFavorite: Bool { cloudFavorites.contains(track) }
     private var isPlayable: Bool { playability == .playable }
     private var showsArtwork: Bool { style != .albumTrack }
     private var showsVIPBadge: Bool {
@@ -195,7 +222,7 @@ struct TrackRow: View {
                 .frame(width: 50, height: 50)
                 .overlay(alignment: .bottomTrailing) {
                     if isCurrent {
-                        PlayingIndicator(animating: player.isPlaying && !player.showNowPlaying)
+                        PlayingIndicator(animating: isPlayingCurrent)
                             .padding(5)
                             .background(
                                 .ultraThinMaterial,
@@ -211,7 +238,7 @@ struct TrackRow: View {
                 .frame(width: compactArtworkSize, height: compactArtworkSize)
                 .overlay(alignment: .bottomTrailing) {
                     if hidesLeadingIndex, isCurrent {
-                        PlayingIndicator(animating: player.isPlaying && !player.showNowPlaying)
+                        PlayingIndicator(animating: isPlayingCurrent)
                             .padding(5)
                             .background(
                                 .ultraThinMaterial,
@@ -243,7 +270,7 @@ struct TrackRow: View {
     private var leadingIndicator: some View {
         ZStack {
             if isCurrent {
-                PlayingIndicator(animating: player.isPlaying && !player.showNowPlaying)
+                PlayingIndicator(animating: isPlayingCurrent)
             } else if isHovering, isPlayable {
                 Button(action: onPlay) {
                     Image(systemName: "play.fill")
@@ -286,7 +313,7 @@ struct TrackRow: View {
     }
 
     private var qualityName: String {
-        if isCurrent, let served = player.servedQuality {
+        if isCurrent, let served = servedQuality {
             return AudioQuality.resolvedDisplayName(served)
         }
         // A global playback preference is only a request. It must not be
@@ -312,11 +339,10 @@ struct TrackRow: View {
     private var contextMenuItems: some View {
         Button("播放") { onPlay() }
         Button("下一首播放") {
-            player.addToPlayNext(track)
+            onPlayNext()
         }
         Button {
-            let isLiked = favorites.toggle(track)
-            ToastCenter.shared.show(isLiked ? "已加入本地收藏" : "已取消本地收藏")
+            onToggleFavorite()
         } label: {
             Label(
                 isLocallyFavorite ? "取消本地收藏" : "收藏歌曲",
@@ -602,6 +628,8 @@ struct TrackListView: View {
 
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
     #if os(iOS)
     @ObservedObject private var lxStore = LXSourceStore.shared
     #endif
@@ -638,6 +666,12 @@ struct TrackListView: View {
             #endif
 
             LazyVStack(spacing: 1) {
+            // Resolve playback snapshots once per list render; rows are
+            // Equatable value views and skip re-rendering when their
+            // snapshot is unchanged.
+            let currentKey = player.currentTrack?.playbackKey
+            let playingCurrent = player.isPlaying && !player.showNowPlaying
+            let currentServedQuality = player.servedQuality
             ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
                 HStack(spacing: 6) {
                     if let selection = selectedTrackKeys {
@@ -669,11 +703,19 @@ struct TrackListView: View {
                         style: style,
                         playability: playability(of: track),
                         removableFromPlaylistID: removableFromPlaylistID,
-                        onRemoved: { onRemoved?(track) }
+                        isCurrent: track.playbackKey == currentKey,
+                        isPlayingCurrent: track.playbackKey == currentKey && playingCurrent,
+                        servedQuality: track.playbackKey == currentKey ? currentServedQuality : nil,
+                        isLocallyFavorite: favorites.contains(track),
+                        isCloudFavorite: cloudFavorites.contains(track),
+                        onRemoved: { onRemoved?(track) },
+                        onPlayNext: { player.addToPlayNext(track) },
+                        onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
                         player.play(tracks: playableTracks, source: source, startAt: track,
                                     context: context)
                     }
+                    .equatable()
                 }
                 if style == .playlist, index < tracks.count - 1 {
                     Divider()

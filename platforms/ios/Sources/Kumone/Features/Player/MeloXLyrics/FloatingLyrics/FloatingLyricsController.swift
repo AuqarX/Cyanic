@@ -100,13 +100,27 @@ final class FloatingLyricsController: NSObject {
             if isPossible != pictureInPicturePossible {
                 isPossible = pictureInPicturePossible
             }
-            refreshArtworkIfNeeded()
-            synchronizePlaybackState()
-            refreshFrame()
+            // With PiP off there is nothing to render: `toggle()`
+            // force-refreshes artwork, playback state and the first
+            // frame when PiP actually starts, so the idle loop only
+            // keeps `isPossible` current. In the background it backs
+            // off further and skips all frame work.
+            let sleepInterval: TimeInterval
+            if isActive {
+                refreshArtworkIfNeeded()
+                synchronizePlaybackState()
+                refreshFrame()
+                sleepInterval = frameUpdateInterval
+            } else if UIApplication.shared.applicationState
+                == .background {
+                sleepInterval = 5
+            } else {
+                sleepInterval = 2
+            }
 
             do {
                 try await Task.sleep(
-                    for: .seconds(frameUpdateInterval)
+                    for: .seconds(sleepInterval)
                 )
             } catch {
                 return

@@ -122,6 +122,24 @@ struct AppleMusicLyricsView: View {
     @State private var hiddenInterfaceProgress: CGFloat
     @State private var lyricSharePresentation: LyricSharePresentation?
     @State private var seekFeedback: LyricSeekFeedback?
+    /// displayItems/interludeByID depend only on the lyrics and the
+    /// interlude policy, but body re-evaluates on every scroll tick.
+    /// Cache the derived arrays in a reference box (mutating it during
+    /// body evaluation does not trip SwiftUI state rules) instead of
+    /// rebuilding them per frame.
+    @State private var displayItemsCacheBox = DisplayItemsCacheBox()
+
+    private struct DisplayItemsCache {
+        let lyrics: [LyricLine]
+        let policy: LyricInterludeDetectionPolicy?
+        let interludes: [LyricInterlude]
+        let interludeByID: [LyricInterlude.ID: LyricInterlude]
+        let displayItems: [AppleMusicLyricsDisplayItem]
+    }
+
+    private final class DisplayItemsCacheBox {
+        var cache: DisplayItemsCache?
+    }
 
     init(
         lyrics: [LyricLine],
@@ -628,27 +646,16 @@ struct AppleMusicLyricsView: View {
             dimAmount: context.dimAmount,
             focusEffectAnimation: context.focusEffectAnimation,
             usesIncreasedContrast: colorSchemeContrast == .increased,
-            accessibilityLabelText: line.accessibilityText(
-                includingTranslation:
-                    settings.lyricsTranslationEnabled
-                    && showsLyricTranslation(
-                        isFocusedLine: isActualPlaybackLine
-                    ),
-                includingRomanization:
-                    settings.lyricsRomanizationEnabled
-                    && showsLyricRomanization(
-                        isFocusedLine: isActualPlaybackLine
-                    )
-            ),
-            accessibilityValueText: lyricAccessibilityValue(
-                isPlaybackLine: isActualPlaybackLine,
-                isBrowsingFocus: false
-            ),
-            accessibilityHintText: lyricInteractionAccessibilityHint(
-                allowsShare:
-                    line.text.count
-                    <= LyricsSelectionManager.defaultCharacterLimit
-            ),
+            accessibilityIncludesTranslation:
+                settings.lyricsTranslationEnabled
+                && showsLyricTranslation(
+                    isFocusedLine: isActualPlaybackLine
+                ),
+            accessibilityIncludesRomanization:
+                settings.lyricsRomanizationEnabled
+                && showsLyricRomanization(
+                    isFocusedLine: isActualPlaybackLine
+                ),
             onTap: {
                 if !isInterfaceHidden {
                     onInterfaceInteraction?()
@@ -1309,30 +1316,53 @@ struct AppleMusicLyricsView: View {
         }
     }
 
-    private var interludes: [LyricInterlude] {
-        guard let interludeDetectionPolicy else { return [] }
-        return LyricInterludeTimeline.interludes(
-            from: interludeCandidates,
-            detectionPolicy: interludeDetectionPolicy
+    private func resolvedDisplayItemsCache() -> DisplayItemsCache {
+        let policy = interludeDetectionPolicy
+        if let cache = displayItemsCacheBox.cache,
+           cache.lyrics == lyrics, cache.policy == policy {
+            return cache
+        }
+        let resolvedInterludes = policy.map {
+            LyricInterludeTimeline.interludes(
+                from: interludeCandidates,
+                detectionPolicy: $0
+            )
+        } ?? []
+        let byID = Dictionary(
+            uniqueKeysWithValues: resolvedInterludes.map { ($0.id, $0) }
         )
-    }
-
-    private var interludeByID: [LyricInterlude.ID: LyricInterlude] {
-        Dictionary(uniqueKeysWithValues: interludes.map { ($0.id, $0) })
-    }
-
-    private var displayItems: [AppleMusicLyricsDisplayItem] {
-        let interludeByDisplayLyricID = interludes.reduce(into: [:]) {
-            result,
-            interlude in
+        let interludeByDisplayLyricID = resolvedInterludes.reduce(
+            into: [LyricLine.ID: LyricInterlude]()
+        ) { result, interlude in
             result[interlude.displayBeforeLyricID] = interlude
         }
-        return lyrics.flatMap { line -> [AppleMusicLyricsDisplayItem] in
+        let items = lyrics.flatMap { line -> [AppleMusicLyricsDisplayItem] in
             guard let interlude = interludeByDisplayLyricID[line.id] else {
                 return [.lyric(line)]
             }
             return [.interlude(interlude), .lyric(line)]
         }
+        let cache = DisplayItemsCache(
+            lyrics: lyrics,
+            policy: policy,
+            interludes: resolvedInterludes,
+            interludeByID: byID,
+            displayItems: items
+        )
+        displayItemsCacheBox.cache = cache
+        return cache
+    }
+
+    private var interludes: [LyricInterlude] {
+        resolvedDisplayItemsCache().interludes
+    }
+
+    private var interludeByID: [LyricInterlude.ID: LyricInterlude] {
+        resolvedDisplayItemsCache().interludeByID
+    }
+
+    private var displayItems: [AppleMusicLyricsDisplayItem] {
+        resolvedDisplayItemsCache().displayItems
     }
 
     private var playbackInterlude: LyricInterlude? {
@@ -3221,18 +3251,6 @@ struct AppleMusicLyricsView: View {
             : max(fallback, 1)
     }
 
-    private func lyricAccessibilityValue(
-        isPlaybackLine: Bool,
-        isBrowsingFocus: Bool
-    ) -> String {
-        switch (isPlaybackLine, isBrowsingFocus) {
-        case (true, true): L10n.string("ui.lyrics.current_browse_focus")
-        case (true, false): L10n.string("ui.player.now_playing")
-        case (false, true): L10n.string("ui.lyrics.browse_focus")
-        case (false, false): ""
-        }
-    }
-
     nonisolated static func lyricDistanceBlurRadius(
         forPixelDistance distance: CGFloat,
         lyricStride: CGFloat,
@@ -3613,24 +3631,6 @@ struct AppleMusicLyricsView: View {
             return
         }
         completeSeekFeedback(feedback)
-    }
-
-    private func lyricInteractionAccessibilityHint(
-        allowsShare: Bool
-    ) -> String {
-        switch (
-            settings.lyricsTapToSeek,
-            settings.lyricsLongPressToShare && allowsShare
-        ) {
-        case (true, true):
-            L10n.string("ui.lyrics.tap_seek_long_press_share")
-        case (true, false):
-            L10n.string("ui.lyrics.tap_seek_hint")
-        case (false, true):
-            L10n.string("ui.lyrics.long_press_share_hint")
-        case (false, false):
-            L10n.string("ui.lyrics.interaction_disabled_hint")
-        }
     }
 
     private func presentShare(for line: LyricLine) {

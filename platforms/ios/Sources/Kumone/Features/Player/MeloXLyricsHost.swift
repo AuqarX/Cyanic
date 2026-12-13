@@ -43,7 +43,7 @@ struct MeloXLyricsHost: View {
 }
 
 extension LyricsStyle {
-    /// Long-press cycle used by the player layouts (MeloX cycles its three
+    /// Long-press cycle used by the player layouts (MeloX cycles its
     /// styles the same way from the style menu).
     var next: LyricsStyle {
         let all = Self.allCases

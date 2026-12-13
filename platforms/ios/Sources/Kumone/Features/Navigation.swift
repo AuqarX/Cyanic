@@ -8,6 +8,14 @@ private struct OpenProfileKey: EnvironmentKey {
     static let defaultValue: () -> Void = {}
 }
 
+/// 当前页面所在 tab 的底栏 + 迷你播放器是否整组隐藏（设置页 /
+/// 歌单详情链）。由 IOSMainWindow 的 tabStack 按 tab 注入，
+/// PlayerClearanceSpacer 据此回收尾部留白。不在 tab 栈内的
+/// 页面（如根部呈现的 sheet）取默认值 false，保持原留白。
+private struct EchoDockHiddenKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
     var openLogin: () -> Void {
         get { self[OpenLoginKey.self] }
@@ -17,6 +25,11 @@ extension EnvironmentValues {
     var openProfile: () -> Void {
         get { self[OpenProfileKey.self] }
         set { self[OpenProfileKey.self] = newValue }
+    }
+
+    var echoDockHidden: Bool {
+        get { self[EchoDockHiddenKey.self] }
+        set { self[EchoDockHiddenKey.self] = newValue }
     }
 }
 
@@ -388,7 +401,10 @@ struct DestinationsModifier: ViewModifier {
                 case .lxArtist(let source, let name, let avatarURL):
                     LXArtistDetailView(source: source, artistName: name, avatarURL: avatarURL)
                 case .daily:
+                    // 每日推荐同属歌单详情链入口：定义不在本
+                    // overlay 内，入口标记挂在 destination 上。
                     DailySongsView()
+                        .playlistChainEntry()
                 case .accountSync:
                     AccountSyncView()
                 case .toplists:
@@ -435,14 +451,46 @@ extension View {
     }
 }
 
+/// 歌单详情链入口标记：挂在歌单详情页（含 toplist、LX、
+/// 本地、红心、每日推荐）上。出现时请求主窗口隐藏底栏 +
+/// 迷你播放器，消失时上报（主窗口结合栈深判断是被下级页
+/// 盖住还是退出链）。下级页面不带此标记，靠栈深维持隐藏；
+/// 返回歌单列表后由主窗口清除链、恢复底栏。
+struct PlaylistChainEntryModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                #if os(iOS)
+                BottomDockVisibilityStore.shared.requestPlaylistChainEntry()
+                #endif
+            }
+            .onDisappear {
+                #if os(iOS)
+                BottomDockVisibilityStore.shared.reportPlaylistEntryDisappeared()
+                #endif
+            }
+    }
+}
+
+extension View {
+    func playlistChainEntry() -> some View {
+        modifier(PlaylistChainEntryModifier())
+    }
+}
+
 /// Trailing spacer for scrollable pages so the last row clears the
 /// floating player bar.
 struct PlayerClearanceSpacer: View {
+    @Environment(\.echoDockHidden) private var dockHidden
+
     var body: some View {
         #if os(iOS)
         // 悬浮底栏 64 + 下边距 6，再加底栏上方那条迷你播放器 52 + 间距 8，
         // 最后一行才不会被挡。收起态高度一样，滚动时内容不会跳。
-        Color.clear.frame(height: 136)
+        // 底栏整组隐藏（设置页 / 歌单详情链）时回收到 8pt 小间距，
+        // 页面底部不留一整块空白；动画与 dock 同一条弹簧。
+        Color.clear.frame(height: dockHidden ? 8 : 136)
+            .animation(.spring(response: 0.38, dampingFraction: 0.9), value: dockHidden)
         #else
         Color.clear.frame(height: Theme.Layout.playerChromeClearance + 8)
         #endif

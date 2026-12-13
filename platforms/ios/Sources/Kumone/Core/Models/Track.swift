@@ -1,6 +1,6 @@
 import Foundation
 
-struct ArtistRef: Codable, Hashable, Identifiable {
+struct ArtistRef: Codable, Hashable, Identifiable, Sendable {
     let id: Int
     let name: String
     let picUrl: String?
@@ -33,7 +33,7 @@ struct ArtistRef: Codable, Hashable, Identifiable {
     }
 }
 
-struct AlbumRef: Codable, Hashable, Identifiable {
+struct AlbumRef: Codable, Hashable, Identifiable, Sendable {
     let id: Int
     let name: String
     let picUrl: String?
@@ -67,7 +67,7 @@ struct AlbumRef: Codable, Hashable, Identifiable {
 
 /// A unified track model that decodes both the "v3" song shape (`ar`/`al`/`dt`)
 /// and the legacy shape (`artists`/`album`/`duration`).
-struct Track: Codable, Hashable, Identifiable {
+struct Track: Codable, Hashable, Identifiable, Sendable {
     let id: Int
     let name: String
     let artists: [ArtistRef]
@@ -287,7 +287,7 @@ struct Track: Codable, Hashable, Identifiable {
 
 /// One audio resource tier of a song, as reported in the `l`/`m`/`h`/`sq`/
 /// `hr`/`je`/`sk`/`jm` fields of song-detail responses.
-struct TrackAudioResource: Codable, Hashable {
+struct TrackAudioResource: Codable, Hashable, Sendable {
     let br: Int?
     let fid: Int64?
     let size: Int64?
@@ -298,7 +298,7 @@ struct TrackAudioResource: Codable, Hashable {
 /// Which official quality tiers a song actually has files for. `isKnown`
 /// is false when the response carried no resource fields at all (legacy
 /// search shape), in which case tier filtering must not rule anything out.
-struct TrackAudioAvailability: Codable, Hashable {
+struct TrackAudioAvailability: Codable, Hashable, Sendable {
     static let unknown = TrackAudioAvailability()
 
     let standard: TrackAudioResource?
@@ -409,7 +409,7 @@ struct TrackAudioAvailability: Codable, Hashable {
 }
 
 /// Playability flags per track, returned in parallel `privileges` arrays.
-struct TrackPrivilege: Codable, Hashable {
+struct TrackPrivilege: Codable, Hashable, Sendable {
     let id: Int
     let fee: Int?
     let pl: Int?

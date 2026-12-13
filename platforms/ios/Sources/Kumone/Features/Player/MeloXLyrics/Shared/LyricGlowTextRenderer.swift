@@ -146,7 +146,7 @@ struct LyricGlowTextRenderer: TextRenderer {
         let effectsStrength = effectiveTimingEffectsStrength
         if layoutConfiguration.centersLines {
             // TextRenderer offsets drawing by its leading display padding.
-            // Left-aligned lyrics have their own inset, but centered Skyline
+            // Left-aligned lyrics have their own inset, but centered
             // lyrics need that rasterization-only padding removed so the
             // visible glyph bounds stay on the SwiftUI layout center.
             context.translateBy(x: -displayPadding.leading, y: 0)

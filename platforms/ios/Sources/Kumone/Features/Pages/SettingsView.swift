@@ -6,8 +6,9 @@ import PhotosUI
 #endif
 
 #if os(iOS)
-/// 设置以底部浮出 sheet 呈现（MeloX 形态）：近全屏大档位、圆角，
-/// sheet 内自带 NavigationStack 逐级 push，侧滑逐级返回由
+/// 设置以底部浮出 sheet 呈现（MeloX 形态）：large 全屏档位贴边
+/// （非 large 档位在 iOS 26 下是带边距的浮动卡片，会露出下层页面）、
+/// 圆角 32，sheet 内自带 NavigationStack 逐级 push，侧滑逐级返回由
 /// FullScreenPopGestureInstaller 驱动系统 pop（只挂根页面一份，
 /// 不与系统边缘手势双重触发）。入口在「我的」页齿轮与 iPad 侧栏。
 struct SettingsSheetView: View {
@@ -19,16 +20,21 @@ struct SettingsSheetView: View {
                 .appDestinations()
                 .background(FullScreenPopGestureInstaller())
         }
+        // 栈底铺满分组底色：push 到二级页时其安全区边缘也保持同色，
+        // 与 MeloX 各页 grouped 背景铺满的效果等价。
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
         .environment(AppSettings.shared)
         // MeloX settings subpages read the player bridge and the two
         // system-lyric controllers from the environment.
         .environment(player.meloPlayerStore)
         .environment(player.lyricsNotificationController)
         .environment(player.floatingLyricsController)
-        .presentationDetents([.fraction(0.93)])
-        .presentationCornerRadius(28)
+        // 与 MeloX ContentView 设置 sheet 一致：large 档位、圆角 32、
+        // 隐藏拖动条，且不设 presentationBackground——底色由各设置页
+        // 根背景（systemGroupedBackground + ignoresSafeArea）承担。
+        .presentationDetents([.large])
+        .presentationCornerRadius(32)
         .presentationDragIndicator(.hidden)
-        .presentationBackground(Color(uiColor: .systemGroupedBackground))
         .onDisappear {
             // sheet 关闭后恢复底栏（sheet 期间底栏在 sheet 之下，
             // SettingsView.onAppear 置位隐藏，关闭时在这里复位）。
@@ -187,7 +193,9 @@ struct SettingsView: View {
                 closeButton
             }
         }
-        .background(settingsPageFill)
+        // MeloX 根背景：systemGroupedBackground 铺满安全区，
+        // sheet 不设 presentationBackground 时底色由此承担、贴边无缝。
+        .background { settingsPageFill.ignoresSafeArea() }
     }
 
     /// 顶部账号行：网易云主账号头像 + 昵称，点击进账号与平台页。
@@ -345,8 +353,6 @@ struct SettingsView: View {
                 SystemPlaybackSettingsView {
                     lockScreenAppearanceGroup
                 }
-            case .skylineLyrics:
-                SkylineLyricsSettingsView()
             case .floatingLyrics:
                 FloatingLyricsSettingsView()
             default:
@@ -418,7 +424,7 @@ struct SettingsView: View {
         case .playerInterface:
             playerInterfaceGroup
             wallpaperAmbienceGroup
-        case .lyrics, .systemLyrics, .skylineLyrics, .floatingLyrics:
+        case .lyrics, .systemLyrics, .floatingLyrics:
             // iOS 上由 settingsDetailPage 直接呈现 MeloX 页；
             // 此处仅 macOS 内联占位。
             settingsGroupCard(page.title) {
@@ -1259,9 +1265,8 @@ struct SettingsView: View {
         "播放行为": "与其他音频同时播放 淡入淡出 启动自动播放 断点续播 耳机暂停 迷你播放器 滑动切歌 睡眠 定时",
         "播放器界面": "播放器模式 唱片 布局 封面 歌词布局",
         "壁纸与氛围": "动态壁纸 自定义壁纸 图片背景 背景 同步 氛围 光晕 浮尘 呼吸 模糊 metal 流体 云层",
-        "歌词": "样式 逐字 翻译 注音 偏移 提前 同步 来源 amll qq 自定义 天际 悬浮窗 实时活动 通知 外观 内容 交互 动画 字号 字重 刷新率 跟随 对唱 长按 辉光 间奏 melisma textpv",
+        "歌词": "样式 逐字 翻译 注音 偏移 提前 同步 来源 amll qq 自定义 悬浮窗 实时活动 通知 外观 内容 交互 动画 字号 字重 刷新率 跟随 对唱 长按 辉光 间奏 melisma",
         "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态效果 低分辨率",
-        "天际歌词": "天际 横屏 全屏 悬浮 氛围 常亮 字号 倾斜 漂移",
         "悬浮窗歌词": "悬浮窗 画中画 pip 翻译 下一句 字号",
         "音乐插件源": "lx 音源 脚本 导入 b站 bilibili 视频",
         "存储管理": "缓存 清理 下载 空间",
@@ -1281,7 +1286,7 @@ struct SettingsView: View {
 
     private static let sections: [SettingsSection] = [
         SettingsSection(title: "播放器", pages: [.playbackAudio, .playerInterface, .lyrics]),
-        SettingsSection(title: "系统与扩展歌词", pages: [.systemLyrics, .skylineLyrics, .floatingLyrics]),
+        SettingsSection(title: "系统与扩展歌词", pages: [.systemLyrics, .floatingLyrics]),
         SettingsSection(title: "内容与存储", pages: [.plugins, .storage]),
         SettingsSection(title: "界面与应用", pages: [.pageAndTabBar, .general]),
         SettingsSection(title: "关于与开发", pages: [.about])
@@ -1292,7 +1297,6 @@ struct SettingsView: View {
         case playerInterface
         case lyrics
         case systemLyrics
-        case skylineLyrics
         case floatingLyrics
         case plugins
         case storage
@@ -1308,7 +1312,6 @@ struct SettingsView: View {
             case .playerInterface: return "播放器界面"
             case .lyrics: return "歌词"
             case .systemLyrics: return "系统歌词显示"
-            case .skylineLyrics: return "天际歌词"
             case .floatingLyrics: return "悬浮窗歌词"
             case .plugins: return "音乐插件源"
             case .storage: return "存储管理"
@@ -1324,7 +1327,6 @@ struct SettingsView: View {
             case .playerInterface: return "slider.horizontal.3"
             case .lyrics: return "quote.bubble"
             case .systemLyrics: return "lock.display"
-            case .skylineLyrics: return "rectangle.landscape.rotate"
             case .floatingLyrics: return "pip"
             case .plugins: return "puzzlepiece.extension.fill"
             case .storage: return "internaldrive.fill"
@@ -1340,7 +1342,6 @@ struct SettingsView: View {
             case .playerInterface: return "播放器模式、壁纸与氛围"
             case .lyrics: return "外观、内容、交互与动画"
             case .systemLyrics: return "锁屏与控制中心歌词、实时活动与通知"
-            case .skylineLyrics: return "横屏全屏歌词的布局与动效"
             case .floatingLyrics: return "画中画悬浮歌词的显示与字号"
             case .plugins: return "LX 音源与 B 站设置"
             case .storage: return "缓存、下载与数据备份"
@@ -1356,7 +1357,6 @@ struct SettingsView: View {
             case .playerInterface: return ["播放器界面", "壁纸与氛围"]
             case .lyrics: return ["歌词"]
             case .systemLyrics: return ["系统歌词显示"]
-            case .skylineLyrics: return ["天际歌词"]
             case .floatingLyrics: return ["悬浮窗歌词"]
             case .plugins: return ["音乐插件源"]
             case .storage: return ["存储管理", "数据备份与恢复"]

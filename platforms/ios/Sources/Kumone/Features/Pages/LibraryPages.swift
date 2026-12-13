@@ -4,6 +4,8 @@ import SwiftUI
 
 struct RecentsView: View {
     @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
 
     private var tracks: [Track] { player.recentTracks }
 
@@ -51,13 +53,22 @@ struct RecentsView: View {
     private var recordList: some View {
         LazyVStack(spacing: 1) {
             ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
+                let isCurrent = track.playbackKey == player.currentTrack?.playbackKey
                 TrackRow(
                     track: track,
                     index: index + 1,
-                    style: .compact
+                    style: .compact,
+                    isCurrent: isCurrent,
+                    isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                    servedQuality: isCurrent ? player.servedQuality : nil,
+                    isLocallyFavorite: favorites.contains(track),
+                    isCloudFavorite: cloudFavorites.contains(track),
+                    onPlayNext: { player.addToPlayNext(track) },
+                    onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                 ) {
                     player.play(tracks: tracks, source: .none, startAt: track, context: .recents)
                 }
+                .equatable()
             }
         }
     }

@@ -50,9 +50,11 @@ struct AppleMusicLyricRowView: View, Equatable {
     let dimAmount: Double
     let focusEffectAnimation: Animation?
     let usesIncreasedContrast: Bool
-    let accessibilityLabelText: String
-    let accessibilityValueText: String
-    let accessibilityHintText: String
+    /// Accessibility strings are built inside the row body from these
+    /// flags instead of by the parent on every scroll tick; the parent
+    /// only passes the two inclusion booleans.
+    let accessibilityIncludesTranslation: Bool
+    let accessibilityIncludesRomanization: Bool
     let onTap: () -> Void
     let onLongPress: () -> Void
     let onAnnotationHeightChange: (CGFloat) -> Void
@@ -106,9 +108,34 @@ struct AppleMusicLyricRowView: View, Equatable {
             && lhs.dimAmount == rhs.dimAmount
             && lhs.focusEffectAnimation == rhs.focusEffectAnimation
             && lhs.usesIncreasedContrast == rhs.usesIncreasedContrast
-            && lhs.accessibilityLabelText == rhs.accessibilityLabelText
-            && lhs.accessibilityValueText == rhs.accessibilityValueText
-            && lhs.accessibilityHintText == rhs.accessibilityHintText
+            && lhs.accessibilityIncludesTranslation
+                == rhs.accessibilityIncludesTranslation
+            && lhs.accessibilityIncludesRomanization
+                == rhs.accessibilityIncludesRomanization
+    }
+
+    private var accessibilityLabelText: String {
+        line.accessibilityText(
+            includingTranslation: accessibilityIncludesTranslation,
+            includingRomanization: accessibilityIncludesRomanization
+        )
+    }
+
+    private var accessibilityValueText: String {
+        isActualPlaybackLine ? L10n.string("ui.player.now_playing") : ""
+    }
+
+    private var accessibilityHintText: String {
+        switch (allowsTap, allowsLongPress) {
+        case (true, true):
+            L10n.string("ui.lyrics.tap_seek_long_press_share")
+        case (true, false):
+            L10n.string("ui.lyrics.tap_seek_hint")
+        case (false, true):
+            L10n.string("ui.lyrics.long_press_share_hint")
+        case (false, false):
+            L10n.string("ui.lyrics.interaction_disabled_hint")
+        }
     }
 
     var body: some View {

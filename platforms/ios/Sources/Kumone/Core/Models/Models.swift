@@ -722,7 +722,18 @@ extension String {
         var s = replacingOccurrences(of: "http://", with: "https://")
             .replacingOccurrences(of: "{size}", with: String(size))
         if s.contains("music.126.net") {
-            s += s.contains("?") ? "&param=\(size)y\(size)" : "?param=\(size)y\(size)"
+            // Idempotent: call sites may resize an already-resized URL
+            // (e.g. a card resizing a URL its caller sized); replace the
+            // existing param instead of stacking a second one.
+            if s.range(of: "param=[0-9]+y[0-9]+", options: .regularExpression) != nil {
+                s = s.replacingOccurrences(
+                    of: "param=[0-9]+y[0-9]+",
+                    with: "param=\(size)y\(size)",
+                    options: .regularExpression
+                )
+            } else {
+                s += s.contains("?") ? "&param=\(size)y\(size)" : "?param=\(size)y\(size)"
+            }
         }
         return URL(string: s)
     }

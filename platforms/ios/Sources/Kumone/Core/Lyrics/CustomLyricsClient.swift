@@ -1,6 +1,6 @@
 import Foundation
 
-enum CustomLyricsClient {
+nonisolated enum CustomLyricsClient {
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil

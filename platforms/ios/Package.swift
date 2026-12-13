@@ -27,7 +27,7 @@ let package = Package(
             // basenames collide with the real MeloX files in Core/Lyrics
             // and Features/Player/MeloXLyrics/Shared ("Multiple commands
             // produce ...stringsdata").
-            exclude: ["Resources", "Core/Player/Lyrics"],
+            exclude: ["Resources", "Core/Player/Lyrics", "Features/Player/MeloXLyrics/Skyline", "Features/Player/MeloXLyrics/EVA", "Features/Player/MeloXLyrics/TextPV"],
             resources: [
                 .copy("LXUserAPIPreload.js"),
                 .copy("QishuiVerification"),

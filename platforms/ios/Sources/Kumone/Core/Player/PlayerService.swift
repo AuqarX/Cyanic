@@ -87,8 +87,8 @@ enum PlaySource: Equatable {
 /// This is deliberately separate from `PlaySource`: heartbeat mode plays out
 /// of the liked-songs playlist for scrobbling purposes, but as a *place* it is
 /// its own thing, and the recents page has no source at all.
-struct PlayContext: Codable, Hashable {
-    enum Kind: String, Codable {
+struct PlayContext: Codable, Hashable, Sendable {
+    enum Kind: String, Codable, Sendable {
         /// Reloaded by id.
         case playlist, album, artist
         /// Fixed per-account entry points, each reloaded from its own API.
@@ -281,6 +281,8 @@ final class PlayerService: ObservableObject {
             engine.rate = playbackRate
             lyricSeekRevision &+= 1
             updateSystemLyric()
+            // The sampler's sleep was scaled by the old rate.
+            restartLyricSampling()
             NowPlayingManager.shared.updateElapsed(progress, rate: Double(playbackRate))
         }
     }
@@ -640,6 +642,9 @@ final class PlayerService: ObservableObject {
         lyricSeekTarget = (seconds, Date().addingTimeInterval(5))
         lyricSeekRevision &+= 1
         updateSystemLyric()
+        // The sampler may be sleeping until the next lyric transition;
+        // restart it so the hold is polled at 100 ms until it lands.
+        restartLyricSampling()
     }
 
     /// Re-anchors lyric surfaces at the engine position and forces the
@@ -647,15 +652,23 @@ final class PlayerService: ObservableObject {
     func refreshLyricsSync() {
         lyricSeekRevision &+= 1
         updateSystemLyric()
+        restartLyricSampling()
     }
 
-    /// 100 ms sampling: releases landed seek holds and keeps the system
-    /// lyric surfaces on the current line. The in-player views run on
-    /// MeloX's own synchronizer; this loop only feeds system surfaces.
-    private func sampleLyricClock() {
-        guard !isScrubbing else { return }
+    /// Transition-driven sampling: releases landed seek holds and keeps
+    /// the system lyric surfaces on the current line. The in-player
+    /// views run on MeloX's own synchronizer; this loop only feeds
+    /// system surfaces. Returns how long the sampling task should sleep
+    /// before the next sample: until the next lyric transition (or the
+    /// next Live Activity compact-scroll heartbeat), 100 ms while a
+    /// seek hold is outstanding, and a 1 s backstop while paused or
+    /// without lyrics. State changes (play/pause, seek, track change,
+    /// lyric load) refresh the surfaces synchronously and restart the
+    /// sampler, so the long sleeps never delay a visible update.
+    private func sampleLyricClock() -> TimeInterval {
+        guard !isScrubbing else { return 0.25 }
         let seconds = engine.currentTime().seconds
-        guard seconds.isFinite else { return }
+        guard seconds.isFinite else { return 1 }
         if let pending = lyricSeekTarget {
             if Date() > pending.deadline {
                 // The seek never landed: void its completion and hand time
@@ -672,15 +685,57 @@ final class PlayerService: ObservableObject {
                 lyricSeekRevision &+= 1
             }
         }
-        updateSystemLyric()
+        let position = updateSystemLyric()
+        if lyricSeekTarget != nil { return 0.1 }
+        guard isPlaying, !lyricsStore.lyrics.isEmpty else { return 1 }
+        var delay: TimeInterval = 1
+        if let nextTransitionTime = position.nextTransitionTime {
+            let adjustedNow = karaokeTime
+                + AppSettings.shared.effectiveLyricsAdvanceTime(for: lyricsStore.lyrics)
+            let remaining = (nextTransitionTime - adjustedNow)
+                / max(Double(playbackRate), 0.5)
+            // A stall (buffering) makes this wake early; the next
+            // sample recomputes the remainder, so early is harmless.
+            delay = min(max(remaining, 0.05), 30)
+        }
+        #if os(iOS)
+        if lyricsLiveActivityController.needsCompactScrollHeartbeat {
+            let heartbeatDelay = Self.liveActivityHeartbeatInterval
+                - Date().timeIntervalSince(lastLiveActivityPushAt)
+            delay = min(delay, max(heartbeatDelay, 0.05))
+        }
+        #endif
+        return delay
     }
+
+    /// Restarts the sampling task so it samples immediately and then
+    /// sleeps until the next scheduled wake-up. No-op before the task
+    /// is first created in `init`.
+    private func restartLyricSampling() {
+        guard lyricSamplingTask != nil else { return }
+        lyricSamplingTask?.cancel()
+        lyricSamplingTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let delay = self.sampleLyricClock()
+                try? await Task.sleep(for: .seconds(delay))
+            }
+        }
+    }
+
+    /// Live Activity compact-scroll heartbeat cadence. Only used while
+    /// the current line's compact text actually needs scrolling (the
+    /// widget interpolates between pushed distances; it cannot advance
+    /// the scroll on its own).
+    private static let liveActivityHeartbeatInterval: TimeInterval = 2
 
     /// Computes the highlighted line with MeloX's timeline and, on change
     /// (or a play/pause flip), feeds the lock screen, Live Activity and
     /// lyrics notifications. Before the first timed line starts, falls
     /// back to the first line so system surfaces never show a stale
     /// placeholder.
-    private func updateSystemLyric() {
+    @discardableResult
+    private func updateSystemLyric() -> LyricPlaybackPosition {
         let lines = lyricsStore.lyrics
         let advance = AppSettings.shared.effectiveLyricsAdvanceTime(for: lines)
         let position = LyricPlaybackTimeline.position(at: karaokeTime + advance, in: lines)
@@ -698,14 +753,30 @@ final class PlayerService: ObservableObject {
         if lineChanged {
             NowPlayingManager.shared.updateCurrentLyric(newText)
         }
-        // Live Activity progress is state-driven: refresh it on line and
-        // play-state changes, plus a slow heartbeat while playing.
+        // Live Activity progress is state-driven (the widget's
+        // ProgressView extrapolates from the pushed interval): refresh
+        // it on line and play-state changes. The only periodic push
+        // left is the compact-scroll heartbeat, and only while the
+        // current line's compact text overflows and is still
+        // travelling; the controller additionally drops pushes whose
+        // scroll distance barely moved.
         let heartbeatDue = isPlaying
-            && Date().timeIntervalSince(lastLiveActivityPushAt) >= 4
+            && lyricsLiveActivityController.needsCompactScrollHeartbeat
+            && Date().timeIntervalSince(lastLiveActivityPushAt)
+                >= Self.liveActivityHeartbeatInterval
         if lineChanged || playingChanged || heartbeatDue {
             pushSystemLyricSurfaces(lines: lines, highlightedID: newID)
         }
         #endif
+        // A line or play-state change moves the next transition (or
+        // starts/stops the clock): reschedule the sampler now instead
+        // of letting it sleep on the old timetable. When this runs
+        // inside the sampler itself, the restart simply replaces the
+        // current task with one that resamples immediately.
+        if lineChanged || playingChanged {
+            restartLyricSampling()
+        }
+        return position
     }
 
     #if os(iOS)
@@ -730,6 +801,10 @@ final class PlayerService: ObservableObject {
     func refreshSystemLyricSurfaces() {
         pushSystemLyricSurfaces(lines: lyricsStore.lyrics, highlightedID: highlightedLyricID)
         NowPlayingManager.shared.refreshLockScreenMetadata()
+        // A settings flip may have just enabled compact scrolling;
+        // reschedule so heartbeat wakes start without waiting out
+        // the current transition sleep.
+        restartLyricSampling()
     }
 
     private func fetchLyricArtwork(for track: Track) {
@@ -750,6 +825,8 @@ final class PlayerService: ObservableObject {
     #endif
 
     private var timeObserver: Any?
+    /// Tick counter for background decimation of the 0.1 s observer.
+    private var timeObserverTick = 0
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var resolveGeneration = 0
@@ -881,7 +958,14 @@ final class PlayerService: ObservableObject {
         for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.settlePausedListeningSession()
+                    guard let self else { return }
+                    self.settlePausedListeningSession()
+                    // The periodic persist only runs every 5 s while
+                    // playing; save once more on the way out so a
+                    // background kill cannot lose the latest position.
+                    if self.currentTrack != nil {
+                        self.savePlaybackProgress()
+                    }
                 }
             }
         }
@@ -920,8 +1004,24 @@ final class PlayerService: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.timeObserverTick &+= 1
                 self.sleepTimer.fireIfDue()
+                // Listening time accumulates by wall-clock difference
+                // (systemUptime anchor), so its cadence does not
+                // affect the total; keep it on every tick.
                 self.updateListeningTime()
+                #if os(iOS)
+                // Background playback only needs the coarse body at
+                // 2 Hz: nothing renders, the system extrapolates the
+                // lock-screen elapsed time, and lyric line changes
+                // are driven by the transition-scheduled sampler.
+                // Seek holds and scrubbing keep the full 10 Hz.
+                if UIApplication.shared.applicationState == .background,
+                   self.lyricSeekTarget == nil, !self.isScrubbing,
+                   self.timeObserverTick % 5 != 0 {
+                    return
+                }
+                #endif
                 if self.isScrubbing {
                     // 拖动手势被打断时 onEnded 可能不来：预览停滞超过 5 秒
                     // 视为拖动已结束，交还引擎，避免歌词时钟冻结在拖动位置。
@@ -971,7 +1071,7 @@ final class PlayerService: ObservableObject {
                         displayPosition,
                         rate: self.isPlaying ? Double(self.playbackRate) : 0
                     )
-                    if self.isPlaying, Date().timeIntervalSince(self.lastProgressPersistAt) >= 1 {
+                    if self.isPlaying, Date().timeIntervalSince(self.lastProgressPersistAt) >= 5 {
                         self.savePlaybackProgress()
                     }
                 }
@@ -993,9 +1093,9 @@ final class PlayerService: ObservableObject {
 
         lyricSamplingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(100))
-                guard !Task.isCancelled else { return }
-                self?.sampleLyricClock()
+                guard let self else { return }
+                let delay = self.sampleLyricClock()
+                try? await Task.sleep(for: .seconds(delay))
             }
         }
 
@@ -1215,6 +1315,10 @@ final class PlayerService: ObservableObject {
             // 否则暂停状态下高亮停在淡出开始前的位置。
             self.progress = self.livePlaybackTime
             self.updateSystemLyric()
+            // Persist the frozen position now; the periodic persist
+            // stops once paused, so without this the saved position
+            // could lag the pause point by up to the persist interval.
+            self.savePlaybackProgress()
         }
     }
 
@@ -3125,7 +3229,7 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    private struct PersistedState: Codable {
+    private struct PersistedState: Codable, Sendable {
         var queue: [Track]
         var currentID: Int?
         var currentKey: String?
@@ -3148,9 +3252,12 @@ final class PlayerService: ObservableObject {
             recentTracks: recentTracks,
             currentTime: progress
         )
-        guard let data = try? JSONEncoder().encode(state) else { return }
+        // Encode off the main actor too: the queue can hold 1000 tracks,
+        // and encoding it synchronously on the track-change path is a
+        // visible hitch. The snapshot is a Sendable value copy.
         let url = Self.stateFileURL
-        Task.detached {
+        Task.detached(priority: .utility) {
+            guard let data = try? JSONEncoder().encode(state) else { return }
             try? data.write(to: url, options: .atomic)
         }
     }

@@ -15,9 +15,7 @@ struct LyricsInteractionSettingsView: View {
                 footerText: L10n.string("ui.settings.lyrics.interaction.auto_follow.footer")
             ) {
                 Toggle(
-                    settings.lyricsStyle == .appleMusic
-                        ? L10n.string("ui.settings.lyrics.interaction.tap_to_seek")
-                        : L10n.string("ui.settings.lyrics.interaction.double_tap_to_seek"),
+                    L10n.string("ui.settings.lyrics.interaction.tap_to_seek"),
                     isOn: $settings.lyricsTapToSeek
                 )
 

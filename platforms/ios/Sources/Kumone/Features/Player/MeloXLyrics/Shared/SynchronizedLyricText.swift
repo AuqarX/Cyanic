@@ -186,7 +186,7 @@ struct SynchronizedLyricText: View {
         // `LyricsSpecs.emphasizingScaleRange` belongs to the timed glyph
         // renderer. It must not become a scale on the complete lyric row.
         // Whole-line playback scaling remains an explicit opt-in used by
-        // Skyline and floating lyrics only.
+        // floating lyrics only.
         self.playbackScaleRange = playbackScaleRange
         self.playbackScaleStartDelay = playbackScaleStartDelay
 

@@ -7,7 +7,7 @@ import Foundation
 /// matches. All texts are parsed with MeloX's `LyricParser`; LX verbatim
 /// payloads (`[mm:ss.xxx]<offsetMs,durMs>word`) are first converted to
 /// NetEase YRC so MeloX's syllable parser can read them.
-enum EchoPlatformLyricsFallback {
+nonisolated enum EchoPlatformLyricsFallback {
     static func lines(for track: Track) async -> [LyricLine] {
         let sourceKey = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
         #if os(iOS)

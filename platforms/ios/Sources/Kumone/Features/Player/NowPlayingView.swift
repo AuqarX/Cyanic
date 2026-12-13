@@ -60,8 +60,6 @@ struct NowPlayingView: View {
     @State private var shelfFocus: Int?
     /// 聚焦到非当前播放曲目时，单独取一份歌词做预览。
     @State private var shelfFocusLyrics: [Int: [LyricLine]] = [:]
-    /// MeloX Skyline (full-screen horizon lyrics) presentation.
-    @State private var showsSkylineLyrics = false
     @State private var shelfFocusLoading: Set<Int> = []
     #endif
 
@@ -150,18 +148,6 @@ struct NowPlayingView: View {
                     #if os(iOS)
                     if !player.lyricsStore.lyrics.isEmpty {
                         Button {
-                            showsSkylineLyrics = true
-                        } label: {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .background(.white.opacity(0.14), in: Circle())
-                        }
-                        .buttonStyle(.pressable)
-                        .accessibilityLabel("全屏天际歌词")
-
-                        Button {
                             player.floatingLyricsController.toggle()
                         } label: {
                             Image(systemName: player.floatingLyricsController.isActive ? "pip.exit" : "pip.enter")
@@ -183,17 +169,6 @@ struct NowPlayingView: View {
                 .padding(.trailing, 20)
             }
             #if os(iOS)
-            .overlay {
-                if showsSkylineLyrics, let track = player.currentTrack {
-                    SkylineLyricsView(
-                        artworkURL: Song(track: track, neteaseID: player.resolvedNeteaseLyricID).meloXArtworkURL,
-                        lyrics: player.lyricsStore.lyrics,
-                        errorMessage: player.lyricsStore.errorMessage,
-                        highlightedLyricID: player.highlightedLyricID,
-                        onExit: { showsSkylineLyrics = false })
-                    .environment(AppSettings.shared)
-                }
-            }
             .modifier(FloatingLyricsAlertModifier(player: player))
             .overlay {
                 if settings.nowPlayingMode == .minimal && showQueueOnMobile {
@@ -415,6 +390,10 @@ struct NowPlayingView: View {
                     .aspectRatio(contentMode: .fill)
                     .scaleEffect(1.18)
                     .blur(radius: 64, opaque: true)
+                    // Rasterize the static blur once per artwork
+                    // instead of re-filtering the full-screen layer
+                    // on every compositing pass.
+                    .drawingGroup()
                     .opacity(isLight ? 0.5 : 0.9)
             }
             RadialGradient(

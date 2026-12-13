@@ -286,7 +286,11 @@ final class LyricsLiveActivityArtworkStore {
            ingestedArtwork.sourceFingerprint == fingerprint {
             failedIngestFingerprint = nil
             failedIngestDate = nil
-            completion()
+            // Already ingested and applied by the completion that
+            // finished the original ingest. Firing completion again
+            // would re-synchronize the activity on every update,
+            // bypassing the controller's publication dedupe; the
+            // caller's own publish path covers any real change.
             return
         }
         guard canAttemptIngest(fingerprint) else { return }

@@ -185,6 +185,7 @@ struct AccountPlaylistTracksView: View {
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        .playlistChainEntry()
         .task {
             do {
                 tracks = try await load()

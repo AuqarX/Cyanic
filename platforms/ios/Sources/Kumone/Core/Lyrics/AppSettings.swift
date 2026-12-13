@@ -830,10 +830,8 @@ final class AppSettings {
     }
 
 
-    let skylineLyrics: SkylineLyricsPreferences
     let appleMusicLyrics: AppleMusicLyricsPreferences
     let lyricsInterlude: LyricsInterludePreferences
-    let textPV: TextPVPreferences
     let floatingLyrics: FloatingLyricsPreferences
     let lyricsNotifications: LyricsNotificationPreferences
 
@@ -843,10 +841,8 @@ final class AppSettings {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        skylineLyrics = SkylineLyricsPreferences(defaults: defaults)
         appleMusicLyrics = AppleMusicLyricsPreferences(defaults: defaults)
         lyricsInterlude = LyricsInterludePreferences(defaults: defaults)
-        textPV = TextPVPreferences(defaults: defaults)
         floatingLyrics = FloatingLyricsPreferences(defaults: defaults)
         lyricsNotifications = LyricsNotificationPreferences(
             defaults: defaults
@@ -910,13 +906,10 @@ final class AppSettings {
             forKey: Key.lyricsLiveActivityScrollPause
         ) as? Double ?? Self.defaultLyricsLiveActivityScrollPause
         usesMelismaRenderer = defaults.bool(forKey: "lyrics.useMelisma")
+        // Retired style raw values fall back to .appleMusic via the
+        // nil-coalescing below.
         let storedLyricsStyle = defaults.string(forKey: Key.lyricsStyle) ?? ""
-        switch storedLyricsStyle {
-        case "spotlight":
-            lyricsStyle = .eva
-        default:
-            lyricsStyle = LyricsStyle(rawValue: storedLyricsStyle) ?? .appleMusic
-        }
+        lyricsStyle = LyricsStyle(rawValue: storedLyricsStyle) ?? .appleMusic
         let storedAppleMusicInterfaceAutoHideDelay = defaults.object(
             forKey: Key.appleMusicLyricsInterfaceAutoHideDelay
         ) as? Double ?? Self.defaultAppleMusicLyricsInterfaceAutoHideDelay
@@ -1365,12 +1358,10 @@ final class AppSettings {
         lyricsAdvanceTime = 0.2
         lyricsAdvanceTimeAppliesToWordByWord = false
         lyricsRefreshRate = .defaultValue
-        textPV.reset()
         floatingLyrics.reset()
         lyricsNotifications.reset()
         playerScreenAwakeMode = .lyrics
         appleMusicLyrics.reset()
-        skylineLyrics.reset()
     }
 }
 

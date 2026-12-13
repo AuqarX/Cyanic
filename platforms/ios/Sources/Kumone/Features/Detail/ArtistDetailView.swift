@@ -24,6 +24,8 @@ struct ArtistDetailView: View {
 
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
@@ -317,11 +319,22 @@ struct ArtistDetailView: View {
 
             LazyVStack(spacing: 0) {
                 ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
-                    TrackRow(track: track, index: index + 1, style: .artist) {
+                    let isCurrent = track.playbackKey == player.currentTrack?.playbackKey
+                    TrackRow(
+                        track: track, index: index + 1, style: .artist,
+                        isCurrent: isCurrent,
+                        isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                        servedQuality: isCurrent ? player.servedQuality : nil,
+                        isLocallyFavorite: favorites.contains(track),
+                        isCloudFavorite: cloudFavorites.contains(track),
+                        onPlayNext: { player.addToPlayNext(track) },
+                        onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
+                    ) {
                         player.play(tracks: isSearching ? tracks : hotSongs,
                                     source: .artist(artistID), startAt: track,
                                     context: .artist(id: artistID, name: artist.name))
                     }
+                    .equatable()
                     if index < tracks.count - 1 {
                         Divider()
                             .padding(.leading, 78)

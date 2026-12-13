@@ -23,25 +23,6 @@ struct LyricsAppearanceSettingsView: View {
                     }
                 }
 
-                if settings.lyricsStyle == .textPV {
-                    NavigationLink {
-                        TextPVSettingsView()
-                    } label: {
-                        HStack(spacing: 8) {
-                            LabeledContent(
-                                L10n.string("ui.settings.text_pv.title"),
-                                value: settings.textPV.style.title
-                            )
-                            Image(systemName: "chevron.forward")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .frame(minHeight: 44)
-                        .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                }
-
                 if settings.lyricsStyle == .appleMusic {
                     Toggle(isOn: $settings.usesMelismaRenderer) {
                         VStack(alignment: .leading, spacing: 3) {

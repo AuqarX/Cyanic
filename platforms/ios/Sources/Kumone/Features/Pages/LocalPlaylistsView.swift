@@ -607,6 +607,9 @@ struct LikedSongsView: View {
             await load(force: false)
         }
         .refreshable { await load(force: true) }
+        // 歌单详情链入口（红心歌曲）：进页隐藏底栏 +
+        // 迷你播放器，下级页面靠栈深维持，返回列表恢复。
+        .playlistChainEntry()
         #if os(iOS)
         .sheet(isPresented: $showDownloadOptions) {
             DownloadOptionsSheet(tracks: visibleTracks)
@@ -963,6 +966,9 @@ struct LocalPlaylistDetailView: View {
         }
         #endif
         .searchable(text: $playlistQuery, prompt: "搜索此歌单")
+        // 歌单详情链入口（本地歌单）：进页隐藏底栏 +
+        // 迷你播放器，下级页面靠栈深维持，返回列表恢复。
+        .playlistChainEntry()
     }
 
     private func filteredTracks(_ tracks: [Track]) -> [Track] {

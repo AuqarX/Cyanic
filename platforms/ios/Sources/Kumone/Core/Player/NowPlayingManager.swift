@@ -191,6 +191,9 @@ final class NowPlayingManager {
 
     func updateMetadata(for track: Track, duration: TimeInterval) {
         musicTakesOver()
+        // A new track resets elapsed to 0 below; drop the drift-gate
+        // record so the next updateElapsed always writes.
+        lastElapsedWrite = nil
         currentTrack = track
         baseAlbumTitle = track.album.name
         baseTitle = track.name
@@ -457,7 +460,22 @@ final class NowPlayingManager {
         return match.album.picUrl?.resizedImageURL(size)
     }
 
+    /// Last elapsed/rate pair actually written to the system, with the
+    /// write time. The system extrapolates elapsed from the rate on
+    /// its own, so periodic rewrites are only needed when the rate
+    /// changes or the real position drifts from the extrapolation
+    /// (seek, stall, rate change mid-flight).
+    private var lastElapsedWrite: (elapsed: TimeInterval, rate: Double, at: Date)?
+
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
+        // The widget snapshot has its own 5 s gate; run it even when
+        // the system write below is skipped as redundant.
+        publishWidgetProgress(elapsed, rate: rate)
+        if let last = lastElapsedWrite, rate == last.rate {
+            let projected = last.elapsed
+                + Date().timeIntervalSince(last.at) * last.rate
+            if abs(elapsed - projected) <= 1.0 { return }
+        }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         // Playback-state writes (play/pause/resume after suspension) carry
@@ -467,7 +485,7 @@ final class NowPlayingManager {
         applyTitleArtist()
         if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
         MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
-        publishWidgetProgress(elapsed, rate: rate)
+        lastElapsedWrite = (elapsed, rate, Date())
     }
 
     private var lastWidgetElapsed: TimeInterval = -1

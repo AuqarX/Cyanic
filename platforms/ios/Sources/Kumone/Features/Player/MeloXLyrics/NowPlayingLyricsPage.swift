@@ -144,19 +144,14 @@ struct NowPlayingLyricsPage: View {
                     onInterfaceVisibilityChange,
                 onInitialFocusPrepared: onInitialFocusPrepared
             )
-        case .eva:
-            EVALyricsView(
+        case .standard:
+            StandardLyricsView(
                 lyrics: lyrics,
                 errorMessage: errorMessage,
                 highlightedLyricID: highlightedLyricID,
-                onToggleInterface: onInterfaceInteraction
-            )
-        case .textPV:
-            TextPVLyricsView(
-                lyrics: lyrics,
-                errorMessage: errorMessage,
-                highlightedLyricID: highlightedLyricID,
-                onToggleInterface: onInterfaceInteraction
+                onToggleInterface: onInterfaceInteraction,
+                bottomOverlayHeight: bottomOverlayHeight,
+                onInitialFocusPrepared: onInitialFocusPrepared
             )
         }
     }

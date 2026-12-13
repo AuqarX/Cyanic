@@ -1,6 +1,6 @@
 import Foundation
 
-enum LyricVocalDurationEstimator {
+nonisolated enum LyricVocalDurationEstimator {
     /// LRC has no content-end timestamp. Keep its display duration intact for
     /// lyric highlighting while estimating a conservative sung-content tail
     /// for detecting a following instrumental gap.
