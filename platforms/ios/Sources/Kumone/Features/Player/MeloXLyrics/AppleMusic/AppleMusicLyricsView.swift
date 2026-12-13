@@ -657,10 +657,12 @@ struct AppleMusicLyricsView: View {
                     isFocusedLine: isActualPlaybackLine
                 ),
             onTap: {
+                // 控件收起状态下点按只恢复控件，不 seek；
+                // 控件可见时才跳到该行。
+                onInterfaceInteraction?()
                 if !isInterfaceHidden {
-                    onInterfaceInteraction?()
+                    seek(to: line)
                 }
-                seek(to: line)
             },
             onLongPress: {
                 presentShare(for: line)

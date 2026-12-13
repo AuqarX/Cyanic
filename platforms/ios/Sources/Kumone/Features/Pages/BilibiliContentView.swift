@@ -478,10 +478,7 @@ struct BilibiliContentView: View {
                 PlayerClearanceSpacer()
             }
             .padding(.top, 12)
-            .modifier(BeansScrollCollapseTracker())
         }
-        .coordinateSpace(name: BeansScrollCollapse.coordinateSpace)
-        .modifier(BeansScrollCollapseScrollModifier())
         .scrollIndicators(.hidden)
     }
 
@@ -523,10 +520,7 @@ struct BilibiliContentView: View {
                 PlayerClearanceSpacer()
             }
             .padding(.top, 12)
-            .modifier(BeansScrollCollapseTracker())
         }
-        .coordinateSpace(name: BeansScrollCollapse.coordinateSpace)
-        .modifier(BeansScrollCollapseScrollModifier())
         .scrollIndicators(.hidden)
         .task {
             if bilibili.isLoggedIn {

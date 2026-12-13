@@ -927,7 +927,7 @@ public struct IOSMainWindow: View {
     private var tabInterface: some View {
         // 底栏走 iOS 26 系统原生 TabView（用户 2026-12-13 选定
         // 「原生·搜索球形变」）：搜索是独立搜索球，点开后底栏
-        // 液态玻璃形变为底部搜索条；迷你播放器挂 tabBarAccessory；
+        // 液态玻璃形变为底部搜索条；迷你播放器挂 tabViewBottomAccessory；
         // 下滚收缩由 tabBarMinimizeBehavior 接管。部署目标
         // iOS 26.0，这套 API 恒可用，不再保留自定义 dock。
         iOS26TabInterface
@@ -1357,7 +1357,7 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .tabBarAccessory {
+            .tabViewBottomAccessory {
                 if isActive {
                     IOSMiniPlayerBar(presentation: .bottomAccessory)
                         .nowPlayingTransitionSource(in: transitionNamespace)
@@ -1365,7 +1365,7 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
-            .animation(.spring(response: 0.38, dampingFraction: 0.9), value: isActive)
+            .animation(Animation.spring(response: 0.38, dampingFraction: 0.9), value: isActive)
     }
 }
 

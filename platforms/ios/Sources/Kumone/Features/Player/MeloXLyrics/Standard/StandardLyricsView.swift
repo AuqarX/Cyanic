@@ -16,6 +16,8 @@ struct StandardLyricsView: View {
     let onToggleInterface: (() -> Void)?
     let bottomOverlayHeight: CGFloat
     let onInitialFocusPrepared: (() -> Void)?
+    /// 播放页控件收起状态：为真时点按只恢复控件、不 seek。
+    var isInterfaceHidden = false
 
     @State private var scrolledLineID: LyricLine.ID?
     @State private var isUserBrowsing = false
@@ -237,6 +239,11 @@ struct StandardLyricsView: View {
     }
 
     private func handleTap(on line: LyricLine) {
+        // 控件收起状态下点按只恢复控件，不 seek。
+        guard !isInterfaceHidden else {
+            onToggleInterface?()
+            return
+        }
         guard settings.lyricsTapToSeek else {
             onToggleInterface?()
             return

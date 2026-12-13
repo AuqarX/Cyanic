@@ -57,8 +57,18 @@ struct NowPlayingView: View {
     #if os(iOS)
     @ObservedObject private var playerLayout = PlayerLayoutStore.shared
     #endif
-    #if os(iOS)
     @State private var showQueueOnMobile = false
+    /// 底部控件簇自动收起：播放中无操作约 4 秒后渐隐收起，
+    /// 歌词区扩展占满；任意点按/拖动恢复。暂停、弹窗、菜单、
+    /// 拖动进度期间不收起。仅 iOS 非嵌入（iPad 双栏常驻）时生效
+    /// （状态跨平台声明，macOS 上恒为不收起）。
+    @State private var controlsHidden = false
+    @State private var lastControlsInteraction = Date()
+    @State private var controlsAutoHideTask: Task<Void, Never>?
+    @State private var moreMenuOpen = false
+    /// 沉浸头部自带菜单的弹窗（歌词设置等）打开期间同样不收起。
+    @State private var headerSheetOpen = false
+    #if os(iOS)
     /// 唱片架当前聚焦（滑动选中）的曲目下标：只换标题/歌词，不播放。
     @State private var shelfFocus: Int?
     /// 聚焦到非当前播放曲目时，单独取一份歌词做预览。
@@ -111,6 +121,19 @@ struct NowPlayingView: View {
             // Pin to the screen width so an intrinsically-wide child can never
             // stretch the ZStack and push the corner overlays off-screen.
             .frame(width: geo.size.width, height: geo.size.height)
+            #if os(iOS)
+            // 控件自动收起的交互感知：任意点按/拖动都恢复控件并
+            // 重置计时。用 simultaneous 与歌词滚动、按钮、下滑
+            // 收回共存，不抢手势；收起状态下歌词行点按 seek 由
+            // 歌词层按 isInterfaceHidden 自行拦截（只恢复不 seek）。
+            .simultaneousGesture(
+                TapGesture().onEnded { noteControlsInteraction() }
+            )
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { _ in noteControlsInteraction() }
+            )
+            #endif
             // 下滑收回手势不再挂全页：挂全页会与歌词列的上下滚动
             // 打架（滚歌词时页面跟着下滑）。手势只挂在顶部头部与
             // 封面区（见 compactTrackMetaView、CompactTrackHeader
@@ -231,13 +254,22 @@ struct NowPlayingView: View {
         .onAppear {
             syncModePresentation()
             updateShelfOrientation()
+            lastControlsInteraction = Date()
+            startControlsAutoHideLoop()
         }
         .onChange(of: settings.nowPlayingMode) { _ in
             syncModePresentation()
             updateShelfOrientation()
+            noteControlsInteraction()
+        }
+        .onChange(of: player.currentTrack?.playbackKey) { _ in
+            // 切歌后控件短暂显示，再按计时收起。
+            noteControlsInteraction()
         }
         .onDisappear {
             ShelfOrientation.unlock()
+            controlsAutoHideTask?.cancel()
+            controlsAutoHideTask = nil
         }
         #endif
         #if os(macOS)
@@ -479,7 +511,8 @@ struct NowPlayingView: View {
         // title, content and transport areas bounded instead of allowing a
         // maxHeight spacer to push the controls below the visual centre.
         let headerHeight: CGFloat = 48
-        let controlsHeight: CGFloat = 72
+        // 控件收起时高度归零，内容区随之扩展占满。
+        let controlsHeight: CGFloat = controlsHidden ? 0 : 92
         let verticalSpacing: CGFloat = 8
         let contentHeight = max(
             132,
@@ -508,13 +541,15 @@ struct NowPlayingView: View {
             .frame(maxWidth: .infinity)
             .frame(height: contentHeight)
 
-            VStack(spacing: 2) {
-                NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
-                    .padding(.horizontal, 16)
-                CompactTransportControls()
-                    .frame(maxWidth: 360)
+            autoHideControls {
+                VStack(spacing: 2) {
+                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                        .padding(.horizontal, 16)
+                    CompactTransportControls()
+                        .frame(maxWidth: 360)
+                }
+                .frame(height: controlsHeight)
             }
-            .frame(height: controlsHeight)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
@@ -646,16 +681,18 @@ struct NowPlayingView: View {
             .padding(.horizontal, horizontalPadding)
             .frame(maxHeight: .infinity)
 
-            VStack(spacing: full ? 12 : 8) {
-                NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
-                CompactTransportControls()
-                if config.showsVolume {
-                    CompactVolumeControl()
-                        .frame(maxWidth: controlsWidth)
+            autoHideControls {
+                VStack(spacing: full ? 18 : 12) {
+                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                    CompactTransportControls()
+                    if config.showsVolume {
+                        CompactVolumeControl(onInteraction: { noteControlsInteraction() })
+                            .frame(maxWidth: controlsWidth)
+                    }
                 }
+                .padding(.horizontal, horizontalPadding + 4)
+                .padding(.bottom, full ? 24 : 12)
             }
-            .padding(.horizontal, horizontalPadding + 4)
-            .padding(.bottom, full ? 20 : 8)
         }
     }
 
@@ -675,16 +712,23 @@ struct NowPlayingView: View {
             .padding(.trailing, full ? 56 : horizontalPadding)
             .padding(.top, compactTitleTopPadding)
 
-            IOSMinimalLyricsColumn(fontSize: 30, inactiveFontSize: 20) {}
+            IOSMinimalLyricsColumn(
+                fontSize: 30,
+                inactiveFontSize: 20,
+                isInterfaceHidden: controlsHidden,
+                onInterfaceInteraction: { noteControlsInteraction() }
+            ) {}
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, horizontalPadding + (full ? 26 : 8))
 
-            VStack(spacing: 10) {
-                NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
-                CompactTransportControls()
+            autoHideControls {
+                VStack(spacing: 16) {
+                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                    CompactTransportControls()
+                }
+                .padding(.horizontal, horizontalPadding + 4)
+                .padding(.bottom, full ? 24 : 12)
             }
-            .padding(.horizontal, horizontalPadding + 4)
-            .padding(.bottom, full ? 20 : 8)
         }
     }
 
@@ -698,6 +742,10 @@ struct NowPlayingView: View {
                 trackId: player.currentTrack?.id,
                 size: size,
                 onTap: {
+                    if controlsHidden {
+                        noteControlsInteraction()
+                        return
+                    }
                     withAnimation(AppAnimation.standard) {
                         showLyricsOnMobile = true
                     }
@@ -709,6 +757,10 @@ struct NowPlayingView: View {
             artworkView(size: size)
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    if controlsHidden {
+                        noteControlsInteraction()
+                        return
+                    }
                     withAnimation(AppAnimation.standard) {
                         showLyricsOnMobile.toggle()
                     }
@@ -720,9 +772,17 @@ struct NowPlayingView: View {
     private func padSplitLyrics(style: PadSplitStyle) -> some View {
         switch style {
         case .immersive:
-            IOSImmersiveLyricsColumn()
+            IOSImmersiveLyricsColumn(
+                isInterfaceHidden: controlsHidden,
+                onInterfaceInteraction: { noteControlsInteraction() }
+            )
         case .minimal:
-            IOSMinimalLyricsColumn(fontSize: 26, inactiveFontSize: 24) {
+            IOSMinimalLyricsColumn(
+                fontSize: 26,
+                inactiveFontSize: 24,
+                isInterfaceHidden: controlsHidden,
+                onInterfaceInteraction: { noteControlsInteraction() }
+            ) {
                 showLyricsOnMobile = false
             }
         case .amll, .vinyl:
@@ -770,7 +830,7 @@ struct NowPlayingView: View {
     }
 
     private func classicCompactLayout(size: CGSize) -> some View {
-        let artworkDim = min(size.width - 64, size.height * 0.38, 300)
+        let artworkDim = min(size.width - 64, size.height * 0.34, 280)
         return VStack(spacing: 20) {
             compactTrackMetaView
                 .padding(.top, compactTitleTopPadding)
@@ -779,6 +839,10 @@ struct NowPlayingView: View {
             if showLyricsOnMobile {
                 // NetEase-style: a small cover on the lyric page returns to the cover page.
                 Button {
+                    if controlsHidden {
+                        noteControlsInteraction()
+                        return
+                    }
                     withAnimation(AppAnimation.standard) {
                         showLyricsOnMobile = false
                     }
@@ -815,11 +879,19 @@ struct NowPlayingView: View {
                     artworkView(size: artworkDim)
                         .contentShape(Rectangle())
                         .onTapGesture {
+                            if controlsHidden {
+                                noteControlsInteraction()
+                                return
+                            }
                             withAnimation(AppAnimation.standard) {
                                 showLyricsOnMobile = true
                             }
                         }
                     MiniLyricsView {
+                        if controlsHidden {
+                            noteControlsInteraction()
+                            return
+                        }
                         withAnimation(AppAnimation.standard) {
                             showLyricsOnMobile = true
                         }
@@ -828,14 +900,16 @@ struct NowPlayingView: View {
                 }
                 .transition(.opacity)
             }
-            VStack(spacing: 12) {
-                NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
-                    .padding(.horizontal, 24)
-                CompactVolumeControl()
-                    .padding(.horizontal, 24)
-                CompactTransportControls()
+            autoHideControls {
+                VStack(spacing: 18) {
+                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                        .padding(.horizontal, 28)
+                    CompactVolumeControl(onInteraction: { noteControlsInteraction() })
+                        .padding(.horizontal, 28)
+                    CompactTransportControls()
+                }
+                .padding(.bottom, 20)
             }
-            .padding(.bottom, 12)
         }
     }
 
@@ -856,14 +930,87 @@ struct NowPlayingView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.horizontal, 4)
 
-            NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
-                .padding(.horizontal, 20)
-            CompactVolumeControl()
-                .padding(.horizontal, 20)
-            CompactTransportControls()
-                .padding(.bottom, 12)
+            autoHideControls {
+                VStack(spacing: 18) {
+                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                        .padding(.horizontal, 20)
+                    CompactVolumeControl(onInteraction: { noteControlsInteraction() })
+                        .padding(.horizontal, 20)
+                    CompactTransportControls()
+                }
+                .padding(.bottom, 20)
+            }
         }
         .padding(.horizontal, 16)
+    }
+
+    // MARK: - 底部控件自动收起
+
+    /// 任意用户交互（点按、拖动、滚动歌词、切歌）都走这里：
+    /// 控件已收起时先恢复，并重置收起计时。
+    private func noteControlsInteraction() {
+        lastControlsInteraction = Date()
+        if controlsHidden {
+            withAnimation(controlsHideAnimation) { controlsHidden = false }
+        }
+    }
+
+    private var controlsHideAnimation: Animation {
+        #if os(iOS)
+        UIAccessibility.isReduceMotionEnabled
+            ? .easeInOut(duration: 0.05)
+            : .easeInOut(duration: 0.4)
+        #else
+        .easeInOut(duration: 0.4)
+        #endif
+    }
+
+    /// 收起被阻断的情形：暂停、弹窗/菜单打开、拖动进度中、
+    /// iPad 双栏嵌入、VoiceOver 开启。阻断期间控件保持可见，
+    /// 且计时持续重置，解除阻断后重新等满约 4 秒才收起。
+    private var controlsAutoHideBlocked: Bool {
+        if embedded || !player.isPlaying || activeSheet != nil
+            || showQueueOnMobile || moreMenuOpen || headerSheetOpen
+            || player.isScrubbing {
+            return true
+        }
+        #if os(iOS)
+        if UIAccessibility.isVoiceOverRunning { return true }
+        #endif
+        return false
+    }
+
+    private func startControlsAutoHideLoop() {
+        #if os(iOS)
+        controlsAutoHideTask?.cancel()
+        controlsAutoHideTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                if controlsAutoHideBlocked {
+                    lastControlsInteraction = Date()
+                    if controlsHidden {
+                        withAnimation(controlsHideAnimation) { controlsHidden = false }
+                    }
+                } else if !controlsHidden,
+                          Date().timeIntervalSince(lastControlsInteraction) >= 4 {
+                    withAnimation(controlsHideAnimation) { controlsHidden = true }
+                }
+            }
+        }
+        #endif
+    }
+
+    /// 底部控件簇的统一收起包装：收起时整簇渐隐并轻微下移
+    /// 离开布局，上方歌词/封面区随之平滑扩展；恢复时反向。
+    @ViewBuilder
+    private func autoHideControls<Content: View>(
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        if !controlsHidden {
+            content()
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
     }
 
     #if os(iOS)
@@ -945,7 +1092,12 @@ struct NowPlayingView: View {
         let isCurrent = shelfFocusTrack?.id == player.currentTrack?.id
         return Group {
             if isCurrent {
-                MeloXLyricsHost(player: player, presentation: .landscape)
+                MeloXLyricsHost(
+                    player: player,
+                    presentation: .landscape,
+                    isInterfaceHidden: controlsHidden,
+                    onInterfaceInteraction: { noteControlsInteraction() }
+                )
             } else if let track = shelfFocusTrack, let lines = shelfFocusLyrics[track.id] {
                 // Static preview of a non-playing track: plain rows, no seek.
                 ScrollView(.vertical, showsIndicators: false) {
@@ -1003,7 +1155,7 @@ struct NowPlayingView: View {
         let vocal = settings.vocalSeparationEnabled
         let landscape = showsSideLyrics || size.width > size.height
         let phonePortrait = !shelfIsPad && !landscape
-        let controlsHeight: CGFloat = vocal ? (landscape ? 108 : 146) : (landscape ? 86 : 98)
+        let controlsHeight: CGFloat = vocal ? (landscape ? 124 : 168) : (landscape ? 104 : 118)
         // 竖屏歌词整体再上移 15pt：加高容器顶部留白（内容顶部对齐），
         // 这样只看歌词上移，下方进度与控制在原位。
         let lyricsHeight: CGFloat = shelfIsPad ? 108 : (landscape ? 76 : 99)
@@ -1049,7 +1201,8 @@ struct NowPlayingView: View {
                     .padding(.bottom, shelfIsPad ? 17 : (landscape ? 5 : 10))
             }
 
-            VStack(spacing: landscape ? 6 : 10) {
+            autoHideControls {
+            VStack(spacing: landscape ? 10 : 14) {
                 NowPlayingScrubber(onShowQuality: nil)
                     .padding(.horizontal, 22)
 
@@ -1077,6 +1230,7 @@ struct NowPlayingView: View {
                 }
             }
             .frame(height: controlsHeight, alignment: .top)
+            }
         }
         .padding(.horizontal, 18)
         .padding(.top, 8)
@@ -1150,14 +1304,14 @@ struct NowPlayingView: View {
     }
 
     private var shelfTransportControls: some View {
-        HStack(spacing: 20) {
+        HStack(spacing: 28) {
             shelfTransportButton(player.isFMMode ? "trash" : "backward.fill",
-                                 size: 22,
+                                 size: 28,
                                  action: player.isFMMode ? player.fmTrash : player.previous)
             shelfTransportButton(player.isPlaying ? "pause.fill" : "play.fill",
-                                 size: 32,
+                                 size: 40,
                                  action: player.togglePlayPause)
-            shelfTransportButton("forward.fill", size: 22, action: player.next)
+            shelfTransportButton("forward.fill", size: 28, action: player.next)
         }
         .fixedSize()
     }
@@ -1202,14 +1356,14 @@ struct NowPlayingView: View {
             Image(systemName: icon)
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 52, height: 48)
+                .frame(width: 64, height: 58)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
     }
 
     private func shelfCompactLayout(size: CGSize) -> some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 14) {
             shelfTrackHeader
                 .padding(.top, compactTitleTopPadding)
                 .padding(.leading, topChromeLeadingInset)
@@ -1227,17 +1381,21 @@ struct NowPlayingView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.bottom, 10)
-            NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
-                .padding(.horizontal, 16)
-            CompactTransportControls()
-                .padding(.bottom, 12)
+            autoHideControls {
+                VStack(spacing: 18) {
+                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                        .padding(.horizontal, 16)
+                    CompactTransportControls()
+                }
+                .padding(.bottom, 20)
+            }
         }
         .padding(.horizontal, 12)
     }
     #endif
 
     private func vinylCompactLayout(size: CGSize) -> some View {
-        let artworkDim = min(size.width - 72, size.height * 0.43, 310)
+        let artworkDim = min(size.width - 72, size.height * 0.39, 290)
         return VStack(spacing: 16) {
             compactTrackMetaView
                 .padding(.top, compactTitleTopPadding)
@@ -1246,6 +1404,10 @@ struct NowPlayingView: View {
             if showLyricsOnMobile {
                 // The full lyric page of the record player: a small record on the left returns to the turntable.
                 Button {
+                    if controlsHidden {
+                        noteControlsInteraction()
+                        return
+                    }
                     withAnimation(AppAnimation.standard) {
                         showLyricsOnMobile = false
                     }
@@ -1273,6 +1435,10 @@ struct NowPlayingView: View {
                     trackId: player.currentTrack?.id,
                     size: artworkDim,
                     onTap: {
+                        if controlsHidden {
+                            noteControlsInteraction()
+                            return
+                        }
                         withAnimation(AppAnimation.standard) {
                             showLyricsOnMobile = true
                         }
@@ -1287,6 +1453,10 @@ struct NowPlayingView: View {
                 .simultaneousGesture(playerDismissGesture)
                 #endif
                 MiniLyricsView {
+                    if controlsHidden {
+                        noteControlsInteraction()
+                        return
+                    }
                     withAnimation(AppAnimation.standard) {
                         showLyricsOnMobile = true
                     }
@@ -1296,17 +1466,21 @@ struct NowPlayingView: View {
                 .simultaneousGesture(playerDismissGesture)
                 #endif
             }
-            NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
-                .padding(.horizontal, 20)
-            CompactTransportControls()
-                .padding(.bottom, 12)
+            autoHideControls {
+                VStack(spacing: 18) {
+                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                        .padding(.horizontal, 20)
+                    CompactTransportControls()
+                }
+                .padding(.bottom, 20)
+            }
         }
         .padding(.horizontal, 16)
     }
 
     #if os(iOS)
     private func immersiveCompactLayout(size: CGSize) -> some View {
-        let artworkDimension = min(size.width - 112, size.height * 0.3, 250)
+        let artworkDimension = min(size.width - 112, size.height * 0.27, 230)
         let showsExpandedArtwork = !showLyricsOnMobile && !showQueueOnMobile
 
         return VStack(spacing: 0) {
@@ -1316,7 +1490,11 @@ struct NowPlayingView: View {
 
             // 头部带（小封面 + 标题）是下滑收回的挂载点；
             // 下面的歌词区不挂手势，上下滑只滚歌词。
-            CompactTrackHeader(showsExpandedArtwork: showsExpandedArtwork)
+            CompactTrackHeader(
+                showsExpandedArtwork: showsExpandedArtwork,
+                menuOpen: $moreMenuOpen,
+                sheetOpen: $headerSheetOpen
+            )
                 .contentShape(Rectangle())
                 .simultaneousGesture(playerDismissGesture)
                 .padding(.bottom, 14)
@@ -1331,7 +1509,10 @@ struct NowPlayingView: View {
                     CompactQueueContent()
                         .transition(.opacity)
                 } else {
-                    IOSImmersiveLyricsColumn()
+                    IOSImmersiveLyricsColumn(
+                        isInterfaceHidden: controlsHidden,
+                        onInterfaceInteraction: { noteControlsInteraction() }
+                    )
                         .opacity(showLyricsOnMobile ? 1 : 0)
                         .allowsHitTesting(showLyricsOnMobile)
                         .accessibilityHidden(!showLyricsOnMobile)
@@ -1339,7 +1520,9 @@ struct NowPlayingView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            immersiveControls
+            autoHideControls {
+                immersiveControls
+            }
         }
         .frame(width: max(size.width - 64, 0))
         .padding(.horizontal, 32)
@@ -1365,10 +1548,10 @@ struct NowPlayingView: View {
     }
 
     private var immersiveControls: some View {
-        VStack(spacing: 17) {
+        VStack(spacing: 22) {
             NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
             CompactTransportControls()
-            CompactVolumeControl()
+            CompactVolumeControl(onInteraction: { noteControlsInteraction() })
             CompactSecondaryControls(
                 showsLyrics: showLyricsOnMobile,
                 showsQueue: showQueueOnMobile,
@@ -1377,8 +1560,8 @@ struct NowPlayingView: View {
                 onComments: { activeSheet = .comments }
             )
         }
-        .padding(.top, 14)
-        .padding(.bottom, 24)
+        .padding(.top, 18)
+        .padding(.bottom, 28)
         .accessibilityIdentifier("immersiveControls")
     }
 
@@ -1391,7 +1574,13 @@ struct NowPlayingView: View {
                     key: ImmersiveArtworkFramePreferenceKey.self,
                     value: .bounds
                 ) { [.expanded: $0] }
-            MiniLyricsView(onOpen: showImmersiveLyrics)
+            MiniLyricsView(onOpen: {
+                if controlsHidden {
+                    noteControlsInteraction()
+                } else {
+                    showImmersiveLyrics()
+                }
+            })
                 .frame(maxWidth: .infinity, maxHeight: 104)
             Spacer(minLength: 0)
         }
@@ -1463,6 +1652,7 @@ struct NowPlayingView: View {
         showQueueOnMobile = false
     }
 
+
     private func updateShelfOrientation() {
         ShelfOrientation.unlock()
     }
@@ -1471,7 +1661,7 @@ struct NowPlayingView: View {
         let contentWidth = max(size.width - 64, 0)
         // 封面收到内容宽的约 72% 并在标题与控件之间居中，上下留白
         // 重新平衡（旧值铺满内容宽，视觉上过重）。
-        let artworkDimension = min(contentWidth * 0.72, size.height * 0.38, 272)
+        let artworkDimension = min(contentWidth * 0.68, size.height * 0.34, 250)
 
         return VStack(spacing: 0) {
             // Keep the title in the same top-left position as the other
@@ -1508,7 +1698,9 @@ struct NowPlayingView: View {
 
                 IOSMinimalLyricsColumn(
                     fontSize: 26,
-                    inactiveFontSize: shelfIsPad ? 24 : 16
+                    inactiveFontSize: shelfIsPad ? 24 : 16,
+                    isInterfaceHidden: controlsHidden,
+                    onInterfaceInteraction: { noteControlsInteraction() }
                 ) {
                     minimalShowsLyrics = false
                 }
@@ -1519,11 +1711,13 @@ struct NowPlayingView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .padding(.bottom, 12)
 
-            minimalControls
+            autoHideControls {
+                minimalControls
+            }
         }
         .frame(width: contentWidth)
         .padding(.horizontal, 32)
-        .padding(.bottom, 12)
+        .padding(.bottom, 20)
         .animation(.easeInOut(duration: 0.22), value: minimalShowsLyrics)
     }
 
@@ -1539,11 +1733,11 @@ struct NowPlayingView: View {
     }
 
     private var minimalControls: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 18) {
             NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
                 .padding(.horizontal, 2)
-                .padding(.top, 8)
-            CompactVolumeControl()
+                .padding(.top, 12)
+            CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                 .padding(.horizontal, 2)
             MinimalTransportControls(
                 backdrop: colors,
@@ -1555,6 +1749,11 @@ struct NowPlayingView: View {
     }
 
     private func toggleMinimalLyrics() {
+        // 控件收起状态下点按只恢复控件，不切换封面/歌词。
+        if controlsHidden {
+            noteControlsInteraction()
+            return
+        }
         guard minimalShowsLyrics || !player.lyricsStore.lyrics.isEmpty else { return }
         withAnimation(.easeInOut(duration: 0.22)) {
             minimalShowsLyrics.toggle()
@@ -1692,11 +1891,19 @@ struct NowPlayingView: View {
     /// provider login; provider account likes remain a separate feature.
     private var nowPlayingMoreMenu: some View {
         Menu {
-            if let track = player.currentTrack {
-                nowPlayingLibraryActions(track)
-                nowPlayingPlaybackActions
-                nowPlayingLyricsActions
-                nowPlayingUtilityActions(track)
+            Group {
+                if let track = player.currentTrack {
+                    nowPlayingLibraryActions(track)
+                    nowPlayingPlaybackActions
+                    nowPlayingLyricsActions
+                    nowPlayingUtilityActions(track)
+                }
+            }
+            // 菜单展开期间不自动收起控件；关闭后重新计时。
+            .onAppear { moreMenuOpen = true }
+            .onDisappear {
+                moreMenuOpen = false
+                lastControlsInteraction = Date()
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -1840,10 +2047,12 @@ struct NowPlayingView: View {
             artworkView(size: artworkSize)
             trackMetaView
 
-            VStack(spacing: 14) {
-                NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
-                    .frame(maxWidth: 380)
-                controls
+            autoHideControls {
+                VStack(spacing: 18) {
+                    NowPlayingScrubber(onShowQuality: { activeSheet = .quality })
+                        .frame(maxWidth: 440)
+                    controls
+                }
             }
 
         }
@@ -1856,12 +2065,12 @@ struct NowPlayingView: View {
         // lyrics and collection actions live in the top-right overflow menu.
         HStack(spacing: 0) {
             if player.isFMMode {
-                circleButton(icon: "trash", size: 14) {
+                circleButton(icon: "trash", size: 18) {
                     player.fmTrash()
                 }
                 .frame(maxWidth: .infinity)
             } else {
-                circleButton(icon: "backward.fill", size: 16) {
+                circleButton(icon: "backward.fill", size: 20) {
                     player.previous()
                 }
                 .frame(maxWidth: .infinity)
@@ -1870,7 +2079,7 @@ struct NowPlayingView: View {
             playPauseButton
                 .frame(maxWidth: .infinity)
 
-            circleButton(icon: "forward.fill", size: 16) {
+            circleButton(icon: "forward.fill", size: 20) {
                 player.next()
             }
             .frame(maxWidth: .infinity)
@@ -1887,10 +2096,10 @@ struct NowPlayingView: View {
             ZStack {
                 Circle()
                     .fill(.white)
-                    .frame(width: 58, height: 58)
+                    .frame(width: 68, height: 68)
                     .shadow(color: .black.opacity(0.3), radius: 12, y: 4)
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 21, weight: .bold))
+                    .font(.system(size: 25, weight: .bold))
                     .foregroundStyle(.black.opacity(0.85))
                     .contentTransition(.opacity)
             }
@@ -1915,8 +2124,17 @@ struct NowPlayingView: View {
     private var lyricsColumn: some View {
         // MeloX's lyric page owns scrolling, focus cascade, browsing and
         // tap-to-seek; Echo only hosts it.
-        MeloXLyricsHost(player: player, presentation: .portrait)
+        MeloXLyricsHost(
+            player: player,
+            presentation: .portrait,
+            isInterfaceHidden: controlsHidden,
+            onInterfaceInteraction: { noteControlsInteraction() }
+        )
             .onLongPressGesture(minimumDuration: 0.45) {
+                if controlsHidden {
+                    noteControlsInteraction()
+                    return
+                }
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                     AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
                 }
@@ -2177,9 +2395,21 @@ private struct QualityPickerSheet: View {
 private struct IOSImmersiveLyricsColumn: View {
     @EnvironmentObject private var player: PlayerService
 
+    var isInterfaceHidden = false
+    var onInterfaceInteraction: (() -> Void)? = nil
+
     var body: some View {
-        MeloXLyricsHost(player: player, presentation: .portrait)
+        MeloXLyricsHost(
+            player: player,
+            presentation: .portrait,
+            isInterfaceHidden: isInterfaceHidden,
+            onInterfaceInteraction: onInterfaceInteraction
+        )
             .onLongPressGesture(minimumDuration: 0.45) {
+                if isInterfaceHidden {
+                    onInterfaceInteraction?()
+                    return
+                }
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                     AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
                 }
@@ -2270,6 +2500,9 @@ private struct CompactTrackHeader: View {
     @State private var activeSheet: ActiveSheet?
 
     let showsExpandedArtwork: Bool
+    /// 与播放页共享：菜单/弹窗打开期间暂停底部控件自动收起。
+    var menuOpen: Binding<Bool>? = nil
+    var sheetOpen: Binding<Bool>? = nil
 
     var body: some View {
         HStack(spacing: ImmersiveArtworkTransition.compactHeaderSpacing) {
@@ -2303,6 +2536,7 @@ private struct CompactTrackHeader: View {
 
             if let track = player.currentTrack {
                 Menu {
+                    Group {
                     let liked = favorites.contains(track)
                     Button {
                         let isLiked = favorites.toggle(track)
@@ -2397,6 +2631,9 @@ private struct CompactTrackHeader: View {
                     } label: {
                         Label("复制链接", systemImage: "link")
                     }
+                    }
+                    .onAppear { menuOpen?.wrappedValue = true }
+                    .onDisappear { menuOpen?.wrappedValue = false }
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 21, weight: .medium))
@@ -2418,6 +2655,9 @@ private struct CompactTrackHeader: View {
             ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
         }
         .accessibilityHint(String(localized: "长按歌曲信息切换歌词样式"))
+        .onChange(of: activeSheet) { _, sheet in
+            sheetOpen?.wrappedValue = sheet != nil
+        }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .addToPlaylist:
@@ -2478,23 +2718,23 @@ private struct CompactTransportControls: View {
         HStack(spacing: 0) {
             Button(action: player.isFMMode ? player.fmTrash : player.previous) {
                 Image(systemName: player.isFMMode ? "trash" : "backward.fill")
-                    .font(.system(size: 25, weight: .semibold))
-                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .font(.system(size: 32, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 72)
             }
             .accessibilityLabel(player.isFMMode ? "不喜欢" : "上一首")
 
             Button(action: player.togglePlayPause) {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 36, weight: .bold))
+                    .font(.system(size: 46, weight: .bold))
                     .contentTransition(.opacity)
-                    .frame(maxWidth: .infinity, minHeight: 64)
+                    .frame(maxWidth: .infinity, minHeight: 80)
             }
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
             Button(action: player.next) {
                 Image(systemName: "forward.fill")
-                    .font(.system(size: 25, weight: .semibold))
-                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .font(.system(size: 32, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 72)
             }
             .accessibilityLabel("下一首")
         }
@@ -2504,18 +2744,21 @@ private struct CompactTransportControls: View {
 }
 
 private struct CompactVolumeControl: View {
+    /// 音量拖动也算用户交互：回调播放页重置控件收起计时。
+    var onInteraction: (() -> Void)? = nil
+
 #if os(iOS)
     @EnvironmentObject private var settings: SettingsManager
     @ObservedObject private var playerLayout = PlayerLayoutStore.shared
 
     var body: some View {
-        HStack(spacing: 11) {
+        HStack(spacing: 14) {
             Image(systemName: "speaker.fill")
-                .font(.caption2)
-            MPSystemVolumeSlider()
-                .frame(height: 32)
+                .font(.system(size: 13))
+            MPSystemVolumeSlider(onInteraction: onInteraction)
+                .frame(height: 40)
             Image(systemName: "speaker.wave.3.fill")
-                .font(.caption)
+                .font(.system(size: 16))
         }
         .foregroundStyle(.white.opacity(0.7))
         .accessibilityElement(children: .contain)
@@ -2527,9 +2770,9 @@ private struct CompactVolumeControl: View {
     @State private var isDragging = false
 
     var body: some View {
-        HStack(spacing: 11) {
+        HStack(spacing: 14) {
             Image(systemName: "speaker.fill")
-                .font(.caption2)
+                .font(.system(size: 13))
             // One GeometryReader with the gesture on the ZStack. A nested
             // GeometryReader (the old TranslucentSliderTrack) silently dropped
             // the drag, so the volume slider did nothing (#37).
@@ -2541,13 +2784,14 @@ private struct CompactVolumeControl: View {
                     Capsule().fill(.white.opacity(0.78))
                         .frame(width: width * fraction)
                 }
-                .frame(height: isDragging ? 10 : 6)
+                .frame(height: isDragging ? 13 : 8)
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             isDragging = true
+                            onInteraction?()
                             updateVolume(at: value.location.x, width: width)
                         }
                         .onEnded { value in
@@ -2557,13 +2801,13 @@ private struct CompactVolumeControl: View {
                 )
                 .animation(.spring(response: 0.24, dampingFraction: 0.82), value: isDragging)
             }
-            .frame(height: 24)
+            .frame(height: 32)
             .accessibilityElement()
             .accessibilityLabel("音量")
             .accessibilityValue("\(Int((player.volume * 100).rounded()))%")
             .accessibilityAdjustableAction(adjustVolume)
             Image(systemName: "speaker.wave.3.fill")
-                .font(.caption)
+                .font(.system(size: 16))
         }
         .foregroundStyle(.white.opacity(0.7))
     }
@@ -2603,6 +2847,19 @@ private final class CenteredVolumeView: MPVolumeView {
 }
 
 private struct MPSystemVolumeSlider: UIViewRepresentable {
+    var onInteraction: (() -> Void)? = nil
+
+    final class Coordinator: NSObject {
+        var onInteraction: (() -> Void)?
+        @objc func sliderTouched() { onInteraction?() }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        let coordinator = Coordinator()
+        coordinator.onInteraction = onInteraction
+        return coordinator
+    }
+
     func makeUIView(context: Context) -> MPVolumeView {
         let view = CenteredVolumeView(frame: .zero)
         view.showsRouteButton = false
@@ -2612,11 +2869,18 @@ private struct MPSystemVolumeSlider: UIViewRepresentable {
             slider.minimumTrackTintColor = .white
             slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.28)
             slider.accessibilityLabel = "系统音量"
+            slider.addTarget(
+                context.coordinator,
+                action: #selector(Coordinator.sliderTouched),
+                for: [.touchDown, .valueChanged]
+            )
         }
         return view
     }
 
-    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {
+        context.coordinator.onInteraction = onInteraction
+    }
 }
 #endif
 
@@ -2639,7 +2903,7 @@ private struct CompactSecondaryControls: View {
                 secondaryButton(icon: "text.bubble", label: "评论") { onComments() }
             }
 
-            RoutePickerButton(diameter: 44, glyphSize: 17)
+            RoutePickerButton(diameter: 52, glyphSize: 21)
                 .frame(maxWidth: .infinity)
 
             secondaryButton(
@@ -2658,9 +2922,9 @@ private struct CompactSecondaryControls: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 17, weight: .medium))
+                .font(.system(size: 21, weight: .medium))
                 .foregroundStyle(isActive ? Theme.accent : .white.opacity(0.72))
-                .frame(width: 44, height: 44)
+                .frame(width: 52, height: 52)
                 .background(.white.opacity(0.08), in: Circle())
                 .frame(maxWidth: .infinity)
         }
@@ -2953,18 +3217,36 @@ private struct IOSMinimalLyricsColumn: View {
     // width and settings, so these no longer drive the rendering.
     var fontSize: CGFloat = 26
     var inactiveFontSize: CGFloat = 26
+    var isInterfaceHidden = false
+    var onInterfaceInteraction: (() -> Void)? = nil
     let onClose: () -> Void
 
     var body: some View {
-        MeloXLyricsHost(player: player, presentation: .portrait)
+        MeloXLyricsHost(
+            player: player,
+            presentation: .portrait,
+            isInterfaceHidden: isInterfaceHidden,
+            onInterfaceInteraction: onInterfaceInteraction
+        )
             .background {
                 // Tap on empty space still closes the minimal lyrics page;
                 // row taps seek and scroll gestures browse, as before.
+                // 控件收起状态下点按只恢复控件，不关闭歌词页。
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture(perform: onClose)
+                    .onTapGesture {
+                        if isInterfaceHidden {
+                            onInterfaceInteraction?()
+                        } else {
+                            onClose()
+                        }
+                    }
             }
             .onLongPressGesture(minimumDuration: 0.45) {
+                if isInterfaceHidden {
+                    onInterfaceInteraction?()
+                    return
+                }
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                     AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
                 }
@@ -3175,8 +3457,8 @@ private struct MinimalTransportControls: View {
                 showQueue = true
             } label: {
                 Image(systemName: "list.bullet")
-                    .font(.system(size: 20, weight: .semibold))
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .font(.system(size: 24, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
             }
             .accessibilityLabel("播放列表")
             .accessibilityIdentifier("immersivePlaylistButton")
@@ -3184,23 +3466,23 @@ private struct MinimalTransportControls: View {
 
             Button(action: player.isFMMode ? player.fmTrash : player.previous) {
                 Image(systemName: player.isFMMode ? "trash" : "backward.fill")
-                    .font(.system(size: 25, weight: .semibold))
-                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .font(.system(size: 32, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 72)
             }
             .accessibilityLabel(player.isFMMode ? "不喜欢" : "上一首")
 
             Button(action: player.togglePlayPause) {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 38, weight: .bold))
+                    .font(.system(size: 48, weight: .bold))
                     .contentTransition(.opacity)
-                    .frame(maxWidth: .infinity, minHeight: 64)
+                    .frame(maxWidth: .infinity, minHeight: 80)
             }
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
             Button(action: player.next) {
                 Image(systemName: "forward.fill")
-                    .font(.system(size: 25, weight: .semibold))
-                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .font(.system(size: 32, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 72)
             }
             .accessibilityLabel("下一首")
         }
@@ -3385,16 +3667,16 @@ struct NowPlayingScrubber: View {
     }
 
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 8) {
             GeometryReader { geo in
                 let width = geo.size.width
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(.white.opacity(0.25))
-                        .frame(height: 4)
+                        .frame(height: 7)
                     Capsule()
                         .fill(.white)
-                        .frame(width: max(4, width * fraction), height: 4)
+                        .frame(width: max(7, width * fraction), height: 7)
                     Circle()
                         .fill(.white)
                         .frame(width: thumbDiameter, height: thumbDiameter)
@@ -3419,7 +3701,7 @@ struct NowPlayingScrubber: View {
                         }
                 )
             }
-            .frame(height: 14)
+            .frame(height: 28)
             .onHover { hovering in
                 withAnimation(AppAnimation.quick) { isHovering = hovering }
             }
@@ -3441,7 +3723,7 @@ struct NowPlayingScrubber: View {
                 if let onShowQuality {
                     Button(action: onShowQuality) {
                         Label(qualityDisplayName, systemImage: "waveform")
-                            .font(.footnote.weight(.semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.78))
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
@@ -3452,7 +3734,7 @@ struct NowPlayingScrubber: View {
                 Spacer()
                 Text(Formatters.duration(player.duration))
             }
-            .font(.system(size: 10.5).monospacedDigit())
+            .font(.system(size: 12.5).monospacedDigit())
             .foregroundStyle(.white.opacity(0.55))
         }
         #if os(iOS)
@@ -3461,7 +3743,7 @@ struct NowPlayingScrubber: View {
     }
 
     private var thumbDiameter: CGFloat {
-        isDragging ? 13 : (isHovering ? 11 : 9)
+        isDragging ? 19 : (isHovering ? 16 : 13)
     }
 
     private var qualityDisplayName: String {

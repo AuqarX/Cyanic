@@ -188,6 +188,11 @@ struct MelismaLyricsSurface {
             state.hasSeekHandler = wantsSeek
             view.onSeek = wantsSeek ? { [weak view, weak state] target in
                 guard let state, let player = state.player else { return }
+                // 控件收起状态下点按只恢复控件，不 seek。
+                if state.isInterfaceHidden {
+                    state.onInterfaceVisibilityChange?(true)
+                    return
+                }
                 // Capture playing intent before `player.seek(to:)` transitions the
                 // engine into `.loading` (which transiently flips `isPlaying` false).
                 let wasPlaying = player.isPlaying || player.isLoading

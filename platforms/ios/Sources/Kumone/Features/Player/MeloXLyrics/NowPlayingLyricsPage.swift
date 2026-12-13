@@ -151,7 +151,8 @@ struct NowPlayingLyricsPage: View {
                 highlightedLyricID: highlightedLyricID,
                 onToggleInterface: onInterfaceInteraction,
                 bottomOverlayHeight: bottomOverlayHeight,
-                onInitialFocusPrepared: onInitialFocusPrepared
+                onInitialFocusPrepared: onInitialFocusPrepared,
+                isInterfaceHidden: isInterfaceHidden
             )
         }
     }

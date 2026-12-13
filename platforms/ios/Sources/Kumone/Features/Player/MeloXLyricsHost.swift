@@ -10,6 +10,12 @@ struct MeloXLyricsHost: View {
     var presentation: NowPlayingLyricsPresentation = .portrait
     var bottomOverlayHeight: CGFloat = 0
     var focusAnchorOffset: CGFloat? = nil
+    /// 播放页底部控件自动收起状态：为真时歌词区扩展占满，
+    /// 且歌词行点按只恢复控件、不 seek（由歌词层拦截）。
+    var isInterfaceHidden = false
+    /// 歌词层一切用户交互（滚动、点按）的回调：播放页据此
+    /// 恢复控件并重置收起计时。
+    var onInterfaceInteraction: (() -> Void)? = nil
 
     @State private var highlightedLyricID: LyricLine.ID?
 
@@ -23,10 +29,16 @@ struct MeloXLyricsHost: View {
                     highlightedLyricID: highlightedLyricID,
                     isActive: true,
                     presentation: presentation,
-                    isInterfaceHidden: false,
+                    isInterfaceHidden: isInterfaceHidden,
                     bottomOverlayHeight: bottomOverlayHeight,
                     showsSongHeader: false,
-                    focusAnchorOffset: focusAnchorOffset)
+                    focusAnchorOffset: focusAnchorOffset,
+                    onInterfaceInteraction: onInterfaceInteraction,
+                    // Melisma 滚动显隐信号：只认「显示」作交互恢复，
+                    // 「隐藏」忽略（收起由播放页计时统一驱动）。
+                    onInterfaceVisibilityChange: { shows in
+                        if shows { onInterfaceInteraction?() }
+                    })
             } else {
                 Color.clear
             }
