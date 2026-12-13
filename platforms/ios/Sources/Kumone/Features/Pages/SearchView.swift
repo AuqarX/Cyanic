@@ -370,21 +370,6 @@ final class SearchDockStore: ObservableObject {
     private init() {}
 }
 
-/// 搜索框形态。tabBar：搜索 tab 根，底部自绘液态玻璃搜索
-/// 条（系统 searchable 已移除：其形变与激活聚焦是同一呈
-/// 现过程，「形变但不弹键盘」无法组合），文本与焦点走外
-/// 部 binding（主窗口持有），入场形变与键盘时机由本页掌
-/// 控。
-/// drawer：导航栈内的系统搜索框（iPad 全屏盖层 / 分屏内嵌）。
-/// inline：被 push 进已有栈，顶部自绘搜索条——同一栈内只能
-/// 有一个系统 searchable，两个 UISearchController 争抢导航栏
-/// 内联搜索框会触发 “already borrowed” 崩溃。
-enum SearchFieldMode {
-    case tabBar
-    case drawer
-    case inline
-}
-
 struct SearchView: View {
     @StateObject private var model: SearchViewModel
     @StateObject private var history = SearchHistoryStore.shared
@@ -393,18 +378,10 @@ struct SearchView: View {
     @State private var searchText: String = ""
     /// 内嵌在底栏里时（不是全屏盖层），左上角返回改走这条回调。
     private let onClose: (() -> Void)?
-    private let fieldMode: SearchFieldMode
-    /// tabBar 形态的外部文本/焦点（自绘底部搜索条的
-    /// binding，主窗口持有）；其余形态为 nil，走本页自己的状态。
-    private let externalText: Binding<String>?
-    private let externalFocused: FocusState<Bool>.Binding?
-    /// tabBar 形态的进入代次（主窗口每次切入搜索 tab 递
-    /// 增）：变化即播自绘条入场形变。其余形态恒 0。
-    private let entryGeneration: Int
-    /// tabBar 形态下是否停在搜索根页（主窗口按搜索栈深传
-    /// 入）：push 进详情时为 false，搜索条隐藏并收键盘；
-    /// pop 回根恢复（不自动聚焦）。其余形态恒 true。
-    private let isAtRoot: Bool
+    /// 被 push 进已有导航栈时为 false：同一栈内只能有一个系统
+    /// searchable，两个 UISearchController 争抢导航栏内联搜索框会
+    /// 触发 “already borrowed” 崩溃；false 时改用顶部自绘搜索条。
+    private let usesSystemSearchField: Bool
 #if os(iOS)
     /// 底栏搜索框里的输入；底栏和搜索页共用这一份，谁改都能同步。
     @ObservedObject private var searchDock = SearchDockStore.shared
@@ -412,92 +389,52 @@ struct SearchView: View {
     @EnvironmentObject private var settings: SettingsManager
     @FocusState private var searchFieldFocused: Bool
     @State private var biliSelected = false
-    @State private var didAutoFocusDrawer = false
-    /// 自绘底部搜索条形变状态：false 为右下玻璃小球，true
-    /// 为全宽搜索胶囊；两态同高 56pt，底部 inset 恒定。
-    @State private var barExpanded = false
-    @Namespace private var barGlassNamespace
-    /// 形变代次守卫：入场/退出动画的延迟收尾以它为准，
-    /// 快速进出时旧收尾不误伤新一轮。
-    @State private var morphGeneration = 0
     @EnvironmentObject private var player: PlayerService
 #endif
-    init(query: String, onClose: (() -> Void)? = nil, fieldMode: SearchFieldMode = .drawer,
-         externalText: Binding<String>? = nil,
-         externalFocused: FocusState<Bool>.Binding? = nil,
-         entryGeneration: Int = 0,
-         isAtRoot: Bool = true) {
+    init(query: String, onClose: (() -> Void)? = nil, usesSystemSearchField: Bool = true) {
         _model = StateObject(wrappedValue: SearchViewModel(query: query))
-        _searchText = State(initialValue: externalText?.wrappedValue ?? query)
+        _searchText = State(initialValue: query)
         self.onClose = onClose
-        self.fieldMode = fieldMode
-        self.externalText = externalText
-        self.externalFocused = externalFocused
-        self.entryGeneration = entryGeneration
-        self.isAtRoot = isAtRoot
-    }
-
-    private var queryIsEmpty: Bool {
-        searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        self.usesSystemSearchField = usesSystemSearchField
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                // 空/非空整树切换带交叉淡化：原来无动画直接
-                // 换树，内容高度突变是页面乱跳的来源之一。
-                if !queryIsEmpty {
+                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     platformPicker
-                        .transition(.opacity)
                     #if os(iOS)
                     if biliSelected, settings.bilibiliMode != .disabled {
                         BilibiliSearchResults(keyword: searchText)
-                            .transition(.opacity)
                     } else {
                         musicSearchContent
-                            .transition(.opacity)
                     }
                     #else
                     musicSearchContent
-                        .transition(.opacity)
                     #endif
                 } else {
                     emptySearchPrompt
-                        .transition(.opacity)
                 }
                 PlayerClearanceSpacer()
             }
             .padding(.top, 8)
-            .animation(.easeInOut(duration: 0.25), value: queryIsEmpty)
         }
         #if os(iOS)
-        // 下滑内容时键盘跟手收起、搜索条保持展开，内容位移
-        // 与键盘同一条曲线，过渡不跳变。
-        .scrollDismissesKeyboard(.interactively)
-        // 搜索框的归属按形态分：tabBar 形态用底部自绘玻璃
-        // 搜索条（下方 safeAreaInset，本页不挂 searchable）；
-        // drawer 形态挂本页的系统搜索框；inline 形态用顶部
-        // 自绘搜索条。onClose 只决定左上角返回走哪条路，与
-        // 搜索框形态无关。
+        // 系统搜索框只在栈根形态用（搜索 tab 根 / 全屏盖层根）：
+        // 搜索 tab 里它形变进底栏。被 push 进已有栈时
+        // （usesSystemSearchField == false）不用系统搜索框，改用顶部
+        // 自绘搜索条，避免与栈内其他 searchable 冲突崩溃。
+        // onClose 只决定左上角返回走哪条路，与搜索框形态无关。
         .modifier(SearchDockFieldModifier(
-            isEnabled: fieldMode == .drawer,
+            isEnabled: usesSystemSearchField,
             text: $searchText,
             focused: $searchFieldFocused
         ))
         .safeAreaInset(edge: .top) {
-            if fieldMode == .inline {
+            if !usesSystemSearchField {
                 searchBar
                     .padding(.bottom, 8)
                     .background(.ultraThinMaterial)
-            }
-        }
-        // tabBar 形态的底部自绘搜索条：safeAreaInset 让键盘
-        // 升起时搜索条随安全区上移贴在键盘上方，滚动内容
-        // 同步让位；push 进详情（isAtRoot 为 false）时整条
-        // 隐藏，pop 回根恢复。
-        .safeAreaInset(edge: .bottom) {
-            if fieldMode == .tabBar, isAtRoot {
-                bottomSearchBar
             }
         }
         .onSubmit(of: .search) {
@@ -510,49 +447,15 @@ struct SearchView: View {
         }
         #endif
         #if os(iOS)
-        // 查询文本只有一个真相源：drawer 形态走 SearchDockStore
-        // （iPad 盖层与主窗口共享），tabBar 形态走主窗口的外部
-        // binding（自绘条输入经本页 searchText 镜像写入，主窗
-        // 口程序化清空经外部 binding 回写本页）。
         .onChange(of: searchDock.query) { newValue in
-            guard fieldMode == .drawer, newValue != searchText else { return }
+            guard newValue != searchText else { return }
             searchText = newValue
-        }
-        .onChange(of: externalText?.wrappedValue) { newValue in
-            guard let newValue, newValue != searchText else { return }
-            searchText = newValue
-        }
-        // 切入搜索 tab（代次递增）播自绘条入场形变；首次
-        // 进入时代次已是初始值、onChange 不触发，由下方
-        // onAppear 兜底。push 进详情时收键盘（搜索条随
-        // isAtRoot 隐藏），pop 回根不自动聚焦。
-        .onChange(of: entryGeneration) { _ in
-            morphBarIn()
-        }
-        .onChange(of: isAtRoot) { atRoot in
-            if !atRoot { resignSearchInput() }
-        }
-        .onAppear {
-            // drawer 形态（盖层/内嵌）打开即聚焦弹键盘；只在
-            // 首次出现时做，从详情 pop 回来不重复弹。
-            if fieldMode == .drawer, !didAutoFocusDrawer {
-                didAutoFocusDrawer = true
-                searchFieldFocused = true
-            }
-            // tabBar 形态首次出现播入场形变；从详情 pop 回
-            // 根时 barExpanded 仍为 true，不重复形变。
-            if fieldMode == .tabBar, isAtRoot, !barExpanded {
-                morphBarIn()
-            }
         }
         #endif
         .onChange(of: searchText) { newValue in
             model.setQuery(newValue)
             #if os(iOS)
-            if fieldMode == .drawer, searchDock.query != newValue { searchDock.query = newValue }
-            if let externalText, externalText.wrappedValue != newValue {
-                externalText.wrappedValue = newValue
-            }
+            if searchDock.query != newValue { searchDock.query = newValue }
             #endif
         }
         .navigationTitle("")
@@ -560,7 +463,13 @@ struct SearchView: View {
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button {
-                    handleBackTap()
+                    if let onClose {
+                        onClose()
+                    } else if let dismissSearchAction {
+                        dismissSearchAction()
+                    } else {
+                        dismiss()
+                    }
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 16, weight: .semibold))
@@ -615,175 +524,6 @@ struct SearchView: View {
         .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .padding(.horizontal, Theme.Layout.contentInset)
         .padding(.top, 4)
-    }
-
-    private var barSpring: Animation {
-        .spring(response: 0.38, dampingFraction: 0.85)
-    }
-
-    /// 搜索条当前是否聚焦（外部焦点优先，主窗口持有）。
-    private var barFocused: Bool {
-        (externalFocused?.wrappedValue ?? false) || searchFieldFocused
-    }
-
-    /// 入场形变：先落回小球态（无动画），下一轮布局再以
-    /// 弹簧事务胀开成全宽胶囊；代次守卫防旧收尾误触发。
-    /// 不聚焦——键盘只在用户点 TextField 时弹起。
-    private func morphBarIn() {
-        guard fieldMode == .tabBar else { return }
-        morphGeneration += 1
-        let generation = morphGeneration
-        barExpanded = false
-        DispatchQueue.main.async {
-            guard generation == morphGeneration else { return }
-            withAnimation(barSpring) { barExpanded = true }
-        }
-    }
-
-    /// 退出：收键盘、搜索条缩回小球，动画约 0.3s 后再回调
-    /// onClose 切 tab；期间重新进入（代次变化）则放弃切回。
-    private func shrinkBarThenClose() {
-        resignSearchInput()
-        morphGeneration += 1
-        let generation = morphGeneration
-        withAnimation(barSpring) { barExpanded = false }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            guard generation == morphGeneration else { return }
-            onClose?()
-        }
-    }
-
-    /// tabBar 形态底部自绘搜索条：GlassEffectContainer 内
-    /// 小球/胶囊两态同 glassEffectID + matchedGeometry 形
-    /// 变（spacing 40 与 Apple morph 示例一致）；两态同高
-    /// 56pt、容器右对齐，形变只变宽度/圆角，底部 inset
-    /// 恒定不跳。键盘经 safeAreaInset 随安全区上移。
-    @ViewBuilder
-    private var bottomSearchBar: some View {
-        if #available(iOS 26.0, macOS 26.0, *) {
-            GlassEffectContainer(spacing: 40) {
-                if barExpanded {
-                    expandedSearchBar
-                } else {
-                    searchBall
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
-        } else {
-            legacyBottomSearchBar
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 12)
-        }
-    }
-
-    @available(iOS 26.0, macOS 26.0, *)
-    private var searchBall: some View {
-        // 小球是入场形变的起始态、转瞬即逝；仍做成按钮兜
-        // 底：形变若未触发，点它也能胀开（不聚焦）。
-        Button {
-            morphGeneration += 1
-            withAnimation(barSpring) { barExpanded = true }
-        } label: {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(.primary)
-                .frame(width: 56, height: 56)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: Circle())
-        .glassEffectID("searchBarMorph", in: barGlassNamespace)
-        .glassEffectTransition(.matchedGeometry)
-        .accessibilityLabel("展开搜索")
-    }
-
-    @available(iOS 26.0, macOS 26.0, *)
-    private var expandedSearchBar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.secondary)
-            TextField("搜索歌曲、歌手、专辑或歌单", text: $searchText)
-                .focused(externalFocused ?? $searchFieldFocused)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .onSubmit { submitSearchAfterInputMethodCommits() }
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("清空搜索")
-            }
-            if barFocused {
-                // 取消只辞退焦点：键盘落下、留在搜索页，文本
-                // 与结果保留（与系统取消的切回行为不同）。
-                Button("取消") {
-                    resignSearchInput()
-                }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(Theme.accent)
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 16)
-        .frame(maxWidth: .infinity)
-        .frame(height: 56)
-        .glassEffect(.regular.interactive(), in: Capsule())
-        .glassEffectID("searchBarMorph", in: barGlassNamespace)
-        .glassEffectTransition(.matchedGeometry)
-        .animation(.easeInOut(duration: 0.2), value: barFocused)
-        .animation(.easeInOut(duration: 0.2), value: searchText.isEmpty)
-    }
-
-    /// 旧系统无玻璃形变：直接呈现展开态自绘条（部署目标
-    /// iOS 26 恒走玻璃分支，此为兜底）。
-    private var legacyBottomSearchBar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.secondary)
-            TextField("搜索歌曲、歌手、专辑或歌单", text: $searchText)
-                .focused(externalFocused ?? $searchFieldFocused)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .onSubmit { submitSearchAfterInputMethodCommits() }
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("清空搜索")
-            }
-            if barFocused {
-                Button("取消") {
-                    resignSearchInput()
-                }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(Theme.accent)
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 16)
-        .frame(maxWidth: .infinity)
-        .frame(height: 56)
-        .compatGlass(interactive: true, in: Capsule())
-        .animation(.easeInOut(duration: 0.2), value: barFocused)
-        .animation(.easeInOut(duration: 0.2), value: searchText.isEmpty)
     }
 #else
     private var searchBar: some View { EmptyView() }
@@ -1119,34 +859,22 @@ struct SearchView: View {
         .contentShape(Rectangle())
     }
 
-    /// 收键盘只走 SwiftUI 焦点这一套真相：UIKit 的
-    /// resignFirstResponder 收了键盘、FocusState 却仍是 true，
-    /// 下一轮布局 SwiftUI 会重新断言第一响应者，搜索呈现被
-    /// 反复拉起放下（过渡闪烁与退出跳变的推手）。
-    /// 左上返回：tabBar 形态先把自绘条缩回小球再切 tab
-    /// （代次守卫防快速进出误切）；其余形态走原回调链。
-    private func handleBackTap() {
-        #if os(iOS)
-        if fieldMode == .tabBar, onClose != nil {
-            shrinkBarThenClose()
-            return
-        }
-        #endif
-        if let onClose {
-            onClose()
-        } else if let dismissSearchAction {
-            dismissSearchAction()
-        } else {
-            dismiss()
-        }
-    }
-
     private func resignSearchInput() {
         #if os(iOS)
-        if let externalFocused {
-            externalFocused.wrappedValue = false
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
+        DispatchQueue.main.async {
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder),
+                to: nil,
+                from: nil,
+                for: nil
+            )
         }
-        searchFieldFocused = false
         #endif
     }
 
@@ -1212,9 +940,8 @@ private struct SearchSkeletonRow: View {
 }
 
 #if os(iOS)
-/// drawer 形态（iPad 全屏盖层 / 分屏内嵌）的系统搜索框：
-/// 落回导航栏抽屉。tabBar 形态用底部自绘搜索条，这里整
-/// 个跳过，免得同屏两个搜索框实例。
+/// 全屏盖层才用系统搜索框；内嵌在底栏里时输入框就在底栏上，
+/// 这里整个跳过，免得屏幕上下各挂一个搜索框。
 private struct SearchDockFieldModifier: ViewModifier {
     let isEnabled: Bool
     @Binding var text: String
@@ -1223,6 +950,10 @@ private struct SearchDockFieldModifier: ViewModifier {
     func body(content: Content) -> some View {
         if isEnabled {
             content
+                // placement 用系统默认：在搜索角色 tab 里搜索条
+                // 形变进底栏（贴键盘上方），在全屏盖层里落回
+                // 导航栏抽屉。写死 navigationBarDrawer 会把搜索
+                // tab 的搜索条钉在顶部、形变不出来。
                 .searchable(
                     text: $text,
                     prompt: "搜索歌曲、歌手、专辑或歌单"
@@ -1297,34 +1028,3 @@ struct InlineSearchField: View {
         .animation(.easeInOut(duration: 0.2), value: text.isEmpty)
     }
 }
-
-#if os(iOS)
-/// 推荐/发现页顶部的自绘搜索入口条：玻璃胶囊按钮（不是
-/// TextField，点按不弹键盘）；点按经通知走主窗口
-/// openSearch 切到搜索 tab 并播放入场形变，用户再点底部
-/// 搜索条才弹键盘。
-struct SearchEntryBar: View {
-    var body: some View {
-        Button {
-            NotificationCenter.default.post(name: .echoOpenSearch, object: nil)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text("搜索歌曲、歌手、专辑或歌单")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .frame(height: 48)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .liquidGlass(interactive: true, in: Capsule())
-        .accessibilityLabel("搜索歌曲、歌手、专辑或歌单")
-        .accessibilityHint("打开搜索")
-    }
-}
-#endif

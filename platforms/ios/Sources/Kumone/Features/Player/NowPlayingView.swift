@@ -247,7 +247,6 @@ struct NowPlayingView: View {
         #endif
         // 嵌入 iPad 右栏时不强制整窗深色，否则左侧功能栏会跟着一起变暗。
         .preferredColorScheme(embedded ? nil : .dark)
-        .interactiveDismissDisabled(nowPlayingDismissBlocked)
         .task(id: player.currentTrack?.playbackKey) {
             await loadArtwork()
         }
@@ -340,24 +339,6 @@ struct NowPlayingView: View {
     private var hasLyricsColumn: Bool {
         if !player.lyricsStore.lyrics.isEmpty { return true }
         return player.lyricsStore.isLoading // still loading — keep layout stable
-    }
-
-    /// 系统 sheet 下滑收回的阻断条件：队列面板、二级弹窗、
-    /// 头部菜单打开时不收回（弹窗本身也会被系统自然阻断，
-    /// 这里再钉一层）；唱片架有自己的横向滑动体系、沿用
-    /// 旧口径不参与下滑收回（左边缘系统 pop 不受此限）。
-    /// iPad 双栏嵌入时本页不在 sheet 里，此修饰符无作用。
-    private var nowPlayingDismissBlocked: Bool {
-        #if os(iOS)
-        return !embedded
-            && (settings.nowPlayingMode == .shelf
-                || showQueueOnMobile
-                || activeSheet != nil
-                || headerSheetOpen
-                || moreMenuOpen)
-        #else
-        return false
-        #endif
     }
 
     private func close() {

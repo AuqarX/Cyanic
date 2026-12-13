@@ -101,64 +101,6 @@ extension EnvironmentValues {
     }
 }
 
-/// 手机播放页 sheet 的内嵌导航栈：播放页作为栈内 push 页
-/// 呈现，左边缘滑动走系统 interactive pop（原生边缘返
-/// 回）；栈根是透明占位页，pop 时透出 sheet 背后的应用界
-/// 面，pop 动画完成后关 sheet（透明根页的 zoom 收回不可
-/// 见）。下滑收回由 sheet 本身的原生拖拽接管，与边缘
-/// pop 并存、互不冒充。
-struct NowPlayingSheetRoot<Content: View>: View {
-    @Binding private var isPresented: Bool
-    private let content: Content
-
-    private enum Route: Hashable {
-        case player
-    }
-
-    @State private var path: [Route] = [.player]
-    /// 关 sheet 的代次守卫：pop 后延迟关 sheet 期间若重新
-    /// 打开播放页，旧收尾放弃。
-    @State private var dismissGeneration = 0
-
-    init(
-        isPresented: Binding<Bool>,
-        @ViewBuilder content: () -> Content
-    ) {
-        _isPresented = isPresented
-        self.content = content()
-    }
-
-    var body: some View {
-        NavigationStack(path: $path) {
-            Color.clear
-                .toolbar(.hidden, for: .navigationBar)
-                .navigationDestination(for: Route.self) { _ in
-                    content
-                        .toolbar(.hidden, for: .navigationBar)
-                }
-        }
-        .onChange(of: path) { newPath in
-            // pop 提交后 path 清空；等 pop 滑出动画走完再关
-            // sheet，中途关会截断滑出动画。
-            guard newPath.isEmpty else { return }
-            dismissGeneration += 1
-            let generation = dismissGeneration
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                guard generation == dismissGeneration else { return }
-                isPresented = false
-            }
-        }
-        .onChange(of: isPresented) { presented in
-            // 每次打开都回到播放页：上轮 pop 留下的空 path
-            // 在此复位，代次递增作废未完成的关 sheet 收尾。
-            if presented {
-                dismissGeneration += 1
-                path = [.player]
-            }
-        }
-    }
-}
-
 /// Owns only presentation mechanics for Now Playing: the drag indicator and
 /// interactive dismissal offset. Playback layout and safe areas remain in
 /// `NowPlayingView` and SwiftUI's presentation container.
@@ -187,14 +129,21 @@ struct IOSNowPlayingPresentation<Content: View>: View {
 
     var body: some View {
         GeometryReader { proxy in
-            // 原生 sheet 路径（usesSystemInteractiveDismissal）：
-            // 下滑收回与拖动条全交系统，本层只垫全屏底色；
-            // 收回阻断（队列/弹窗/唱片架）由 NowPlayingView
-            // 按自身状态声明 interactiveDismissDisabled。
+            // MeloX 机制（usesSystemInteractiveDismissal）：
+            // fullScreenCover + zoom 转场，下滑收回走系统交
+            // 互式 zoom 收回（跟手拖拽、落回迷你播放器封
+            // 面），本层只垫全屏底色并叠 MeloX 同款顶部拖
+            // 动条（点按收回）；歌词滚动与收回的仲裁由系统
+            // zoom 收回 + presentationContentInteraction
+            // (.resizes) 处理（滚到顶继续下拉才收回）。
             // 自绘拖拽只留给 pre-iOS 18 的 legacy 呈现（部署
             // 目标 iOS 26，实际不可达，仅保编译与兜底）。
             let isInteractive = proxy.size.width < 720 && mode != .classic && mode != .shelf
             let usesCustomDrag = isInteractive && !usesSystemInteractiveDismissal
+            // 顶部拖动条只在手机宽度出现（MeloX 竖屏同款）；
+            // 横屏靠系统下滑收回与页内关闭按钮。
+            let showsDismissalHandle = usesSystemInteractiveDismissal
+                && proxy.size.width < 720
 
             ZStack(alignment: .top) {
                 content
@@ -202,11 +151,10 @@ struct IOSNowPlayingPresentation<Content: View>: View {
 
                 if usesCustomDrag {
                     dragIndicator
+                } else if showsDismissalHandle {
+                    dismissalHandle
                 }
             }
-            // 背景铺满呈现容器（sheet 边界内全覆盖），内容布
-            // 局仍按安全区走；sheet 圆角外透出背后的应用界
-            // 面是系统 sheet 的原生外观。
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { Color.black.ignoresSafeArea() }
             .offset(y: usesCustomDrag ? dragOffset : 0)
@@ -219,6 +167,19 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             .gesture(dismissGesture)
             .accessibilityLabel("下拉关闭播放页")
             .accessibilityAction(named: Text("关闭播放页"), dismiss)
+    }
+
+    /// MeloX 同款顶部拖动条：点按收回播放页（zoom 反向落
+    /// 回迷你播放器封面）；下滑收回本身由系统交互式 zoom
+    /// 收回接管，这里不挂拖拽手势、不与系统仲裁打架。
+    private var dismissalHandle: some View {
+        dragIndicatorSurface
+            .contentShape(Rectangle())
+            .onTapGesture { dismiss() }
+            .accessibilityElement()
+            .accessibilityLabel("收起播放页")
+            .accessibilityHint("点按收回迷你播放器")
+            .accessibilityAction { dismiss() }
     }
 
     private var dragIndicatorSurface: some View {

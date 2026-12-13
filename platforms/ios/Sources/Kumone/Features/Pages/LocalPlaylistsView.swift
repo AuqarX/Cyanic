@@ -8,8 +8,6 @@ struct LocalPlaylistsView: View {
     @EnvironmentObject private var settings: SettingsManager
     @State private var showImport = false
     @State private var showCreate = false
-    @State private var ballExpanded = false
-    @Namespace private var ballGlassNamespace
     @State private var newName = ""
 
     var body: some View {
@@ -89,21 +87,9 @@ struct LocalPlaylistsView: View {
             Color.clear.frame(height: 72)
         }
         .overlay(alignment: .bottomTrailing) {
-            ZStack(alignment: .bottomTrailing) {
-                // 展开态点空白处收起：全屏透明接住层垫在面板下，
-                // 面板外任何点按都先落到这里收起小球。接住层恒
-                // 在层级里、只切命中开关：条件增删兄弟视图会
-                // 在切换帧扰动玻璃容器的身份登记，是形变失效
-                // 的嫌疑之一。
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture { collapseBall() }
-                    .allowsHitTesting(ballExpanded)
-                    .accessibilityHidden(true)
-                playlistActionBall
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 16)
-            }
+            playlistActionBall
+                .padding(.trailing, 16)
+                .padding(.bottom, 16)
         }
         // 系统原生大标题：顶部左上大字，滚动折叠成导航栏里
         // 居中的小标题（灵动岛下方那一行），滚回顶部恢复。
@@ -173,112 +159,17 @@ struct LocalPlaylistsView: View {
         }
     }
 
-    /// 导入/新建入口：右下悬浮液态玻璃小球（+ 号）。点按后
-    /// 玻璃胀开形变成装着「导入歌单 / 新建本地歌单」两行的
-    /// 玻璃面板（GlassEffectContainer 内同 glassEffectID +
-    /// matchedGeometry 形变，与详情页搜索球胀开同一机制），
-    /// 点空白处或面板空白处缩回小球；选中后走原有
-    /// sheet/alert 流程。位置锚定安全区右下：系统底栏与
-    /// 迷你播放器 accessory 的高度已计入安全区，小球恒在
-    /// 其上方 16pt，底栏收缩/展开、迷你播放器出现/消失时
-    /// 随安全区平滑移动、不重叠；只挂在本页上，push 进
-    /// 详情页后随本页一同被盖住、不出现。
-    @ViewBuilder
+    /// 导入/新建入口：右下悬浮液态玻璃小球（+ 号），走系统
+    /// 原生 Menu 呈现——菜单由系统从小球处胀开形变、液态
+    /// 玻璃材质连续过渡，收起缩回小球，与详情页 ••• 系统
+    /// 菜单的展开效果一致（iOS 26 起 menus 从液态玻璃控件
+    /// 流出形变，WWDC25「Build a SwiftUI app with the new
+    /// design」）。选中后走原有 sheet/alert 流程。位置锚定
+    /// 安全区右下：系统底栏与迷你播放器 accessory 的高度已
+    /// 计入安全区，小球恒在其上方 16pt，底栏收缩/展开、
+    /// 迷你播放器出现/消失时随安全区平滑移动、不重叠；只
+    /// 挂在本页上，push 进详情页后随本页一同被盖住、不出现。
     private var playlistActionBall: some View {
-        if #available(iOS 26.0, macOS 26.0, *) {
-            // 对照 Apple「Applying Liquid Glass to custom
-            // views」morph 示例逐项对齐：容器 spacing 40
-            // （示例值，决定形变匹配距离）；两态互斥渲染且
-            // 同 glassEffectID、都挂 matchedGeometry；状态
-            // 切换只走 withAnimation 弹簧事务（示例做法，
-            // 不再叠容器 .animation 双事务）；容器钉死
-            // 216×105 静态布局盒、右下对齐——旧版容器随
-            // 内容变尺寸，形变插值在变尺寸的坐标系里失
-            // 锚，表现为面板直出、两态重叠；静态盒里玻璃
-            // 只在小球矩形与面板矩形间插值，从小球位置
-            // 向左上生长。
-            GlassEffectContainer(spacing: 40) {
-                if ballExpanded {
-                    ballPanel
-                } else {
-                    ballButton
-                }
-            }
-            .frame(width: 216, height: 105, alignment: .bottomTrailing)
-        } else {
-            legacyBallMenu
-        }
-    }
-
-    private var ballSpring: Animation {
-        .spring(response: 0.38, dampingFraction: 0.82)
-    }
-
-    private func collapseBall() {
-        withAnimation(ballSpring) { ballExpanded = false }
-    }
-
-    @available(iOS 26.0, macOS 26.0, *)
-    private var ballButton: some View {
-        Button {
-            withAnimation(ballSpring) { ballExpanded = true }
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(.primary)
-                .frame(width: 56, height: 56)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: Circle())
-        .glassEffectID("playlistActionBall", in: ballGlassNamespace)
-        .glassEffectTransition(.matchedGeometry)
-        .accessibilityLabel("导入或新建歌单")
-        .accessibilityHint("展开导入与新建选项")
-    }
-
-    @available(iOS 26.0, macOS 26.0, *)
-    private var ballPanel: some View {
-        VStack(spacing: 0) {
-            ballPanelRow(title: "导入歌单", systemImage: "square.and.arrow.down") {
-                collapseBall()
-                showImport = true
-            }
-            Divider()
-                .padding(.horizontal, 16)
-            ballPanelRow(title: "新建本地歌单", systemImage: "plus") {
-                collapseBall()
-                showCreate = true
-            }
-        }
-        .frame(width: 216)
-        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .glassEffectID("playlistActionBall", in: ballGlassNamespace)
-        .glassEffectTransition(.matchedGeometry)
-        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .onTapGesture { collapseBall() }
-    }
-
-    private func ballPanelRow(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 22)
-                Text(title)
-                    .font(.system(size: 16))
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 16)
-            .frame(height: 52)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    /// 旧系统无玻璃形变：回落自绘玻璃小球 + 原生 Menu。
-    private var legacyBallMenu: some View {
         Menu {
             Button {
                 showImport = true
@@ -291,6 +182,23 @@ struct LocalPlaylistsView: View {
                 Label("新建本地歌单", systemImage: "plus")
             }
         } label: {
+            ballLabel
+        }
+        .accessibilityLabel("导入或新建歌单")
+        .accessibilityHint("展开导入与新建选项")
+    }
+
+    @ViewBuilder
+    private var ballLabel: some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            Image(systemName: "plus")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 56, height: 56)
+                .contentShape(Circle())
+                .glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            // 旧系统无原生玻璃：自绘玻璃小球，菜单仍走系统 Menu。
             Image(systemName: "plus")
                 .font(.system(size: 22, weight: .semibold))
                 .foregroundStyle(.primary)
@@ -299,7 +207,6 @@ struct LocalPlaylistsView: View {
                 .overlay(Circle().strokeBorder(.primary.opacity(0.16), lineWidth: 0.8))
                 .contentShape(Circle())
         }
-        .accessibilityLabel("导入或新建歌单")
     }
 
     /// 本机收藏的歌单：来自「收藏到本地」的在线歌单，离线也能直接进入。

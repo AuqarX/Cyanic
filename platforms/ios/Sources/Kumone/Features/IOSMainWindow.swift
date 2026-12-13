@@ -38,17 +38,6 @@ public struct IOSMainWindow: View {
     }
 
     @State private var selectedTab: IOSTab = .home
-    /// 搜索 tab 自绘底部搜索条的文本与焦点（状态归主窗口
-    /// 持有，搜索页镜像读写）。系统 searchable 已移除：
-    /// 底部形变与激活聚焦在系统呈现里是同一过程、无法
-    /// 组合出「形变但不弹键盘」，改自绘条后形变与键盘
-    /// 时机全由搜索页掌控。
-    @State private var searchQuery = ""
-    @FocusState private var searchFocused: Bool
-    /// 进入搜索 tab 的代次：每次切入递增，驱动搜索页自绘
-    /// 条入场形变；延迟清栈以它做守卫，快速进出时旧代次
-    /// 的收尾不误伤新一轮。
-    @State private var searchEntryGeneration = 0
     /// iPad 双栏：右侧默认常驻唱片架，点左侧功能项才换成对应页面。
     @State private var padShelfActive = true
     /// 左侧功能栏折叠后完全隐藏，播放页占满整窗（可随时展开）。
@@ -311,9 +300,9 @@ public struct IOSMainWindow: View {
         .padding(.vertical, padSidebarCollapsed ? 0 : 16)
         .ignoresSafeArea(.container, edges: padSidebarCollapsed ? .all : [])
         .background(PadSidebarPalette.window.ignoresSafeArea())
-        // iPad 双栏下推荐/发现页的搜索入口条也走 openSearch
-        // 通知（监听原只挂在 tabInterface）；openSearch 会
-        // 切到搜索页并收起唱片架，与侧栏搜索项一致。
+        // iPad 双栏下也监听 openSearch 通知（原只挂在
+        // tabInterface）；openSearch 会切到搜索页并收起唱片
+        // 架，与侧栏搜索项一致。
         .background { openSearchRequest }
         .overlay(alignment: .topLeading) {
             if padSidebarCollapsed {
@@ -355,7 +344,7 @@ public struct IOSMainWindow: View {
 
     private func searchPresentation(inline: Bool) -> some View {
         tabStack(.search) {
-            SearchView(query: "", onClose: inline ? closeSearch : nil, fieldMode: .drawer)
+            SearchView(query: "", onClose: inline ? closeSearch : nil)
         }
         .overlay(alignment: .top) {
             toastOverlay
@@ -822,53 +811,27 @@ public struct IOSMainWindow: View {
     @available(iOS 18.0, *)
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        // 手机走系统 sheet：原生下滑收回（detent 拖拽物理）+
-        // presentationContentInteraction(.scrolls) 的歌词滚动
-        // 协调 + 内嵌 NavigationStack 的原生左边缘返回，zoom
-        // 转场与迷你播放器配对（打开/收回同一路径）。sheet
-        // 根页本身没有系统边缘收回（边缘返回只存在于导航栈
-        // push 形态），故 sheet 内嵌一层栈：播放页为栈内
-        // push 页，边缘滑动走系统 interactive pop，pop 完
-        // 再关 sheet（根页透明，关 sheet 不可见）。
-        // iPad 竖屏保持 fullScreenCover：regular 宽度下 sheet
-        // 是居中卡片、不是全屏，换 sheet 会让 iPad 播放页缩
-        // 成卡片；双栏嵌入形态不经此呈现。
-        if UIDevice.current.userInterfaceIdiom == .phone {
-            appContent
-                .sheet(isPresented: $player.showNowPlaying) {
-                    phoneNowPlayingSheet
-                }
-        } else {
-            appContent
-                .fullScreenCover(isPresented: $player.showNowPlaying) {
-                    systemNowPlayingPresentation
-                        .navigationTransition(
-                            .zoom(
-                                sourceID: NowPlayingTransitionID.surface,
-                                in: nowPlayingTransition
-                            )
+        // 照抄 MeloX 的展开/收回机制：fullScreenCover +
+        // navigationTransition(.zoom) 以迷你播放器封面为源
+        // （matchedTransitionSource 挂在封面上），点按/上滑
+        // 展开时封面连续形变进播放页；收回走系统交互式
+        // zoom 收回（下滑拖拽跟手、落回迷你播放器封面），
+        // 顶部拖动条点按同样收回。presentationContent-
+        // Interaction(.resizes) 与 MeloX 一致：拖拽优先
+        // 收回呈现，歌词滚动的边缘协调由系统 zoom 收回
+        // 仲裁（滚到顶继续下拉才收回）。iPad 双栏嵌入形态
+        // 不经此呈现。
+        appContent
+            .fullScreenCover(isPresented: $player.showNowPlaying) {
+                systemNowPlayingPresentation
+                    .navigationTransition(
+                        .zoom(
+                            sourceID: NowPlayingTransitionID.surface,
+                            in: nowPlayingTransition
                         )
-                }
-        }
-    }
-
-    /// 手机播放页 sheet：单 .large detent（横屏系统自动适配
-    /// 全屏、detent 不生效）；原生拖动条；歌词滚动优先、滚
-    /// 到顶继续下拉才收回（.scrolls 协调，拖动条恒可收回）。
-    @available(iOS 18.0, *)
-    private var phoneNowPlayingSheet: some View {
-        NowPlayingSheetRoot(isPresented: $player.showNowPlaying) {
-            systemNowPlayingPresentation
-        }
-        .navigationTransition(
-            .zoom(
-                sourceID: NowPlayingTransitionID.surface,
-                in: nowPlayingTransition
-            )
-        )
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
-        .presentationContentInteraction(.scrolls)
+                    )
+                    .presentationContentInteraction(.resizes)
+            }
     }
 
     @ViewBuilder
@@ -978,9 +941,9 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var tabInterface: some View {
-        // 底栏走 iOS 26 系统原生 TabView：搜索是独立搜索球，
-        // 点开后系统底栏隐藏、搜索页自绘玻璃条形变入场；
-        // 迷你播放器挂 tabViewBottomAccessory；
+        // 底栏走 iOS 26 系统原生 TabView（用户 2026-12-13 选定
+        // 「原生·搜索球形变」）：搜索是独立搜索球，点开后底栏
+        // 液态玻璃形变为底部搜索条；迷你播放器挂 tabViewBottomAccessory；
         // 下滚收缩由 tabBarMinimizeBehavior 接管。部署目标
         // iOS 26.0，这套 API 恒可用，不再保留自定义 dock。
         iOS26TabInterface
@@ -989,22 +952,15 @@ public struct IOSMainWindow: View {
 
     /// TabView 选中绑定：重复点已选中的 tab 时回根（系统底栏
     /// 不保证替我们 pop）；切到非搜索 tab 时记下它，供搜索页
-    /// 返回按钮回到打开搜索前的页面。
+    /// 返回按钮与系统取消搜索后回到打开搜索前的页面。
     private var tabSelection: Binding<IOSTab> {
         Binding(
             get: { selectedTab },
             set: { newValue in
                 if newValue == selectedTab {
-                    // 搜索 tab 同值重选（详情态点搜索球）不回
-                    // 根：保留当前搜索栈，清栈会砸在形变中间帧。
-                    if newValue != .search { popToRoot(newValue) }
+                    popToRoot(newValue)
                 } else {
                     if newValue != .search { lastPrimaryTab = newValue }
-                    // 切入搜索 tab：代次递增触发自绘条入场形变
-                    // （右下小球胀开成底部搜索条）；不聚焦、
-                    // 键盘不弹，用户点搜索条才聚焦。同值重选
-                    // .search 不走这里，不重复形变。
-                    if newValue == .search { searchEntryGeneration += 1 }
                     selectedTab = newValue
                 }
             }
@@ -1013,8 +969,8 @@ public struct IOSMainWindow: View {
 
     /// 迷你播放器 accessory 是否显示：无当前歌曲、锻炼模式、
     /// 设置/歌单详情链隐藏期间不出现；搜索呈现期间（搜索
-    /// tab 且停在搜索根页：自绘搜索条展开、键盘弹起或收起都算）
-    /// 也不出现，底部只留自绘搜索条贴在键盘上方；从搜索
+    /// tab 且停在搜索根页：系统搜索条展开、键盘弹起或收起都算）
+    /// 也不出现，底部只留系统搜索条贴在键盘上方；从搜索
     /// push 进详情页后恢复（歌单详情链仍按自己的规则隐藏）。
     /// accessory 只有 TabView 层一份，门控按当前选中 tab 算。
     private var miniPlayerAccessoryActive: Bool {
@@ -1031,14 +987,6 @@ public struct IOSMainWindow: View {
     @available(iOS 26.0, *)
     private var iOS26TabInterface: some View {
         iOS26TabView
-            // 搜索不再挂 TabView 层系统 searchable：系统呈现
-            // 里底栏形变与激活聚焦是同一过程，「形变但不弹
-            // 键盘」无法组合，焦点辞退与系统聚焦竞态、真机
-            // 失效且打断形变（#56 实证）。搜索 tab 改自绘
-            // 底部玻璃搜索条（SearchView .tabBar 形态），
-            // 系统底栏在搜索根页隐藏（tabStack 接力），入场
-            // 形变、键盘时机、取消行为全由自绘条掌控；其余
-            // tab 顶部也不再有系统搜索框。
             .tabBarMinimizeBehavior(tabBarMinimizes ? .onScrollDown : .never)
             .modifier(MiniPlayerAccessoryGate(
                 isActive: miniPlayerAccessoryActive,
@@ -1048,11 +996,6 @@ public struct IOSMainWindow: View {
             .animation(Animation.spring(response: 0.38, dampingFraction: 0.9),
                        value: miniPlayerAccessoryActive)
             .animation(AppAnimation.standard, value: player.hasCurrentTrack)
-            // 搜索结果 push 进详情时主动收键盘，底栏与迷你
-            // 播放器的恢复衔接不打架。
-            .onChange(of: searchPath.count) { count in
-                if count > 0 { searchFocused = false }
-            }
     }
 
     @available(iOS 26.0, *)
@@ -1092,18 +1035,12 @@ public struct IOSMainWindow: View {
                 tabStack(.profile) { MyProfileView() }
             }
 
-            // 搜索球（系统搜索角色，只取其独立小球外观）：点
-            // 开切到搜索 tab，系统底栏隐藏，搜索页自绘底部
-            // 玻璃搜索条从右下小球胀开形变入场，不自动弹键
-            // 盘，点搜索条才聚焦；左上角返回先缩回小球再走
-            // closeSearch 回到打开搜索前的 tab。
+            // 搜索球（系统搜索角色）：点开后底栏液态玻璃形变为
+            // 底部搜索条并自动弹键盘；搜索页内容与原来一致，
+            // 左上角返回走 closeSearch 回到打开搜索前的 tab。
             Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
                 tabStack(.search) {
-                    SearchView(query: "", onClose: closeSearch, fieldMode: .tabBar,
-                               externalText: $searchQuery,
-                               externalFocused: $searchFocused,
-                               entryGeneration: searchEntryGeneration,
-                               isAtRoot: searchPath.isEmpty)
+                    SearchView(query: "", onClose: closeSearch)
                 }
             }
         }
@@ -1119,32 +1056,21 @@ public struct IOSMainWindow: View {
     }
 
     private func openSearch() {
-        // 先清查询与搜索栈（此时搜索页不可见，无闪烁），再
-        // 切 tab 并递增代次触发自绘条入场形变；不聚焦，键
-        // 盘只在用户点搜索条时弹起。
-        searchQuery = ""
         SearchDockStore.shared.query = ""
-        popToRoot(.search)
         if selectedTab != .search { lastPrimaryTab = selectedTab }
         padShelfActive = false
-        searchEntryGeneration += 1
+        // 选中搜索 tab：系统搜索球随之形变为底部搜索条。
         selectedTab = .search
     }
 
     private func closeSearch() {
-        // 搜索页已把自绘条缩回小球（约 0.3s）才回调到这
-        // 里；切回打开搜索前的主 tab。清栈延后到切 tab 动
-        // 画结束，避免搜索页还可见时内容闪空，并带代次守
-        // 卫：期间若重新进入搜索（代次已递增），旧收尾直
-        // 接放弃，不清新一轮的栈。自绘模式没有系统搜索呈
-        // 现，不再有呈现结束的切回接力。
-        searchFocused = false
-        selectedTab = lastPrimaryTab
-        let generation = searchEntryGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            guard generation == searchEntryGeneration else { return }
-            popToRoot(.search)
+        // 回到打开搜索前的主 tab，并把搜索栈清回根，下次打开
+        // 搜索是干净的搜索页。
+        let target = lastPrimaryTab
+        withAnimation(.easeInOut(duration: 0.24)) {
+            selectedTab = target
         }
+        popToRoot(.search)
     }
 
     @ViewBuilder
@@ -1152,7 +1078,7 @@ public struct IOSMainWindow: View {
         switch selectedTab {
         case .home: homePage
         case .explore: explorePage
-        case .search: tabStack(.search) { SearchView(query: "", fieldMode: .drawer) }
+        case .search: tabStack(.search) { SearchView(query: "") }
         case .playlists: playlistsPage
         case .profile: profilePage
         case .settings: settingsPage
@@ -1282,13 +1208,8 @@ public struct IOSMainWindow: View {
         // 设置页 / 歌单详情链期间整组隐藏系统底栏（accessory
         // 迷你播放器随底栏一起隐藏，且 accessory 内容另有
         // isActive 门控兜底）；push 的下级页由 appDestinations
-        // 里的同名修饰符接力，保证整条链都不露底栏。搜索
-        // tab 根页同样隐藏系统底栏：底部只留自绘搜索条，
-        // 离开搜索走左上返回；push 进详情后栈非空、底栏
-        // 恢复（echoDockHidden 不含此条件，下级页接力不
-        // 会误藏）。
+        // 里的同名修饰符接力，保证整条链都不露底栏。
         .toolbar(dockVisibility.dockHidden(for: tab) || workoutChrome.active
-                 || (tab == .search && searchPath.isEmpty)
                  ? .hidden : .automatic,
                  for: .tabBar)
         .background(Color.clear)
@@ -1473,9 +1394,13 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
     }
 
     private var bar: some View {
-        IOSMiniPlayerBar(presentation: .bottomAccessory)
-            .nowPlayingTransitionSource(in: transitionNamespace)
-            .environment(\.colorScheme, colorScheme)
+        // zoom 源挂在迷你播放器封面上（MeloX 同款），整颗
+        // 胶囊不再作源：展开/收回时封面连续形变。
+        IOSMiniPlayerBar(
+            presentation: .bottomAccessory,
+            transitionNamespace: transitionNamespace
+        )
+        .environment(\.colorScheme, colorScheme)
     }
 }
 
@@ -1491,6 +1416,22 @@ extension View {
             // Pre-18 presents full-screen with a slide transition (see
             // legacyPresentationRoot); no matched-geometry pairing needed.
             self
+        }
+    }
+}
+
+/// 封面 zoom 源：命名空间非空时把封面登记为 zoom 转场源
+/// （MeloX 的 matchedTransitionSource 挂在封面上），为空
+/// 时原样返回。
+private struct ArtworkTransitionSource: ViewModifier {
+    let namespace: Namespace.ID?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let namespace {
+            content.nowPlayingTransitionSource(in: namespace)
+        } else {
+            content
         }
     }
 }
@@ -1523,6 +1464,10 @@ struct IOSMiniPlayerBar: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var accessoryPlacement
     @AppStorage("moumusic.miniPlayerSwipeTracks") private var swipeTracksEnabled = true
     let presentation: Presentation
+    /// zoom 转场命名空间（accessory 呈现传入）：封面作
+    /// matchedTransitionSource，展开/收回时封面连续形变
+    /// （MeloX 同款）；其余呈现为 nil、不挂源。
+    var transitionNamespace: Namespace.ID? = nil
 
     /// accessory 态的显式高度：内容是 GeometryReader，没有
     /// 固有高度，accessory 容器按内容理想尺寸定高时会塌陷
@@ -1781,6 +1726,7 @@ struct IOSMiniPlayerBar: View {
                     .frame(width: artworkSize, height: artworkSize)
                     .clipShape(coverShape)
                     .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
+                    .modifier(ArtworkTransitionSource(namespace: transitionNamespace))
 
                 VStack(alignment: .leading, spacing: metadataSpacing) {
                     MiniMarqueeLine(
