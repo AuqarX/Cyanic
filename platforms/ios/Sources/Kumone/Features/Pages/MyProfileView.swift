@@ -592,16 +592,19 @@ struct MyProfileView: View {
                     }
                 }
 
-                Button(action: login) {
-                    Label(loggedIn ? "重新登录\(title)" : "登录\(title)",
-                          systemImage: loggedIn ? "arrow.clockwise" : "person.badge.plus")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 7)
-                        .background(.primary.opacity(0.06), in: Capsule())
+                // 已登录不再显示「重新登录」按钮；重新登录与退出登录
+                // 统一在设置「账号与平台」的平台账号分区内管理。
+                if !loggedIn {
+                    Button(action: login) {
+                        Label("登录\(title)", systemImage: "person.badge.plus")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 7)
+                            .background(.primary.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.pressable)
+                    .accessibilityLabel("登录\(title)")
                 }
-                .buttonStyle(.pressable)
-                .accessibilityLabel(loggedIn ? "重新登录\(title)" : "登录\(title)")
             }
             .frame(maxWidth: .infinity)
     }
@@ -623,30 +626,24 @@ struct MyProfileView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 8)
-                    Button {
-                        showMiguLogin = true
-                    } label: {
-                        Image(systemName: migu.isLoggedIn ? "arrow.clockwise" : "person.badge.plus")
-                            .font(.title3)
-                            .foregroundStyle(migu.isLoggedIn ? .green : Theme.accent)
+                    // 已登录不再显示重新登录/退出入口；两者统一在
+                    // 设置「账号与平台」的平台账号分区内管理。
+                    if !migu.isLoggedIn {
+                        Button {
+                            showMiguLogin = true
+                        } label: {
+                            Image(systemName: "person.badge.plus")
+                                .font(.title3)
+                                .foregroundStyle(Theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("登录咪咕音乐")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(migu.isLoggedIn ? "重新登录咪咕音乐" : "登录咪咕音乐")
                 }
                 Text("咪咕音乐使用公开曲库搜索与播放；登录只保存账号会话，歌单同步暂未开放。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if migu.isLoggedIn {
-                    Button(role: .destructive) {
-                        migu.signOut()
-                    } label: {
-                        Text("退出咪咕登录")
-                            .foregroundStyle(Color.red)
-                            .frame(maxWidth: .infinity, minHeight: 40)
-                    }
-                    .buttonStyle(.bordered)
-                }
             }
     }
 

@@ -9,6 +9,7 @@ struct AccountSyncView: View {
 #if os(iOS)
     @EnvironmentObject private var bilibili: BilibiliSessionStore
     @ObservedObject private var qishui = QishuiSessionStore.shared
+    @ObservedObject private var migu = MiguSessionStore.shared
 #endif
     @StateObject private var syncStore = ListeningSyncStore.shared
     @EnvironmentObject private var player: PlayerService
@@ -18,7 +19,28 @@ struct AccountSyncView: View {
     @State private var showKugouLogin = false
 #if os(iOS)
     @State private var showBilibiliLogin = false
+    @State private var showQishuiLogin = false
+    @State private var showMiguLogin = false
 #endif
+    @State private var logoutTarget: LogoutTarget?
+
+    /// 「平台账号」分区内各平台的退出登录确认目标。
+    private enum LogoutTarget: String, Identifiable {
+        case netease, qq, kugou, qishui, migu, bilibili
+
+        var id: String { rawValue }
+
+        var platformName: String {
+            switch self {
+            case .netease: return "网易云音乐"
+            case .qq: return "QQ 音乐"
+            case .kugou: return "酷狗音乐"
+            case .qishui: return "汽水音乐"
+            case .migu: return "咪咕音乐"
+            case .bilibili: return "哔哩哔哩"
+            }
+        }
+    }
     @State private var isRefreshing = false
     @State private var records: [PlayRecordItem] = []
     @State private var recordsError: String?
@@ -31,13 +53,6 @@ struct AccountSyncView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                sectionHeading("账号状态", detail: "网易云音乐 · 资料与云端内容")
-                if account.isLoggedIn, let profile = account.profile {
-                    profileCard(profile)
-                } else {
-                    loginCard
-                }
-
                 sectionHeading("平台账号", detail: "各平台独立登录与管理")
                 platformAccountsCard
 
@@ -121,7 +136,30 @@ struct AccountSyncView: View {
             BilibiliLoginSheet()
                 .environmentObject(bilibili)
         }
+        .sheet(isPresented: $showQishuiLogin) {
+            QishuiLoginSheet()
+        }
+        .sheet(isPresented: $showMiguLogin) {
+            ProviderWebLoginSheet(provider: .migu) { cookie in
+                try await MainActor.run {
+                    try MiguSessionStore.shared.signIn(cookie: cookie)
+                }
+            }
+        }
 #endif
+        .confirmationDialog(
+            "退出登录",
+            isPresented: Binding(
+                get: { logoutTarget != nil },
+                set: { if !$0 { logoutTarget = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("退出登录", role: .destructive) { performLogout() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("退出\(logoutTarget?.platformName ?? "")账号后，本机保存的登录状态将被清除，该平台的歌单分区也会随之隐藏。")
+        }
 #if os(iOS)
         .sheet(isPresented: $showDeviceCode) {
             DeviceCodeSheet()
@@ -208,29 +246,78 @@ struct AccountSyncView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 8)
 
-            platformRow(
-                title: "QQ 音乐",
-                subtitle: qqMusic.isLoggedIn ? "已登录 · 同步账号资料" : "未登录 · 扫码 / 手机号 / 网页",
-                icon: "music.note.list",
-                isLoggedIn: qqMusic.isLoggedIn
-            ) { showQQMusicLogin = true }
+            platformAccountRow(
+                platformName: "网易云音乐",
+                nickname: account.profile?.nickname,
+                avatarURL: account.profile?.avatarUrl,
+                brand: "BrandNetease",
+                loggedInDetail: "已登录 · 账号资料已同步",
+                loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
+                isLoggedIn: account.isLoggedIn,
+                login: { showLogin = true },
+                logoutTarget: .netease
+            )
             Divider().padding(.leading, 52)
-            platformRow(
-                title: "酷狗音乐",
-                subtitle: kugou.isLoggedIn ? "已登录 · 同步账号资料" : "未登录 · 扫码 / 手机号 / 网页",
-                icon: "headphones",
-                isLoggedIn: kugou.isLoggedIn
-            ) { showKugouLogin = true }
+            platformAccountRow(
+                platformName: "QQ 音乐",
+                nickname: qqMusic.profileName,
+                avatarURL: qqMusic.avatarURL,
+                brand: "BrandQQ",
+                loggedInDetail: "已登录 · 同步账号资料",
+                loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
+                isLoggedIn: qqMusic.isLoggedIn,
+                login: { showQQMusicLogin = true },
+                logoutTarget: .qq
+            )
+            Divider().padding(.leading, 52)
+            platformAccountRow(
+                platformName: "酷狗音乐",
+                nickname: kugou.profileName,
+                avatarURL: kugou.avatarURL,
+                brand: "BrandKugou",
+                loggedInDetail: "已登录 · 同步账号资料",
+                loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
+                isLoggedIn: kugou.isLoggedIn,
+                login: { showKugouLogin = true },
+                logoutTarget: .kugou
+            )
 #if os(iOS)
             Divider().padding(.leading, 52)
-            platformRow(
-                title: "哔哩哔哩",
-                subtitle: bilibili.isLoggedIn
-                    ? "已登录 · \(bilibili.membershipTitle ?? "普通账号")"
-                    : "未登录 · 扫码 / 手机号 / 网页",
-                icon: "play.rectangle.fill",
-                isLoggedIn: bilibili.isLoggedIn
-            ) { showBilibiliLogin = true }
+            platformAccountRow(
+                platformName: "汽水音乐",
+                nickname: qishui.profileName,
+                avatarURL: qishui.avatarURL,
+                brand: "BrandQishui",
+                loggedInDetail: "已登录 · 同步账号资料",
+                loggedOutDetail: "未登录 · 扫码登录",
+                isLoggedIn: qishui.isLoggedIn,
+                login: { showQishuiLogin = true },
+                logoutTarget: .qishui
+            )
+            Divider().padding(.leading, 52)
+            platformAccountRow(
+                platformName: "咪咕音乐",
+                nickname: migu.profileName,
+                avatarURL: nil,
+                brand: "BrandMigu",
+                loggedInDetail: "已登录 · 账号会话已保存",
+                loggedOutDetail: "未登录 · 网页登录",
+                isLoggedIn: migu.isLoggedIn,
+                login: { showMiguLogin = true },
+                logoutTarget: .migu
+            )
+            Divider().padding(.leading, 52)
+            platformAccountRow(
+                platformName: "哔哩哔哩",
+                nickname: bilibili.profileName,
+                avatarURL: bilibili.avatarURL,
+                brand: "BrandBilibili",
+                loggedInDetail: "已登录 · \(bilibili.membershipTitle ?? "普通账号")",
+                loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
+                isLoggedIn: bilibili.isLoggedIn,
+                login: { showBilibiliLogin = true },
+                logoutTarget: .bilibili
+            )
 #endif
         }
         .padding(16)
@@ -349,6 +436,8 @@ struct AccountSyncView: View {
             if title.contains("网易") { return "BrandNetease" }
             if title.contains("QQ") { return "BrandQQ" }
             if title.contains("酷狗") { return "BrandKugou" }
+            if title.contains("汽水") { return "BrandQishui" }
+            if title.contains("咪咕") { return "BrandMigu" }
             if title.contains("哔哩") { return "BrandBilibili" }
             return nil
         }()
@@ -390,6 +479,106 @@ struct AccountSyncView: View {
         }
         .buttonStyle(.plain)
     }
+
+    /// 「平台账号」分区的单平台行：已登录显示账号头像与昵称，
+    /// 行尾 ••• 菜单内有重新登录与退出登录（退出走二次确认）；
+    /// 未登录显示平台图标与登录方式，点按打开登录。
+    private func platformAccountRow(
+        platformName: String,
+        nickname: String?,
+        avatarURL: String?,
+        brand: String,
+        loggedInDetail: String,
+        loggedOutDetail: String,
+        isLoggedIn: Bool,
+        login: @escaping () -> Void,
+        logoutTarget target: LogoutTarget
+    ) -> some View {
+        let displayName = (nickname?.isEmpty == false) ? nickname! : platformName
+        let rowContent = HStack(spacing: 12) {
+            Group {
+                if isLoggedIn, let avatarURL {
+                    CachedAsyncImage(url: avatarURL.resizedImageURL(96)) {
+                        BrandIconView(name: brand)
+                    }
+                } else {
+                    BrandIconView(name: brand)
+                }
+            }
+            .frame(width: 34, height: 34)
+            .clipShape(Circle())
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(isLoggedIn ? displayName : platformName)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(isLoggedIn ? "\(platformName) · \(loggedInDetail)" : loggedOutDetail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            if isLoggedIn {
+                Menu {
+                    Button("重新登录") { login() }
+                    Button("退出登录", role: .destructive) { logoutTarget = target }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("\(platformName)账号管理")
+            } else {
+                Image(systemName: "chevron.right")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .contentShape(Rectangle())
+        .padding(.vertical, 12)
+
+        // 未登录整行是登录按钮；已登录行不设整行点按，
+        // 操作只走行尾 ••• 菜单（重新登录 / 退出登录）。
+        if isLoggedIn {
+            rowContent
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("\(platformName)，已登录，\(displayName)")
+        } else {
+            Button(action: login) { rowContent }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(platformName)，未登录")
+                .accessibilityHint("打开\(platformName)登录")
+        }
+    }
+
+    /// 退出登录（已过二次确认）：各平台清本机登录状态，
+    /// 「我的」页与云端歌单分区随登录态自动刷新。
+    private func performLogout() {
+        switch logoutTarget {
+        case .netease:
+            Task { await account.logout(); records = [] }
+        case .qq:
+            qqMusic.signOut()
+        case .kugou:
+            kugou.signOut()
+#if os(iOS)
+        case .qishui:
+            qishui.signOut()
+        case .migu:
+            migu.signOut()
+        case .bilibili:
+            bilibili.signOut()
+#else
+        case .qishui, .migu, .bilibili:
+            break
+#endif
+        case nil:
+            break
+        }
+        logoutTarget = nil
+    }
+
     private var sourceOnlyNotice: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("网易云账号与同步", systemImage: "lock.shield.fill")
@@ -407,88 +596,6 @@ struct AccountSyncView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(Theme.accent.opacity(0.18), lineWidth: 1)
         }
-    }
-
-    private var loginCard: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "person.crop.circle.badge.plus")
-                .font(.system(size: 46, weight: .medium))
-                .foregroundStyle(Theme.accent)
-            Text("登录以开启同步")
-                .font(.title3.weight(.semibold))
-            Text("不会强制改变音源；是否优先使用账号音源由设置中的播放来源控制。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            VStack(spacing: 10) {
-                accountLoginButton("网易云音乐", systemImage: "music.note", isPrimary: true) {
-                    showLogin = true
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
-        .padding(.horizontal, 20)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
-    private func accountLoginButton(
-        _ title: String,
-        systemImage: String,
-        isPrimary: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Label(title, systemImage: systemImage)
-                    .font(.body.weight(.semibold))
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.bold))
-            }
-            .foregroundStyle(isPrimary ? Color.white : Theme.accent)
-            .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
-            .padding(.horizontal, 15)
-            .background(
-                isPrimary ? AnyShapeStyle(Theme.accentGradient) : AnyShapeStyle(Theme.accent.opacity(0.10)),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-        }
-        .buttonStyle(.pressable)
-        .accessibilityHint("打开\(title)的扫码、手机号或网页登录")
-    }
-
-    private func profileCard(_ profile: UserProfile) -> some View {
-        HStack(spacing: 14) {
-            CachedAsyncImage(url: profile.avatarUrl?.resizedImageURL(192)) {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 52))
-                    .foregroundStyle(.secondary)
-            }
-            .frame(width: 64, height: 64)
-            .clipShape(Circle())
-            .overlay(Circle().strokeBorder(.primary.opacity(0.1), lineWidth: 1))
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(profile.nickname.isEmpty ? "已登录账号" : profile.nickname)
-                    .font(.title3.weight(.semibold))
-                Text("账号资料已同步")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Menu {
-                Button("退出登录", role: .destructive) {
-                    Task { await account.logout(); records = [] }
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("账号管理")
-        }
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private var syncCard: some View {
