@@ -315,6 +315,7 @@ enum NowPlayingMode: String, CaseIterable, Identifiable {
         }
     }
 }
+#endif
 
 enum HomeRecommendationMode: String, CaseIterable, Identifiable {
     case lx

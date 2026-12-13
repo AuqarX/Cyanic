@@ -1657,6 +1657,7 @@ struct SettingsView: View {
     }
 }
 
+#if os(iOS)
 private struct MiniPlayerGestureSettingsView: View {
     @AppStorage("moumusic.miniPlayerSwipeTracks") private var miniPlayerSwipeTracks = true
 
