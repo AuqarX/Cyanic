@@ -168,7 +168,9 @@ struct NowPlayingView: View {
                     #endif
 
                     #if os(iOS)
-                    if !player.lyricsStore.lyrics.isEmpty {
+                    // 沉浸模式不放悬浮窗按钮：其头部自带 ••• 菜单（内含
+                    // 悬浮窗开关），右上再叠一个 PiP 按钮会与 ••• 重叠。
+                    if settings.nowPlayingMode != .immersive, !player.lyricsStore.lyrics.isEmpty {
                         Button {
                             player.floatingLyricsController.toggle()
                         } label: {
