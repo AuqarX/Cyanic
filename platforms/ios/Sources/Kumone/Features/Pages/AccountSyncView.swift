@@ -42,24 +42,13 @@ struct AccountSyncView: View {
         }
     }
     @State private var isRefreshing = false
-    @State private var records: [PlayRecordItem] = []
-    @State private var recordsError: String?
     @State private var showPlaylistPicker = false
-#if os(iOS)
-    @State private var showDeviceCode = false
-    @State private var showCustomize = false
-#endif
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 sectionHeading("平台账号", detail: "各平台独立登录与管理")
                 platformAccountsCard
-
-#if os(iOS)
-                sectionHeading("个人资料", detail: "设备码与资料卡外观")
-                personalProfileCard
-#endif
 
                 sectionHeading("同步选项", detail: "按需选择歌单，自动记录有效收听")
                 // 云端歌单按平台分区：每个已登录平台各列一份，
@@ -83,7 +72,6 @@ struct AccountSyncView: View {
                 }
                 if account.isLoggedIn {
                     syncCard
-                    recentRecords
                 }
                 DisclosureGroup("查看各平台同步能力") {
                     platformSyncCapabilitiesCard
@@ -160,14 +148,6 @@ struct AccountSyncView: View {
         } message: {
             Text("退出\(logoutTarget?.platformName ?? "")账号后，本机保存的登录状态将被清除，该平台的歌单分区也会随之隐藏。")
         }
-#if os(iOS)
-        .sheet(isPresented: $showDeviceCode) {
-            DeviceCodeSheet()
-        }
-        .sheet(isPresented: $showCustomize) {
-            ProfileCustomizeSheet()
-        }
-#endif
         .sheet(isPresented: $showPlaylistPicker) {
             NavigationStack {
                 RemotePlaylistPickerView()
@@ -212,7 +192,7 @@ struct AccountSyncView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
 #if os(iOS)
@@ -322,51 +302,12 @@ struct AccountSyncView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(.white.opacity(0.12), lineWidth: 1)
         }
     }
-
-#if os(iOS)
-    /// 设备码与资料卡自定义：原「我的」页汇总页的两个入口，汇总页删除后挪到这里。
-    private var personalProfileCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Label("个人资料", systemImage: "person.crop.rectangle")
-                .font(.headline)
-                .foregroundStyle(Theme.accent)
-                .padding(.bottom, 6)
-
-            Text("设备码决定本机用户 ID；头像、昵称与背景图只保存在本机。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, 8)
-
-            platformRow(
-                title: "设备码",
-                subtitle: "查看、复制或恢复本机用户 ID",
-                icon: "number.square",
-                isLoggedIn: false
-            ) { showDeviceCode = true }
-            Divider().padding(.leading, 52)
-            platformRow(
-                title: "自定义头像和背景",
-                subtitle: "资料卡昵称、头像与背景图",
-                icon: "slider.horizontal.3",
-                isLoggedIn: false
-            ) { showCustomize = true }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-        }
-    }
-#endif
 
     private var platformSyncCapabilitiesCard: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -404,7 +345,7 @@ struct AccountSyncView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(.white.opacity(0.12), lineWidth: 1)
@@ -427,57 +368,6 @@ struct AccountSyncView: View {
             }
             Spacer(minLength: 0)
         }
-    }
-
-    /// Brand artwork for the four account platforms; other rows keep their symbol.
-    @ViewBuilder
-    private func platformMark(title: String, icon: String) -> some View {
-        let brand: String? = {
-            if title.contains("网易") { return "BrandNetease" }
-            if title.contains("QQ") { return "BrandQQ" }
-            if title.contains("酷狗") { return "BrandKugou" }
-            if title.contains("汽水") { return "BrandQishui" }
-            if title.contains("咪咕") { return "BrandMigu" }
-            if title.contains("哔哩") { return "BrandBilibili" }
-            return nil
-        }()
-        if let brand {
-            BrandIconView(name: brand)
-                .frame(width: 34, height: 34)
-        } else {
-            Image(systemName: icon)
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(Theme.accent)
-                .frame(width: 34)
-        }
-    }
-    private func platformRow(
-        title: String,
-        subtitle: String,
-        icon: String,
-        isLoggedIn: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                platformMark(title: title, icon: icon)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: isLoggedIn ? "checkmark.circle.fill" : "chevron.right")
-                    .foregroundStyle(isLoggedIn ? .green : .secondary)
-            }
-            .contentShape(Rectangle())
-            .padding(.vertical, 12)
-        }
-        .buttonStyle(.plain)
     }
 
     /// 「平台账号」分区的单平台行：已登录显示账号头像与昵称，
@@ -557,7 +447,7 @@ struct AccountSyncView: View {
     private func performLogout() {
         switch logoutTarget {
         case .netease:
-            Task { await account.logout(); records = [] }
+            Task { await account.logout() }
         case .qq:
             qqMusic.signOut()
         case .kugou:
@@ -591,7 +481,9 @@ struct AccountSyncView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
+        // 磨砂材质打底、主题色薄染其上，与本页其余分区同口径。
         .background(Theme.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(Theme.accent.opacity(0.18), lineWidth: 1)
@@ -633,7 +525,7 @@ struct AccountSyncView: View {
             }
         }
         .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private var cloudPlaylistsCard: some View {
@@ -677,7 +569,7 @@ struct AccountSyncView: View {
             }
         }
         .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private var lastPlaylistSyncText: String {
@@ -698,50 +590,16 @@ struct AccountSyncView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder
-    private var recentRecords: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("最近播放", systemImage: "clock.arrow.circlepath")
-                    .font(.headline)
-                Spacer()
-                if isRefreshing { ProgressView().controlSize(.small) }
-            }
-
-            if let recordsError {
-                Text(recordsError)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else if records.isEmpty && !isRefreshing {
-                Text("暂时没有播放记录。登录只用于同步账号信息，不会影响 LX 音源播放。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else {
-                TrackListView(tracks: records.map(\.song), style: .compact, source: .none, context: .recents)
-            }
-        }
-    }
-
     private func refresh() async {
         guard account.isLoggedIn else { return }
         isRefreshing = true
-        recordsError = nil
         defer { isRefreshing = false }
 
-        // Refresh the account first. The previous implementation captured the
-        // user ID before bootstrap(), so a stale profile could be used for the
-        // first records request after login or account switching.
+        // Refresh the account first so the sync metrics use the
+        // current profile after login or account switching.
         await account.bootstrap()
-        guard account.isLoggedIn, let uid = account.profile?.userId else {
-            recordsError = "账号状态已失效，请重新登录后再试。"
-            return
-        }
-        do {
-            records = try await NeteaseAPI.playRecords(uid: uid, week: true)
-            await syncStore.refreshRemoteRecords(uid: uid)
-        } catch {
-            recordsError = "播放记录暂时无法获取，稍后可重试。"
-        }
+        guard account.isLoggedIn, let uid = account.profile?.userId else { return }
+        await syncStore.refreshRemoteRecords(uid: uid)
     }
 }
 
@@ -1064,35 +922,48 @@ private struct AccountCloudPlatformSection: View {
         return "\(items.count) 个歌单"
     }
 
+    /// 加载中 / 失败 / 空态的占位行：与歌单卡同为磨砂卡面，
+    /// 分区在任何状态下都是完整的磨砂分区。
+    private func statePlaceholder<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 44)
+            .padding(.horizontal, 16)
+            .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
     @ViewBuilder
     private var stateContent: some View {
         if isLoading, items.isEmpty {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("正在读取歌单…")
+            statePlaceholder {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取歌单…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } else if loadFailed, items.isEmpty {
+            statePlaceholder {
+                Button { reloadNonce &+= 1 } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                        Text("歌单读取失败，点击重试")
+                            .font(.caption)
+                    }
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(kind.title)歌单读取失败，点击重试")
+            }
+        } else if items.isEmpty {
+            statePlaceholder {
+                Text("暂无歌单")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .frame(height: 44)
-        } else if loadFailed, items.isEmpty {
-            Button { reloadNonce &+= 1 } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
-                    Text("歌单读取失败，点击重试")
-                        .font(.caption)
-                }
-                .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .frame(height: 44)
-            .accessibilityLabel("\(kind.title)歌单读取失败，点击重试")
-        } else if items.isEmpty {
-            Text("暂无歌单")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(height: 44)
         } else {
             // The shared card pads itself by the page inset; the
             // page already applies it, so cancel the duplicate.

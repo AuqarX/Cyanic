@@ -127,65 +127,6 @@ final class ProfileAppearanceStore: ObservableObject {
     }
 }
 
-struct ProfileCustomizeSheet: View {
-    @ObservedObject private var store = ProfileAppearanceStore.shared
-    @Environment(\.dismiss) private var dismiss
-    @State private var avatarItem: PhotosPickerItem?
-    @State private var backgroundItem: PhotosPickerItem?
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("昵称") {
-                    TextField("自定义昵称（留空使用账号昵称）", text: $store.nickname)
-                        .textInputAutocapitalization(.never)
-                        .submitLabel(.done)
-                }
-                Section("头像") {
-                    PhotosPicker(selection: $avatarItem, matching: .images) {
-                        Label("选择头像", systemImage: "person.crop.circle")
-                    }
-                    if store.avatar != nil {
-                        Button("恢复默认头像", role: .destructive) { store.resetAvatar() }
-                    }
-                }
-                Section("背景图") {
-                    PhotosPicker(selection: $backgroundItem, matching: .images) {
-                        Label("选择背景图", systemImage: "photo")
-                    }
-                    if store.background != nil {
-                        Button("移除背景图", role: .destructive) { store.resetBackground() }
-                    }
-                }
-                Section {
-                    Text("头像和背景只保存在本机，不会上传。默认头像来自你登录的账号。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .navigationTitle("自定义资料卡")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
-            }
-            .onChange(of: avatarItem) { item in
-                guard let item else { return }
-                Task {
-                    if let data = try? await item.loadTransferable(type: Data.self) { store.setAvatar(data) }
-                    avatarItem = nil
-                }
-            }
-            .onChange(of: backgroundItem) { item in
-                guard let item else { return }
-                Task {
-                    if let data = try? await item.loadTransferable(type: Data.self) { store.setBackground(data) }
-                    backgroundItem = nil
-                }
-            }
-        }
-    }
-}
-
 /// The picture of the Moumusic ID card, zoomed and shifted by the user's framing.
 struct ProfileCardBackgroundView: View {
     let image: UIImage

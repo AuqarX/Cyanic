@@ -92,6 +92,15 @@ struct MyProfileView: View {
         .navigationTitle("我的")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
+            // 账号与平台入口：与深浅切换、设置同处右上角玻璃容器，
+            // 目的地与设置页账号卡一致（Destination.accountSync）。
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink(value: Destination.accountSync) {
+                    Image(systemName: "person.2.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                }
+                .accessibilityLabel("账号与平台")
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 ThemeRevealButton()
                     .font(.system(size: 16, weight: .semibold))
