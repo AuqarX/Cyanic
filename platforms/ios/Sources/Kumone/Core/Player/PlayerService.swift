@@ -2402,12 +2402,19 @@ final class PlayerService: ObservableObject {
                     beginPlayback()
                     return
                 }
+                // @MainActor is load-bearing: a local async function
+                // does NOT inherit the enclosing Task's isolation, so
+                // without it this runs on the cooperative pool and
+                // assumeIsolated traps (build #67 launch crash).
+                // Isolated to the main actor, the continuation body
+                // runs synchronously on the main executor before
+                // suspending, which is what makes assumeIsolated
+                // sound here. The seek completion resumes the
+                // continuation (thread-safe); the awaiting task then
+                // continues on the main actor.
+                @MainActor
                 func seekOnce(tolerance: CMTime) async -> Bool {
                     await withCheckedContinuation { continuation in
-                        // withCheckedContinuation runs its body
-                        // synchronously on the caller's executor (here
-                        // the main actor), so assumeIsolated is sound
-                        // and keeps the isolated engine access legal.
                         MainActor.assumeIsolated {
                             self.engine.seek(
                                 to: CMTime(seconds: seekPosition, preferredTimescale: 600),
