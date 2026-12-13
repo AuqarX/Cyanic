@@ -19,6 +19,9 @@ actor KugouAPI {
         var level: Int = 0
         var fans: Int? = nil
         var follows: Int? = nil
+        /// Cumulative listen count when the profile payload carries one.
+        /// nil = not returned (never fabricate a number).
+        var listenSongs: Int? = nil
     }
 
     struct ResolvedAudio: Sendable {
@@ -191,8 +194,17 @@ actor KugouAPI {
             isVIP: vip > 0,
             level: Self.integer(in: info, keys: ["p_grade", "grade", "user_grade", "level"]) ?? 0,
             fans: Self.integer(in: info, keys: ["fans", "fan_count", "fans_count"]),
-            follows: Self.integer(in: info, keys: ["follows", "follow_count", "friends"])
+            follows: Self.integer(in: info, keys: ["follows", "follow_count", "friends"]),
+            listenSongs: Self.listenCount(in: info)
         )
+    }
+
+    /// Cumulative listen count under whichever name the profile payload
+    /// uses; absence stays nil so the UI can fall back honestly.
+    private static func listenCount(in info: [String: Any]) -> Int? {
+        integer(in: info, keys: ["listen_count", "play_count", "playcount",
+                                 "total_play", "listen_songs", "listensongs",
+                                 "song_count", "play_num", "plays", "listen_num"])
     }
 
     /// Membership from kugouvip (`/v1/get_union_vip`, as used by the open-source KuGouMusicApi).
@@ -311,7 +323,8 @@ actor KugouAPI {
             isVIP: vipLevel > 0,
             level: Self.integer(in: info, keys: ["p_grade", "grade", "user_grade", "level"]) ?? 0,
             fans: Self.integer(in: info, keys: ["fans", "fan_count", "fans_count"]),
-            follows: Self.integer(in: info, keys: ["follows", "follow_count", "friends"])
+            follows: Self.integer(in: info, keys: ["follows", "follow_count", "friends"]),
+            listenSongs: Self.listenCount(in: info)
         )
     }
 

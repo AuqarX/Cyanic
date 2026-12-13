@@ -29,6 +29,7 @@ final class KugouSessionStore: ObservableObject {
     @Published private(set) var level = 0
     @Published private(set) var fans: Int?
     @Published private(set) var follows: Int?
+    @Published private(set) var listenSongs: Int?
     @Published private(set) var profileError: String?
     @Published private(set) var sessionRevision = 0
 
@@ -162,6 +163,7 @@ final class KugouSessionStore: ObservableObject {
         level = 0
         fans = nil
         follows = nil
+        listenSongs = nil
         profileError = nil
         isLoggedIn = false
         sessionRevision &+= 1
@@ -171,6 +173,7 @@ final class KugouSessionStore: ObservableObject {
         level = profile?.level ?? 0
         fans = profile?.fans
         follows = profile?.follows
+        listenSongs = profile?.listenSongs
         if profile == nil {
             profileError = "账号资料未获取，请刷新或重新登录"
         } else if fans == nil || follows == nil {

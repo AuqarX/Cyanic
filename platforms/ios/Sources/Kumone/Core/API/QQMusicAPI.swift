@@ -43,6 +43,9 @@ actor QQMusicAPI {
         var level: Int = 0
         var fans: Int? = nil
         var follows: Int? = nil
+        /// Cumulative listen count when the homepage payload carries one.
+        /// nil = the payload did not include it (never fabricate a number).
+        var listenSongs: Int? = nil
     }
 
     struct ResolvedAudio: Sendable {
@@ -81,6 +84,12 @@ actor QQMusicAPI {
 
     /// Whether the signed-in QQ account holds a Music membership (best effort; nil = unknown).
     func vipStatus(cookie: String) async -> Bool? {
+        await vipInfo(cookie: cookie)?.isVIP
+    }
+
+    /// Membership flag plus its real tier label （豪华绿钻 for the super
+    /// tier, 绿钻 otherwise) from the same VipQuery payload. nil = unknown.
+    func vipInfo(cookie: String) async -> (isVIP: Bool, label: String?)? {
         let fields = Self.cookieFields(cookie)
         let rawUin = fields["uin"] ?? fields["p_uin"] ?? fields["wxuin"] ?? ""
         let uin = String(rawUin.drop { !$0.isNumber })
@@ -107,7 +116,28 @@ actor QQMusicAPI {
             DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐", message: "会员状态", detail: String(preview.prefix(360)))
         }
         guard (Self.integer(in: req, keys: ["code"]) ?? 0) == 0 else { return nil }
-        return Self.containsVIPFlag(result)
+        let isVIP = Self.containsVIPFlag(result)
+        return (isVIP: isVIP, label: isVIP ? (Self.containsSuperVIPFlag(result) ? "豪华绿钻" : "绿钻") : nil)
+    }
+
+    /// The super （豪华绿钻） tier flag in a VipQuery payload: any key
+    /// mentioning "super" with a positive value.
+    private static func containsSuperVIPFlag(_ value: Any) -> Bool {
+        if let dictionary = value as? [String: Any] {
+            for (key, item) in dictionary {
+                let k = key.lowercased()
+                if k.contains("super"), !k.contains("time"), !k.contains("end"), !k.contains("expire"),
+                   let number = item as? NSNumber, number.intValue > 0 {
+                    return true
+                }
+                if containsSuperVIPFlag(item) { return true }
+            }
+            return false
+        }
+        if let array = value as? [Any] {
+            return array.contains { containsSuperVIPFlag($0) }
+        }
+        return false
     }
 
     private static func containsVIPFlag(_ value: Any) -> Bool {
@@ -736,8 +766,24 @@ actor QQMusicAPI {
             ),
             level: Self.integer(in: creator, keys: ["lvinfo", "level", "grade"]) ?? 0,
             fans: Self.integer(in: creator, keys: ["fansnum", "fans", "follower"]),
-            follows: Self.integer(in: creator, keys: ["follownum", "follow", "following"])
+            follows: Self.integer(in: creator, keys: ["follownum", "follow", "following"]),
+            listenSongs: Self.listenCount(in: [creator, info, dataObject])
         )
+    }
+
+    /// Cumulative listen count from whichever homepage container carries
+    /// it. The legacy homepage has named this field several ways over the
+    /// years; absence stays nil so the UI can fall back honestly.
+    private static func listenCount(in containers: [[String: Any]]) -> Int? {
+        let keys = ["listennum", "listen_num", "listen", "playnum", "play_num",
+                    "playcount", "play_count", "totalplay", "listen_songs",
+                    "songnum", "musictotal"]
+        for container in containers {
+            if let value = integer(in: container, keys: keys) { return value }
+            if let nested = container["mymusic"] as? [String: Any],
+               let value = integer(in: nested, keys: keys) { return value }
+        }
+        return nil
     }
 
     private func baseUserInfo(uin: String, cookie: String) async -> (nick: String?, avatar: String?)? {

@@ -11,6 +11,8 @@ final class QishuiSessionStore: ObservableObject {
     @Published private(set) var profileName: String?
     @Published private(set) var avatarURL: String?
     @Published private(set) var isVIP = false
+    @Published private(set) var follows: Int?
+    @Published private(set) var fans: Int?
     @Published private(set) var sessionRevision = 0
 
     private(set) var credential: QishuiCredential?
@@ -38,6 +40,8 @@ final class QishuiSessionStore: ObservableObject {
         profileName = profile.nickname.isEmpty ? "汽水音乐用户" : profile.nickname
         avatarURL = profile.avatarURL
         isVIP = profile.isVIP
+        follows = profile.follows
+        fans = profile.fans
         isLoggedIn = true
         persist(updated)
         sessionRevision &+= 1
@@ -67,6 +71,8 @@ final class QishuiSessionStore: ObservableObject {
         profileName = nil
         avatarURL = nil
         isVIP = false
+        follows = nil
+        fans = nil
         isLoggedIn = false
         ProviderSessionSupport.deleteCookie(service: keychainService)
         sessionRevision &+= 1

@@ -625,6 +625,21 @@ actor BilibiliAPI {
         )
     }
 
+    /// Upload （投稿） count for the signed-in account via the space
+    /// navnum endpoint. Best effort: nil when Bilibili does not answer
+    /// (the header then shows a placeholder instead of a fake number).
+    func archiveCount(cookie: String) async -> Int? {
+        guard let mid = Self.cookieValue("DedeUserID", from: cookie), !mid.isEmpty else {
+            return nil
+        }
+        var components = URLComponents(string: "https://api.bilibili.com/x/space/navnum")!
+        components.queryItems = [URLQueryItem(name: "mid", value: mid)]
+        guard let root = try? await requestObject(components.url!, cookie: cookie,
+                                                  referer: "https://space.bilibili.com/\(mid)"),
+              let data = root["data"] as? [String: Any] else { return nil }
+        return Self.integer(data["video"])
+    }
+
     func popularVideos(page: Int = 1, cookie: String? = nil) async throws -> [Video] {
         var components = URLComponents(string: "https://api.bilibili.com/x/web-interface/popular")!
         components.queryItems = [

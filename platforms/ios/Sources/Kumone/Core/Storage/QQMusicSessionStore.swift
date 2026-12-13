@@ -28,6 +28,10 @@ final class QQMusicSessionStore: ObservableObject {
     @Published private(set) var level = 0
     @Published private(set) var fans: Int?
     @Published private(set) var follows: Int?
+    @Published private(set) var listenSongs: Int?
+    /// Real membership tier label （豪华绿钻 / 绿钻）; nil when not a
+    /// member or the tier lookup has not answered yet.
+    @Published private(set) var vipLabel: String?
     @Published private(set) var profileError: String?
     @Published private(set) var sessionRevision = 0
 
@@ -104,7 +108,9 @@ final class QQMusicSessionStore: ObservableObject {
     private func refreshVIP() {
         guard let cookie = storedCookie else { return }
         Task { @MainActor [weak self] in
-            self?.isVIP = await QQMusicAPI.shared.vipStatus(cookie: cookie)
+            let info = await QQMusicAPI.shared.vipInfo(cookie: cookie)
+            self?.isVIP = info?.isVIP
+            self?.vipLabel = info?.label
         }
     }
 
@@ -147,9 +153,11 @@ final class QQMusicSessionStore: ObservableObject {
         profileName = nil
         avatarURL = nil
         isVIP = nil
+        vipLabel = nil
         level = 0
         fans = nil
         follows = nil
+        listenSongs = nil
         profileError = nil
         isLoggedIn = false
         sessionRevision &+= 1
@@ -159,6 +167,7 @@ final class QQMusicSessionStore: ObservableObject {
         level = profile?.level ?? 0
         fans = profile?.fans
         follows = profile?.follows
+        listenSongs = profile?.listenSongs
         if profile == nil {
             profileError = "账号资料未获取，请刷新或重新登录"
         } else if fans == nil || follows == nil {

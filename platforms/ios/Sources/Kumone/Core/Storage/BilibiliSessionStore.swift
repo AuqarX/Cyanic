@@ -27,6 +27,10 @@ final class BilibiliSessionStore: ObservableObject {
     @Published private(set) var level = 0
     @Published private(set) var following = 0
     @Published private(set) var fans = 0
+    /// Upload （投稿） and favorite-folder （收藏夹） counts for the
+    /// profile header. nil until fetched / when Bilibili does not answer.
+    @Published private(set) var archiveCount: Int?
+    @Published private(set) var favoriteFolderCount: Int?
     @Published private(set) var sessionRevision = 0
 
     var membershipTitle: String? {
@@ -147,6 +151,19 @@ final class BilibiliSessionStore: ObservableObject {
         applyCounts(profile)
         isLoggedIn = true
         sessionRevision &+= 1
+        await refreshSpaceCounts()
+    }
+
+    /// Best-effort header counts （投稿 / 收藏夹）; failures keep the
+    /// previous values instead of blanking the header.
+    func refreshSpaceCounts() async {
+        guard let storedCookie else { return }
+        if let archives = await BilibiliAPI.shared.archiveCount(cookie: storedCookie) {
+            archiveCount = archives
+        }
+        if let folders = try? await BilibiliAPI.shared.favoriteFolders(cookie: storedCookie) {
+            favoriteFolderCount = folders.count
+        }
     }
 
     private func applyCounts(_ profile: BilibiliAPI.Profile?) {
@@ -176,6 +193,8 @@ final class BilibiliSessionStore: ObservableObject {
         level = 0
         following = 0
         fans = 0
+        archiveCount = nil
+        favoriteFolderCount = nil
         isLoggedIn = false
         sessionRevision &+= 1
     }

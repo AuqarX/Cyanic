@@ -53,6 +53,10 @@ struct QishuiProfile {
     let nickname: String
     let avatarURL: String?
     let isVIP: Bool
+    /// Follow / follower counts when /luna/pc/me carries them.
+    /// nil = not returned (never fabricate a number).
+    var follows: Int? = nil
+    var fans: Int? = nil
 
     var userID: String { id }
 }

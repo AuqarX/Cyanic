@@ -83,7 +83,27 @@ final class QishuiAuthService {
             id: id,
             nickname: QishuiFields.text(info["nickname"] ?? info["name"]) ?? "",
             avatarURL: avatar,
-            isVIP: QishuiFields.bool(info["is_vip"] ?? info["vip"])
+            isVIP: QishuiFields.bool(info["is_vip"] ?? info["vip"]),
+            follows: Self.count(in: info, keys: ["following_count", "follow_count",
+                                                 "following", "follows", "follow_num",
+                                                 "following_num"]),
+            fans: Self.count(in: info, keys: ["follower_count", "fans_count", "fans",
+                                              "follower", "fans_num", "follower_num"])
         )
+    }
+
+    /// Follow/follower counts live on my_info itself or one level down
+    /// in the nested account objects, depending on the endpoint shape.
+    private static func count(in info: [String: Any], keys: [String]) -> Int? {
+        for key in keys {
+            if let value = QishuiFields.int(info[key]) { return value }
+        }
+        for nestedKey in ["user_info", "account_info", "account"] {
+            guard let nested = info[nestedKey] as? [String: Any] else { continue }
+            for key in keys {
+                if let value = QishuiFields.int(nested[key]) { return value }
+            }
+        }
+        return nil
     }
 }

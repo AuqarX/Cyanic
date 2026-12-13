@@ -35,6 +35,11 @@ struct MyProfileView: View {
     @ObservedObject private var stats = ListeningStatsStore.shared
     @State private var signedInTarget: SignedInTarget?
     @State private var showAccountPlaylists = false
+    /// Per-platform header counts loaded with the same playlist APIs the
+    /// playlist sections use, so the header 歌单 number always matches
+    /// the section header below it. Missing = not loaded / failed.
+    @State private var headerPlaylistCounts: [LXCatalogPlatform: Int] = [:]
+    @State private var headerLikedCounts: [LXCatalogPlatform: Int] = [:]
     private enum SignedInTarget: String, Identifiable { case qq, kugou, bilibili; var id: String { rawValue } }
     private enum ProfileMoreRoute: String, Identifiable, Hashable {
         case rank, report, workout, support, devices
@@ -422,35 +427,11 @@ struct MyProfileView: View {
             case .wy:
                 neteaseProfile
             case .kg:
-                sessionProfile(
-                    name: kugou.profileName,
-                    avatar: kugou.avatarURL,
-                    loggedIn: kugou.isLoggedIn,
-                    vip: kugou.isVIP,
-                    brand: "BrandKugou",
-                    title: "酷狗音乐",
-                    stats: platformStats(level: kugou.level, playlists: nil, hearts: nil, listens: nil, follows: kugou.follows, fans: kugou.fans)
-                ) { showKugouLogin = true }
+                kugouProfile
             case .tx:
-                sessionProfile(
-                    name: qqMusic.profileName,
-                    avatar: qqMusic.avatarURL,
-                    loggedIn: qqMusic.isLoggedIn,
-                    vip: qqMusic.isVIP == true,
-                    brand: "BrandQQ",
-                    title: "QQ 音乐",
-                    stats: platformStats(level: qqMusic.level, playlists: nil, hearts: nil, listens: nil, follows: qqMusic.follows, fans: qqMusic.fans)
-                ) { showQQMusicLogin = true }
+                qqProfile
             case .sd:
-                sessionProfile(
-                    name: qishui.profileName,
-                    avatar: qishui.avatarURL,
-                    loggedIn: qishui.isLoggedIn,
-                    vip: qishui.isVIP,
-                    brand: "BrandQishui",
-                    title: "汽水音乐",
-                    stats: platformStats(level: 0, playlists: nil, hearts: nil, listens: nil, follows: 0, fans: 0)
-                ) { showQishuiLogin = true }
+                qishuiProfile
                 if qishui.isLoggedIn {
                     QishuiAccountLibrary()
                 }
@@ -552,191 +533,345 @@ struct MyProfileView: View {
         }
     }
 
-    private func sessionProfile(
+    // MARK: - Unified platform profile header
+
+    /// One header slot: a real metric label plus its count.
+    /// nil renders "—" — the layout skeleton stays, no fake numbers.
+    private struct HeaderSlot {
+        let label: String
+        let value: Int?
+    }
+
+    /// The NetEase header layout, shared by every platform: avatar
+    /// centered, two counts on each side (top-leading / bottom-leading /
+    /// top-trailing / bottom-trailing), nickname + level capsule below,
+    /// then the membership badge (or a plain membership line). The
+    /// NetEase header above stays untouched as the reference layout.
+    @ViewBuilder
+    private func platformProfileHeader(
         name: String?,
         avatar: String?,
-        loggedIn: Bool,
-        vip: Bool,
         brand: String,
         title: String,
-        stats: [ProfileStat] = [],
+        loggedIn: Bool,
+        level: Int,
+        membershipBadge: String?,
+        membershipText: String?,
+        topLeading: HeaderSlot,
+        bottomLeading: HeaderSlot,
+        topTrailing: HeaderSlot,
+        bottomTrailing: HeaderSlot,
+        caption: String? = nil,
+        statsLink: LXCatalogPlatform? = nil,
+        avatarAction: @escaping () -> Void,
         login: @escaping () -> Void
     ) -> some View {
         // 账号信息平铺在页面背景上，不套液态玻璃卡片。
         VStack(spacing: 10) {
-                Group {
-                    if loggedIn, let avatar {
-                        CachedAsyncImage(url: avatar.resizedImageURL(384)) {
-                            BrandIconView(name: brand)
-                        }
-                    } else {
-                        BrandIconView(name: brand)
-                    }
-                }
-                .frame(width: 76, height: 76)
-                .clipShape(Circle())
-                .overlay(Circle().strokeBorder(.white.opacity(0.22), lineWidth: 1))
-                .contentShape(Circle())
-                .onTapGesture { previewAvatar(urlString: avatar, title: name ?? title) }
+            headerStatsRow(avatar: avatar, brand: brand, loggedIn: loggedIn,
+                           topLeading: topLeading, bottomLeading: bottomLeading,
+                           topTrailing: topTrailing, bottomTrailing: bottomTrailing,
+                           statsLink: statsLink, avatarAction: avatarAction)
 
-                HStack(spacing: 6) {
-                    Text(loggedIn ? (name ?? title) : "未登录\(title)")
-                        .font(.title3.weight(.bold))
-                        .lineLimit(1)
-                    if loggedIn, vip { ProfileCardMembershipBadge(title: "豪华绿钻") }
-                }
-                Text(loggedIn ? (vip ? "会员" : "非会员") : "登录后同步这个平台的歌单")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if loggedIn, !stats.isEmpty {
-                    if brand == "BrandQQ" || brand == "BrandKugou" {
-                        NavigationLink {
-                            ProviderProfileStatusView(platform: brand == "BrandQQ" ? .tx : .kg)
-                        } label: {
-                            profileStatRow(stats)
-                        }.buttonStyle(.plain)
-                    } else {
-                        profileStatRow(stats)
-                    }
-                }
-
-                // 已登录不再显示「重新登录」按钮；重新登录与退出登录
-                // 统一在设置「账号与平台」的平台账号分区内管理。
-                if !loggedIn {
-                    Button(action: login) {
-                        Label("登录\(title)", systemImage: "person.badge.plus")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 7)
-                            .background(.primary.opacity(0.06), in: Capsule())
-                    }
-                    .buttonStyle(.pressable)
-                    .accessibilityLabel("登录\(title)")
+            HStack(spacing: 6) {
+                Text(loggedIn ? (name ?? title) : "未登录\(title)")
+                    .font(.title3.weight(.bold))
+                    .lineLimit(1)
+                if loggedIn, level > 0 {
+                    Text("Lv.\(level)")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Theme.accent.opacity(0.14), in: Capsule())
                 }
             }
-            .frame(maxWidth: .infinity)
-    }
 
-    /// 咪咕音乐：登录走官方网页并保存会话；曲库与播放仍使用公开接口。
-    private var miguProfile: some View {
-        // 账号信息平铺在页面背景上，不套液态玻璃卡片。
-        VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    BrandIconView(name: "BrandMigu")
-                        .frame(width: 44, height: 44)
-                        .clipShape(Circle())
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(migu.isLoggedIn ? (migu.profileName ?? "咪咕音乐") : "未登录咪咕音乐")
-                            .font(.headline)
-                            .lineLimit(1)
-                        Text(migu.isLoggedIn ? "账号会话已保存" : "登录后可保存咪咕账号会话")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    // 已登录不再显示重新登录/退出入口；两者统一在
-                    // 设置「账号与平台」的平台账号分区内管理。
-                    if !migu.isLoggedIn {
-                        Button {
-                            showMiguLogin = true
-                        } label: {
-                            Image(systemName: "person.badge.plus")
-                                .font(.title3)
-                                .foregroundStyle(Theme.accent)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("登录咪咕音乐")
-                    }
-                }
-                Text("咪咕音乐使用公开曲库搜索与播放；登录只保存账号会话，歌单同步暂未开放。")
+            if loggedIn, let membershipBadge {
+                ProfileCardMembershipBadge(title: membershipBadge)
+            } else if let membershipText {
+                Text(membershipText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            if let caption {
+                Text(caption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            // 已登录不再显示「重新登录」按钮；重新登录与退出登录
+            // 统一在设置「账号与平台」的平台账号分区内管理。
+            if !loggedIn {
+                Button(action: login) {
+                    Label("登录\(title)", systemImage: "person.badge.plus")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                        .background(.primary.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.pressable)
+                .accessibilityLabel("登录\(title)")
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 4)
+    }
+
+    private func headerStatsRow(
+        avatar: String?,
+        brand: String,
+        loggedIn: Bool,
+        topLeading: HeaderSlot,
+        bottomLeading: HeaderSlot,
+        topTrailing: HeaderSlot,
+        bottomTrailing: HeaderSlot,
+        statsLink: LXCatalogPlatform?,
+        avatarAction: @escaping () -> Void
+    ) -> some View {
+        HStack(alignment: .center, spacing: 18) {
+            // Slot columns link to the platform status page (QQ/Kugou,
+            // as before); the avatar stays outside the links so its own
+            // tap (preview / account page) keeps working.
+            slotColumn(top: topLeading, bottom: bottomLeading, statsLink: statsLink)
+
+            Group {
+                if loggedIn, let avatar {
+                    CachedAsyncImage(url: avatar.resizedImageURL(384)) {
+                        BrandIconView(name: brand)
+                    }
+                } else {
+                    BrandIconView(name: brand)
+                }
+            }
+            .frame(width: 100, height: 100)
+            .clipShape(Circle())
+            .overlay(Circle().strokeBorder(.white.opacity(0.65), lineWidth: 3))
+            .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
+            .contentShape(Circle())
+            .onTapGesture { avatarAction() }
+
+            slotColumn(top: topTrailing, bottom: bottomTrailing, statsLink: statsLink)
+        }
+        .padding(.vertical, 16)
+    }
+
+    @ViewBuilder
+    private func slotColumn(top: HeaderSlot, bottom: HeaderSlot, statsLink: LXCatalogPlatform?) -> some View {
+        let column = VStack(spacing: 22) {
+            headerSlot(top)
+            headerSlot(bottom)
+        }
+        .frame(maxWidth: .infinity)
+        if let statsLink {
+            NavigationLink {
+                ProviderProfileStatusView(platform: statsLink)
+            } label: {
+                column
+            }
+            .buttonStyle(.plain)
+        } else {
+            column
+        }
+    }
+
+    private func headerSlot(_ slot: HeaderSlot) -> some View {
+        VStack(spacing: 4) {
+            Text(slot.value.map(Self.groupedCount) ?? "—")
+                .font(.system(size: 20, weight: .bold, design: .rounded))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Text(slot.label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityLabel("\(slot.label) \(slot.value.map(Self.groupedCount) ?? "暂无数据")")
+    }
+
+    private static func groupedCount(_ value: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.groupingSeparator = ","
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    // MARK: Per-platform headers
+
+    private var qqProfile: some View {
+        platformProfileHeader(
+            name: qqMusic.profileName,
+            avatar: qqMusic.avatarURL,
+            brand: "BrandQQ",
+            title: "QQ 音乐",
+            loggedIn: qqMusic.isLoggedIn,
+            level: qqMusic.level,
+            membershipBadge: qqMusic.isVIP == true ? (qqMusic.vipLabel ?? "绿钻") : nil,
+            membershipText: qqMusic.isLoggedIn
+                ? (qqMusic.isVIP == false ? "非会员" : nil)
+                : "登录后同步这个平台的歌单",
+            topLeading: HeaderSlot(label: "关注", value: qqMusic.follows),
+            bottomLeading: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.tx]),
+            topTrailing: HeaderSlot(label: "粉丝", value: qqMusic.fans),
+            bottomTrailing: qqMusic.listenSongs != nil
+                ? HeaderSlot(label: "听歌", value: qqMusic.listenSongs)
+                : HeaderSlot(label: "喜欢", value: headerLikedCounts[.tx]),
+            statsLink: .tx,
+            avatarAction: { previewAvatar(urlString: qqMusic.avatarURL, title: qqMusic.profileName ?? "QQ 音乐") },
+            login: { showQQMusicLogin = true }
+        )
+        .task(id: headerLoadKey(.tx)) { await loadHeaderCounts(.tx) }
+    }
+
+    private var kugouProfile: some View {
+        platformProfileHeader(
+            name: kugou.profileName,
+            avatar: kugou.avatarURL,
+            brand: "BrandKugou",
+            title: "酷狗音乐",
+            loggedIn: kugou.isLoggedIn,
+            level: kugou.level,
+            membershipBadge: kugou.isVIP ? "酷狗 VIP" : nil,
+            membershipText: kugou.isLoggedIn
+                ? (kugou.isVIP ? nil : "非会员")
+                : "登录后同步这个平台的歌单",
+            topLeading: HeaderSlot(label: "关注", value: kugou.follows),
+            bottomLeading: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.kg]),
+            topTrailing: HeaderSlot(label: "粉丝", value: kugou.fans),
+            bottomTrailing: kugou.listenSongs != nil
+                ? HeaderSlot(label: "听歌", value: kugou.listenSongs)
+                : HeaderSlot(label: "喜欢", value: headerLikedCounts[.kg]),
+            statsLink: .kg,
+            avatarAction: { previewAvatar(urlString: kugou.avatarURL, title: kugou.profileName ?? "酷狗音乐") },
+            login: { showKugouLogin = true }
+        )
+        .task(id: headerLoadKey(.kg)) { await loadHeaderCounts(.kg) }
+    }
+
+    private var qishuiProfile: some View {
+        platformProfileHeader(
+            name: qishui.profileName,
+            avatar: qishui.avatarURL,
+            brand: "BrandQishui",
+            title: "汽水音乐",
+            loggedIn: qishui.isLoggedIn,
+            level: 0,
+            membershipBadge: qishui.isVIP ? "汽水会员" : nil,
+            membershipText: qishui.isLoggedIn
+                ? (qishui.isVIP ? nil : "非会员")
+                : "登录后同步这个平台的歌单",
+            topLeading: HeaderSlot(label: "关注", value: qishui.follows),
+            bottomLeading: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.sd]),
+            topTrailing: HeaderSlot(label: "粉丝", value: qishui.fans),
+            bottomTrailing: HeaderSlot(label: "喜欢", value: headerLikedCounts[.sd]),
+            avatarAction: { previewAvatar(urlString: qishui.avatarURL, title: qishui.profileName ?? "汽水音乐") },
+            login: { showQishuiLogin = true }
+        )
+        .task(id: headerLoadKey(.sd)) { await loadHeaderCounts(.sd) }
+    }
+
+    /// 咪咕音乐：登录走官方网页并保存会话；曲库与播放仍使用公开接口，
+    /// 账号统计暂无接口来源，四槽位如实显示「—」。
+    private var miguProfile: some View {
+        platformProfileHeader(
+            name: migu.profileName,
+            avatar: nil,
+            brand: "BrandMigu",
+            title: "咪咕音乐",
+            loggedIn: migu.isLoggedIn,
+            level: 0,
+            membershipBadge: nil,
+            membershipText: migu.isLoggedIn ? "账号会话已保存" : "登录后可保存咪咕账号会话",
+            topLeading: HeaderSlot(label: "关注", value: nil),
+            bottomLeading: HeaderSlot(label: "歌单", value: nil),
+            topTrailing: HeaderSlot(label: "粉丝", value: nil),
+            bottomTrailing: HeaderSlot(label: "听歌", value: nil),
+            caption: "咪咕音乐使用公开曲库搜索与播放；登录只保存账号会话，歌单同步暂未开放。",
+            avatarAction: {},
+            login: { showMiguLogin = true }
+        )
     }
 
     private var bilibiliProfile: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // 账号信息平铺在页面背景上，不套液态玻璃卡片。
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    Group {
-                        if bilibili.isLoggedIn, let avatar = bilibili.avatarURL {
-                            CachedAsyncImage(url: avatar.resizedImageURL(176)) {
-                                BrandIconView(name: "BrandBilibili")
-                            }
-                        } else {
-                            BrandIconView(name: "BrandBilibili")
-                        }
-                    }
-                    .frame(width: 44, height: 44)
-                    .clipShape(Circle())
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(bilibili.isLoggedIn ? (bilibili.profileName ?? "哔哩哔哩") : "未登录哔哩哔哩")
-                                .font(.headline)
-                                .lineLimit(1)
-                            if bilibili.isLoggedIn, let title = bilibili.membershipTitle {
-                                ProfileCardMembershipBadge(title: title)
-                            }
-                            if bilibili.isLoggedIn, bilibili.level > 0 {
-                                Text("Lv.\(bilibili.level)")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(Theme.accent)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Theme.accent.opacity(0.14), in: Capsule())
-                            }
-                        }
-                        if !bilibili.isLoggedIn {
-                            Text("登录后同步账号资料")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else if bilibili.membershipTitle == nil {
-                            Text("非会员")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                    Button {
-                        if bilibili.isLoggedIn { signedInTarget = .bilibili } else { showBilibiliLogin = true }
-                    } label: {
-                        Image(systemName: bilibili.isLoggedIn ? "person.crop.circle" : "person.badge.plus")
-                            .font(.title3)
-                            .foregroundStyle(bilibili.isLoggedIn ? .green : Theme.accent)
-                    }
-                    .buttonStyle(.plain)
-                }
-                if bilibili.isLoggedIn {
-                    profileStatRow(platformStats(
-                        level: bilibili.level, playlists: nil, hearts: nil, listens: 0,
-                        follows: bilibili.following, fans: bilibili.fans
-                    ))
-                }
+            platformProfileHeader(
+                name: bilibili.profileName,
+                avatar: bilibili.avatarURL,
+                brand: "BrandBilibili",
+                title: "哔哩哔哩",
+                loggedIn: bilibili.isLoggedIn,
+                level: bilibili.level,
+                membershipBadge: bilibili.isLoggedIn ? bilibili.membershipTitle : nil,
+                membershipText: bilibili.isLoggedIn
+                    ? (bilibili.membershipTitle == nil ? "非会员" : nil)
+                    : "登录后同步账号资料",
+                topLeading: HeaderSlot(label: "关注", value: bilibili.isLoggedIn ? bilibili.following : nil),
+                bottomLeading: HeaderSlot(label: "收藏夹", value: bilibili.favoriteFolderCount),
+                topTrailing: HeaderSlot(label: "粉丝", value: bilibili.isLoggedIn ? bilibili.fans : nil),
+                bottomTrailing: HeaderSlot(label: "投稿", value: bilibili.archiveCount),
+                avatarAction: {
+                    if bilibili.isLoggedIn { signedInTarget = .bilibili } else { showBilibiliLogin = true }
+                },
+                login: { showBilibiliLogin = true }
+            )
+            .task(id: "bilibili-\(bilibili.isLoggedIn)") {
+                if bilibili.isLoggedIn { await bilibili.refreshProfile() }
             }
             BilibiliCloudPlaylistsCard()
         }
     }
 
-    private struct ProfileStat: Identifiable {
-        let title: String
-        let value: String
-        var id: String { title }
+    // MARK: Header count loading
+
+    /// Keyed on login state only: loadHeaderCounts calls refreshProfile,
+    /// which bumps sessionRevision — keying on the revision would make
+    /// the task retrigger itself forever. Platform switches rebuild the
+    /// home via platformHome's identity, so counts still reload then.
+    private func headerLoadKey(_ platform: LXCatalogPlatform) -> String {
+        switch platform {
+        case .tx: return "tx-\(qqMusic.isLoggedIn)"
+        case .kg: return "kg-\(kugou.isLoggedIn)"
+        case .sd: return "sd-\(qishui.isLoggedIn)"
+        default: return platform.rawValue
+        }
     }
 
-    /// Hide a count the platform did not return. A real zero still shows for
-    /// playlists and hearts, which are loaded locally.
-    private func platformStats(level: Int, playlists: Int?, hearts: Int?, listens: Int?, follows: Int?, fans: Int?) -> [ProfileStat] {
-        var items: [ProfileStat] = []
-        if level > 0 { items.append(.init(title: "等级", value: "Lv.\(level)")) }
-        if let playlists { items.append(.init(title: "歌单", value: "\(playlists)")) }
-        if let hearts { items.append(.init(title: "红心", value: "\(hearts)")) }
-        if let listens { items.append(.init(title: "听歌", value: "\(listens)")) }
-        if let follows { items.append(.init(title: "关注", value: "\(follows)")) }
-        if let fans { items.append(.init(title: "粉丝", value: "\(fans)")) }
-        return items
+    /// Loads the header's 歌单 / 喜欢 counts with the exact playlist APIs
+    /// (and the same de-duplication) the playlist sections below use, so
+    /// both numbers always agree. Failures leave the slots on "—".
+    @MainActor
+    private func loadHeaderCounts(_ platform: LXCatalogPlatform) async {
+        switch platform {
+        case .tx:
+            guard qqMusic.isLoggedIn else { return }
+            await qqMusic.refreshProfile()
+            guard let cookie = qqMusic.cookie,
+                  let lists = try? await QQMusicAPI.shared.userPlaylists(cookie: cookie) else { return }
+            var seen = Set<String>()
+            let unique = lists.filter { seen.insert($0.id).inserted }
+            headerPlaylistCounts[.tx] = unique.count
+            headerLikedCounts[.tx] = unique.first { $0.name.contains("我喜欢") }?.count
+        case .kg:
+            guard kugou.isLoggedIn else { return }
+            await kugou.refreshProfile()
+            guard let cookie = await kugou.cookieWithDevice(),
+                  let lists = try? await KugouAPI.shared.userPlaylists(cookie: cookie) else { return }
+            var seen = Set<String>()
+            let unique = lists.filter { seen.insert($0.id).inserted }
+            headerPlaylistCounts[.kg] = unique.count
+            headerLikedCounts[.kg] = unique.first { $0.name.contains("我喜欢") }?.count
+        case .sd:
+            guard qishui.isLoggedIn else { return }
+            await qishui.refreshProfile()
+            guard let credential = qishui.credential,
+                  let lists = try? await QishuiCatalogService.myPlaylists(credential: credential) else { return }
+            headerPlaylistCounts[.sd] = lists.count
+            headerLikedCounts[.sd] = lists.first { $0.isLiked }?.trackCount
+        default:
+            break
+        }
     }
 
     private func previewAvatar() {
@@ -759,28 +894,6 @@ struct MyProfileView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-    }
-
-    private func profileStatRow(_ items: [ProfileStat]) -> some View {
-        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-            ForEach(items) { item in
-                metric(title: item.title, value: item.value)
-            }
-        }
-    }
-
-    private func metric(title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(value)
-                .font(.headline.weight(.bold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// 功能入口：四个原生液态玻璃小球，居中排在账号信息与分区歌单之间。
