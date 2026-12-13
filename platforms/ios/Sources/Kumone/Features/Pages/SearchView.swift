@@ -370,18 +370,35 @@ final class SearchDockStore: ObservableObject {
     private init() {}
 }
 
+/// 搜索框形态。tabBar：搜索 tab 根，系统搜索框由 TabView 层
+/// searchable 接管做底栏液态玻璃形变，本页不挂自己的
+/// searchable，文本与焦点走外部 binding（主窗口持有）。
+/// drawer：导航栈内的系统搜索框（iPad 全屏盖层 / 分屏内嵌）。
+/// inline：被 push 进已有栈，顶部自绘搜索条——同一栈内只能
+/// 有一个系统 searchable，两个 UISearchController 争抢导航栏
+/// 内联搜索框会触发 “already borrowed” 崩溃。
+enum SearchFieldMode {
+    case tabBar
+    case drawer
+    case inline
+}
+
 struct SearchView: View {
     @StateObject private var model: SearchViewModel
     @StateObject private var history = SearchHistoryStore.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dismissSearchAction) private var dismissSearchAction
+    @Environment(\.isSearching) private var isSearching
     @State private var searchText: String = ""
     /// 内嵌在底栏里时（不是全屏盖层），左上角返回改走这条回调。
     private let onClose: (() -> Void)?
-    /// 被 push 进已有导航栈时为 false：同一栈内只能有一个系统
-    /// searchable，两个 UISearchController 争抢导航栏内联搜索框会
-    /// 触发 “already borrowed” 崩溃；false 时改用顶部自绘搜索条。
-    private let usesSystemSearchField: Bool
+    private let fieldMode: SearchFieldMode
+    /// tabBar 形态的外部文本/焦点（TabView 层 searchable 的
+    /// binding）；其余形态为 nil，走本页自己的状态。
+    private let externalText: Binding<String>?
+    private let externalFocused: FocusState<Bool>.Binding?
+    /// tabBar 形态下系统解除搜索呈现（点取消）时的收尾回调。
+    private let onSearchPresentationEnded: (() -> Void)?
 #if os(iOS)
     /// 底栏搜索框里的输入；底栏和搜索页共用这一份，谁改都能同步。
     @ObservedObject private var searchDock = SearchDockStore.shared
@@ -389,13 +406,20 @@ struct SearchView: View {
     @EnvironmentObject private var settings: SettingsManager
     @FocusState private var searchFieldFocused: Bool
     @State private var biliSelected = false
+    @State private var didAutoFocusDrawer = false
     @EnvironmentObject private var player: PlayerService
 #endif
-    init(query: String, onClose: (() -> Void)? = nil, usesSystemSearchField: Bool = true) {
+    init(query: String, onClose: (() -> Void)? = nil, fieldMode: SearchFieldMode = .drawer,
+         externalText: Binding<String>? = nil,
+         externalFocused: FocusState<Bool>.Binding? = nil,
+         onSearchPresentationEnded: (() -> Void)? = nil) {
         _model = StateObject(wrappedValue: SearchViewModel(query: query))
-        _searchText = State(initialValue: query)
+        _searchText = State(initialValue: externalText?.wrappedValue ?? query)
         self.onClose = onClose
-        self.usesSystemSearchField = usesSystemSearchField
+        self.fieldMode = fieldMode
+        self.externalText = externalText
+        self.externalFocused = externalFocused
+        self.onSearchPresentationEnded = onSearchPresentationEnded
     }
 
     var body: some View {
@@ -420,18 +444,21 @@ struct SearchView: View {
             .padding(.top, 8)
         }
         #if os(iOS)
-        // 系统搜索框只在栈根形态用（搜索 tab 根 / 全屏盖层根）：
-        // 搜索 tab 里它形变进底栏。被 push 进已有栈时
-        // （usesSystemSearchField == false）不用系统搜索框，改用顶部
-        // 自绘搜索条，避免与栈内其他 searchable 冲突崩溃。
+        // 下滑内容时键盘跟手收起、搜索呈现保持，内容位移与
+        // 键盘同一条曲线，过渡不跳变。
+        .scrollDismissesKeyboard(.interactively)
+        // 系统搜索框的归属按形态分：tabBar 形态归 TabView 层
+        // （本页不挂 searchable，否则会被本栈接管成导航栏
+        // 抽屉、与底栏条双实例重影）；drawer 形态挂本页的
+        // 系统搜索框；inline 形态用顶部自绘搜索条。
         // onClose 只决定左上角返回走哪条路，与搜索框形态无关。
         .modifier(SearchDockFieldModifier(
-            isEnabled: usesSystemSearchField,
+            isEnabled: fieldMode == .drawer,
             text: $searchText,
             focused: $searchFieldFocused
         ))
         .safeAreaInset(edge: .top) {
-            if !usesSystemSearchField {
+            if fieldMode == .inline {
                 searchBar
                     .padding(.bottom, 8)
                     .background(.ultraThinMaterial)
@@ -447,15 +474,39 @@ struct SearchView: View {
         }
         #endif
         #if os(iOS)
+        // 查询文本只有一个真相源：drawer 形态走 SearchDockStore
+        // （iPad 盖层与主窗口共享），tabBar 形态走主窗口的外部
+        // binding（系统搜索框直接写它）。本页 searchText 只做
+        // 镜像与结果驱动，不再双向往返写系统搜索框的 binding。
         .onChange(of: searchDock.query) { newValue in
-            guard newValue != searchText else { return }
+            guard fieldMode == .drawer, newValue != searchText else { return }
             searchText = newValue
+        }
+        .onChange(of: externalText?.wrappedValue) { newValue in
+            guard let newValue, newValue != searchText else { return }
+            searchText = newValue
+        }
+        .onChange(of: isSearching) { searching in
+            if !searching, fieldMode == .tabBar {
+                onSearchPresentationEnded?()
+            }
+        }
+        .onAppear {
+            // drawer 形态（盖层/内嵌）打开即聚焦弹键盘；只在
+            // 首次出现时做，从详情 pop 回来不重复弹。
+            if fieldMode == .drawer, !didAutoFocusDrawer {
+                didAutoFocusDrawer = true
+                searchFieldFocused = true
+            }
         }
         #endif
         .onChange(of: searchText) { newValue in
             model.setQuery(newValue)
             #if os(iOS)
-            if searchDock.query != newValue { searchDock.query = newValue }
+            if fieldMode == .drawer, searchDock.query != newValue { searchDock.query = newValue }
+            if let externalText, externalText.wrappedValue != newValue {
+                externalText.wrappedValue = newValue
+            }
             #endif
         }
         .navigationTitle("")
@@ -859,22 +910,16 @@ struct SearchView: View {
         .contentShape(Rectangle())
     }
 
+    /// 收键盘只走 SwiftUI 焦点这一套真相：UIKit 的
+    /// resignFirstResponder 收了键盘、FocusState 却仍是 true，
+    /// 下一轮布局 SwiftUI 会重新断言第一响应者，搜索呈现被
+    /// 反复拉起放下（过渡闪烁与退出跳变的推手）。
     private func resignSearchInput() {
         #if os(iOS)
-        UIApplication.shared.sendAction(
-            #selector(UIResponder.resignFirstResponder),
-            to: nil,
-            from: nil,
-            for: nil
-        )
-        DispatchQueue.main.async {
-            UIApplication.shared.sendAction(
-                #selector(UIResponder.resignFirstResponder),
-                to: nil,
-                from: nil,
-                for: nil
-            )
+        if let externalFocused {
+            externalFocused.wrappedValue = false
         }
+        searchFieldFocused = false
         #endif
     }
 
@@ -940,8 +985,9 @@ private struct SearchSkeletonRow: View {
 }
 
 #if os(iOS)
-/// 全屏盖层才用系统搜索框；内嵌在底栏里时输入框就在底栏上，
-/// 这里整个跳过，免得屏幕上下各挂一个搜索框。
+/// drawer 形态（iPad 全屏盖层 / 分屏内嵌）的系统搜索框：
+/// 落回导航栏抽屉。tabBar 形态的搜索框归 TabView 层
+/// searchable，这里整个跳过，免得同屏两个搜索框实例。
 private struct SearchDockFieldModifier: ViewModifier {
     let isEnabled: Bool
     @Binding var text: String
@@ -950,10 +996,6 @@ private struct SearchDockFieldModifier: ViewModifier {
     func body(content: Content) -> some View {
         if isEnabled {
             content
-                // placement 用系统默认：在搜索角色 tab 里搜索条
-                // 形变进底栏（贴键盘上方），在全屏盖层里落回
-                // 导航栏抽屉。写死 navigationBarDrawer 会把搜索
-                // tab 的搜索条钉在顶部、形变不出来。
                 .searchable(
                     text: $text,
                     prompt: "搜索歌曲、歌手、专辑或歌单"

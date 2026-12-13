@@ -1651,7 +1651,7 @@ struct SettingsView: View {
                 // file the system is currently displaying is never deleted
                 // out from under it.
                 #if os(iOS)
-                if #available(iOS 26.0, *) { LockScreenAnimatedArtwork.clearCache() }
+                if #available(iOS 26.0, *) { DynamicCoverResolver.clearCache() }
                 #endif
             }
             updateCacheSize()

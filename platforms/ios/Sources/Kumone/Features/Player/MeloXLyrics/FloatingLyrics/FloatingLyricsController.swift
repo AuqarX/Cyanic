@@ -336,9 +336,12 @@ final class FloatingLyricsController: NSObject {
 
     private var frameUpdateInterval: TimeInterval {
         if isActive, player.isPlaying {
+            // PiP 帧是 ImageRenderer 离屏逐帧渲染的，成本随帧率
+            // 线性涨：跟随歌词刷新率设置，但封顶 60fps 保功耗；
+            // 主界面走原生最高帧率不受此限。
             return max(
                 settings.lyricsRefreshRate.minimumInterval,
-                1.0 / 30.0
+                1.0 / 60.0
             )
         }
         return isActive ? 0.25 : 0.8

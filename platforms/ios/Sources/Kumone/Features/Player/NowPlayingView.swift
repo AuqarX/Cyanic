@@ -4154,6 +4154,8 @@ private struct PlayerMarqueeText: View {
     /// Title rows keep the VIP badge beside the name instead of the row edge.
     var fillsWidth = true
     @State private var scrollStartedAt = Date()
+    @EnvironmentObject private var player: PlayerService
+    @Environment(\.scenePhase) private var scenePhase
 
     init(
         _ text: String,
@@ -4184,7 +4186,11 @@ private struct PlayerMarqueeText: View {
                 let overflows = needed > width + 2
                 ZStack(alignment: .leading) {
                     if overflows {
-                        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                        // 走系统原生帧率（nil = 每 vsync、ProMotion
+                        // 自适应）；暂停播放或退到后台时停表，静态
+                        // 界面不持续提交帧。
+                        TimelineView(.animation(minimumInterval: nil,
+                                                paused: !player.isPlaying || scenePhase != .active)) { timeline in
                             let gap = max(72, width * 0.5)
                             let travel = needed + gap
                             let duration = max(4.0, Double(travel) / 32)

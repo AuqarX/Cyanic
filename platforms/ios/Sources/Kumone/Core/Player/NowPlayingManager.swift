@@ -344,38 +344,23 @@ final class NowPlayingManager {
             if external == nil { MPNowPlayingInfoCenter.default().nowPlayingInfo = info }
             return
         }
-        // Real provider dynamic covers first (NetEase, then QQ); the
-        // synthetic loop is the fallback when a track has none. Both
-        // share the one lock-screen switch above, and both revalidate
-        // generation / track / switches before publishing.
-        let realArtworks = await DynamicCoverResolver.artworks(
+        // One resolver for the whole dynamic cover: real provider
+        // covers first (NetEase, then QQ), synthetic loop from the
+        // static cover when a track has none. Revalidate generation /
+        // track / switches before publishing.
+        let resolved = await DynamicCoverResolver.artworks(
             for: track,
-            fallbackPreview: image,
+            fallbackImage: image,
             lowResolution: settings.lockScreenAnimatedArtworkLowResolution
         )
         guard !Task.isCancelled, artworkGeneration == generation,
               currentTrack?.playbackKey == track.playbackKey,
               settings.lockScreenImmersiveArtwork,
               settings.lockScreenAnimatedArtworkAutoPlay else { return }
-        let artworks: [String: MPMediaItemAnimatedArtwork]
-        let artworkSource: String
-        if !realArtworks.isEmpty {
-            artworks = realArtworks
-            artworkSource = "真动态封面（平台发布）"
-        } else {
-            artworks = await LockScreenAnimatedArtwork.artworks(
-                for: image,
-                key: track.playbackKey,
-                lowResolution: settings.lockScreenAnimatedArtworkLowResolution
-            )
-            artworkSource = "合成动态封面（静态图循环）"
-            guard !Task.isCancelled, artworkGeneration == generation,
-                  currentTrack?.playbackKey == track.playbackKey,
-                  settings.lockScreenImmersiveArtwork,
-                  settings.lockScreenAnimatedArtworkAutoPlay else { return }
-        }
+        let artworks = resolved.artworks
+        let artworkSource = resolved.usedRealCover ? "真动态封面（平台发布）" : "合成动态封面（静态图循环）"
         // Publish under the official constants only, and only where the
-        // system declares support; LockScreenAnimatedArtwork keys its
+        // system declares support; DynamicCoverResolver keys its
         // results by these same constants.
         let supported = Set(keys)
         if let artwork = artworks[MPNowPlayingInfoProperty3x4AnimatedArtwork],

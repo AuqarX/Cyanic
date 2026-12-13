@@ -37,7 +37,9 @@ final class FloatingLyricsFrameRenderer {
             )
             .environment(player)
             .environment(settings)
-            .environment(\.effectiveLyricsRefreshRate, .fps30)
+            // 与 frameUpdateInterval 的 60fps 封顶对齐：帧内逐字
+            // 时间线按 60 步进，不再被 30 的内层间隔拖出顿挫。
+            .environment(\.effectiveLyricsRefreshRate, .fps60)
 
         let imageRenderer = ImageRenderer(content: content)
         imageRenderer.scale = 1

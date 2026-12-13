@@ -112,11 +112,12 @@ struct LXPlaylistDetailView: View {
                     shareAccessibilityLabel: "分享歌单",
                     shareCopiedToast: "歌单信息已复制"
                 )
-                // 顶栏锚定安全区顶：ZStack 尊重安全区、其顶边即
-                // 状态栏下方，只留 6pt 间距；不再手动叠加
-                // safeAreaInsets（根视图忽略安全区时该值会被清零，
-                // 控件会被顶进状态栏与时间重叠）。
+                // 顶栏锚定状态栏顶：先按安全区顶留 6pt，再由
+                // detailTopBarAnchored 抵消安全区里多出的导航栏
+                // 高度（系统 TabView 下隐藏导航栏后 inset 不塌），
+                // 落在状态栏下方 6pt 的正常行位；背景仍全屏。
                 .padding(.top, 6)
+                .detailTopBarAnchored(safeAreaTop: geometry.safeAreaInsets.top)
                 .padding(.horizontal, 16)
                 .frame(width: geometry.size.width)
                 .zIndex(20)

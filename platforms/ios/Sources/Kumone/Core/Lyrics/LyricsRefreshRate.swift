@@ -6,7 +6,11 @@ enum LyricsRefreshRate: Int, CaseIterable, Identifiable {
     case fps90 = 90
     case fps120 = 120
 
-    static let defaultValue = LyricsRefreshRate.fps60
+    /// 默认走设备原生最高帧率：fps120 的 timelineMinimumInterval
+    /// 为 nil，即每 vsync 更新、由 ProMotion 自适应（静止时
+    /// 系统自动降到低刷新率，前提是各时间线在暂停/不可见时
+    /// 都已 paused）。低电量模式仍降到 30。
+    static let defaultValue = LyricsRefreshRate.fps120
     static let lowPowerValue = LyricsRefreshRate.fps30
 
     var id: Int { rawValue }

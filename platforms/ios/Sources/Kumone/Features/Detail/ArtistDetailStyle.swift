@@ -99,6 +99,44 @@ private struct DetailFullBleedScrollModifier: ViewModifier {
     }
 }
 
+/// 状态栏本身的顶部 inset（不含导航栏贡献），由主窗口在导航
+/// 栈外层量好后注入。详情页顶栏锚定它，而不是锚定页面自己
+/// 的 safeAreaInsets.top：系统 TabView 迁移后，隐藏导航栏的
+/// 详情页安全区顶多出了导航栏的 44pt（栏藏了、inset 没塌），
+/// 直接锚安全区顶会把顶栏压到封面中部。未注入时（macOS 等）
+/// 顶栏保持原锚定，不做偏移。
+private struct DetailTopBarInsetKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+extension EnvironmentValues {
+    var detailTopBarInset: CGFloat? {
+        get { self[DetailTopBarInsetKey.self] }
+        set { self[DetailTopBarInsetKey.self] = newValue }
+    }
+}
+
+private struct DetailTopBarAnchorModifier: ViewModifier {
+    /// 页面根 GeometryReader 量到的安全区顶（含可能的导航栏贡献）。
+    let safeAreaTop: CGFloat
+    @Environment(\.detailTopBarInset) private var statusBarInset
+
+    func body(content: Content) -> some View {
+        // 把顶栏从「安全区顶」上移到「状态栏顶」：两者相等时
+        // 偏移为 0（导航栏 inset 已塌陷的环境不受影响），
+        // 安全区多出导航栏高度时正好抵消多出的那一段。
+        content.offset(y: -(safeAreaTop - (statusBarInset ?? safeAreaTop)))
+    }
+}
+
+extension View {
+    /// 详情页顶栏锚定状态栏顶：与 `.padding(.top, 6)` 叠加
+    /// 使用，顶栏落在状态栏下方 6pt 的正常行位。
+    func detailTopBarAnchored(safeAreaTop: CGFloat) -> some View {
+        modifier(DetailTopBarAnchorModifier(safeAreaTop: safeAreaTop))
+    }
+}
+
 private extension View {
     @ViewBuilder
     func detailTopScrollEdgeHidden() -> some View {

@@ -38,6 +38,10 @@ public struct IOSMainWindow: View {
     }
 
     @State private var selectedTab: IOSTab = .home
+    /// TabView 层系统搜索框的文本与焦点（搜索 tab 的底栏形变
+    /// 由系统接管，状态归主窗口持有，搜索页只镜像读写）。
+    @State private var searchQuery = ""
+    @FocusState private var searchFocused: Bool
     /// iPad 双栏：右侧默认常驻唱片架，点左侧功能项才换成对应页面。
     @State private var padShelfActive = true
     /// 左侧功能栏折叠后完全隐藏，播放页占满整窗（可随时展开）。
@@ -340,7 +344,7 @@ public struct IOSMainWindow: View {
 
     private func searchPresentation(inline: Bool) -> some View {
         tabStack(.search) {
-            SearchView(query: "", onClose: inline ? closeSearch : nil)
+            SearchView(query: "", onClose: inline ? closeSearch : nil, fieldMode: .drawer)
         }
         .overlay(alignment: .top) {
             toastOverlay
@@ -942,7 +946,9 @@ public struct IOSMainWindow: View {
             get: { selectedTab },
             set: { newValue in
                 if newValue == selectedTab {
-                    popToRoot(newValue)
+                    // 搜索 tab 同值重选是「点搜索条聚焦」的意图，
+                    // 不是回根：清栈会砸在形变动画中间帧。
+                    if newValue != .search { popToRoot(newValue) }
                 } else {
                     if newValue != .search { lastPrimaryTab = newValue }
                     selectedTab = newValue
@@ -951,42 +957,62 @@ public struct IOSMainWindow: View {
         )
     }
 
+    /// 迷你播放器 accessory 是否显示：无当前歌曲、锻炼模式、
+    /// 设置/歌单详情链隐藏期间不出现；搜索呈现期间（搜索
+    /// tab 且停在搜索根页：搜索条展开、键盘弹起或收起都算）
+    /// 也不出现，底部只留系统搜索条贴在键盘上方；从搜索
+    /// push 进详情页后恢复（歌单详情链仍按自己的规则隐藏）。
+    /// accessory 只有 TabView 层一份，门控按当前选中 tab 算。
+    private var miniPlayerAccessoryActive: Bool {
+        player.hasCurrentTrack
+            && !workoutChrome.active
+            && !dockVisibility.dockHidden(for: selectedTab)
+            && !(selectedTab == .search && searchPath.isEmpty)
+    }
+
     /// 系统底栏 + 滚动收缩（设置里的「滚动时收起底栏」开关控制）。
+    /// 迷你播放器挂 TabView 层的 tabViewBottomAccessory：官方
+    /// 文档的挂法就是链在 TabView 本身上，挂进各 tab 内容里
+    /// 系统不认、真机完全不显示（#52 实测）。
     @available(iOS 26.0, *)
     private var iOS26TabInterface: some View {
         iOS26TabView
+            // 系统搜索框挂 TabView 层：搜索角色 tab 的底栏液态
+            // 玻璃形变契约就是 searchable 归 TabView 接管。挂进
+            // 搜索页内部会被搜索 tab 自己的 NavigationStack
+            // 接管成导航栏抽屉搜索，底栏条与键盘上方框是两个
+            // 实例、只能快照交叉淡化，真机表现为双条同屏与
+            // 文字重影（#52 录屏）。
+            .searchable(text: $searchQuery, prompt: "搜索歌曲、歌手、专辑或歌单")
+            .searchFocused($searchFocused)
+            // 选中搜索 tab 即激活搜索（形变 + 弹键盘），取消
+            // 搜索时系统自动切回上一个 tab；iOS 27 起该行为
+            // 需显式开启，写死它两代系统一致。
+            .tabViewSearchActivation(.searchTabSelection)
+            // 搜索激活时不隐藏导航栏内容：顶部 inset 全程
+            // 恒定，返回按钮与内容标题不再在过渡中重叠。
+            .searchPresentationToolbarBehavior(.avoidHidingContent)
             .tabBarMinimizeBehavior(tabBarMinimizes ? .onScrollDown : .never)
-            .animation(AppAnimation.standard, value: player.hasCurrentTrack)
-    }
-
-    @available(iOS 26.0, *)
-    private func iOS26PlayerTab<Content: View>(
-        _ tab: IOSTab,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        tabStack(tab, content)
-            .modifier(MiniPlayerAccessoryModifier(
-                // 每个 tab 各挂一份 accessory，系统只显示当前
-                // tab 的，切换不闪。门控：无当前歌曲、锻炼模式、
-                // 设置/歌单详情链隐藏期间不出现；搜索呈现期间
-                // （搜索 tab 且停在搜索根页：搜索条展开、键盘
-                // 弹起或收起都算）也不出现，底部只留系统搜索条
-                // 贴在键盘上方；从搜索 push 进详情页后恢复
-                // （歌单详情链仍按自己的规则隐藏）。
-                isActive: player.hasCurrentTrack
-                    && !workoutChrome.active
-                    && !dockVisibility.dockHidden(for: tab)
-                    && !(tab == .search && searchPath.isEmpty),
+            .modifier(MiniPlayerAccessoryGate(
+                isActive: miniPlayerAccessoryActive,
                 transitionNamespace: nowPlayingTransition,
                 colorScheme: resolvedColorScheme
             ))
+            .animation(Animation.spring(response: 0.38, dampingFraction: 0.9),
+                       value: miniPlayerAccessoryActive)
+            .animation(AppAnimation.standard, value: player.hasCurrentTrack)
+            // 搜索结果 push 进详情时主动收键盘，底栏与迷你
+            // 播放器的恢复衔接不打架。
+            .onChange(of: searchPath.count) { count in
+                if count > 0 { searchFocused = false }
+            }
     }
 
     @available(iOS 26.0, *)
     private var iOS26TabView: some View {
         TabView(selection: tabSelection) {
             Tab(bilibiliChrome ? "视频" : "推荐", systemImage: bilibiliChrome ? "play.rectangle" : "house", value: .home) {
-                iOS26PlayerTab(.home) {
+                tabStack(.home) {
                     if bilibiliChrome {
                         BilibiliContentView(locked: .videos, showsPlatformSwitcher: true)
                     } else {
@@ -996,7 +1022,7 @@ public struct IOSMainWindow: View {
             }
 
             Tab(bilibiliChrome ? "直播" : "发现", systemImage: bilibiliChrome ? "dot.radiowaves.left.and.right" : "safari", value: .explore) {
-                iOS26PlayerTab(.explore) {
+                tabStack(.explore) {
                     if bilibiliChrome {
                         BilibiliContentView(locked: .live, showsPlatformSwitcher: true)
                     } else {
@@ -1006,7 +1032,7 @@ public struct IOSMainWindow: View {
             }
 
             Tab(bilibiliChrome ? "动态" : "歌单", systemImage: bilibiliChrome ? "bolt.horizontal.circle" : "music.note.list", value: .playlists) {
-                iOS26PlayerTab(.playlists) {
+                tabStack(.playlists) {
                     if bilibiliChrome {
                         BilibiliContentView(locked: .dynamic, showsPlatformSwitcher: true)
                     } else {
@@ -1016,15 +1042,18 @@ public struct IOSMainWindow: View {
             }
 
             Tab("我的", systemImage: "person.crop.circle", value: .profile) {
-                iOS26PlayerTab(.profile) { MyProfileView() }
+                tabStack(.profile) { MyProfileView() }
             }
 
             // 搜索球（系统搜索角色）：点开后底栏液态玻璃形变为
             // 底部搜索条并自动弹键盘；搜索页内容与原来一致，
             // 左上角返回走 closeSearch 回到打开搜索前的 tab。
             Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
-                iOS26PlayerTab(.search) {
-                    SearchView(query: "", onClose: closeSearch)
+                tabStack(.search) {
+                    SearchView(query: "", onClose: closeSearch, fieldMode: .tabBar,
+                               externalText: $searchQuery,
+                               externalFocused: $searchFocused,
+                               onSearchPresentationEnded: handleSearchPresentationEnded)
                 }
             }
         }
@@ -1040,21 +1069,42 @@ public struct IOSMainWindow: View {
     }
 
     private func openSearch() {
+        // 先清查询与搜索栈（此时搜索页不可见，无闪烁），再切
+        // tab：TabView 层 searchable 随选中自动形变激活，
+        // 不手写动画、不手写聚焦时序。
+        searchQuery = ""
         SearchDockStore.shared.query = ""
+        popToRoot(.search)
         if selectedTab != .search { lastPrimaryTab = selectedTab }
         padShelfActive = false
-        // 选中搜索 tab：系统搜索球随之形变为底部搜索条。
         selectedTab = .search
     }
 
     private func closeSearch() {
-        // 回到打开搜索前的主 tab，并把搜索栈清回根，下次打开
-        // 搜索是干净的搜索页。
-        let target = lastPrimaryTab
-        withAnimation(.easeInOut(duration: 0.24)) {
-            selectedTab = target
+        // 先解除搜索呈现（系统反向形变 + 键盘下落），再切回
+        // 打开搜索前的主 tab；不包自定义动画，让 TabView 走
+        // 自己的形变曲线。清栈延后到切 tab 动画结束，避免
+        // 搜索页还可见时内容闪空。
+        searchFocused = false
+        selectedTab = lastPrimaryTab
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            popToRoot(.search)
         }
-        popToRoot(.search)
+    }
+
+    /// 系统取消搜索（点取消按钮）解除呈现后的收尾：切回
+    /// 打开搜索前的主 tab 并延后清栈。push 进详情时搜索框
+    /// 也会解除呈现，但那时栈非空、不是退出搜索，直接放行。
+    /// 与 searchTabSelection 的系统自动切回可能重复触发，
+    /// 这里只做幂等收尾。
+    private func handleSearchPresentationEnded() {
+        guard searchPath.isEmpty else { return }
+        if selectedTab == .search {
+            selectedTab = lastPrimaryTab
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            popToRoot(.search)
+        }
     }
 
     @ViewBuilder
@@ -1062,7 +1112,7 @@ public struct IOSMainWindow: View {
         switch selectedTab {
         case .home: homePage
         case .explore: explorePage
-        case .search: tabStack(.search) { SearchView(query: "") }
+        case .search: tabStack(.search) { SearchView(query: "", fieldMode: .drawer) }
         case .playlists: playlistsPage
         case .profile: profilePage
         case .settings: settingsPage
@@ -1164,15 +1214,23 @@ public struct IOSMainWindow: View {
         _ tab: IOSTab,
         @ViewBuilder _ content: () -> Content
     ) -> some View {
-        NavigationStack(path: binding(for: tab)) {
-            content()
-                .appDestinations()
-                .background(FullScreenPopGestureInstaller())
-                .containerBackground(for: .navigation) {
-                    wallpaperLayer
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                }
+        // 在导航栈外层量状态栏 inset 并注入栈内：详情页隐藏
+        // 导航栏后，栈内安全区顶仍带着导航栏的 44pt（系统
+        // TabView 迁移后实测），顶栏锚这个外层值才落在状态
+        // 栏下方的正常行位。外层 GeometryReader 的安全区只含
+        // 状态栏（与底栏的底部 inset），不含导航栏贡献。
+        GeometryReader { proxy in
+            NavigationStack(path: binding(for: tab)) {
+                content()
+                    .appDestinations()
+                    .background(FullScreenPopGestureInstaller())
+                    .containerBackground(for: .navigation) {
+                        wallpaperLayer
+                            .ignoresSafeArea()
+                            .allowsHitTesting(false)
+                    }
+            }
+            .environment(\.detailTopBarInset, proxy.safeAreaInsets.top)
         }
         // 导航栏背景走系统默认：顶部透明、滚动时系统毛玻璃，
         // 大标题折叠后的小标题由系统放在导航栏行，天然避开灵动岛。
@@ -1343,29 +1401,32 @@ private struct SoftScrollEdgeModifier: ViewModifier {
 
 // MARK: - Mini player bar for iOS
 
-/// 系统底栏 accessory 迷你播放器：内容沿用 IOSMiniPlayerBar
-/// （封面、歌名、第二行实时歌词、播放/暂停、下一首、整胶囊
-/// 拖移切歌、上滑打开播放页）。底栏下滚收缩时系统把
-/// accessory 收成行内窄形态，内容靠自身布局压缩（标题跑马灯
-/// 截断、窄宽时收起下一首），不裁切不重叠。isActive 为假时
-/// 内容为空，accessory 区域整体塌陷，不留空白条。
+/// 把迷你播放器挂到 TabView 的 bottom accessory 上。显隐分
+/// 两路：iOS 26.1+ 用 isEnabled 变体（系统负责出现/消失的
+/// 形变，且空内容不会留一个空玻璃胶囊）；iOS 26.0 没有该
+/// 变体，用基础版 + 条件内容（26.0 上空内容会整体塌陷）。
+/// 部署目标 26.0，所以必须按可用性分流，不能直接用
+/// isEnabled。
 @available(iOS 26.0, *)
-private struct MiniPlayerAccessoryModifier: ViewModifier {
+private struct MiniPlayerAccessoryGate: ViewModifier {
     let isActive: Bool
     let transitionNamespace: Namespace.ID
     let colorScheme: ColorScheme
 
     func body(content: Content) -> some View {
-        content
-            .tabViewBottomAccessory {
-                if isActive {
-                    IOSMiniPlayerBar(presentation: .bottomAccessory)
-                        .nowPlayingTransitionSource(in: transitionNamespace)
-                        .environment(\.colorScheme, colorScheme)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
+        if #available(iOS 26.1, *) {
+            content.tabViewBottomAccessory(isEnabled: isActive) { bar }
+        } else {
+            content.tabViewBottomAccessory {
+                if isActive { bar }
             }
-            .animation(Animation.spring(response: 0.38, dampingFraction: 0.9), value: isActive)
+        }
+    }
+
+    private var bar: some View {
+        IOSMiniPlayerBar(presentation: .bottomAccessory)
+            .nowPlayingTransitionSource(in: transitionNamespace)
+            .environment(\.colorScheme, colorScheme)
     }
 }
 
@@ -1407,8 +1468,25 @@ struct IOSMiniPlayerBar: View {
     }
 
     @EnvironmentObject private var player: PlayerService
+    /// 系统 accessory 当前形态：底栏展开时 accessory 在底栏
+    /// 上方（expanded），底栏收缩时收进行内（inline）。只在
+    /// accessory 呈现下有意义，其余呈现读到的是默认值。
+    @Environment(\.tabViewBottomAccessoryPlacement) private var accessoryPlacement
     @AppStorage("moumusic.miniPlayerSwipeTracks") private var swipeTracksEnabled = true
     let presentation: Presentation
+
+    /// accessory 态的显式高度：内容是 GeometryReader，没有
+    /// 固有高度，accessory 容器按内容理想尺寸定高时会塌陷
+    /// 或跳变，所以这里钉死——展开态 52、行内态 44。
+    private var accessoryHeight: CGFloat {
+        accessoryPlacement == .inline ? 44 : 52
+    }
+
+    /// 行内窄形态（accessory 收进底栏行）：收起下一首、控件
+    /// 取窄宽，与旧 inlineAccessory 呈现同一套压缩规则。
+    private var isInlinePlacement: Bool {
+        presentation.isInline || accessoryPlacement == .inline
+    }
     /// 旧自定义 dock 的下沉形变进度已随系统底栏迁移移除；
     /// morph 恒为 0（浮动态布局），lerp 退化为取浮动态数值，
     /// accessory 收成行内窄形态时靠宽度门控收起下一首。
@@ -1495,6 +1573,7 @@ struct IOSMiniPlayerBar: View {
                 .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
         } else {
             content
+                .frame(height: accessoryHeight)
         }
     }
 
@@ -1567,7 +1646,7 @@ struct IOSMiniPlayerBar: View {
                 .buttonStyle(.pressable)
                 .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
-                if !presentation.isInline && !presentation.isCompact && geo.size.width >= 220 {
+                if !isInlinePlacement && !presentation.isCompact && geo.size.width >= 220 {
                     // 下一首不整颗消失：宽度随形变连续收窄到 0 并裁剪，
                     // 容器变窄时它被挤出去，而不是中途淡出换布局。
                     // 宽度里含原来它与暂停键之间的 2pt 间距。
@@ -1641,7 +1720,7 @@ struct IOSMiniPlayerBar: View {
     }
 
     private var controlWidth: CGFloat {
-        if presentation.isInline || presentation.isCompact { return 40 }
+        if isInlinePlacement || presentation.isCompact { return 40 }
         return lerp(38, 30)
     }
 
@@ -2091,6 +2170,8 @@ private struct MiniMarqueeLine: View {
     let font: Font
     let color: Color
     let uiFont: UIFont
+    @EnvironmentObject private var player: PlayerService
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         GeometryReader { geo in
@@ -2098,7 +2179,11 @@ private struct MiniMarqueeLine: View {
             let needed = (text as NSString).size(withAttributes: [.font: uiFont]).width
             ZStack(alignment: .leading) {
                 if needed > width + 2 {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                    // 走系统原生帧率（nil = 每 vsync、ProMotion
+                    // 自适应）；暂停播放或退到后台时停表，静态
+                    // 界面不持续提交帧。
+                    TimelineView(.animation(minimumInterval: nil,
+                                            paused: !player.isPlaying || scenePhase != .active)) { timeline in
                         let gap = max(18, width * 0.28)
                         let travel = needed + gap
                         let duration = max(4.8, Double(travel) / 24)
