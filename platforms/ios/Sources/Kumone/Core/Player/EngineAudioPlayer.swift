@@ -829,9 +829,23 @@ extension EngineAudioPlayer {
         // an interleaved buffer would be invalid).
         let bufferFormat: AVAudioFormat
         if format.isInterleaved {
-            guard let deinterleaved = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
-                interleaved: false, channelLayout: format.channelLayout) else { return nil }
+            // `channelLayout` is optional: formats whose stream
+            // description carries no explicit layout (typical for
+            // mono/stereo) report nil. Keep the source layout when one
+            // exists so multichannel downmixing stays correct; without
+            // one, the channel-count initializer supplies the standard
+            // layout for the count.
+            let deinterleaved: AVAudioFormat?
+            if let layout = format.channelLayout {
+                deinterleaved = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
+                    interleaved: false, channelLayout: layout)
+            } else {
+                deinterleaved = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
+                    channels: format.channelCount, interleaved: false)
+            }
+            guard let deinterleaved else { return nil }
             bufferFormat = deinterleaved
         } else {
             bufferFormat = format
