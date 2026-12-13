@@ -501,6 +501,14 @@ struct HomeView: View {
         GeometryReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    #if os(iOS)
+                    // 顶部自绘搜索入口条（随滚式）：按钮非输入
+                    // 框，点按切搜索 tab 播形变、不弹键盘。
+                    SearchEntryBar()
+                        .padding(.horizontal, Theme.Layout.contentInset)
+                        .padding(.top, 4)
+                    #endif
+
                     communityAnnouncement
 
                     standardHomeBody

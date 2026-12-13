@@ -91,13 +91,15 @@ struct LocalPlaylistsView: View {
         .overlay(alignment: .bottomTrailing) {
             ZStack(alignment: .bottomTrailing) {
                 // 展开态点空白处收起：全屏透明接住层垫在面板下，
-                // 面板外任何点按都先落到这里收起小球。
-                if ballExpanded {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture { collapseBall() }
-                        .accessibilityHidden(true)
-                }
+                // 面板外任何点按都先落到这里收起小球。接住层恒
+                // 在层级里、只切命中开关：条件增删兄弟视图会
+                // 在切换帧扰动玻璃容器的身份登记，是形变失效
+                // 的嫌疑之一。
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { collapseBall() }
+                    .allowsHitTesting(ballExpanded)
+                    .accessibilityHidden(true)
                 playlistActionBall
                     .padding(.trailing, 16)
                     .padding(.bottom, 16)
@@ -184,14 +186,25 @@ struct LocalPlaylistsView: View {
     @ViewBuilder
     private var playlistActionBall: some View {
         if #available(iOS 26.0, macOS 26.0, *) {
-            GlassEffectContainer(spacing: 12) {
+            // 对照 Apple「Applying Liquid Glass to custom
+            // views」morph 示例逐项对齐：容器 spacing 40
+            // （示例值，决定形变匹配距离）；两态互斥渲染且
+            // 同 glassEffectID、都挂 matchedGeometry；状态
+            // 切换只走 withAnimation 弹簧事务（示例做法，
+            // 不再叠容器 .animation 双事务）；容器钉死
+            // 216×105 静态布局盒、右下对齐——旧版容器随
+            // 内容变尺寸，形变插值在变尺寸的坐标系里失
+            // 锚，表现为面板直出、两态重叠；静态盒里玻璃
+            // 只在小球矩形与面板矩形间插值，从小球位置
+            // 向左上生长。
+            GlassEffectContainer(spacing: 40) {
                 if ballExpanded {
                     ballPanel
                 } else {
                     ballButton
                 }
             }
-            .animation(ballSpring, value: ballExpanded)
+            .frame(width: 216, height: 105, alignment: .bottomTrailing)
         } else {
             legacyBallMenu
         }

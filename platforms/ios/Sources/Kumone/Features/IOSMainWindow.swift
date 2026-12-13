@@ -38,15 +38,17 @@ public struct IOSMainWindow: View {
     }
 
     @State private var selectedTab: IOSTab = .home
-    /// TabView 层系统搜索框的文本与焦点（搜索 tab 的底栏形变
-    /// 由系统接管，状态归主窗口持有，搜索页只镜像读写）。
+    /// 搜索 tab 自绘底部搜索条的文本与焦点（状态归主窗口
+    /// 持有，搜索页镜像读写）。系统 searchable 已移除：
+    /// 底部形变与激活聚焦在系统呈现里是同一过程、无法
+    /// 组合出「形变但不弹键盘」，改自绘条后形变与键盘
+    /// 时机全由搜索页掌控。
     @State private var searchQuery = ""
     @FocusState private var searchFocused: Bool
-    /// 抑制下一次系统自动聚焦：searchTabSelection 激活搜索时
-    /// 会连带聚焦弹键盘；切到搜索 tab 的那一跳先立此旗，
-    /// 焦点一到就辞退（呈现保持、键盘不升），底栏形变动画
-    /// 完整呈现，用户随后点搜索条再由系统自然聚焦。
-    @State private var suppressNextSearchFocus = false
+    /// 进入搜索 tab 的代次：每次切入递增，驱动搜索页自绘
+    /// 条入场形变；延迟清栈以它做守卫，快速进出时旧代次
+    /// 的收尾不误伤新一轮。
+    @State private var searchEntryGeneration = 0
     /// iPad 双栏：右侧默认常驻唱片架，点左侧功能项才换成对应页面。
     @State private var padShelfActive = true
     /// 左侧功能栏折叠后完全隐藏，播放页占满整窗（可随时展开）。
@@ -309,6 +311,10 @@ public struct IOSMainWindow: View {
         .padding(.vertical, padSidebarCollapsed ? 0 : 16)
         .ignoresSafeArea(.container, edges: padSidebarCollapsed ? .all : [])
         .background(PadSidebarPalette.window.ignoresSafeArea())
+        // iPad 双栏下推荐/发现页的搜索入口条也走 openSearch
+        // 通知（监听原只挂在 tabInterface）；openSearch 会
+        // 切到搜索页并收起唱片架，与侧栏搜索项一致。
+        .background { openSearchRequest }
         .overlay(alignment: .topLeading) {
             if padSidebarCollapsed {
                 padSidebarToggle
@@ -814,17 +820,55 @@ public struct IOSMainWindow: View {
     }
 
     @available(iOS 18.0, *)
+    @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        appContent
-            .fullScreenCover(isPresented: $player.showNowPlaying) {
-                systemNowPlayingPresentation
-                    .navigationTransition(
-                        .zoom(
-                            sourceID: NowPlayingTransitionID.surface,
-                            in: nowPlayingTransition
+        // 手机走系统 sheet：原生下滑收回（detent 拖拽物理）+
+        // presentationContentInteraction(.scrolls) 的歌词滚动
+        // 协调 + 内嵌 NavigationStack 的原生左边缘返回，zoom
+        // 转场与迷你播放器配对（打开/收回同一路径）。sheet
+        // 根页本身没有系统边缘收回（边缘返回只存在于导航栈
+        // push 形态），故 sheet 内嵌一层栈：播放页为栈内
+        // push 页，边缘滑动走系统 interactive pop，pop 完
+        // 再关 sheet（根页透明，关 sheet 不可见）。
+        // iPad 竖屏保持 fullScreenCover：regular 宽度下 sheet
+        // 是居中卡片、不是全屏，换 sheet 会让 iPad 播放页缩
+        // 成卡片；双栏嵌入形态不经此呈现。
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            appContent
+                .sheet(isPresented: $player.showNowPlaying) {
+                    phoneNowPlayingSheet
+                }
+        } else {
+            appContent
+                .fullScreenCover(isPresented: $player.showNowPlaying) {
+                    systemNowPlayingPresentation
+                        .navigationTransition(
+                            .zoom(
+                                sourceID: NowPlayingTransitionID.surface,
+                                in: nowPlayingTransition
+                            )
                         )
-                    )
-            }
+                }
+        }
+    }
+
+    /// 手机播放页 sheet：单 .large detent（横屏系统自动适配
+    /// 全屏、detent 不生效）；原生拖动条；歌词滚动优先、滚
+    /// 到顶继续下拉才收回（.scrolls 协调，拖动条恒可收回）。
+    @available(iOS 18.0, *)
+    private var phoneNowPlayingSheet: some View {
+        NowPlayingSheetRoot(isPresented: $player.showNowPlaying) {
+            systemNowPlayingPresentation
+        }
+        .navigationTransition(
+            .zoom(
+                sourceID: NowPlayingTransitionID.surface,
+                in: nowPlayingTransition
+            )
+        )
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        .presentationContentInteraction(.scrolls)
     }
 
     @ViewBuilder
@@ -934,9 +978,9 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var tabInterface: some View {
-        // 底栏走 iOS 26 系统原生 TabView（用户 2026-12-13 选定
-        // 「原生·搜索球形变」）：搜索是独立搜索球，点开后底栏
-        // 液态玻璃形变为底部搜索条；迷你播放器挂 tabViewBottomAccessory；
+        // 底栏走 iOS 26 系统原生 TabView：搜索是独立搜索球，
+        // 点开后系统底栏隐藏、搜索页自绘玻璃条形变入场；
+        // 迷你播放器挂 tabViewBottomAccessory；
         // 下滚收缩由 tabBarMinimizeBehavior 接管。部署目标
         // iOS 26.0，这套 API 恒可用，不再保留自定义 dock。
         iOS26TabInterface
@@ -945,23 +989,22 @@ public struct IOSMainWindow: View {
 
     /// TabView 选中绑定：重复点已选中的 tab 时回根（系统底栏
     /// 不保证替我们 pop）；切到非搜索 tab 时记下它，供搜索页
-    /// 返回按钮与系统取消搜索后回到打开搜索前的页面。
+    /// 返回按钮回到打开搜索前的页面。
     private var tabSelection: Binding<IOSTab> {
         Binding(
             get: { selectedTab },
             set: { newValue in
                 if newValue == selectedTab {
-                    // 搜索 tab 同值重选是「点搜索条聚焦」的意图，
-                    // 不是回根：清栈会砸在形变动画中间帧。
+                    // 搜索 tab 同值重选（详情态点搜索球）不回
+                    // 根：保留当前搜索栈，清栈会砸在形变中间帧。
                     if newValue != .search { popToRoot(newValue) }
                 } else {
                     if newValue != .search { lastPrimaryTab = newValue }
-                    // 切到搜索 tab 的这一跳只形变不弹键盘：
-                    // 先立抑制旗，系统激活带来的自动聚焦会被
-                    // searchFocused 的 onChange 辞退。同值重选
-                    // .search（已在搜索 tab 再点搜索球）不走这
-                    // 里，那是用户主动聚焦意图，不抑制。
-                    if newValue == .search { suppressNextSearchFocus = true }
+                    // 切入搜索 tab：代次递增触发自绘条入场形变
+                    // （右下小球胀开成底部搜索条）；不聚焦、
+                    // 键盘不弹，用户点搜索条才聚焦。同值重选
+                    // .search 不走这里，不重复形变。
+                    if newValue == .search { searchEntryGeneration += 1 }
                     selectedTab = newValue
                 }
             }
@@ -970,8 +1013,8 @@ public struct IOSMainWindow: View {
 
     /// 迷你播放器 accessory 是否显示：无当前歌曲、锻炼模式、
     /// 设置/歌单详情链隐藏期间不出现；搜索呈现期间（搜索
-    /// tab 且停在搜索根页：搜索条展开、键盘弹起或收起都算）
-    /// 也不出现，底部只留系统搜索条贴在键盘上方；从搜索
+    /// tab 且停在搜索根页：自绘搜索条展开、键盘弹起或收起都算）
+    /// 也不出现，底部只留自绘搜索条贴在键盘上方；从搜索
     /// push 进详情页后恢复（歌单详情链仍按自己的规则隐藏）。
     /// accessory 只有 TabView 层一份，门控按当前选中 tab 算。
     private var miniPlayerAccessoryActive: Bool {
@@ -988,27 +1031,14 @@ public struct IOSMainWindow: View {
     @available(iOS 26.0, *)
     private var iOS26TabInterface: some View {
         iOS26TabView
-            // 系统搜索框挂 TabView 层：搜索角色 tab 的底栏液态
-            // 玻璃形变契约就是 searchable 归 TabView 接管。挂进
-            // 搜索页内部会被搜索 tab 自己的 NavigationStack
-            // 接管成导航栏抽屉搜索，底栏条与键盘上方框是两个
-            // 实例、只能快照交叉淡化，真机表现为双条同屏与
-            // 文字重影（#52 录屏）。
-            .searchable(text: $searchQuery, prompt: "搜索歌曲、歌手、专辑或歌单")
-            .searchFocused($searchFocused)
-            // 选中搜索 tab 即激活搜索：底栏形变为底部搜索条，
-            // 但不自动弹键盘——激活连带的自动聚焦由下方
-            // searchFocused 的 onChange 辞退（只辞退键盘
-            // 焦点、搜索呈现保持，与 scrollDismissesKeyboard
-            // 同机制），形变动画完整呈现；用户随后点搜索条，
-            // 系统自然聚焦弹键盘。取消搜索时系统自动切回上
-            // 一个 tab；iOS 27 起该行为需显式开启，写死它两
-            // 代系统一致（.automatic 在 iOS 27 上搜索 tab 留
-            // 在栏内、字段在顶部，没有底部形变，不可用）。
-            .tabViewSearchActivation(.searchTabSelection)
-            // 搜索激活时不隐藏导航栏内容：顶部 inset 全程
-            // 恒定，返回按钮与内容标题不再在过渡中重叠。
-            .searchPresentationToolbarBehavior(.avoidHidingContent)
+            // 搜索不再挂 TabView 层系统 searchable：系统呈现
+            // 里底栏形变与激活聚焦是同一过程，「形变但不弹
+            // 键盘」无法组合，焦点辞退与系统聚焦竞态、真机
+            // 失效且打断形变（#56 实证）。搜索 tab 改自绘
+            // 底部玻璃搜索条（SearchView .tabBar 形态），
+            // 系统底栏在搜索根页隐藏（tabStack 接力），入场
+            // 形变、键盘时机、取消行为全由自绘条掌控；其余
+            // tab 顶部也不再有系统搜索框。
             .tabBarMinimizeBehavior(tabBarMinimizes ? .onScrollDown : .never)
             .modifier(MiniPlayerAccessoryGate(
                 isActive: miniPlayerAccessoryActive,
@@ -1022,17 +1052,6 @@ public struct IOSMainWindow: View {
             // 播放器的恢复衔接不打架。
             .onChange(of: searchPath.count) { count in
                 if count > 0 { searchFocused = false }
-            }
-            // 切到搜索 tab 时辞退系统激活带来的自动聚焦：
-            // searchFocused 置 false 只收键盘、搜索呈现与底
-            // 栏形变保持，用户点搜索条后系统自然聚焦。pop
-            // 回搜索根不设焦点（SearchView tabBar 形态
-            // onAppear 不聚焦），不会误弹键盘。
-            .onChange(of: searchFocused) { focused in
-                if focused && suppressNextSearchFocus {
-                    suppressNextSearchFocus = false
-                    searchFocused = false
-                }
             }
     }
 
@@ -1073,16 +1092,18 @@ public struct IOSMainWindow: View {
                 tabStack(.profile) { MyProfileView() }
             }
 
-            // 搜索球（系统搜索角色）：点开后底栏液态玻璃形变为
-            // 底部搜索条，不自动弹键盘，点搜索条才聚焦弹键盘；
-            // 搜索页内容与原来一致，左上角返回走 closeSearch
-            // 回到打开搜索前的 tab。
+            // 搜索球（系统搜索角色，只取其独立小球外观）：点
+            // 开切到搜索 tab，系统底栏隐藏，搜索页自绘底部
+            // 玻璃搜索条从右下小球胀开形变入场，不自动弹键
+            // 盘，点搜索条才聚焦；左上角返回先缩回小球再走
+            // closeSearch 回到打开搜索前的 tab。
             Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
                 tabStack(.search) {
                     SearchView(query: "", onClose: closeSearch, fieldMode: .tabBar,
                                externalText: $searchQuery,
                                externalFocused: $searchFocused,
-                               onSearchPresentationEnded: handleSearchPresentationEnded)
+                               entryGeneration: searchEntryGeneration,
+                               isAtRoot: searchPath.isEmpty)
                 }
             }
         }
@@ -1098,48 +1119,30 @@ public struct IOSMainWindow: View {
     }
 
     private func openSearch() {
-        // 先清查询与搜索栈（此时搜索页不可见，无闪烁），再切
-        // tab：TabView 层 searchable 随选中自动形变激活，
-        // 不手写动画。激活连带的自动聚焦由抑制旗辞退，
-        // 形变呈现但不弹键盘，用户点搜索条再聚焦。
+        // 先清查询与搜索栈（此时搜索页不可见，无闪烁），再
+        // 切 tab 并递增代次触发自绘条入场形变；不聚焦，键
+        // 盘只在用户点搜索条时弹起。
         searchQuery = ""
         SearchDockStore.shared.query = ""
         popToRoot(.search)
         if selectedTab != .search { lastPrimaryTab = selectedTab }
         padShelfActive = false
-        // 只在真正切 tab 时立抑制旗：已在搜索 tab 时没有
-        // 新的激活聚焦可辞退，立旗会残留并误吞用户随后
-        // 点搜索条的主动聚焦。
-        suppressNextSearchFocus = selectedTab != .search
+        searchEntryGeneration += 1
         selectedTab = .search
     }
 
     private func closeSearch() {
-        // 先解除搜索呈现（系统反向形变 + 键盘下落），再切回
-        // 打开搜索前的主 tab；不包自定义动画，让 TabView 走
-        // 自己的形变曲线。清栈延后到切 tab 动画结束，避免
-        // 搜索页还可见时内容闪空。抑制旗一并清掉，避免残留
-        // 到下一次用户主动聚焦。
-        suppressNextSearchFocus = false
+        // 搜索页已把自绘条缩回小球（约 0.3s）才回调到这
+        // 里；切回打开搜索前的主 tab。清栈延后到切 tab 动
+        // 画结束，避免搜索页还可见时内容闪空，并带代次守
+        // 卫：期间若重新进入搜索（代次已递增），旧收尾直
+        // 接放弃，不清新一轮的栈。自绘模式没有系统搜索呈
+        // 现，不再有呈现结束的切回接力。
         searchFocused = false
         selectedTab = lastPrimaryTab
+        let generation = searchEntryGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            popToRoot(.search)
-        }
-    }
-
-    /// 系统取消搜索（点取消按钮）解除呈现后的收尾：切回
-    /// 打开搜索前的主 tab 并延后清栈。push 进详情时搜索框
-    /// 也会解除呈现，但那时栈非空、不是退出搜索，直接放行。
-    /// 与 searchTabSelection 的系统自动切回可能重复触发，
-    /// 这里只做幂等收尾。
-    private func handleSearchPresentationEnded() {
-        guard searchPath.isEmpty else { return }
-        suppressNextSearchFocus = false
-        if selectedTab == .search {
-            selectedTab = lastPrimaryTab
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            guard generation == searchEntryGeneration else { return }
             popToRoot(.search)
         }
     }
@@ -1279,8 +1282,13 @@ public struct IOSMainWindow: View {
         // 设置页 / 歌单详情链期间整组隐藏系统底栏（accessory
         // 迷你播放器随底栏一起隐藏，且 accessory 内容另有
         // isActive 门控兜底）；push 的下级页由 appDestinations
-        // 里的同名修饰符接力，保证整条链都不露底栏。
+        // 里的同名修饰符接力，保证整条链都不露底栏。搜索
+        // tab 根页同样隐藏系统底栏：底部只留自绘搜索条，
+        // 离开搜索走左上返回；push 进详情后栈非空、底栏
+        // 恢复（echoDockHidden 不含此条件，下级页接力不
+        // 会误藏）。
         .toolbar(dockVisibility.dockHidden(for: tab) || workoutChrome.active
+                 || (tab == .search && searchPath.isEmpty)
                  ? .hidden : .automatic,
                  for: .tabBar)
         .background(Color.clear)

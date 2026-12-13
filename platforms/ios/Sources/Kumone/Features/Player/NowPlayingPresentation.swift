@@ -94,24 +94,68 @@ private struct DismissNowPlayingActionKey: EnvironmentKey {
     static let defaultValue: (() -> Void)? = nil
 }
 
-struct NowPlayingDismissDragAction {
-    let onChanged: (CGFloat) -> Void
-    let onEnded: (CGFloat, CGFloat) -> Void
-}
-
-private struct DismissNowPlayingDragActionKey: EnvironmentKey {
-    static let defaultValue: NowPlayingDismissDragAction? = nil
-}
-
 extension EnvironmentValues {
     var dismissNowPlayingAction: (() -> Void)? {
         get { self[DismissNowPlayingActionKey.self] }
         set { self[DismissNowPlayingActionKey.self] = newValue }
     }
+}
 
-    var dismissNowPlayingDragAction: NowPlayingDismissDragAction? {
-        get { self[DismissNowPlayingDragActionKey.self] }
-        set { self[DismissNowPlayingDragActionKey.self] = newValue }
+/// 手机播放页 sheet 的内嵌导航栈：播放页作为栈内 push 页
+/// 呈现，左边缘滑动走系统 interactive pop（原生边缘返
+/// 回）；栈根是透明占位页，pop 时透出 sheet 背后的应用界
+/// 面，pop 动画完成后关 sheet（透明根页的 zoom 收回不可
+/// 见）。下滑收回由 sheet 本身的原生拖拽接管，与边缘
+/// pop 并存、互不冒充。
+struct NowPlayingSheetRoot<Content: View>: View {
+    @Binding private var isPresented: Bool
+    private let content: Content
+
+    private enum Route: Hashable {
+        case player
+    }
+
+    @State private var path: [Route] = [.player]
+    /// 关 sheet 的代次守卫：pop 后延迟关 sheet 期间若重新
+    /// 打开播放页，旧收尾放弃。
+    @State private var dismissGeneration = 0
+
+    init(
+        isPresented: Binding<Bool>,
+        @ViewBuilder content: () -> Content
+    ) {
+        _isPresented = isPresented
+        self.content = content()
+    }
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            Color.clear
+                .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(for: Route.self) { _ in
+                    content
+                        .toolbar(.hidden, for: .navigationBar)
+                }
+        }
+        .onChange(of: path) { newPath in
+            // pop 提交后 path 清空；等 pop 滑出动画走完再关
+            // sheet，中途关会截断滑出动画。
+            guard newPath.isEmpty else { return }
+            dismissGeneration += 1
+            let generation = dismissGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                guard generation == dismissGeneration else { return }
+                isPresented = false
+            }
+        }
+        .onChange(of: isPresented) { presented in
+            // 每次打开都回到播放页：上轮 pop 留下的空 path
+            // 在此复位，代次递增作废未完成的关 sheet 收尾。
+            if presented {
+                dismissGeneration += 1
+                path = [.player]
+            }
+        }
     }
 }
 
@@ -143,47 +187,38 @@ struct IOSNowPlayingPresentation<Content: View>: View {
 
     var body: some View {
         GeometryReader { proxy in
-            // 唱片架自己处理左右滑动，不能让下滑关闭手势跟它抢。
+            // 原生 sheet 路径（usesSystemInteractiveDismissal）：
+            // 下滑收回与拖动条全交系统，本层只垫全屏底色；
+            // 收回阻断（队列/弹窗/唱片架）由 NowPlayingView
+            // 按自身状态声明 interactiveDismissDisabled。
+            // 自绘拖拽只留给 pre-iOS 18 的 legacy 呈现（部署
+            // 目标 iOS 26，实际不可达，仅保编译与兜底）。
             let isInteractive = proxy.size.width < 720 && mode != .classic && mode != .shelf
-            let usesCustomDrag = isInteractive
+            let usesCustomDrag = isInteractive && !usesSystemInteractiveDismissal
 
             ZStack(alignment: .top) {
                 content
                     .environment(\.dismissNowPlayingAction, dismiss)
-                    .environment(
-                        \.dismissNowPlayingDragAction,
-                        dismissDragAction(usesCustomDrag: usesCustomDrag)
-                    )
 
-                if isInteractive {
+                if usesCustomDrag {
                     dragIndicator
                 }
             }
-            // 真全屏：背景铺满整个屏幕（状态栏与底部安全区也
-            // 覆盖），内容布局仍按安全区走（指示条位置不变）。
-            // 之前侧滑返回的 clipShape 把播放器背景裁在安全区
-            // 内，上下露出底层页面，看着像卡片；裁剪与缩放已
-            // 随侧滑返回一并删除，这里再垫一层全屏底色兜底。
+            // 背景铺满呈现容器（sheet 边界内全覆盖），内容布
+            // 局仍按安全区走；sheet 圆角外透出背后的应用界
+            // 面是系统 sheet 的原生外观。
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { Color.black.ignoresSafeArea() }
             .offset(y: usesCustomDrag ? dragOffset : 0)
-            .interactiveDismissDisabled(usesCustomDrag)
         }
     }
 
-    @ViewBuilder
     private var dragIndicator: some View {
-        if usesSystemInteractiveDismissal {
-            dragIndicatorSurface
-                .accessibilityLabel("下拉关闭播放页")
-                .accessibilityAction(named: Text("关闭播放页"), dismiss)
-        } else {
-            dragIndicatorSurface
-                .contentShape(Rectangle())
-                .gesture(dismissGesture)
-                .accessibilityLabel("下拉关闭播放页")
-                .accessibilityAction(named: Text("关闭播放页"), dismiss)
-        }
+        dragIndicatorSurface
+            .contentShape(Rectangle())
+            .gesture(dismissGesture)
+            .accessibilityLabel("下拉关闭播放页")
+            .accessibilityAction(named: Text("关闭播放页"), dismiss)
     }
 
     private var dragIndicatorSurface: some View {
@@ -219,19 +254,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                     value.predictedEndTranslation.height
                 )
             }
-    }
-
-    private func dismissDragAction(usesCustomDrag: Bool) -> NowPlayingDismissDragAction {
-        NowPlayingDismissDragAction(
-            onChanged: { translation in
-                guard usesCustomDrag else { return }
-                updateDismissDrag(translation)
-            },
-            onEnded: { translation, predicted in
-                guard usesCustomDrag else { return }
-                finishDismissDrag(translation, predicted)
-            }
-        )
     }
 
     private func updateDismissDrag(_ translation: CGFloat) {
