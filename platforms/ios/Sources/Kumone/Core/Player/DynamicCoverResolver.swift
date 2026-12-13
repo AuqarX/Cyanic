@@ -172,6 +172,25 @@ enum DynamicCoverResolver {
         let cacheKey: String
         let maxBytes: Int64
         let remote: Remote
+        /// Human-readable origin for diagnostics ("QQ 竖版VID",
+        /// "网易云视频", …).
+        let sourceLabel: String
+        /// Whether framing may fall back to blurred-extension fill
+        /// when aspect-fill would crop away too much of the
+        /// subject. QQ sources allow it (their portrait video is
+        /// commonly a square cover padded with baked bars, so the
+        /// real content is square and a 3:4 crop would cut the
+        /// subject's sides); NetEase keeps its legacy center-crop
+        /// unless baked bars were detected in its source.
+        let extensionFillAllowed: Bool
+        /// Second-chance QQ VID for this variant (the other shape)
+        /// with its own cache key, tried when the primary VID
+        /// cannot be resolved, downloaded or materialized, so one
+        /// bad VID never leaves the lock screen without its 3:4
+        /// variant. Nil for NetEase (one URL serves both variants).
+        let fallbackVID: String?
+        let fallbackCacheKey: String?
+        let fallbackLabel: String?
     }
 
     private static func prepare(for track: Track, fallbackPreview: UIImage,
@@ -225,12 +244,21 @@ enum DynamicCoverResolver {
         // stable URL (scheme + host + path) so a re-issued signature for
         // the same cover still hits the cache.
         let pathHash = sha256Hex(Data(stableURLString(url).utf8))
+        // v2 keys: materialize now detects and crops baked
+        // letterbox bars before framing, so v1 exports of a barred
+        // source would keep their flat bars; fresh keys re-export
+        // every NetEase cover once under the fixed framing.
         return specs.map { spec in
             VariantSource(
                 spec: spec,
-                cacheKey: "netease-dynamic-v1-\(songID)-\(pathHash)-\(spec.name)-\(lowResolution ? "lo" : "hi")",
+                cacheKey: "netease-dynamic-v2-\(songID)-\(pathHash)-\(spec.name)-\(lowResolution ? "lo" : "hi")",
                 maxBytes: neteaseMaxBytes,
-                remote: .url(url))
+                remote: .url(url),
+                sourceLabel: "网易云视频",
+                extensionFillAllowed: false,
+                fallbackVID: nil,
+                fallbackCacheKey: nil,
+                fallbackLabel: nil)
         }
     }
 
@@ -276,7 +304,8 @@ enum DynamicCoverResolver {
         }
 
         // One published shape still serves both variants; the export
-        // center-crops it to the other aspect.
+        // frames it to the other aspect (bar crop, then crop-fill or
+        // blurred-extension fill — see materialize).
         let portraitVID = vids.portraitVID ?? vids.squareVID
         let squareVID = vids.squareVID ?? vids.portraitVID
         let effectiveAlbumMid = vids.albumMid ?? knownAlbumMid
@@ -294,17 +323,65 @@ enum DynamicCoverResolver {
         }
         logDiag("QQ 真动态封面已定位", detail: "歌曲：\(track.name)\n竖版视频：\(portraitVID != nil ? "有" : "无")，方版视频：\(squareVID != nil ? "有" : "无")（歌曲级 vs \(vids.songVSCount) 条，专辑级\(vids.albumChecked ? "已查" : "未查")）")
         let owner = sanitized(effectiveAlbumMid ?? songMid)
+        // v3 keys: QQ's portrait video is commonly the square cover
+        // padded with baked solid bars (verified live 2026-12-13:
+        // 天外来物 1080×1440 = 1080×1080 content + 180 px bars).
+        // v2 reused that file as-is for the 3:4 variant, so the
+        // lock screen showed a square band between flat fills
+        // instead of an immersive cover. Materialize now crops the
+        // bars and reframes; fresh keys discard the v2 exports.
+        // Each variant also carries the other shape's VID as a
+        // fallback so a single unresolvable VID cannot drop the
+        // 3:4 variant (which is what makes the lock screen fall
+        // back to a letterboxed 1:1).
+        func label(for vid: String) -> String {
+            vid == vids.portraitVID ? "QQ 竖版VID" : "QQ 方版VID"
+        }
+        func key(for vid: String, spec: VariantSpec) -> String {
+            "qq-dynamic-v3-\(owner)-\(sanitized(vid))-\(spec.name)-\(lowResolution ? "lo" : "hi")"
+        }
         return specs.compactMap { spec in
-            guard let vid = spec.name == "3x4" ? portraitVID : squareVID else { return nil }
+            let primary = spec.name == "3x4" ? portraitVID : squareVID
+            let alternate = spec.name == "3x4" ? squareVID : portraitVID
+            guard let vid = primary else { return nil }
+            let fallback = (alternate != nil && alternate != vid) ? alternate : nil
             return VariantSource(
                 spec: spec,
-                cacheKey: "qq-dynamic-v2-\(owner)-\(sanitized(vid))-\(spec.name)-\(lowResolution ? "lo" : "hi")",
+                cacheKey: key(for: vid, spec: spec),
                 maxBytes: qqMaxBytes,
-                remote: .qqVID(vid))
+                remote: .qqVID(vid),
+                sourceLabel: label(for: vid),
+                extensionFillAllowed: true,
+                fallbackVID: fallback,
+                fallbackCacheKey: fallback.map { key(for: $0, spec: spec) },
+                fallbackLabel: fallback.map { label(for: $0) })
         }
     }
 
     // MARK: - Variant preparation
+
+    /// One concrete way to produce a variant: a cache key plus the
+    /// remote it is produced from. A QQ variant has two attempts
+    /// (its own shape's VID, then the other shape's); NetEase has
+    /// one.
+    private struct VariantAttempt: Sendable {
+        let cacheKey: String
+        let remote: VariantSource.Remote
+        let label: String
+    }
+
+    private static func attempts(for source: VariantSource) -> [VariantAttempt] {
+        var list = [VariantAttempt(cacheKey: source.cacheKey,
+                                   remote: source.remote,
+                                   label: source.sourceLabel)]
+        if let fallbackVID = source.fallbackVID,
+           let fallbackKey = source.fallbackCacheKey {
+            list.append(VariantAttempt(cacheKey: fallbackKey,
+                                       remote: .qqVID(fallbackVID),
+                                       label: source.fallbackLabel ?? source.sourceLabel))
+        }
+        return list
+    }
 
     private static func prepareVariants(sources: [VariantSource],
                                         trackName: String,
@@ -318,23 +395,30 @@ enum DynamicCoverResolver {
 
         for source in sources {
             guard !Task.isCancelled else { break }
-            // A source that already downloaded fine but failed to
-            // materialize sits out its cooldown: skip straight to
-            // the synthetic fallback instead of re-running the
-            // failing path on every launch and track change.
-            if isFailureCooledDown(source.cacheKey) {
-                logger.info("Real cover materialize failure cooled down, skipping id=\(source.cacheKey, privacy: .public)")
-                logDiag("真动态封面处理冷却中", detail: "歌曲：\(trackName)（\(source.spec.name)）\n此前视频处理失败，1 小时内不重试，锁屏用合成动态封面", warning: true)
-                continue
-            }
-            let fileURL = directory.appendingPathComponent("\(source.cacheKey).mp4")
-            if await isValidRealVideo(at: fileURL, spec: source.spec) {
-                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
-                logger.info("Real cover cache hit id=\(source.cacheKey, privacy: .public)")
-            } else {
+            var prepared: (fileURL: URL, cacheKey: String, label: String, report: FramingReport?)?
+            var lastFailure = "视频处理失败"
+            for attempt in attempts(for: source) {
+                guard !Task.isCancelled else { break }
+                // A source that already downloaded fine but failed
+                // to materialize sits out its cooldown: skip
+                // straight to the next attempt (or the synthetic
+                // fallback) instead of re-running the failing path
+                // on every launch and track change.
+                if isFailureCooledDown(attempt.cacheKey) {
+                    logger.info("Real cover materialize failure cooled down, skipping id=\(attempt.cacheKey, privacy: .public)")
+                    lastFailure = "此前视频处理失败，1 小时冷却中"
+                    continue
+                }
+                let fileURL = directory.appendingPathComponent("\(attempt.cacheKey).mp4")
+                if await isValidRealVideo(at: fileURL, spec: source.spec) {
+                    try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+                    logger.info("Real cover cache hit id=\(attempt.cacheKey, privacy: .public)")
+                    prepared = (fileURL, attempt.cacheKey, attempt.label, nil)
+                    break
+                }
                 try? fm.removeItem(at: fileURL)
-                guard let remote = await remoteURL(for: source) else {
-                    logDiag("真动态封面视频地址解析失败", detail: "歌曲：\(trackName)（\(source.spec.name)）\n平台未返回可用视频地址，锁屏用合成动态封面，下次播放重试", warning: true)
+                guard let remote = await remoteURL(for: attempt.remote, maxBytes: source.maxBytes) else {
+                    lastFailure = "平台未返回可用视频地址"
                     continue
                 }
                 let local: URL
@@ -344,46 +428,83 @@ enum DynamicCoverResolver {
                     downloads[remote] = downloaded
                     local = downloaded
                 } else {
-                    logDiag("真动态封面视频下载失败", detail: "歌曲：\(trackName)（\(source.spec.name)）\n下载未完成或超过大小上限，锁屏用合成动态封面，下次播放重试", warning: true)
+                    lastFailure = "下载未完成或超过大小上限"
                     continue
                 }
-                guard await materialize(localSource: local, to: fileURL, spec: source.spec,
-                                        lowResolution: lowResolution) else {
+                guard let report = await materialize(localSource: local, to: fileURL,
+                                                     spec: source.spec,
+                                                     lowResolution: lowResolution,
+                                                     extensionFillAllowed: source.extensionFillAllowed) else {
                     // Downloaded but unusable (probe failed, both
                     // export paths failed, or the result did not
-                    // validate): cool this source down so the
+                    // validate): cool this attempt down so the
                     // failure is not retried on every play.
                     // Download/lookup failures above never reach
                     // here and keep retrying as before.
-                    setFailureCooldown(source.cacheKey)
-                    logger.info("Real cover materialize failed, cooling down id=\(source.cacheKey, privacy: .public)")
-                    logDiag("真动态封面视频处理失败", detail: "歌曲：\(trackName)（\(source.spec.name)）\n视频已下载但校验/转码未通过，已冷却 1 小时，锁屏用合成动态封面", warning: true)
+                    setFailureCooldown(attempt.cacheKey)
+                    logger.info("Real cover materialize failed, cooling down id=\(attempt.cacheKey, privacy: .public)")
+                    lastFailure = "视频已下载但校验/转码未通过，已冷却 1 小时"
                     continue
                 }
-                clearFailureCooldown(source.cacheKey)
+                clearFailureCooldown(attempt.cacheKey)
+                prepared = (fileURL, attempt.cacheKey, attempt.label, report)
+                break
             }
-            guard let preview = await previewImage(for: fileURL, spec: source.spec,
+            guard let prepared else {
+                guard !Task.isCancelled else { break }
+                logDiag("真动态封面变体未生成", detail: "歌曲：\(trackName)（\(source.spec.name)）\n\(lastFailure)，锁屏该变体用合成动态封面，下次播放重试", warning: true)
+                continue
+            }
+            guard let preview = await previewImage(for: prepared.fileURL, spec: source.spec,
                                                    fallback: fallbackPreview) else { continue }
+            logVariantPublished(trackName: trackName, spec: source.spec,
+                                label: prepared.label, fileURL: prepared.fileURL,
+                                report: prepared.report)
             results.append(PreparedVariant(
-                infoKey: source.spec.infoKey, fileURL: fileURL,
-                artworkID: source.cacheKey, preview: preview))
+                infoKey: source.spec.infoKey, fileURL: prepared.fileURL,
+                artworkID: prepared.cacheKey, preview: preview))
         }
 
         for local in downloads.values { try? fm.removeItem(at: local) }
         return results
     }
 
-    /// The downloadable URL for a variant's source. QQ VIDs resolve to
-    /// a URL only here, on a cache miss, so cache hits cost no extra
-    /// request; the caller downloads each distinct URL once and shares
-    /// it between variants.
-    private static func remoteURL(for source: VariantSource) async -> URL? {
-        switch source.remote {
+    /// Records exactly what was published for one variant — source
+    /// shape, detected bars, export size and framing mode — so a
+    /// diagnostic export can prove the lock screen received a
+    /// full-bleed 3:4 (or 1:1) file rather than a barred one.
+    private static func logVariantPublished(trackName: String, spec: VariantSpec,
+                                            label: String, fileURL: URL,
+                                            report: FramingReport?) {
+        func sizeText(_ size: CGSize) -> String {
+            "\(Int(size.width.rounded()))×\(Int(size.height.rounded()))"
+        }
+        if let report {
+            let bars = report.bars
+            let barText = bars.hasBars
+                ? "边条：上 \(percent(bars.top)) / 下 \(percent(bars.bottom)) / 左 \(percent(bars.left)) / 右 \(percent(bars.right))，内容 \(sizeText(report.contentSize))"
+                : "无边条"
+            logDiag("真动态封面变体已发布", detail: "歌曲：\(trackName)（\(spec.name)）\n来源：\(label)，源画幅 \(sizeText(report.sourceSize))\n\(barText)\n导出：\(sizeText(spec.size))，框选：\(report.mode.label)")
+        } else {
+            logDiag("真动态封面变体已发布", detail: "歌曲：\(trackName)（\(spec.name)）\n来源：\(label)（缓存命中）\n导出：\(sizeText(spec.size))")
+        }
+    }
+
+    private static func percent(_ fraction: CGFloat) -> String {
+        String(format: "%.1f%%", Double(fraction) * 100)
+    }
+
+    /// The downloadable URL for one attempt's remote. QQ VIDs
+    /// resolve to a URL only here, on a cache miss, so cache hits
+    /// cost no extra request; the caller downloads each distinct
+    /// URL once and shares it between variants.
+    private static func remoteURL(for remote: VariantSource.Remote, maxBytes: Int64) async -> URL? {
+        switch remote {
         case .url(let url):
             return url
         case .qqVID(let vid):
             do {
-                return try await LXCatalogService.qqDynamicCoverURL(vid: vid, maxBytes: source.maxBytes)
+                return try await LXCatalogService.qqDynamicCoverURL(vid: vid, maxBytes: maxBytes)
             } catch {
                 logger.info("QQ dynamic cover URL lookup failed vid=\(vid, privacy: .public) error=\(String(describing: error), privacy: .public)")
                 return nil
@@ -475,23 +596,87 @@ enum DynamicCoverResolver {
         return abs(aspect - targetAspect) < 0.01 && probe.duration <= maxDurationSeconds + 0.5
     }
 
-    /// Turns a downloaded source into the variant's cache file: direct
-    /// reuse when the source already matches the variant aspect and
-    /// constraints, otherwise a center-crop export. Either way the
-    /// result is validated before it is published into the cache.
+    /// How a source's content was framed into a variant.
+    private enum FramingMode: Sendable {
+        /// Source already matched the variant; copied as-is.
+        case directReuse
+        /// Aspect-fill center-crop of the (bar-cropped) content.
+        case cropFill
+        /// Content aspect-fit over a blurred, aspect-filled copy of
+        /// itself, so the whole subject survives inside a
+        /// full-bleed frame instead of being cropped away.
+        case extensionFill
+
+        var label: String {
+            switch self {
+            case .directReuse: return "源视频直用"
+            case .cropFill: return "裁切填充"
+            case .extensionFill: return "模糊延展填充（主体完整）"
+            }
+        }
+    }
+
+    /// Baked letterbox/pillarbox bars found in a source, as
+    /// fractions of the display size. Providers pad square covers
+    /// into taller frames with solid bars (QQ's portrait video);
+    /// publishing those bars makes the lock screen show a band
+    /// between flat fills, so they are cropped before framing.
+    private struct BarInsets: Sendable {
+        var top: CGFloat = 0
+        var bottom: CGFloat = 0
+        var left: CGFloat = 0
+        var right: CGFloat = 0
+
+        var hasBars: Bool { top > 0 || bottom > 0 || left > 0 || right > 0 }
+
+        var contentRect: CGRect {
+            CGRect(x: left, y: top,
+                   width: max(0, 1 - left - right),
+                   height: max(0, 1 - top - bottom))
+        }
+    }
+
+    /// What materialize did, for diagnostics: source size, bars
+    /// removed, resulting content size and framing mode.
+    private struct FramingReport: Sendable {
+        let sourceSize: CGSize
+        let bars: BarInsets
+        let contentSize: CGSize
+        let mode: FramingMode
+    }
+
+    /// Turns a downloaded source into the variant's cache file:
+    /// baked bars are detected and cropped first; then direct
+    /// reuse when the remaining content already matches the
+    /// variant aspect and constraints, otherwise a framed export
+    /// (crop-fill, or blurred-extension fill when cropping would
+    /// cut away too much of the subject and the source allows
+    /// it). Either way the result is validated before it is
+    /// published into the cache. Returns the framing report, or
+    /// nil on failure.
     private static func materialize(localSource: URL, to destination: URL,
                                     spec: VariantSpec,
-                                    lowResolution: Bool) async -> Bool {
-        guard let probe = await probe(localSource) else { return false }
+                                    lowResolution: Bool,
+                                    extensionFillAllowed: Bool) async -> FramingReport? {
+        guard let probe = await probe(localSource) else { return nil }
+        let bars = await detectBars(url: localSource, duration: probe.duration)
+        let contentRect = bars.contentRect
+        let contentSize = CGSize(width: probe.displaySize.width * contentRect.width,
+                                 height: probe.displaySize.height * contentRect.height)
+        guard contentSize.width > 0, contentSize.height > 0 else { return nil }
         let targetAspect = spec.size.width / spec.size.height
-        let sourceAspect = probe.displaySize.width / probe.displaySize.height
+        let contentAspect = contentSize.width / contentSize.height
         // Direct reuse additionally requires a silent source: the
         // export paths drop audio, a copied file would keep it.
-        let canReuse = abs(sourceAspect - targetAspect) < 0.001
+        // A barred source never reuses — its bars are exactly what
+        // must not reach the lock screen.
+        let canReuse = !bars.hasBars
+            && abs(contentAspect - targetAspect) < 0.001
             && probe.frameRate <= 60
             && probe.duration <= maxDurationSeconds
             && probe.isH264
             && !probe.hasAudio
+        let mode: FramingMode
         if canReuse {
             let fm = FileManager.default
             let temporary = temporaryURL(for: destination)
@@ -500,17 +685,189 @@ enum DynamicCoverResolver {
                 try publish(temporary: temporary, to: destination)
             } catch {
                 try? fm.removeItem(at: temporary)
-                return false
+                return nil
             }
+            mode = .directReuse
         } else {
-            guard await export(localSource: localSource, probe: probe,
-                               to: destination, spec: spec,
-                               lowResolution: lowResolution) else { return false }
+            // Aspect-fill crop loss: the fraction of the content
+            // the crop would cut away on one axis. Past ~18% the
+            // subject's edges (ears, cover text) go with it, so
+            // extension fill takes over where allowed.
+            let cropLoss = 1 - min(contentAspect, targetAspect) / max(contentAspect, targetAspect)
+            let planned: FramingMode = (cropLoss > 0.18 && (extensionFillAllowed || bars.hasBars))
+                ? .extensionFill : .cropFill
+            guard let exported = await export(localSource: localSource, probe: probe,
+                                              to: destination, spec: spec,
+                                              lowResolution: lowResolution,
+                                              contentRect: contentRect,
+                                              plannedMode: planned) else { return nil }
+            mode = exported
         }
-        return await isValidRealVideo(at: destination, spec: spec)
+        guard await isValidRealVideo(at: destination, spec: spec) else { return nil }
+        return FramingReport(sourceSize: probe.displaySize, bars: bars,
+                             contentSize: contentSize, mode: mode)
     }
 
-    /// Center-crop export dispatcher. Upright sources (the normal case
+    /// Detects baked solid bars at the frame edges. Three frames
+    /// (start, middle, end) are sampled small; a row or column
+    /// counts as bar only when it is near-uniform in every sampled
+    /// frame, so animated content that merely touches an edge in
+    /// one frame is never cropped. Any sampling failure returns
+    /// no bars — the legacy framing — rather than guessing.
+    private static func detectBars(url: URL, duration: Double) async -> BarInsets {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 270, height: 270)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.1, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.1, preferredTimescale: 600)
+        let times = [0.0, duration * 0.5, max(0, duration - 0.15)]
+        var frames: [(width: Int, height: Int, rows: [Bool], cols: [Bool],
+                      rowMeans: [(r: Double, g: Double, b: Double)],
+                      colMeans: [(r: Double, g: Double, b: Double)])] = []
+        for seconds in times {
+            guard !Task.isCancelled,
+                  let image = try? await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)).image,
+                  let sampled = uniformLines(of: image) else {
+                return BarInsets()
+            }
+            frames.append(sampled)
+        }
+        guard let first = frames.first,
+              frames.allSatisfy({ $0.width == first.width && $0.height == first.height }) else {
+            return BarInsets()
+        }
+        // Edge walk: a line extends the bar only while it is
+        // uniform in every frame AND its mean color stays within
+        // a few counts of the edge line's. The flatness condition
+        // separates baked solid bars from artwork that is merely
+        // smooth along the edge (a vertical sky gradient is
+        // horizontally uniform row by row, but its row means
+        // drift, so the walk stops immediately).
+        func meanClose(_ a: (r: Double, g: Double, b: Double),
+                       _ b: (r: Double, g: Double, b: Double)) -> Bool {
+            // Baked bars are one flat color (row means identical);
+            // a slow gradient drifts ~0.5 counts per sampled row,
+            // so a 1.5-count window stops the walk within ~1% —
+            // under the 1.5% axis threshold — while real bars
+            // walk their full extent.
+            abs(a.r - b.r) <= 1.5 && abs(a.g - b.g) <= 1.5 && abs(a.b - b.b) <= 1.5
+        }
+        func leading(lines: [[Bool]], means: [(r: Double, g: Double, b: Double)]) -> Int {
+            guard let edge = means.first else { return 0 }
+            var count = 0
+            while count < means.count,
+                  lines.allSatisfy({ $0[count] }),
+                  meanClose(means[count], edge) { count += 1 }
+            return count
+        }
+        func trailing(lines: [[Bool]], means: [(r: Double, g: Double, b: Double)]) -> Int {
+            guard let edge = means.last else { return 0 }
+            var count = 0
+            while count < means.count,
+                  lines.allSatisfy({ $0[$0.count - 1 - count] }),
+                  meanClose(means[means.count - 1 - count], edge) { count += 1 }
+            return count
+        }
+        let rowLines = frames.map { $0.rows }
+        let colLines = frames.map { $0.cols }
+        var insets = BarInsets()
+        // An axis only counts when its bars are real padding:
+        // at least ~1.5% on a side and under 45% in total, so a
+        // cover whose artwork legitimately runs flat to one edge
+        // keeps that edge.
+        let top = CGFloat(leading(lines: rowLines, means: first.rowMeans)) / CGFloat(first.height)
+        let bottom = CGFloat(trailing(lines: rowLines, means: first.rowMeans)) / CGFloat(first.height)
+        if top + bottom <= 0.45 {
+            if top >= 0.015 { insets.top = top }
+            if bottom >= 0.015 { insets.bottom = bottom }
+        }
+        let left = CGFloat(leading(lines: colLines, means: first.colMeans)) / CGFloat(first.width)
+        let right = CGFloat(trailing(lines: colLines, means: first.colMeans)) / CGFloat(first.width)
+        if left + right <= 0.45 {
+            if left >= 0.015 { insets.left = left }
+            if right >= 0.015 { insets.right = right }
+        }
+        if insets.hasBars {
+            logger.info("Real cover bars detected top=\(Double(insets.top)) bottom=\(Double(insets.bottom)) left=\(Double(insets.left)) right=\(Double(insets.right))")
+        }
+        return insets
+    }
+
+    /// Per-row and per-column near-uniformity of one frame,
+    /// sampled on a sparse grid, with each line's mean color. A
+    /// line is uniform when every channel's standard deviation
+    /// along it stays under 2.5 (0–255 scale): baked bars
+    /// measure ~0–0.8, real artwork rows measure 4.5 and up even
+    /// at soft gradients.
+    private static func uniformLines(of image: CGImage) -> (width: Int, height: Int, rows: [Bool], cols: [Bool], rowMeans: [(r: Double, g: Double, b: Double)], colMeans: [(r: Double, g: Double, b: Double)])? {
+        let width = image.width, height = image.height
+        guard width > 8, height > 8 else { return nil }
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+        let drew = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(
+                data: buffer.baseAddress, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) else { return false }
+            // Flip into image coordinates so buffer row 0 is the
+            // image's top row (CGContext's origin is bottom-left;
+            // without the flip the top and bottom insets swap).
+            context.translateBy(x: 0, y: CGFloat(height))
+            context.scaleBy(x: 1, y: -1)
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drew else { return nil }
+        func analyze(samples: [(r: Double, g: Double, b: Double)]) -> (uniform: Bool, mean: (r: Double, g: Double, b: Double)) {
+            guard samples.count > 4 else { return (false, (0, 0, 0)) }
+            var means: [Double] = []
+            var uniform = true
+            for channel in 0..<3 {
+                let values = samples.map { channel == 0 ? $0.r : (channel == 1 ? $0.g : $0.b) }
+                let mean = values.reduce(0, +) / Double(values.count)
+                means.append(mean)
+                let variance = values.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(values.count)
+                if variance.squareRoot() >= 2.5 { uniform = false }
+            }
+            return (uniform, (means[0], means[1], means[2]))
+        }
+        // BGRA byte order (premultipliedFirst + little-endian).
+        func pixel(_ x: Int, _ y: Int) -> (r: Double, g: Double, b: Double) {
+            let offset = y * bytesPerRow + x * 4
+            return (Double(pixels[offset + 2]), Double(pixels[offset + 1]), Double(pixels[offset]))
+        }
+        let xStep = max(1, width / 90)
+        let yStep = max(1, height / 90)
+        var rows: [Bool] = []
+        var rowMeans: [(r: Double, g: Double, b: Double)] = []
+        rows.reserveCapacity(height)
+        rowMeans.reserveCapacity(height)
+        for y in 0..<height {
+            var samples: [(r: Double, g: Double, b: Double)] = []
+            var x = 0
+            while x < width { samples.append(pixel(x, y)); x += xStep }
+            let result = analyze(samples: samples)
+            rows.append(result.uniform)
+            rowMeans.append(result.mean)
+        }
+        var cols: [Bool] = []
+        var colMeans: [(r: Double, g: Double, b: Double)] = []
+        cols.reserveCapacity(width)
+        colMeans.reserveCapacity(width)
+        for x in 0..<width {
+            var samples: [(r: Double, g: Double, b: Double)] = []
+            var y = 0
+            while y < height { samples.append(pixel(x, y)); y += yStep }
+            let result = analyze(samples: samples)
+            cols.append(result.uniform)
+            colMeans.append(result.mean)
+        }
+        return (width, height, rows, cols, rowMeans, colMeans)
+    }
+
+    /// Framed export dispatcher. Upright sources (the normal case
     /// for provider covers) go through the reader/writer path, which
     /// decodes and encodes with VideoToolbox and keeps working while
     /// the app is backgrounded behind the lock screen — an
@@ -518,19 +875,28 @@ enum DynamicCoverResolver {
     /// fail on exactly the auto-next track changes this feature serves.
     /// Rotated sources (non-identity preferred transform) need the
     /// composition path to bake orientation in; it is also the second
-    /// chance when the reader path rejects a source.
+    /// chance when the reader path rejects a source. Returns the
+    /// framing mode actually used (the composition path always
+    /// crop-fills; extension fill needs the CPU path), or nil on
+    /// failure.
     private static func export(localSource: URL, probe: Probe, to destination: URL,
                                spec: VariantSpec,
-                               lowResolution: Bool) async -> Bool {
+                               lowResolution: Bool,
+                               contentRect: CGRect,
+                               plannedMode: FramingMode) async -> FramingMode? {
         if probe.transform.isIdentity,
            await exportWithReaderWriter(localSource: localSource, probe: probe,
                                         to: destination, spec: spec,
-                                        lowResolution: lowResolution) {
-            return true
+                                        lowResolution: lowResolution,
+                                        contentRect: contentRect,
+                                        mode: plannedMode) {
+            return plannedMode
         }
-        guard !Task.isCancelled else { return false }
-        return await exportWithComposition(localSource: localSource, probe: probe,
-                                           to: destination, spec: spec)
+        guard !Task.isCancelled else { return nil }
+        let composed = await exportWithComposition(localSource: localSource, probe: probe,
+                                                   to: destination, spec: spec,
+                                                   contentRect: contentRect)
+        return composed ? .cropFill : nil
     }
 
     /// Decode → scale-to-fill → H.264 encode, mirroring the synthetic
@@ -544,7 +910,9 @@ enum DynamicCoverResolver {
     /// the reader and the writer's pixel-buffer adaptor.
     private static func exportWithReaderWriter(localSource: URL, probe: Probe, to destination: URL,
                                                spec: VariantSpec,
-                                               lowResolution: Bool) async -> Bool {
+                                               lowResolution: Bool,
+                                               contentRect: CGRect,
+                                               mode: FramingMode) async -> Bool {
         let asset = AVURLAsset(url: localSource)
         guard let tracks = try? await asset.loadTracks(withMediaType: .video),
               let sourceTrack = tracks.first else {
@@ -592,8 +960,8 @@ enum DynamicCoverResolver {
                 AVVideoExpectedSourceFrameRateKey: targetFPS,
             ],
         ])
-        // Frames arrive already cropped/scaled to the variant size
-        // (see scaledFrame), so the writer consumes pooled pixel
+        // Frames arrive already framed to the variant size (see
+        // framedFrame), so the writer consumes pooled pixel
         // buffers exactly like the synthetic renderer does.
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: input,
@@ -626,14 +994,16 @@ enum DynamicCoverResolver {
             let ptsSeconds = pts.seconds
             guard ptsSeconds.isFinite else { continue }
             if started, ptsSeconds - lastKeptSeconds < frameInterval - 0.001 { continue }
-            // Decode output is at the source's natural size; crop
-            // and scale it to the variant size on the CPU. A frame
-            // that cannot be converted is skipped, exactly like a
-            // frame whose timing copy failed before.
+            // Decode output is at the source's natural size; frame
+            // it to the variant size on the CPU. A frame that
+            // cannot be converted is skipped, exactly like a frame
+            // whose timing copy failed before.
             guard let imageBuffer = CMSampleBufferGetImageBuffer(sample),
                   let pool = adaptor.pixelBufferPool,
-                  let scaled = Self.scaledFrame(from: imageBuffer, targetWidth: width,
-                                                targetHeight: height, pool: pool) else { continue }
+                  let scaled = Self.framedFrame(from: imageBuffer, targetWidth: width,
+                                                targetHeight: height, pool: pool,
+                                                contentRect: contentRect,
+                                                mode: mode) else { continue }
             if !started {
                 // Rebase onto a zero-based timeline so the published
                 // file's first frame sits at time zero, where the
@@ -693,40 +1063,35 @@ enum DynamicCoverResolver {
         }
     }
 
-    /// Aspect-fill center-crop + scale of one decoded frame into a
-    /// pooled target-size buffer — the ResizeAspectFill semantics
-    /// the reader cannot perform. Runs on the CPU via vImage, so
-    /// it stays safe while the app is backgrounded behind the lock
-    /// screen (no GPU context involved). This path only ever sees
-    /// upright sources (the dispatcher sends rotated ones to the
-    /// composition export), so the buffer's pixel size is the
-    /// source's display size and the crop rectangle is computed
-    /// straight from it. BGRA is scaled as four 8-bit channels;
-    /// channel order does not affect per-channel resampling, and
-    /// decoded video frames are opaque.
-    private static func scaledFrame(from source: CVPixelBuffer, targetWidth: Int,
-                                    targetHeight: Int, pool: CVPixelBufferPool) -> CVPixelBuffer? {
+    /// Frames one decoded frame into a pooled target-size buffer:
+    /// the bar-cropped content rect is either aspect-fill
+    /// center-cropped (`.cropFill` — the ResizeAspectFill
+    /// semantics the reader cannot perform) or aspect-fit over a
+    /// blurred aspect-fill copy of itself (`.extensionFill`), so
+    /// the subject stays whole inside a full-bleed frame. Runs on
+    /// the CPU via vImage, so it stays safe while the app is
+    /// backgrounded behind the lock screen (no GPU context
+    /// involved). This path only ever sees upright sources (the
+    /// dispatcher sends rotated ones to the composition export),
+    /// so the buffer's pixel size is the source's display size
+    /// and the normalized content rect maps straight onto it.
+    /// BGRA is scaled as four 8-bit channels; channel order does
+    /// not affect per-channel resampling, and decoded video
+    /// frames are opaque.
+    private static func framedFrame(from source: CVPixelBuffer, targetWidth: Int,
+                                    targetHeight: Int, pool: CVPixelBufferPool,
+                                    contentRect: CGRect,
+                                    mode: FramingMode) -> CVPixelBuffer? {
         let sourceWidth = CVPixelBufferGetWidth(source)
         let sourceHeight = CVPixelBufferGetHeight(source)
         guard sourceWidth > 0, sourceHeight > 0, targetWidth > 0, targetHeight > 0,
               !CVPixelBufferIsPlanar(source) else { return nil }
 
-        // Center-crop rectangle with the target aspect, in source
-        // pixels: keep the full extent on the axis that is
-        // relatively shorter, trim the other symmetrically.
-        let sourceAspect = Double(sourceWidth) / Double(sourceHeight)
-        let targetAspect = Double(targetWidth) / Double(targetHeight)
-        var cropWidth = sourceWidth
-        var cropHeight = sourceHeight
-        if sourceAspect > targetAspect {
-            cropWidth = Int((Double(sourceHeight) * targetAspect).rounded())
-        } else if sourceAspect < targetAspect {
-            cropHeight = Int((Double(sourceWidth) / targetAspect).rounded())
-        }
-        cropWidth = max(1, min(sourceWidth, cropWidth))
-        cropHeight = max(1, min(sourceHeight, cropHeight))
-        let cropX = (sourceWidth - cropWidth) / 2
-        let cropY = (sourceHeight - cropHeight) / 2
+        // Content rectangle in source pixels (baked bars excluded).
+        let contentX = max(0, min(sourceWidth - 1, Int((contentRect.minX * CGFloat(sourceWidth)).rounded())))
+        let contentY = max(0, min(sourceHeight - 1, Int((contentRect.minY * CGFloat(sourceHeight)).rounded())))
+        let contentWidth = max(1, min(sourceWidth - contentX, Int((contentRect.width * CGFloat(sourceWidth)).rounded())))
+        let contentHeight = max(1, min(sourceHeight - contentY, Int((contentRect.height * CGFloat(sourceHeight)).rounded())))
 
         var destination: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &destination) == kCVReturnSuccess,
@@ -738,31 +1103,136 @@ enum DynamicCoverResolver {
         guard let sourceBase = CVPixelBufferGetBaseAddress(source),
               let destinationBase = CVPixelBufferGetBaseAddress(destination) else { return nil }
         let sourceRowBytes = CVPixelBufferGetBytesPerRow(source)
-        // The crop is a view into the source: same row stride,
-        // base advanced to the crop origin (4 bytes per BGRA pixel).
-        var sourceView = vImage_Buffer(
-            data: sourceBase.advanced(by: cropY * sourceRowBytes + cropX * 4),
-            height: vImagePixelCount(cropHeight),
-            width: vImagePixelCount(cropWidth),
-            rowBytes: sourceRowBytes)
-        var destinationView = vImage_Buffer(
-            data: destinationBase,
-            height: vImagePixelCount(targetHeight),
-            width: vImagePixelCount(targetWidth),
-            rowBytes: CVPixelBufferGetBytesPerRow(destination))
+        let destinationRowBytes = CVPixelBufferGetBytesPerRow(destination)
+
+        // A view into the source at a pixel rectangle: same row
+        // stride, base advanced to the rectangle's origin (4 bytes
+        // per BGRA pixel).
+        func sourceView(x: Int, y: Int, width: Int, height: Int) -> vImage_Buffer {
+            vImage_Buffer(
+                data: sourceBase.advanced(by: y * sourceRowBytes + x * 4),
+                height: vImagePixelCount(height),
+                width: vImagePixelCount(width),
+                rowBytes: sourceRowBytes)
+        }
+        func destinationView() -> vImage_Buffer {
+            vImage_Buffer(
+                data: destinationBase,
+                height: vImagePixelCount(targetHeight),
+                width: vImagePixelCount(targetWidth),
+                rowBytes: destinationRowBytes)
+        }
         // Lanczos resampling to match the quality of the
         // VideoToolbox scaling this replaces.
-        let error = vImageScale_ARGB8888(&sourceView, &destinationView, nil,
-                                         vImage_Flags(kvImageHighQualityResampling))
-        return error == kvImageNoError ? destination : nil
+        func scale(_ from: inout vImage_Buffer, to: inout vImage_Buffer) -> Bool {
+            vImageScale_ARGB8888(&from, &to, nil,
+                                 vImage_Flags(kvImageHighQualityResampling)) == kvImageNoError
+        }
+
+        switch mode {
+        case .directReuse:
+            return nil // Unreachable: reuse never reaches the exporter.
+        case .cropFill:
+            // Center-crop rectangle with the target aspect, inside
+            // the content: keep the full extent on the axis that
+            // is relatively shorter, trim the other symmetrically.
+            let contentAspect = Double(contentWidth) / Double(contentHeight)
+            let targetAspect = Double(targetWidth) / Double(targetHeight)
+            var cropWidth = contentWidth
+            var cropHeight = contentHeight
+            if contentAspect > targetAspect {
+                cropWidth = Int((Double(contentHeight) * targetAspect).rounded())
+            } else if contentAspect < targetAspect {
+                cropHeight = Int((Double(contentWidth) / targetAspect).rounded())
+            }
+            cropWidth = max(1, min(contentWidth, cropWidth))
+            cropHeight = max(1, min(contentHeight, cropHeight))
+            let cropX = contentX + (contentWidth - cropWidth) / 2
+            let cropY = contentY + (contentHeight - cropHeight) / 2
+            var from = sourceView(x: cropX, y: cropY, width: cropWidth, height: cropHeight)
+            var to = destinationView()
+            return scale(&from, to: &to) ? destination : nil
+        case .extensionFill:
+            // Background: the content aspect-filled, blurred by a
+            // downscale/upscale round trip (a tiny intermediate
+            // scaled back up with Lanczos is a smooth blur without
+            // convolution temp buffers).
+            let tinyWidth = 18
+            let tinyHeight = max(2, Int((Double(tinyWidth) * Double(targetHeight) / Double(targetWidth)).rounded()))
+            guard let tiny = makePixelBuffer(width: tinyWidth, height: tinyHeight),
+                  CVPixelBufferLockBaseAddress(tiny, []) == kCVReturnSuccess else { return nil }
+            var tinyOK = false
+            if let tinyBase = CVPixelBufferGetBaseAddress(tiny) {
+                var content = sourceView(x: contentX, y: contentY, width: contentWidth, height: contentHeight)
+                var tinyView = vImage_Buffer(
+                    data: tinyBase,
+                    height: vImagePixelCount(tinyHeight),
+                    width: vImagePixelCount(tinyWidth),
+                    rowBytes: CVPixelBufferGetBytesPerRow(tiny))
+                tinyOK = scale(&content, to: &tinyView)
+                if tinyOK {
+                    var to = destinationView()
+                    tinyOK = scale(&tinyView, to: &to)
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(tiny, [])
+            guard tinyOK else { return nil }
+            // Foreground: the whole content aspect-fit, centered
+            // over the blurred background. One axis always spans
+            // the full target, so the subject is never shrunk
+            // beyond the fit.
+            let fitScale = min(Double(targetWidth) / Double(contentWidth),
+                               Double(targetHeight) / Double(contentHeight))
+            let fitWidth = max(1, Int((Double(contentWidth) * fitScale).rounded()))
+            let fitHeight = max(1, Int((Double(contentHeight) * fitScale).rounded()))
+            guard let fitted = makePixelBuffer(width: fitWidth, height: fitHeight),
+                  CVPixelBufferLockBaseAddress(fitted, []) == kCVReturnSuccess else { return nil }
+            var fitOK = false
+            if let fittedBase = CVPixelBufferGetBaseAddress(fitted) {
+                var content = sourceView(x: contentX, y: contentY, width: contentWidth, height: contentHeight)
+                let fittedRowBytes = CVPixelBufferGetBytesPerRow(fitted)
+                var fittedView = vImage_Buffer(
+                    data: fittedBase,
+                    height: vImagePixelCount(fitHeight),
+                    width: vImagePixelCount(fitWidth),
+                    rowBytes: fittedRowBytes)
+                fitOK = scale(&content, to: &fittedView)
+                if fitOK {
+                    let offsetX = (targetWidth - fitWidth) / 2
+                    let offsetY = (targetHeight - fitHeight) / 2
+                    let rowCopyBytes = fitWidth * 4
+                    for row in 0..<fitHeight {
+                        destinationBase
+                            .advanced(by: (offsetY + row) * destinationRowBytes + offsetX * 4)
+                            .copyMemory(from: fittedBase.advanced(by: row * fittedRowBytes),
+                                        byteCount: rowCopyBytes)
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(fitted, [])
+            return fitOK ? destination : nil
+        }
+    }
+
+    /// A standalone BGRA pixel buffer for framing intermediates
+    /// (the writer pool only vends target-size buffers).
+    private static func makePixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer)
+        return status == kCVReturnSuccess ? buffer : nil
     }
 
     /// Composition export for rotated sources: scale-to-fill into the
     /// variant size with orientation baked in, frame rate capped
     /// (sources above 60 fps come down to 30), duration truncated to
-    /// 30 s, audio dropped (a cover loop needs none).
+    /// 30 s, audio dropped (a cover loop needs none). Always
+    /// crop-fills the bar-cropped content — blurred-extension fill
+    /// needs the CPU path's per-frame compositing, and rotated
+    /// provider covers are rare enough that bar removal plus
+    /// crop-fill is the right trade there.
     private static func exportWithComposition(localSource: URL, probe: Probe, to destination: URL,
-                                              spec: VariantSpec) async -> Bool {
+                                              spec: VariantSpec,
+                                              contentRect: CGRect) async -> Bool {
         let asset = AVURLAsset(url: localSource)
         guard let tracks = try? await asset.loadTracks(withMediaType: .video),
               let sourceTrack = tracks.first else {
@@ -795,7 +1265,7 @@ enum DynamicCoverResolver {
         let instruction = AVMutableVideoCompositionInstruction()
         instruction.timeRange = timeRange
         let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: compositionTrack)
-        layer.setTransform(fillTransform(probe: probe, targetSize: spec.size), at: .zero)
+        layer.setTransform(fillTransform(probe: probe, targetSize: spec.size, contentRect: contentRect), at: .zero)
         instruction.layerInstructions = [layer]
         videoComposition.instructions = [instruction]
 
@@ -844,16 +1314,22 @@ enum DynamicCoverResolver {
 
     /// Scale-to-fill transform from the source's natural pixels into
     /// the target size: apply the track orientation, normalize its
-    /// origin, scale by the fill factor, then center.
-    private static func fillTransform(probe: Probe, targetSize: CGSize) -> CGAffineTransform {
+    /// origin, shift the bar-cropped content rect to the origin,
+    /// scale by the fill factor, then center.
+    private static func fillTransform(probe: Probe, targetSize: CGSize,
+                                      contentRect: CGRect) -> CGAffineTransform {
         let oriented = CGRect(origin: .zero, size: probe.naturalSize).applying(probe.transform)
         let displayWidth = abs(oriented.width)
         let displayHeight = abs(oriented.height)
-        let scale = max(targetSize.width / displayWidth, targetSize.height / displayHeight)
-        let tx = (targetSize.width - displayWidth * scale) / 2
-        let ty = (targetSize.height - displayHeight * scale) / 2
+        let contentWidth = displayWidth * contentRect.width
+        let contentHeight = displayHeight * contentRect.height
+        let scale = max(targetSize.width / contentWidth, targetSize.height / contentHeight)
+        let tx = (targetSize.width - contentWidth * scale) / 2
+        let ty = (targetSize.height - contentHeight * scale) / 2
         return probe.transform
             .concatenating(CGAffineTransform(translationX: -oriented.origin.x, y: -oriented.origin.y))
+            .concatenating(CGAffineTransform(translationX: -contentRect.minX * displayWidth,
+                                             y: -contentRect.minY * displayHeight))
             .concatenating(CGAffineTransform(scaleX: scale, y: scale))
             .concatenating(CGAffineTransform(translationX: tx, y: ty))
     }
