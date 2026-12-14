@@ -61,6 +61,9 @@ struct NowPlayingView: View {
     /// 拖动进度期间不收起。仅 iOS 非嵌入（iPad 双栏常驻）时生效
     /// （状态跨平台声明，macOS 上恒为不收起）。
     @State private var controlsHidden = false
+    /// 封顶下沉计算用的实测高度（封面组/唱盘组/控件簇/标题行）：
+    /// 控件收起后其高度偏好消失，合并时保留最后一次实测值。
+    @State private var playerMeasuredHeights: [PlayerHeightSlot: CGFloat] = [:]
     @State private var lastControlsInteraction = Date()
     @State private var controlsAutoHideTask: Task<Void, Never>?
     @State private var moreMenuOpen = false
@@ -867,6 +870,42 @@ struct NowPlayingView: View {
         }
     }
 
+    /// 实测高度（无实测时用估算兜底：首帧控件可见、4 秒后才收起，
+    /// 收起前必有实测值，估算只覆盖极端首帧）。
+    private func measuredHeight(_ slot: PlayerHeightSlot, fallback: CGFloat) -> CGFloat {
+        playerMeasuredHeights[slot] ?? fallback
+    }
+
+    /// 封顶下沉的顶部留白：控件可见时返回原布局的顶部留白；
+    /// 控件收起后，封面组（封面+歌名/歌手/•••）只下沉到组
+    /// 中心位于屏高 57% 处（中间偏下），不再被无上限的弹性
+    /// 留白推到贴底。钳制保证：不高于可见时位置（只下沉不
+    /// 上浮）、组底不越出屏底（标题完整可见）。恢复显示时
+    /// 随 controlsHidden 的动画平滑回到原位。
+    private func sinkCappedTopSpace(
+        screenHeight: CGFloat,
+        fixedTop: CGFloat,
+        groupHeight: CGFloat,
+        shownTopSpace: CGFloat
+    ) -> CGFloat {
+        guard controlsHidden else { return shownTopSpace }
+        let target = screenHeight * 0.57 - groupHeight / 2 - fixedTop
+        let maxTop = max(shownTopSpace, screenHeight - fixedTop - groupHeight)
+        return min(max(target, shownTopSpace), maxTop)
+    }
+
+    /// 把实测高度上报到 playerMeasuredHeights 的修饰。
+    private func measureHeight(_ slot: PlayerHeightSlot) -> some ViewModifier {
+        PlayerHeightMeasureModifier(slot: slot)
+    }
+
+    /// 接收各槽位实测高度并合并（消失的槽位保留旧值）。
+    private func absorbMeasuredHeights(_ values: [PlayerHeightSlot: CGFloat]) {
+        for (slot, height) in values where height > 0 {
+            playerMeasuredHeights[slot] = height
+        }
+    }
+
     #if os(iOS)
     /// 唱片架聚焦的曲目：滑到哪张就显示哪首，但不自动播放。
     private var shelfFocusTrack: Track? {
@@ -1304,29 +1343,50 @@ struct NowPlayingView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .transition(.opacity)
             } else {
-                Spacer(minLength: 0)
-                VinylTurntableView(
-                    artworkImage: artworkImage,
-                    isPlaying: player.isPlaying,
-                    trackId: player.currentTrack?.id,
-                    size: artworkDim,
-                    onTap: {
-                        if controlsHidden {
-                            noteControlsInteraction()
-                            return
-                        }
-                        withAnimation(AppAnimation.standard) {
-                            showLyricsOnMobile = true
-                        }
-                    },
-                    onNextTrack: player.next,
-                    onPreviousTrack: player.previous
+                // 唱盘顶部留白按实测高度计算：控件可见时唱盘
+                // 在上方区域居中（与原双 Spacer 均分一致）；
+                // 控件收起后唱盘+标题组只下沉到中间偏下
+                // （组中心约屏高 57%），标题不贴底。
+                let turntableHeight = measuredHeight(.vinylTurntable, fallback: artworkDim)
+                let metaHeight = measuredHeight(.vinylMeta, fallback: 48)
+                let vinylControlsHeight = measuredHeight(.vinylControls, fallback: 270)
+                let groupHeight = turntableHeight + 10 + metaHeight
+                let branchShownHeight = size.height - compactTitleTopPadding
+                    - metaHeight - vinylControlsHeight - 30
+                let shownTopSpace = max(0, (branchShownHeight - turntableHeight) / 2)
+                let topSpace = sinkCappedTopSpace(
+                    screenHeight: size.height,
+                    fixedTop: compactTitleTopPadding + 10,
+                    groupHeight: groupHeight,
+                    shownTopSpace: shownTopSpace
                 )
-                .frame(maxWidth: .infinity)
-                Spacer(minLength: 0)
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: topSpace)
+                    VinylTurntableView(
+                        artworkImage: artworkImage,
+                        isPlaying: player.isPlaying,
+                        trackId: player.currentTrack?.id,
+                        size: artworkDim,
+                        onTap: {
+                            if controlsHidden {
+                                noteControlsInteraction()
+                                return
+                            }
+                            withAnimation(AppAnimation.standard) {
+                                showLyricsOnMobile = true
+                            }
+                        },
+                        onNextTrack: player.next,
+                        onPreviousTrack: player.previous
+                    )
+                    .frame(maxWidth: .infinity)
+                    .modifier(measureHeight(.vinylTurntable))
+                    Spacer(minLength: 0)
+                }
             }
 
             compactTrackMetaView
+                .modifier(measureHeight(.vinylMeta))
 
             autoHideControls {
                 VStack(spacing: 14) {
@@ -1342,9 +1402,13 @@ struct NowPlayingView: View {
                     )
                 }
                 .padding(.bottom, 20)
+                .modifier(measureHeight(.vinylControls))
             }
         }
         .padding(.horizontal, 16)
+        .onPreferenceChange(PlayerHeightPreferenceKey.self) { values in
+            absorbMeasuredHeights(values)
+        }
     }
 
     private func toggleVinylLyrics() {
@@ -1389,33 +1453,55 @@ struct NowPlayingView: View {
                 if showsExpandedArtwork {
                     // 官方同款紧凑组：弹性留白全部放在封面上方，
                     // 封面→歌名/歌手→进度条→时间贴紧成组，不再
-                    // 在歌名与进度条之间留大片空白。
+                    // 在歌名与进度条之间留大片空白。顶部留白改为
+                    // 按实测高度计算：控件收起后封面组只下沉到
+                    // 中间偏下（组中心约屏高 57%），不再贴底。
+                    let topInset = NowPlayingPresentationMetrics.immersiveHeaderTopInset
+                    let groupHeight = measuredHeight(
+                        .appleMusicGroup,
+                        fallback: artworkDimension + 18 + 62
+                    )
+                    let controlsHeight = measuredHeight(.appleMusicControls, fallback: 270)
+                    let shownTopSpace = max(
+                        8,
+                        size.height - topInset - controlsHeight - groupHeight
+                    )
+                    let topSpace = sinkCappedTopSpace(
+                        screenHeight: size.height,
+                        fixedTop: topInset,
+                        groupHeight: groupHeight,
+                        shownTopSpace: shownTopSpace
+                    )
                     VStack(spacing: 0) {
-                        Spacer(minLength: 8)
-                        Color.clear
-                            .frame(width: artworkDimension, height: artworkDimension)
-                            .anchorPreference(
-                                key: ImmersiveArtworkFramePreferenceKey.self,
-                                value: .bounds
-                            ) { [.expanded: $0] }
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                if controlsHidden {
-                                    noteControlsInteraction()
-                                } else {
-                                    showAppleMusicLyrics()
+                        Color.clear.frame(height: topSpace)
+                        VStack(spacing: 0) {
+                            Color.clear
+                                .frame(width: artworkDimension, height: artworkDimension)
+                                .anchorPreference(
+                                    key: ImmersiveArtworkFramePreferenceKey.self,
+                                    value: .bounds
+                                ) { [.expanded: $0] }
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if controlsHidden {
+                                        noteControlsInteraction()
+                                    } else {
+                                        showAppleMusicLyrics()
+                                    }
                                 }
-                            }
-                            .accessibilityLabel("显示歌词")
-                            .accessibilityAddTraits(.isButton)
+                                .accessibilityLabel("显示歌词")
+                                .accessibilityAddTraits(.isButton)
 
-                        CompactTrackHeader(
-                            showsExpandedArtwork: true,
-                            menuOpen: $moreMenuOpen,
-                            sheetOpen: $headerSheetOpen
-                        )
-                        .contentShape(Rectangle())
-                        .padding(.top, 18)
+                            CompactTrackHeader(
+                                showsExpandedArtwork: true,
+                                menuOpen: $moreMenuOpen,
+                                sheetOpen: $headerSheetOpen
+                            )
+                            .contentShape(Rectangle())
+                            .padding(.top, 18)
+                        }
+                        .modifier(measureHeight(.appleMusicGroup))
+                        Spacer(minLength: 0)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -1465,6 +1551,9 @@ struct NowPlayingView: View {
         }
         .frame(width: contentWidth)
         .padding(.horizontal, 24)
+        .onPreferenceChange(PlayerHeightPreferenceKey.self) { values in
+            absorbMeasuredHeights(values)
+        }
         .overlayPreferenceValue(ImmersiveArtworkFramePreferenceKey.self) { frames in
             GeometryReader { proxy in
                 if let compactAnchor = frames[.compact],
@@ -1503,6 +1592,7 @@ struct NowPlayingView: View {
         }
         .padding(.top, 10)
         .padding(.bottom, 20)
+        .modifier(measureHeight(.appleMusicControls))
         .accessibilityIdentifier("immersiveControls")
     }
 
@@ -2090,6 +2180,42 @@ private struct ImmersiveArtworkFramePreferenceKey: PreferenceKey {
         nextValue: () -> [ImmersiveArtworkFrame: Anchor<CGRect>]
     ) {
         value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+/// 封顶下沉计算要实测的高度槽位。
+private enum PlayerHeightSlot: Hashable {
+    case appleMusicGroup
+    case appleMusicControls
+    case vinylTurntable
+    case vinylMeta
+    case vinylControls
+}
+
+private struct PlayerHeightPreferenceKey: PreferenceKey {
+    static var defaultValue: [PlayerHeightSlot: CGFloat] = [:]
+
+    static func reduce(
+        value: inout [PlayerHeightSlot: CGFloat],
+        nextValue: () -> [PlayerHeightSlot: CGFloat]
+    ) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+/// 把视图自身高度上报为 PlayerHeightPreferenceKey 的修饰。
+private struct PlayerHeightMeasureModifier: ViewModifier {
+    let slot: PlayerHeightSlot
+
+    func body(content: Content) -> some View {
+        content.background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: PlayerHeightPreferenceKey.self,
+                    value: [slot: proxy.size.height]
+                )
+            }
+        )
     }
 }
 
