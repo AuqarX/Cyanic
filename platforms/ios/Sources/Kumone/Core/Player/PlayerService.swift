@@ -160,6 +160,17 @@ final class PlayerService: ObservableObject {
     @Published private(set) var playNextList: [Track] = []
     @Published private(set) var currentIndex = -1
     @Published private(set) var currentTrack: Track?
+    /// 冷启动续播恢复是否已落定（同步快照 + 后台队列合并全部
+    /// 完成）。迷你栏门控以此强制 accessory 在恢复落定后重挂
+    /// 一次，消除首帧以无歌状态挂载后迟迟不出现的竞态（#90）。
+    @Published private(set) var launchRestoreSettled = false
+    /// 冷启动同步快照已应用的曲目 key（无快照时为 nil）：
+    /// 后台完整恢复合并队列时据此区分「快照先行赋值」与
+    /// 「用户已抢先播放」，前者合并、后者让路。
+    private var launchSnapshotKey: String?
+    /// 最近一次写入单曲快照的 key：位置落盘每秒跑，只在
+    /// 曲目变化时重写快照文件。
+    private var lastSnapshotKey: String?
     @Published private(set) var source: PlaySource = .none
     @Published private(set) var isPlaying = false {
         didSet {
@@ -5096,8 +5107,24 @@ final class PlayerService: ObservableObject {
         var at: TimeInterval
     }
 
+    /// 冷启动单曲快照：只存当前曲目一首，冷启动时同步解码
+    /// 赋值，让 currentTrack 在首帧前就绪——迷你栏首帧即挂载
+    /// （不再等后台解码完整队列后迟到挂载、偶发不出现），
+    /// zoom 源也随之在场。进度仍以每秒位置文件为准（更新鲜），
+    /// 快照里的 time 只作位置文件缺失时的兜底。
+    private struct PersistedLastTrack: Codable, Sendable {
+        var track: Track
+        var time: TimeInterval
+        var at: TimeInterval
+    }
+
     private func persistPosition(_ value: TimeInterval) {
         guard let track = currentTrack, value.isFinite, value >= 0 else { return }
+        // 曲目变化时同步刷新单曲快照（冷启动同步恢复用）；
+        // 同曲每秒落盘不重复写。
+        if lastSnapshotKey != track.playbackKey {
+            persistLastTrackSnapshot(track: track, time: value)
+        }
         lastPositionPersistAt = Date()
         let record = PersistedPosition(
             key: track.playbackKey,
@@ -5115,7 +5142,33 @@ final class PlayerService: ObservableObject {
         return support.appendingPathComponent("player-position.json")
     }
 
+    private static var lastTrackFileURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Kumone", isDirectory: true)
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        return support.appendingPathComponent("player-last-track.json")
+    }
+
+    /// 同步写单曲快照（编码一首歌的开销可忽略）：完整状态
+    /// 落盘与曲目变化时都走这里，保证冷启动同步恢复读到的
+    /// 永远是最近一首。
+    private func persistLastTrackSnapshot(track: Track, time: TimeInterval) {
+        lastSnapshotKey = track.playbackKey
+        let snapshot = PersistedLastTrack(
+            track: track,
+            time: time,
+            at: Date().timeIntervalSince1970
+        )
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? data.write(to: Self.lastTrackFileURL, options: .atomic)
+    }
+
     private func persistState() {
+        // 单曲快照与完整状态同批落盘：完整状态后台编码期间
+        // 被强杀时，快照已是最新一首，冷启动仍能恢复。
+        if let track = currentTrack {
+            persistLastTrackSnapshot(track: track, time: progress)
+        }
         let state = PersistedState(
             queue: Array(queue.prefix(1000)),
             currentID: currentTrack?.id,
@@ -5136,31 +5189,98 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    /// 冷启动续播恢复：界面先出、状态后补。状态文件（队列可达
-    /// 1000 首）的读取与 JSON 解码在后台完成，主线程只做解码后
-    /// 的状态赋值，不再同步阻塞首帧渲染。解码结果是 Sendable
-    /// 值拷贝，跨隔离传递安全。
+    /// 冷启动续播恢复（#90 重做，单开关口径）：先同步应用
+    /// 单曲快照（首帧前 currentTrack 就绪，迷你栏首帧即挂载、
+    /// zoom 源在场），再后台解码完整状态（队列可达 1000 首）
+    /// 合并队列/下标/最近播放，最后按合并后的唯一开关
+    /// 「启动时自动播放上次歌曲」（resumePlaybackPosition）
+    /// 决定是否自动从落盘进度起播。旧实现只有后台解码一条
+    /// 路：currentTrack 迟到赋值让迷你栏偶发不出现、主窗口
+    /// 的一次性自动播放检查也常在恢复前跑完而失效。
     private func restoreState() {
+        applyLaunchSnapshot()
         let stateURL = Self.stateFileURL
         let positionURL = Self.positionFileURL
         Task.detached(priority: .userInitiated) { [weak self] in
-            guard let data = try? Data(contentsOf: stateURL),
-                  let state = try? JSONDecoder().decode(PersistedState.self, from: data)
-            else { return }
+            let state = (try? Data(contentsOf: stateURL)).flatMap {
+                try? JSONDecoder().decode(PersistedState.self, from: $0)
+            }
             let position = (try? Data(contentsOf: positionURL)).flatMap {
                 try? JSONDecoder().decode(PersistedPosition.self, from: $0)
             }
             await MainActor.run {
-                self?.applyRestoredState(state, position: position)
+                self?.finishLaunchRestore(state: state, position: position)
             }
         }
     }
 
-    private func applyRestoredState(_ state: PersistedState, position: PersistedPosition?) {
-        // 解码在后台进行，窗口极短但真实存在：若用户已抢先播放
-        // （队列/当前曲已被新播放占用），恢复不得覆盖正在播的
-        // 状态；最近播放同理只在仍为空时回填。
-        guard currentTrack == nil, queue.isEmpty else { return }
+    /// 同步应用单曲快照：只解码一首歌，开销可忽略，在
+    /// PlayerService 初始化链内完成，首帧渲染前 currentTrack
+    /// 已就绪。进度取每秒位置文件（更新鲜），快照 time 兜底；
+    /// 两者同受续播开关与曲末守卫约束（见 restoredResumeTime）。
+    private func applyLaunchSnapshot() {
+        guard let data = try? Data(contentsOf: Self.lastTrackFileURL),
+              let snapshot = try? JSONDecoder().decode(PersistedLastTrack.self, from: data)
+        else { return }
+        let position = (try? Data(contentsOf: Self.positionFileURL)).flatMap {
+            try? JSONDecoder().decode(PersistedPosition.self, from: $0)
+        }
+        let track = snapshot.track
+        currentTrack = track
+        duration = track.duration
+        let resume = restoredResumeTime(track: track, position: position,
+                                        fallbackTime: snapshot.time)
+        progress = resume
+        pendingSeek = resume > 0 ? resume : nil
+        launchSnapshotKey = track.playbackKey
+        lastSnapshotKey = track.playbackKey
+        NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
+        Task {
+            await loadLyrics(for: track, generation: resolveGeneration)
+        }
+    }
+
+    /// 恢复进度口径（快照与完整恢复共用）：开关关则不恢复
+    /// 进度；开关开取位置文件（命名本曲时）否则兜底值；
+    /// 上次已听到结尾的进度不再恢复（否则重开停在末尾，
+    /// 看起来像记住了上上次的进度）。
+    private func restoredResumeTime(track: Track, position: PersistedPosition?,
+                                    fallbackTime: TimeInterval) -> TimeInterval {
+        let positionFileTime = position.flatMap { record in
+            record.key == track.playbackKey ? record.time : nil
+        }
+        let savedTime = SettingsManager.shared.resumePlaybackPosition
+            ? max(0, positionFileTime ?? fallbackTime)
+            : 0
+        let trackDuration = track.duration
+        return (savedTime > 1 && (trackDuration <= 0 || savedTime < trackDuration - 3))
+            ? savedTime : 0
+    }
+
+    /// 后台完整恢复落定：合并队列/下标/最近播放，随后按
+    /// 唯一开关自动起播。用户已抢先播放时全程让路（不覆盖
+    /// 正在播的状态、不自动起播）；快照先行赋值不算抢先，
+    /// 队列围绕快照曲目合并。
+    private func finishLaunchRestore(state: PersistedState?, position: PersistedPosition?) {
+        defer {
+            launchRestoreSettled = true
+            StartupTiming.mark("续播状态恢复完成")
+        }
+        guard !isPlaying, !backendHasItem else { return }
+        if let current = currentTrack, launchSnapshotKey != current.playbackKey {
+            return
+        }
+        guard let state else {
+            // 完整状态缺失/解码失败：快照曲目单曲成队保底，
+            // 迷你栏与自动起播仍可用（切歌等队列功能降级）。
+            if let track = currentTrack, queue.isEmpty {
+                queue = [track]
+                shuffledQueue = [track]
+                currentIndex = 0
+            }
+            autoplayAfterLaunchRestoreIfNeeded()
+            return
+        }
         // Recents outlive the queue: restore them before bailing out on an
         // empty queue, or the next played track persists an empty list over
         // them and the Dock menu loses its history for good.
@@ -5169,7 +5289,12 @@ final class PlayerService: ObservableObject {
             recentTracks = Array((state.recentTracks ?? []).prefix(Self.recentTracksLimit))
         }
         guard !state.queue.isEmpty else {
-            StartupTiming.mark("续播状态恢复完成")
+            if let track = currentTrack, queue.isEmpty {
+                queue = [track]
+                shuffledQueue = [track]
+                currentIndex = 0
+            }
+            autoplayAfterLaunchRestoreIfNeeded()
             return
         }
         queue = state.queue
@@ -5190,27 +5315,17 @@ final class PlayerService: ObservableObject {
         if shuffleEnabled {
             shuffledQueue = queue.shuffled()
         }
-        if let idx = state.currentKey.flatMap({ key in
+        let restoredIndex = state.currentKey.flatMap { key in
             activeQueue.firstIndex(where: { $0.playbackKey == key })
-        }) ?? state.currentID.flatMap({ id in
+        } ?? state.currentID.flatMap { id in
             activeQueue.firstIndex(where: { $0.id == id })
-        }) {
+        }
+        if let idx = restoredIndex {
             currentIndex = idx
             currentTrack = activeQueue[idx]
             duration = activeQueue[idx].duration
-            // The per-second position file is fresher than the 5 s
-            // snapshot; prefer it when it names this track. Both are
-            // gated by the same resume setting and end-of-track guard.
-            let positionFileTime = position.flatMap { record in
-                record.key == activeQueue[idx].playbackKey ? record.time : nil
-            }
-            let savedTime = SettingsManager.shared.resumePlaybackPosition
-                ? max(0, positionFileTime ?? state.currentTime ?? 0)
-                : 0
-            // 上次已经听到结尾的进度不再恢复：否则重新打开会停在末尾，
-            // 看起来像是「记住了上上次的进度」。
-            let resume = (savedTime > 1 && (duration <= 0 || savedTime < duration - 3))
-                ? savedTime : 0
+            let resume = restoredResumeTime(track: activeQueue[idx], position: position,
+                                            fallbackTime: state.currentTime ?? 0)
             progress = resume
             pendingSeek = resume > 0 ? resume : nil
             NowPlayingManager.shared.updateMetadata(for: activeQueue[idx], duration: duration)
@@ -5218,8 +5333,28 @@ final class PlayerService: ObservableObject {
             Task {
                 await loadLyrics(for: restoredTrack, generation: resolveGeneration)
             }
+        } else if let track = currentTrack {
+            // 状态队列里找不到快照曲目（队列已被改写）：快照
+            // 曲目单曲成队保底，不丢当前曲。
+            queue = [track]
+            shuffledQueue = [track]
+            currentIndex = 0
         }
-        StartupTiming.mark("续播状态恢复完成")
+        autoplayAfterLaunchRestoreIfNeeded()
+    }
+
+    /// 合并后唯一开关的自动起播：开关开时进入软件即自动
+    /// 从上次落盘进度继续播（pendingSeek 已按开关与曲末
+    /// 守卫算好，startPlaying 的恢复分支先 seek 落地再
+    /// 放声，音画同步口径不变）；开关关不自动播，手动
+    /// 点播从头开始。用户已发起解析/播放时不重复起播。
+    private func autoplayAfterLaunchRestoreIfNeeded() {
+        guard SettingsManager.shared.resumePlaybackPosition,
+              !isPlaying, !backendHasItem, resolveTask == nil,
+              let track = currentTrack else { return }
+        startRuntime()
+        startPlaying(track, indexUnchanged: true, resumeAt: pendingSeek,
+                     preserveTrackQualityOverride: true)
     }
 
     private static var stateFileURL: URL {

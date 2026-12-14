@@ -34,12 +34,24 @@ struct MiniPlayerBar: View {
         placement == .inline
     }
 
+    /// #90 调小：展开态封面 36（原 40，配合竖向内边距 8 不再
+    /// 顶到胶囊上下边缘）；inline 态封面 28。
     private var artworkSize: CGFloat {
-        isInline ? 30 : 40
+        isInline ? 28 : 36
     }
 
     private var buttonHitSize: CGFloat {
         isInline ? 36 : 44
+    }
+
+    /// 播放/暂停字形尺寸：恒大于下一首字形（层级差），
+    /// inline 态整体再小一号。
+    private var playGlyphSize: CGFloat {
+        isInline ? 19 : 24
+    }
+
+    private var nextGlyphSize: CGFloat {
+        18
     }
 
     private func barContent(_ track: Track) -> some View {
@@ -52,12 +64,14 @@ struct MiniPlayerBar: View {
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text(track.name)
-                            .font(.subheadline.weight(.semibold))
+                            .font(isInline
+                                  ? .caption.weight(.semibold)
+                                  : .footnote.weight(.semibold))
                             .lineLimit(1)
 
                         if !isInline {
                             Text(track.artistNames)
-                                .font(.caption)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
@@ -80,7 +94,7 @@ struct MiniPlayerBar: View {
                     player.togglePlayPause()
                 } label: {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: playGlyphSize, weight: .semibold))
                         .contentTransition(
                             accessibilityReduceMotion
                                 ? .identity
@@ -111,7 +125,8 @@ struct MiniPlayerBar: View {
                     player.next()
                 } label: {
                     Image(systemName: "forward.fill")
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: nextGlyphSize, weight: .semibold))
+                        .foregroundStyle(.secondary)
                         .frame(width: buttonHitSize, height: buttonHitSize)
                         .contentShape(.circle)
                 }
@@ -120,7 +135,7 @@ struct MiniPlayerBar: View {
             }
         }
         .padding(.horizontal, isInline ? 8 : 12)
-        .padding(.vertical, isInline ? 3 : 6)
+        .padding(.vertical, isInline ? 4 : 8)
         .frame(maxWidth: .infinity)
         .contentShape(.rect)
         .onTapGesture { onExpand() }

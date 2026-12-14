@@ -85,7 +85,6 @@ struct SettingsView: View {
     @AppStorage("moumusic.appLanguage") private var appLanguage = "system"
     @AppStorage("moumusic.mixWithOthers") private var mixWithOthers = false
     @AppStorage("moumusic.hapticsEnabled") private var hapticsEnabled = true
-    @AppStorage("moumusic.autoPlayLast") private var autoPlayLast = false
     @AppStorage("moumusic.vipReminder") private var vipReminder = true
     @AppStorage("moumusic.qualityDowngradeNotice") private var qualityDowngradeNotice = true
     @AppStorage("moumusic.vipThirdPartyFallback") private var vipThirdPartyFallback = false
@@ -791,8 +790,7 @@ struct SettingsView: View {
                     try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: options)
                 }
             Toggle("播放暂停淡入淡出", isOn: $fadeEnabled)
-            Toggle("启动时自动播放上次歌曲", isOn: $autoPlayLast)
-            Toggle("划掉后台后从上次位置继续", isOn: $settings.resumePlaybackPosition)
+            Toggle("启动时自动播放上次歌曲", isOn: $settings.resumePlaybackPosition)
             Text(settings.resumePlaybackPosition
                  ? "重新打开应用时，会从上次听到的进度继续播放。"
                  : "重新打开应用时，当前歌曲从头播放。")
@@ -1296,7 +1294,6 @@ struct SettingsView: View {
         mixWithOthers = false
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
         hapticsEnabled = true
-        autoPlayLast = false
         vipReminder = true
         qualityDowngradeNotice = true
         vipThirdPartyFallback = false

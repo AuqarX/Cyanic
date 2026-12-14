@@ -18,6 +18,9 @@ public struct IOSMainWindow: View {
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
+    /// 搜索侧滑 chrome 形变副本状态：形变期间隐藏真实
+    /// 底栏（副本同帧接管），落定/取消后恢复。
+    @ObservedObject private var chromeMorph = SearchChromeMorphStore.shared
     /// 本机收藏的歌单：iPad 侧栏也要和手机歌单页一样能直接进入。
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var localPlaylists = LocalPlaylistStore.shared
@@ -62,6 +65,11 @@ public struct IOSMainWindow: View {
 
     public var body: some View {
         presentationRoot
+            // 搜索侧滑返回的 chrome 形变副本（#90 第 3 项）：
+            // 盖在系统底栏之上、sheet 之下，不拦截触摸。
+            .overlay {
+                SearchChromeMorphOverlay()
+            }
             .environmentObject(player)
             .environmentObject(account)
             .environmentObject(settings)
@@ -113,10 +121,10 @@ public struct IOSMainWindow: View {
                 #if DEBUG
                 await DebugHarness.runIfRequested()
                 #endif
-                if UserDefaults.standard.bool(forKey: "moumusic.autoPlayLast"), player.currentTrack != nil, !player.isPlaying {
-                    player.togglePlayPause()
-                }
-
+                // 冷启动自动续播由 PlayerService 在续播恢复
+                // 落定后按唯一开关触发（#90 合并口径）：此处
+                // 一次性检查与后台恢复竞态，恢复未落定时
+                // currentTrack 仍为空、检查必然落空，故删除。
             }
             .onChange(of: selectedTab) { newTab in
                 Haptics.tap()
@@ -325,8 +333,10 @@ public struct IOSMainWindow: View {
                                     )
                                 )
                                 .presentationContentInteraction(.resizes)
+                                .presentationBackground(.clear)
                         } else {
                             systemNowPlayingPresentation
+                                .presentationBackground(.clear)
                         }
                     }
             } else {
@@ -864,23 +874,31 @@ public struct IOSMainWindow: View {
     @available(iOS 18.0, *)
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        // 展开/收回走系统 zoom 整栏形变：fullScreenCover +
-        // navigationTransition(.zoom)，matchedTransition-
-        // Source 登记在迷你栏容器（整栏）上（MiniPlayerBar
-        // 根视图最外层），命名空间 nowPlayingTransition 在
-        // 本 View 层声明、源与目标共用同一实例与 ID
-        // （NowPlayingTransitionID.surface，全软件唯一）。
-        // 点栏时整条胶囊长成全屏页、小封面随页连续放大；
-        // 下滑收回走系统交互式 zoom（跟手拖拽驱动同一转
-        // 场进度、页面收缩回整栏、松手按速度/位置完成或
-        // 回弹），顶部拖动条点按与左边缘手势经 dismiss()
-        // 走 zoom 反向收回。presentationContentInteraction
-        // (.resizes)：拖拽优先收回呈现，歌词滚动与收回的
-        // 仲裁由系统处理（歌词滚到顶继续下拉才收回）。
-        // 目标转场直接挂在 cover 内容根上，不经环境值中
-        // 转、不被条件修饰符包裹。iPad 双栏嵌入不经此呈现。
+        // 展开/收回走系统 zoom 整栏形变（#90 改走 sheet）：
+        // sheet + navigationTransition(.zoom)，
+        // matchedTransitionSource 登记在迷你栏容器（整栏）
+        // 上（MiniPlayerBar 根视图最外层），命名空间
+        // nowPlayingTransition 在本 View 层声明、源与目标
+        // 共用同一实例与 ID（NowPlayingTransitionID.surface，
+        // 全软件唯一）。改走 sheet 的根因：fullScreenCover
+        // 没有系统玻璃形变面，目标页自带不透明背景在形变
+        // 首帧即呈深色卡片、背景页被盖住，与官方「玻璃卡
+        // 从迷你栏长出、背景透出、封面色后淡入」不一致；
+        // sheet 的系统玻璃是形变面本身（WWDC25：sheet
+        // 可直接从呈现控件形变，全高时玻璃渐变不透明），
+        // 播放页沉浸背景随形变淡入（见 NowPlayingView
+        // backdrop 形变不透明度）。下滑收回走系统交互式
+        // zoom（跟手拖拽驱动同一转场进度、页面收缩回整
+        // 栏、松手按速度/位置完成或回弹），顶部拖动条点
+        // 按与左边缘手势经 dismiss() 走 zoom 反向收回。
+        // presentationContentInteraction(.resizes)：拖拽
+        // 优先收回呈现，歌词滚动与收回的仲裁由系统处理
+        // （歌词滚到顶继续下拉才收回）。目标转场直接挂在
+        // sheet 内容根上，不经环境值中转、不被条件修饰符
+        // 包裹；不设 presentationBackground，系统玻璃生效。
+        // iPad 双栏嵌入与窄分屏全屏盖层不经此呈现。
         appContent
-            .fullScreenCover(isPresented: $player.showNowPlaying) {
+            .sheet(isPresented: $player.showNowPlaying) {
                 systemNowPlayingPresentation
                     .navigationTransition(
                         .zoom(
@@ -888,24 +906,18 @@ public struct IOSMainWindow: View {
                             in: nowPlayingTransition
                         )
                     )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.hidden)
                     .presentationContentInteraction(.resizes)
             }
     }
 
     @ViewBuilder
     private var systemNowPlayingPresentation: some View {
-        if #available(iOS 16.4, *) {
-            nowPlayingPresentation(
-                usesSystemInteractiveDismissal: true,
-                dismissAnimation: nil
-            )
-            .presentationBackground(.clear)
-        } else {
-            nowPlayingPresentation(
-                usesSystemInteractiveDismissal: true,
-                dismissAnimation: nil
-            )
-        }
+        nowPlayingPresentation(
+            usesSystemInteractiveDismissal: true,
+            dismissAnimation: nil
+        )
     }
 
     private var legacyPresentationRoot: some View {
@@ -1024,7 +1036,8 @@ public struct IOSMainWindow: View {
                         // 切换前窗口仍显示当前 tab：先抓快照，
                         // 搜索页侧滑返回时铺在下层露出真实页面。
                         SearchReturnSnapshotStore.captureFromCurrentContext(
-                            colorScheme: resolvedColorScheme)
+                            colorScheme: resolvedColorScheme,
+                            returnTab: lastPrimaryTab)
                     }
                     selectedTab = newValue
                 }
@@ -1058,7 +1071,8 @@ public struct IOSMainWindow: View {
             .modifier(MiniPlayerAccessoryGate(
                 isActive: miniPlayerAccessoryActive,
                 transitionNamespace: nowPlayingTransition,
-                colorScheme: resolvedColorScheme
+                colorScheme: resolvedColorScheme,
+                restoreSettled: player.launchRestoreSettled
             ))
             .animation(Animation.spring(response: 0.38, dampingFraction: 0.9),
                        value: miniPlayerAccessoryActive)
@@ -1098,7 +1112,14 @@ public struct IOSMainWindow: View {
             // 左上角返回走 closeSearch 回到打开搜索前的 tab。
             Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
                 tabStack(.search) {
-                    SearchView(query: "", onClose: closeSearch)
+                    SearchView(
+                        query: "",
+                        onClose: closeSearch,
+                        onCloseChromeMorphed: closeSearchAfterChromeMorph,
+                        onPushDestination: { destination in
+                            searchPath.append(destination)
+                        }
+                    )
                 }
             }
         }
@@ -1137,7 +1158,8 @@ public struct IOSMainWindow: View {
             // 同 tabSelection：切走前抓当前 tab 快照作侧滑下层；
             // 已在搜索页时不抓，避免把搜索页自己拍进下层。
             SearchReturnSnapshotStore.captureFromCurrentContext(
-                colorScheme: resolvedColorScheme)
+                colorScheme: resolvedColorScheme,
+                returnTab: lastPrimaryTab)
         }
         padShelfActive = false
         // 选中搜索 tab：系统搜索球随之形变为底部搜索条。
@@ -1152,6 +1174,17 @@ public struct IOSMainWindow: View {
             selectedTab = target
         }
         popToRoot(.search)
+    }
+
+    /// 侧滑返回已由形变副本把底部 chrome 同步形变到终态
+    /// （搜索条→搜索球、左圆钮→底栏胶囊）后的收尾：切
+    /// tab 不再带系统形变动画（真实 chrome 瞬时落到与
+    /// 副本终态重合的位置），副本随后淡出，无闪现、
+    /// 无二次形变（#90 第 3 项）。
+    private func closeSearchAfterChromeMorph() {
+        selectedTab = lastPrimaryTab
+        popToRoot(.search)
+        SearchChromeMorphStore.shared.fadeOut()
     }
 
     @ViewBuilder
@@ -1283,6 +1316,7 @@ public struct IOSMainWindow: View {
         // isActive 门控兜底）；push 的下级页由 appDestinations
         // 里的同名修饰符接力，保证整条链都不露底栏。
         .toolbar(dockVisibility.dockHidden(for: tab)
+                 || (tab == .search && chromeMorph.isActive)
                  ? .hidden : .automatic,
                  for: .tabBar)
         .background(Color.clear)
@@ -1448,6 +1482,12 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
     let isActive: Bool
     let transitionNamespace: Namespace.ID
     let colorScheme: ColorScheme
+    /// 冷启动续播恢复落定标记：落定瞬间重建栏体一次，
+    /// 强制系统 accessory 重新呈现——首帧以无歌状态
+    /// 挂载（isEnabled=false）后迟到翻转偶发不出现，
+    /// 同步快照已让常态首帧即有歌，此重建覆盖首次
+    /// 升级无快照的迟到恢复（#90 第 7 项）。
+    let restoreSettled: Bool
 
     func body(content: Content) -> some View {
         if #available(iOS 26.1, *) {
@@ -1477,6 +1517,7 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
             transitionNamespace: transitionNamespace,
             onExpand: { player.showNowPlaying = true }
         )
+        .id(restoreSettled)
         .environment(\.colorScheme, colorScheme)
         // accessory 在 TabView 子树内，会吃到 TabView 的
         // 底栏蓝 tint；迷你播放器恢复品牌强调色保持原样。

@@ -144,7 +144,16 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { Color.black.ignoresSafeArea() }
+            // 系统 zoom 呈现（sheet）不垫不透明底：形变面是
+            // 系统玻璃，垫黑底会在形变首帧把玻璃卡盖成深色
+            // 卡片、背景页透不出来（#90 第 4 项根因之一）；
+            // 播放页沉浸背景由 NowPlayingView 随形变淡入。
+            // 黑底只留给 pre-iOS 18 的自绘拖拽兜底路径。
+            .background {
+                if usesCustomDrag {
+                    Color.black.ignoresSafeArea()
+                }
+            }
             .background {
                 if showsDismissalHandle {
                     NowPlayingEdgeDismissInstaller(onTrigger: { dismiss() })

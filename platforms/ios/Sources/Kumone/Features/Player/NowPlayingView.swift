@@ -46,6 +46,18 @@ struct NowPlayingView: View {
     @State private var artworkImage: PlatformImage?
     @State private var artworkPlaybackKey: String?
     @State private var colors: ArtworkColors = .fallback
+    /// zoom 形变期间沉浸背景的淡入进度（0=纯系统玻璃、
+    /// 1=完整封面色背景）：出现时动画到 1、收回触发时
+    /// 动画回 0；与几何高度因子相乘（见
+    /// backdropMorphOpacity），交互式下滑收回时背景随
+    /// 卡片收缩同步退回玻璃（#90 第 4 项）。
+    @State private var morphBackdropFade: Double = 0
+    /// 呈现内容全局高度占全高比例（形变几何因子）：zoom
+    /// 形变以变换缩放呈现内容时全局框高随之变化，据此
+    /// 驱动背景/控件的形变进度；几何不反映变换时恒为 1，
+    /// 退回纯时间动画，不回退旧观感。
+    @State private var morphHeightRatio: CGFloat = 1
+    @State private var morphFullHeight: CGFloat = 0
     @State private var showLyricsOnMobile = false
     @State private var activeSheet: ActiveSheet?
     /// 歌手页呈现（iPhone 全屏播放页内）：点歌手名时在播放页
@@ -82,21 +94,27 @@ struct NowPlayingView: View {
             let isCompact = geo.size.width < 720
             let phoneLandscape = isPhoneLandscape(size: geo.size)
             ZStack {
-                if embedded {
-                    #if os(iOS)
-                    if settings.nowPlayingMode == .shelf {
-                        shelfBackdrop
-                    } else if settings.nowPlayingMode == .immersive {
-                        appleMusicBackdrop
-                    } else {
+                Group {
+                    if embedded {
+                        #if os(iOS)
+                        if settings.nowPlayingMode == .shelf {
+                            shelfBackdrop
+                        } else if settings.nowPlayingMode == .immersive {
+                            appleMusicBackdrop
+                        } else {
+                            artworkBackdrop
+                        }
+                        #else
                         artworkBackdrop
+                        #endif
+                    } else {
+                        backdrop
                     }
-                    #else
-                    artworkBackdrop
-                    #endif
-                } else {
-                    backdrop
                 }
+                // 沉浸背景随 zoom 形变淡入：形变早期透出系统
+                // 玻璃与下层页面（官方同款），落定后完整封面
+                // 色；收回时反向退回玻璃。嵌入常驻恒为 1。
+                .opacity(backdropMorphOpacity)
 
                 #if os(iOS)
                 // 唱片架按实际容器适配方向，兼容旋转和 iPad 分屏。
@@ -124,6 +142,14 @@ struct NowPlayingView: View {
             // Pin to the screen width so an intrinsically-wide child can never
             // stretch the ZStack and push the corner overlays off-screen.
             .frame(width: geo.size.width, height: geo.size.height)
+            // 形变几何因子：呈现内容全局框高随 zoom 变换缩放
+            // 时据此驱动背景/控件进度（交互收回同步退玻璃）；
+            // 几何不反映变换时比例恒 1、只走时间动画。
+            .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).height }) { newHeight in
+                guard newHeight > 0 else { return }
+                morphFullHeight = max(morphFullHeight, newHeight)
+                morphHeightRatio = morphFullHeight > 0 ? newHeight / morphFullHeight : 1
+            }
             #if os(iOS)
             // 控件自动收起的交互感知：点按恢复控件并重置计时，
             // simultaneous 与按钮共存不抢手势；拖动类交互由各
@@ -217,6 +243,19 @@ struct NowPlayingView: View {
             updateShelfOrientation()
             lastControlsInteraction = Date()
             startControlsAutoHideLoop()
+            // 沉浸背景随 zoom 形变淡入（与系统形变时长同量级）。
+            withAnimation(.easeOut(duration: 0.5)) {
+                morphBackdropFade = 1
+            }
+        }
+        .onChange(of: player.showNowPlaying) { _, show in
+            // 点按/边缘/程序化收回在收回起步即退背景；
+            // 交互式下滑收回由几何因子同步退玻璃。
+            if !show {
+                withAnimation(.easeIn(duration: 0.3)) {
+                    morphBackdropFade = 0
+                }
+            }
         }
         .onChange(of: settings.nowPlayingMode) { _ in
             syncModePresentation()
@@ -381,6 +420,27 @@ struct NowPlayingView: View {
 
 
     // MARK: - Backdrop
+
+    /// 沉浸背景形变不透明度：时间淡入 × 几何因子。几何
+    /// 因子在框高比例 ≤0.45 时为 0（纯玻璃）、≥0.95 时
+    /// 为 1（完整封面色），中间线性过渡；几何不反映
+    /// zoom 变换时比例恒 1、因子恒 1，只剩时间淡入。
+    private var backdropMorphOpacity: Double {
+        guard !embedded else { return 1 }
+        let ratio = Double(morphHeightRatio)
+        let geometryFactor = ratio > 0.985
+            ? 1
+            : min(1, max(0, (ratio - 0.45) / 0.5))
+        return morphBackdropFade * geometryFactor
+    }
+
+    /// 底部控件簇形变不透明度：背景进度过半后才淡入，
+    /// 与官方「封面先长大、控件后淡入」一致；收回时
+    /// 控件先于背景退场。
+    private var morphControlsOpacity: Double {
+        guard !embedded else { return 1 }
+        return min(1, max(0, (backdropMorphOpacity - 0.45) / 0.55))
+    }
 
     private var backdrop: some View {
         ZStack {
@@ -866,6 +926,9 @@ struct NowPlayingView: View {
     ) -> some View {
         if !controlsHidden {
             content()
+                // zoom 形变期间控件后淡入（官方同款时序）；
+                // 与自动收起的 transition 叠乘、互不冲突。
+                .opacity(morphControlsOpacity)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
     }

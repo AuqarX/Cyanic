@@ -74,6 +74,11 @@ struct TrackRow: View, Equatable {
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    /// 搜索根页注入的 push 覆盖（见 Navigation.swift）：
+    /// 非空时菜单详情入口改走覆盖闭包（先停用搜索呈现
+    /// 再 push，zoom 源才找得到），且 .full 行也露出
+    /// 「去歌手/去专辑」入口（搜索单曲的详情入口）。
+    @Environment(\.destinationPushOverride) private var destinationPushOverride
     @ScaledMetric(relativeTo: .body) private var compactArtworkSize: CGFloat = 48
     @ScaledMetric(relativeTo: .body) private var compactRowHeight: CGFloat = 64
     @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 50
@@ -356,16 +361,32 @@ struct TrackRow: View, Equatable {
                 onDeleteDownload?()
             }
         }
-        if style == .artist || style == .playlist {
+        if style == .artist || style == .playlist || destinationPushOverride != nil {
             if (track.source == nil || track.source == "wy"),
                let artist = track.artists.first, artist.id > 0 {
-                NavigationLink(value: Destination.artist(artist.id)) {
-                    Label("去歌手", systemImage: "music.mic")
+                if let destinationPushOverride {
+                    Button {
+                        destinationPushOverride(.artist(artist.id))
+                    } label: {
+                        Label("去歌手", systemImage: "music.mic")
+                    }
+                } else {
+                    NavigationLink(value: Destination.artist(artist.id)) {
+                        Label("去歌手", systemImage: "music.mic")
+                    }
                 }
             }
             if (track.source == nil || track.source == "wy"), track.album.id > 0 {
-                NavigationLink(value: Destination.album(track.album.id)) {
-                    Label("去专辑", systemImage: "opticaldisc")
+                if let destinationPushOverride {
+                    Button {
+                        destinationPushOverride(.album(track.album.id))
+                    } label: {
+                        Label("去专辑", systemImage: "opticaldisc")
+                    }
+                } else {
+                    NavigationLink(value: Destination.album(track.album.id)) {
+                        Label("去专辑", systemImage: "opticaldisc")
+                    }
                 }
             }
             if #available(iOS 16.0, macOS 13.0, *) {
@@ -619,6 +640,10 @@ struct TrackListView: View {
     /// nil (the default) renders the whole list at once, as before.
     /// Playback, counts and batch download always use the full list.
     var progressiveBatchSize: Int? = nil
+    /// 搜索单曲分区传入：行封面登记为专辑详情 zoom 源
+    /// （同专辑只首行登记，避免同 ID 多源），菜单「去专辑」
+    /// 随之走封面形变。默认关，其他列表行为不变。
+    var registersAlbumZoomSources: Bool = false
 
     #if os(iOS)
     @State private var showBatchDownload = false
@@ -635,6 +660,27 @@ struct TrackListView: View {
     /// playlist, filter edit, progressively fetched tracks arriving).
     private var progressiveGrowthKey: String {
         "\(tracks.count)|\(tracks.first?.playbackKey ?? "")|\(progressiveBatchSize ?? 0)"
+    }
+
+    /// 专辑 zoom 源 ID：与菜单「去专辑」的目标同口径
+    /// （仅网易云曲目有专辑详情入口，与菜单门控一致）。
+    private static func albumZoomID(for track: Track) -> String? {
+        guard track.source == nil || track.source == "wy",
+              track.album.id > 0 else { return nil }
+        return Destination.album(track.album.id).zoomSourceID
+    }
+
+    /// 同一专辑只给首行登记源，避免同 ID 多源让系统
+    /// 选错形变起点。
+    private static func firstAlbumRowOffsets(_ tracks: [Track]) -> Set<Int> {
+        var seen: Set<String> = []
+        var offsets: Set<Int> = []
+        for (offset, track) in tracks.enumerated() {
+            guard let id = albumZoomID(for: track), !seen.contains(id) else { continue }
+            seen.insert(id)
+            offsets.insert(offset)
+        }
+        return offsets
     }
 
     @EnvironmentObject private var player: PlayerService
@@ -684,6 +730,8 @@ struct TrackListView: View {
             let playingCurrent = player.isPlaying && !player.showNowPlaying
             let currentServedQuality = player.servedQuality
             let visibleTracks = displayedTracks
+            let albumZoomOffsets = registersAlbumZoomSources
+                ? Self.firstAlbumRowOffsets(visibleTracks) : []
             ForEach(Array(visibleTracks.enumerated()), id: \.offset) { index, track in
                 HStack(spacing: 6) {
                     if let selection = selectedTrackKeys {
@@ -721,6 +769,8 @@ struct TrackListView: View {
                         isLocallyFavorite: favorites.contains(track),
                         isCloudFavorite: cloudFavorites.contains(track),
                         onRemoved: onRemoved.map { callback in { callback(track) } },
+                        zoomSourceID: albumZoomOffsets.contains(index)
+                            ? Self.albumZoomID(for: track) : nil,
                         onPlayNext: { player.addToPlayNext(track) },
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {

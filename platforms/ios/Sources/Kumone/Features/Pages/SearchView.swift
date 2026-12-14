@@ -566,15 +566,18 @@ final class SearchReturnSnapshotStore: ObservableObject {
     /// 非隔离入口：TabView selection 绑定等回调恒在主线程，
     /// 但不依赖这一假设——主线程直接抓取，非主线程同步跳回
     /// 主线程抓取，避免 assumeIsolated 在意外线程上断言崩溃。
-    nonisolated static func captureFromCurrentContext(colorScheme: ColorScheme) {
+    nonisolated static func captureFromCurrentContext(colorScheme: ColorScheme,
+                                                      returnTab: IOSTab) {
         if Thread.isMainThread {
             MainActor.assumeIsolated {
-                shared.captureCurrentWindow(colorScheme: colorScheme)
+                shared.captureCurrentWindow(colorScheme: colorScheme,
+                                            returnTab: returnTab)
             }
         } else {
             DispatchQueue.main.sync {
                 MainActor.assumeIsolated {
-                    shared.captureCurrentWindow(colorScheme: colorScheme)
+                    shared.captureCurrentWindow(colorScheme: colorScheme,
+                                                returnTab: returnTab)
                 }
             }
         }
@@ -583,12 +586,16 @@ final class SearchReturnSnapshotStore: ObservableObject {
     /// 切到搜索 tab 前调用：此时窗口仍显示上一个 tab，
     /// afterScreenUpdates: false 抓到的正是切换前的画面。
     /// 抓取失败时清空快照，衬底回退壁纸层（不回退黑底）。
-    func captureCurrentWindow(colorScheme: ColorScheme) {
+    /// 同刻测量真实底栏几何（胶囊/搜索球窗口框），作侧滑
+    /// 返回 chrome 形变的终态（见 SearchChromeMorphStore）。
+    func captureCurrentWindow(colorScheme: ColorScheme, returnTab: IOSTab) {
         self.colorScheme = colorScheme
         guard let window = Self.keyWindow() else {
             image = nil
             return
         }
+        SearchChromeMorphStore.shared.recordTabGeometry(in: window,
+                                                        returnTab: returnTab)
         let bounds = window.bounds
         guard bounds.width > 0, bounds.height > 0 else {
             image = nil
@@ -613,7 +620,7 @@ final class SearchReturnSnapshotStore: ObservableObject {
         }
     }
 
-    private static func keyWindow() -> UIWindow? {
+    static func keyWindow() -> UIWindow? {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
         let scene = scenes.first { $0.activationState == .foregroundActive }
@@ -621,9 +628,7 @@ final class SearchReturnSnapshotStore: ObservableObject {
         return scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first
     }
 
-    /// 系统底栏在窗口坐标中的上沿：快照裁到此处为止，
-    /// 迷你播放器 accessory 在底栏上方、保留在快照内。
-    private static func tabBarTop(in window: UIWindow) -> CGFloat? {
+    static func findTabBar(in window: UIWindow) -> UITabBar? {
         func search(_ view: UIView) -> UITabBar? {
             if let tabBar = view as? UITabBar { return tabBar }
             for subview in view.subviews {
@@ -631,12 +636,289 @@ final class SearchReturnSnapshotStore: ObservableObject {
             }
             return nil
         }
-        guard let tabBar = search(window), !tabBar.isHidden, tabBar.alpha > 0.01 else {
+        return search(window)
+    }
+
+    /// 系统底栏在窗口坐标中的上沿：快照裁到此处为止，
+    /// 迷你播放器 accessory 在底栏上方、保留在快照内。
+    private static func tabBarTop(in window: UIWindow) -> CGFloat? {
+        guard let tabBar = findTabBar(in: window), !tabBar.isHidden, tabBar.alpha > 0.01 else {
             return nil
         }
         let frame = tabBar.convert(tabBar.bounds, to: window)
         guard frame.minY > 0, frame.minY < window.bounds.height else { return nil }
         return frame.minY
+    }
+}
+
+/// 搜索侧滑返回的 chrome 形变副本（#90 第 3 项）。
+///
+/// 根因：侧滑是自绘位移 + 快照下层，系统底栏 chrome 不随
+/// 手势进度形变；松手完成切 tab 时系统才一次性把搜索条
+/// 形变为底栏+搜索球，表现为底栏闪现。修法：侧滑期间
+/// 隐藏真实 chrome，叠一层与手势进度同步的形变副本——
+/// 右侧搜索条胶囊 frame 插值收缩为搜索球、左侧圆钮插值
+/// 展开为底栏胶囊且 tab 图标淡入；进度 1 时副本终态与
+/// 真实底栏重合，无动画切 tab 后副本淡出，无闪现无二次
+/// 形变；取消时副本随回弹逆形变回搜索形态。
+/// 几何全部实测：tab 形态在切入搜索前抓快照时测（胶囊/
+/// 搜索球窗口框），搜索形态在侧滑接管后测（左圆钮框，
+/// 搜索条框由圆钮右缘与搜索球右缘推导）。
+@MainActor
+final class SearchChromeMorphStore: ObservableObject {
+    static let shared = SearchChromeMorphStore()
+
+    @Published private(set) var isActive = false
+    @Published var progress: Double = 0
+    @Published private(set) var opacity: Double = 1
+
+    private(set) var searchFieldFrame: CGRect = .zero
+    private(set) var circleFrame: CGRect = .zero
+    private(set) var tabPillFrame: CGRect = .zero
+    private(set) var ballFrame: CGRect = .zero
+    private(set) var query: String = ""
+    private(set) var returnTab: IOSTab = .home
+
+    private var measuredTabPillFrame: CGRect?
+    private var measuredBallFrame: CGRect?
+    private var fadeTask: Task<Void, Never>?
+
+    private init() {}
+
+    /// 切入搜索前（窗口仍是 tab 形态）测量真实底栏几何，
+    /// 作形变终态；控件遍历不到时按条带标准度量兜底。
+    func recordTabGeometry(in window: UIWindow, returnTab: IOSTab) {
+        self.returnTab = returnTab
+        guard let tabBar = SearchReturnSnapshotStore.findTabBar(in: window) else { return }
+        let strip = tabBar.convert(tabBar.bounds, to: window)
+        // 详情页等底栏隐藏的页面进搜索时条带几何不可信：
+        // 保留上一次在 tab 根页测得的终态，不覆盖。
+        guard !tabBar.isHidden, tabBar.alpha > 0.01, strip.height >= 20 else { return }
+        let controls = Self.chromeControls(in: tabBar, window: window)
+        let ball = controls
+            .filter { $0.width <= $0.height * 1.4 && $0.midX > strip.midX }
+            .max(by: { $0.midX < $1.midX })
+        if let ball,
+           let pillUnion = controls.filter { $0 != ball }.reduce(nil as CGRect?, {
+               acc, frame in acc.map { $0.union(frame) } ?? frame
+           }) {
+            measuredBallFrame = ball
+            measuredTabPillFrame = CGRect(
+                x: pillUnion.minX - 6,
+                y: pillUnion.midY - ball.height / 2,
+                width: pillUnion.width + 12,
+                height: ball.height
+            )
+        } else {
+            let height = min(56, strip.height)
+            let y = strip.midY - height / 2
+            let fallbackBall = CGRect(x: strip.maxX - height - 16, y: y,
+                                      width: height, height: height)
+            measuredBallFrame = fallbackBall
+            measuredTabPillFrame = CGRect(
+                x: strip.minX + 16, y: y,
+                width: fallbackBall.minX - 8 - (strip.minX + 16),
+                height: height
+            )
+        }
+    }
+
+    /// 侧滑接管后启动形变：测搜索形态左圆钮框，搜索条框
+    /// 由圆钮右缘到搜索球右缘推导（同条带、同高度）。
+    /// 任一几何缺失则不启动（回退旧行为，不闪退不卡死）。
+    @discardableResult
+    func begin(query: String) -> Bool {
+        guard let pill = measuredTabPillFrame, let ball = measuredBallFrame,
+              let window = SearchReturnSnapshotStore.keyWindow(),
+              let tabBar = SearchReturnSnapshotStore.findTabBar(in: window)
+        else { return false }
+        let controls = Self.chromeControls(in: tabBar, window: window)
+        let circle = controls
+            .filter { $0.width <= $0.height * 1.4 }
+            .min(by: { $0.midX < $1.midX })
+        let circleFrame = circle ?? CGRect(
+            x: pill.minX, y: pill.minY, width: pill.height, height: pill.height)
+        let searchFrame = CGRect(
+            x: circleFrame.maxX + 8, y: pill.minY,
+            width: ball.maxX - circleFrame.maxX - 8, height: pill.height)
+        guard searchFrame.width > pill.height,
+              Self.findSearchField(in: window) != nil || !controls.isEmpty
+        else { return false }
+        fadeTask?.cancel()
+        self.query = query
+        searchFieldFrame = searchFrame
+        self.circleFrame = circleFrame
+        tabPillFrame = pill
+        ballFrame = ball
+        progress = 0
+        opacity = 1
+        isActive = true
+        return true
+    }
+
+    /// 切 tab 落定后淡出副本：终态与真实底栏重合，淡出
+    /// 不可见；淡出毕复位，供下一次侧滑复用。
+    func fadeOut() {
+        fadeTask?.cancel()
+        fadeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            withAnimation(.easeOut(duration: 0.18)) { opacity = 0 }
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            isActive = false
+            opacity = 1
+            progress = 0
+        }
+    }
+
+    /// 取消侧滑/页面消失时立即收尾：副本已逆形变回搜索
+    /// 形态，与真实 chrome 重合，撤下无跳变。
+    func end() {
+        fadeTask?.cancel()
+        isActive = false
+        opacity = 1
+        progress = 0
+    }
+
+    /// 条带内控件的窗口框（去重：被其他控件框完全包含
+    /// 的内层框丢弃，只留最外层控件框）。
+    private static func chromeControls(in tabBar: UITabBar, window: UIWindow) -> [CGRect] {
+        var frames: [CGRect] = []
+        func walk(_ view: UIView) {
+            for subview in view.subviews {
+                let isControl = subview is UIControl
+                    || String(describing: type(of: subview)).contains("Button")
+                if isControl, !subview.isHidden, subview.alpha > 0.01 {
+                    let frame = subview.convert(subview.bounds, to: window)
+                    if frame.width >= 24, frame.height >= 24 {
+                        frames.append(frame)
+                    }
+                }
+                walk(subview)
+            }
+        }
+        walk(tabBar)
+        let sorted = frames.sorted { $0.width * $0.height > $1.width * $1.height }
+        var kept: [CGRect] = []
+        for frame in sorted where !kept.contains(where: { $0.contains(frame) }) {
+            kept.append(frame)
+        }
+        return kept
+    }
+
+    private static func findSearchField(in window: UIWindow) -> UISearchTextField? {
+        func search(_ view: UIView) -> UISearchTextField? {
+            if let field = view as? UISearchTextField { return field }
+            for subview in view.subviews {
+                if let found = search(subview) { return found }
+            }
+            return nil
+        }
+        return search(window)
+    }
+}
+
+/// chrome 形变副本视图：两颗液态玻璃胶囊按进度插值
+/// frame 与内容透明度。坐标为窗口坐标（根覆盖层全屏
+/// 忽略安全区，position 直接落窗口框）。
+struct SearchChromeMorphOverlay: View {
+    @ObservedObject private var store = SearchChromeMorphStore.shared
+
+    var body: some View {
+        if store.isActive {
+            ZStack(alignment: .topLeading) {
+                leftPill
+                rightPill
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .opacity(store.opacity)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private var progress: Double { store.progress }
+
+    /// 左胶囊：圆钮（返回 tab 图标）→ 底栏胶囊（四 tab
+    /// 图标+标签，选中蓝）。
+    private var leftPill: some View {
+        let frame = Self.lerp(store.circleFrame, store.tabPillFrame, progress)
+        return ZStack {
+            Image(systemName: Self.icon(for: store.returnTab))
+                .font(.system(size: 19, weight: .medium))
+                .foregroundStyle(.primary)
+                .opacity(1 - Self.smoothstep(progress, 0.15, 0.45))
+            HStack(spacing: 0) {
+                ForEach(IOSMainWindow.tabItems, id: \.tab) { item in
+                    VStack(spacing: 2) {
+                        Image(systemName: item.icon)
+                            .font(.system(size: 19, weight: .medium))
+                        Text(item.title)
+                            .font(.system(size: 10, weight: .medium))
+                            .opacity(Self.smoothstep(progress, 0.6, 0.9))
+                    }
+                    .foregroundStyle(item.tab == store.returnTab ? Color.blue : Color.secondary)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(.horizontal, 10)
+            .opacity(Self.smoothstep(progress, 0.35, 0.7))
+        }
+        .frame(width: frame.width, height: frame.height)
+        .glassEffect(.regular.tint(Color(uiColor: .systemBackground).opacity(0.35)),
+                     in: Capsule())
+        .position(x: frame.midX, y: frame.midY)
+    }
+
+    /// 右胶囊：搜索条（放大镜+查询词+清除钮）→ 搜索球
+    /// （放大镜居中）。
+    private var rightPill: some View {
+        let frame = Self.lerp(store.searchFieldFrame, store.ballFrame, progress)
+        let textOpacity = 1 - Self.smoothstep(progress, 0.1, 0.4)
+        let iconCenterX = 20 + (frame.width / 2 - 20) * Self.smoothstep(progress, 0.25, 0.85)
+        return ZStack(alignment: .leading) {
+            HStack(spacing: 6) {
+                Text(store.query.isEmpty ? "搜索歌曲、歌手、专辑或歌单" : store.query)
+                    .font(.system(size: 16))
+                    .foregroundStyle(store.query.isEmpty ? Color.secondary : Color.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.leading, 38)
+            .padding(.trailing, 12)
+            .opacity(textOpacity)
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.primary)
+                .position(x: iconCenterX, y: frame.height / 2)
+        }
+        .frame(width: frame.width, height: frame.height)
+        .glassEffect(.regular.tint(Color(uiColor: .systemBackground).opacity(0.35)),
+                     in: Capsule())
+        .position(x: frame.midX, y: frame.midY)
+    }
+
+    private static func icon(for tab: IOSTab) -> String {
+        IOSMainWindow.tabItems.first { $0.tab == tab }?.icon ?? "house"
+    }
+
+    private static func lerp(_ a: CGRect, _ b: CGRect, _ t: Double) -> CGRect {
+        let t = CGFloat(min(1, max(0, t)))
+        return CGRect(
+            x: a.minX + (b.minX - a.minX) * t,
+            y: a.minY + (b.minY - a.minY) * t,
+            width: a.width + (b.width - a.width) * t,
+            height: a.height + (b.height - a.height) * t
+        )
+    }
+
+    private static func smoothstep(_ x: Double, _ edge0: Double, _ edge1: Double) -> Double {
+        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
+        return t * t * (3 - 2 * t)
     }
 }
 #endif
@@ -649,6 +931,14 @@ struct SearchView: View {
     @State private var searchText: String = ""
     /// 内嵌在底栏里时（不是全屏盖层），左上角返回改走这条回调。
     private let onClose: (() -> Void)?
+    /// 侧滑返回已由 chrome 形变副本完成形变时的收尾回调
+    /// （无动画切 tab + 副本淡出）；nil 时侧滑完成走 onClose。
+    private let onCloseChromeMorphed: (() -> Void)?
+    /// 搜索根页的详情 push 入口（主窗口注入 searchPath
+    /// 追加）：非空时结果卡与单曲菜单改走「停用搜索呈现
+    /// 后 push」的 zoom 安全路径；nil（被 push 的搜索页）
+    /// 走普通 NavigationLink。
+    private let onPushDestination: ((Destination) -> Void)?
     /// 被 push 进已有导航栈时为 false：同一栈内只能有一个系统
     /// searchable，两个 UISearchController 争抢导航栏内联搜索框会
     /// 触发 “already borrowed” 崩溃；false 时改用顶部自绘搜索条。
@@ -678,11 +968,29 @@ struct SearchView: View {
     /// containerBackground 的壁纸同一套，保证滑动前后连续。
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
+    /// 系统搜索呈现开关（searchable isPresented）：详情
+    /// push 前置 false 停用搜索呈现（保留查询与结果），
+    /// 内容回到正常托管后 zoom 源才找得到；回到搜索根
+    /// 时置 true 重新展开搜索条。
+    @State private var searchPresented = true
+    /// 待执行的详情 push 代次：侧滑接管/页面消失即递增
+    /// 作废，防止延迟 push 在错误时机落栈。
+    @State private var pendingPushGeneration = 0
+    /// chrome 形变副本的启动代次与启动时侧滑进度：
+    /// 键盘收起延迟启动期间手势已结束则作废启动。
+    @State private var chromeMorphGeneration = 0
+    @State private var chromeMorphStartProgress: Double = 0
+    @ObservedObject private var chromeMorph = SearchChromeMorphStore.shared
 #endif
-    init(query: String, onClose: (() -> Void)? = nil, usesSystemSearchField: Bool = true) {
+    init(query: String, onClose: (() -> Void)? = nil,
+         onCloseChromeMorphed: (() -> Void)? = nil,
+         onPushDestination: ((Destination) -> Void)? = nil,
+         usesSystemSearchField: Bool = true) {
         _model = StateObject(wrappedValue: SearchViewModel(query: query))
         _searchText = State(initialValue: query)
         self.onClose = onClose
+        self.onCloseChromeMorphed = onCloseChromeMorphed
+        self.onPushDestination = onPushDestination
         self.usesSystemSearchField = usesSystemSearchField
     }
 
@@ -744,6 +1052,7 @@ struct SearchView: View {
         .modifier(SearchDockFieldModifier(
             isEnabled: usesSystemSearchField,
             text: $searchText,
+            presented: $searchPresented,
             focused: $searchFieldFocused
         ))
         .safeAreaInset(edge: .top) {
@@ -816,12 +1125,32 @@ struct SearchView: View {
                 await model.load(tab: model.tab)
             }
         }
+        .onAppear {
+            #if os(iOS)
+            // 回到搜索根（详情 pop 回来/切回搜索 tab）时
+            // 重新展开搜索呈现：push 前停用过呈现，查询与
+            // 结果都在，搜索条形变回来与系统行为一致。
+            if onPushDestination != nil {
+                searchPresented = true
+            }
+            #endif
+        }
         .onDisappear {
             resignSearchInput()
             #if os(iOS)
             resetSwipeBackState()
+            pendingPushGeneration += 1
+            chromeMorphGeneration += 1
+            chromeMorph.end()
             #endif
         }
+        #if os(iOS)
+        // 单曲菜单的详情入口走同一条停用后 push 路径。
+        .environment(\.destinationPushOverride,
+                     onPushDestination == nil ? nil : { destination in
+                         pushDestination(destination)
+                     })
+        #endif
         #if os(iOS)
         // 跟手侧滑返回的视觉层：页面（内容 + 背景）跟随手指
         // 右移，前缘带阴影，与系统 interactive pop 一致；
@@ -880,6 +1209,10 @@ struct SearchView: View {
                         swipeBackEngaged = true
                         swipeBackSuppressesTaps = true
                         resignSearchInput()
+                        // 侧滑接管作废待执行的详情 push，并
+                        // 启动 chrome 形变副本（#90 第 3 项）。
+                        pendingPushGeneration += 1
+                        armChromeMorph()
                     } else if abs(dy) > 10, abs(dy) > abs(dx) * 1.2 {
                         swipeBackRejected = true
                         return
@@ -888,6 +1221,7 @@ struct SearchView: View {
                     }
                 }
                 swipeBackOffset = min(max(dx, 0), swipeEffectiveWidth)
+                updateChromeMorphProgress()
             }
             .onEnded { value in
                 guard onClose != nil else { return }
@@ -913,16 +1247,33 @@ struct SearchView: View {
                                           initialVelocity: initialVelocity),
                                   completionCriteria: .logicallyComplete) {
                         swipeBackOffset = width
+                        // chrome 副本与页面同弹簧形变到终态。
+                        if chromeMorph.isActive { chromeMorph.progress = 1 }
                     } completion: {
-                        onClose?()
+                        chromeMorphGeneration += 1
+                        if chromeMorph.isActive {
+                            // 副本已形变到终态：无动画切 tab，
+                            // 副本淡出收尾，无闪现无二次形变。
+                            if let onCloseChromeMorphed {
+                                onCloseChromeMorphed()
+                            } else {
+                                chromeMorph.end()
+                                onClose?()
+                            }
+                        } else {
+                            onClose?()
+                        }
                     }
                 } else {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.9),
                                   completionCriteria: .logicallyComplete) {
                         swipeBackOffset = 0
+                        // 取消时副本随回弹逆形变回搜索形态。
+                        if chromeMorph.isActive { chromeMorph.progress = 0 }
                     } completion: {
                         // 回弹落定后才恢复行点按，防松手补发。
                         swipeBackSuppressesTaps = false
+                        chromeMorph.end()
                     }
                 }
             }
@@ -1031,6 +1382,54 @@ struct SearchView: View {
         swipeBackRejected = false
         swipeBackCompleting = false
         swipeBackSuppressesTaps = false
+    }
+
+    /// 启动 chrome 形变副本：键盘在场时等收起落定（搜索
+    /// 条回到条带）再接管，避免副本与下移中的真实 chrome
+    /// 脱节；键盘不在场立即接管。延迟期间手势结束/页面
+    /// 消失则代次作废、不启动。
+    private func armChromeMorph() {
+        chromeMorphGeneration += 1
+        let generation = chromeMorphGeneration
+        if searchFieldFocused {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard generation == chromeMorphGeneration,
+                      swipeBackEngaged || swipeBackCompleting else { return }
+                activateChromeMorph()
+            }
+        } else {
+            activateChromeMorph()
+        }
+    }
+
+    private func activateChromeMorph() {
+        if chromeMorph.isActive {
+            // 回弹未落定时再次接管：按当前副本进度重锚
+            // 启动点，形变不跳变。
+            let current = chromeMorph.progress
+            let p = Double(swipeBackProgress)
+            chromeMorphStartProgress = current >= 1 ? p : (p - current) / (1 - current)
+            return
+        }
+        // 无动画启动：真实 chrome 同帧隐藏、副本同帧出现
+        // 且框重合，无闪烁。
+        withTransaction(Transaction(animation: nil)) {
+            guard chromeMorph.begin(query: searchText) else { return }
+            chromeMorphStartProgress = Double(swipeBackProgress)
+            updateChromeMorphProgress()
+        }
+    }
+
+    /// 副本进度 = 侧滑进度在启动点之后的归一化映射：
+    /// 启动时页面已滑出一部分，副本从当前进度续形变到
+    /// 1，与页面同步落定。
+    private func updateChromeMorphProgress() {
+        guard chromeMorph.isActive else { return }
+        let start = chromeMorphStartProgress
+        chromeMorph.progress = start >= 1
+            ? 1
+            : min(1, max(0, (Double(swipeBackProgress) - start) / (1 - start)))
     }
 
 #endif
@@ -1305,7 +1704,7 @@ struct SearchView: View {
                     .frame(minHeight: 300)
             }
         case .songs:
-            TrackListView(tracks: model.songs)
+            TrackListView(tracks: model.songs, registersAlbumZoomSources: true)
                 .padding(.horizontal, Theme.Layout.contentInset - 10)
         case .artists:
             CardGrid(minWidth: 140) {
@@ -1329,10 +1728,9 @@ struct SearchView: View {
         ForEach(Array(items)) { artist in
             if let neteaseID = artist.neteaseID {
                 let destination = Destination.artist(neteaseID)
-                NavigationLink(value: destination) {
+                cardLink(destination: destination) {
                     artistCard(artist, zoomSourceID: destination.zoomSourceID)
                 }
-                .buttonStyle(.plain)
             } else {
                 let destination = Destination.lxArtist(
                     source: artist.source,
@@ -1340,10 +1738,9 @@ struct SearchView: View {
                     avatarURL: artist.avatarURL,
                     artistID: artist.providerID
                 )
-                NavigationLink(value: destination) {
+                cardLink(destination: destination) {
                     artistCard(artist, zoomSourceID: destination.zoomSourceID)
                 }
-                .buttonStyle(.plain)
             }
         }
     }
@@ -1378,6 +1775,50 @@ struct SearchView: View {
         .contentShape(Rectangle())
     }
 
+    /// 搜索根页的详情 push（#90 第 5 项）：先停用搜索呈现
+    /// （isPresented=false，保留查询与结果），等 chrome
+    /// 形变落定、内容回到正常托管后再 push——searchable
+    /// 托管下 zoom 源查找失效是详情闪现的根因，停用后
+    /// 封面 zoom 与资料库/推荐/发现同一套。延迟期间侧滑
+    /// 接管或页面消失即作废（代次守卫）。
+    private func pushDestination(_ destination: Destination) {
+        #if os(iOS)
+        guard let onPushDestination else { return }
+        pendingPushGeneration += 1
+        let generation = pendingPushGeneration
+        searchPresented = false
+        resignSearchInput()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard generation == pendingPushGeneration else { return }
+            onPushDestination(destination)
+        }
+        #endif
+    }
+
+    /// 结果卡链接：搜索根页走停用后 push（带按压反馈
+    /// 弥补延迟），被 push 的搜索页走普通 NavigationLink
+    /// （无系统 searchable 托管，zoom 本就正常）。
+    @ViewBuilder
+    private func cardLink<Label: View>(
+        destination: Destination,
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        if onPushDestination != nil {
+            Button {
+                pushDestination(destination)
+            } label: {
+                label()
+            }
+            .buttonStyle(PressableCardStyle())
+        } else {
+            NavigationLink(value: destination) {
+                label()
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
     private func resignSearchInput() {
         #if os(iOS)
         UIApplication.shared.sendAction(
@@ -1401,10 +1842,9 @@ struct SearchView: View {
         ForEach(Array(items)) { album in
             if let neteaseID = album.neteaseID {
                 let destination = Destination.album(neteaseID)
-                NavigationLink(value: destination) {
+                cardLink(destination: destination) {
                     albumCard(album, zoomSourceID: destination.zoomSourceID)
                 }
-                .buttonStyle(.plain)
             } else {
                 let destination = Destination.lxAlbum(
                     source: album.source,
@@ -1413,10 +1853,9 @@ struct SearchView: View {
                     artistName: album.artistName,
                     coverURL: album.coverURL
                 )
-                NavigationLink(value: destination) {
+                cardLink(destination: destination) {
                     albumCard(album, zoomSourceID: destination.zoomSourceID)
                 }
-                .buttonStyle(.plain)
             }
         }
     }
@@ -1433,7 +1872,7 @@ struct SearchView: View {
     private func playlistCards(_ items: some Collection<LXPlaylistSummary>) -> some View {
         ForEach(Array(items)) { playlist in
             let destination = Destination.lxPlaylist(source: playlist.source, id: playlist.id)
-            NavigationLink(value: destination) {
+            cardLink(destination: destination) {
                 CoverCardBody(
                     coverURL: playlist.coverURL?.resizedImageURL(384),
                     title: playlist.name,
@@ -1442,8 +1881,18 @@ struct SearchView: View {
                     zoomSourceID: destination.zoomSourceID
                 )
             }
-            .buttonStyle(.plain)
         }
+    }
+}
+
+/// 结果卡按压反馈：停用后 push 有约 0.3 秒形变等待，
+/// 按压缩放让点按即时有回应、不显得卡死。
+private struct PressableCardStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
     }
 }
 
@@ -1469,6 +1918,7 @@ private struct SearchSkeletonRow: View {
 private struct SearchDockFieldModifier: ViewModifier {
     let isEnabled: Bool
     @Binding var text: String
+    @Binding var presented: Bool
     var focused: FocusState<Bool>.Binding
 
     func body(content: Content) -> some View {
@@ -1478,8 +1928,13 @@ private struct SearchDockFieldModifier: ViewModifier {
                 // 形变进底栏（贴键盘上方），在全屏盖层里落回
                 // 导航栏抽屉。写死 navigationBarDrawer 会把搜索
                 // tab 的搜索条钉在顶部、形变不出来。
+                // isPresented 绑定控制搜索呈现的启停：置 false
+                // 停用呈现但保留查询（dismissSearch 会清空
+                // 查询、结果随之消失，zoom 源无从登记），
+                // 详情 push 前先停用、落定后 push（#90 第 5 项）。
                 .searchable(
                     text: $text,
+                    isPresented: $presented,
                     prompt: "搜索歌曲、歌手、专辑或歌单"
                 )
                 .searchFocused(focused)
