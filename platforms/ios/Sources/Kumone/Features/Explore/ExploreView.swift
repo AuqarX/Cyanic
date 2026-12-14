@@ -711,7 +711,7 @@ struct DiscoverView: View {
             // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
             // 滚动折叠为居中小标题栏；顶栏不再放切换平台与
             // 头像入口（平台切换保留在搜索页与「我的」页）。
-            .tabRootHeader(title: "广播")
+            .tabRootHeader(title: "发现")
         }
         .refreshable { await model.refresh() }
         .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)") {
@@ -827,7 +827,8 @@ struct DiscoverView: View {
                                     coverURL: item.coverURL,
                                     title: item.name,
                                     subtitle: item.subtitle,
-                                    playCount: item.playCount
+                                    playCount: item.playCount,
+                                    zoomSourceID: item.destination.zoomSourceID
                                 )
                             }
                             .buttonStyle(.plain)
@@ -939,6 +940,7 @@ struct DiscoverView: View {
             CachedAsyncImage(url: item.coverURL)
                 .frame(width: size.width, height: size.height)
                 .clipped()
+                .libraryZoomSource(item.destination.zoomSourceID)
 
             LinearGradient(
                 colors: [.clear, .black.opacity(0.62)],
@@ -1044,6 +1046,7 @@ private struct ToplistCard: View {
                         .clipped()
                 }
                 .aspectRatio(1, contentMode: .fit)
+                .libraryZoomSource(Destination.toplist(toplist.id).zoomSourceID)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)

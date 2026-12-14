@@ -1289,25 +1289,27 @@ struct SearchView: View {
     private func artistCards(_ items: some Collection<SearchViewModel.ArtistResult>) -> some View {
         ForEach(Array(items)) { artist in
             if let neteaseID = artist.neteaseID {
-                NavigationLink(value: Destination.artist(neteaseID)) {
-                    artistCard(artist)
+                let destination = Destination.artist(neteaseID)
+                NavigationLink(value: destination) {
+                    artistCard(artist, zoomSourceID: destination.zoomSourceID)
                 }
                 .buttonStyle(.plain)
             } else {
-                NavigationLink(value: Destination.lxArtist(
+                let destination = Destination.lxArtist(
                     source: artist.source,
                     name: artist.name,
                     avatarURL: artist.avatarURL,
                     artistID: artist.providerID
-                )) {
-                    artistCard(artist)
+                )
+                NavigationLink(value: destination) {
+                    artistCard(artist, zoomSourceID: destination.zoomSourceID)
                 }
                 .buttonStyle(.plain)
             }
         }
     }
 
-    private func artistCard(_ artist: SearchViewModel.ArtistResult) -> some View {
+    private func artistCard(_ artist: SearchViewModel.ArtistResult, zoomSourceID: String?) -> some View {
         VStack(spacing: 10) {
             ZStack {
                 Circle()
@@ -1327,6 +1329,7 @@ struct SearchView: View {
             }
                 .frame(width: 128, height: 128)
                 .overlay(Circle().stroke(.white.opacity(0.16), lineWidth: 1))
+                .libraryZoomSource(zoomSourceID)
             Text(artist.name)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.primary)
@@ -1358,41 +1361,46 @@ struct SearchView: View {
     private func albumCards(_ items: some Collection<SearchViewModel.AlbumResult>) -> some View {
         ForEach(Array(items)) { album in
             if let neteaseID = album.neteaseID {
-                NavigationLink(value: Destination.album(neteaseID)) {
-                    albumCard(album)
+                let destination = Destination.album(neteaseID)
+                NavigationLink(value: destination) {
+                    albumCard(album, zoomSourceID: destination.zoomSourceID)
                 }
                 .buttonStyle(.plain)
             } else {
-                NavigationLink(value: Destination.lxAlbum(
+                let destination = Destination.lxAlbum(
                     source: album.source,
                     id: album.sourceID,
                     name: album.name,
                     artistName: album.artistName,
                     coverURL: album.coverURL
-                )) {
-                    albumCard(album)
+                )
+                NavigationLink(value: destination) {
+                    albumCard(album, zoomSourceID: destination.zoomSourceID)
                 }
                 .buttonStyle(.plain)
             }
         }
     }
 
-    private func albumCard(_ album: SearchViewModel.AlbumResult) -> some View {
+    private func albumCard(_ album: SearchViewModel.AlbumResult, zoomSourceID: String?) -> some View {
         CoverCardBody(
             coverURL: album.coverURL?.resizedImageURL(384),
             title: album.name,
-            subtitle: album.artistName
+            subtitle: album.artistName,
+            zoomSourceID: zoomSourceID
         )
     }
 
     private func playlistCards(_ items: some Collection<LXPlaylistSummary>) -> some View {
         ForEach(Array(items)) { playlist in
-            NavigationLink(value: Destination.lxPlaylist(source: playlist.source, id: playlist.id)) {
+            let destination = Destination.lxPlaylist(source: playlist.source, id: playlist.id)
+            NavigationLink(value: destination) {
                 CoverCardBody(
                     coverURL: playlist.coverURL?.resizedImageURL(384),
                     title: playlist.name,
                     subtitle: [playlist.source.displayName, playlist.author].compactMap { $0 }.joined(separator: " · "),
-                    playCount: playlist.playCount
+                    playCount: playlist.playCount,
+                    zoomSourceID: destination.zoomSourceID
                 )
             }
             .buttonStyle(.plain)

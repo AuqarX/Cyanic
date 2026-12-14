@@ -18,6 +18,7 @@ struct NeteaseAccountPlaylistsView: View {
                         }
                         .frame(width: 52, height: 52)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .libraryZoomSource(Destination.playlist(playlist.id).zoomSourceID)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(playlist.name).font(.body.weight(.semibold)).lineLimit(1)
                             Text("\(playlist.trackCount) 首").font(.caption).foregroundStyle(.secondary)
@@ -37,6 +38,8 @@ struct NeteaseAccountPlaylistsView: View {
 struct AccountPlaylistsView: View {
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @EnvironmentObject private var kugou: KugouSessionStore
+    /// zoom 转场命名空间（栈根注入）：歌单详情目标承接形变。
+    @Environment(\.libraryZoomNamespace) private var zoomNamespace
 
     @State private var kugouLists: [KugouAPI.CloudPlaylist] = []
     @State private var qqLists: [QQMusicAPI.AccountPlaylist] = []
@@ -79,8 +82,10 @@ struct AccountPlaylistsView: View {
                                     id: list.id, cookie: cookie)
                                 return rows.compactMap { Self.kugouTrack($0) }
                             }
+                            .libraryZoomDestination("playlist|kg|\(list.id)", in: zoomNamespace)
                         } label: {
-                            row(name: list.name, count: list.count, cover: list.coverURL)
+                            row(name: list.name, count: list.count, cover: list.coverURL,
+                                zoomSourceID: "playlist|kg|\(list.id)")
                         }
                     }
                 } header: {
@@ -107,8 +112,10 @@ struct AccountPlaylistsView: View {
                             ) {
                                 try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
                             }
+                            .libraryZoomDestination("playlist|tx|\(list.id)", in: zoomNamespace)
                         } label: {
-                            row(name: list.name, count: list.count, cover: list.coverURL)
+                            row(name: list.name, count: list.count, cover: list.coverURL,
+                                zoomSourceID: "playlist|tx|\(list.id)")
                         }
                     }
                 } header: {
@@ -129,13 +136,14 @@ struct AccountPlaylistsView: View {
         .refreshable { await load() }
     }
 
-    private func row(name: String, count: Int, cover: String?) -> some View {
+    private func row(name: String, count: Int, cover: String?, zoomSourceID: String? = nil) -> some View {
         HStack(spacing: 12) {
             CachedAsyncImage(url: cover?.resizedImageURL(160), animated: false) {
                 Color.secondary.opacity(0.15)
             }
             .frame(width: 52, height: 52)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .libraryZoomSource(zoomSourceID)
             VStack(alignment: .leading, spacing: 3) {
                 Text(name).font(.body.weight(.semibold)).lineLimit(1)
                 if count > 0 {
@@ -298,6 +306,8 @@ struct AccountPlaylistTracksView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
+    /// 顶栏折叠进度（滚过封面区 0→1）：驱动渐隐顶栏背景与折叠标题。
+    @State private var topBarCollapse: CGFloat = 0
     @State private var previewImage: PreviewImage?
     @State private var showBatchDownload = false
 
@@ -346,6 +356,8 @@ struct AccountPlaylistTracksView: View {
                             DetailCoverHero(
                                 coverURL: heroCoverURL,
                                 pageWidth: geometry.size.width,
+                    title: title,
+                    collapseProgress: topBarCollapse,
                                 title: title,
                                 metadataLine: metadataLine,
                                 onTapCover: heroCoverURL.map { url in
@@ -377,6 +389,7 @@ struct AccountPlaylistTracksView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
+                .detailTopBarCollapse(pageWidth: geometry.size.width, progress: $topBarCollapse)
 
                 ArtistTopBar(
                     searchQuery: $filter,
@@ -576,6 +589,8 @@ struct AccountPlaylistTracksView: View {
 struct PlatformAccountPlaylists: View {
     let platform: LXCatalogPlatform
 
+    /// zoom 转场命名空间（栈根注入）：歌单详情目标承接形变。
+    @Environment(\.libraryZoomNamespace) private var zoomNamespace
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @EnvironmentObject private var kugou: KugouSessionStore
     @ObservedObject private var qishui = QishuiSessionStore.shared
@@ -829,10 +844,12 @@ struct PlatformAccountPlaylists: View {
                     credential: credential
                 ).tracks
             }
+            .libraryZoomDestination("playlist|sd|\(list.id)", in: zoomNamespace)
         } label: {
             CoverCardBody(coverURL: list.coverURL?.resizedImageURL(384),
                           title: list.name,
-                          subtitle: nil)
+                          subtitle: nil,
+                          zoomSourceID: "playlist|sd|\(list.id)")
         }
         .buttonStyle(.plain)
     }
@@ -861,9 +878,11 @@ struct PlatformAccountPlaylists: View {
                     id: list.id, cookie: cookie)
                 return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
             }
+            .libraryZoomDestination("playlist|kg|\(list.id)", in: zoomNamespace)
         } label: {
             CoverCardBody(coverURL: list.coverURL?.resizedImageURL(384),
-                          title: list.name, subtitle: "\(list.count) 首")
+                          title: list.name, subtitle: "\(list.count) 首",
+                          zoomSourceID: "playlist|kg|\(list.id)")
         }
         .buttonStyle(.plain)
     }
@@ -879,9 +898,11 @@ struct PlatformAccountPlaylists: View {
             ) {
                 try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
             }
+            .libraryZoomDestination("playlist|tx|\(list.id)", in: zoomNamespace)
         } label: {
             CoverCardBody(coverURL: list.coverURL?.resizedImageURL(384),
-                          title: list.name, subtitle: "\(list.count) 首")
+                          title: list.name, subtitle: "\(list.count) 首",
+                          zoomSourceID: "playlist|tx|\(list.id)")
         }
         .buttonStyle(.plain)
     }

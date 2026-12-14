@@ -204,6 +204,8 @@ struct PlaylistDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
+    /// 顶栏折叠进度（滚过封面区 0→1）：驱动渐隐顶栏背景与折叠标题。
+    @State private var topBarCollapse: CGFloat = 0
     #if os(iOS)
     @State private var showBatchDownload = false
     #endif
@@ -290,11 +292,14 @@ struct PlaylistDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
+                .detailTopBarCollapse(pageWidth: geometry.size.width, progress: $topBarCollapse)
 
                 ArtistTopBar(
                     searchQuery: $model.filter,
                     searchExpanded: $searchExpanded,
                     pageWidth: geometry.size.width,
+                    title: model.detail?.name ?? "",
+                    collapseProgress: topBarCollapse,
                     showsActions: model.detail != nil,
                     shareText: model.detail.map { "\($0.name) - 网易云音乐" } ?? "网易云音乐",
                     menuItems: menuItems,

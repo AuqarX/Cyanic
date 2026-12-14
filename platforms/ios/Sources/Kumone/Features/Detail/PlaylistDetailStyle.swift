@@ -24,6 +24,9 @@ struct ImmersiveCoverHero: View {
     var creatorName: String?
     var creatorAvatarURL: URL?
     var onTapCreator: (() -> Void)?
+    /// 创建者头像的 zoom 转场源 ID（点创建者进歌手页时
+    /// 头像形变展开）；nil 时不登记。
+    var creatorZoomID: String? = nil
     var metadataLine: String?
     var onTapCover: (() -> Void)?
 
@@ -130,6 +133,7 @@ struct ImmersiveCoverHero: View {
                 .foregroundColor(ink.opacity(0.85))
                 .lineLimit(1)
         }
+        .libraryZoomSource(creatorZoomID)
         if let onTapCreator {
             Button(action: onTapCreator) { row }
                 .buttonStyle(.plain)
@@ -148,6 +152,7 @@ struct DetailCoverHero: View {
     var creatorName: String?
     var creatorAvatarURL: URL?
     var onTapCreator: (() -> Void)?
+    var creatorZoomID: String? = nil
     var metadataLine: String?
     var onTapCover: (() -> Void)?
 
@@ -159,6 +164,7 @@ struct DetailCoverHero: View {
             creatorName: creatorName,
             creatorAvatarURL: creatorAvatarURL,
             onTapCreator: onTapCreator,
+            creatorZoomID: creatorZoomID,
             metadataLine: metadataLine,
             onTapCover: onTapCover
         )

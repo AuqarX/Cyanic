@@ -135,6 +135,54 @@ extension View {
     func detailTopBarAnchored(safeAreaTop: CGFloat) -> some View {
         modifier(DetailTopBarAnchorModifier(safeAreaTop: safeAreaTop))
     }
+
+    /// 详情页顶栏折叠进度上报：滚动越过封面区后进度 0→1，
+    /// ArtistTopBar 据此渐入渐隐背景层与折叠标题。以封面
+    /// 高度（min(pageWidth, 560)）为标尺：滚到封面中部开始、
+    /// 封面底边抵达顶栏时完成。挂在详情页 ScrollView 上，
+    /// 与 detailFullBleedScroll 叠加使用。
+    func detailTopBarCollapse(pageWidth: CGFloat, progress: Binding<CGFloat>) -> some View {
+        modifier(DetailTopBarCollapseModifier(pageWidth: pageWidth, progress: progress))
+    }
+
+    /// 系统导航栏详情页（最近播放、社交列表等）的顶栏渐隐：
+    /// iOS 26 用系统 soft scroll edge，内容在栏下渐隐溶入；
+    /// 旧系统保持默认。挂在该页的 ScrollView/List 上。
+    @ViewBuilder
+    func detailSoftTopScrollEdge() -> some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+}
+
+private struct DetailTopBarCollapseModifier: ViewModifier {
+    let pageWidth: CGFloat
+    @Binding var progress: CGFloat
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content.onScrollGeometryChange(for: CGFloat.self, of: { geometry in
+                geometry.contentOffset.y + geometry.contentInsets.top
+            }) { _, offset in
+                let coverHeight = min(pageWidth, 560)
+                let start = coverHeight * 0.5
+                let value = min(max((offset - start) / 160, 0), 1)
+                if abs(progress - value) > 0.005 {
+                    progress = value
+                }
+            }
+        } else {
+            // 旧系统无滚动几何上报：顶栏保持悬浮玻璃钮原样。
+            content
+        }
+    }
 }
 
 private extension View {
@@ -578,6 +626,7 @@ struct ArtistLatestReleaseCard: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(ink.opacity(0.12), lineWidth: 0.8)
                     )
+                    .libraryZoomSource(Destination.album(album.id).zoomSourceID)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("最新发行")
                         .font(.system(size: 12, weight: .semibold))
@@ -634,6 +683,7 @@ struct ArtistAlbumShelfCard: View {
                             .strokeBorder(ink.opacity(0.10), lineWidth: 0.8)
                     )
                     .shadow(color: .black.opacity(0.25), radius: 10, y: 6)
+                    .libraryZoomSource(Destination.album(album.id).zoomSourceID)
                 Text(album.name)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundColor(ink)
@@ -745,10 +795,16 @@ struct ArtistMenuItem: Identifiable {
 /// 里形变过渡。旧系统回落到自绘玻璃 + 玻璃菜单卡。
 struct ArtistTopBar: View {
     @Environment(\.detailInk) private var ink
+    @Environment(\.detailTopBarInset) private var statusBarInset
 
     @Binding var searchQuery: String
     @Binding var searchExpanded: Bool
     let pageWidth: CGFloat
+    /// 折叠标题：滚过封面区后居中渐显（歌单名/歌手名/专辑名）。
+    var title: String = ""
+    /// 顶栏折叠进度（0 在顶部、1 已滚过封面区）：驱动渐隐
+    /// 背景层与折叠标题的渐入，由页面滚动上报。
+    var collapseProgress: CGFloat = 0
     var showsActions: Bool = true
     let shareText: String
     let menuItems: [ArtistMenuItem]
@@ -766,14 +822,59 @@ struct ArtistTopBar: View {
     private var spring: Animation { .spring(response: 0.45, dampingFraction: 0.85) }
 
     var body: some View {
-        Group {
-            if #available(iOS 26.0, macOS 26.0, *) {
-                nativeTopBar
-            } else {
-                legacyTopBar
+        ZStack(alignment: .top) {
+            collapseBackdrop
+
+            Group {
+                if #available(iOS 26.0, macOS 26.0, *) {
+                    nativeTopBar
+                } else {
+                    legacyTopBar
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    /// 渐隐顶栏背景：滚动越过封面区后渐入一层磨砂，背景
+    /// 向上盖满状态栏区、向下延展一段后用渐变遮罩淡出，
+    /// 内容滚到顶栏下方时在交界处渐隐溶入，没有硬线、没有
+    /// 实色块切边（与 tab 页头部渐隐同口径）。在页面顶部时
+    /// 完全透明，封面照常顶到最上沿。
+    private var collapseBackdrop: some View {
+        let topExtension = (statusBarInset ?? 0) + 6
+        let fadeDepth: CGFloat = 38
+        let totalHeight = topExtension + 44 + fadeDepth
+        return Rectangle()
+            .fill(.ultraThinMaterial)
+            .frame(width: pageWidth, height: totalHeight)
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: (topExtension + 44) / totalHeight),
+                        .init(color: .clear, location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .opacity(collapseProgress)
+            .offset(y: -topExtension)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    /// 折叠标题：滚过封面区后居中渐显，搜索展开时让位搜索框。
+    private var collapsedTitle: some View {
+        Text(title)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(ink)
+            .lineLimit(1)
+            .frame(maxWidth: max(pageWidth - 250, 80))
+            .opacity(searchExpanded ? 0 : collapseProgress)
+            .allowsHitTesting(false)
+            .accessibilityHidden(collapseProgress < 0.5)
     }
 
     // MARK: Native Liquid Glass top bar (iOS/macOS 26)
@@ -795,6 +896,7 @@ struct ArtistTopBar: View {
                 }
             }
             .frame(height: 44)
+            .overlay { collapsedTitle }
         }
         .animation(spring, value: searchExpanded)
     }
@@ -985,6 +1087,7 @@ struct ArtistTopBar: View {
             }
         }
         .frame(height: 44)
+        .overlay { collapsedTitle }
         .animation(spring, value: searchExpanded)
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showMenu)
     }

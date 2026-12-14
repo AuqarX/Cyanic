@@ -45,6 +45,7 @@ struct RecentsView: View {
                 PlayerClearanceSpacer()
             }
         }
+        .detailSoftTopScrollEdge()
         .navigationTitle("最近播放")
         .navigationBarTitleDisplayMode(.inline)
     }

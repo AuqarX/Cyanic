@@ -1216,13 +1216,15 @@ struct HomeView: View {
         if !model.lxNewAlbums.isEmpty {
             Shelf(title: "新碟上架", rowHeight: Theme.Layout.coverShelfHeight) {
                 ForEach(model.lxNewAlbums) { album in
-                    NavigationLink(value: Destination.lxAlbum(
+                    let destination = Destination.lxAlbum(
                         source: album.source, id: album.id, name: album.name,
-                        artistName: album.artistName, coverURL: album.coverURL)) {
+                        artistName: album.artistName, coverURL: album.coverURL)
+                    NavigationLink(value: destination) {
                         CoverCardBody(
                             coverURL: album.coverURL?.resizedImageURL(384),
                             title: album.name,
-                            subtitle: album.artistName
+                            subtitle: album.artistName,
+                            zoomSourceID: destination.zoomSourceID
                         )
                     }
                     .buttonStyle(.plain)
@@ -1233,15 +1235,17 @@ struct HomeView: View {
         if !model.lxHotArtists.isEmpty {
             Shelf(title: "推荐歌手", rowHeight: Theme.Layout.artistShelfHeight) {
                 ForEach(model.lxHotArtists) { artist in
-                    NavigationLink(value: Destination.lxArtist(
+                    let destination = Destination.lxArtist(
                         source: artist.source, name: artist.name,
                         avatarURL: artist.avatarURL,
-                        artistID: artist.id.isEmpty || artist.id.hasPrefix("name:") ? nil : artist.id)) {
+                        artistID: artist.id.isEmpty || artist.id.hasPrefix("name:") ? nil : artist.id)
+                    NavigationLink(value: destination) {
                         VStack(spacing: 10) {
                             CachedAsyncImage(url: artist.avatarURL?.resizedImageURL(256))
                                 .frame(width: 128, height: 128)
                                 .clipShape(Circle())
                                 .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+                                .libraryZoomSource(destination.zoomSourceID)
                             Text(artist.name)
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(.primary)
@@ -1548,13 +1552,15 @@ struct HomeView: View {
     }
 
     private func lxPlaylistCard(_ playlist: LXPlaylistSummary) -> some View {
-        NavigationLink(value: Destination.lxPlaylist(source: playlist.source, id: playlist.id)) {
+        let destination = Destination.lxPlaylist(source: playlist.source, id: playlist.id)
+        return NavigationLink(value: destination) {
             CoverCardBody(
                 coverURL: playlist.coverURL?.resizedImageURL(384),
                 title: playlist.name,
                 subtitle: playlist.author ?? "",
                 playCount: playlist.playCount,
-                covers: lxChartCovers[playlist.id] ?? []
+                covers: lxChartCovers[playlist.id] ?? [],
+                zoomSourceID: destination.zoomSourceID
             )
         }
         .buttonStyle(.plain)
@@ -1632,7 +1638,8 @@ struct HomeView: View {
                         CoverCardBody(
                             coverURL: radar.coverURL?.resizedImageURL(384),
                             title: radar.title,
-                            subtitle: radar.subtitle
+                            subtitle: radar.subtitle,
+                            zoomSourceID: Destination.playlist(radar.id).zoomSourceID
                         ) {
                             playPlaylist(radar.id)
                         }
@@ -1859,6 +1866,7 @@ struct HomeView: View {
                         showsDate: true,
                         size: CGSize(width: dailyWidth, height: 148)
                     )
+                    .libraryZoomSource(Destination.daily.zoomSourceID)
                 }
                 .buttonStyle(.plain)
 
@@ -1944,7 +1952,8 @@ struct HomeView: View {
                 coverURL: playlist.coverURL?.resizedImageURL(384),
                 title: playlist.name,
                 subtitle: playlist.copywriter,
-                playCount: playlist.playCount
+                playCount: playlist.playCount,
+                zoomSourceID: Destination.playlist(playlist.id).zoomSourceID
             ) {
                 playPlaylist(playlist.id)
             }
@@ -1957,7 +1966,8 @@ struct HomeView: View {
             CoverCardBody(
                 coverURL: album.picUrl?.resizedImageURL(384),
                 title: album.name,
-                subtitle: album.artistName
+                subtitle: album.artistName,
+                zoomSourceID: Destination.album(album.id).zoomSourceID
             ) {
                 Task {
                     if let detail = try? await NeteaseAPI.album(id: album.id) {
@@ -1977,6 +1987,7 @@ struct HomeView: View {
                     .frame(width: 128, height: 128)
                     .clipShape(Circle())
                     .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+                    .libraryZoomSource(Destination.artist(artist.id).zoomSourceID)
                 Text(artist.name)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.primary)
@@ -2113,6 +2124,10 @@ struct CoverCardBody: View {
     var playCount: Int = 0
     var size: CGFloat = Theme.Layout.cardSize
     var covers: [URL] = []
+    /// zoom 转场源 ID：登记在封面图上（形变只动封面、不带
+    /// 标题文字）；nil 时不登记。声明在 onPlay 之前，调用处
+    /// 可同时传 zoomSourceID 与尾随 onPlay 闭包。
+    var zoomSourceID: String? = nil
     var onPlay: (() -> Void)?
 
     @State private var isHovering = false
@@ -2137,6 +2152,7 @@ struct CoverCardBody: View {
                         .padding(8)
                 }
             }
+            .libraryZoomSource(zoomSourceID)
 
             // Fixed-height text block: every card is exactly the same height, so cards
             // line up on the shelf no matter how many title lines or whether there is a subtitle.

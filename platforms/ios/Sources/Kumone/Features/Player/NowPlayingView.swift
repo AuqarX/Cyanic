@@ -159,9 +159,10 @@ struct NowPlayingView: View {
             .overlay(alignment: .topTrailing) {
                 HStack(spacing: 8) {
                     #if os(iOS)
-                    // Apple Music/AMLL 样式不放悬浮窗按钮：其头部自带 ••• 菜单（内含
-                    // 悬浮窗开关），右上再叠一个 PiP 按钮会与 ••• 重叠。
-                    if settings.nowPlayingMode != .immersive, !player.lyricsStore.lyrics.isEmpty {
+                    // Apple Music/AMLL 与唱片样式不放右上悬浮窗按钮：两者底部
+                    // 功能行中部已有画中画按钮，右上再叠一个会重复。
+                    if settings.nowPlayingMode != .immersive, settings.nowPlayingMode != .vinyl,
+                       !player.lyricsStore.lyrics.isEmpty {
                         Button {
                             player.floatingLyricsController.toggle()
                         } label: {
@@ -1259,14 +1260,19 @@ struct NowPlayingView: View {
     }
     #endif
 
+    /// 唱片模式（参考视频布局）：唱盘居中，歌名/歌手在唱盘
+    /// 下方居左，底部与 Apple Music 样式同一控件簇（进度条、
+    /// 裸字形播放控件、音量条+AirPlay、功能行）。点唱盘或
+    /// 功能行歌词按钮进歌词页，歌词页点小唱片或歌词按钮
+    /// 返回；队列按钮切换队列页。唱片本体保留。
     private func vinylCompactLayout(size: CGSize) -> some View {
-        let artworkDim = min(size.width - 72, size.height * 0.39, 290)
+        // 底部控件簇比旧版多音量条与功能行，唱盘尺寸系数
+        // 相应收一档，小屏也不溢出。
+        let artworkDim = min(size.width - 72, size.height * 0.36, 290)
         return VStack(spacing: 16) {
-            compactTrackMetaView
-                .padding(.top, compactTitleTopPadding)
-                .padding(.leading, topChromeLeadingInset)
-                // 右上悬浮窗按钮 + ••• 共占约 108pt，标题滚动带让开。
-                .padding(.trailing, 116)
+            // 顶部让开关闭/••• 悬浮 chrome。
+            Color.clear.frame(height: compactTitleTopPadding)
+
             if showLyricsOnMobile {
                 // The full lyric page of the record player: a small record on the left returns to the turntable.
                 Button {
@@ -1294,7 +1300,12 @@ struct NowPlayingView: View {
                 lyricsColumn
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .transition(.opacity)
+            } else if showQueueOnMobile {
+                CompactQueueContent()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
             } else {
+                Spacer(minLength: 0)
                 VinylTurntableView(
                     artworkImage: artworkImage,
                     isPlaying: player.isPlaying,
@@ -1313,27 +1324,45 @@ struct NowPlayingView: View {
                     onPreviousTrack: player.previous
                 )
                 .frame(maxWidth: .infinity)
-                MiniLyricsView {
-                    if controlsHidden {
-                        noteControlsInteraction()
-                        return
-                    }
-                    withAnimation(AppAnimation.standard) {
-                        showLyricsOnMobile = true
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Spacer(minLength: 0)
             }
+
+            compactTrackMetaView
+
             autoHideControls {
-                VStack(spacing: 18) {
+                VStack(spacing: 16) {
                     NowPlayingScrubber(onShowQuality: {})
-                        .padding(.horizontal, 20)
                     CompactTransportControls()
+                    CompactVolumeControl(onInteraction: { noteControlsInteraction() })
+                    CompactSecondaryControls(
+                        showsLyrics: showLyricsOnMobile,
+                        showsQueue: showQueueOnMobile,
+                        onToggleLyrics: toggleVinylLyrics,
+                        onToggleQueue: toggleVinylQueue,
+                        onComments: { activeSheet = .comments }
+                    )
                 }
                 .padding(.bottom, 20)
             }
         }
         .padding(.horizontal, 16)
+    }
+
+    private func toggleVinylLyrics() {
+        withAnimation(AppAnimation.standard) {
+            if showQueueOnMobile {
+                showQueueOnMobile = false
+                showLyricsOnMobile = true
+            } else {
+                showLyricsOnMobile.toggle()
+            }
+        }
+    }
+
+    private func toggleVinylQueue() {
+        withAnimation(AppAnimation.standard) {
+            showQueueOnMobile.toggle()
+        }
     }
 
     #if os(iOS)
@@ -1504,8 +1533,9 @@ struct NowPlayingView: View {
             radius: isExpanded ? 36 : 10,
             y: isExpanded ? 18 : 4
         )
-        // 官方同款：暂停时大封面轻微缩小，播放时恢复。
-        .scaleEffect(isExpanded && !player.isPlaying ? 0.92 : 1)
+        // 参考视频同款：播放时封面放大到全尺寸，暂停时缩小
+        // 到约 0.78 倍，弹性动画过渡。
+        .scaleEffect(isExpanded && !player.isPlaying ? 0.78 : 1)
         .animation(AppAnimation.bouncy, value: player.isPlaying)
     }
 
@@ -1602,7 +1632,8 @@ struct NowPlayingView: View {
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .shadow(color: .black.opacity(0.45), radius: 36, y: 18)
-        .scaleEffect(player.isPlaying ? 1 : 0.95)
+        // 与沉浸封面同口径：播放全尺寸、暂停约 0.78 倍。
+        .scaleEffect(player.isPlaying ? 1 : 0.78)
         .animation(AppAnimation.bouncy, value: player.isPlaying)
         #if os(iOS)
         .moumusicPlayerLayout(playerLayout.entry(for: .artwork, mode: settings.nowPlayingMode))
@@ -2330,14 +2361,14 @@ private struct CompactTransportControls: View {
         HStack(spacing: 0) {
             Button(action: player.isFMMode ? player.fmTrash : player.previous) {
                 Image(systemName: player.isFMMode ? "trash" : "backward.fill")
-                    .font(.system(size: 32, weight: .semibold))
+                    .font(.system(size: 36, weight: .semibold))
                     .frame(maxWidth: .infinity, minHeight: 72)
             }
             .accessibilityLabel(player.isFMMode ? "不喜欢" : "上一首")
 
             Button(action: player.togglePlayPause) {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 46, weight: .bold))
+                    .font(.system(size: 52, weight: .bold))
                     .contentTransition(.opacity)
                     .frame(maxWidth: .infinity, minHeight: 80)
             }
@@ -2345,7 +2376,7 @@ private struct CompactTransportControls: View {
 
             Button(action: player.next) {
                 Image(systemName: "forward.fill")
-                    .font(.system(size: 32, weight: .semibold))
+                    .font(.system(size: 36, weight: .semibold))
                     .frame(maxWidth: .infinity, minHeight: 72)
             }
             .accessibilityLabel("下一首")
@@ -2371,6 +2402,8 @@ private struct CompactVolumeControl: View {
                 .frame(height: 40)
             Image(systemName: "speaker.wave.3.fill")
                 .font(.system(size: 16))
+            // 参考视频同款：AirPlay 在音量行右端。
+            RoutePickerButton(diameter: 40, glyphSize: 18)
         }
         .foregroundStyle(.white.opacity(0.7))
         .accessibilityElement(children: .contain)
@@ -2496,7 +2529,13 @@ private struct MPSystemVolumeSlider: UIViewRepresentable {
 }
 #endif
 
+/// 底部功能行（参考视频布局）：左歌词/评论、中画中画、
+/// 右队列（随机开启时右上角叠随机徽标）。全部裸字形、
+/// 无圆形/玻璃底，只显示主体；激活态点亮主题色。
+/// AirPlay 已移音量行右端。
 private struct CompactSecondaryControls: View {
+    @EnvironmentObject private var player: PlayerService
+
     let showsLyrics: Bool
     let showsQueue: Bool
     let onToggleLyrics: () -> Void
@@ -2504,7 +2543,7 @@ private struct CompactSecondaryControls: View {
     var onComments: (() -> Void)? = nil
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 6) {
             secondaryButton(
                 icon: showsLyrics && !showsQueue ? "quote.bubble.fill" : "quote.bubble",
                 label: showsLyrics ? "显示封面" : "显示歌词",
@@ -2515,14 +2554,36 @@ private struct CompactSecondaryControls: View {
                 secondaryButton(icon: "text.bubble", label: "评论") { onComments() }
             }
 
-            RoutePickerButton(diameter: 52, glyphSize: 21)
-                .frame(maxWidth: .infinity)
+            Spacer(minLength: 0)
 
+            #if os(iOS)
             secondaryButton(
-                icon: "list.bullet",
-                label: showsQueue ? "关闭播放队列" : "显示播放队列",
-                isActive: showsQueue
-            ) { onToggleQueue() }
+                icon: player.floatingLyricsController.isActive ? "pip.exit" : "pip.enter",
+                label: "悬浮歌词",
+                isActive: player.floatingLyricsController.isActive
+            ) { player.floatingLyricsController.toggle() }
+            #endif
+
+            Spacer(minLength: 0)
+
+            Button(action: onToggleQueue) {
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(showsQueue ? Theme.accent : .white.opacity(0.72))
+                    .frame(width: 44, height: 44)
+                    .overlay(alignment: .topTrailing) {
+                        if player.shuffleEnabled {
+                            Image(systemName: "shuffle")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(Theme.accent)
+                                .offset(x: 2, y: 2)
+                        }
+                    }
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(showsQueue ? "关闭播放队列" : "显示播放队列")
+            .accessibilityAddTraits(showsQueue ? .isSelected : [])
         }
     }
 
@@ -2534,11 +2595,10 @@ private struct CompactSecondaryControls: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 21, weight: .medium))
+                .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(isActive ? Theme.accent : .white.opacity(0.72))
-                .frame(width: 52, height: 52)
-                .background(.white.opacity(0.08), in: Circle())
-                .frame(maxWidth: .infinity)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
         .accessibilityLabel(label)

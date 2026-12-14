@@ -87,6 +87,8 @@ struct LXArtistDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
+    /// 顶栏折叠进度（滚过封面区 0→1）：驱动渐隐顶栏背景与折叠标题。
+    @State private var topBarCollapse: CGFloat = 0
     @State private var showInfo = false
     @State private var showAllSongs = false
     /// Official artist id resolved from tracks / catalogue search when the
@@ -204,11 +206,14 @@ struct LXArtistDetailView: View {
                     .padding(.bottom, Theme.Layout.contentInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
+                .detailTopBarCollapse(pageWidth: geometry.size.width, progress: $topBarCollapse)
 
                 ArtistTopBar(
                     searchQuery: $searchQuery,
                     searchExpanded: $searchExpanded,
                     pageWidth: geometry.size.width,
+                    title: artistName,
+                    collapseProgress: topBarCollapse,
                     shareText: "\(artistName) - \(source.displayName)",
                     menuItems: menuItems,
                     onBack: { dismiss() }

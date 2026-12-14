@@ -14,7 +14,7 @@ struct SidebarView: View {
         List {
             Section {
                 row(.home, title: "推荐", icon: "house.fill")
-                row(.explore, title: "广播", icon: "dot.radiowaves.left.and.right")
+                row(.explore, title: "发现", icon: "dot.radiowaves.left.and.right")
                 row(.fm, title: "漫游", icon: "wave.3.right.circle.fill")
             }
 
@@ -23,7 +23,7 @@ struct SidebarView: View {
                     row(.likedSongs, title: "我喜欢的音乐", icon: "heart.fill")
                     row(.daily, title: "每日推荐", icon: "calendar")
                     row(.recents, title: "最近播放", icon: "clock.fill")
-                    row(.collections, title: "资料库", icon: "square.stack.3d.up.fill")
+                    row(.collections, title: "资料库", icon: "music.note.square.stack.fill")
                     row(.cloud, title: "音乐云盘", icon: "icloud.fill")
                 }
 

@@ -293,9 +293,22 @@ public struct IOSMainWindow: View {
                 phoneStyleRoot
             } else if geo.size.width < 720 {
                 // Slide Over / 窄分屏放不下两栏，退回单栏并在需要时全屏弹出播放页。
+                // 与手机同走 zoom：源是 appContent 内的迷你栏，
+                // 无源时系统自动回退默认呈现转场。
                 appContent
                     .fullScreenCover(isPresented: $player.showNowPlaying) {
-                        systemNowPlayingPresentation
+                        if #available(iOS 18.0, *) {
+                            systemNowPlayingPresentation
+                                .navigationTransition(
+                                    .zoom(
+                                        sourceID: NowPlayingTransitionID.surface,
+                                        in: nowPlayingTransition
+                                    )
+                                )
+                                .presentationContentInteraction(.resizes)
+                        } else {
+                            systemNowPlayingPresentation
+                        }
                     }
             } else {
                 padSplitRoot
@@ -825,16 +838,19 @@ public struct IOSMainWindow: View {
     @available(iOS 18.0, *)
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        // 照抄 MeloX 的展开/收回机制：fullScreenCover +
-        // navigationTransition(.zoom) 以迷你播放器封面为源
-        // （matchedTransitionSource 挂在封面上），点按/上滑
-        // 展开时封面连续形变进播放页；收回走系统交互式
-        // zoom 收回（下滑拖拽跟手、落回迷你播放器封面），
-        // 顶部拖动条点按同样收回。presentationContent-
-        // Interaction(.resizes) 与 MeloX 一致：拖拽优先
-        // 收回呈现，歌词滚动的边缘协调由系统 zoom 收回
-        // 仲裁（滚到顶继续下拉才收回）。iPad 双栏嵌入形态
-        // 不经此呈现。
+        // 展开/收回机制：fullScreenCover +
+        // navigationTransition(.zoom) 以整条迷你栏为源
+        // （matchedTransitionSource 挂在栏容器上，Apple
+        // Music 同款），点按/上滑展开时整条栏形变扩张为
+        // 全屏播放页、栏内小封面随页连续放大；收回走系
+        // 统交互式 zoom 收回（下滑拖拽跟手驱动同一转场
+        // 进度、播放页收缩回栏的位置、松手按速度/位置完
+        // 成或回弹），顶部拖动条点按与左边缘侧滑经同一
+        // dismiss() 走 zoom 反向收回。presentationContent-
+        // Interaction(.resizes)：拖拽优先收回呈现，歌词
+        // 滚动的边缘协调由系统 zoom 收回仲裁（滚到顶继
+        // 续下拉才收回），歌词区只滚歌词。iPad 双栏嵌入
+        // 形态不经此呈现。
         appContent
             .fullScreenCover(isPresented: $player.showNowPlaying) {
                 systemNowPlayingPresentation
@@ -1027,13 +1043,16 @@ public struct IOSMainWindow: View {
                 }
             }
 
-            Tab("广播", systemImage: "dot.radiowaves.left.and.right", value: .explore) {
+            Tab("发现", systemImage: "dot.radiowaves.left.and.right", value: .explore) {
                 tabStack(.explore) {
                     DiscoverView()
                 }
             }
 
-            Tab("资料库", systemImage: "square.stack.3d.up.fill", value: .playlists) {
+            // 资料库图标与 Apple Music 同款 SF Symbol：实心
+            // 圆角方块 + 镂空八分音符 + 上方两条堆叠线，
+            // 选中蓝、未选中灰由 tab tint 决定。
+            Tab("资料库", systemImage: "music.note.square.stack.fill", value: .playlists) {
                 tabStack(.playlists) {
                     LibraryView()
                 }
@@ -1284,8 +1303,8 @@ struct BarItem: Identifiable {
 extension IOSMainWindow {
     static let tabItems: [BarItem] = [
         .init(tab: .home, title: "推荐", icon: "house"),
-        .init(tab: .explore, title: "广播", icon: "dot.radiowaves.left.and.right"),
-        .init(tab: .playlists, title: "资料库", icon: "square.stack.3d.up.fill"),
+        .init(tab: .explore, title: "发现", icon: "dot.radiowaves.left.and.right"),
+        .init(tab: .playlists, title: "资料库", icon: "music.note.square.stack.fill"),
         .init(tab: .profile, title: "我的", icon: "person.crop.circle"),
     ]
 
@@ -1409,12 +1428,16 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
     }
 
     private var bar: some View {
-        // zoom 源挂在迷你播放器封面上（MeloX 同款），整颗
-        // 胶囊不再作源：展开/收回时封面连续形变。
+        // zoom 源挂在整条迷你栏上（Apple Music 同款）：点
+        // 按展开时整条栏形变扩张为全屏播放页、栏内小封
+        // 面随页连续放大为大封面；下滑收回时播放页跟手
+        // 收缩回栏的位置、圆角增大，栏在末段重新显现接
+        // 住。源只登记这一处（封面不再单独登记，同 ID
+        // 双源会让系统取源不确定）。
         IOSMiniPlayerBar(
-            presentation: .bottomAccessory,
-            transitionNamespace: transitionNamespace
+            presentation: .bottomAccessory
         )
+        .nowPlayingTransitionSource(in: transitionNamespace)
         .environment(\.colorScheme, colorScheme)
         // accessory 在 TabView 子树内，会吃到 TabView 的
         // 底栏蓝 tint；迷你播放器恢复品牌强调色保持原样。
@@ -1434,22 +1457,6 @@ extension View {
             // Pre-18 presents full-screen with a slide transition (see
             // legacyPresentationRoot); no matched-geometry pairing needed.
             self
-        }
-    }
-}
-
-/// 封面 zoom 源：命名空间非空时把封面登记为 zoom 转场源
-/// （MeloX 的 matchedTransitionSource 挂在封面上），为空
-/// 时原样返回。
-private struct ArtworkTransitionSource: ViewModifier {
-    let namespace: Namespace.ID?
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if let namespace {
-            content.nowPlayingTransitionSource(in: namespace)
-        } else {
-            content
         }
     }
 }
@@ -1482,10 +1489,9 @@ struct IOSMiniPlayerBar: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var accessoryPlacement
     @AppStorage("moumusic.miniPlayerSwipeTracks") private var swipeTracksEnabled = true
     let presentation: Presentation
-    /// zoom 转场命名空间（accessory 呈现传入）：封面作
-    /// matchedTransitionSource，展开/收回时封面连续形变
-    /// （MeloX 同款）；其余呈现为 nil、不挂源。
-    var transitionNamespace: Namespace.ID? = nil
+    // zoom 转场源登记在整条栏外层（MiniPlayerAccessoryGate
+    // 对本视图挂 nowPlayingTransitionSource），栏内封面不
+    // 再单独登记。
 
     /// accessory 态的显式高度：内容是 GeometryReader，没有
     /// 固有高度，accessory 容器按内容理想尺寸定高时会塌陷
@@ -1744,7 +1750,8 @@ struct IOSMiniPlayerBar: View {
                     .frame(width: artworkSize, height: artworkSize)
                     .clipShape(coverShape)
                     .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
-                    .modifier(ArtworkTransitionSource(namespace: transitionNamespace))
+                    // zoom 源在整条迷你栏上（MiniPlayerAccessoryGate
+                    // 登记），封面不再单独登记，避免同 ID 双源。
 
                 VStack(alignment: .leading, spacing: metadataSpacing) {
                     MiniMarqueeLine(

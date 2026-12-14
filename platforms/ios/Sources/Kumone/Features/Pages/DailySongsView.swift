@@ -41,6 +41,7 @@ struct DailySongsView: View {
                 PlayerClearanceSpacer()
             }
         }
+        .detailSoftTopScrollEdge()
         .navigationTitle("每日推荐")
         .task(id: taskID) {
             await load()

@@ -26,6 +26,10 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     private let barHeight: CGFloat = 44
     /// 大标题行与正文首项之间的间距（页面自有顶部留白之外）。
     private let contentGap: CGFloat = 6
+    /// 折叠栏毛玻璃底向下渐隐的深度：内容滚到栏下时溶进
+    /// 毛玻璃再淡出，交界处没有硬线（对齐系统 soft scroll
+    /// edge 的观感，#80 版即此效果）。
+    private let fadeDepth: CGFloat = 30
 
     /// 折叠进度：正文上滚约 24pt 内完成大标题→小标题栏交叉淡入。
     private var collapseProgress: CGFloat {
@@ -52,8 +56,9 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
                             scrollOffset = newValue
                         }
                     }
-                largeHeader(phantom: phantom, progress: progress)
+                largeTitle(phantom: phantom, progress: progress)
                 collapsedBar(statusTop: statusTop, phantom: phantom, progress: progress)
+                trailingBar(phantom: phantom, progress: progress)
             }
         }
         .navigationTitle(title)
@@ -63,47 +68,79 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
         .toolbar(.hidden, for: .navigationBar)
     }
 
-    /// 大标题行：左大标题、右尾随控件，随滚动与正文同步上移
-    /// （含下拉回弹），折叠后淡出并交出点击。
-    private func largeHeader(phantom: CGFloat, progress: CGFloat) -> some View {
+    /// 大标题行：只有左大标题，随滚动与正文同步上移（含
+    /// 下拉回弹），折叠后淡出。尾随控件不在这里渲染——
+    /// 见 trailingBar 单实例。
+    private func largeTitle(phantom: CGFloat, progress: CGFloat) -> some View {
         HStack(alignment: .center, spacing: 12) {
             Text(title)
                 .font(.largeTitle.weight(.bold))
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 12)
-            trailing()
         }
         .padding(.horizontal, 16)
         .frame(height: headerHeight)
         .frame(maxWidth: .infinity)
         .offset(y: -phantom - scrollOffset)
         .opacity(1 - progress)
-        .allowsHitTesting(progress < 0.5)
+        .allowsHitTesting(false)
         .accessibilityHidden(progress >= 0.5)
     }
 
-    /// 折叠后的小标题栏：居中小标题 + 右尾随控件，毛玻璃底
-    /// 延伸到状态栏区，与系统导航栏折叠态一致。
+    /// 折叠后的小标题栏：居中小标题，毛玻璃底延伸到状态
+    /// 栏区并在下沿渐隐（底边不切硬线，内容溶进毛玻璃）。
     private func collapsedBar(statusTop: CGFloat, phantom: CGFloat, progress: CGFloat) -> some View {
         VStack(spacing: 0) {
             Color.clear.frame(height: statusTop)
-            ZStack {
-                Text(title)
-                    .font(.headline)
-                HStack(spacing: 12) {
-                    Spacer(minLength: 12)
-                    trailing()
-                }
-            }
-            .padding(.horizontal, 16)
-            .frame(height: barHeight)
+            Text(title)
+                .font(.headline)
+                .frame(maxWidth: .infinity)
+                .frame(height: barHeight)
         }
         .frame(maxWidth: .infinity)
-        .background(.ultraThinMaterial)
+        .background(alignment: .top) {
+            // 毛玻璃底比栏体多向下延 fadeDepth，并以渐变遮罩
+            // 在延展段淡出：滚动内容进入栏下先被毛玻璃虚化、
+            // 再在交界处溶掉，没有一条硬交界线。
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .frame(height: statusTop + barHeight + fadeDepth)
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black, location: (statusTop + barHeight) / (statusTop + barHeight + fadeDepth)),
+                            .init(color: .clear, location: 1),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+        }
         .offset(y: -(statusTop + phantom))
         .opacity(progress)
-        .allowsHitTesting(progress >= 0.5)
+        .allowsHitTesting(false)
         .accessibilityHidden(progress < 0.5)
+    }
+
+    /// 尾随控件单实例：大标题态随正文同步移动，折叠过程
+    /// 中平滑落到小标题栏行位。此前大标题行与折叠栏各
+    /// 渲染一份交叉淡入，两份液态玻璃叠加产生重影；改单
+    /// 实例后任意时刻只有一份玻璃。
+    private func trailingBar(phantom: CGFloat, progress: CGFloat) -> some View {
+        // 大标题行中心（随滚动上移）→ 折叠栏中心，按折叠
+        // 进度插值；下拉回弹（scrollOffset 为负）时随正文
+        // 一起下移。
+        let largeCenter = headerHeight / 2 - scrollOffset
+        let center = largeCenter * (1 - progress) + (barHeight / 2) * progress
+        return HStack(spacing: 12) {
+            Spacer(minLength: 12)
+            trailing()
+        }
+        .padding(.horizontal, 16)
+        .frame(height: barHeight)
+        .frame(maxWidth: .infinity)
+        .offset(y: -phantom + center - barHeight / 2)
     }
 }
 #else
@@ -124,8 +161,8 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
 
 extension View {
     /// tab 根页头部：自绘大标题（贴状态栏下方）+ 滚动折叠小标题栏。
-    /// 尾随控件在大标题行与折叠栏各一份、按折叠进度交叉淡入，
-    /// 同一时刻只有一份可点。
+    /// 尾随控件单实例渲染，折叠过程中从大标题行平滑落到
+    /// 小标题栏行位；折叠栏毛玻璃底下沿渐隐，无硬交界线。
     func tabRootHeader<Trailing: View>(
         title: String,
         @ViewBuilder trailing: @escaping () -> Trailing

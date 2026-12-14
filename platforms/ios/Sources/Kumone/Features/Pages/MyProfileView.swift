@@ -152,6 +152,50 @@ struct MyProfileView: View {
         settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform
     }
 
+    /// 头像右下角的平台切换小球：静止时显示当前平台标识，
+    /// 点击展开四平台菜单（图标在前文字在后、无对勾、选中
+    /// 加粗，顺序网易云/QQ/酷狗/汽水），点哪个切到哪个，
+    /// 账号信息随 activeProfilePlatform 同步切换（整段主页
+    /// 以平台为 id 重建，数据不会串台）。
+    private var avatarPlatformBall: some View {
+        Menu {
+            ForEach(LXCatalogPlatform.switcherCases) { platform in
+                let selected = isActiveProfilePlatform(platform)
+                Button {
+                    selectProfilePlatform(platform)
+                } label: {
+                    Label {
+                        Text(platform.displayName)
+                            .font(.body.weight(selected ? .bold : .regular))
+                    } icon: {
+                        PlatformGlyph(platform: platform, size: 20)
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
+        } label: {
+            PlatformGlyph(platform: activeProfilePlatform, size: 17)
+                .foregroundStyle(.primary)
+                .frame(width: 32, height: 32)
+                .contentShape(Circle())
+                .artistGlass(interactive: true, in: Circle())
+        }
+        .accessibilityLabel("切换音乐平台，当前\(activeProfilePlatform.displayName)")
+    }
+
+    private func isActiveProfilePlatform(_ platform: LXCatalogPlatform) -> Bool {
+        if platform == .wy { return settings.homeRecommendationMode == .netease }
+        return settings.homeRecommendationMode == .lx
+            && settings.homeRecommendationPlatform == platform
+    }
+
+    private func selectProfilePlatform(_ platform: LXCatalogPlatform) {
+        // 与首页平台切换同序：先 mode 后 platform，避免半更新
+        // 的组合触发错误数据源的加载。
+        settings.homeRecommendationMode = platform == .wy ? .netease : .lx
+        settings.homeRecommendationPlatform = platform
+    }
+
     @ViewBuilder
     private var platformHome: some View {
         switch activeProfilePlatform {
@@ -204,6 +248,10 @@ struct MyProfileView: View {
                         .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
                         .contentShape(Circle())
                         .onTapGesture { previewAvatar() }
+                        .overlay(alignment: .bottomTrailing) {
+                            avatarPlatformBall
+                                .offset(x: 5, y: 5)
+                        }
 
                         VStack(spacing: 22) {
                             NavigationLink(value: Destination.neteaseSocial(uid: account.profile?.userId ?? 0, kind: .fans)) {
@@ -377,6 +425,10 @@ struct MyProfileView: View {
             .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
             .contentShape(Circle())
             .onTapGesture { avatarAction() }
+            .overlay(alignment: .bottomTrailing) {
+                avatarPlatformBall
+                    .offset(x: 5, y: 5)
+            }
 
             slotColumn(top: topTrailing, bottom: bottomTrailing, statsLink: statsLink)
         }
@@ -707,31 +759,23 @@ struct MyProfileView: View {
     }
 
     /// 听歌报告分区：原分区歌单位置改放听歌报告，内容直接
-    /// 内嵌呈现（与完整报告页同一份 ListeningReportContent），
-    /// 区头箭头进完整报告页。无听歌记录时诚实空态，不编数。
+    /// 内嵌呈现（与完整报告页同一份 ListeningReportContent）。
+    /// 区头只留标题（箭头入口与「查看全部」已删，报告就在
+    /// 本页看）。无听歌记录时诚实空态，不编数。
     private var listeningReportSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button { moreRoute = .report } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                        .frame(width: 28, height: 28)
-                    Text("听歌报告")
-                        .font(.system(size: 19, weight: .bold))
-                        .foregroundStyle(.primary)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(Theme.accent)
-                    Spacer(minLength: 8)
-                    Text("查看全部")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
+            HStack(spacing: 10) {
+                Image(systemName: "waveform.path.ecg")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 28, height: 28)
+                Text("听歌报告")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 8)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("听歌报告，查看全部")
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("听歌报告")
 
             if stats.totalPlayCount == 0 {
                 Text("还没有听歌记录，听几首歌后这里会生成你的报告")
@@ -754,6 +798,8 @@ struct MyProfileView: View {
                 Image(systemName: icon)
                     .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(tint)
+                    .frame(width: 68, height: 68)
+                    .libraryZoomSource(destination.zoomSourceID)
             }
         }
         .buttonStyle(.plain)
@@ -780,7 +826,6 @@ struct MyProfileView: View {
         if #available(iOS 26.0, *) {
             Menu {
                 Button { moreRoute = .rank } label: { Label("听歌排行", systemImage: "chart.bar.fill") }
-                Button { moreRoute = .report } label: { Label("听歌报告", systemImage: "waveform.path.ecg") }
                 Button { moreRoute = .support } label: { Label("赞助与支持", systemImage: "heart.fill") }
             } label: {
                 profileBallLabel("更多", tint: .gray) {
@@ -806,7 +851,6 @@ struct MyProfileView: View {
     private var moreExpandedCard: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
             moreItem("听歌排行", icon: "chart.bar.fill", tint: .purple) { moreRoute = .rank }
-            moreItem("听歌报告", icon: "waveform.path.ecg", tint: Theme.accent) { moreRoute = .report }
             moreItem("赞助与支持", icon: "heart.fill", tint: .pink) { moreRoute = .support }
         }
         .padding(14)

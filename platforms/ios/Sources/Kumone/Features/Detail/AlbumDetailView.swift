@@ -15,6 +15,10 @@ struct AlbumDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
+    /// 顶栏折叠进度（滚过封面区 0→1）：驱动渐隐顶栏背景与折叠标题。
+    @State private var topBarCollapse: CGFloat = 0
+    /// zoom 转场命名空间（栈根注入）：歌手页目标承接形变。
+    @Environment(\.libraryZoomNamespace) private var zoomNamespace
     @State private var previewImage: PreviewImage?
     @State private var artistRoute: ArtistRoute?
 
@@ -71,11 +75,14 @@ struct AlbumDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
+                .detailTopBarCollapse(pageWidth: geometry.size.width, progress: $topBarCollapse)
 
                 ArtistTopBar(
                     searchQuery: $filter,
                     searchExpanded: $searchExpanded,
                     pageWidth: geometry.size.width,
+                    title: album?.name ?? "",
+                    collapseProgress: topBarCollapse,
                     showsActions: album != nil,
                     shareText: album.map { "\($0.name) - \($0.artist?.name ?? "网易云音乐")" } ?? "网易云音乐",
                     menuItems: menuItems,
@@ -101,6 +108,7 @@ struct AlbumDetailView: View {
         .artistNavigationChromeHidden()
         .navigationDestination(item: $artistRoute) { route in
             ArtistDetailView(artistID: route.id)
+                .libraryZoomDestination(Destination.artist(route.id).zoomSourceID, in: zoomNamespace)
         }
         .task(id: albumID) {
             await load()
@@ -125,6 +133,7 @@ struct AlbumDetailView: View {
             title: album.name,
             creatorName: album.artist?.name,
             onTapCreator: album.artist.map { artist in { artistRoute = ArtistRoute(id: artist.id) } },
+            creatorZoomID: album.artist.map { Destination.artist($0.id).zoomSourceID } ?? nil,
             metadataLine: metadataLine(album),
             onTapCover: { openCover(album) }
         )

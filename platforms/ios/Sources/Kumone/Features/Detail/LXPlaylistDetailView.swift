@@ -125,6 +125,8 @@ struct LXPlaylistDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
+    /// 顶栏折叠进度（滚过封面区 0→1）：驱动渐隐顶栏背景与折叠标题。
+    @State private var topBarCollapse: CGFloat = 0
     @State private var previewImage: PreviewImage?
     /// 本页歌单是否为当前账号的官方「我喜欢」歌单
     /// （resolveLikedPlaylist 按平台账号歌单 id 核对）。
@@ -227,11 +229,14 @@ struct LXPlaylistDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
+                .detailTopBarCollapse(pageWidth: geometry.size.width, progress: $topBarCollapse)
 
                 ArtistTopBar(
                     searchQuery: $filter,
                     searchExpanded: $searchExpanded,
                     pageWidth: geometry.size.width,
+                    title: model.detail?.name ?? "",
+                    collapseProgress: topBarCollapse,
                     showsActions: model.detail != nil,
                     shareText: model.detail.map { "\($0.name) - \($0.source.displayName)" } ?? source.displayName,
                     menuItems: menuItems,

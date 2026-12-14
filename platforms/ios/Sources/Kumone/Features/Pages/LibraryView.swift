@@ -44,6 +44,9 @@ struct LibraryView: View {
     @StateObject private var downloads = DownloadManager.shared
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
+    /// zoom 转场命名空间（栈根注入）：视图型链接的目标页
+    /// 以显式命名空间直接挂转场，与 value 型链接同口径。
+    @Environment(\.libraryZoomNamespace) private var zoomNamespace
 
     @State private var showImport = false
     @State private var showCreate = false
@@ -57,6 +60,9 @@ struct LibraryView: View {
     @AppStorage("cyanic.library.albumLayout") private var albumLayoutRaw = LibraryLayout.grid.rawValue
     @AppStorage("cyanic.library.albumSort") private var albumSortRaw = AlbumSort.name.rawValue
     @AppStorage("cyanic.library.downloadSort") private var downloadSortRaw = DownloadSort.date.rawValue
+    @AppStorage("cyanic.library.artistPlatformFilter") private var artistFilterRaw = LibraryPlatformFilter.all.rawValue
+    @AppStorage("cyanic.library.albumPlatformFilter") private var albumFilterRaw = LibraryPlatformFilter.all.rawValue
+    @AppStorage("cyanic.library.downloadPlatformFilter") private var downloadFilterRaw = LibraryPlatformFilter.all.rawValue
 
     // 云端歌单与官方收藏的合并加载状态。
     @State private var cloudSummaries: [LXCatalogPlatform: [CachedPlaylistSummary]] = [:]
@@ -127,23 +133,26 @@ struct LibraryView: View {
     }
 
     /// 头部修饰符直接挂在 ScrollView 上，自绘大标题的滚动
-    /// 折叠追踪才落到这条滚动视图；分段横条的安全区内嵌
-    /// 先于头部内嵌应用，横条恒在标题行下方。
+    /// 折叠追踪才落到这条滚动视图。分段横条在滚动内容流
+    /// 内（不再用 safeAreaInset 固定）：下拉刷新时随页面
+    /// 一起下移，且不带单独背景条，避免与折叠栏毛玻璃
+    /// 双层叠加出重影。
     private var scrollView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Color.clear.frame(height: 0).id(Self.topAnchor)
+                segmentBar
                 segmentContent
                 PlayerClearanceSpacer()
             }
             .padding(.top, 8)
             .animation(.easeInOut(duration: 0.2), value: segment)
         }
-        .safeAreaInset(edge: .top, spacing: 0) { segmentBar }
         .refreshable { await load() }
     }
 
     /// 系统液态玻璃横条：分段选择器可点选也可滑动切换。
+    /// 不给横条单独做背景（iOS 26 分段控件自带玻璃）。
     private var segmentBar: some View {
         Picker("资料库分类", selection: $segment) {
             ForEach(LibrarySegment.allCases) { item in
@@ -153,8 +162,6 @@ struct LibraryView: View {
         .pickerStyle(.segmented)
         .labelsHidden()
         .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
     }
 
     @ViewBuilder
@@ -178,11 +185,20 @@ struct LibraryView: View {
                 addDotsCapsule
             }
         case .artists:
-            dotsBall { artistMenu }
+            HStack(spacing: 8) {
+                segmentPlatformFilterMenu(selection: artistFilterBinding, noun: "歌手")
+                dotsBall { artistMenu }
+            }
         case .albums:
-            dotsBall { albumMenu }
+            HStack(spacing: 8) {
+                segmentPlatformFilterMenu(selection: albumFilterBinding, noun: "专辑")
+                dotsBall { albumMenu }
+            }
         case .downloads:
-            dotsBall { downloadMenu }
+            HStack(spacing: 8) {
+                segmentPlatformFilterMenu(selection: downloadFilterBinding, noun: "下载")
+                dotsBall { downloadMenu }
+            }
         }
     }
 
@@ -312,6 +328,37 @@ struct LibraryView: View {
         .accessibilityLabel("筛选歌单平台，当前\(playlistFilter.displayName)")
     }
 
+    /// 歌手/专辑/已下载段的平台筛选球（与歌单段同款口径）：
+    /// 模板图标菜单，顺序网易云 / QQ / 酷狗 / 汽水 / 全部，
+    /// 图标在前文字在后、无对勾、选中靠文字加粗。
+    private func segmentPlatformFilterMenu(
+        selection: Binding<LibraryPlatformFilter>, noun: String
+    ) -> some View {
+        Menu {
+            ForEach(LibraryPlatformFilter.menuOrder) { option in
+                let selected = option == selection.wrappedValue
+                Button {
+                    selection.wrappedValue = option
+                } label: {
+                    Label {
+                        Text(option.displayName)
+                            .font(.body.weight(selected ? .bold : .regular))
+                    } icon: {
+                        option.glyph
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
+        } label: {
+            selection.wrappedValue.glyph
+                .foregroundStyle(.primary)
+                .frame(width: 40, height: 40)
+                .contentShape(Circle())
+                .modifier(LibraryGlassCircle())
+        }
+        .accessibilityLabel("筛选\(noun)平台，当前\(selection.wrappedValue.displayName)")
+    }
+
     // MARK: - Persisted option bindings
 
     private var playlistLayout: LibraryLayout {
@@ -352,6 +399,24 @@ struct LibraryView: View {
     }
     private var downloadSortBinding: Binding<DownloadSort> {
         Binding(get: { downloadSort }, set: { downloadSortRaw = $0.rawValue })
+    }
+    private var artistFilter: LibraryPlatformFilter {
+        LibraryPlatformFilter(rawValue: artistFilterRaw) ?? .all
+    }
+    private var artistFilterBinding: Binding<LibraryPlatformFilter> {
+        Binding(get: { artistFilter }, set: { artistFilterRaw = $0.rawValue })
+    }
+    private var albumFilter: LibraryPlatformFilter {
+        LibraryPlatformFilter(rawValue: albumFilterRaw) ?? .all
+    }
+    private var albumFilterBinding: Binding<LibraryPlatformFilter> {
+        Binding(get: { albumFilter }, set: { albumFilterRaw = $0.rawValue })
+    }
+    private var downloadFilter: LibraryPlatformFilter {
+        LibraryPlatformFilter(rawValue: downloadFilterRaw) ?? .all
+    }
+    private var downloadFilterBinding: Binding<LibraryPlatformFilter> {
+        Binding(get: { downloadFilter }, set: { downloadFilterRaw = $0.rawValue })
     }
 
     // MARK: - Loading
@@ -450,9 +515,6 @@ struct LibraryView: View {
             if let banner = playlistsBannerText {
                 sectionBanner(banner)
             }
-            if playlistFilter == .all {
-                pinnedRows
-            }
             if playlistEntries.isEmpty {
                 playlistsEmptyState
             } else if playlistLayout == .grid {
@@ -469,66 +531,6 @@ struct LibraryView: View {
         }
         guard !failed.isEmpty else { return nil }
         return "\(failed.map(\.displayName).joined(separator: "、"))歌单读取失败，其他歌单已正常显示"
-    }
-
-    private var pinnedRows: some View {
-        VStack(spacing: 10) {
-            NavigationLink(value: Destination.recents) {
-                pinnedRow(icon: "clock.fill", title: "最近播放", subtitle: "播放过的歌曲",
-                          colors: [Color.blue.opacity(0.85), Color.cyan.opacity(0.7)],
-                          zoomID: "recents")
-            }
-            .buttonStyle(.plain)
-            NavigationLink(value: Destination.likedSongs) {
-                pinnedRow(icon: "heart.fill", title: "我喜欢的音乐", subtitle: likedSongsSubtitle,
-                          colors: [Theme.accent, Theme.accent.opacity(0.62)],
-                          zoomID: "likedSongs")
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
-    }
-
-    private func pinnedRow(icon: String, title: String, subtitle: String, colors: [Color],
-                           zoomID: String) -> some View {
-        HStack(spacing: 14) {
-            Image(systemName: icon)
-                .font(.system(size: 25, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 68, height: 68)
-                .background(
-                    LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
-                .libraryZoomSource(zoomID)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(title)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
-        }
-        .padding(12)
-        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title)，\(subtitle)")
-    }
-
-    private var likedSongsSubtitle: String {
-        guard account.isLoggedIn else {
-            let local = FavoritesStore.shared.tracks.count
-            return local == 0 ? "红心歌曲保存在本机，登录网易云可同步" : "\(local) 首 · 本地收藏"
-        }
-        let count = account.likedTrackIDs.count
-        return count == 0 ? "暂无红心歌曲" : "\(count) 首红心歌曲 · 云端同步"
     }
 
     private var playlistsEmptyState: some View {
@@ -578,13 +580,13 @@ struct LibraryView: View {
                     CoverCardBody(
                         coverURL: entry.coverURL?.resizedImageURL(384),
                         title: entry.name,
-                        subtitle: entry.subtitle
+                        subtitle: entry.subtitle,
+                        zoomSourceID: entry.zoomID
                     )
                     .overlay(alignment: .topTrailing) {
                         entry.platformGlyphBadge
                             .padding(6)
                     }
-                    .libraryZoomSource(entry.zoomID)
                 }
                 .buttonStyle(.interactiveCard)
                 .contextMenu { playlistContextMenu(entry) }
@@ -607,7 +609,7 @@ struct LibraryView: View {
         case .cloud(let platform, let summary):
             NavigationLink {
                 PlatformPlaylistLoader.destination(platform: platform, summary: summary)
-                    .libraryZoomTransition(entry.zoomID)
+                    .libraryZoomDestination(entry.zoomID, in: zoomNamespace)
             } label: { label() }
             .buttonStyle(.plain)
         case .favorite(let item):
@@ -656,7 +658,9 @@ struct LibraryView: View {
                     let rows = try await KugouAPI.shared.cloudPlaylistSongs(id: gid, cookie: cookie)
                     return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
                 }
-                .libraryZoomTransition("playlist|\(playlist.source.rawValue)|\(playlist.id)")
+                .libraryZoomDestination(
+                    "playlist|\(playlist.source.rawValue)|\(playlist.id)",
+                    in: zoomNamespace)
             } label: { label() }
             .buttonStyle(.plain)
             #else
@@ -683,10 +687,12 @@ struct LibraryView: View {
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Text(entry.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if !entry.subtitle.isEmpty {
+                    Text(entry.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             Spacer(minLength: 0)
             entry.platformGlyphBadge
@@ -990,11 +996,8 @@ struct LibraryView: View {
             order += 1
         }
 
-        let likedWyID = account.userPlaylists.first { $0.specialType == 5 }.map { String($0.id) }
         for platform in Self.accountPlatforms {
             for summary in cloudSummaries[platform] ?? [] {
-                // 网易云「我喜欢的音乐」已由置顶行承接，不重复列。
-                if platform == .wy, summary.id == likedWyID { continue }
                 let key = "\(platform.rawValue)|\(summary.id)"
                 guard seenKeys.insert(key).inserted else { continue }
                 entries.append(LibraryPlaylistEntry(
@@ -1091,7 +1094,10 @@ struct LibraryView: View {
             ProgressView()
                 .frame(maxWidth: .infinity, minHeight: 300)
         } else if artistEntries.isEmpty {
-            if let error = artistsErrorText {
+            if artistFilter != .all, !allArtistEntries.isEmpty {
+                EmptyStateView(icon: "music.microphone", title: "该平台暂无关注歌手")
+                    .frame(minHeight: 300)
+            } else if let error = artistsErrorText {
                 ErrorStateView(message: error) {
                     Task { await load() }
                 }
@@ -1128,16 +1134,11 @@ struct LibraryView: View {
                 .frame(width: 52, height: 52)
                 .clipShape(Circle())
                 .libraryZoomSource(entry.zoomID)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(entry.name)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(entry.platform.displayName)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+            // 标题下方不注释平台名，平台只看行右侧标识。
+            Text(entry.name)
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
             Spacer(minLength: 0)
             PlatformGlyph(platform: entry.platform, size: 18)
                 .foregroundStyle(.secondary)
@@ -1246,7 +1247,12 @@ struct LibraryView: View {
         return "\(failed.map(\.displayName).joined(separator: "、"))关注歌手读取失败，其他歌手已正常显示"
     }
 
+    /// 平台筛选后的歌手条目（筛选球在歌手段头部）。
     private var artistEntries: [LibraryArtistEntry] {
+        allArtistEntries.filter { artistFilter.matches(platform: $0.platform) }
+    }
+
+    private var allArtistEntries: [LibraryArtistEntry] {
         var entries: [LibraryArtistEntry] = []
         var seenKeys = Set<String>()
         var order = 0
@@ -1325,7 +1331,10 @@ struct LibraryView: View {
             ProgressView()
                 .frame(maxWidth: .infinity, minHeight: 300)
         } else if albumEntries.isEmpty {
-            if let error = albumsErrorText {
+            if albumFilter != .all, !allAlbumEntries.isEmpty {
+                EmptyStateView(icon: "square.stack", title: "该平台暂无收藏专辑")
+                    .frame(minHeight: 300)
+            } else if let error = albumsErrorText {
                 ErrorStateView(message: error) {
                     Task { await load() }
                 }
@@ -1376,7 +1385,8 @@ struct LibraryView: View {
                     CoverCardBody(
                         coverURL: entry.coverURL?.resizedImageURL(384),
                         title: entry.name,
-                        subtitle: entry.subtitle
+                        subtitle: entry.subtitle,
+                        zoomSourceID: entry.zoomID
                     )
                     .overlay(alignment: .topTrailing) {
                         PlatformGlyph(platform: entry.platform, size: 16)
@@ -1385,7 +1395,6 @@ struct LibraryView: View {
                             .background(.ultraThinMaterial, in: Circle())
                             .padding(6)
                     }
-                    .libraryZoomSource(entry.zoomID)
                 }
                 .buttonStyle(.interactiveCard)
                 .contextMenu { albumContextMenu(entry) }
@@ -1421,10 +1430,12 @@ struct LibraryView: View {
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Text(entry.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if !entry.subtitle.isEmpty {
+                    Text(entry.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             Spacer(minLength: 0)
             PlatformGlyph(platform: entry.platform, size: 18)
@@ -1548,7 +1559,12 @@ struct LibraryView: View {
             }
     }
 
+    /// 平台筛选后的专辑条目（筛选球在专辑段头部）。
     private var albumEntries: [LibraryAlbumEntry] {
+        allAlbumEntries.filter { albumFilter.matches(platform: $0.platform) }
+    }
+
+    private var allAlbumEntries: [LibraryAlbumEntry] {
         var entries: [LibraryAlbumEntry] = []
         var seenKeys = Set<String>()
         var order = 0
@@ -1655,6 +1671,9 @@ struct LibraryView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 360)
             .padding(.horizontal, Theme.Layout.contentInset)
+        } else if filteredDownloadRecords.isEmpty, downloads.activeDownloads.isEmpty {
+            EmptyStateView(icon: "arrow.down.circle", title: "该平台暂无下载")
+                .frame(minHeight: 300)
         } else {
             if !downloads.activeDownloads.isEmpty {
                 activeDownloadsSection
@@ -1664,6 +1683,21 @@ struct LibraryView: View {
             } else {
                 downloadList(sortedDownloadRecords)
             }
+        }
+    }
+
+    /// 已下载按来源平台筛选：曲目 source 为 nil 的是网易云
+    /// 下载（与下载段 zoom 归属同口径）；来源映射不到平台
+    /// 的只在「全部」可见。
+    private var filteredDownloadRecords: [DownloadManager.Record] {
+        downloads.records.filter { record in
+            let platform: LXCatalogPlatform?
+            if let source = record.track.source {
+                platform = Self.platform(forSource: source)
+            } else {
+                platform = .wy
+            }
+            return downloadFilter.matches(platform: platform)
         }
     }
 
@@ -1707,18 +1741,18 @@ struct LibraryView: View {
     private var sortedDownloadRecords: [DownloadManager.Record] {
         switch downloadSort {
         case .name:
-            return downloads.records.sorted {
+            return filteredDownloadRecords.sorted {
                 $0.track.name.localizedStandardCompare($1.track.name) == .orderedAscending
             }
         case .artist:
-            return downloads.records.sorted {
+            return filteredDownloadRecords.sorted {
                 let order = $0.track.artistNames.localizedStandardCompare($1.track.artistNames)
                 return order == .orderedSame
                     ? $0.track.name.localizedStandardCompare($1.track.name) == .orderedAscending
                     : order == .orderedAscending
             }
         case .date:
-            return downloads.records.sorted { $0.createdAt > $1.createdAt }
+            return filteredDownloadRecords.sorted { $0.createdAt > $1.createdAt }
         }
     }
 
@@ -1891,6 +1925,51 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
     }
 }
 
+/// 歌手/专辑/已下载段的平台筛选（无「本地」档）：菜单顺序
+/// 网易云 / QQ / 酷狗 / 汽水 / 全部，与全站平台切换同口径。
+private enum LibraryPlatformFilter: String, CaseIterable, Identifiable {
+    case all
+    case wy
+    case tx
+    case kg
+    case sd
+
+    var id: String { rawValue }
+
+    static let menuOrder: [LibraryPlatformFilter] = [.wy, .tx, .kg, .sd, .all]
+
+    var platform: LXCatalogPlatform? {
+        switch self {
+        case .wy: return .wy
+        case .tx: return .tx
+        case .kg: return .kg
+        case .sd: return .sd
+        case .all: return nil
+        }
+    }
+
+    var displayName: String {
+        platform?.displayName ?? "全部"
+    }
+
+    @ViewBuilder
+    var glyph: some View {
+        if let platform {
+            PlatformGlyph(platform: platform, size: 20)
+        } else {
+            Image(systemName: "square.stack.3d.up")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 20, height: 20)
+        }
+    }
+
+    /// 平台归属匹配：取不到来源（nil）的条目只在「全部」可见。
+    func matches(platform entryPlatform: LXCatalogPlatform?) -> Bool {
+        guard let platform else { return true }
+        return entryPlatform == platform
+    }
+}
+
 // MARK: - Entries
 
 private struct LibraryPlaylistEntry: Identifiable {
@@ -1911,9 +1990,10 @@ private struct LibraryPlaylistEntry: Identifiable {
     let orderIndex: Int
     let kind: Kind
 
+    /// 副标题只报歌曲数：平台归属由行右侧/卡片角标的
+    /// 平台标识表达，标题下方不再注释平台名。
     var subtitle: String {
-        let source = platform?.displayName ?? "本地"
-        return trackCount > 0 ? "\(trackCount) 首 · \(source)" : source
+        trackCount > 0 ? "\(trackCount) 首" : ""
     }
 
     @ViewBuilder
@@ -1987,11 +2067,12 @@ private struct LibraryAlbumEntry: Identifiable {
     let orderIndex: Int
     let destination: Destination
 
+    /// 副标题只报歌手与年份：平台归属由行右侧/卡片角标
+    /// 的平台标识表达，标题下方不再注释平台名。
     var subtitle: String {
         var parts: [String] = []
         if !artistName.isEmpty { parts.append(artistName) }
         if let year { parts.append(String(year)) }
-        parts.append(platform.displayName)
         return parts.joined(separator: " · ")
     }
 }

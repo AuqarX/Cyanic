@@ -18,6 +18,8 @@ struct ArtistDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
+    /// 顶栏折叠进度（滚过封面区 0→1）：驱动渐隐顶栏背景与折叠标题。
+    @State private var topBarCollapse: CGFloat = 0
     @Environment(\.detailInk) private var ink
     @State private var showInfo = false
     @State private var subpage: ArtistSubpage?
@@ -106,11 +108,14 @@ struct ArtistDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
+                .detailTopBarCollapse(pageWidth: geometry.size.width, progress: $topBarCollapse)
 
                 ArtistTopBar(
                     searchQuery: $searchQuery,
                     searchExpanded: $searchExpanded,
                     pageWidth: geometry.size.width,
+                    title: artist?.name ?? "",
+                    collapseProgress: topBarCollapse,
                     showsActions: artist != nil,
                     shareText: artist.map { "\($0.name) - 网易云音乐" } ?? "网易云音乐",
                     menuItems: menuItems,
@@ -378,6 +383,7 @@ struct ArtistDetailView: View {
                                     .frame(width: 88, height: 88)
                                     .clipShape(Circle())
                                     .overlay(Circle().strokeBorder(ink.opacity(0.12), lineWidth: 0.8))
+                                    .libraryZoomSource(Destination.artist(sim.id).zoomSourceID)
                                 Text(sim.name)
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundColor(ink)
