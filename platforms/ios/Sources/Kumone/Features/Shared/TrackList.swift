@@ -16,6 +16,10 @@ enum TrackRowStyle: Equatable {
     /// Playlist/album detail rows: index or playing state, 50pt artwork,
     /// artist subtitle, visible … menu, current-track highlight.
     case playlist
+    /// Search result rows (Apple Music search shape): 50pt artwork,
+    /// title with VIP/SVIP badge, artist below, trailing … menu,
+    /// hairline divider between rows.
+    case search
 }
 
 // MARK: - Row
@@ -98,6 +102,7 @@ struct TrackRow: View, Equatable {
 
     private var hidesLeadingIndex: Bool {
         if style == .artist { return true }
+        if style == .search { return true }
         if style == .playlist { return false }
         #if os(iOS)
         return isCompact && showsArtwork
@@ -128,7 +133,9 @@ struct TrackRow: View, Equatable {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(track.name)
-                        .font(isCompact ? .callout.weight(.medium) : .system(size: 13, weight: .medium))
+                        .font(style == .search
+                              ? .system(size: 16, weight: .medium)
+                              : (isCompact ? .callout.weight(.medium) : .system(size: 13, weight: .medium)))
                         .foregroundStyle(isCurrent ? Theme.accent : .primary)
                         .lineLimit(1)
                     if let subtitle = track.subtitle, !isCompact {
@@ -171,7 +178,7 @@ struct TrackRow: View, Equatable {
                     .foregroundStyle(.tertiary)
             }
 
-            if style == .artist {
+            if style == .artist || style == .search {
                 artistMenuButton
             } else if style == .playlist {
                 // 详情页行保留红心/本地收藏指示与时长（与 .full 行一致），
@@ -239,7 +246,7 @@ struct TrackRow: View, Equatable {
 
     @ViewBuilder
     private var artwork: some View {
-        if style == .artist || style == .playlist {
+        if style == .artist || style == .playlist || style == .search {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
                 .frame(width: 50, height: 50)
                 .overlay(alignment: .bottomTrailing) {
@@ -279,7 +286,7 @@ struct TrackRow: View, Equatable {
     }
 
     private var rowHeight: CGFloat {
-        if style == .artist || style == .playlist {
+        if style == .artist || style == .playlist || style == .search {
             return 64
         }
         if style == .albumTrack {
@@ -801,9 +808,9 @@ struct TrackListView: View {
                     }
                     .equatable()
                 }
-                if style == .playlist, index < visibleTracks.count - 1 {
+                if style == .playlist || style == .search, index < visibleTracks.count - 1 {
                     Divider()
-                        .padding(.leading, 112)
+                        .padding(.leading, style == .search ? 72 : 112)
                         .padding(.trailing, 16)
                 }
             }

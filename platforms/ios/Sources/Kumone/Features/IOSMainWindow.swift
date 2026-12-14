@@ -18,9 +18,6 @@ public struct IOSMainWindow: View {
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
-    /// 搜索侧滑 chrome 形变副本状态：形变期间隐藏真实
-    /// 底栏（副本同帧接管），落定/取消后恢复。
-    @ObservedObject private var chromeMorph = SearchChromeMorphStore.shared
     /// 本机收藏的歌单：iPad 侧栏也要和手机歌单页一样能直接进入。
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var localPlaylists = LocalPlaylistStore.shared
@@ -65,11 +62,6 @@ public struct IOSMainWindow: View {
 
     public var body: some View {
         presentationRoot
-            // 搜索侧滑返回的 chrome 形变副本（#90 第 3 项）：
-            // 盖在系统底栏之上、sheet 之下，不拦截触摸。
-            .overlay {
-                SearchChromeMorphOverlay()
-            }
             .environmentObject(player)
             .environmentObject(account)
             .environmentObject(settings)
@@ -413,7 +405,8 @@ public struct IOSMainWindow: View {
 
     private func searchPresentation(inline: Bool) -> some View {
         tabStack(.search) {
-            SearchView(query: "", onClose: inline ? closeSearch : nil)
+            SearchView(query: "", onClose: inline ? closeSearch : nil,
+                       showsCloseButton: !inline)
         }
         .overlay(alignment: .top) {
             toastOverlay
@@ -1032,17 +1025,6 @@ public struct IOSMainWindow: View {
                     popToRoot(newValue)
                 } else {
                     if newValue != .search { lastPrimaryTab = newValue }
-                    if newValue == .search {
-                        // 切换前窗口仍显示当前 tab：先抓快照，
-                        // 搜索页侧滑返回时铺在下层露出真实页面。
-                        SearchReturnSnapshotStore.captureFromCurrentContext(
-                            colorScheme: resolvedColorScheme,
-                            returnTab: lastPrimaryTab)
-                        // 标记一次搜索 tab 进入：SearchView
-                        // 据此武装激活焦点一次性消费，系统
-                        // 切入时的自动聚焦不弹键盘。
-                        SearchDockStore.shared.noteSearchTabEntry()
-                    }
                     selectedTab = newValue
                 }
             }
@@ -1111,18 +1093,12 @@ public struct IOSMainWindow: View {
                 tabStack(.profile) { MyProfileView() }
             }
 
-            // 搜索球（系统搜索角色）：点开后底栏液态玻璃形变为
-            // 底部搜索条；键盘不自动弹（SearchView 一次性
-            // 消费激活焦点），用户点按搜索条才弹。搜索页
-            // 内容与原来一致，左上角返回走 closeSearch
-            // 回到打开搜索前的 tab。
+            // 搜索球（系统搜索角色）：点开后平级进入搜索根
+            // 页，底栏液态玻璃形变为底部搜索条并按系统行为
+            // 弹键盘；搜索页返回走系统搜索取消/切 tab。
             Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
                 tabStack(.search) {
-                    SearchView(
-                        query: "",
-                        onClose: closeSearch,
-                        onCloseChromeMorphed: closeSearchAfterChromeMorph
-                    )
+                    SearchView(query: "", onClose: closeSearch)
                 }
             }
         }
@@ -1155,18 +1131,12 @@ public struct IOSMainWindow: View {
     }
 
     private func openSearch() {
-        SearchDockStore.shared.query = ""
         if selectedTab != .search {
             lastPrimaryTab = selectedTab
-            // 同 tabSelection：切走前抓当前 tab 快照作侧滑下层；
-            // 已在搜索页时不抓，避免把搜索页自己拍进下层。
-            SearchReturnSnapshotStore.captureFromCurrentContext(
-                colorScheme: resolvedColorScheme,
-                returnTab: lastPrimaryTab)
-            SearchDockStore.shared.noteSearchTabEntry()
         }
         padShelfActive = false
         // 选中搜索 tab：系统搜索球随之形变为底部搜索条。
+        // 查询清空由 SearchView 监听同一通知完成。
         selectedTab = .search
     }
 
@@ -1178,17 +1148,6 @@ public struct IOSMainWindow: View {
             selectedTab = target
         }
         popToRoot(.search)
-    }
-
-    /// 侧滑返回已由形变副本把底部 chrome 同步形变到终态
-    /// （搜索条→搜索球、左圆钮→底栏胶囊）后的收尾：切
-    /// tab 不再带系统形变动画（真实 chrome 瞬时落到与
-    /// 副本终态重合的位置），副本随后淡出，无闪现、
-    /// 无二次形变（#90 第 3 项）。
-    private func closeSearchAfterChromeMorph() {
-        selectedTab = lastPrimaryTab
-        popToRoot(.search)
-        SearchChromeMorphStore.shared.fadeOut()
     }
 
     @ViewBuilder
@@ -1320,7 +1279,6 @@ public struct IOSMainWindow: View {
         // isActive 门控兜底）；push 的下级页由 appDestinations
         // 里的同名修饰符接力，保证整条链都不露底栏。
         .toolbar(dockVisibility.dockHidden(for: tab)
-                 || (tab == .search && chromeMorph.isActive)
                  || (tab == .search && !searchPath.isEmpty)
                  ? .hidden : .automatic,
                  for: .tabBar)

@@ -1,7 +1,15 @@
-﻿import SwiftUI
+import SwiftUI
 #if os(iOS)
 import UIKit
 #endif
+
+// 搜索页（2026-12-15 整页重写）：底层按系统代码走——
+// Tab(role:.search) + 系统 .searchable 挂搜索栈根、无
+// isPresented 绑定、呈现全程不切换；查询只有 SearchView
+// 的 searchText 一份状态，模型只做数据层（405 治理、
+// 缓存、在途合并、热搜链保留）。旧补丁层（呈现切换、
+// 焦点一次性消费、背景锚点挂载、双源查询同步、侧滑
+// 返回快照+形变副本）已全部删除。
 
 @MainActor
 final class SearchHistoryStore: ObservableObject {
@@ -58,6 +66,13 @@ final class SearchViewModel: ObservableObject {
         /// 从搜索歌曲的歌手引用带出，点进歌手页时直接传入，
         /// 关注/简介不用再靠名字解析。
         var providerID: String? = nil
+
+        /// 关注/收藏用的平台歌手 ID：网易云用数字 ID 的
+        /// 字符串形态，其余平台用原生 ID。
+        var followID: String? {
+            if let neteaseID { return String(neteaseID) }
+            return providerID
+        }
     }
 
     struct AlbumResult: Hashable, Identifiable {
@@ -68,6 +83,15 @@ final class SearchViewModel: ObservableObject {
         let neteaseID: Int?
         let source: LXCatalogPlatform
         let sourceID: String?
+        /// 网易云专辑的歌手数字 ID（长按菜单「去歌手」用），
+        /// 从搜索歌曲的歌手引用带出。
+        var artistNeteaseID: Int? = nil
+
+        /// 收藏用的平台专辑 ID。
+        var collectID: String? {
+            if let neteaseID { return String(neteaseID) }
+            return sourceID
+        }
     }
 
     var query: String
@@ -83,8 +107,16 @@ final class SearchViewModel: ObservableObject {
     @Published var isLoading = false
     @Published private(set) var hasAttemptedSearch = false
     @Published private(set) var errorMessage: String?
+    /// 综合页歌单分区的独立失败信息：歌单拉取失败只在该
+    /// 分区显示小重试条，不拖垮整页。
+    @Published private(set) var playlistsError: String?
     @Published var loadedTabs: Set<Tab> = []
-    @Published var platform: LXCatalogPlatform = .aggregate
+    /// 搜索平台：结果页顶部平台行切换（网易云/QQ/酷狗/
+    /// 汽水），默认网易云——综合页单曲按该平台官方顺序取
+    /// 前 8，聚合口径无法满足，故不再默认聚合。
+    @Published var platform: LXCatalogPlatform = .wy
+    /// 热搜词当前平台（根页「热搜词」前平台标识切换）。
+    @Published var hotPlatform: LXCatalogPlatform = .wy
     @Published private(set) var hotKeywords: [String] = []
     private var requestGeneration = 0
     /// Song-result depth already fetched for the current query+platform,
@@ -93,11 +125,11 @@ final class SearchViewModel: ObservableObject {
     /// Loads currently in flight, keyed by platform|query|tab, so the
     /// debounced task and an explicit submit cannot double-send.
     private var inFlightKeys: Set<String> = []
-    private var hotKeywordsLoaded = false
-    private var hotKeywordsLoading = false
-    /// When the hot-keyword chain last produced nothing; the chain is
-    /// not re-issued for 60 seconds after a failure.
-    private var hotKeywordsFailedAt: Date?
+    private var hotKeywordsCache: [LXCatalogPlatform: [String]] = [:]
+    private var hotKeywordsLoadingPlatforms: Set<LXCatalogPlatform> = []
+    /// When a platform's hot-keyword chain last produced nothing;
+    /// the chain is not re-issued for 60 seconds after a failure.
+    private var hotKeywordsFailedAt: [LXCatalogPlatform: Date] = [:]
     /// 405 auto-retries already spent in the current context (max 2,
     /// after 6s then 14s). Reset on context switch, on success, and
     /// on a manual forced reload.
@@ -151,36 +183,47 @@ final class SearchViewModel: ObservableObject {
         switchContext()
     }
 
-    /// Hot searches always come from NetEase, whichever platform the search itself targets
-    /// (the default search platform is the aggregate one).
-    func loadHotKeywords() async {
-        // Fetched once per search session; clearing the text back to
-        // empty must not re-issue the hot-keyword requests. A chain
-        // that produced nothing (both sources failed) is not retried
-        // for 60 seconds, so toggling the text cannot re-fire it.
-        guard !hotKeywordsLoaded, !hotKeywordsLoading else { return }
-        if let failedAt = hotKeywordsFailedAt,
+    /// 切换热搜平台并加载该平台热搜词（按平台缓存，
+    /// 拉不到时整区隐藏、60 秒内不重发）。
+    func setHotPlatform(_ newPlatform: LXCatalogPlatform) {
+        hotPlatform = newPlatform
+        if let cached = hotKeywordsCache[newPlatform] {
+            hotKeywords = cached
+            return
+        }
+        hotKeywords = []
+        Task { await loadHotKeywords(platform: newPlatform) }
+    }
+
+    func loadHotKeywords(platform target: LXCatalogPlatform) async {
+        if let cached = hotKeywordsCache[target] {
+            if hotPlatform == target { hotKeywords = cached }
+            return
+        }
+        guard !hotKeywordsLoadingPlatforms.contains(target) else { return }
+        if let failedAt = hotKeywordsFailedAt[target],
            Date().timeIntervalSince(failedAt) < 60 {
             return
         }
-        hotKeywordsLoading = true
-        defer { hotKeywordsLoading = false }
-        var keywords = (try? await LXCatalogService.hotKeywords(platform: .wy)) ?? []
-        if keywords.count < 6 {
+        hotKeywordsLoadingPlatforms.insert(target)
+        defer { hotKeywordsLoadingPlatforms.remove(target) }
+        var keywords = (try? await LXCatalogService.hotKeywords(platform: target)) ?? []
+        if target == .wy, keywords.count < 6 {
             keywords.append(contentsOf: (try? await NeteaseAPI.hotSongs(limit: 12))?.map(\.name) ?? [])
         }
 
         var seen = Set<String>()
-        hotKeywords = keywords
+        let cleaned = keywords
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && seen.insert($0.localizedLowercase).inserted }
-            .prefix(12)
+            .prefix(10)
             .map { $0 }
-        if hotKeywords.isEmpty {
-            hotKeywordsFailedAt = Date()
+        if cleaned.isEmpty {
+            hotKeywordsFailedAt[target] = Date()
         } else {
-            hotKeywordsLoaded = true
-            hotKeywordsFailedAt = nil
+            hotKeywordsCache[target] = cleaned
+            hotKeywordsFailedAt[target] = nil
+            if hotPlatform == target { hotKeywords = cleaned }
         }
     }
 
@@ -238,6 +281,7 @@ final class SearchViewModel: ObservableObject {
         rateLimitBackoffPending = false
         isLoading = false
         errorMessage = nil
+        playlistsError = nil
         if let snapshot = freshSnapshot(platform: platform, query: query) {
             applySnapshot(snapshot)
         } else {
@@ -301,11 +345,11 @@ final class SearchViewModel: ObservableObject {
         do {
             switch tab {
             case .all:
-                // MeloX shape: the combined tab searches songs only.
-                // Artists/albums derive locally from song metadata and
-                // playlists load lazily on their own tab, instead of
-                // firing every type concurrently for one keyword.
+                // 综合页四分区：单曲（歌手/专辑由单曲元数据
+                // 派生）+ 歌单。歌单独立容错：失败只记分区
+                // 错误，不拖垮整页（见 playlistsError）。
                 try await loadSongs(trimmed: trimmed, limit: 12, force: force)
+                await loadPlaylistsForAll(trimmed: trimmed, force: force)
                 didLoad = true
             case .songs:
                 try await loadSongs(trimmed: trimmed, limit: 100, force: force)
@@ -329,6 +373,7 @@ final class SearchViewModel: ObservableObject {
                 let result = try await LXCatalogService.searchSonglists(trimmed, platform: platform, limit: 100)
                 guard isCurrentRequest() else { return }
                 playlists = result
+                playlistsError = nil
                 didLoad = true
             }
         } catch is CancellationError {
@@ -357,6 +402,25 @@ final class SearchViewModel: ObservableObject {
             ToastCenter.shared.show("搜索失败：" + lastError.localizedDescription)
         } else {
             errorMessage = "搜索失败：" + lastError.localizedDescription
+        }
+    }
+
+    /// 综合页歌单分区加载：与歌单分类共用同一份结果但不
+    /// 标记分类已加载（分类页要 100 条深度）；失败只记
+    /// 分区错误，单曲等其余分区照常显示。
+    private func loadPlaylistsForAll(trimmed: String, force: Bool) async {
+        if !force, !playlists.isEmpty, playlistsError == nil { return }
+        let generation = requestGeneration
+        do {
+            let result = try await LXCatalogService.searchSonglists(trimmed, platform: platform, limit: 30)
+            guard generation == requestGeneration else { return }
+            playlists = result
+            playlistsError = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation == requestGeneration else { return }
+            playlistsError = "歌单加载失败：" + error.localizedDescription
         }
     }
 
@@ -493,7 +557,9 @@ final class SearchViewModel: ObservableObject {
                 coverURL: track.album.picUrl,
                 neteaseID: track.album.id > 0 && trackSource == .wy ? track.album.id : nil,
                 source: trackSource,
-                sourceID: sourceID
+                sourceID: sourceID,
+                artistNeteaseID: trackSource == .wy
+                    ? track.artists.first(where: { $0.id > 0 })?.id : nil
             ))
         }
 
@@ -524,991 +590,175 @@ extension EnvironmentValues {
     }
 }
 
-/// 搜索查询的共享状态：主窗口程序化打开搜索时清空它，
-/// SearchView 与它双向同步（系统搜索条的输入最终落到
-/// SearchView.searchText，这里是跨视图的同一份查询）。
-final class SearchDockStore: ObservableObject {
-    static let shared = SearchDockStore()
-
-    @Published var query: String = ""
-    /// 进入搜索 tab 的代次：主窗口每次切入搜索 tab 时
-    /// 递增。SearchView 据此武装激活焦点一次性消费——
-    /// 只认「切 tab 进入」这一次激活，详情 pop 回结果页
-    /// 不递增、不武装，用户点按搜索条的聚焦不被误伤。
-    @Published private(set) var activationToken = 0
-
-    func noteSearchTabEntry() {
-        activationToken += 1
-    }
-
-    private init() {}
-}
-
-#if os(iOS)
-/// 搜索页侧滑返回的下层快照：主窗口切到搜索 tab 之前抓取
-/// 当前窗口的真实画面（打开搜索前那个 tab 的页面），侧滑时
-/// 铺在搜索页下层并带视差滑入，效果与系统 interactive pop
-/// 露出上一页一致。系统 TabView 只渲染选中 tab，无法把上
-/// 一个 tab 的活视图层叠到搜索页下面（再实例化一份根页会
-/// 与 TabView 里那份共享导航栈、重复触发页面任务），故用
-/// 进入搜索前一刻的窗口快照——像素与用户离开时完全一致，
-/// 完成切换时下层快照与切回的真实 tab 页面重合，无跳变。
-/// 快照裁掉底部系统底栏条：侧滑期间底栏位置由系统搜索条
-/// 占据，留着快照里的底栏会与搜索条玻璃叠玻璃；裁掉后
-/// 该条带露出壁纸层，与搜索静止时一致。
-@MainActor
-final class SearchReturnSnapshotStore: ObservableObject {
-    static let shared = SearchReturnSnapshotStore()
-
-    @Published private(set) var image: UIImage?
-    /// 快照内容高度（pt，已裁掉底栏条）；与 windowSize 同比
-    /// 还原到任意容器尺寸时保持纵横比。
-    @Published private(set) var contentHeight: CGFloat = 0
-    @Published private(set) var windowSize: CGSize = .zero
-    /// 抓取时主窗口解析出的外观：搜索 tab 内的环境 colorScheme
-    /// 可能被系统搜索态改写（见 IOSMainWindow #31 注释），
-    /// 壁纸深浅图按抓取时这份选，与下层快照像素一致。
-    @Published private(set) var colorScheme: ColorScheme = .light
-
-    private init() {}
-
-    /// 非隔离入口：TabView selection 绑定等回调恒在主线程，
-    /// 但不依赖这一假设——主线程直接抓取，非主线程同步跳回
-    /// 主线程抓取，避免 assumeIsolated 在意外线程上断言崩溃。
-    nonisolated static func captureFromCurrentContext(colorScheme: ColorScheme,
-                                                      returnTab: IOSTab) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                shared.captureCurrentWindow(colorScheme: colorScheme,
-                                            returnTab: returnTab)
-            }
-        } else {
-            DispatchQueue.main.sync {
-                MainActor.assumeIsolated {
-                    shared.captureCurrentWindow(colorScheme: colorScheme,
-                                                returnTab: returnTab)
-                }
-            }
-        }
-    }
-
-    /// 切到搜索 tab 前调用：此时窗口仍显示上一个 tab，
-    /// afterScreenUpdates: false 抓到的正是切换前的画面。
-    /// 抓取失败时清空快照，衬底回退壁纸层（不回退黑底）。
-    /// 同刻测量真实底栏几何（胶囊/搜索球窗口框），作侧滑
-    /// 返回 chrome 形变的终态（见 SearchChromeMorphStore）。
-    func captureCurrentWindow(colorScheme: ColorScheme, returnTab: IOSTab) {
-        self.colorScheme = colorScheme
-        guard let window = Self.keyWindow() else {
-            image = nil
-            return
-        }
-        SearchChromeMorphStore.shared.recordTabGeometry(in: window,
-                                                        returnTab: returnTab)
-        let bounds = window.bounds
-        guard bounds.width > 0, bounds.height > 0 else {
-            image = nil
-            return
-        }
-        let renderer = UIGraphicsImageRenderer(size: bounds.size)
-        let fullImage = renderer.image { _ in
-            window.drawHierarchy(in: bounds, afterScreenUpdates: false)
-        }
-        let cropHeight = Self.tabBarTop(in: window) ?? bounds.height
-        windowSize = bounds.size
-        contentHeight = cropHeight
-        if cropHeight < bounds.height,
-           let cgImage = fullImage.cgImage?.cropping(
-               to: CGRect(x: 0, y: 0,
-                          width: bounds.width * fullImage.scale,
-                          height: cropHeight * fullImage.scale)) {
-            image = UIImage(cgImage: cgImage, scale: fullImage.scale,
-                            orientation: fullImage.imageOrientation)
-        } else {
-            image = fullImage
-        }
-    }
-
-    static func keyWindow() -> UIWindow? {
-        let scenes = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-        let scene = scenes.first { $0.activationState == .foregroundActive }
-            ?? scenes.first
-        return scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first
-    }
-
-    static func findTabBar(in window: UIWindow) -> UITabBar? {
-        func search(_ view: UIView) -> UITabBar? {
-            if let tabBar = view as? UITabBar { return tabBar }
-            for subview in view.subviews {
-                if let found = search(subview) { return found }
-            }
-            return nil
-        }
-        return search(window)
-    }
-
-    /// 系统底栏在窗口坐标中的上沿：快照裁到此处为止，
-    /// 迷你播放器 accessory 在底栏上方、保留在快照内。
-    private static func tabBarTop(in window: UIWindow) -> CGFloat? {
-        guard let tabBar = findTabBar(in: window), !tabBar.isHidden, tabBar.alpha > 0.01 else {
-            return nil
-        }
-        let frame = tabBar.convert(tabBar.bounds, to: window)
-        guard frame.minY > 0, frame.minY < window.bounds.height else { return nil }
-        return frame.minY
-    }
-}
-
-/// 搜索侧滑返回的 chrome 形变副本（#90 第 3 项）。
-///
-/// 根因：侧滑是自绘位移 + 快照下层，系统底栏 chrome 不随
-/// 手势进度形变；松手完成切 tab 时系统才一次性把搜索条
-/// 形变为底栏+搜索球，表现为底栏闪现。修法：侧滑期间
-/// 隐藏真实 chrome，叠一层与手势进度同步的形变副本——
-/// 右侧搜索条胶囊 frame 插值收缩为搜索球、左侧圆钮插值
-/// 展开为底栏胶囊且 tab 图标淡入；进度 1 时副本终态与
-/// 真实底栏重合，无动画切 tab 后副本淡出，无闪现无二次
-/// 形变；取消时副本随回弹逆形变回搜索形态。
-/// 几何全部实测：tab 形态在切入搜索前抓快照时测（胶囊/
-/// 搜索球窗口框），搜索形态在侧滑接管后测（左圆钮框，
-/// 搜索条框由圆钮右缘与搜索球右缘推导）。
-@MainActor
-final class SearchChromeMorphStore: ObservableObject {
-    static let shared = SearchChromeMorphStore()
-
-    @Published private(set) var isActive = false
-    @Published var progress: Double = 0
-    @Published private(set) var opacity: Double = 1
-
-    private(set) var searchFieldFrame: CGRect = .zero
-    private(set) var circleFrame: CGRect = .zero
-    private(set) var tabPillFrame: CGRect = .zero
-    private(set) var ballFrame: CGRect = .zero
-    private(set) var query: String = ""
-    private(set) var returnTab: IOSTab = .home
-
-    private var measuredTabPillFrame: CGRect?
-    private var measuredBallFrame: CGRect?
-    private var fadeTask: Task<Void, Never>?
-
-    private init() {}
-
-    /// 切入搜索前（窗口仍是 tab 形态）测量真实底栏几何，
-    /// 作形变终态；控件遍历不到时按条带标准度量兜底。
-    func recordTabGeometry(in window: UIWindow, returnTab: IOSTab) {
-        self.returnTab = returnTab
-        guard let tabBar = SearchReturnSnapshotStore.findTabBar(in: window) else { return }
-        let strip = tabBar.convert(tabBar.bounds, to: window)
-        // 详情页等底栏隐藏的页面进搜索时条带几何不可信：
-        // 保留上一次在 tab 根页测得的终态，不覆盖。
-        guard !tabBar.isHidden, tabBar.alpha > 0.01, strip.height >= 20 else { return }
-        let controls = Self.chromeControls(in: tabBar, window: window)
-        let ball = controls
-            .filter { $0.width <= $0.height * 1.4 && $0.midX > strip.midX }
-            .max(by: { $0.midX < $1.midX })
-        if let ball,
-           let pillUnion = controls.filter { $0 != ball }.reduce(nil as CGRect?, {
-               acc, frame in acc.map { $0.union(frame) } ?? frame
-           }) {
-            measuredBallFrame = ball
-            measuredTabPillFrame = CGRect(
-                x: pillUnion.minX - 6,
-                y: pillUnion.midY - ball.height / 2,
-                width: pillUnion.width + 12,
-                height: ball.height
-            )
-        } else {
-            let height = min(56, strip.height)
-            let y = strip.midY - height / 2
-            let fallbackBall = CGRect(x: strip.maxX - height - 16, y: y,
-                                      width: height, height: height)
-            measuredBallFrame = fallbackBall
-            measuredTabPillFrame = CGRect(
-                x: strip.minX + 16, y: y,
-                width: fallbackBall.minX - 8 - (strip.minX + 16),
-                height: height
-            )
-        }
-    }
-
-    /// 侧滑接管后启动形变：测搜索形态左圆钮框，搜索条框
-    /// 由圆钮右缘到搜索球右缘推导（同条带、同高度）。
-    /// 任一几何缺失则不启动（回退旧行为，不闪退不卡死）。
-    @discardableResult
-    func begin(query: String) -> Bool {
-        guard let pill = measuredTabPillFrame, let ball = measuredBallFrame,
-              let window = SearchReturnSnapshotStore.keyWindow(),
-              let tabBar = SearchReturnSnapshotStore.findTabBar(in: window)
-        else { return false }
-        let controls = Self.chromeControls(in: tabBar, window: window)
-        let circle = controls
-            .filter { $0.width <= $0.height * 1.4 }
-            .min(by: { $0.midX < $1.midX })
-        let circleFrame = circle ?? CGRect(
-            x: pill.minX, y: pill.minY, width: pill.height, height: pill.height)
-        let searchFrame = CGRect(
-            x: circleFrame.maxX + 8, y: pill.minY,
-            width: ball.maxX - circleFrame.maxX - 8, height: pill.height)
-        guard searchFrame.width > pill.height,
-              Self.findSearchField(in: window) != nil || !controls.isEmpty
-        else { return false }
-        fadeTask?.cancel()
-        self.query = query
-        searchFieldFrame = searchFrame
-        self.circleFrame = circleFrame
-        tabPillFrame = pill
-        ballFrame = ball
-        progress = 0
-        opacity = 1
-        isActive = true
-        return true
-    }
-
-    /// 切 tab 落定后淡出副本：终态与真实底栏重合，淡出
-    /// 不可见；淡出毕复位，供下一次侧滑复用。
-    func fadeOut() {
-        fadeTask?.cancel()
-        fadeTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            withAnimation(.easeOut(duration: 0.18)) { opacity = 0 }
-            try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled else { return }
-            isActive = false
-            opacity = 1
-            progress = 0
-        }
-    }
-
-    /// 取消侧滑/页面消失时立即收尾：副本已逆形变回搜索
-    /// 形态，与真实 chrome 重合，撤下无跳变。
-    func end() {
-        fadeTask?.cancel()
-        isActive = false
-        opacity = 1
-        progress = 0
-    }
-
-    /// 条带内控件的窗口框（去重：被其他控件框完全包含
-    /// 的内层框丢弃，只留最外层控件框）。
-    private static func chromeControls(in tabBar: UITabBar, window: UIWindow) -> [CGRect] {
-        var frames: [CGRect] = []
-        func walk(_ view: UIView) {
-            for subview in view.subviews {
-                let isControl = subview is UIControl
-                    || String(describing: type(of: subview)).contains("Button")
-                if isControl, !subview.isHidden, subview.alpha > 0.01 {
-                    let frame = subview.convert(subview.bounds, to: window)
-                    if frame.width >= 24, frame.height >= 24 {
-                        frames.append(frame)
-                    }
-                }
-                walk(subview)
-            }
-        }
-        walk(tabBar)
-        let sorted = frames.sorted { $0.width * $0.height > $1.width * $1.height }
-        var kept: [CGRect] = []
-        for frame in sorted where !kept.contains(where: { $0.contains(frame) }) {
-            kept.append(frame)
-        }
-        return kept
-    }
-
-    private static func findSearchField(in window: UIWindow) -> UISearchTextField? {
-        func search(_ view: UIView) -> UISearchTextField? {
-            if let field = view as? UISearchTextField { return field }
-            for subview in view.subviews {
-                if let found = search(subview) { return found }
-            }
-            return nil
-        }
-        return search(window)
-    }
-}
-
-/// chrome 形变副本视图：两颗液态玻璃胶囊按进度插值
-/// frame 与内容透明度。坐标为窗口坐标（根覆盖层全屏
-/// 忽略安全区，position 直接落窗口框）。
-struct SearchChromeMorphOverlay: View {
-    @ObservedObject private var store = SearchChromeMorphStore.shared
-
-    var body: some View {
-        if store.isActive {
-            ZStack(alignment: .topLeading) {
-                leftPill
-                rightPill
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
-            .opacity(store.opacity)
-            .accessibilityHidden(true)
-        }
-    }
-
-    private var progress: Double { store.progress }
-
-    /// 左胶囊：圆钮（返回 tab 图标）→ 底栏胶囊（四 tab
-    /// 图标+标签，选中蓝）。
-    private var leftPill: some View {
-        let frame = Self.lerp(store.circleFrame, store.tabPillFrame, progress)
-        return ZStack {
-            Image(systemName: Self.icon(for: store.returnTab))
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(.primary)
-                .opacity(1 - Self.smoothstep(progress, 0.15, 0.45))
-            HStack(spacing: 0) {
-                ForEach(IOSMainWindow.tabItems, id: \.tab) { item in
-                    VStack(spacing: 2) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: 19, weight: .medium))
-                        Text(item.title)
-                            .font(.system(size: 10, weight: .medium))
-                            .opacity(Self.smoothstep(progress, 0.6, 0.9))
-                    }
-                    .foregroundStyle(item.tab == store.returnTab ? Color.blue : Color.secondary)
-                    .frame(maxWidth: .infinity)
-                }
-            }
-            .padding(.horizontal, 10)
-            .opacity(Self.smoothstep(progress, 0.35, 0.7))
-        }
-        .frame(width: frame.width, height: frame.height)
-        .glassEffect(.regular.tint(Color(uiColor: .systemBackground).opacity(0.35)),
-                     in: Capsule())
-        .position(x: frame.midX, y: frame.midY)
-    }
-
-    /// 右胶囊：搜索条（放大镜+查询词+清除钮）→ 搜索球
-    /// （放大镜居中）。
-    private var rightPill: some View {
-        let frame = Self.lerp(store.searchFieldFrame, store.ballFrame, progress)
-        let textOpacity = 1 - Self.smoothstep(progress, 0.1, 0.4)
-        let iconCenterX = 20 + (frame.width / 2 - 20) * Self.smoothstep(progress, 0.25, 0.85)
-        return ZStack(alignment: .leading) {
-            HStack(spacing: 6) {
-                Text(store.query.isEmpty ? "搜索歌曲、歌手、专辑或歌单" : store.query)
-                    .font(.system(size: 16))
-                    .foregroundStyle(store.query.isEmpty ? Color.secondary : Color.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.leading, 38)
-            .padding(.trailing, 12)
-            .opacity(textOpacity)
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.primary)
-                .position(x: iconCenterX, y: frame.height / 2)
-        }
-        .frame(width: frame.width, height: frame.height)
-        .glassEffect(.regular.tint(Color(uiColor: .systemBackground).opacity(0.35)),
-                     in: Capsule())
-        .position(x: frame.midX, y: frame.midY)
-    }
-
-    private static func icon(for tab: IOSTab) -> String {
-        IOSMainWindow.tabItems.first { $0.tab == tab }?.icon ?? "house"
-    }
-
-    private static func lerp(_ a: CGRect, _ b: CGRect, _ t: Double) -> CGRect {
-        let t = CGFloat(min(1, max(0, t)))
-        return CGRect(
-            x: a.minX + (b.minX - a.minX) * t,
-            y: a.minY + (b.minY - a.minY) * t,
-            width: a.width + (b.width - a.width) * t,
-            height: a.height + (b.height - a.height) * t
-        )
-    }
-
-    private static func smoothstep(_ x: Double, _ edge0: Double, _ edge1: Double) -> Double {
-        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
-        return t * t * (3 - 2 * t)
-    }
-}
-#endif
-
 struct SearchView: View {
     @StateObject private var model: SearchViewModel
     @StateObject private var history = SearchHistoryStore.shared
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @EnvironmentObject private var player: PlayerService
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dismissSearchAction) private var dismissSearchAction
+    /// 查询的唯一事实源：系统搜索条直接绑它，模型只接收
+    /// 同步后的值做数据层工作，不再有第二份查询状态。
     @State private var searchText: String = ""
-    /// 内嵌在底栏里时（不是全屏盖层），左上角返回改走这条回调。
-    private let onClose: (() -> Void)?
-    /// 侧滑返回已由 chrome 形变副本完成形变时的收尾回调
-    /// （无动画切 tab + 副本淡出）；nil 时侧滑完成走 onClose。
-    private let onCloseChromeMorphed: (() -> Void)?
-    /// 被 push 进已有导航栈时为 false：同一栈内只能有一个系统
-    /// searchable，两个 UISearchController 争抢导航栏内联搜索框会
-    /// 触发 “already borrowed” 崩溃；false 时改用顶部自绘搜索条。
-    private let usesSystemSearchField: Bool
-#if os(iOS)
-    /// 底栏搜索框里的输入；底栏和搜索页共用这一份，谁改都能同步。
-    @ObservedObject private var searchDock = SearchDockStore.shared
     @FocusState private var searchFieldFocused: Bool
-    /// 搜索根页跟手侧滑返回：页面跟随手指的水平位移（pt）。
-    @State private var swipeBackOffset: CGFloat = 0
-    /// 本次手势已锁定为侧滑返回（横向主导），页面开始跟手。
-    @State private var swipeBackEngaged = false
-    /// 本次手势已判定为纵向滚动/横向货架，侧滑返回不再接管。
-    @State private var swipeBackRejected = false
-    /// 松手过阈值后的滑出动画进行中，防止重复触发。
-    @State private var swipeBackCompleting = false
-    /// 侧滑已接管：结果行点按抑制开关。自接管起覆盖跟
-    /// 手、滑出、回弹全程，动画落定后才恢复——手指划过
-    /// 结果行时行不得被误触发点按，手势结束也不补发
-    /// （#85 第 3 项：误触结果行后回搜索页自动搜索）。
-    @State private var swipeBackSuppressesTaps = false
-    /// 容器宽度（背景测量），用于阈值、进度与滑出目标。
-    @State private var swipeContainerWidth: CGFloat = 0
-    /// 侧滑下层快照（打开搜索前 tab 的真实画面）。
-    @ObservedObject private var returnSnapshot = SearchReturnSnapshotStore.shared
-    /// 滑动页背景与衬底底带共用的壁纸层数据源，与主窗口
-    /// containerBackground 的壁纸同一套，保证滑动前后连续。
-    @ObservedObject private var backgroundStore = BackgroundImageStore.shared
-    @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
-    /// 系统搜索呈现开关（searchable isPresented）：单一
-    /// 事实源，整个搜索根页生命周期只在首次出现（或被
-    /// 系统取消后重进）时由 false 置 true 一次，详情
-    /// push/pop 全程不切换——切换呈现会重构 searchable
-    /// 内容子树、吞点按并在返回时重新激活自动聚焦
-    /// （#91 三问题根源），故导航不许碰它。
-    @State private var searchPresented = false
-    /// 激活焦点一次性消费标记：搜索呈现 false→true 时
-    /// 系统会把搜索框置为第一响应者（自动弹键盘），该
-    /// 次系统写入的焦点被 onChange 同步消费一次后标记
-    /// 解除；之后焦点变化只来自用户点按搜索条，全部
-    /// 放行。无定时窗口、无反复 resign，系统只写一次、
-    /// 我们只纠正一次，不存在互相打架的闪烁。
-    @State private var suppressActivationFocus = false
-    /// 已消费的搜索 tab 进入代次（见 SearchDockStore.
-    /// activationToken）：onAppear 时与当前代次比对，
-    /// 只在切 tab 进入后首次出现时武装激活消费。
-    @State private var lastSeenActivationToken = 0
-    /// chrome 形变副本的启动代次与启动时侧滑进度：
-    /// 键盘收起延迟启动期间手势已结束则作废启动。
-    @State private var chromeMorphGeneration = 0
-    @State private var chromeMorphStartProgress: Double = 0
-    @ObservedObject private var chromeMorph = SearchChromeMorphStore.shared
-#endif
+    /// 长按菜单触发的批量下载（取到曲目后呈现下载页）。
+    @State private var downloadSheetTracks: [Track] = []
+    @State private var showDownloadSheet = false
+    /// 长按菜单触发的歌手简介页。
+    @State private var infoArtist: SearchViewModel.ArtistResult?
+    /// 收藏/关注切换进行中标记（防连点重复写官方）。
+    @State private var collectBusyKeys: Set<String> = []
+
+    /// tab 根页/全屏盖层关闭回调（保留给盖层形态的关闭
+    /// 按钮兜底；tab 根页返回走系统搜索取消与切 tab）。
+    private let onClose: (() -> Void)?
+    /// 被 push 进已有导航栈时为 false：同一栈内只能有一个
+    /// 系统 searchable，两个 UISearchController 争抢导航栏
+    /// 内联搜索框会触发 “already borrowed” 崩溃；false 时
+    /// 改用顶部自绘搜索条。
+    private let usesSystemSearchField: Bool
+    /// 全屏盖层形态显示右上关闭按钮。
+    private let showsCloseButton: Bool
+
     init(query: String, onClose: (() -> Void)? = nil,
-         onCloseChromeMorphed: (() -> Void)? = nil,
-         usesSystemSearchField: Bool = true) {
+         usesSystemSearchField: Bool = true,
+         showsCloseButton: Bool = false) {
         _model = StateObject(wrappedValue: SearchViewModel(query: query))
         _searchText = State(initialValue: query)
         self.onClose = onClose
-        self.onCloseChromeMorphed = onCloseChromeMorphed
         self.usesSystemSearchField = usesSystemSearchField
+        self.showsCloseButton = showsCloseButton
     }
 
-    /// 侧滑返回进行中（页面已离开原位）：工具栏返回按钮
-    /// 随页面一起「滑走」——系统导航栏不跟随内容位移，
-    /// 不隐藏的话按钮会悬在露出的下层页面上。
-    private var swipeBackInFlight: Bool {
-        #if os(iOS)
-        swipeBackOffset > 0
-        #else
-        false
-        #endif
+    /// 是否搜索 tab 根页形态（系统搜索条 + 大标题头）。
+    private var isTabRoot: Bool { usesSystemSearchField && !showsCloseButton }
+
+    private var trimmedQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
-        ZStack {
-            #if os(iOS)
-            if swipeBackOffset > 0 {
-                swipeBackBackdrop
-            }
-            #endif
-            searchScrollView
-        }
-        #if os(iOS)
-        .background { swipeWidthMeasurer }
-        // 系统搜索框挂在独立锚点上，不挂 ScrollView 内容
-        // 子树：searchable 呈现激活/停用会重构其内容子树
-        // 的结构身份，卡片封面的 matchedTransitionSource
-        // 登记随之失效、push 时 zoom 源查找落空（#89
-        // 详情闪现机制）。锚点子树只有 Color.clear，结果
-        // 列表与 zoom 源在锚点之外的稳定层级登记，push
-        // 时源可被找到；搜索框注册是导航容器级行为，
-        // 锚点同在搜索 tab 导航栈内，底栏搜索条形变
-        // 不受影响。
-        .background(alignment: .topLeading) { searchFieldAnchor }
-        // 搜索根页左边缘跟手侧滑：回到打开搜索前的 tab（与左上角
-        // 返回、系统取消搜索同一条 closeSearch 路径）。只在搜索
-        // tab 根页启用（onClose 非空）；被 push 的搜索页与 push
-        // 进详情后都走系统侧滑返回，不与之冲突。
-        .simultaneousGesture(searchRootSwipeBackGesture)
-        #endif
-    }
-
-    /// 系统搜索框锚点：searchable + searchFocused +
-    /// 搜索提交都挂在这颗独立小视图上（见 body 处
-    /// 注释）。被 push 进已有栈时（usesSystemSearchField
-    /// == false）锚点不挂系统搜索框，改用顶部自绘
-    /// 搜索条，避免与栈内其他 searchable 冲突崩溃。
-    @ViewBuilder
-    private var searchFieldAnchor: some View {
-        #if os(iOS)
-        Color.clear
-            .frame(width: 1, height: 1)
-            .modifier(SearchDockFieldModifier(
+        searchScrollView
+            .modifier(SearchSystemFieldModifier(
                 isEnabled: usesSystemSearchField,
                 text: $searchText,
-                presented: $searchPresented,
                 focused: $searchFieldFocused
             ))
             .onSubmit(of: .search) {
                 submitSearchAfterInputMethodCommits()
             }
-        #else
-        Color.clear.frame(width: 1, height: 1)
-        #endif
+            .onChange(of: searchText) { _, newValue in
+                model.setQuery(newValue)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .echoOpenSearch)) { _ in
+                // 程序化打开全站搜索（详情页搜索球等入口）：
+                // 清空查询进干净根页；点底栏搜索球切 tab
+                // 不走这条通知，查询与结果原样保留。
+                searchText = ""
+            }
+            .task(id: "\(model.tab.rawValue)-\(model.platform.rawValue)-\(trimmedQuery)") {
+                if trimmedQuery.isEmpty {
+                    await model.loadHotKeywords(platform: model.hotPlatform)
+                } else {
+                    try? await Task.sleep(for: .milliseconds(550))
+                    guard !Task.isCancelled else { return }
+                    await model.load(tab: model.tab)
+                }
+            }
+            .sheet(isPresented: $showDownloadSheet) {
+                DownloadOptionsSheet(tracks: downloadSheetTracks)
+            }
+            .sheet(item: $infoArtist) { artist in
+                SearchArtistInfoSheet(artist: artist)
+            }
     }
 
+    // MARK: - Scroll container
+
+    @ViewBuilder
     private var searchScrollView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    platformPicker
-                    musicSearchContent
+        let scroll = ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                if trimmedQuery.isEmpty {
+                    rootContent
                 } else {
-                    emptySearchPrompt
+                    resultsContent
                 }
                 PlayerClearanceSpacer()
             }
             .padding(.top, 8)
-            #if os(iOS)
-            // 侧滑接管后关掉内容点按：进行中的行 press 被
-            // 取消、松手不补发点按；外层手势挂在 ZStack
-            // 上不受影响（ScrollView 本身仍接收触摸）。
-            .allowsHitTesting(!swipeBackSuppressesTaps)
-            #endif
+            .padding(.bottom, 24)
         }
-        #if os(iOS)
-        // 系统搜索框在 body 的独立锚点上（searchFieldAnchor），
-        // 这里只挂被 push 形态的顶部自绘搜索条。
+        .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .top) {
             if !usesSystemSearchField {
-                searchBar
+                inlineSearchBar
                     .padding(.bottom, 8)
                     .background(.ultraThinMaterial)
             }
         }
-        #else
-        .searchable(text: $searchText, prompt: "Search songs, artists, albums, or playlists")
-        .onSubmit(of: .search) {
-            submitSearchAfterInputMethodCommits()
-        }
-        #endif
-        #if os(iOS)
-        .onChange(of: searchDock.query) { _, newValue in
-            guard newValue != searchText else { return }
-            searchText = newValue
-        }
-        #endif
-        .onChange(of: searchText) { _, newValue in
-            model.setQuery(newValue)
-            #if os(iOS)
-            if searchDock.query != newValue { searchDock.query = newValue }
-            #endif
-        }
-        .navigationTitle("")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                // 侧滑进行中隐藏返回按钮：导航栏是系统 chrome、
-                // 不随内容位移，按钮留在原地会悬在下层页面上；
-                // 只摘按钮不摘整条导航栏，安全区不变、页面不跳。
-                if !swipeBackInFlight {
-                    Button {
-                        if let onClose {
-                            onClose()
-                        } else if let dismissSearchAction {
-                            dismissSearchAction()
-                        } else {
-                            dismiss()
-                        }
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 16, weight: .semibold))
-                    }
-                    .accessibilityLabel("返回")
-                }
-            }
-        }
-        // One cancellable trigger for query, tab and platform (MeloX's
-        // `.task(id:)` shape): each change cancels the previous task,
-        // the 550 ms sleep debounces typing (a pause mid-word no
-        // longer fires a full search per intermediate fragment) and
-        // lets Chinese/third-party IMEs finish composing, and a
-        // cancelled task sends nothing. The id carries the trimmed
-        // query so trailing-space edits do not retrigger a search.
-        .task(id: "\(model.tab.rawValue)-\(model.platform.rawValue)-\(searchText.trimmingCharacters(in: .whitespacesAndNewlines))") {
-            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                await model.loadHotKeywords()
-            } else {
-                try? await Task.sleep(for: .milliseconds(550))
-                guard !Task.isCancelled else { return }
-                await model.load(tab: model.tab)
-            }
-        }
-        .onAppear {
-            #if os(iOS)
-            // 搜索呈现只在未呈现时置 true 一次（首次进入/
-            // 被系统取消后重进）：详情 pop 回来时呈现从未
-            // 停用过，这里是无操作，不重新激活、不触发
-            // 系统自动聚焦，键盘不弹、chrome 直接是搜索
-            // 条形态。激活那一次的系统自动聚焦由
-            // suppressActivationFocus 一次性消费（见下）。
-            if usesSystemSearchField && !searchPresented {
-                searchPresented = true
-            }
-            // 切 tab 进入（代次变化）才武装激活消费：
-            // 系统在切入搜索 tab 时会再次自动聚焦搜索框，
-            // 那一次写入被消费；详情 pop 回来代次不变、
-            // 不武装，用户点按搜索条立即弹键盘。
-            if searchDock.activationToken != lastSeenActivationToken {
-                lastSeenActivationToken = searchDock.activationToken
-                suppressActivationFocus = true
-            }
-            #endif
-        }
-        #if os(iOS)
-        .onChange(of: searchDock.activationToken) { _, token in
-            // 代次在主窗口切 tab 的绑定 setter 里递增，
-            // 早于系统激活聚焦写入；视图已存活时靠这里
-            // 武装（onAppear 代次比对兜底首次创建）。
-            lastSeenActivationToken = token
-            suppressActivationFocus = true
-        }
-        .onChange(of: searchPresented) { _, presented in
-            // 呈现激活（含系统在切入搜索 tab 时自行置位）
-            // 即武装一次性消费：紧随其后的那一次系统
-            // 自动聚焦被消费掉，不弹键盘。
-            if presented { suppressActivationFocus = true }
-        }
-        .onChange(of: searchFieldFocused) { _, focused in
-            // 只消费激活写入的那一次焦点：同步置回 false
-            // 并解除武装。系统激活只写一次，我们只纠正
-            // 一次，没有定时窗口与反复 resign，键盘不会
-            // 在弹出/收起之间跳；之后用户点按搜索条的
-            // 聚焦全部放行。
-            guard focused, suppressActivationFocus else { return }
-            suppressActivationFocus = false
-            searchFieldFocused = false
-        }
-        #endif
-        .onDisappear {
-            resignSearchInput()
-            #if os(iOS)
-            resetSwipeBackState()
-            chromeMorphGeneration += 1
-            chromeMorph.end()
-            #endif
-        }
-        #if os(iOS)
-        // 跟手侧滑返回的视觉层：页面（内容 + 背景）跟随手指
-        // 右移，前缘带阴影，与系统 interactive pop 一致；
-        // 背景用与静止时 containerBackground 相同的壁纸层，
-        // 随位移渐变为不透明——滑出的整页带着自己的壁纸走，
-        // 不会在滑动中途从壁纸变成纯色底。
-        .background {
-            swipeWallpaperLayer
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .opacity(swipeSheetBackgroundOpacity)
-                .ignoresSafeArea()
-        }
-        .offset(x: swipeBackOffset)
-        // 前缘分离感用渐变条代替整页 shadow：整页阴影每
-        // 帧离屏渲染是跟手卡顿来源之一；渐变条只画 16pt
-        // 窄带，跟手帧率更稳（系统 pop 的前缘暗带同理）。
-        .overlay(alignment: .leading) {
-            if swipeBackOffset > 0 {
-                LinearGradient(
-                    colors: [.black.opacity(0.16), .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: 16)
-                .allowsHitTesting(false)
-            }
-        }
-        // 锁定侧滑后停掉滚动，避免跟手时页面漂移或货架抢滑。
-        .scrollDisabled(swipeBackEngaged)
-        .allowsHitTesting(!swipeBackCompleting)
-        #endif
-    }
 
-#if os(iOS)
-    /// 跟手侧滑返回（系统 interactive pop 手感）：左边缘起手、
-    /// 横向主导时接管，页面 1:1 跟随手指右移，下层露出打开
-    /// 搜索前 tab 的真实页面并带视差滑入；
-    /// 松手过阈值（或快速右甩）滑出并切回打开搜索前的 tab，
-    /// 未过阈值弹簧回弹。方向锁定仲裁：纵向先占主导即放弃
-    /// 本次手势（滚动照常），非边缘起手永不接管（横向货架
-    /// 照常）；锁定后 scrollDisabled 停掉滚动防漂移。
-    private var searchRootSwipeBackGesture: some Gesture {
-        DragGesture(minimumDistance: 8, coordinateSpace: .local)
-            .onChanged { value in
-                guard onClose != nil, !swipeBackCompleting, !swipeBackRejected else { return }
-                guard value.startLocation.x < 28 else {
-                    swipeBackRejected = true
-                    return
-                }
-                let dx = value.translation.width
-                let dy = value.translation.height
-                if !swipeBackEngaged {
-                    // 接管阈值提前（6pt）：越早锁定侧滑，行
-                    // press 被取消得越早，误触窗口越小。
-                    if dx > 6, dx > abs(dy) * 1.3 {
-                        swipeBackEngaged = true
-                        swipeBackSuppressesTaps = true
-                        resignSearchInput()
-                        // 侧滑接管启动 chrome 形变副本
-                        // （#90 第 3 项）；详情 push 已改直达
-                        // NavigationLink，无待执行 push 需作废。
-                        armChromeMorph()
-                    } else if abs(dy) > 10, abs(dy) > abs(dx) * 1.2 {
-                        swipeBackRejected = true
-                        return
-                    } else {
-                        return
-                    }
-                }
-                swipeBackOffset = min(max(dx, 0), swipeEffectiveWidth)
-                updateChromeMorphProgress()
-            }
-            .onEnded { value in
-                guard onClose != nil else { return }
-                let wasEngaged = swipeBackEngaged
-                swipeBackEngaged = false
-                swipeBackRejected = false
-                guard wasEngaged, !swipeBackCompleting else { return }
-                let width = swipeEffectiveWidth
-                let threshold = max(88, width * 0.26)
-                let shouldComplete = value.translation.width >= threshold
-                    || (value.translation.width > 40
-                        && value.predictedEndTranslation.width >= width * 0.5)
-                if shouldComplete {
-                    swipeBackCompleting = true
-                    // 速度感知 spring：初速取手势预测速度
-                    // （预测终点差 / 0.25s），滑出衔接手指
-                    // 速度不顿挫；抑制点按保持到页面关闭。
-                    let velocity = (value.predictedEndTranslation.width
-                        - value.translation.width) / 0.25
-                    let remaining = max(width - swipeBackOffset, 1)
-                    let initialVelocity = Double(min(max(velocity / remaining, 0), 12))
-                    withAnimation(.interpolatingSpring(duration: 0.32, bounce: 0.08,
-                                          initialVelocity: initialVelocity),
-                                  completionCriteria: .logicallyComplete) {
-                        swipeBackOffset = width
-                        // chrome 副本与页面同弹簧形变到终态。
-                        if chromeMorph.isActive { chromeMorph.progress = 1 }
-                    } completion: {
-                        chromeMorphGeneration += 1
-                        if chromeMorph.isActive {
-                            // 副本已形变到终态：无动画切 tab，
-                            // 副本淡出收尾，无闪现无二次形变。
-                            if let onCloseChromeMorphed {
-                                onCloseChromeMorphed()
-                            } else {
-                                chromeMorph.end()
-                                onClose?()
-                            }
-                        } else {
-                            onClose?()
-                        }
-                    }
-                } else {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.9),
-                                  completionCriteria: .logicallyComplete) {
-                        swipeBackOffset = 0
-                        // 取消时副本随回弹逆形变回搜索形态。
-                        if chromeMorph.isActive { chromeMorph.progress = 0 }
-                    } completion: {
-                        // 回弹落定后才恢复行点按，防松手补发。
-                        swipeBackSuppressesTaps = false
-                        chromeMorph.end()
-                    }
-                }
-            }
-    }
-
-    private var swipeEffectiveWidth: CGFloat {
-        swipeContainerWidth > 0 ? swipeContainerWidth : 390
-    }
-
-    private var swipeBackProgress: CGFloat {
-        min(1, max(0, swipeBackOffset / swipeEffectiveWidth))
-    }
-
-    /// 页面背景不透明度：静止时透明（透出壁纸），跟手后在
-    /// 前 56pt 内渐变为不透明，形成可滑出的整页。
-    private var swipeSheetBackgroundOpacity: Double {
-        min(1, Double(swipeBackOffset) / 56)
-    }
-
-    /// 滑出时露出的下层：打开搜索前 tab 的真实页面快照
-    /// （进入搜索前一刻抓取，见 SearchReturnSnapshotStore），
-    /// 带系统 interactive pop 式视差——下层从偏左 30% 屏宽
-    /// 处随进度滑回原位，完成时与切回的真实 tab 页面重合。
-    /// 不叠任何黑色压暗：用户要的是真实页面本身，前缘分离
-    /// 感由搜索页自己的阴影承担。快照底部裁掉了系统底栏
-    /// 条，该条带露出壁纸层，系统搜索条悬在其上不叠玻璃；
-    /// 快照缺失（抓取失败）时整层回退壁纸，仍不回退黑底。
-    private var swipeBackBackdrop: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .top) {
-                swipeWallpaperLayer
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if let image = returnSnapshot.image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .frame(width: proxy.size.width,
-                               height: swipeBackdropImageHeight(
-                                   containerHeight: proxy.size.height))
-                        .offset(x: swipeBackdropParallaxOffset(
-                            containerWidth: proxy.size.width))
-                }
-            }
-            .frame(width: proxy.size.width, height: proxy.size.height,
-                   alignment: .top)
-            .clipped()
-        }
-        .ignoresSafeArea()
-        .accessibilityHidden(true)
-    }
-
-    /// 快照在容器中的高度：按抓取时窗口尺寸同比还原，
-    /// 保持纵横比与顶部对齐（导航栏位置与真实页面一致）。
-    private func swipeBackdropImageHeight(containerHeight: CGFloat) -> CGFloat {
-        let windowHeight = returnSnapshot.windowSize.height
-        guard windowHeight > 0, returnSnapshot.contentHeight > 0 else {
-            return containerHeight
-        }
-        return containerHeight * returnSnapshot.contentHeight / windowHeight
-    }
-
-    /// 下层视差位移：进度 0 时偏左 30% 屏宽，进度 1 时归零。
-    private func swipeBackdropParallaxOffset(containerWidth: CGFloat) -> CGFloat {
-        -(1 - swipeBackProgress) * containerWidth * 0.30
-    }
-
-    /// 与主窗口 containerBackground 相同的壁纸层（动态壁纸 /
-    /// 用户壁纸 / 系统底色三选一，参数与 IOSMainWindow 的
-    /// wallpaperLayer 逐项一致）：滑动页背景与衬底底带共用，
-    /// 保证页面静止、滑动、露出下层三种状态底色连续。
-    /// 深浅图按快照抓取时主窗口解析的外观选（搜索 tab 内
-    /// 环境 colorScheme 可能被系统搜索态改写）。
-    @ViewBuilder
-    private var swipeWallpaperLayer: some View {
-        if dynamicWallpaper.isEnabled, dynamicWallpaper.syncToApp {
-            MoumusicDynamicWallpaperView(
-                kind: dynamicWallpaper.kind,
-                speed: dynamicWallpaper.speed,
-                intensity: dynamicWallpaper.intensity
-            )
-            .overlay(Color.black.opacity(0.08).ignoresSafeArea())
-        } else if backgroundStore.syncToApp,
-                  let image = backgroundStore.image(for: returnSnapshot.colorScheme) {
-            MoumusicWallpaperView(
-                image: image,
-                blurRadius: backgroundStore.blurRadius,
-                dimAmount: 0.16
-            )
+        if isTabRoot {
+            scroll.tabRootHeader(title: "搜索")
         } else {
-            Color(uiColor: .systemBackground)
-        }
-    }
-
-    private var swipeWidthMeasurer: some View {
-        GeometryReader { proxy in
-            Color.clear
-                .onAppear { swipeContainerWidth = proxy.size.width }
-                .onChange(of: proxy.size.width) { _, newValue in
-                    swipeContainerWidth = newValue
+            scroll
+                .navigationTitle("搜索")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    if showsCloseButton {
+                        #if os(iOS)
+                        ToolbarItem(placement: .topBarTrailing) {
+                            closeButton
+                        }
+                        #else
+                        ToolbarItem(placement: .primaryAction) {
+                            closeButton
+                        }
+                        #endif
+                    }
                 }
         }
     }
 
-    private func resetSwipeBackState() {
-        swipeBackOffset = 0
-        swipeBackEngaged = false
-        swipeBackRejected = false
-        swipeBackCompleting = false
-        swipeBackSuppressesTaps = false
+    private var closeButton: some View {
+        Button {
+            close()
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 22))
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityLabel("关闭搜索")
     }
 
-    /// 启动 chrome 形变副本：键盘在场时等收起落定（搜索
-    /// 条回到条带）再接管，避免副本与下移中的真实 chrome
-    /// 脱节；键盘不在场立即接管。延迟期间手势结束/页面
-    /// 消失则代次作废、不启动。
-    private func armChromeMorph() {
-        chromeMorphGeneration += 1
-        let generation = chromeMorphGeneration
-        if searchFieldFocused {
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(300))
-                guard generation == chromeMorphGeneration,
-                      swipeBackEngaged || swipeBackCompleting else { return }
-                activateChromeMorph()
-            }
+    private func close() {
+        if let onClose {
+            onClose()
+        } else if let dismissSearchAction {
+            dismissSearchAction()
         } else {
-            activateChromeMorph()
+            dismiss()
         }
     }
 
-    private func activateChromeMorph() {
-        if chromeMorph.isActive {
-            // 回弹未落定时再次接管：按当前副本进度重锚
-            // 启动点，形变不跳变。
-            let current = chromeMorph.progress
-            let p = Double(swipeBackProgress)
-            chromeMorphStartProgress = current >= 1 ? p : (p - current) / (1 - current)
-            return
-        }
-        // 无动画启动：真实 chrome 同帧隐藏、副本同帧出现
-        // 且框重合，无闪烁。
-        withTransaction(Transaction(animation: nil)) {
-            guard chromeMorph.begin(query: searchText) else { return }
-            chromeMorphStartProgress = Double(swipeBackProgress)
-            updateChromeMorphProgress()
-        }
-    }
-
-    /// 副本进度 = 侧滑进度在启动点之后的归一化映射：
-    /// 启动时页面已滑出一部分，副本从当前进度续形变到
-    /// 1，与页面同步落定。
-    private func updateChromeMorphProgress() {
-        guard chromeMorph.isActive else { return }
-        let start = chromeMorphStartProgress
-        chromeMorph.progress = start >= 1
-            ? 1
-            : min(1, max(0, (Double(swipeBackProgress) - start) / (1 - start)))
-    }
-
-#endif
-
-#if os(iOS)
-    private var searchBar: some View {
+    /// 被 push 形态的顶部自绘搜索条（系统搜索条只在搜索
+    /// tab 根页与盖层形态使用）。
+    private var inlineSearchBar: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(.secondary)
             TextField("搜索歌曲、歌手、专辑或歌单", text: $searchText)
                 .focused($searchFieldFocused)
+                #if os(iOS)
                 .textInputAutocapitalization(.never)
+                #endif
                 .autocorrectionDisabled()
                 .submitLabel(.search)
                 .onSubmit { submitSearchAfterInputMethodCommits() }
-            if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !trimmedQuery.isEmpty {
                 Button {
                     performSearch()
                 } label: {
@@ -1526,17 +776,138 @@ struct SearchView: View {
         .padding(.horizontal, Theme.Layout.contentInset)
         .padding(.top, 4)
     }
-#else
-    private var searchBar: some View { EmptyView() }
-#endif
+
+    // MARK: - Root page (history + hot words)
 
     @ViewBuilder
-    private var musicSearchContent: some View {
-        tabPicker
+    private var rootContent: some View {
+        if !history.entries.isEmpty {
+            historySection
+        }
+        if !model.hotKeywords.isEmpty {
+            hotSection
+        }
+        if history.entries.isEmpty, model.hotKeywords.isEmpty {
+            EmptyStateView(icon: "magnifyingglass", title: "搜索歌曲、歌手、专辑或歌单")
+                .frame(minHeight: 300)
+        }
+    }
+
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("搜索历史")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                Button("清空") { history.clear() }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            // 最多两排：流式胶囊排满两排后更早的历史不再
+            // 显示（存储仍保留最近 12 条）。
+            SearchFlowLayout(maxRows: 2, spacing: 8) {
+                ForEach(history.entries, id: \.self) { item in
+                    Button {
+                        performSearch(item)
+                    } label: {
+                        Text(item)
+                            .font(.system(size: 14))
+                            .lineLimit(1)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 36)
+                            .background(.quaternary.opacity(0.45), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("删除这条历史", role: .destructive) {
+                            history.remove(item)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    private var hotSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                // 平台标识在「热搜词」字样前面，点击切换
+                // 相应平台的热搜词。
+                Menu {
+                    ForEach(LXCatalogPlatform.switcherCases) { platform in
+                        Button {
+                            model.setHotPlatform(platform)
+                        } label: {
+                            if model.hotPlatform == platform {
+                                Label {
+                                    Text(platform.displayName).fontWeight(.semibold)
+                                } icon: {
+                                    PlatformGlyph(platform: platform, size: 18)
+                                }
+                            } else {
+                                Label {
+                                    Text(platform.displayName)
+                                } icon: {
+                                    PlatformGlyph(platform: platform, size: 18)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        PlatformGlyph(platform: model.hotPlatform, size: 20)
+                            .foregroundStyle(.primary)
+                        Text("热搜词")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel("切换热搜平台，当前\(model.hotPlatform.displayName)")
+                Spacer()
+                Text(model.hotPlatform.displayName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            SearchFlowLayout(maxRows: 4, spacing: 8) {
+                ForEach(Array(model.hotKeywords.enumerated()), id: \.offset) { index, keyword in
+                    Button {
+                        performSearch(keyword)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("\(index + 1)")
+                                .font(.system(size: 12, weight: .bold).monospacedDigit())
+                                .foregroundStyle(index < 3 ? Theme.accent : .secondary)
+                            Text(keyword)
+                                .font(.system(size: 14))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 36)
+                        .background(.quaternary.opacity(0.45), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    // MARK: - Results page
+
+    @ViewBuilder
+    private var resultsContent: some View {
+        platformRow
+        categoryRow
 
         if !model.hasAttemptedSearch || (model.isLoading && currentEmpty) {
-            ProgressView()
-                .frame(maxWidth: .infinity, minHeight: 300)
+            SearchSkeletonView(tab: model.tab)
         } else if let errorMessage = model.errorMessage, currentEmpty {
             searchErrorState(errorMessage)
         } else {
@@ -1544,67 +915,25 @@ struct SearchView: View {
         }
     }
 
-    private func performSearch(_ submittedText: String? = nil) {
-        let query = (submittedText ?? searchText).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return }
-        searchText = query
-        resignSearchInput()
-        history.add(query)
-        model.setQuery(query)
-        // Submitting the query+tab already on screen must not resend
-        // it: the non-forced load serves the loaded/cached results.
-        // (The error page's explicit retry still forces a reload.)
-        Task { await model.load(tab: model.tab) }
-    }
-
-    /// Some third-party IMEs submit before SwiftUI has copied marked text into
-    /// the binding. Waiting one main-loop turn lets Chinese composition commit.
-    private func submitSearchAfterInputMethodCommits() {
-        Task { @MainActor in
-            await Task.yield()
-            performSearch()
-        }
-    }
-
-    private var tabPicker: some View {
-        Picker("搜索类型", selection: $model.tab) {
-            ForEach(SearchViewModel.Tab.allCases) { tab in
-                Text(tab.rawValue).tag(tab)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .padding(.horizontal, Theme.Layout.contentInset)
-    }
-
-    private var platformPicker: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("搜索平台")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(model.platform.displayName)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.accent)
-            }
-            .padding(.horizontal, Theme.Layout.contentInset)
+    private var platformRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("音乐平台")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, Theme.Layout.contentInset)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(LXCatalogPlatform.switcherCases) { platform in
                         Button {
                             model.setPlatform(platform)
-                            resignSearchInput()
                         } label: {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 6) {
                                 PlatformGlyph(platform: platform, size: 16)
-                                // 选中态不用对勾：胶囊变强调色 +
-                                // 文字加粗区分（图标随前景色变白）。
                                 Text(platform.displayName)
-                                    .font(.system(size: 13, weight: model.platform == platform ? .bold : .medium))
+                                    .font(.system(size: 13,
+                                                  weight: model.platform == platform ? .bold : .medium))
                             }
-                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(model.platform == platform ? .white : .primary)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 9)
@@ -1617,10 +946,36 @@ struct SearchView: View {
                         }
                         .buttonStyle(.plain)
                         .frame(minHeight: 44)
+                        .accessibilityLabel(platform.displayName)
+                        .accessibilityAddTraits(model.platform == platform ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
             }
+        }
+    }
+
+    private var categoryRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(SearchViewModel.Tab.allCases) { tab in
+                    Button {
+                        model.tab = tab
+                    } label: {
+                        Text(tab.rawValue)
+                            .font(.system(size: 15,
+                                          weight: model.tab == tab ? .semibold : .regular))
+                            .foregroundStyle(model.tab == tab ? .white : .primary)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 38)
+                            .modifier(SearchCategoryCapsuleModifier(selected: model.tab == tab))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(model.tab == tab ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: model.tab)
         }
     }
 
@@ -1644,86 +999,6 @@ struct SearchView: View {
         .padding(.horizontal, Theme.Layout.contentInset)
     }
 
-    private var emptySearchPrompt: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            if !history.entries.isEmpty {
-                HStack {
-                    Label("搜索历史", systemImage: "clock.arrow.circlepath")
-                        .font(.headline)
-                    Spacer()
-                    Button("清空") { history.clear() }
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.top, 8)
-
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 10)], spacing: 10) {
-                    ForEach(history.entries, id: \.self) { item in
-                        HStack(spacing: 6) {
-                            Button {
-                                searchText = item
-                                performSearch(item)
-                            } label: {
-                                Text(item)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                history.remove(item)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("删除 \(item)")
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 40)
-                        .background(.quaternary.opacity(0.45), in: Capsule())
-                    }
-                }
-            }
-
-            if !model.hotKeywords.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Label("热门搜索", systemImage: "flame.fill")
-                            .font(.headline)
-                        Spacer()
-                        Text(model.platform.displayName)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 10)], spacing: 10) {
-                        ForEach(model.hotKeywords, id: \.self) { keyword in
-                            Button {
-                                performSearch(keyword)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "magnifyingglass")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Theme.accent)
-                                    Text(keyword)
-                                        .lineLimit(1)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
-                                .background(.quaternary.opacity(0.45), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
-    }
-
     private var currentEmpty: Bool {
         switch model.tab {
         case .all: return model.songs.isEmpty && model.artists.isEmpty && model.albums.isEmpty && model.playlists.isEmpty
@@ -1742,7 +1017,12 @@ struct SearchView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     SectionHeader(title: "单曲") { model.tab = .songs }
                         .padding(.horizontal, Theme.Layout.contentInset)
-                    TrackListView(tracks: Array(model.songs.prefix(6)),
+                    // 综合页单曲最多 8 首，按平台官方返回顺序。
+                    TrackListView(tracks: Array(model.songs.prefix(8)),
+                                  style: .search,
+                                  showsSummary: false,
+                                  showsBatchDownload: false,
+                                  registersAlbumZoomSources: true,
                                   showsDestinationEntries: true)
                         .padding(.horizontal, Theme.Layout.contentInset - 10)
                 }
@@ -1761,52 +1041,107 @@ struct SearchView: View {
                 Shelf(title: "歌单", seeAll: { model.tab = .playlists }) {
                     playlistCards(model.playlists.prefix(8))
                 }
+            } else if let playlistsError = model.playlistsError {
+                sectionRetryBar(message: playlistsError) {
+                    Task { await model.load(tab: .all, force: true) }
+                }
             }
             if currentEmpty, !model.isLoading {
-                EmptyStateView(icon: "magnifyingglass", title: "没有找到相关结果")
+                EmptyStateView(icon: "magnifyingglass",
+                               title: "没有找到「\(trimmedQuery)」相关内容")
                     .frame(minHeight: 300)
             }
         case .songs:
-            TrackListView(tracks: model.songs, registersAlbumZoomSources: true,
-                          showsDestinationEntries: true)
-                .padding(.horizontal, Theme.Layout.contentInset - 10)
+            if model.songs.isEmpty, !model.isLoading {
+                EmptyStateView(icon: "magnifyingglass",
+                               title: "没有找到「\(trimmedQuery)」相关歌曲")
+                    .frame(minHeight: 300)
+            } else {
+                TrackListView(tracks: model.songs,
+                              style: .search,
+                              showsSummary: false,
+                              showsBatchDownload: false,
+                              registersAlbumZoomSources: true,
+                              showsDestinationEntries: true)
+                    .padding(.horizontal, Theme.Layout.contentInset - 10)
+            }
         case .artists:
-            CardGrid(minWidth: 140) {
-                artistCards(model.artists)
+            if model.artists.isEmpty, !model.isLoading {
+                EmptyStateView(icon: "magnifyingglass",
+                               title: "没有找到「\(trimmedQuery)」相关歌手")
+                    .frame(minHeight: 300)
+            } else {
+                CardGrid(minWidth: 140) {
+                    artistCards(model.artists)
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
         case .albums:
-            CardGrid {
-                albumCards(model.albums)
+            if model.albums.isEmpty, !model.isLoading {
+                EmptyStateView(icon: "magnifyingglass",
+                               title: "没有找到「\(trimmedQuery)」相关专辑")
+                    .frame(minHeight: 300)
+            } else {
+                CardGrid {
+                    albumCards(model.albums)
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
         case .playlists:
-            CardGrid {
-                playlistCards(model.playlists)
+            if model.playlists.isEmpty, !model.isLoading {
+                EmptyStateView(icon: "magnifyingglass",
+                               title: "没有找到「\(trimmedQuery)」相关歌单")
+                    .frame(minHeight: 300)
+            } else {
+                CardGrid {
+                    playlistCards(model.playlists)
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
         }
     }
 
+    /// 分区失败小重试条：只占该分区位置，不整页报错。
+    private func sectionRetryBar(message: String, retry: @escaping () -> Void) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.circle")
+                .foregroundStyle(.secondary)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            Button("重试", action: retry)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(Theme.accent)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(.quaternary.opacity(0.4),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    // MARK: - Cards
+
     private func artistCards(_ items: some Collection<SearchViewModel.ArtistResult>) -> some View {
         ForEach(Array(items)) { artist in
-            if let neteaseID = artist.neteaseID {
-                let destination = Destination.artist(neteaseID)
-                cardLink(destination: destination) {
-                    artistCard(artist, zoomSourceID: destination.zoomSourceID)
-                }
-            } else {
-                let destination = Destination.lxArtist(
-                    source: artist.source,
-                    name: artist.name,
-                    avatarURL: artist.avatarURL,
-                    artistID: artist.providerID
-                )
-                cardLink(destination: destination) {
-                    artistCard(artist, zoomSourceID: destination.zoomSourceID)
-                }
+            NavigationLink(value: artistDestination(artist)) {
+                artistCard(artist, zoomSourceID: artistDestination(artist).zoomSourceID)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                artistMenuItems(artist)
             }
         }
+    }
+
+    private func artistDestination(_ artist: SearchViewModel.ArtistResult) -> Destination {
+        if let neteaseID = artist.neteaseID {
+            return .artist(neteaseID)
+        }
+        return .lxArtist(source: artist.source, name: artist.name,
+                         avatarURL: artist.avatarURL, artistID: artist.providerID)
     }
 
     private func artistCard(_ artist: SearchViewModel.ArtistResult, zoomSourceID: String?) -> some View {
@@ -1827,9 +1162,9 @@ struct SearchView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-                .frame(width: 128, height: 128)
-                .overlay(Circle().stroke(.white.opacity(0.16), lineWidth: 1))
-                .libraryZoomSource(zoomSourceID)
+            .frame(width: 128, height: 128)
+            .overlay(Circle().stroke(.white.opacity(0.16), lineWidth: 1))
+            .libraryZoomSource(zoomSourceID)
             Text(artist.name)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.primary)
@@ -1839,139 +1174,662 @@ struct SearchView: View {
         .contentShape(Rectangle())
     }
 
-    /// 结果卡链接：统一走值型 NavigationLink，点按第一
-    /// 下直接在搜索 tab 导航栈内 push 详情——不切换
-    /// searchPresented、不延迟、不吞点按（#91 旧路径
-    /// 先停用呈现再延迟 push，停用触发 onDisappear
-    /// 作废待执行 push，第一下只消失搜索条）。封面
-    /// zoom 源登记在卡片上（searchable 已移出内容子树，
-    /// 见 body 锚点注释），与详情页 navigationTransition
-    /// (.zoom) 规范配对；源万一未被系统找到时自动
-    /// 回退普通推入，导航本身不受影响。
-    private func cardLink<Label: View>(
-        destination: Destination,
-        @ViewBuilder label: () -> Label
-    ) -> some View {
-        NavigationLink(value: destination) {
-            label()
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func resignSearchInput() {
-        #if os(iOS)
-        UIApplication.shared.sendAction(
-            #selector(UIResponder.resignFirstResponder),
-            to: nil,
-            from: nil,
-            for: nil
-        )
-        DispatchQueue.main.async {
-            UIApplication.shared.sendAction(
-                #selector(UIResponder.resignFirstResponder),
-                to: nil,
-                from: nil,
-                for: nil
-            )
-        }
-        #endif
-    }
-
     private func albumCards(_ items: some Collection<SearchViewModel.AlbumResult>) -> some View {
         ForEach(Array(items)) { album in
-            if let neteaseID = album.neteaseID {
-                let destination = Destination.album(neteaseID)
-                cardLink(destination: destination) {
-                    albumCard(album, zoomSourceID: destination.zoomSourceID)
-                }
-            } else {
-                let destination = Destination.lxAlbum(
-                    source: album.source,
-                    id: album.sourceID,
-                    name: album.name,
-                    artistName: album.artistName,
-                    coverURL: album.coverURL
+            NavigationLink(value: albumDestination(album)) {
+                CoverCardBody(
+                    coverURL: album.coverURL?.resizedImageURL(384),
+                    title: album.name,
+                    subtitle: album.artistName,
+                    zoomSourceID: albumDestination(album).zoomSourceID
                 )
-                cardLink(destination: destination) {
-                    albumCard(album, zoomSourceID: destination.zoomSourceID)
-                }
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                albumMenuItems(album)
             }
         }
     }
 
-    private func albumCard(_ album: SearchViewModel.AlbumResult, zoomSourceID: String?) -> some View {
-        CoverCardBody(
-            coverURL: album.coverURL?.resizedImageURL(384),
-            title: album.name,
-            subtitle: album.artistName,
-            zoomSourceID: zoomSourceID
-        )
+    private func albumDestination(_ album: SearchViewModel.AlbumResult) -> Destination {
+        if let neteaseID = album.neteaseID {
+            return .album(neteaseID)
+        }
+        return .lxAlbum(source: album.source, id: album.sourceID,
+                        name: album.name, artistName: album.artistName,
+                        coverURL: album.coverURL)
     }
 
     private func playlistCards(_ items: some Collection<LXPlaylistSummary>) -> some View {
         ForEach(Array(items)) { playlist in
             let destination = Destination.lxPlaylist(source: playlist.source, id: playlist.id)
-            cardLink(destination: destination) {
+            NavigationLink(value: destination) {
                 CoverCardBody(
                     coverURL: playlist.coverURL?.resizedImageURL(384),
                     title: playlist.name,
-                    subtitle: [playlist.source.displayName, playlist.author].compactMap { $0 }.joined(separator: " · "),
+                    subtitle: [playlist.source.displayName, playlist.author]
+                        .compactMap { $0 }.joined(separator: " · "),
                     playCount: playlist.playCount,
                     zoomSourceID: destination.zoomSourceID
                 )
             }
+            .buttonStyle(.plain)
+            .contextMenu {
+                playlistMenuItems(playlist)
+            }
+        }
+    }
+
+    // MARK: - Long-press menus (mirror detail-page ••• menus)
+
+    @ViewBuilder
+    private func artistMenuItems(_ artist: SearchViewModel.ArtistResult) -> some View {
+        Button {
+            infoArtist = artist
+        } label: {
+            Label("艺人简介", systemImage: "info.circle")
+        }
+        Button {
+            toggleArtistFollow(artist)
+        } label: {
+            Label(isArtistFollowed(artist) ? "取消关注" : "关注歌手",
+                  systemImage: isArtistFollowed(artist) ? "star.fill" : "star")
+        }
+        Divider()
+        Button {
+            playArtistHotSongs(artist, shuffled: false)
+        } label: {
+            Label("播放热门歌曲", systemImage: "play.fill")
+        }
+        Button {
+            playArtistHotSongs(artist, shuffled: true)
+        } label: {
+            Label("随机播放", systemImage: "shuffle")
+        }
+        Divider()
+        ShareLink(item: artist.name) {
+            Label("分享", systemImage: "square.and.arrow.up")
+        }
+        Button {
+            Task { await model.load(tab: model.tab, force: true) }
+        } label: {
+            Label("刷新", systemImage: "arrow.clockwise")
+        }
+    }
+
+    @ViewBuilder
+    private func albumMenuItems(_ album: SearchViewModel.AlbumResult) -> some View {
+        Button {
+            playAlbum(album, shuffled: false)
+        } label: {
+            Label("播放全部", systemImage: "play.fill")
+        }
+        Button {
+            playAlbum(album, shuffled: true)
+        } label: {
+            Label("随机播放", systemImage: "shuffle")
+        }
+        Divider()
+        Button {
+            toggleAlbumCollect(album)
+        } label: {
+            Label(isAlbumCollected(album) ? "取消收藏" : "收藏专辑",
+                  systemImage: isAlbumCollected(album) ? "bookmark.fill" : "bookmark")
+        }
+        if let artistID = album.artistNeteaseID {
+            NavigationLink(value: Destination.artist(artistID)) {
+                Label("去歌手", systemImage: "music.mic")
+            }
+        }
+        #if os(iOS)
+        Button {
+            downloadAlbum(album)
+        } label: {
+            Label("批量下载", systemImage: "arrow.down.circle")
+        }
+        #endif
+        Divider()
+        ShareLink(item: "\(album.name) - \(album.artistName)") {
+            Label("分享", systemImage: "square.and.arrow.up")
+        }
+        Button {
+            Task { await model.load(tab: model.tab, force: true) }
+        } label: {
+            Label("刷新", systemImage: "arrow.clockwise")
+        }
+    }
+
+    @ViewBuilder
+    private func playlistMenuItems(_ playlist: LXPlaylistSummary) -> some View {
+        Button {
+            playPlaylist(playlist, shuffled: false)
+        } label: {
+            Label("播放全部", systemImage: "play.fill")
+        }
+        Button {
+            playPlaylist(playlist, shuffled: true)
+        } label: {
+            Label("随机播放", systemImage: "shuffle")
+        }
+        Divider()
+        Button {
+            togglePlaylistCollect(playlist)
+        } label: {
+            Label(isPlaylistCollected(playlist) ? "取消收藏" : "收藏歌单",
+                  systemImage: isPlaylistCollected(playlist) ? "star.fill" : "star")
+        }
+        #if os(iOS)
+        Button {
+            downloadPlaylist(playlist)
+        } label: {
+            Label("批量下载", systemImage: "arrow.down.circle")
+        }
+        #endif
+        Divider()
+        ShareLink(item: playlist.name) {
+            Label("分享", systemImage: "square.and.arrow.up")
+        }
+        Button {
+            Task { await model.load(tab: model.tab, force: true) }
+        } label: {
+            Label("刷新", systemImage: "arrow.clockwise")
+        }
+    }
+
+    // MARK: - Menu actions
+
+    private func isArtistFollowed(_ artist: SearchViewModel.ArtistResult) -> Bool {
+        guard let followID = artist.followID else {
+            return favorites.contains(kind: .artist, source: artist.source.rawValue,
+                                      providerID: "name:\(artist.name)")
+        }
+        return favorites.contains(kind: .artist, source: artist.source.rawValue,
+                                  providerID: followID)
+    }
+
+    private func toggleArtistFollow(_ artist: SearchViewModel.ArtistResult) {
+        let key = "artist|\(artist.id)"
+        guard !collectBusyKeys.contains(key) else {
+            ToastCenter.shared.show("正在更新关注状态")
+            return
+        }
+        let target = !isArtistFollowed(artist)
+        guard let followID = artist.followID,
+              OfficialCollectionsService.hasOfficialAccount(artist.source) else {
+            // 无平台歌手 ID：本地关注并明说。
+            favorites.setCollected(kind: .artist, source: artist.source.rawValue,
+                                   providerID: "name:\(artist.name)", name: artist.name,
+                                   coverURL: artist.avatarURL,
+                                   subtitle: artist.source.displayName,
+                                   collected: target)
+            ToastCenter.shared.show(target ? "已本地关注歌手" : "已取消本地关注")
+            return
+        }
+        guard OfficialCollectionsService.isLoggedIn(artist.source) else {
+            ToastCenter.shared.show("登录后可关注歌手")
+            return
+        }
+        collectBusyKeys.insert(key)
+        Task {
+            defer { collectBusyKeys.remove(key) }
+            do {
+                try await OfficialCollectionsService.setArtistFollowed(
+                    platform: artist.source, artistID: followID, name: artist.name,
+                    avatarURL: artist.avatarURL, followed: target)
+                ToastCenter.shared.show(target ? "已关注歌手" : "已取消关注")
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription)
+            }
+        }
+    }
+
+    private func playArtistHotSongs(_ artist: SearchViewModel.ArtistResult, shuffled: Bool) {
+        Task {
+            let tracks = await fetchArtistHotSongs(artist)
+            guard !tracks.isEmpty else {
+                ToastCenter.shared.show("暂无热门歌曲")
+                return
+            }
+            player.play(tracks: shuffled ? tracks.shuffled() : tracks, source: .none)
+        }
+    }
+
+    private func fetchArtistHotSongs(_ artist: SearchViewModel.ArtistResult) async -> [Track] {
+        if let neteaseID = artist.neteaseID {
+            return (try? await NeteaseAPI.artist(id: neteaseID))?.hotSongs ?? []
+        }
+        if artist.source == .sd, let providerID = artist.providerID, !providerID.isEmpty,
+           let native = try? await QishuiCatalogService.artistTracks(id: providerID, limit: 100),
+           !native.isEmpty {
+            return native
+        }
+        let results = (try? await LXCatalogService.search(artist.name, platform: artist.source, limit: 100)) ?? []
+        let target = artist.name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            .filter { !$0.isWhitespace }
+        let exact = results.filter { track in
+            track.artists.contains { candidate in
+                let value = candidate.name
+                    .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                    .filter { !$0.isWhitespace }
+                return !value.isEmpty && !target.isEmpty
+                    && (value == target || value.contains(target) || target.contains(value))
+            }
+        }
+        return exact.isEmpty ? results : exact
+    }
+
+    private func isAlbumCollected(_ album: SearchViewModel.AlbumResult) -> Bool {
+        guard let collectID = album.collectID else { return false }
+        return favorites.contains(kind: .album, source: album.source.rawValue,
+                                  providerID: collectID)
+    }
+
+    private func toggleAlbumCollect(_ album: SearchViewModel.AlbumResult) {
+        guard let collectID = album.collectID else {
+            ToastCenter.shared.show("未能识别该专辑，无法收藏")
+            return
+        }
+        let key = "album|\(album.id)"
+        guard !collectBusyKeys.contains(key) else {
+            ToastCenter.shared.show("正在更新收藏状态")
+            return
+        }
+        let target = !isAlbumCollected(album)
+        // 官方收藏专辑接口只有网易云/QQ（与详情页同口径）；
+        // 其余平台与未登录走本地收藏并明说。
+        guard album.source == .wy || album.source == .tx,
+              OfficialCollectionsService.isLoggedIn(album.source) else {
+            let added = favorites.toggle(kind: .album, source: album.source.rawValue,
+                                         providerID: collectID, name: album.name,
+                                         coverURL: album.coverURL,
+                                         subtitle: album.artistName)
+            ToastCenter.shared.show(added ? "已本地收藏专辑" : "已取消本地收藏")
+            return
+        }
+        collectBusyKeys.insert(key)
+        Task {
+            defer { collectBusyKeys.remove(key) }
+            do {
+                try await OfficialCollectionsService.setAlbumCollected(
+                    platform: album.source, albumID: collectID, name: album.name,
+                    coverURL: album.coverURL, artistName: album.artistName,
+                    collected: target)
+                ToastCenter.shared.show(target ? "已收藏专辑" : "已取消收藏")
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription)
+            }
+        }
+    }
+
+    private func fetchAlbumTracks(_ album: SearchViewModel.AlbumResult) async -> [Track] {
+        if let neteaseID = album.neteaseID {
+            return (try? await NeteaseAPI.album(id: neteaseID))?.songs ?? []
+        }
+        return (try? await LXCatalogService.albumTracks(
+            source: album.source, albumID: album.sourceID,
+            name: album.name, artistName: album.artistName)) ?? []
+    }
+
+    private func playAlbum(_ album: SearchViewModel.AlbumResult, shuffled: Bool) {
+        Task {
+            let tracks = await fetchAlbumTracks(album)
+            guard !tracks.isEmpty else {
+                ToastCenter.shared.show("暂无可播放歌曲")
+                return
+            }
+            player.play(tracks: shuffled ? tracks.shuffled() : tracks,
+                        source: .none, context: .recents)
+        }
+    }
+
+    private func downloadAlbum(_ album: SearchViewModel.AlbumResult) {
+        Task {
+            let tracks = await fetchAlbumTracks(album)
+            guard !tracks.isEmpty else {
+                ToastCenter.shared.show("暂无可下载歌曲")
+                return
+            }
+            downloadSheetTracks = tracks
+            showDownloadSheet = true
+        }
+    }
+
+    private func isPlaylistCollected(_ playlist: LXPlaylistSummary) -> Bool {
+        favorites.contains(kind: .playlist, source: playlist.source.rawValue,
+                           providerID: playlist.id)
+    }
+
+    private func togglePlaylistCollect(_ playlist: LXPlaylistSummary) {
+        let key = "playlist|\(playlist.id)"
+        guard !collectBusyKeys.contains(key) else {
+            ToastCenter.shared.show("正在更新收藏状态")
+            return
+        }
+        let target = !isPlaylistCollected(playlist)
+        guard OfficialCollectionsService.hasOfficialAccount(playlist.source),
+              OfficialCollectionsService.isLoggedIn(playlist.source) else {
+            let added = favorites.toggle(kind: .playlist, source: playlist.source.rawValue,
+                                         providerID: playlist.id, name: playlist.name,
+                                         coverURL: playlist.coverURL,
+                                         subtitle: playlist.author)
+            ToastCenter.shared.show(added ? "已本地收藏歌单" : "已取消本地收藏")
+            return
+        }
+        collectBusyKeys.insert(key)
+        Task {
+            defer { collectBusyKeys.remove(key) }
+            do {
+                try await OfficialCollectionsService.setPlaylistCollected(
+                    platform: playlist.source, playlistID: playlist.id,
+                    name: playlist.name, coverURL: playlist.coverURL,
+                    collected: target)
+                ToastCenter.shared.show(target ? "已收藏歌单" : "已取消收藏")
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription)
+            }
+        }
+    }
+
+    private func fetchPlaylistTracks(_ playlist: LXPlaylistSummary) async -> [Track] {
+        (try? await LXCatalogService.playlistDetail(source: playlist.source, id: playlist.id))?.tracks ?? []
+    }
+
+    private func playPlaylist(_ playlist: LXPlaylistSummary, shuffled: Bool) {
+        Task {
+            let tracks = await fetchPlaylistTracks(playlist)
+            guard !tracks.isEmpty else {
+                ToastCenter.shared.show("暂无可播放歌曲")
+                return
+            }
+            player.play(tracks: shuffled ? tracks.shuffled() : tracks,
+                        source: .none, context: .recents)
+        }
+    }
+
+    private func downloadPlaylist(_ playlist: LXPlaylistSummary) {
+        Task {
+            let tracks = await fetchPlaylistTracks(playlist)
+            guard !tracks.isEmpty else {
+                ToastCenter.shared.show("暂无可下载歌曲")
+                return
+            }
+            downloadSheetTracks = tracks
+            showDownloadSheet = true
+        }
+    }
+
+    // MARK: - Submit
+
+    private func performSearch(_ submittedText: String? = nil) {
+        let query = (submittedText ?? searchText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        searchText = query
+        searchFieldFocused = false
+        history.add(query)
+        model.setQuery(query)
+        // Submitting the query+tab already on screen must not resend
+        // it: the non-forced load serves the loaded/cached results.
+        Task { await model.load(tab: model.tab) }
+    }
+
+    /// Some third-party IMEs submit before SwiftUI has copied marked text into
+    /// the binding. Waiting one main-loop turn lets Chinese composition commit.
+    private func submitSearchAfterInputMethodCommits() {
+        Task { @MainActor in
+            await Task.yield()
+            performSearch()
         }
     }
 }
 
-private struct SearchSkeletonRow: View {
-    var body: some View {
-        HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(.quaternary)
-                .frame(width: 44, height: 44)
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(.quaternary)
-                .frame(height: 14)
-            Spacer()
-        }
-        .redacted(reason: .placeholder)
-        .frame(maxWidth: .infinity, minHeight: 50)
-    }
-}
-
-#if os(iOS)
-/// 全屏盖层才用系统搜索框；内嵌在底栏里时输入框就在底栏上，
-/// 这里整个跳过，免得屏幕上下各挂一个搜索框。
-private struct SearchDockFieldModifier: ViewModifier {
+/// 系统搜索条挂载（独立 modifier，升 SDK 只动这一处）：
+/// .searchable 挂搜索栈根内容、无 isPresented 绑定、默认
+/// placement——在搜索角色 tab 里搜索条由系统形变进底栏，
+/// 呈现全程不切换，键盘随系统行为（点搜索球进页弹键盘、
+/// 详情返回不重新激活）。被 push 形态不挂系统搜索条。
+private struct SearchSystemFieldModifier: ViewModifier {
     let isEnabled: Bool
     @Binding var text: String
-    @Binding var presented: Bool
     var focused: FocusState<Bool>.Binding
 
     func body(content: Content) -> some View {
         if isEnabled {
             content
-                // placement 用系统默认：在搜索角色 tab 里搜索条
-                // 形变进底栏（贴键盘上方），在全屏盖层里落回
-                // 导航栏抽屉。写死 navigationBarDrawer 会把搜索
-                // tab 的搜索条钉在顶部、形变不出来。
-                // isPresented 绑定只由 SearchView 在首次出现
-                // 时置 true 一次（单一事实源），导航 push/pop
-                // 不切换呈现；系统取消搜索时系统自行置回
-                // false，下次进入再由 onAppear 置 true。
-                .searchable(
-                    text: $text,
-                    isPresented: $presented,
-                    prompt: "搜索歌曲、歌手、专辑或歌单"
-                )
+                .searchable(text: $text, prompt: "搜索歌曲、歌手、专辑或歌单")
                 .searchFocused(focused)
         } else {
             content
         }
     }
 }
-#endif
+
+/// 分类胶囊底：选中态强调色实心，未选中走液态玻璃
+/// （iOS 26 原生玻璃，旧系统回落材质）。
+private struct SearchCategoryCapsuleModifier: ViewModifier {
+    let selected: Bool
+
+    func body(content: Content) -> some View {
+        if selected {
+            content.background(Theme.accent, in: Capsule())
+        } else {
+            #if os(iOS)
+            content.liquidGlass(interactive: true, in: Capsule())
+            #else
+            content.background(.regularMaterial, in: Capsule())
+            #endif
+        }
+    }
+}
+
+/// 流式布局：胶囊左→右排布、超宽换行；超过 maxRows
+/// 排的子视图不占位不绘制（历史最多两排、更早的自动
+/// 过滤掉）。
+private struct SearchFlowLayout: Layout {
+    var maxRows: Int
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 0
+        let rows = layoutRows(width: width, subviews: subviews)
+        let height = rows.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, rows.count - 1))
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = layoutRows(width: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX
+            for index in row.indices {
+                let size = subviews[index].sizeThatFits(.unspecified)
+                subviews[index].place(
+                    at: CGPoint(x: x, y: y),
+                    proposal: ProposedViewSize(width: size.width, height: size.height))
+                x += size.width + spacing
+            }
+            y += row.height + spacing
+        }
+        // 超出 maxRows 的子视图收进零尺寸，不绘制不占位。
+        let placed = Set(rows.flatMap(\.indices))
+        for index in subviews.indices where !placed.contains(index) {
+            subviews[index].place(at: bounds.origin,
+                                  proposal: ProposedViewSize(width: 0, height: 0))
+        }
+    }
+
+    private struct Row {
+        var indices: [Int] = []
+        var height: CGFloat = 0
+    }
+
+    private func layoutRows(width: CGFloat, subviews: Subviews) -> [Row] {
+        guard width > 0 else { return [] }
+        var rows: [Row] = []
+        var current = Row()
+        var x: CGFloat = 0
+        for index in subviews.indices {
+            let size = subviews[index].sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width {
+                rows.append(current)
+                if rows.count >= maxRows { return rows }
+                current = Row()
+                x = 0
+            }
+            current.indices.append(index)
+            current.height = max(current.height, size.height)
+            x += size.width + spacing
+        }
+        if !current.indices.isEmpty, rows.count < maxRows {
+            rows.append(current)
+        }
+        return rows
+    }
+}
+
+/// 加载骨架屏：行与卡的灰色占位，不用转圈。
+private struct SearchSkeletonView: View {
+    let tab: SearchViewModel.Tab
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            switch tab {
+            case .all, .songs:
+                ForEach(0..<6, id: \.self) { _ in SearchSkeletonRow() }
+            case .artists:
+                HStack(spacing: 14) {
+                    ForEach(0..<4, id: \.self) { _ in
+                        VStack(spacing: 8) {
+                            Circle().fill(.quaternary).frame(width: 96, height: 96)
+                            RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                                .frame(width: 64, height: 12)
+                        }
+                    }
+                }
+            case .albums, .playlists:
+                HStack(spacing: 14) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        VStack(alignment: .leading, spacing: 8) {
+                            RoundedRectangle(cornerRadius: 10).fill(.quaternary)
+                                .frame(width: 140, height: 140)
+                            RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                                .frame(width: 100, height: 12)
+                        }
+                    }
+                }
+            }
+        }
+        .redacted(reason: .placeholder)
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct SearchSkeletonRow: View {
+    var body: some View {
+        HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(.quaternary)
+                .frame(width: 50, height: 50)
+            VStack(alignment: .leading, spacing: 6) {
+                RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                    .frame(width: 150, height: 14)
+                RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                    .frame(width: 90, height: 11)
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, minHeight: 64)
+    }
+}
+
+/// 长按菜单「艺人简介」页：官方简介接口读取，读不到时
+/// 显示诚实空态，不编造内容。
+private struct SearchArtistInfoSheet: View {
+    let artist: SearchViewModel.ArtistResult
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var brief: String?
+    @State private var isLoading = true
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 14) {
+                        ZStack {
+                            Circle().fill(.quaternary.opacity(0.35))
+                            if let url = artist.avatarURL?.resizedImageURL(256) {
+                                CachedAsyncImage(url: url) {
+                                    Image(systemName: "person.crop.circle")
+                                        .font(.system(size: 40, weight: .light))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .clipShape(Circle())
+                            } else {
+                                Image(systemName: "person.crop.circle")
+                                    .font(.system(size: 40, weight: .light))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(width: 72, height: 72)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(artist.name)
+                                .font(.title3.weight(.semibold))
+                            Text(artist.source.displayName)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+
+                    if isLoading {
+                        ProgressView()
+                            .frame(maxWidth: .infinity, minHeight: 120)
+                    } else if let brief, !brief.isEmpty {
+                        Text(brief)
+                            .font(.body)
+                            .lineSpacing(4)
+                    } else {
+                        Text("暂无该歌手的简介")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(20)
+            }
+            .navigationTitle("艺人简介")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                #if os(iOS)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+                #else
+                ToolbarItem(placement: .primaryAction) {
+                    Button("完成") { dismiss() }
+                }
+                #endif
+            }
+            .task {
+                brief = await loadBrief()
+                isLoading = false
+            }
+        }
+    }
+
+    private func loadBrief() async -> String? {
+        if let neteaseID = artist.neteaseID {
+            return (try? await NeteaseAPI.artist(id: neteaseID))?.artist.briefDesc
+        }
+        return await LXCatalogService.artistBrief(
+            source: artist.source, name: artist.name,
+            artistID: artist.providerID, tracks: [])
+    }
+}
 
 /// 播放音质选择：系统原生 Menu（iOS 26 液态玻璃胀开效果，
 /// 与歌单页 + 号小球同款）。选项按当前播放来源判定：账号
