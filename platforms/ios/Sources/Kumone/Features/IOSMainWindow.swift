@@ -334,9 +334,11 @@ public struct IOSMainWindow: View {
                                 )
                                 .presentationContentInteraction(.resizes)
                                 .presentationBackground(.clear)
+                                .statusBarHidden(true)
                         } else {
                             systemNowPlayingPresentation
                                 .presentationBackground(.clear)
+                                .statusBarHidden(true)
                         }
                     }
             } else {
@@ -874,31 +876,29 @@ public struct IOSMainWindow: View {
     @available(iOS 18.0, *)
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        // 展开/收回走系统 zoom 整栏形变（#90 改走 sheet）：
-        // sheet + navigationTransition(.zoom)，
+        // 展开/收回走系统 zoom 整栏形变（#91 改回真全屏）：
+        // fullScreenCover + navigationTransition(.zoom)，
         // matchedTransitionSource 登记在迷你栏容器（整栏）
         // 上（MiniPlayerBar 根视图最外层），命名空间
         // nowPlayingTransition 在本 View 层声明、源与目标
         // 共用同一实例与 ID（NowPlayingTransitionID.surface，
-        // 全软件唯一）。改走 sheet 的根因：fullScreenCover
-        // 没有系统玻璃形变面，目标页自带不透明背景在形变
-        // 首帧即呈深色卡片、背景页被盖住，与官方「玻璃卡
-        // 从迷你栏长出、背景透出、封面色后淡入」不一致；
-        // sheet 的系统玻璃是形变面本身（WWDC25：sheet
-        // 可直接从呈现控件形变，全高时玻璃渐变不透明），
-        // 播放页沉浸背景随形变淡入（见 NowPlayingView
-        // backdrop 形变不透明度）。下滑收回走系统交互式
-        // zoom（跟手拖拽驱动同一转场进度、页面收缩回整
-        // 栏、松手按速度/位置完成或回弹），顶部拖动条点
-        // 按与左边缘手势经 dismiss() 走 zoom 反向收回。
+        // 全软件唯一）。#90 的 sheet 顶部留黑边且状态栏
+        // 可见，不是真全屏；改回 fullScreenCover 后玻璃
+        // 形变面由播放页内容自带：presentationBackground
+        // 透明，内容底层是随形变淡出的玻璃材质层、沉浸
+        // 背景随形变淡入（见 NowPlayingView backdrop 形变
+        // 不透明度），形变中背景页透出、落定后真全屏且
+        // 状态栏隐藏。下滑收回走系统交互式 zoom（跟手
+        // 拖拽驱动同一转场进度、页面收缩回整栏、松手按
+        // 速度/位置完成或回弹），顶部拖动条点按与左边缘
+        // 手势经 dismiss() 走 zoom 反向收回。
         // presentationContentInteraction(.resizes)：拖拽
         // 优先收回呈现，歌词滚动与收回的仲裁由系统处理
         // （歌词滚到顶继续下拉才收回）。目标转场直接挂在
-        // sheet 内容根上，不经环境值中转、不被条件修饰符
-        // 包裹；不设 presentationBackground，系统玻璃生效。
+        // 内容根上，不经环境值中转、不被条件修饰符包裹。
         // iPad 双栏嵌入与窄分屏全屏盖层不经此呈现。
         appContent
-            .sheet(isPresented: $player.showNowPlaying) {
+            .fullScreenCover(isPresented: $player.showNowPlaying) {
                 systemNowPlayingPresentation
                     .navigationTransition(
                         .zoom(
@@ -906,9 +906,9 @@ public struct IOSMainWindow: View {
                             in: nowPlayingTransition
                         )
                     )
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.hidden)
                     .presentationContentInteraction(.resizes)
+                    .presentationBackground(.clear)
+                    .statusBarHidden(true)
             }
     }
 
@@ -1046,10 +1046,10 @@ public struct IOSMainWindow: View {
     }
 
     /// 迷你播放器 accessory 是否显示：无当前歌曲、
-    /// 设置/歌单详情链隐藏期间不出现；搜索呈现期间（搜索
-    /// tab 且停在搜索根页：系统搜索条展开、键盘弹起或收起都算）
-    /// 也不出现，底部只留系统搜索条贴在键盘上方；从搜索
-    /// push 进详情页后恢复（歌单详情链仍按自己的规则隐藏）。
+    /// 设置/歌单详情链隐藏期间不出现；搜索 tab 内任意
+    /// 深度（含 push 的歌手/歌单/专辑详情）都不出现，
+    /// 搜索流程内底部恒为搜索条形态，不与底栏来回横跳
+    /// （#91，此前 push 进详情后迷你栏恢复出现）。
     /// accessory 只有 TabView 层一份，门控按当前选中 tab 算。
     private var miniPlayerAccessoryActive: Bool {
         // 播放页呈现/收回动画期间强制保持挂载，保住 zoom 源；
@@ -1057,7 +1057,7 @@ public struct IOSMainWindow: View {
         if keepMiniPlayerMounted { return player.hasCurrentTrack }
         return player.hasCurrentTrack
             && !dockVisibility.dockHidden(for: selectedTab)
-            && !(selectedTab == .search && searchPath.isEmpty)
+            && selectedTab != .search
     }
 
     /// 系统底栏 + 滚动收缩（设置里的「滚动时收起底栏」开关控制）。
@@ -1169,6 +1169,7 @@ public struct IOSMainWindow: View {
     private func closeSearch() {
         // 回到打开搜索前的主 tab，并把搜索栈清回根，下次打开
         // 搜索是干净的搜索页。
+        dockVisibility.setSearchChromeSuppressed(false)
         let target = lastPrimaryTab
         withAnimation(.easeInOut(duration: 0.24)) {
             selectedTab = target
@@ -1182,6 +1183,7 @@ public struct IOSMainWindow: View {
     /// 副本终态重合的位置），副本随后淡出，无闪现、
     /// 无二次形变（#90 第 3 项）。
     private func closeSearchAfterChromeMorph() {
+        dockVisibility.setSearchChromeSuppressed(false)
         selectedTab = lastPrimaryTab
         popToRoot(.search)
         SearchChromeMorphStore.shared.fadeOut()
@@ -1317,14 +1319,19 @@ public struct IOSMainWindow: View {
         // 里的同名修饰符接力，保证整条链都不露底栏。
         .toolbar(dockVisibility.dockHidden(for: tab)
                  || (tab == .search && chromeMorph.isActive)
+                 || (tab == .search && (dockVisibility.searchChromeSuppressed
+                                        || !searchPath.isEmpty))
                  ? .hidden : .automatic,
                  for: .tabBar)
         .background(Color.clear)
         // 把该 tab 的底栏隐藏状态注入栈内页面（含 push 的详情页）：
         // appDestinations 据此给下级页接力隐藏系统底栏。主窗口
         // 观察 dockVisibility，状态变化时这里重算、环境随之更新。
+        // 搜索栈任意深度同隐藏（#91）：详情页不再露底栏。
         .environment(\.echoDockHidden,
-                     dockVisibility.dockHidden(for: tab))
+                     dockVisibility.dockHidden(for: tab)
+                     || (tab == .search && (dockVisibility.searchChromeSuppressed
+                                            || !searchPath.isEmpty)))
     }
 
     private func binding(for tab: IOSTab) -> Binding<NavigationPath> {
@@ -1396,6 +1403,17 @@ final class BottomDockVisibilityStore: ObservableObject {
     static let shared = BottomDockVisibilityStore()
 
     @Published private(set) var settingsActive = false
+
+    /// 搜索详情 push 期间的底栏抑制（#91）：搜索根页在
+    /// 停用搜索呈现前置位，主窗口据此在搜索栈任意深度
+    /// 隐藏系统底栏——停用呈现的 0.32 秒与 zoom 期间
+    /// 底栏不闪现，底部不与搜索条来回横跳。回到搜索
+    /// 根页（pop/切回）时由搜索根页清除。
+    @Published private(set) var searchChromeSuppressed = false
+
+    func setSearchChromeSuppressed(_ suppressed: Bool) {
+        if searchChromeSuppressed != suppressed { searchChromeSuppressed = suppressed }
+    }
 
     /// 歌单详情链：tab -> 进入深度（进入时该 tab 导航栈的
     /// path.count）。详情页出现时主窗口捕获当前 tab 与深度激活，

@@ -301,6 +301,8 @@ final class EngineAudioPlayer {
 
     func play() {
         guard hasLoadedTrack else { return }
+        engineStopTask?.cancel()
+        engineStopTask = nil
         isPlaying = true
         ensureEngineRunning()
         playerNode.play()
@@ -315,6 +317,14 @@ final class EngineAudioPlayer {
         }
     }
 
+    /// Delayed engine stop after pause: a running AVAudioEngine
+    /// renders silence at the graph rate forever and keeps the
+    /// app from ever suspending (processing-on pause in the
+    /// background drained the battery). Stopping after a short
+    /// grace keeps quick pause/resume instant; play() restarts
+    /// the engine via ensureEngineRunning.
+    private var engineStopTask: Task<Void, Never>?
+
     func pause() {
         isPlaying = false
         playerNode.pause()
@@ -324,6 +334,12 @@ final class EngineAudioPlayer {
             // Queue-ordered pause: a seek block enqueued before this
             // one replays the node, so the pause must land after it.
             node.pause()
+        }
+        engineStopTask?.cancel()
+        engineStopTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, let self, !self.isPlaying else { return }
+            if self.engine.isRunning { self.engine.stop() }
         }
     }
 

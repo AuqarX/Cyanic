@@ -37,6 +37,9 @@ final class DiagnosticLogStore: ObservableObject {
 
     private let fileManager = FileManager.default
     private let maxEntries = 500
+    /// JSON 全量落盘的合并任务：切歌突发十余次 append
+    /// 此前每次都编码最多 500 条全量原子写。
+    private var persistTask: Task<Void, Never>?
 
     private init() {
         load()
@@ -56,11 +59,26 @@ final class DiagnosticLogStore: ObservableObject {
         if entries.count > maxEntries {
             entries.removeLast(entries.count - maxEntries)
         }
-        save()
+        schedulePersist()
         appendTextLog(entry)
     }
 
+    /// JSON 落盘合并到 3 秒一次：内存 entries 即时更新
+    /// （导出走内存），文本日志仍逐条追加（用户转发的
+    /// 文件不丢行），目录修剪随合并落盘一起做。
+    private func schedulePersist() {
+        persistTask?.cancel()
+        persistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, let self else { return }
+            self.save()
+            self.trimTextLogs()
+        }
+    }
+
     func clear() {
+        persistTask?.cancel()
+        persistTask = nil
         entries.removeAll(keepingCapacity: false)
         try? fileManager.removeItem(at: fileURL)
         try? fileManager.removeItem(at: logsDirectory)
@@ -125,7 +143,8 @@ final class DiagnosticLogStore: ObservableObject {
         } else {
             try? data.write(to: url, options: .atomic)
         }
-        trimTextLogs()
+        // 目录修剪不在逐条追加时做（每次都扫目录）：
+        // 由 schedulePersist 的合并落盘统一执行。
     }
 
     private func trimTextLogs() {

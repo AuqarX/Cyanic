@@ -973,6 +973,11 @@ struct SearchView: View {
     /// 内容回到正常托管后 zoom 源才找得到；回到搜索根
     /// 时置 true 重新展开搜索条。
     @State private var searchPresented = true
+    /// 焦点抑制截止时刻（#91）：searchable 呈现（初次进入/
+    /// pop 回来重开）会让系统自动聚焦搜索框弹键盘。呈现
+    /// 后 0.6 秒内系统置起的焦点一律压回，只有用户点按
+    /// 搜索条（窗口外）才放行弹键盘。
+    @State private var focusSuppressionDeadline: Date?
     /// 待执行的详情 push 代次：侧滑接管/页面消失即递增
     /// 作废，防止延迟 push 在错误时机落栈。
     @State private var pendingPushGeneration = 0
@@ -1130,11 +1135,36 @@ struct SearchView: View {
             // 回到搜索根（详情 pop 回来/切回搜索 tab）时
             // 重新展开搜索呈现：push 前停用过呈现，查询与
             // 结果都在，搜索条形变回来与系统行为一致。
+            // 同时清除底栏抑制并武装焦点抑制：重开呈现
+            // 不许自动弹键盘，只有用户点按搜索条才弹。
             if onPushDestination != nil {
+                BottomDockVisibilityStore.shared.setSearchChromeSuppressed(false)
+                armFocusSuppression()
                 searchPresented = true
+            } else if usesSystemSearchField {
+                armFocusSuppression()
             }
             #endif
         }
+        #if os(iOS)
+        .onChange(of: searchPresented) { _, presented in
+            // 呈现重开即武装抑制（覆盖非 onAppear 的重开
+            // 路径，如系统取消搜索后再次呈现）。
+            if presented { armFocusSuppression() }
+        }
+        .onChange(of: searchFieldFocused) { _, focused in
+            guard focused else { return }
+            if let deadline = focusSuppressionDeadline, Date() < deadline {
+                // 呈现后短窗内系统自动聚焦：压回，不弹键盘；
+                // 压回后解除武装，紧接着的用户点按不再误伤。
+                searchFieldFocused = false
+                focusSuppressionDeadline = nil
+            } else {
+                // 窗口外聚焦来自用户点按搜索条：放行并解除武装。
+                focusSuppressionDeadline = nil
+            }
+        }
+        #endif
         .onDisappear {
             resignSearchInput()
             #if os(iOS)
@@ -1781,11 +1811,24 @@ struct SearchView: View {
     /// 托管下 zoom 源查找失效是详情闪现的根因，停用后
     /// 封面 zoom 与资料库/推荐/发现同一套。延迟期间侧滑
     /// 接管或页面消失即作废（代次守卫）。
+    /// 武装焦点抑制：记录呈现时刻并立即压一次焦点；
+    /// 0.6 秒窗口内系统自动聚焦会被 onChange 压回。
+    private func armFocusSuppression() {
+        #if os(iOS)
+        focusSuppressionDeadline = Date().addingTimeInterval(0.6)
+        DispatchQueue.main.async { searchFieldFocused = false }
+        #endif
+    }
+
     private func pushDestination(_ destination: Destination) {
         #if os(iOS)
         guard let onPushDestination else { return }
         pendingPushGeneration += 1
         let generation = pendingPushGeneration
+        // 先置底栏抑制再停用搜索呈现：停用后的 0.32 秒与
+        // zoom 期间系统底栏不闪现，搜索栈内底部恒定，
+        // 不与搜索条来回横跳（#91）。
+        BottomDockVisibilityStore.shared.setSearchChromeSuppressed(true)
         searchPresented = false
         resignSearchInput()
         Task { @MainActor in

@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 enum TrackRowStyle: Equatable {
     /// Artwork + album column (playlists, search, daily).
@@ -461,6 +464,9 @@ final class SpectrumBarsView: PlatformView {
     private var bars: [CALayer] = []
     private var timer: Timer?
     private var startedAt = CACurrentMediaTime()
+    #if os(iOS)
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    #endif
 
     var animating = false {
         didSet {
@@ -475,12 +481,38 @@ final class SpectrumBarsView: PlatformView {
         wantsLayer = true
         #endif
         buildBars()
+        #if os(iOS)
+        // 后台停表：音频保活使主 RunLoop 在后台继续派发，
+        // 30 Hz 定时器此前在后台对不可见的条做层变换。
+        // animating 状态保留，回前台按原状态恢复。
+        let center = NotificationCenter.default
+        lifecycleObservers.append(center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stop() }
+        })
+        lifecycleObservers.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.animating else { return }
+                self.start()
+            }
+        })
+        #endif
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    deinit { timer?.invalidate() }
+    deinit {
+        timer?.invalidate()
+        #if os(iOS)
+        for observer in lifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        #endif
+    }
 
     /// `NSView.layer` is optional; `UIView.layer` is not.
     private var hostLayer: CALayer? { layer }
@@ -528,6 +560,8 @@ final class SpectrumBarsView: PlatformView {
         let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        // 允许系统合并唤醒：条动画对 10 ms 级抖动不敏感。
+        timer.tolerance = 0.01
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }

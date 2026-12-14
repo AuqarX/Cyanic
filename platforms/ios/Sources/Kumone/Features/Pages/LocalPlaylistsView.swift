@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct ImportedPlaylistCover: View {
     let playlist: LocalPlaylist
     var size: CGFloat = 68
+    @Environment(\.scenePhase) private var scenePhase
     @State private var index = 0
 
     private var covers: [URL] {
@@ -49,6 +50,8 @@ struct ImportedPlaylistCover: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled else { return }
+                // 后台不轮换（多格实例叠加时每格都在切图）。
+                guard scenePhase == .active else { continue }
                 index = (index + 1) % max(covers.count, 1)
             }
         }

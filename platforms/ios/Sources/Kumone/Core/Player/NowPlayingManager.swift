@@ -1,6 +1,9 @@
 import Foundation
 import MediaPlayer
 import Combine
+#if os(iOS)
+import UIKit
+#endif
 
 /// System Now Playing integration: media keys, Control Center, lock-screen metadata.
 @MainActor
@@ -149,7 +152,11 @@ final class NowPlayingManager {
         ]
         for (key, value) in preservedArtwork { info[key] = value }
         applyTitleArtist()
-        publishNowPlayingInfo(elapsedOverride: sameTrack ? nil : 0)
+        // 不再对新曲写 elapsed=0：锚点取播放器实时位置
+        // （续播时为恢复点、解析中速率 0 不外推），seek
+        // 落地后由 reanchor 以引擎落点纠正。此前写 0 让
+        // 系统在解析窗口内从 0 外推，锁屏进度与声音脱节。
+        publishNowPlayingInfo()
         // Restoring metadata must not pretend that a terminated/paused app is
         // already playing. This keeps Apple's default Play affordance visible
         // and lets the next remote Play command resume the saved track.
@@ -169,7 +176,7 @@ final class NowPlayingManager {
         if let player {
             // Duration corrections keep the real position in the
             // widget snapshot too, not just the system anchor.
-            player.publishWidgetSnapshot(elapsed: sameTrack ? player.progress : 0,
+            player.publishWidgetSnapshot(elapsed: player.nowPlayingAnchorElapsed,
                                          duration: duration)
         } else {
             WidgetPlaybackBridge.publish(
@@ -327,7 +334,16 @@ final class NowPlayingManager {
         let portraitKey = MPNowPlayingInfoProperty3x4AnimatedArtwork
         let needsRetry = resolved.artworks.isEmpty
             || (keys.contains(portraitKey) && resolved.artworks[portraitKey] == nil)
-        if needsRetry, !Task.isCancelled, artworkGeneration == generation,
+        // 后台不做 1.5 秒后的全量重跑：单次尝试的结果
+        // 先交付（缺变体时静态兜底），下次播放再重试。
+        let appInForeground: Bool = {
+            #if os(iOS)
+            UIApplication.shared.applicationState == .active
+            #else
+            true
+            #endif
+        }()
+        if needsRetry, appInForeground, !Task.isCancelled, artworkGeneration == generation,
            currentTrack?.playbackKey == track.playbackKey {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             if !Task.isCancelled, artworkGeneration == generation,
@@ -423,11 +439,26 @@ final class NowPlayingManager {
         let generation = artworkGeneration
         let lowResolution = SettingsManager.shared.lockScreenAnimatedArtworkLowResolution
         Task { [weak self] in
+            // 后台把下一首预取延后到当前曲目最后 30 秒：
+            // 此前切歌后立即全量生成（下载+双变体导出），
+            // 与 LX 预解析、歌词拉取叠加成突发热源。延后
+            // 后仍在切歌前完成交付，锁屏体验不变。
+            #if os(iOS)
+            if UIApplication.shared.applicationState == .background,
+               let player = self?.player, player.duration > 0 {
+                let remaining = player.duration - player.livePlaybackTime
+                if remaining > 30 {
+                    try? await Task.sleep(for: .seconds(remaining - 30))
+                }
+            }
+            #endif
+            guard let self, !Task.isCancelled,
+                  self.artworkGeneration == generation else { return }
             var fetched: UIImage?
             if let url = next.album.picUrl?.resizedImageURL(1024) {
                 fetched = await ImageCache.shared.image(for: url)
             }
-            guard let self, !Task.isCancelled,
+            guard !Task.isCancelled,
                   self.artworkGeneration == generation else { return }
             DynamicCoverResolver.prefetch(for: next,
                                           fallbackImage: fetched ?? Self.placeholderArtwork(for: next),
@@ -641,8 +672,11 @@ final class NowPlayingManager {
     /// never moves the progress anchor.
     private func publishNowPlayingInfo(elapsedOverride: TimeInterval? = nil) {
         if let player, currentTrack != nil {
-            let rate = player.isPlaying ? Double(player.playbackRate) : 0
-            let elapsed = elapsedOverride ?? player.progress
+            // 锚点与歌词同源：引擎实时位置 + 真实出声速率。
+            // 粗粒度 progress 可滞后真实位置约半秒，不再供给
+            // 系统面。
+            let rate = player.nowPlayingAnchorRate
+            let elapsed = elapsedOverride ?? player.nowPlayingAnchorElapsed
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
             info[MPNowPlayingInfoPropertyPlaybackRate] = rate
             lastElapsedWrite = (elapsed, rate, Date())
@@ -651,6 +685,21 @@ final class NowPlayingManager {
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         logPublishedKeyStateIfChanged()
+    }
+
+    /// seek 落地后的无条件重锚：不走 updateElapsed 的漂移
+    /// 门，立即以引擎落点重写 elapsed+rate。歌词行未变化
+    /// 时普通发布不会纠正锚点，续播/切链的落点必须经
+    /// 这里与歌词对齐。
+    func reanchor(elapsed: TimeInterval, rate: Double) {
+        guard currentTrack != nil else { return }
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+        info[MPNowPlayingInfoPropertyPlaybackRate] = rate
+        applyTitleArtist()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
+        lastElapsedWrite = (elapsed, rate, Date())
+        publishWidgetProgress(elapsed, rate: rate)
     }
 
     /// Records the animated-key state actually handed to the
@@ -702,7 +751,18 @@ final class NowPlayingManager {
     private func publishWidgetProgress(_ elapsed: TimeInterval, rate: Double) {
         guard let player, player.currentTrack != nil else { return }
         let playing = rate > 0
-        let jumped = lastWidgetElapsed < 0 || abs(elapsed - lastWidgetElapsed) >= 5
+        // 后台把快照周期拉长到 30 秒：小组件按快照的
+        // updatedAt 自行外推进度，30 秒一刷不影响显示；
+        // 此前 5 秒一刷连带封面下载与双 timeline 重载，
+        // 是后台常驻耗电大头。状态变化仍即时发布。
+        let jumpThreshold: TimeInterval = {
+            #if os(iOS)
+            UIApplication.shared.applicationState == .background ? 30 : 5
+            #else
+            5
+            #endif
+        }()
+        let jumped = lastWidgetElapsed < 0 || abs(elapsed - lastWidgetElapsed) >= jumpThreshold
         guard playing != lastWidgetPlaying || jumped else { return }
         lastWidgetElapsed = elapsed
         lastWidgetPlaying = playing

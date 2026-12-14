@@ -327,7 +327,7 @@ final class PlayerService: ObservableObject {
             updateSystemLyric()
             // The sampler's sleep was scaled by the old rate.
             restartLyricSampling()
-            NowPlayingManager.shared.updateElapsed(progress, rate: Double(playbackRate))
+            NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
         }
     }
 
@@ -426,7 +426,11 @@ final class PlayerService: ObservableObject {
             queue: widgetQueueItems()
         )
         #if os(iOS)
-        if let cover = currentTrack?.album.picUrl, let url = URL(string: cover) {
+        // 封面只在曲目变化时下载一次：此前每次快照发布都
+        // 重新下载全尺寸封面写文件，后台射频永不休眠。
+        if let cover = currentTrack?.album.picUrl, cover != lastWidgetCoverURL,
+           let url = URL(string: cover) {
+            lastWidgetCoverURL = cover
             Task { await WidgetPlaybackBridge.storeCover(from: url) }
         }
         #endif
@@ -489,6 +493,8 @@ final class PlayerService: ObservableObject {
 
     private var lastProgressPersistAt = Date.distantPast
     private var lastPositionPersistAt = Date.distantPast
+    /// 小组件封面去重：同一封面 URL 只下载落盘一次。
+    private var lastWidgetCoverURL: String?
 
     func savePlaybackProgress() {
         persistState()
@@ -815,6 +821,7 @@ final class PlayerService: ObservableObject {
             self.lyricSeekRevision &+= 1
             self.persistPosition(landed)
             self.updateSystemLyric()
+            self.reanchorSystemSurfaces(landed: landed)
             if fadeIn { self.fadeVolume(to: 1, duration: 0.6) }
             if let pending = self.pendingSeek {
                 // A seek arrived while the chain was loading; apply it
@@ -880,6 +887,9 @@ final class PlayerService: ObservableObject {
                     self.persistPosition(landed)
                 }
                 self.updateSystemLyric()
+                // 系统面与歌词同锚：歌词行未变化时 updateSystemLyric
+                // 不发布，锚点必须在这里无条件纠正到落点。
+                self.reanchorSystemSurfaces(landed: self.livePlaybackTime)
             }
         }
     }
@@ -985,8 +995,12 @@ final class PlayerService: ObservableObject {
             while !Task.isCancelled {
                 guard let self, generation == self.resolveGeneration,
                       self.activeBackend == .engine else { return }
+                // 暂停即停表：此前暂停后仍 10 Hz 空转唤醒
+                // 主线程。恢复播放时 backendPlay 重启。
+                guard self.isPlaying else { return }
                 self.handlePositionTick()
-                try? await Task.sleep(for: .milliseconds(100))
+                // 后台降到 4 Hz 唤醒（tick 本体另有抽稀）。
+                try? await Task.sleep(for: .milliseconds(self.isInBackground ? 250 : 100))
             }
         }
     }
@@ -1190,6 +1204,41 @@ final class PlayerService: ObservableObject {
         return backendPosition
     }
 
+    /// 系统面（锁屏/控制中心/灵动岛经 Now Playing）的时间锚点：
+    /// 与歌词同一引擎实时位置。粗粒度 `progress` 只供 UI，
+    /// 不再供给系统面——此前锚点取 progress 可滞后真实位置
+    /// 约半秒，且新曲发布把 elapsed 写 0，系统在解析窗口内
+    /// 从 0 外推，锁屏进度与声音对不上。
+    var nowPlayingAnchorElapsed: TimeInterval { livePlaybackTime }
+
+    /// 锚点速率：只在真正出声时为播放速率；解析中或续播
+    /// seek 未落地时为 0，系统停在锚点不外推假进度，seek
+    /// 落地后由 reanchorSystemSurfaces 以落点重新锚定。
+    var nowPlayingAnchorRate: Double {
+        (isPlaying && backendHasItem && !isRestoringSeek)
+            ? Double(playbackRate) : 0
+    }
+
+    /// seek 落地后的统一重锚：系统面无条件以引擎落点重写
+    /// elapsed+rate（不等歌词行变化才纠正），歌词面强制
+    /// 刷新并重启采样环。四处表面（播放页歌词、锁屏、
+    /// 灵动岛、控制中心）从同一锚点出发。
+    private func reanchorSystemSurfaces(landed: TimeInterval) {
+        NowPlayingManager.shared.reanchor(elapsed: landed, rate: nowPlayingAnchorRate)
+        #if os(iOS)
+        refreshSystemLyricSurfaces()
+        #endif
+        restartLyricSampling()
+    }
+
+    private var isInBackground: Bool {
+        #if os(iOS)
+        UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
+    }
+
     // MARK: Backend dispatch
     //
     // Every transport/position touchpoint goes through these helpers so
@@ -1267,6 +1316,8 @@ final class PlayerService: ObservableObject {
             // node (the didSet only applies while playing).
             enginePlayer?.setRate(playbackRate)
             enginePlayer?.play()
+            // 暂停时停掉的引擎 ticker 在恢复时重启。
+            startEngineTicker(generation: resolveGeneration)
             return
         }
 #endif
@@ -1376,7 +1427,10 @@ final class PlayerService: ObservableObject {
         }
         let position = updateSystemLyric()
         if lyricSeekTarget != nil { return 0.1 }
-        guard isPlaying, !lyricsStore.lyrics.isEmpty else { return 1 }
+        // 暂停/无歌词时 5 秒背靠背即可：播放、seek、换歌、
+        // 歌词加载都会同步刷新并重启采样环，长睡不延迟
+        // 任何可见更新（此前 1 秒空转）。
+        guard isPlaying, !lyricsStore.lyrics.isEmpty else { return 5 }
         var delay: TimeInterval = 1
         if let nextTransitionTime = position.nextTransitionTime {
             let adjustedNow = karaokeTime
@@ -1471,13 +1525,13 @@ final class PlayerService: ObservableObject {
     private func pushSystemLyricSurfaces(lines: [LyricLine], highlightedID: LyricLine.ID?) {
         lastLiveActivityPushAt = Date()
         let song = currentTrack.map { Song(track: $0, neteaseID: resolvedNeteaseLyricID) }
-        // MeloX resolves highlights (and the Live Activity compact scroll)
-        // against advance-adjusted time; feed the same basis here.
-        let adjustedProgress = karaokeTime
-            + AppSettings.shared.effectiveLyricsAdvanceTime(for: lines)
+        // 高亮行按 advance 提前量计算（highlightedID 已含），
+        // 但 Live Activity 的进度条必须用引擎真实位置：此前
+        // 传 advance 调整后的进度，灵动岛进度被提前量顶偏，
+        // 与声音和锁屏对不上。
         lyricsLiveActivityController.update(
             song: song, lyrics: lines, highlightedID: highlightedID,
-            isPlaying: isPlaying, progress: adjustedProgress, duration: duration,
+            isPlaying: isPlaying, progress: livePlaybackTime, duration: duration,
             artworkData: lyricArtworkData, settings: AppSettings.shared)
         lyricsNotificationController.update(
             song: song, lyrics: lines, highlightedID: highlightedID,
@@ -1725,6 +1779,13 @@ final class PlayerService: ObservableObject {
 #endif
                 }
             }
+        // #91 冷启动迷你栏首帧在场：单曲快照的纯状态应用在
+        // init 内同步完成（只读本地文件+解码一首歌，不触碰
+        // 音频会话/远程命令中心）。此前快照应用在首帧后的
+        // startRuntime→restoreState 里，首帧 currentTrack 仍
+        // 为空，迷你栏要等运行时启动后才挂载。系统面副作用
+        // （Now Playing 元数据、歌词加载）仍留在 restoreState。
+        applyLaunchSnapshotState()
     }
 
     /// Starts the parts of the player that touch system audio and media
@@ -1753,6 +1814,8 @@ final class PlayerService: ObservableObject {
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                // 回前台恢复频谱分析（后台期间 FFT 已停）。
+                AudioSpectrum.shared.setAnalysisEnabled(true)
                 guard let self, self.currentTrack != nil else { return }
                 self.publishWidgetSnapshot()
                 // Reanchor from the engine after background suspension; a
@@ -1770,6 +1833,10 @@ final class PlayerService: ObservableObject {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    // 进后台停频谱 FFT（条不可见仍全速分析是
+                    // 后台耗电源之一）；EQ 处理在 tap 内先于
+                    // 分析执行，不受影响。
+                    AudioSpectrum.shared.setAnalysisEnabled(false)
                     self.settlePausedListeningSession()
                     // The periodic persist only runs every 5 s while
                     // playing; save once more on the way out so a
@@ -1945,9 +2012,13 @@ final class PlayerService: ObservableObject {
         // a force-quit (no willTerminate, possibly no background
         // save either) restores within a second of the kill
         // point. Skipped during seek holds, when the chain
-        // still reports the pre-seek position.
+        // still reports the pre-seek position. Background
+        // playback stretches the interval to 10 s (the
+        // enter-background / pause / track-change saves still
+        // land immediately), so the 1 Hz atomic write stops
+        // pinning the SoC awake all night.
         if isPlaying, lyricSeekTarget == nil, !isRestoringSeek,
-           Date().timeIntervalSince(lastPositionPersistAt) >= 1 {
+           Date().timeIntervalSince(lastPositionPersistAt) >= (isInBackground ? 10 : 1) {
             persistPosition(seconds)
         }
 
@@ -2001,13 +2072,17 @@ final class PlayerService: ObservableObject {
             return false
             #endif
         }()
-        if !suppressEndedPublish, abs(displayPosition - progress) > 0.45 {
+        // 后台把进度发布门放宽到约 1 Hz：锁屏进度由系统按
+        // 锚点外推，不依赖发布频率；前台保持 0.45 的细腻度。
+        if !suppressEndedPublish, abs(displayPosition - progress) > (isInBackground ? 0.95 : 0.45) {
             progress = displayPosition
             NowPlayingManager.shared.updateElapsed(
-                displayPosition,
-                rate: isPlaying ? Double(playbackRate) : 0
+                nowPlayingAnchorElapsed,
+                rate: nowPlayingAnchorRate
             )
-            if isPlaying, Date().timeIntervalSince(lastProgressPersistAt) >= 5 {
+            // 全状态落盘（编码最多 1000 首队列）后台拉长到
+            // 30 秒；队列/曲目变化与进后台瞬间另有即时保存。
+            if isPlaying, Date().timeIntervalSince(lastProgressPersistAt) >= (isInBackground ? 30 : 5) {
                 savePlaybackProgress()
             }
         }
@@ -2052,7 +2127,7 @@ final class PlayerService: ObservableObject {
                 // its timeline freezes instead of drifting.
                 if activeBackend == .engine { enginePlayer?.pause() }
                 isPlaying = false
-                NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+                NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
             }
         case .ended:
             let optionsValue = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
@@ -2072,7 +2147,7 @@ final class PlayerService: ObservableObject {
             }
             isPlaying = true
             refreshLyricsSync()
-            NowPlayingManager.shared.updateElapsed(progress, rate: Double(playbackRate))
+            NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
             DiagnosticLogStore.shared.append(
                 level: .info, category: "后台衔接",
                 message: "中断结束，已恢复播放",
@@ -2219,7 +2294,7 @@ final class PlayerService: ObservableObject {
         backendPlay()
         isPlaying = true
         refreshLyricsSync()
-        NowPlayingManager.shared.updateElapsed(progress, rate: Double(playbackRate))
+        NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
         persistState()
         return true
     }
@@ -2302,12 +2377,12 @@ final class PlayerService: ObservableObject {
         } else {
             resumeWithFade()
         }
-        NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? Double(playbackRate) : 0)
+        NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
     }
 
     func pause() {
         pauseWithFade()
-        NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+        NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
         // A user pause abandons any in-flight handoff; the prepared
         // stream stays cached for the next play.
         handoffAwaitingFirstAudio = false
@@ -2839,7 +2914,9 @@ final class PlayerService: ObservableObject {
             return
         }
         let currentKey = currentTrack?.playbackKey
-        let entries: [(track: Track, quality: String)] = peekUpcomingTracks(limit: 2)
+        // 后台只预解析下一首：第 2 首的竞速（多源 JS+HTTP
+        // 突发）等切歌后再说，曲末衔接预解析不受影响。
+        let entries: [(track: Track, quality: String)] = peekUpcomingTracks(limit: isInBackground ? 1 : 2)
             .filter { track in
                 track.playbackKey != currentKey
                     && DownloadManager.shared.record(for: track) == nil
@@ -3077,7 +3154,7 @@ final class PlayerService: ObservableObject {
     private func stopAfterPlaybackFailure() {
         isPlaying = false
         handoffAwaitingFirstAudio = false
-        NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+        NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
         endHandoffBackgroundTask(reason: "播放失败停下")
     }
 
@@ -3500,6 +3577,9 @@ final class PlayerService: ObservableObject {
                     self.persistPosition(landed)
                 }
                 self.updateSystemLyric()
+                // 系统面与歌词同锚：歌词行未变化时 updateSystemLyric
+                // 不发布，锚点必须在这里无条件纠正到落点。
+                self.reanchorSystemSurfaces(landed: self.livePlaybackTime)
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -5135,19 +5215,20 @@ final class PlayerService: ObservableObject {
         try? data.write(to: Self.positionFileURL, options: .atomic)
     }
 
-    private static var positionFileURL: URL {
+    /// 落盘路径只算一次：此前计算属性每次访问都执行
+    /// createDirectory，每秒落盘路径上多一次目录操作。
+    private static let supportDirectoryURL: URL = {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Kumone", isDirectory: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        return support.appendingPathComponent("player-position.json")
-    }
+        return support
+    }()
 
-    private static var lastTrackFileURL: URL {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Kumone", isDirectory: true)
-        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        return support.appendingPathComponent("player-last-track.json")
-    }
+    private static let positionFileURL: URL =
+        supportDirectoryURL.appendingPathComponent("player-position.json")
+
+    private static let lastTrackFileURL: URL =
+        supportDirectoryURL.appendingPathComponent("player-last-track.json")
 
     /// 同步写单曲快照（编码一首歌的开销可忽略）：完整状态
     /// 落盘与曲目变化时都走这里，保证冷启动同步恢复读到的
@@ -5198,7 +5279,18 @@ final class PlayerService: ObservableObject {
     /// 路：currentTrack 迟到赋值让迷你栏偶发不出现、主窗口
     /// 的一次性自动播放检查也常在恢复前跑完而失效。
     private func restoreState() {
-        applyLaunchSnapshot()
+        // 快照状态通常已在 init 内应用；这里补系统面副作用
+        // （init 阶段不触碰远程命令中心）。init 未应用时
+        // （如快照在 init 后才落盘的边缘情形）先补状态。
+        if launchSnapshotKey == nil {
+            applyLaunchSnapshotState()
+        }
+        if let track = currentTrack, launchSnapshotKey == track.playbackKey {
+            NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
+            Task {
+                await loadLyrics(for: track, generation: resolveGeneration)
+            }
+        }
         let stateURL = Self.stateFileURL
         let positionURL = Self.positionFileURL
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -5214,11 +5306,14 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    /// 同步应用单曲快照：只解码一首歌，开销可忽略，在
-    /// PlayerService 初始化链内完成，首帧渲染前 currentTrack
-    /// 已就绪。进度取每秒位置文件（更新鲜），快照 time 兜底；
-    /// 两者同受续播开关与曲末守卫约束（见 restoredResumeTime）。
-    private func applyLaunchSnapshot() {
+    /// 同步应用单曲快照的纯状态部分：只解码一首歌，开销可
+    /// 忽略，在 init 内完成，首帧渲染前 currentTrack 已就绪
+    /// （迷你栏首帧即挂载、zoom 源在场）。进度取每秒位置
+    /// 文件（更新鲜），快照 time 兜底；两者同受续播开关与
+    /// 曲末守卫约束（见 restoredResumeTime）。不触碰任何
+    /// 系统媒体服务——Now Playing 元数据与歌词加载由
+    /// restoreState 在 startRuntime 阶段补上。
+    private func applyLaunchSnapshotState() {
         guard let data = try? Data(contentsOf: Self.lastTrackFileURL),
               let snapshot = try? JSONDecoder().decode(PersistedLastTrack.self, from: data)
         else { return }
@@ -5234,10 +5329,6 @@ final class PlayerService: ObservableObject {
         pendingSeek = resume > 0 ? resume : nil
         launchSnapshotKey = track.playbackKey
         lastSnapshotKey = track.playbackKey
-        NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
-        Task {
-            await loadLyrics(for: track, generation: resolveGeneration)
-        }
     }
 
     /// 恢复进度口径（快照与完整恢复共用）：开关关则不恢复
@@ -5357,12 +5448,8 @@ final class PlayerService: ObservableObject {
                      preserveTrackQualityOverride: true)
     }
 
-    private static var stateFileURL: URL {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Kumone", isDirectory: true)
-        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        return support.appendingPathComponent("player-state.json")
-    }
+    private static let stateFileURL: URL =
+        supportDirectoryURL.appendingPathComponent("player-state.json")
 }
 
 /// 续播时「先定位、后播放」只执行一次：seek 回调和兜底计时器都会尝试放声。

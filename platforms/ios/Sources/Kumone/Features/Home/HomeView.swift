@@ -2198,6 +2198,7 @@ struct CoverCardBody: View {
 
 private struct RotatingCover: View {
     let urls: [URL]
+    @Environment(\.scenePhase) private var scenePhase
     @State private var index = 0
 
     var body: some View {
@@ -2211,6 +2212,9 @@ private struct RotatingCover: View {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 4_000_000_000)
                     guard !Task.isCancelled, urls.count > 1 else { return }
+                    // 后台不轮换：.task 不随后台取消，此前
+                    // 后台仍每 4 秒切图+重载图片。
+                    guard scenePhase == .active else { continue }
                     withAnimation(.easeInOut(duration: 0.45)) {
                         index = (index + 1) % urls.count
                     }

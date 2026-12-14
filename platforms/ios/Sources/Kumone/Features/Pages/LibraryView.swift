@@ -147,12 +147,17 @@ struct LibraryView: View {
     private var scrollView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Color.clear.frame(height: 0).id(Self.topAnchor)
+                // 顶部 8pt 留白做成锚点自身的高度而非 VStack
+                // 的 padding：scrollTo(.top) 的落点偏移因此为
+                // 0，与内容短于视口的段被系统钳制的偏移一致，
+                // 四段静止时横条屏幕位置与头部折叠态像素级
+                // 一致（原 padding 使高内容段落点偏移为 8，
+                // 切段时横条跳 8pt）。横条内容 Y 不变（8+16）。
+                Color.clear.frame(height: 8).id(Self.topAnchor)
                 segmentBar
                 segmentContent
                 PlayerClearanceSpacer()
             }
-            .padding(.top, 8)
             // 切段不做内容交叉动画：动画会牵动头部折叠与尾
             // 随玻璃的几何插值，顶栏在切段瞬间跳变（#85）。
         }

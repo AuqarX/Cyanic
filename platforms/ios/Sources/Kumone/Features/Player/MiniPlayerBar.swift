@@ -45,13 +45,13 @@ struct MiniPlayerBar: View {
     }
 
     /// 播放/暂停字形尺寸：恒大于下一首字形（层级差），
-    /// inline 态整体再小一号。
+    /// inline 态整体再小一号。#91 再缩小一档（20/16）。
     private var playGlyphSize: CGFloat {
-        isInline ? 19 : 24
+        isInline ? 16 : 20
     }
 
     private var nextGlyphSize: CGFloat {
-        18
+        15
     }
 
     private func barContent(_ track: Track) -> some View {
@@ -134,7 +134,10 @@ struct MiniPlayerBar: View {
                 .accessibilityLabel(L10n.string("ui.player.next"))
             }
         }
-        .padding(.horizontal, isInline ? 8 : 12)
+        // #91 左组（封面+歌名/歌手）整体右移：左内边距加大，
+        // 右端按钮内边距与安全区口径不变。
+        .padding(.leading, isInline ? 12 : 17)
+        .padding(.trailing, isInline ? 8 : 12)
         .padding(.vertical, isInline ? 4 : 8)
         .frame(maxWidth: .infinity)
         .contentShape(.rect)

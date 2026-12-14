@@ -94,6 +94,17 @@ struct NowPlayingView: View {
             let isCompact = geo.size.width < 720
             let phoneLandscape = isPhoneLandscape(size: geo.size)
             ZStack {
+                // 玻璃形变面（#91 真全屏）：fullScreenCover 无
+                // 系统玻璃，形变面由内容自带——沉浸背景淡入
+                // 前先以玻璃材质承接 zoom 形变（背景页透出），
+                // 背景落定后本层退场。嵌入常驻不呈现形变，
+                // 不挂本层。
+                if !embedded, backdropMorphOpacity < 0.999 {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .ignoresSafeArea()
+                        .opacity(1 - backdropMorphOpacity)
+                }
                 Group {
                     if embedded {
                         #if os(iOS)
@@ -869,6 +880,9 @@ struct NowPlayingView: View {
         if controlsHidden {
             withAnimation(controlsHideAnimation) { controlsHidden = false }
         }
+        // 自动隐藏环是事件驱动的：交互后重启计时，
+        // 否则环可能正处在隐藏后的长睡里。
+        startControlsAutoHideLoop()
     }
 
     private var controlsHideAnimation: Animation {
@@ -900,19 +914,28 @@ struct NowPlayingView: View {
     private func startControlsAutoHideLoop() {
         #if os(iOS)
         controlsAutoHideTask?.cancel()
+        // 事件驱动而非 250 ms 轮询：睡到隐藏期限再判定；
+        // 隐藏后长睡，交互时 noteControlsInteraction 重启
+        // 本环。播放页呈现在后台时不再 4 Hz 空转唤醒。
         controlsAutoHideTask = Task { @MainActor in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(250))
-                guard !Task.isCancelled else { return }
                 if controlsAutoHideBlocked {
                     lastControlsInteraction = Date()
                     if controlsHidden {
                         withAnimation(controlsHideAnimation) { controlsHidden = false }
                     }
-                } else if !controlsHidden,
-                          Date().timeIntervalSince(lastControlsInteraction) >= 4 {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    continue
+                }
+                let remaining = 4 - Date().timeIntervalSince(lastControlsInteraction)
+                if remaining > 0 {
+                    try? await Task.sleep(for: .seconds(remaining))
+                    continue
+                }
+                if !controlsHidden {
                     withAnimation(controlsHideAnimation) { controlsHidden = true }
                 }
+                try? await Task.sleep(for: .seconds(30))
             }
         }
         #endif
@@ -1370,9 +1393,15 @@ struct NowPlayingView: View {
         // 底部控件簇比旧版多音量条与功能行，唱盘尺寸系数
         // 相应收一档，小屏也不溢出。
         let artworkDim = min(size.width - 72, size.height * 0.36, 290)
-        return VStack(spacing: 10) {
+        // 间距显式化（原 VStack spacing 10 三段）：歌手
+        // 行距收紧 1pt 后，歌手→控件簇一段补 1pt 到
+        // 11（歌手→轨道 = 11 + 轨道顶距 7 = 18pt，参
+        // 考图 16–18），其余两段保持 10；下沉封顶的高
+        // 度账随之由 30 改 31，音质胶囊绝对位置不变。
+        return VStack(spacing: 0) {
             // 顶部让开关闭/••• 悬浮 chrome。
             Color.clear.frame(height: compactTitleTopPadding)
+            Color.clear.frame(height: 10)
 
             if showLyricsOnMobile {
                 // The full lyric page of the record player: a small record on the left returns to the turntable.
@@ -1415,7 +1444,7 @@ struct NowPlayingView: View {
                 let vinylControlsHeight = measuredHeight(.vinylControls, fallback: 270)
                 let groupHeight = turntableHeight + 10 + metaHeight
                 let branchShownHeight = size.height - compactTitleTopPadding
-                    - metaHeight - vinylControlsHeight - 30
+                    - metaHeight - vinylControlsHeight - 31
                 let shownTopSpace = max(0, (branchShownHeight - turntableHeight) / 2)
                 let topSpace = sinkCappedTopSpace(
                     screenHeight: size.height,
@@ -1448,9 +1477,11 @@ struct NowPlayingView: View {
                 }
             }
 
+            Color.clear.frame(height: 10)
             compactTrackMetaView
                 .modifier(measureHeight(.vinylMeta))
 
+            Color.clear.frame(height: 11)
             autoHideControls {
                 VStack(spacing: 14) {
                     NowPlayingScrubber(onShowQuality: {})
@@ -1653,6 +1684,9 @@ struct NowPlayingView: View {
                 onComments: { activeSheet = .comments }
             )
         }
+        // 顶距保持 10：歌手→轨道 = 10 + 轨道顶距 7 =
+        // 17pt（参考图 16–18），收紧全靠轨道在命中框内
+        // 上移，簇高不变，音质胶囊绝对位置不变。
         .padding(.top, 10)
         .padding(.bottom, 20)
         .modifier(measureHeight(.appleMusicControls))
@@ -1815,7 +1849,7 @@ struct NowPlayingView: View {
     /// line.  The source is still shown in the quality sheet, while the
     /// player keeps one stable large title + artist header in every mode.
     private var compactTrackMetaView: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 2) {
             PlayerTitleRow(
                 name: player.currentTrack?.name ?? "",
                 vipLevel: player.currentTrack?.vipLevel ?? 0,
@@ -2350,7 +2384,9 @@ private struct CompactTrackHeader: View {
                 .contentShape(Rectangle())
                 .onTapGesture { onArtworkTap?() }
 
-            VStack(alignment: .leading, spacing: 4) {
+            // 歌名/歌手行距按参考图收紧（4→2）；HStack 高
+            // 由 62pt 封面槽决定，右侧 ••• 居中位不变。
+            VStack(alignment: .leading, spacing: 2) {
                 PlayerTitleRow(
                     name: player.currentTrack?.name ?? "",
                     vipLevel: player.currentTrack?.vipLevel ?? 0,
@@ -3134,21 +3170,30 @@ struct NowPlayingScrubber: View {
         VStack(spacing: 6) {
             GeometryReader { geo in
                 let width = geo.size.width
-                ZStack(alignment: .leading) {
+                // 轨道中心上移到命中框内 10pt 处（原居中
+                // 16）：歌手名→轨道距离按参考图收紧（顶距
+                // 10 + 轨道顶 7 = 17pt），命中框高度与块
+                // 总高不变，下方胶囊与控件不动。拖动拇指
+                // 24pt 时顶边溢出命中框 2pt，GeometryReader
+                // 不裁剪、距歌手名仍有 15pt，不遮挡文字。
+                ZStack(alignment: .topLeading) {
                     Capsule()
                         .fill(.white.opacity(0.25))
                         .frame(height: trackHeight)
+                        .padding(.top, 10 - trackHeight / 2)
                     Capsule()
                         .fill(.white)
                         .frame(width: max(trackHeight, width * fraction), height: trackHeight)
+                        .padding(.top, 10 - trackHeight / 2)
                     Circle()
                         .fill(.white)
                         .frame(width: thumbDiameter, height: thumbDiameter)
                         .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
-                        .offset(x: width * fraction - thumbDiameter / 2)
+                        .offset(x: width * fraction - thumbDiameter / 2,
+                                y: 10 - thumbDiameter / 2)
                         .opacity(isHovering || isDragging ? 1 : 0)
                 }
-                .frame(maxHeight: .infinity)
+                .frame(maxHeight: .infinity, alignment: .top)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
@@ -3178,11 +3223,14 @@ struct NowPlayingScrubber: View {
                 }
             }
 
+            // 时间与音质胶囊解耦（#91）：胶囊行保持原布局
+            // 原位（行高 44、中心在块顶下 60pt），时间单独
+            // 成行贴到轨道下方（轨道底 13 + 15pt = 块顶下
+            // 28pt）。ZStack 自然高度与改前一致（胶囊 44 /
+            // 无胶囊 15），块总高不变，胶囊与下方控件的
+            // 相对关系不被带动。
+            ZStack(alignment: .top) {
             HStack(alignment: .center, spacing: 8) {
-                // 已播放时间永远不超过总时长（音源长度和曲库元数据不一致时，
-                // 播放器的真实位置可能先一步超过元数据时长）。
-                Text(Formatters.duration(elapsedDisplay))
-                    .lineLimit(1)
                 Spacer()
                 if onShowQuality != nil {
                     // 音质选择走系统原生菜单（液态玻璃胀开），
@@ -3210,7 +3258,20 @@ struct NowPlayingScrubber: View {
                     .accessibilityLabel("选择播放音质，当前为\(qualityDisplayName)")
                 }
                 Spacer()
+            }
+            // 时间行：左已播放（永远不超过总时长，音源长度
+            // 与曲库元数据不一致时真实位置可能先超过元数据
+            // 时长）、右剩余。上移 10pt 使文字顶落在块顶下
+            // 28pt（轨道底下 15pt）；不拦截触摸，进度拖动
+            // 区不受影响。
+            HStack(alignment: .center, spacing: 8) {
+                Text(Formatters.duration(elapsedDisplay))
+                    .lineLimit(1)
+                Spacer()
                 Text(remainingDisplay)
+            }
+            .offset(y: -10)
+            .allowsHitTesting(false)
             }
             .font(.system(size: 12).monospacedDigit())
             .foregroundStyle(.white.opacity(0.6))

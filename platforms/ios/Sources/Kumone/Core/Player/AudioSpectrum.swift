@@ -31,7 +31,18 @@ final class AudioSpectrum {
     /// fresh store leaves the old tap writing to one nobody reads, which it
     /// keeps alive on its own until it is finalized.
     private var store = SpectrumStore()
+    /// Mirrors the store's analysis switch so a fresh store
+    /// (created per track) inherits the background state.
+    private var analysisEnabled = true
     private init() {}
+
+    /// Background gate for the FFT: the spectrum bars are
+    /// invisible off-screen, so analysis stops entirely
+    /// (the EQ in the same tap keeps processing).
+    func setAnalysisEnabled(_ enabled: Bool) {
+        analysisEnabled = enabled
+        store.setAnalysisEnabled(enabled)
+    }
 
     /// True while the tap is actually delivering samples for the current track.
     var isLive: Bool { store.isLive }
@@ -81,7 +92,7 @@ final class AudioSpectrum {
     /// bars hold still instead of falling back while the answer is unknown.
     func beginPreparing() {
         tapState = .preparing
-        store = SpectrumStore()
+        store = SpectrumStore(analysisEnabled: analysisEnabled)
     }
 
     /// Engine-chain twin of `makeAudioMix`: hands the AVAudioEngine mixer
@@ -91,7 +102,7 @@ final class AudioSpectrum {
     /// retained `clientInfo`; a later `beginPreparing` swaps in a new
     /// store and the old feed writes to one nobody reads.
     func makeEngineTapFeed() -> @Sendable (AVAudioPCMBuffer) -> Void {
-        let fresh = SpectrumStore()
+        let fresh = SpectrumStore(analysisEnabled: analysisEnabled)
         store = fresh
         tapState = .tapped
         return { buffer in fresh.processEngineBuffer(buffer) }
@@ -132,6 +143,12 @@ private final class SpectrumStore: @unchecked Sendable {
     private let levels: UnsafeMutablePointer<Float>
     /// Whether the tap has produced audio recently.
     private let liveFlag: UnsafeMutablePointer<Int32>
+    /// FFT analysis switch (1 = analyze). The app clears it in
+    /// the background: the bars are invisible there, and running
+    /// ~86 FFTs/s on the audio thread only heats the device.
+    /// EQ processing runs ahead of analysis in the tap and is
+    /// unaffected.
+    private let analysisEnabledFlag: UnsafeMutablePointer<Int32>
 
     /// Scratch buffers — preallocated because the audio thread must not malloc.
     private let window: UnsafeMutablePointer<Float>
@@ -155,12 +172,14 @@ private final class SpectrumStore: @unchecked Sendable {
     private let windowHiDB: UnsafeMutablePointer<Float>
     private let windowLoDB: UnsafeMutablePointer<Float>
 
-    init() {
+    init(analysisEnabled: Bool = true) {
         let n = Self.fftSize
         levels = .allocate(capacity: AudioSpectrum.bandCount)
         levels.initialize(repeating: 0, count: AudioSpectrum.bandCount)
         liveFlag = .allocate(capacity: 1)
         liveFlag.initialize(to: 0)
+        analysisEnabledFlag = .allocate(capacity: 1)
+        analysisEnabledFlag.initialize(to: analysisEnabled ? 1 : 0)
         window = .allocate(capacity: n)
         mono = .allocate(capacity: n)
         ring = .allocate(capacity: n)
@@ -189,6 +208,7 @@ private final class SpectrumStore: @unchecked Sendable {
     deinit {
         levels.deallocate()
         liveFlag.deallocate()
+        analysisEnabledFlag.deallocate()
         window.deallocate()
         mono.deallocate()
         ring.deallocate()
@@ -203,6 +223,11 @@ private final class SpectrumStore: @unchecked Sendable {
     }
 
     var isLive: Bool { liveFlag.pointee != 0 }
+
+    func setAnalysisEnabled(_ enabled: Bool) {
+        analysisEnabledFlag.pointee = enabled ? 1 : 0
+        if !enabled { liveFlag.pointee = 0 }
+    }
 
     func level(at index: Int) -> Float {
         guard index >= 0, index < AudioSpectrum.bandCount else { return 0 }
@@ -359,6 +384,7 @@ private final class SpectrumStore: @unchecked Sendable {
     /// MTAudioProcessingTap path. Runs on the render thread; like
     /// `process`, it touches only preallocated buffers.
     func processEngineBuffer(_ buffer: AVAudioPCMBuffer) {
+        guard analysisEnabledFlag.pointee != 0 else { return }
         guard buffer.frameLength > 0,
               let channels = buffer.floatChannelData else { return }
         let rate = buffer.format.sampleRate
@@ -410,6 +436,7 @@ private final class SpectrumStore: @unchecked Sendable {
     }
 
     fileprivate func process(_ bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
+        guard analysisEnabledFlag.pointee != 0 else { return }
         guard frames > 0 else { return }
         let abl = UnsafeMutableAudioBufferListPointer(bufferList)
         guard let first = abl.first, let raw = first.mData else { return }
