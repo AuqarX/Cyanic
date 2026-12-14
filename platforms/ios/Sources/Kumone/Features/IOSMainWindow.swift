@@ -1495,19 +1495,40 @@ struct IOSMiniPlayerBar: View {
 
     /// accessory 态的显式高度：内容是 GeometryReader，没有
     /// 固有高度，accessory 容器按内容理想尺寸定高时会塌陷
-    /// 或跳变，所以这里钉死——展开态 52、行内态 44。
+    /// 或跳变，所以这里钉死——展开态 52、行内态 44。高度
+    /// 跟稳定 placement 走（见 stableInlinePlacement），不
+    /// 跟瞬时值，避免收起落位时高度先塌后涨。
     private var accessoryHeight: CGFloat {
-        accessoryPlacement == .inline ? 44 : 52
+        stableInlinePlacement ? 44 : 52
     }
+
+    /// 系统当前报告的 placement 是否行内（瞬时值，只作稳
+    /// 定态的输入，不直接驱动布局）。
+    private var placementInlineNow: Bool {
+        accessoryPlacement == .inline
+    }
+
+    /// 稳定 placement：播放页呈现与收起落位期间冻结。收起
+    /// 时 accessory 在展开/行内容器间重挂载，系统瞬时报
+    /// 行内态——若直接驱动布局，下一首会被门控移除、封面
+    /// 与字号切行内指标，落位后 placement 恢复才补显，胶
+    /// 囊出现「只有封面歌名、控件与第二行迟到」的中间态
+    /// （2026-12-14 真机视频）。呈现期间底栏不可滚动、
+    /// placement 本就不会真变，冻结到落位后 0.8s 再同步
+    /// 瞬时值，胶囊从落位第一帧起就是完整形态；zoom 源
+    /// 快照与落位后的真实栏布局一致，不再补显跳变。
+    @State private var stableInlinePlacement = false
+    @State private var placementFrozen = false
 
     /// 行内窄形态（accessory 收进底栏行）：收起下一首、控件
     /// 取窄宽，与旧 inlineAccessory 呈现同一套压缩规则。
     /// 封面/字号/间距等指标一律由它驱动：accessory 行内态
     /// presentation 是 .bottomAccessory，只看 presentation
     /// 会漏掉行内压缩（#55 真机反馈：44 高胶囊里仍用展开
-    /// 态指标，挤且不居中）。
+    /// 态指标，挤且不居中）。accessory 呈现读稳定态，瞬时
+    /// placement 翻转不进布局。
     private var isInlinePlacement: Bool {
-        presentation.isInline || accessoryPlacement == .inline
+        presentation.isInline || stableInlinePlacement
     }
 
     /// 是否 accessory 呈现（高度由 accessoryHeight 钉死）：
@@ -1608,6 +1629,28 @@ struct IOSMiniPlayerBar: View {
                 ignoreCurrentDrag = false
                 capsuleOffset = 0
             }
+            // 稳定 placement 同步：出现时先对齐瞬时值；未冻
+            // 结时跟随系统 placement（滚动收起底栏的真变化）；
+            // 播放页一呈现就冻结，收起落位 0.8s 后解冻并同
+            // 步，期间重挂载的瞬时行内报告不进布局。
+            .onAppear {
+                stableInlinePlacement = placementInlineNow
+            }
+            .onChange(of: placementInlineNow) { _, inline in
+                if !placementFrozen {
+                    stableInlinePlacement = inline
+                }
+            }
+            .task(id: player.showNowPlaying) {
+                if player.showNowPlaying {
+                    placementFrozen = true
+                } else if placementFrozen {
+                    try? await Task.sleep(for: .milliseconds(800))
+                    guard !Task.isCancelled else { return }
+                    placementFrozen = false
+                    stableInlinePlacement = placementInlineNow
+                }
+            }
     }
 
     @ViewBuilder
@@ -1702,7 +1745,11 @@ struct IOSMiniPlayerBar: View {
                 .buttonStyle(.pressable)
                 .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
-                if !isInlinePlacement && !presentation.isCompact && geo.size.width >= 220 {
+                // 下一首只认稳定 placement 与紧凑呈现：不再用
+                // 瞬时测量宽度门控——收起重挂载时容器宽度瞬
+                // 时偏窄，宽度门控会让下一首在落位后才补显。
+                // 真窄形态就是行内 placement，已由稳定态覆盖。
+                if !isInlinePlacement && !presentation.isCompact {
                     // 下一首不整颗消失：宽度随形变连续收窄到 0 并裁剪，
                     // 容器变窄时它被挤出去，而不是中途淡出换布局。
                     // 宽度里含原来它与暂停键之间的 2pt 间距。
@@ -2024,6 +2071,14 @@ private struct MiniMarqueeLine: View {
         GeometryReader { geo in
             let width = geo.size.width
             let needed = (text as NSString).size(withAttributes: [.font: uiFont]).width
+            if width <= 0 {
+                // 瞬时零宽（accessory 重挂载的首帧布局）：直
+                // 接渲染文字，不走零宽 frame + 裁剪，否则整
+                // 行在落位后才补显；宽度一到真实值即切回跑
+                // 马灯布局。
+                label
+                    .frame(height: geo.size.height, alignment: .leading)
+            } else {
             ZStack(alignment: .leading) {
                 if needed > width + 2 {
                     // 走系统原生帧率（nil = 每 vsync、ProMotion
@@ -2050,6 +2105,7 @@ private struct MiniMarqueeLine: View {
             }
             .frame(width: width, height: geo.size.height, alignment: .leading)
             .clipped()
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: ceil(uiFont.lineHeight))
