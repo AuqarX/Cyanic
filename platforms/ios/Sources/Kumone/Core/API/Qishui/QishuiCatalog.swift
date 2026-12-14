@@ -535,8 +535,9 @@ enum QishuiCatalogService {
     ]
 
     /// 推荐流需要登录态，未显式传入时读取当前汽水账号的 Cookie。
+    /// 等启动恢复完成再读，避免冷启动首帧后立刻请求时误判未登录。
     private static func currentAccountCookie() async -> String? {
-        await MainActor.run { QishuiSessionStore.shared.credential?.accountCookie }
+        await QishuiSessionStore.shared.restoredCredential()?.accountCookie
     }
 
     /// 场景列表和榜单在短时间内不会变。汽水每个请求都要过一次外部签名服务，

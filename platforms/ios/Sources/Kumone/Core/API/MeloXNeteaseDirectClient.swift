@@ -164,7 +164,18 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
 
     private let cookieLock = NSLock()
     private var cookies: [String: String] = [:]
+    /// False until the persisted jar has been read. The read
+    /// starts on a background queue in `init`; the first
+    /// synchronous access finishes it inline if the background
+    /// read has not landed yet, so `isLoggedIn` semantics are
+    /// unchanged while the common case keeps the file read off
+    /// the launch path entirely.
+    private var cookiesLoaded = false
     private let cookieFileURL: URL
+    /// Serial queue for jar writes so a `Set-Cookie` absorption
+    /// never writes the file on the caller's thread.
+    private let persistQueue = DispatchQueue(label: "moumusic.netease.cookies",
+                                             qos: .utility)
 
     private init() {
         let config = URLSessionConfiguration.default
@@ -187,12 +198,38 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
 
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Kumone", isDirectory: true)
-        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         cookieFileURL = support.appendingPathComponent("cookies.json")
+        // Directory creation + jar read off the caller's thread:
+        // this client is first touched while the root view is
+        // being built (login-state reads), and neither belongs
+        // on the first frame.
+        persistQueue.async { [weak self] in
+            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            self?.loadCookiesIfNeeded()
+        }
+    }
+
+    /// Reads the persisted jar exactly once, under the lock, so
+    /// a synchronous access racing the background read waits
+    /// for the real jar instead of observing an empty one (a
+    /// false "signed out" during bootstrap would stick). The
+    /// jar is a few KB; the wait only ever happens inside the
+    /// first moments after the client is created, and the
+    /// background read normally wins. Values already in memory
+    /// (a login completing before the read) are newer and win
+    /// the merge.
+    private func loadCookiesIfNeeded() {
+        cookieLock.lock()
+        defer { cookieLock.unlock() }
+        guard !cookiesLoaded else { return }
+        cookiesLoaded = true
+        var merged: [String: String] = [:]
         if let data = try? Data(contentsOf: cookieFileURL),
            let stored = try? JSONDecoder().decode([String: String].self, from: data) {
-            cookies = stored
+            merged = stored
         }
+        for (key, value) in cookies { merged[key] = value }
+        cookies = merged
     }
 
     // MARK: - Cookie jar (Echo login-session storage)
@@ -200,11 +237,13 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
     var isLoggedIn: Bool { cookie(named: "MUSIC_U") != nil }
 
     func cookie(named name: String) -> String? {
+        loadCookiesIfNeeded()
         cookieLock.lock(); defer { cookieLock.unlock() }
         return cookies[name]
     }
 
     func setCookies(_ new: [String: String]) {
+        loadCookiesIfNeeded()
         cookieLock.lock()
         for (key, value) in new { cookies[key] = value }
         let snapshot = cookies
@@ -213,6 +252,9 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
     }
 
     func clearAuthCookies() {
+        // Load first: clearing an unloaded jar would let the
+        // pending background read resurrect the auth cookies.
+        loadCookiesIfNeeded()
         cookieLock.lock()
         cookies.removeValue(forKey: "MUSIC_U")
         cookies.removeValue(forKey: "__csrf")
@@ -222,12 +264,16 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
     }
 
     private func persist(_ snapshot: [String: String]) {
-        if let data = try? JSONEncoder().encode(snapshot) {
-            try? data.write(to: cookieFileURL, options: .atomic)
+        let url = cookieFileURL
+        persistQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
     private var cookieValues: [String: String] {
+        loadCookiesIfNeeded()
         cookieLock.lock(); defer { cookieLock.unlock() }
         return cookies
     }

@@ -51,29 +51,81 @@ enum PlaylistImportError: LocalizedError {
 final class LocalPlaylistStore: ObservableObject {
     static let shared = LocalPlaylistStore()
 
-    @Published private(set) var playlists: [LocalPlaylist]
+    @Published private(set) var playlists: [LocalPlaylist] = []
+    /// False until the persisted library has been decoded off the
+    /// main actor. The store is touched while the root view is
+    /// being built, and a mirrored library can hold thousands of
+    /// tracks, so decoding it synchronously in `init` used to sit
+    /// directly on the first frame. Views show a loading state
+    /// while this is false; mutations force the load to finish
+    /// synchronously first (see `ensureLoadedForMutation`).
+    @Published private(set) var isLoaded = false
 
     private let key = "moumusic.localPlaylists.v1"
+    private var loadTask: Task<Void, Never>?
+    /// Serial queue for encode + write so a mutation never pays
+    /// the full-library JSON encode on the main actor.
+    private let persistQueue = DispatchQueue(label: "moumusic.localPlaylists.persist",
+                                             qos: .utility)
+    private var persistGeneration = 0
 
     private init() {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        if let data = UserDefaults.standard.data(forKey: key),
-           let saved = try? decoder.decode([LocalPlaylist].self, from: data) {
-            playlists = saved
-        } else {
-            playlists = []
+        loadTask = Task { [weak self] in
+            let saved = await Task.detached(priority: .userInitiated) {
+                Self.decodePersisted()
+            }.value
+            guard let self, !Task.isCancelled, !self.isLoaded else { return }
+            self.playlists = saved
+            self.isLoaded = true
+            self.loadTask = nil
         }
     }
 
+    private nonisolated static func decodePersisted() -> [LocalPlaylist] {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = UserDefaults.standard.data(forKey: "moumusic.localPlaylists.v1"),
+              let saved = try? decoder.decode([LocalPlaylist].self, from: data) else {
+            return []
+        }
+        return saved
+    }
+
+    /// Mutations must never run against the pre-load empty state:
+    /// persisting it would erase the stored library. The first
+    /// mutation finishes the load synchronously instead (user
+    /// actions happen long after the first frame, and by then the
+    /// background decode has almost always landed).
+    private func ensureLoadedForMutation() {
+        guard !isLoaded else { return }
+        loadTask?.cancel()
+        loadTask = nil
+        playlists = Self.decodePersisted()
+        isLoaded = true
+    }
+
+    /// Finishes the launch decode synchronously for readers that
+    /// must not observe the pre-load empty state (backup snapshots,
+    /// account mirror sync). No-op once loaded.
+    func ensureLoaded() {
+        ensureLoadedForMutation()
+    }
+
     func playlist(id: UUID) -> LocalPlaylist? {
-        playlists.first { $0.id == id }
+        ensureLoadedForMutation()
+        return playlists.first { $0.id == id }
     }
 
     /// Replaces the local library when restoring an app-data backup.  The
     /// decoded document is already source-aware, so no provider login is
     /// needed to restore it.
     func replacePlaylists(_ newPlaylists: [LocalPlaylist]) {
+        // A backup restore replaces the library wholesale; the
+        // pending background decode must not land afterwards and
+        // overwrite the restored state.
+        loadTask?.cancel()
+        loadTask = nil
+        isLoaded = true
         playlists = newPlaylists
         persist()
     }
@@ -83,7 +135,8 @@ final class LocalPlaylistStore: ObservableObject {
     }
 
     func containsRemotePlaylist(source: String, key: String) -> Bool {
-        playlists.contains {
+        ensureLoadedForMutation()
+        return playlists.contains {
             $0.remoteSource == source && $0.remotePlaylistID == key
         }
     }
@@ -116,6 +169,7 @@ final class LocalPlaylistStore: ObservableObject {
         revision: Int,
         tracks: [Track]
     ) -> (id: UUID, inserted: Bool, changed: Bool) {
+        ensureLoadedForMutation()
         let normalizedTracks = tracks.map { $0.normalizedForLXPlayback() }
         if let index = playlists.firstIndex(where: {
             $0.remoteSource == source && $0.remotePlaylistID == remoteKey
@@ -154,6 +208,7 @@ final class LocalPlaylistStore: ObservableObject {
     @discardableResult
     func create(name: String, tracks: [Track] = [], coverURL: String? = nil,
                 sourceName: String? = nil) -> UUID? {
+        ensureLoadedForMutation()
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let playlist = LocalPlaylist(name: trimmed, coverURL: coverURL,
@@ -164,6 +219,7 @@ final class LocalPlaylistStore: ObservableObject {
     }
 
     func rename(id: UUID, name: String) {
+        ensureLoadedForMutation()
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let index = playlists.firstIndex(where: { $0.id == id }) else { return }
         playlists[index].name = trimmed
@@ -171,16 +227,19 @@ final class LocalPlaylistStore: ObservableObject {
     }
 
     func delete(id: UUID) {
+        ensureLoadedForMutation()
         playlists.removeAll { $0.id == id }
         persist()
     }
 
     func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+        ensureLoadedForMutation()
         playlists.move(fromOffsets: source, toOffset: destination)
         persist()
     }
 
     func add(_ track: Track, to playlistID: UUID) {
+        ensureLoadedForMutation()
         guard let index = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         let key = trackKey(track)
         guard !playlists[index].tracks.contains(where: { trackKey($0) == key }) else {
@@ -197,6 +256,7 @@ final class LocalPlaylistStore: ObservableObject {
     /// same source-aware key as the single-track API.
     @discardableResult
     func add(_ tracks: [Track], to playlistID: UUID) -> Int {
+        ensureLoadedForMutation()
         guard let index = playlists.firstIndex(where: { $0.id == playlistID }) else { return 0 }
 
         var existingKeys = Set(playlists[index].tracks.map(trackKey))
@@ -213,6 +273,7 @@ final class LocalPlaylistStore: ObservableObject {
     }
 
     func remove(_ track: Track, from playlistID: UUID) {
+        ensureLoadedForMutation()
         guard let index = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         let key = trackKey(track)
         playlists[index].tracks.removeAll { trackKey($0) == key }
@@ -220,6 +281,7 @@ final class LocalPlaylistStore: ObservableObject {
     }
 
     func remove(_ tracks: [Track], from playlistID: UUID) {
+        ensureLoadedForMutation()
         guard let index = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         let keys = Set(tracks.map(trackKey))
         guard !keys.isEmpty else { return }
@@ -245,12 +307,26 @@ final class LocalPlaylistStore: ObservableObject {
         return text
     }
 
+    /// Encode + write off the main actor. The snapshot is taken
+    /// synchronously (value types, so it cannot drift), the
+    /// generation counter drops writes that a newer mutation has
+    /// already superseded, and the serial queue keeps the writes
+    /// ordered. `UserDefaults` writes are thread-safe.
     private func persist() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(playlists) else { return }
-        UserDefaults.standard.set(data, forKey: key)
-        AppDataBackupManager.shared.scheduleAutomaticBackup()
+        let snapshot = playlists
+        persistGeneration &+= 1
+        let generation = persistGeneration
+        let key = self.key
+        persistQueue.async { [weak self] in
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(snapshot) else { return }
+            UserDefaults.standard.set(data, forKey: key)
+            Task { @MainActor [weak self] in
+                guard let self, self.persistGeneration == generation else { return }
+                AppDataBackupManager.shared.scheduleAutomaticBackup()
+            }
+        }
     }
 
     private func trackKey(_ track: Track) -> String {

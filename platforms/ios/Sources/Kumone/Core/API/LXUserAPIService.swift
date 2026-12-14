@@ -74,6 +74,13 @@ final class LXUserAPIService: ObservableObject {
         let fingerprint: String
         var context: JSContext?
         var key = ""
+        /// Context creation is deferred past launch (see
+        /// `scheduleDeferredCreation`): the engine exists and
+        /// may already serve seeded capabilities, but the
+        /// JSContext and script evaluation have not run yet.
+        var creationPending = false
+        var deferredCreationTask: Task<Void, Never>?
+        var pendingSource: LXSourceStore.Source?
         var capabilities: [String: [String]] = [:]
         var qualityCapabilities: [String: [String]] = [:]
         /// Capabilities were seeded from the persisted cache, so
@@ -318,11 +325,39 @@ final class LXUserAPIService: ObservableObject {
     @Published private(set) var sourceTierSupport: Set<String> = []
     @Published private(set) var sourceSupportKnown = false
 
+    /// The bundled bridge script, read off the main actor at
+    /// service creation so the first engine creation does not
+    /// pay a synchronous file read. `loadPreloadScript` falls
+    /// back to reading it inline if creation somehow wins the
+    /// race.
+    private final class PreloadScriptBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var script: String?
+
+        var value: String? {
+            lock.lock(); defer { lock.unlock() }
+            return script
+        }
+
+        func store(_ script: String) {
+            lock.lock(); defer { lock.unlock() }
+            self.script = script
+        }
+    }
+
+    private let preloadScriptBox = PreloadScriptBox()
+
     private init() {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 30
         session = URLSession(configuration: configuration)
+        let box = preloadScriptBox
+        Task.detached(priority: .utility) {
+            guard let preloadURL = Bundle.module.url(forResource: "LXUserAPIPreload", withExtension: "js"),
+                  let preload = try? String(contentsOf: preloadURL, encoding: .utf8) else { return }
+            box.store(preload)
+        }
     }
 
 
@@ -363,7 +398,13 @@ final class LXUserAPIService: ObservableObject {
                 for engine in enginesToWarm {
                     group.addTask { @MainActor [weak self] in
                         guard let self else { return }
-                        _ = await self.activate(engine, waitTime: 5)
+                        // Warm-up must not force script evaluation
+                        // onto the launch path; it waits for the
+                        // deferred creation instead. A user
+                        // enabling a source mid-session is already
+                        // past the launch gate, so creation runs
+                        // immediately there.
+                        _ = await self.activate(engine, waitTime: 5, forceCreation: false)
                     }
                 }
             }
@@ -414,9 +455,14 @@ final class LXUserAPIService: ObservableObject {
     /// version) when needed. A failed engine is recreated on the
     /// next call, matching the old reload-on-activate behaviour.
     private func ensureEngine(for source: LXSourceStore.Source) -> SourceEngine {
-        let fingerprint = Self.fingerprint(for: source)
+        let fingerprint = fingerprint(for: source)
         if let existing = engines[source.id] {
-            if existing.fingerprint == fingerprint, existing.context != nil {
+            // A creation-pending engine is the live engine for
+            // this script version; only a settled failure (no
+            // context, not pending) is recreated, matching the
+            // old reload-on-activate behaviour.
+            if existing.fingerprint == fingerprint,
+               existing.context != nil || existing.creationPending {
                 existing.lastUsedAt = Date()
                 return existing
             }
@@ -425,13 +471,68 @@ final class LXUserAPIService: ObservableObject {
         let engine = SourceEngine(sourceID: source.id, sourceName: source.name, fingerprint: fingerprint)
         engines[source.id] = engine
         seedCapabilitiesFromCache(engine)
-        createContext(for: engine, source: source)
+        scheduleDeferredCreation(for: engine, source: source)
         evictIdleEnginesIfNeeded()
         return engine
     }
 
-    private static func fingerprint(for source: LXSourceStore.Source) -> String {
-        md5Hex(source.script + "|" + source.version)
+    /// Script fingerprints are recomputed on every engine
+    /// lookup; MD5 over a full user script (often 100 KB+) on
+    /// the main actor is wasted work when the script string is
+    /// unchanged, so remember the last fingerprint per source
+    /// and reuse it while script + version compare equal
+    /// (string equality is a memcmp, far cheaper than hashing).
+    private var fingerprintCache: [String: (script: String, version: String, fingerprint: String)] = [:]
+
+    private func fingerprint(for source: LXSourceStore.Source) -> String {
+        if let cached = fingerprintCache[source.id],
+           cached.script == source.script, cached.version == source.version {
+            return cached.fingerprint
+        }
+        let fingerprint = md5Hex(source.script + "|" + source.version)
+        fingerprintCache[source.id] = (source.script, source.version, fingerprint)
+        return fingerprint
+    }
+
+    /// Defers JSContext creation + script evaluation until the
+    /// first frame is on screen and the main actor is idle,
+    /// so a cold start never evaluates user scripts on the
+    /// first-frame path. A foreground resolve forces creation
+    /// immediately through `activate(forceCreation:)`, so
+    /// playback latency is unchanged; only the launch warm-up
+    /// (source check, support refresh) waits. The resident
+    /// engine, capability seeding and pre-parse behaviour are
+    /// untouched — only the trigger timing moves.
+    private func scheduleDeferredCreation(for engine: SourceEngine,
+                                          source: LXSourceStore.Source) {
+        engine.creationPending = true
+        engine.pendingSource = source
+        engine.deferredCreationTask = Task { @MainActor [weak self, weak engine] in
+            // Wait for the first frame to be on screen (the
+            // timing helper carries its own fallback), then a
+            // short idle beat so script evaluation does not
+            // hitch the first interactions.
+            await StartupTiming.waitForFirstFrame()
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self, let engine else { return }
+            self.performContextCreation(for: engine)
+        }
+    }
+
+    private func performContextCreation(for engine: SourceEngine) {
+        guard engine.creationPending, let source = engine.pendingSource else { return }
+        engine.creationPending = false
+        engine.pendingSource = nil
+        engine.deferredCreationTask = nil
+        createContext(for: engine, source: source)
+    }
+
+    /// Waits for a deferred creation to finish without forcing
+    /// it earlier (launch warm-up paths).
+    private func awaitCreation(of engine: SourceEngine) async {
+        if let task = engine.deferredCreationTask {
+            await task.value
+        }
     }
 
     private func createContext(for engine: SourceEngine, source: LXSourceStore.Source) {
@@ -486,6 +587,10 @@ final class LXUserAPIService: ObservableObject {
 
     private func loadPreloadScript() -> String? {
         if let preloadScript { return preloadScript }
+        if let preloaded = preloadScriptBox.value {
+            preloadScript = preloaded
+            return preloaded
+        }
         guard let preloadURL = Bundle.module.url(forResource: "LXUserAPIPreload", withExtension: "js"),
               let preload = try? String(contentsOf: preloadURL, encoding: .utf8) else { return nil }
         preloadScript = preload
@@ -493,6 +598,10 @@ final class LXUserAPIService: ObservableObject {
     }
 
     private func teardownEngine(_ engine: SourceEngine) {
+        engine.deferredCreationTask?.cancel()
+        engine.deferredCreationTask = nil
+        engine.creationPending = false
+        engine.pendingSource = nil
         engine.fallbackTask?.cancel()
         engine.fallbackTask = nil
         engine.tasks.values.forEach { $0.cancel() }
@@ -808,7 +917,7 @@ final class LXUserAPIService: ObservableObject {
     private func resolveCacheKey(for track: Track, quality: String) -> String {
         let wanted = Self.normalizedQuality(Self.requestedToken(for: quality))
         let signature = LXSourceStore.shared.playbackSources
-            .map { "\($0.id):\(Self.fingerprint(for: $0))" }
+            .map { "\($0.id):\(fingerprint(for: $0))" }
             .joined(separator: ",")
         return "\(track.playbackKey)|\(wanted)|\(signature)"
     }
@@ -1773,6 +1882,13 @@ final class LXUserAPIService: ObservableObject {
     /// call a built-in music-platform catalogue endpoint.
     func checkSelectedSource() async -> SourceCheckResult {
         ensureSelectedSourceLoaded()
+        // At launch this waits for the deferred engine creation
+        // (post-splash) instead of evaluating the script during
+        // startup; a user-triggered check after launch finds
+        // the engine already created and proceeds at once.
+        if let loadedID, let engine = engines[loadedID] {
+            await awaitCreation(of: engine)
+        }
         await waitForSourceReady()
         guard LXSourceStore.shared.selectedSource != nil else {
             return SourceCheckResult(status: .unavailable,
@@ -2220,6 +2336,11 @@ final class LXUserAPIService: ObservableObject {
     }
 
     private func waitForEngineReady(_ engine: SourceEngine, maxWait: TimeInterval) async {
+        // A deferred creation is not a failure: wait for it
+        // (without forcing it earlier) before judging readiness.
+        if engine.creationPending {
+            await awaitCreation(of: engine)
+        }
         guard engine.context != nil else { return }
         let attempts = max(1, Int(ceil(maxWait / 0.05)))
         for _ in 0..<attempts {
@@ -2325,10 +2446,25 @@ final class LXUserAPIService: ObservableObject {
     /// capabilities were seeded from the persisted cache is ready
     /// immediately; the live `init` still refreshes them in the
     /// background.
+    ///
+    /// Foreground callers (playback, downloads, lyrics) pass the
+    /// default `forceCreation: true`: a still-deferred engine is
+    /// created on the spot, exactly as it was before creation
+    /// became deferrable. Launch warm-up passes `false` and
+    /// waits for the deferred creation instead.
     private func activate(_ engine: SourceEngine,
-                          waitTime: TimeInterval = 6) async -> Bool {
+                          waitTime: TimeInterval = 6,
+                          forceCreation: Bool = true) async -> Bool {
         guard !Task.isCancelled else { return false }
         engine.lastUsedAt = Date()
+        if engine.creationPending {
+            if forceCreation {
+                engine.deferredCreationTask?.cancel()
+                performContextCreation(for: engine)
+            } else {
+                await awaitCreation(of: engine)
+            }
+        }
         if engine.isReady { return true }
         await waitForEngineReady(engine, maxWait: waitTime)
         return !Task.isCancelled && engine.isReady

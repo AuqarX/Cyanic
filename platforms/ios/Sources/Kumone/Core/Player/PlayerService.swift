@@ -1656,6 +1656,9 @@ final class PlayerService: ObservableObject {
     private var runtimeStarted = false
 
     private init() {
+        // 冷启动打点的 t0 锚点：本单例在场景搭建期最早被触达
+        // （根视图 @StateObject 初始化），在此落定进程启动时刻。
+        StartupTiming.anchorProcessStart()
         engine.actionAtItemEnd = .pause
         sleepTimer.onDeadlineReached = { [weak self] in
             self?.pause()
@@ -5033,11 +5036,6 @@ final class PlayerService: ObservableObject {
         try? data.write(to: Self.positionFileURL, options: .atomic)
     }
 
-    private func loadPersistedPosition() -> PersistedPosition? {
-        guard let data = try? Data(contentsOf: Self.positionFileURL) else { return nil }
-        return try? JSONDecoder().decode(PersistedPosition.self, from: data)
-    }
-
     private static var positionFileURL: URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Kumone", isDirectory: true)
@@ -5066,16 +5064,42 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    /// 冷启动续播恢复：界面先出、状态后补。状态文件（队列可达
+    /// 1000 首）的读取与 JSON 解码在后台完成，主线程只做解码后
+    /// 的状态赋值，不再同步阻塞首帧渲染。解码结果是 Sendable
+    /// 值拷贝，跨隔离传递安全。
     private func restoreState() {
-        guard let data = try? Data(contentsOf: Self.stateFileURL),
-              let state = try? JSONDecoder().decode(PersistedState.self, from: data)
-        else { return }
+        let stateURL = Self.stateFileURL
+        let positionURL = Self.positionFileURL
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let data = try? Data(contentsOf: stateURL),
+                  let state = try? JSONDecoder().decode(PersistedState.self, from: data)
+            else { return }
+            let position = (try? Data(contentsOf: positionURL)).flatMap {
+                try? JSONDecoder().decode(PersistedPosition.self, from: $0)
+            }
+            await MainActor.run {
+                self?.applyRestoredState(state, position: position)
+            }
+        }
+    }
+
+    private func applyRestoredState(_ state: PersistedState, position: PersistedPosition?) {
+        // 解码在后台进行，窗口极短但真实存在：若用户已抢先播放
+        // （队列/当前曲已被新播放占用），恢复不得覆盖正在播的
+        // 状态；最近播放同理只在仍为空时回填。
+        guard currentTrack == nil, queue.isEmpty else { return }
         // Recents outlive the queue: restore them before bailing out on an
         // empty queue, or the next played track persists an empty list over
         // them and the Dock menu loses its history for good.
-        recentContexts = Array((state.recentContexts ?? []).prefix(Self.recentContextsLimit))
-        recentTracks = Array((state.recentTracks ?? []).prefix(Self.recentTracksLimit))
-        guard !state.queue.isEmpty else { return }
+        if recentContexts.isEmpty, recentTracks.isEmpty {
+            recentContexts = Array((state.recentContexts ?? []).prefix(Self.recentContextsLimit))
+            recentTracks = Array((state.recentTracks ?? []).prefix(Self.recentTracksLimit))
+        }
+        guard !state.queue.isEmpty else {
+            StartupTiming.mark("续播状态恢复完成")
+            return
+        }
         queue = state.queue
         // Upgrading from a build that had no on-device recents: seed the list
         // from the last persisted queue so the page is not empty.
@@ -5105,7 +5129,7 @@ final class PlayerService: ObservableObject {
             // The per-second position file is fresher than the 5 s
             // snapshot; prefer it when it names this track. Both are
             // gated by the same resume setting and end-of-track guard.
-            let positionFileTime = loadPersistedPosition().flatMap { record in
+            let positionFileTime = position.flatMap { record in
                 record.key == activeQueue[idx].playbackKey ? record.time : nil
             }
             let savedTime = SettingsManager.shared.resumePlaybackPosition
@@ -5123,6 +5147,7 @@ final class PlayerService: ObservableObject {
                 await loadLyrics(for: restoredTrack, generation: resolveGeneration)
             }
         }
+        StartupTiming.mark("续播状态恢复完成")
     }
 
     private static var stateFileURL: URL {

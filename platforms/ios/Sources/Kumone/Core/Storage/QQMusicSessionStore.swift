@@ -48,16 +48,47 @@ final class QQMusicSessionStore: ObservableObject {
     /// missing-skey session must not re-renew on every read.
     private var lastRenewalAt: Date?
 
+    /// Completes once the persisted cookie has been read back.
+    /// Async entry points (`freshCookie`, `refreshProfile`) await
+    /// it so playback never misses a session that is still being
+    /// restored; synchronous readers simply see the signed-out
+    /// state for the first moments after launch.
+    private var restoreTask: Task<Void, Never>?
+    private var profileRefreshTask: Task<Void, Never>?
+
     private init() {
-        storedCookie = ProviderSessionSupport.readCookie(service: keychainService)
         // A Keychain value is only a persisted candidate.  Do not expose it
         // as a valid account until QQ Music accepts the credential.
         isLoggedIn = false
-        if storedCookie != nil {
-            Task { @MainActor [weak self] in
-                await self?.refreshProfile()
+        // The Keychain read used to run synchronously here, while
+        // the root view was being built. Restore it in a task
+        // instead: the interface comes up signed-out and the
+        // session state lands right after, then profile
+        // validation runs as before.
+        let revisionAtStart = sessionRevision
+        restoreTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let restored = ProviderSessionSupport.readCookie(service: self.keychainService)
+            // A sign-in/out that raced the restore wins: both bump
+            // `sessionRevision` and set `storedCookie` themselves.
+            guard self.sessionRevision == revisionAtStart, self.storedCookie == nil else {
+                self.restoreTask = nil
+                return
+            }
+            self.storedCookie = restored
+            self.restoreTask = nil
+            if restored != nil {
+                // Separate task: `refreshProfile` awaits the
+                // restore, so awaiting it here would deadlock.
+                Task { @MainActor [weak self] in
+                    await self?.refreshProfile()
+                }
             }
         }
+    }
+
+    private func awaitRestore() async {
+        if let restoreTask { await restoreTask.value }
     }
 
     func signIn(cookie rawCookie: String) async throws {
@@ -135,6 +166,7 @@ final class QQMusicSessionStore: ObservableObject {
     /// the official LoginServer route; on failure the saved cookie
     /// is returned unchanged and the caller surfaces QQ's rejection.
     func freshCookie() async -> String? {
+        await awaitRestore()
         guard let storedCookie else { return nil }
         guard needsRenewal(storedCookie) else { return storedCookie }
         if let refreshTask { return await refreshTask.task.value ?? storedCookie }
@@ -205,7 +237,22 @@ final class QQMusicSessionStore: ObservableObject {
         return false
     }
 
+    /// Single-flight: the launch restore, the session-refresh
+    /// coordinator and the profile page can all ask at once;
+    /// they share one profile request instead of racing three.
     func refreshProfile() async {
+        if let profileRefreshTask {
+            await profileRefreshTask.value
+            return
+        }
+        let task = Task { await performRefreshProfile() }
+        profileRefreshTask = task
+        await task.value
+        profileRefreshTask = nil
+    }
+
+    private func performRefreshProfile() async {
+        await awaitRestore()
         guard storedCookie != nil else { return }
         // Renew an incomplete/expired musickey first; the profile
         // endpoint rejecting an expired key must not strand the

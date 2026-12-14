@@ -440,7 +440,10 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var playlistsSegment: some View {
-        if isLoading, playlistEntries.isEmpty {
+        // The local library decodes off the main actor at
+        // launch; treat "not decoded yet" as loading so the
+        // empty state never flashes before the playlists land.
+        if isLoading || !store.isLoaded, playlistEntries.isEmpty {
             ProgressView()
                 .frame(maxWidth: .infinity, minHeight: 300)
         } else {

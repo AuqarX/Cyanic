@@ -341,7 +341,7 @@ struct LikedSongsView: View {
         VStack(alignment: .leading, spacing: 8) {
             DetailTracksHeader(count: visibleTracks.count)
 
-            if isLoading && tracks.isEmpty {
+            if (isLoading || (current == .local && !favorites.isLoaded)) && tracks.isEmpty {
                 DetailLoadingState(text: "正在读取\(current.rawValue)红心歌曲")
             } else if let errorMessage, tracks.isEmpty {
                 ErrorStateView(message: errorMessage) { Task { await load(force: true) } }
@@ -499,7 +499,10 @@ struct LikedSongsView: View {
     /// available, skipping the list round-trip before the detail fetch.
     private func qqTracks() async throws -> [Track] {
         #if os(iOS)
-        guard let cookie = qqMusic.cookie else { return [] }
+        // `freshCookie` waits for the launch restore, so a
+        // still-restoring session is not mistaken for signed-out
+        // (and cached as an empty list).
+        guard let cookie = await qqMusic.freshCookie() else { return [] }
         let likedID: String?
         let account = PlaylistAccountFingerprint.cookie(platform: .tx, cookie: cookie)
         if let entry = await MainActor.run(body: {

@@ -66,8 +66,26 @@ final class AccountStore: ObservableObject {
         vipInfo = await NeteaseAPI.vipInfo()
     }
 
+    /// In-flight bootstrap, shared by every caller: the launch
+    /// coordinator and the scene-active handler used to start
+    /// two overlapping bootstraps (profile + VIP + library
+    /// fetched twice) because `profile` stays nil until the
+    /// first one lands.
+    private var bootstrapTask: Task<Void, Never>?
+
     /// Called at launch and after login succeeds.
     func bootstrap() async {
+        if let bootstrapTask {
+            await bootstrapTask.value
+            return
+        }
+        let task = Task { await performBootstrap() }
+        bootstrapTask = task
+        await task.value
+        bootstrapTask = nil
+    }
+
+    private func performBootstrap() async {
         defer { isBootstrapped = true }
         guard hasAuthCookie else {
             profile = nil
@@ -86,8 +104,12 @@ final class AccountStore: ObservableObject {
             ListeningSyncStore.shared.markSignedOut()
             return
         }
-        vipInfo = await NeteaseAPI.vipInfo()
+        // VIP membership and the library refresh are independent;
+        // run them together so the playlist list is not held
+        // behind the membership round-trip.
+        async let vip = NeteaseAPI.vipInfo()
         await refreshLibrary()
+        vipInfo = await vip
         await ListeningSyncStore.shared.refreshRemoteRecords(uid: profile.userId)
     }
 
@@ -294,6 +316,10 @@ final class AccountStore: ObservableObject {
     }
 
     private func syncImportedPlaylistCopies() async {
+        // The local library decodes off the main actor at launch;
+        // finish it before reading so a still-decoding library is
+        // not mistaken for "no mirrored playlists".
+        LocalPlaylistStore.shared.ensureLoaded()
         let mirrored = LocalPlaylistStore.shared.playlists.filter {
             $0.remoteSource == "netease" && $0.remotePlaylistID != nil
         }
@@ -311,6 +337,7 @@ final class AccountStore: ObservableObject {
         _ candidates: [PlaylistSummary],
         force: Bool
     ) async -> PlaylistSyncReport {
+        LocalPlaylistStore.shared.ensureLoaded()
         guard !candidates.isEmpty else {
             lastPlaylistSyncAt = .now
             return PlaylistSyncReport(inserted: 0, updated: 0, unchanged: 0, failed: [])

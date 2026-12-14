@@ -69,6 +69,38 @@ struct MoumusicEqualizerCustomPreset: Identifiable, Codable, Hashable {
 /// no SwiftUI view is involved in sample processing.
 final class MoumusicEqualizer: ObservableObject {
     static let shared = MoumusicEqualizer()
+
+    /// The live instance once something has actually created
+    /// it. Lets launch code clear the persisted vocal steps
+    /// without instantiating the equalizer (and its defaults
+    /// reads + coefficient rebuild) on the startup path.
+    private final class LiveInstanceBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var instance: MoumusicEqualizer?
+
+        var live: MoumusicEqualizer? {
+            lock.lock(); defer { lock.unlock() }
+            return instance
+        }
+
+        func register(_ equalizer: MoumusicEqualizer) {
+            lock.lock(); defer { lock.unlock() }
+            instance = equalizer
+        }
+    }
+
+    private static let liveInstanceBox = LiveInstanceBox()
+
+    /// Zeroes the vocal-separation steps: on the live instance
+    /// when one exists, otherwise directly in the persisted
+    /// value the instance will read when it is created.
+    static func clearVocalSteps() {
+        if let live = liveInstanceBox.live {
+            live.setVocalSteps(0)
+        } else {
+            UserDefaults.standard.set(0, forKey: vocalStepsKey)
+        }
+    }
     static let bandFrequencies: [Double] = [31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000]
     static let maximumGain: Double = 12
 
@@ -164,6 +196,7 @@ final class MoumusicEqualizer: ObservableObject {
         processingPreampLinear = Self.linearGain(for: preampGain)
         processingBalance = Float(balance)
         rebuildCoefficientsLocked(using: normalizedGains)
+        Self.liveInstanceBox.register(self)
     }
 
     func setEnabled(_ enabled: Bool) {

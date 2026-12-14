@@ -51,14 +51,41 @@ final class BackgroundImageStore: ObservableObject {
         return image ?? darkImage
     }
 
+    /// Bumped per slot by `save`/`clear` so a slow background
+    /// restore can never overwrite a wallpaper the user changed
+    /// meanwhile (changing the light one must not drop the dark
+    /// restore, and vice versa).
+    private var lightRestoreGeneration = 0
+    private var darkRestoreGeneration = 0
+
     private init() {
         photoSelection = nil
         darkPhotoSelection = nil
         blurRadius = UserDefaults.standard.object(forKey: Keys.blurRadius) as? Double ?? 8
         syncToPlayer = UserDefaults.standard.object(forKey: Keys.syncToPlayer) as? Bool ?? true
         syncToApp = UserDefaults.standard.object(forKey: Keys.syncToApp) as? Bool ?? true
-        image = loadStoredImage(pathKey: Keys.path, fallbackKey: Keys.fallbackData, fileName: fileName)
-        darkImage = loadStoredImage(pathKey: Keys.darkPath, fallbackKey: Keys.darkFallbackData, fileName: darkFileName)
+        // The wallpapers themselves (file read, possible base64
+        // fallback decode + rewrite) load off the main actor:
+        // this store is touched while the root view is built, and
+        // the shell simply paints without a wallpaper until the
+        // images land a moment later.
+        Task { [weak self] in
+            let restored = await Task.detached(priority: .userInitiated) {
+                (light: Self.loadStoredImageData(pathKey: Keys.path,
+                                                 fallbackKey: Keys.fallbackData,
+                                                 fileName: "wallpaper.jpg"),
+                 dark: Self.loadStoredImageData(pathKey: Keys.darkPath,
+                                                fallbackKey: Keys.darkFallbackData,
+                                                fileName: "wallpaper-dark.jpg"))
+            }.value
+            guard let self else { return }
+            if self.lightRestoreGeneration == 0, let light = restored.light {
+                self.image = UIImage(data: light)
+            }
+            if self.darkRestoreGeneration == 0, let dark = restored.dark {
+                self.darkImage = UIImage(data: dark)
+            }
+        }
     }
 
     func importSelection() async {
@@ -112,6 +139,7 @@ final class BackgroundImageStore: ObservableObject {
 
     @discardableResult
     func save(data: Data, dark: Bool = false) -> Bool {
+        if dark { darkRestoreGeneration &+= 1 } else { lightRestoreGeneration &+= 1 }
         guard let normalized = normalizedJPEG(from: data) else { return false }
         let name = dark ? darkFileName : fileName
         let pathKey = dark ? Keys.darkPath : Keys.path
@@ -133,6 +161,7 @@ final class BackgroundImageStore: ObservableObject {
     }
 
     func clear(dark: Bool = false) {
+        if dark { darkRestoreGeneration &+= 1 } else { lightRestoreGeneration &+= 1 }
         let pathKey = dark ? Keys.darkPath : Keys.path
         let fallbackKey = dark ? Keys.darkFallbackData : Keys.fallbackData
         if let path = UserDefaults.standard.string(forKey: pathKey) {
@@ -164,19 +193,42 @@ final class BackgroundImageStore: ObservableObject {
         return directory.appendingPathComponent(fileName ?? self.fileName)
     }
 
-    private func loadStoredImage(pathKey: String, fallbackKey: String, fileName: String) -> UIImage? {
+    /// Background-safe twin of the old synchronous loader: file
+    /// read and the base64 fallback decode happen off the main
+    /// actor; only the `UIImage` creation and publication stay on
+    /// it. A file that exists but does not decode as an image
+    /// falls through to the base64 fallback exactly as before.
+    private nonisolated static func loadStoredImageData(pathKey: String,
+                                                        fallbackKey: String,
+                                                        fileName: String) -> Data? {
         if let path = UserDefaults.standard.string(forKey: pathKey),
-           let stored = UIImage(contentsOfFile: path) {
-            return stored
+           let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           UIImage(data: data) != nil {
+            return data
         }
         guard let encoded = UserDefaults.standard.string(forKey: fallbackKey),
               let data = Data(base64Encoded: encoded),
-              let restored = UIImage(data: data) else { return nil }
-        if let url = try? storageURL(fileName: fileName) {
+              UIImage(data: data) != nil else { return nil }
+        if let url = try? backgroundStorageURL(fileName: fileName) {
             try? data.write(to: url, options: .atomic)
             UserDefaults.standard.set(url.path, forKey: pathKey)
         }
-        return restored
+        return data
+    }
+
+    private nonisolated static func backgroundStorageURL(fileName: String) throws -> URL {
+        let directory = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        ).appendingPathComponent("EchoMusicBackground", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: nil
+        )
+        return directory.appendingPathComponent(fileName)
     }
 
     private func normalizedJPEG(from data: Data) -> Data? {

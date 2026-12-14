@@ -28,6 +28,15 @@ final class DownloadManager: NSObject, ObservableObject {
 
     @Published private(set) var records: [Record] = []
     @Published private(set) var activeDownloads: [String: ActiveDownload] = [:]
+    /// False until the download manifest has been read and
+    /// reconciled with the files on disk off the main actor.
+    /// Reading `downloads.json` plus one `fileExists` per record
+    /// used to run synchronously in `init`; playback lookups
+    /// (`record(for:)`) finish the load synchronously if they
+    /// arrive first, so a downloaded track is never mistaken for
+    /// a streaming one.
+    @Published private(set) var isLoaded = false
+    private var loadTask: Task<Void, Never>?
 
     private var tasks: [String: Task<Void, Never>] = [:]
     private var continuations: [Int: CheckedContinuation<(URL, URLResponse), Error>] = [:]
@@ -53,12 +62,43 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private override init() {
         super.init()
-        try? FileManager.default.createDirectory(at: Self.downloadDirectory,
+        loadTask = Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                Self.loadManifest()
+            }.value
+            guard let self, !Task.isCancelled, !self.isLoaded else { return }
+            self.records = loaded.records
+            self.isLoaded = true
+            self.loadTask = nil
+            if loaded.needsResave { self.save() }
+        }
+    }
+
+    private nonisolated static func loadManifest() -> (records: [Record], needsResave: Bool) {
+        try? FileManager.default.createDirectory(at: downloadDirectory,
                                                  withIntermediateDirectories: true)
-        load()
+        guard let data = try? Data(contentsOf: manifestURL),
+              let stored = try? JSONDecoder().decode([Record].self, from: data) else {
+            return ([], false)
+        }
+        let existing = stored.filter {
+            FileManager.default.fileExists(atPath: $0.fileURL.path)
+        }
+        return (existing, existing.count != stored.count)
+    }
+
+    private func ensureLoaded() {
+        guard !isLoaded else { return }
+        loadTask?.cancel()
+        loadTask = nil
+        let loaded = Self.loadManifest()
+        records = loaded.records
+        isLoaded = true
+        if loaded.needsResave { save() }
     }
 
     func record(for track: Track) -> Record? {
+        ensureLoaded()
         let key = track.normalizedForLXPlayback().playbackKey
         return records.first { $0.id == key && FileManager.default.fileExists(atPath: $0.fileURL.path) }
     }
@@ -130,6 +170,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func delete(_ record: Record) {
+        ensureLoaded()
         tasks[record.id]?.cancel()
         tasks[record.id] = nil
         activeDownloads[record.id] = nil
@@ -155,16 +196,15 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
-    private func load() {
-        guard let data = try? Data(contentsOf: Self.manifestURL),
-              let stored = try? JSONDecoder().decode([Record].self, from: data) else { return }
-        records = stored.filter { FileManager.default.fileExists(atPath: $0.fileURL.path) }
-        if records.count != stored.count { save() }
-    }
+    private let saveQueue = DispatchQueue(label: "moumusic.downloads.manifest",
+                                          qos: .utility)
 
     private func save() {
-        guard let data = try? JSONEncoder().encode(records) else { return }
-        try? data.write(to: Self.manifestURL, options: .atomic)
+        let snapshot = records
+        saveQueue.async {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: Self.manifestURL, options: .atomic)
+        }
     }
 
     private static func fileExtension(for url: URL) -> String {

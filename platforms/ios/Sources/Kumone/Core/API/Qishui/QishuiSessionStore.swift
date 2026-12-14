@@ -20,14 +20,51 @@ final class QishuiSessionStore: ObservableObject {
     let deviceId = QishuiDeviceIdentity.current
     private let keychainService = "com.moumusic.qishui.session"
 
+    /// Completes once the persisted credential has been read
+    /// back; async entry points await it so playback never
+    /// misses a session that is still being restored.
+    private var restoreTask: Task<Void, Never>?
+    private var profileRefreshTask: Task<Void, Never>?
+
     private init() {
-        restore()
-        if credential != nil {
-            isLoggedIn = true
+        // Restore off the launch path: the Keychain read and
+        // JSON decode used to run synchronously while the root
+        // view was being built. The interface comes up
+        // signed-out, the restored session lands right after
+        // (bumping `sessionRevision` so revision-keyed loads
+        // re-run), and profile validation follows as before.
+        let revisionAtStart = sessionRevision
+        restoreTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let restored = Self.decodePersisted(service: self.keychainService)
+            guard self.sessionRevision == revisionAtStart, self.credential == nil else {
+                self.restoreTask = nil
+                return
+            }
+            self.restoreTask = nil
+            guard let restored else { return }
+            self.credential = restored
+            let name = restored.nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            self.profileName = name.isEmpty ? nil : name
+            self.avatarURL = restored.avatarURL
+            self.isVIP = restored.isVIP
+            self.isLoggedIn = true
+            self.sessionRevision &+= 1
             Task { @MainActor [weak self] in
                 await self?.refreshProfile()
             }
         }
+    }
+
+    private func awaitRestore() async {
+        if let restoreTask { await restoreTask.value }
+    }
+
+    /// The restored credential, waiting for the launch restore
+    /// if it is still in flight.
+    func restoredCredential() async -> QishuiCredential? {
+        await awaitRestore()
+        return credential
     }
 
     func apply(credential: QishuiCredential, profile: QishuiProfile) {
@@ -47,7 +84,21 @@ final class QishuiSessionStore: ObservableObject {
         sessionRevision &+= 1
     }
 
+    /// Single-flight, shared by the launch restore and the
+    /// profile page.
     func refreshProfile() async {
+        if let profileRefreshTask {
+            await profileRefreshTask.value
+            return
+        }
+        let task = Task { await performRefreshProfile() }
+        profileRefreshTask = task
+        await task.value
+        profileRefreshTask = nil
+    }
+
+    private func performRefreshProfile() async {
+        await awaitRestore()
         guard credential != nil else { return }
         do {
             // refresh() 内部会把最新的昵称/VIP 状态写回本 store。
@@ -78,18 +129,14 @@ final class QishuiSessionStore: ObservableObject {
         sessionRevision &+= 1
     }
 
-    private func restore() {
-        guard let raw = ProviderSessionSupport.readCookie(service: keychainService),
+    private static func decodePersisted(service: String) -> QishuiCredential? {
+        guard let raw = ProviderSessionSupport.readCookie(service: service),
               let data = raw.data(using: .utf8),
               let stored = try? JSONDecoder().decode(QishuiCredential.self, from: data),
               stored.isValid else {
-            return
+            return nil
         }
-        credential = stored
-        let name = stored.nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        profileName = name.isEmpty ? nil : name
-        avatarURL = stored.avatarURL
-        isVIP = stored.isVIP
+        return stored
     }
 
     private func persist(_ credential: QishuiCredential) {

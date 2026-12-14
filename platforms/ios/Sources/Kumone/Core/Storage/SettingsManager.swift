@@ -579,7 +579,7 @@ final class SettingsManager: ObservableObject {
             UserDefaults.standard.set(vocalSeparationEnabled, forKey: Keys.vocalSeparation)
             // 关闭时回到原声，避免下次打开还残留上次的分离程度。
             if !vocalSeparationEnabled {
-                MoumusicEqualizer.shared.setVocalSteps(0)
+                MoumusicEqualizer.clearVocalSteps()
             }
         }
     }
@@ -634,10 +634,20 @@ final class SettingsManager: ObservableObject {
         let storedVocalSeparation = defaults.object(forKey: Keys.vocalSeparation) as? Bool ?? false
         vocalSeparationEnabled = storedVocalSeparation
         // 关闭状态下把音频侧的分量也归零，避免残留上次的分离程度。
-        if !storedVocalSeparation { MoumusicEqualizer.shared.setVocalSteps(0) }
+        // 只清持久化值/已存在的实例，不为此在启动路径上实例化均衡器。
+        if !storedVocalSeparation { MoumusicEqualizer.clearVocalSteps() }
         // Start path monitoring only after every stored property is
         // initialized: the handler captures self, which is illegal
-        // mid-initialization.
+        // mid-initialization. Defer the monitor start itself past
+        // init as well — `isCellularConnection` reads as the
+        // wireless tier until the first path update lands, which
+        // is exactly what it did while the monitor was starting.
+        Task { @MainActor [weak self] in
+            self?.startPathMonitor()
+        }
+    }
+
+    private func startPathMonitor() {
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
             Task { @MainActor [weak self] in
@@ -690,7 +700,7 @@ final class SettingsManager: ObservableObject {
         let storedVocalSeparation = defaults.object(forKey: Keys.vocalSeparation) as? Bool ?? false
         vocalSeparationEnabled = storedVocalSeparation
         // 关闭状态下把音频侧的分量也归零，避免残留上次的分离程度。
-        if !storedVocalSeparation { MoumusicEqualizer.shared.setVocalSteps(0) }
+        if !storedVocalSeparation { MoumusicEqualizer.clearVocalSteps() }
     }
 }
 

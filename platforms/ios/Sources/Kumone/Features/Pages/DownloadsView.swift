@@ -10,7 +10,11 @@ struct DownloadsView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if downloads.records.isEmpty && downloads.activeDownloads.isEmpty {
+                if !downloads.isLoaded {
+                    // Manifest still being read off the main actor.
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if downloads.records.isEmpty && downloads.activeDownloads.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "arrow.down.circle")
                             .font(.system(size: 42))

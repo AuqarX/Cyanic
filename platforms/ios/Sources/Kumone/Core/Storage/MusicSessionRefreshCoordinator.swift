@@ -22,8 +22,14 @@ public final class MusicSessionRefreshCoordinator {
 
         isRefreshing = true
         defer { isRefreshing = false }
-        await QQMusicSessionStore.shared.refreshProfile()
-        await KugouSessionStore.shared.refreshProfile()
+        // The two stores validate independently; run them
+        // together instead of serializing two network round
+        // trips. Each store's refresh is single-flight, so a
+        // launch restore already in progress is shared, not
+        // duplicated.
+        async let qqRefresh: Void = QQMusicSessionStore.shared.refreshProfile()
+        async let kugouRefresh: Void = KugouSessionStore.shared.refreshProfile()
+        _ = await (qqRefresh, kugouRefresh)
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastRefreshKey)
     }
 }

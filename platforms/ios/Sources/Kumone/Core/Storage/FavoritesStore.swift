@@ -48,31 +48,74 @@ struct FavoriteCollection: Codable, Hashable, Identifiable, Sendable {
 final class FavoritesStore: ObservableObject {
     static let shared = FavoritesStore()
 
-    @Published private(set) var items: [FavoriteCollection]
+    @Published private(set) var items: [FavoriteCollection] = []
     /// Track likes are deliberately local.  Provider account likes are still
     /// exposed by AccountStore, but pressing the heart in the player must work
     /// for every LX source without requiring a provider login.
-    @Published private(set) var tracks: [Track]
+    @Published private(set) var tracks: [Track] = []
+    /// False until both persisted lists have been decoded off the
+    /// main actor. The store is touched while the root view (and
+    /// the now-playing manager's like-command observer) is being
+    /// built; decoding the full liked-track list synchronously in
+    /// `init` used to sit on the first frame. Reads simply see
+    /// empty lists for the first moments and refresh on publish;
+    /// mutations finish the load synchronously first so a toggle
+    /// can never persist the pre-load empty state over the stored
+    /// one.
+    @Published private(set) var isLoaded = false
 
     private let storageKey = "moumusic.favoriteCollections.v1"
     private let trackStorageKey = "moumusic.favoriteTracks.v1"
+    private var loadTask: Task<Void, Never>?
+    private let persistQueue = DispatchQueue(label: "moumusic.favorites.persist",
+                                             qos: .utility)
+    private var persistGeneration = 0
 
     private init() {
+        loadTask = Task { [weak self] in
+            let decoded = await Task.detached(priority: .userInitiated) {
+                Self.decodePersisted()
+            }.value
+            guard let self, !Task.isCancelled, !self.isLoaded else { return }
+            self.items = decoded.items
+            self.tracks = decoded.tracks
+            self.isLoaded = true
+            self.loadTask = nil
+        }
+    }
+
+    private nonisolated static func decodePersisted()
+        -> (items: [FavoriteCollection], tracks: [Track]) {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let data = UserDefaults.standard.data(forKey: storageKey),
+        var items: [FavoriteCollection] = []
+        if let data = UserDefaults.standard.data(forKey: "moumusic.favoriteCollections.v1"),
            let saved = try? decoder.decode([FavoriteCollection].self, from: data) {
             items = saved.sorted { $0.updatedAt > $1.updatedAt }
-        } else {
-            items = []
         }
-
-        if let data = UserDefaults.standard.data(forKey: trackStorageKey),
+        var tracks: [Track] = []
+        if let data = UserDefaults.standard.data(forKey: "moumusic.favoriteTracks.v1"),
            let saved = try? decoder.decode([Track].self, from: data) {
             tracks = saved
-        } else {
-            tracks = []
         }
+        return (items, tracks)
+    }
+
+    private func ensureLoadedForMutation() {
+        guard !isLoaded else { return }
+        loadTask?.cancel()
+        loadTask = nil
+        let decoded = Self.decodePersisted()
+        items = decoded.items
+        tracks = decoded.tracks
+        isLoaded = true
+    }
+
+    /// Finishes the launch decode synchronously for readers that
+    /// must not observe the pre-load empty state (backup snapshots).
+    /// No-op once loaded.
+    func ensureLoaded() {
+        ensureLoadedForMutation()
     }
 
     nonisolated static func key(kind: FavoriteCollectionKind, source: String, providerID: String) -> String {
@@ -90,6 +133,7 @@ final class FavoritesStore: ObservableObject {
     /// Toggles a source-aware local favorite and returns its new state.
     @discardableResult
     func toggle(_ track: Track) -> Bool {
+        ensureLoadedForMutation()
         if let index = tracks.firstIndex(where: { $0.playbackKey == track.playbackKey }) {
             tracks.remove(at: index)
             persistTracks()
@@ -104,12 +148,20 @@ final class FavoritesStore: ObservableObject {
     /// Used by the backup importer.  De-duplicate by playbackKey so an older
     /// backup cannot create repeated rows after a newer local favorite exists.
     func replaceTracks(_ newTracks: [Track]) {
+        // Wholesale restore: the pending background decode must
+        // not land afterwards and overwrite the restored state.
+        loadTask?.cancel()
+        loadTask = nil
+        isLoaded = true
         var seen = Set<String>()
         tracks = newTracks.filter { seen.insert($0.playbackKey).inserted }
         persistTracks()
     }
 
     func replaceCollections(_ newItems: [FavoriteCollection]) {
+        loadTask?.cancel()
+        loadTask = nil
+        isLoaded = true
         items = newItems.sorted { $0.updatedAt > $1.updatedAt }
         persistCollections()
     }
@@ -118,6 +170,7 @@ final class FavoritesStore: ObservableObject {
     @discardableResult
     func toggle(kind: FavoriteCollectionKind, source: String, providerID: String,
                 name: String, coverURL: String? = nil, subtitle: String? = nil) -> Bool {
+        ensureLoadedForMutation()
         let id = Self.key(kind: kind, source: source, providerID: providerID)
         if items.contains(where: { $0.id == id }) {
             items.removeAll { $0.id == id }
@@ -133,6 +186,7 @@ final class FavoritesStore: ObservableObject {
     }
 
     func remove(_ item: FavoriteCollection) {
+        ensureLoadedForMutation()
         items.removeAll { $0.id == item.id }
         persistCollections()
     }
@@ -149,6 +203,7 @@ final class FavoritesStore: ObservableObject {
     func setCollected(kind: FavoriteCollectionKind, source: String, providerID: String,
                       name: String, coverURL: String? = nil, subtitle: String? = nil,
                       collected: Bool) {
+        ensureLoadedForMutation()
         let id = Self.key(kind: kind, source: source, providerID: providerID)
         if collected {
             if let index = items.firstIndex(where: { $0.id == id }) {
@@ -167,19 +222,41 @@ final class FavoritesStore: ObservableObject {
         persistCollections()
     }
 
+    /// Encode + write off the main actor (same discipline as
+    /// `LocalPlaylistStore.persist`): synchronous value snapshot,
+    /// generation counter so only the newest write schedules the
+    /// automatic backup, serial queue for ordering.
     private func persistCollections() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(items) else { return }
-        UserDefaults.standard.set(data, forKey: storageKey)
-        AppDataBackupManager.shared.scheduleAutomaticBackup()
+        let snapshot = items
+        persistGeneration &+= 1
+        let generation = persistGeneration
+        let key = storageKey
+        persistQueue.async { [weak self] in
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(snapshot) else { return }
+            UserDefaults.standard.set(data, forKey: key)
+            Task { @MainActor [weak self] in
+                guard let self, self.persistGeneration == generation else { return }
+                AppDataBackupManager.shared.scheduleAutomaticBackup()
+            }
+        }
     }
 
     private func persistTracks() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(tracks) else { return }
-        UserDefaults.standard.set(data, forKey: trackStorageKey)
-        AppDataBackupManager.shared.scheduleAutomaticBackup()
+        let snapshot = tracks
+        persistGeneration &+= 1
+        let generation = persistGeneration
+        let key = trackStorageKey
+        persistQueue.async { [weak self] in
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(snapshot) else { return }
+            UserDefaults.standard.set(data, forKey: key)
+            Task { @MainActor [weak self] in
+                guard let self, self.persistGeneration == generation else { return }
+                AppDataBackupManager.shared.scheduleAutomaticBackup()
+            }
+        }
     }
 }

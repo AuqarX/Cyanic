@@ -103,6 +103,12 @@ final class AppDataBackupManager: ObservableObject {
     func startAutomaticBackup() {
         refreshAvailability()
         guard automaticICloudBackup else { return }
+        // The favorites/local-playlist stores decode off the main
+        // actor at launch; finish those loads before judging
+        // whether local data exists, or a still-decoding library
+        // would look empty and trigger a cloud restore over it.
+        FavoritesStore.shared.ensureLoaded()
+        LocalPlaylistStore.shared.ensureLoaded()
         // On a new device, restore first.  Otherwise the first scheduled
         // write could replace an existing cloud snapshot with an empty local
         // library before the user has had a chance to open Settings.
@@ -210,6 +216,9 @@ final class AppDataBackupManager: ObservableObject {
     }
 
     private func makeBackupData() throws -> Data {
+        // Never snapshot the stores' pre-load empty state.
+        FavoritesStore.shared.ensureLoaded()
+        LocalPlaylistStore.shared.ensureLoaded()
         let defaults = UserDefaults.standard.dictionaryRepresentation()
         let portableSettings = defaults.filter {
             !Self.isSensitiveKey($0.key) && !Self.isBackupInternalKey($0.key)

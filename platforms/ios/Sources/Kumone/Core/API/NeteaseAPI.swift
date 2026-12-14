@@ -1811,11 +1811,44 @@ enum NeteaseAPI {
         let data: Body?
     }
 
+    /// The launch warm-up and the search page both ask for the
+    /// default keyword; without a cache the warm-up's request
+    /// was pure waste (its result was discarded and the page
+    /// asked again). Cache the answer briefly and merge
+    /// concurrent callers into one request.
+    private actor SearchDefaultKeywordCache {
+        private var cached: (keyword: String?, at: Date)?
+        private var inFlight: Task<String?, Error>?
+        private let ttl: TimeInterval = 10 * 60
+
+        func keyword() async throws -> String? {
+            if let cached, Date().timeIntervalSince(cached.at) < ttl {
+                return cached.keyword
+            }
+            if let inFlight { return try await inFlight.value }
+            let task = Task<String?, Error> {
+                let response: SearchDefaultResponse = try await MeloXNeteaseDirectClient.shared.eapi(
+                    "/api/search/defaultkeyword/get"
+                )
+                return response.data?.showKeyword
+            }
+            inFlight = task
+            do {
+                let keyword = try await task.value
+                cached = (keyword, Date())
+                inFlight = nil
+                return keyword
+            } catch {
+                inFlight = nil
+                throw error
+            }
+        }
+    }
+
+    private static let searchDefaultKeywordCache = SearchDefaultKeywordCache()
+
     static func searchDefaultKeyword() async throws -> String? {
-        let response: SearchDefaultResponse = try await client.eapi(
-            "/api/search/defaultkeyword/get"
-        )
-        return response.data?.showKeyword
+        try await searchDefaultKeywordCache.keyword()
     }
 
     // MARK: - Personalized extras

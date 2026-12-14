@@ -92,6 +92,7 @@ final class PlayerLayoutStore: ObservableObject {
     private init() {
         let defaults = UserDefaults.standard
         var layout = LyricsLayout()
+        var migratedFromLegacy = false
         if let data = defaults.data(forKey: Self.storageKey),
            let stored = try? JSONDecoder().decode(LyricsLayout.self, from: data) {
             layout = stored
@@ -99,12 +100,22 @@ final class PlayerLayoutStore: ObservableObject {
                   let stored = try? JSONDecoder().decode([String: [String: PlayerLayoutEntry]].self, from: data) {
             let mode = defaults.string(forKey: "settings.nowPlayingMode") ?? NowPlayingMode.immersive.rawValue
             layout.lyricsScale = stored[mode]?[PlayerLayoutPart.lyrics.rawValue]?.scale ?? 1
+            migratedFromLegacy = true
         }
         lyricsScale = min(max(layout.lyricsScale, CGFloat(0.72)), CGFloat(1.28))
         lyricsLineSpacing = min(max(layout.lyricsLineSpacing, CGFloat(0)), CGFloat(48))
         lyricsCurrentLineFontSize = min(max(layout.lyricsCurrentLineFontSize, CGFloat(20)), CGFloat(48))
         lyricsInactiveLineFontSize = min(max(layout.lyricsInactiveLineFontSize, CGFloat(12)), CGFloat(48))
-        save()
+        // Only write back when the stored value actually changed
+        // (legacy migration or clamping); the common launch used
+        // to re-encode and rewrite identical values in `init`.
+        let clamped = lyricsScale != layout.lyricsScale
+            || lyricsLineSpacing != layout.lyricsLineSpacing
+            || lyricsCurrentLineFontSize != layout.lyricsCurrentLineFontSize
+            || lyricsInactiveLineFontSize != layout.lyricsInactiveLineFontSize
+        if migratedFromLegacy || clamped {
+            save()
+        }
         defaults.removeObject(forKey: Self.legacyStorageKey)
     }
 

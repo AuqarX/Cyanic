@@ -38,15 +38,39 @@ final class KugouSessionStore: ObservableObject {
     private let keychainService = "com.moumusic.kugou.session"
     private var storedCookie: String?
 
+    /// Completes once the persisted cookie has been read back;
+    /// async entry points await it so playback never misses a
+    /// session that is still being restored.
+    private var restoreTask: Task<Void, Never>?
+    private var profileRefreshTask: Task<Void, Never>?
+
     private init() {
-        storedCookie = ProviderSessionSupport.readCookie(service: keychainService)
         // A persisted cookie is only a candidate until the provider accepts it.
         isLoggedIn = false
-        if storedCookie != nil {
-            Task { @MainActor [weak self] in
-                await self?.refreshProfile()
+        // Restore off the launch path (see QQMusicSessionStore):
+        // the Keychain read no longer runs while the root view
+        // is being built; the signed-out interface paints first
+        // and the session lands right after.
+        let revisionAtStart = sessionRevision
+        restoreTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let restored = ProviderSessionSupport.readCookie(service: self.keychainService)
+            guard self.sessionRevision == revisionAtStart, self.storedCookie == nil else {
+                self.restoreTask = nil
+                return
+            }
+            self.storedCookie = restored
+            self.restoreTask = nil
+            if restored != nil {
+                Task { @MainActor [weak self] in
+                    await self?.refreshProfile()
+                }
             }
         }
+    }
+
+    private func awaitRestore() async {
+        if let restoreTask { await restoreTask.value }
     }
 
     func signIn(cookie rawCookie: String) async throws {
@@ -98,7 +122,21 @@ final class KugouSessionStore: ObservableObject {
         sessionRevision &+= 1
     }
 
+    /// Single-flight, shared by the launch restore, the
+    /// session-refresh coordinator and the profile page.
     func refreshProfile() async {
+        if let profileRefreshTask {
+            await profileRefreshTask.value
+            return
+        }
+        let task = Task { await performRefreshProfile() }
+        profileRefreshTask = task
+        await task.value
+        profileRefreshTask = nil
+    }
+
+    private func performRefreshProfile() async {
+        await awaitRestore()
         guard storedCookie != nil else { return }
         let revision = sessionRevision
         // The signed gateway needs the registered device id, so register first.
@@ -139,6 +177,7 @@ final class KugouSessionStore: ObservableObject {
     /// Registers this device with Kugou (needed for the account playlist APIs) and keeps
     /// the resulting `dfid` with the session. Returns the cookie to use for requests.
     func cookieWithDevice() async -> String? {
+        await awaitRestore()
         guard let cookie = storedCookie else { return nil }
         // Only our own registration counts: web cookies also carry `dfid`/`kg_dfid`,
         // but those belong to a browser device and the Android gateway rejects them (20010).
