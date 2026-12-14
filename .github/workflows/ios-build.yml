@@ -15,6 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Decode app icons
+        run: bash platforms/ios/Scripts/decode-icons.sh
+
       - name: Install XcodeGen
         run: HOMEBREW_NO_REQUIRE_TAP_TRUST=1 brew install xcodegen
 
@@ -22,23 +25,8 @@ jobs:
         working-directory: platforms/ios/ios
         run: xcodegen generate
 
-      - name: Package Xcode project (ios26)
-        run: |
-          cat > platforms/ios/README-Xcode.txt <<'EOF'
-          Echo Music - Xcode project (iOS 26, all features)
-
-          1. Unzip, open  ios/KumoneIOS.xcodeproj  in Xcode 26 (macOS 26 or later).
-          2. Target KumoneIOS > Signing & Capabilities: choose your Team and a unique Bundle Identifier.
-          3. Pick your iPhone (or a simulator) and Run.
-          The Swift package  Sources/Kumone  (KumoneCore) is referenced by relative path: keep the folder layout.
-          To regenerate the project after editing  ios/project.yml : brew install xcodegen && cd ios && xcodegen generate
-          EOF
-          ditto -c -k --keepParent platforms/ios EchoMusic-xcode-ios26.zip
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: EchoMusic-xcode-ios26
-          path: EchoMusic-xcode-ios26.zip
+      - name: Download Metal Toolchain
+        run: xcodebuild -downloadComponent MetalToolchain
 
       - name: Build (unsigned)
         working-directory: platforms/ios/ios
@@ -77,18 +65,16 @@ jobs:
             done
           fi
           codesign --force --sign - --entitlements EchoMusicWidget/EchoMusicWidget.entitlements --generate-entitlement-der --timestamp=none "$APP_PATH/PlugIns/EchoMusicWidget.appex"
-          # 必须用工程里的完整权限。只签 App Group 会把 HealthKit 从安装包里拿掉，
-          # 音频设备页请求健康数据时系统直接忽略，按钮看起来没反应。
           codesign --force --sign - --entitlements Config/KumoneIOS.entitlements --generate-entitlement-der --timestamp=none "$APP_PATH"
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/${APP_NAME}.app
           plutil -p dist/Payload/${APP_NAME}.app/Info.plist | grep -E "CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion"
-          ditto -c -k --sequesterRsrc --keepParent dist/Payload dist/EchoMusic-full-ios26-unsigned.ipa
+          ditto -c -k --sequesterRsrc --keepParent dist/Payload dist/Cyanic-full-ios26-unsigned.ipa
 
       - uses: actions/upload-artifact@v4
         with:
-          name: EchoMusic-full-ios26-unsigned
-          path: platforms/ios/ios/dist/EchoMusic-full-ios26-unsigned.ipa
+          name: Cyanic-full-ios26-unsigned
+          path: platforms/ios/ios/dist/Cyanic-full-ios26-unsigned.ipa
 
       - uses: actions/upload-artifact@v4
         if: failure()
@@ -97,8 +83,7 @@ jobs:
           path: platforms/ios/ios/build.log
 
   compat:
-    # iOS 15-18 build of the very same sources as the iOS 26 app: platforms/ios15 lowers the deployment
-    # target, adds the iOS 15 stand-ins and patches the few spots that need them (CI checkout only).
+    if: false
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v5
@@ -112,24 +97,6 @@ jobs:
       - name: Generate Xcode project
         working-directory: platforms/ios/ios
         run: xcodegen generate
-
-      - name: Package Xcode project (compat)
-        run: |
-          cat > platforms/ios/README-Xcode.txt <<'EOF'
-          Echo Music - Xcode project (iOS 15-18 compatibility build, already patched)
-
-          1. Unzip, open  ios/KumoneIOS.xcodeproj  in Xcode 26 (macOS 26 or later).
-          2. Target KumoneIOS > Signing & Capabilities: choose your Team and a unique Bundle Identifier.
-          3. Pick your iPhone (or a simulator) and Run.
-          The Swift package  Sources/Kumone  (KumoneCore) is referenced by relative path: keep the folder layout.
-          To regenerate the project after editing  ios/project.yml : brew install xcodegen && cd ios && xcodegen generate
-          EOF
-          ditto -c -k --keepParent platforms/ios EchoMusic-xcode-compat.zip
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: EchoMusic-xcode-compat
-          path: EchoMusic-xcode-compat.zip
 
       - name: Build (unsigned)
         working-directory: platforms/ios/ios
@@ -177,8 +144,6 @@ jobs:
           name: build-log-compat-ios15-18
           path: platforms/ios/ios/build.log
 
-  # Every successful build of a channel is uploaded to the update host; the two channels are independent
-  # (a failed or skipped build of one never changes what the other serves).
   publish-ios26:
     needs: [full]
     if: github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[compat-only]') && !contains(github.event.head_commit.message, '[no-publish]')
@@ -188,11 +153,9 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: EchoMusic-full-ios26-unsigned
+          name: Cyanic-full-ios26-unsigned
           path: dl
 
-      # `secrets` 不能出现在 job 级 if 中，否则整个 workflow 解析失败。改为在步骤里检测：
-      # 未配置 IMGBED_TOKEN 时优雅跳过上传，job 仍显示为成功（IPA 产物已由 full 上传）。
       - name: Check update-host token
         id: token
         env:
@@ -211,7 +174,7 @@ jobs:
           IMGBED_TOKEN: ${{ secrets.IMGBED_TOKEN }}
           CHANNEL: ios26
           BUILD: ${{ github.run_number }}
-          IPA: dl/EchoMusic-full-ios26-unsigned.ipa
+          IPA: dl/Cyanic-full-ios26-unsigned.ipa
         run: |
           export VERSION="$(grep -m1 '^MARKETING_VERSION' platforms/ios/ios/Config/Shared.xcconfig | sed -E 's/.*= *//')"
           export NOTES="$(git log -1 --pretty=%s)"
