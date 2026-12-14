@@ -1,6 +1,6 @@
-# Echo Music
+# Cyanic
 
-Echo Music 是一款跨平台音乐播放器，同时提供 iOS 原生版（SwiftUI）与 Android / iOS 跨平台版（React Native）。支持自定义音源、沉浸式歌词、横屏播放页、迷你播放器折叠，以及网易云听歌足迹同步。
+Cyanic 是一款跨平台音乐播放器，同时提供 iOS 原生版（SwiftUI）与 Android / iOS 跨平台版（React Native）。支持自定义音源、沉浸式歌词、横屏播放页、迷你播放器折叠，以及网易云听歌足迹同步。
 
 ## 功能
 
