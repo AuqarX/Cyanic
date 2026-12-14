@@ -25,24 +25,10 @@ private struct LibraryZoomNamespaceKey: EnvironmentKey {
     static let defaultValue: Namespace.ID? = nil
 }
 
-/// 搜索根页的详情 push 覆盖（#90 第 5 项）：系统 searchable
-/// 托管下 zoom 源查找失效、搜索详情闪现，搜索根页注入此
-/// 闭包后，结果卡与单曲菜单改走「先停用搜索呈现、落定
-/// 后 push」，源在正常托管下被找到、zoom 与全局一致。
-/// 非搜索根页为 nil，走普通 NavigationLink。
-private struct DestinationPushOverrideKey: EnvironmentKey {
-    static let defaultValue: ((Destination) -> Void)? = nil
-}
-
 extension EnvironmentValues {
     var libraryZoomNamespace: Namespace.ID? {
         get { self[LibraryZoomNamespaceKey.self] }
         set { self[LibraryZoomNamespaceKey.self] = newValue }
-    }
-
-    var destinationPushOverride: ((Destination) -> Void)? {
-        get { self[DestinationPushOverrideKey.self] }
-        set { self[DestinationPushOverrideKey.self] = newValue }
     }
 
     var openLogin: () -> Void {

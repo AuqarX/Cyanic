@@ -1038,6 +1038,10 @@ public struct IOSMainWindow: View {
                         SearchReturnSnapshotStore.captureFromCurrentContext(
                             colorScheme: resolvedColorScheme,
                             returnTab: lastPrimaryTab)
+                        // 标记一次搜索 tab 进入：SearchView
+                        // 据此武装激活焦点一次性消费，系统
+                        // 切入时的自动聚焦不弹键盘。
+                        SearchDockStore.shared.noteSearchTabEntry()
                     }
                     selectedTab = newValue
                 }
@@ -1108,17 +1112,16 @@ public struct IOSMainWindow: View {
             }
 
             // 搜索球（系统搜索角色）：点开后底栏液态玻璃形变为
-            // 底部搜索条并自动弹键盘；搜索页内容与原来一致，
-            // 左上角返回走 closeSearch 回到打开搜索前的 tab。
+            // 底部搜索条；键盘不自动弹（SearchView 一次性
+            // 消费激活焦点），用户点按搜索条才弹。搜索页
+            // 内容与原来一致，左上角返回走 closeSearch
+            // 回到打开搜索前的 tab。
             Tab("搜索", systemImage: "magnifyingglass", value: .search, role: .search) {
                 tabStack(.search) {
                     SearchView(
                         query: "",
                         onClose: closeSearch,
-                        onCloseChromeMorphed: closeSearchAfterChromeMorph,
-                        onPushDestination: { destination in
-                            searchPath.append(destination)
-                        }
+                        onCloseChromeMorphed: closeSearchAfterChromeMorph
                     )
                 }
             }
@@ -1160,6 +1163,7 @@ public struct IOSMainWindow: View {
             SearchReturnSnapshotStore.captureFromCurrentContext(
                 colorScheme: resolvedColorScheme,
                 returnTab: lastPrimaryTab)
+            SearchDockStore.shared.noteSearchTabEntry()
         }
         padShelfActive = false
         // 选中搜索 tab：系统搜索球随之形变为底部搜索条。
@@ -1169,7 +1173,6 @@ public struct IOSMainWindow: View {
     private func closeSearch() {
         // 回到打开搜索前的主 tab，并把搜索栈清回根，下次打开
         // 搜索是干净的搜索页。
-        dockVisibility.setSearchChromeSuppressed(false)
         let target = lastPrimaryTab
         withAnimation(.easeInOut(duration: 0.24)) {
             selectedTab = target
@@ -1183,7 +1186,6 @@ public struct IOSMainWindow: View {
     /// 副本终态重合的位置），副本随后淡出，无闪现、
     /// 无二次形变（#90 第 3 项）。
     private func closeSearchAfterChromeMorph() {
-        dockVisibility.setSearchChromeSuppressed(false)
         selectedTab = lastPrimaryTab
         popToRoot(.search)
         SearchChromeMorphStore.shared.fadeOut()
@@ -1319,19 +1321,18 @@ public struct IOSMainWindow: View {
         // 里的同名修饰符接力，保证整条链都不露底栏。
         .toolbar(dockVisibility.dockHidden(for: tab)
                  || (tab == .search && chromeMorph.isActive)
-                 || (tab == .search && (dockVisibility.searchChromeSuppressed
-                                        || !searchPath.isEmpty))
+                 || (tab == .search && !searchPath.isEmpty)
                  ? .hidden : .automatic,
                  for: .tabBar)
         .background(Color.clear)
         // 把该 tab 的底栏隐藏状态注入栈内页面（含 push 的详情页）：
         // appDestinations 据此给下级页接力隐藏系统底栏。主窗口
         // 观察 dockVisibility，状态变化时这里重算、环境随之更新。
-        // 搜索栈任意深度同隐藏（#91）：详情页不再露底栏。
+        // 搜索栈任意深度同隐藏：详情页不露底栏；pop 回根后
+        // 搜索呈现从未停用，底栏直接以搜索条形态回来。
         .environment(\.echoDockHidden,
                      dockVisibility.dockHidden(for: tab)
-                     || (tab == .search && (dockVisibility.searchChromeSuppressed
-                                            || !searchPath.isEmpty)))
+                     || (tab == .search && !searchPath.isEmpty))
     }
 
     private func binding(for tab: IOSTab) -> Binding<NavigationPath> {
@@ -1403,17 +1404,6 @@ final class BottomDockVisibilityStore: ObservableObject {
     static let shared = BottomDockVisibilityStore()
 
     @Published private(set) var settingsActive = false
-
-    /// 搜索详情 push 期间的底栏抑制（#91）：搜索根页在
-    /// 停用搜索呈现前置位，主窗口据此在搜索栈任意深度
-    /// 隐藏系统底栏——停用呈现的 0.32 秒与 zoom 期间
-    /// 底栏不闪现，底部不与搜索条来回横跳。回到搜索
-    /// 根页（pop/切回）时由搜索根页清除。
-    @Published private(set) var searchChromeSuppressed = false
-
-    func setSearchChromeSuppressed(_ suppressed: Bool) {
-        if searchChromeSuppressed != suppressed { searchChromeSuppressed = suppressed }
-    }
 
     /// 歌单详情链：tab -> 进入深度（进入时该 tab 导航栈的
     /// path.count）。详情页出现时主窗口捕获当前 tab 与深度激活，

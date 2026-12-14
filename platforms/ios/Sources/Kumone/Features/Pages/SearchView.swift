@@ -531,6 +531,15 @@ final class SearchDockStore: ObservableObject {
     static let shared = SearchDockStore()
 
     @Published var query: String = ""
+    /// 进入搜索 tab 的代次：主窗口每次切入搜索 tab 时
+    /// 递增。SearchView 据此武装激活焦点一次性消费——
+    /// 只认「切 tab 进入」这一次激活，详情 pop 回结果页
+    /// 不递增、不武装，用户点按搜索条的聚焦不被误伤。
+    @Published private(set) var activationToken = 0
+
+    func noteSearchTabEntry() {
+        activationToken += 1
+    }
 
     private init() {}
 }
@@ -934,11 +943,6 @@ struct SearchView: View {
     /// 侧滑返回已由 chrome 形变副本完成形变时的收尾回调
     /// （无动画切 tab + 副本淡出）；nil 时侧滑完成走 onClose。
     private let onCloseChromeMorphed: (() -> Void)?
-    /// 搜索根页的详情 push 入口（主窗口注入 searchPath
-    /// 追加）：非空时结果卡与单曲菜单改走「停用搜索呈现
-    /// 后 push」的 zoom 安全路径；nil（被 push 的搜索页）
-    /// 走普通 NavigationLink。
-    private let onPushDestination: ((Destination) -> Void)?
     /// 被 push 进已有导航栈时为 false：同一栈内只能有一个系统
     /// searchable，两个 UISearchController 争抢导航栏内联搜索框会
     /// 触发 “already borrowed” 崩溃；false 时改用顶部自绘搜索条。
@@ -968,19 +972,24 @@ struct SearchView: View {
     /// containerBackground 的壁纸同一套，保证滑动前后连续。
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
-    /// 系统搜索呈现开关（searchable isPresented）：详情
-    /// push 前置 false 停用搜索呈现（保留查询与结果），
-    /// 内容回到正常托管后 zoom 源才找得到；回到搜索根
-    /// 时置 true 重新展开搜索条。
-    @State private var searchPresented = true
-    /// 焦点抑制截止时刻（#91）：searchable 呈现（初次进入/
-    /// pop 回来重开）会让系统自动聚焦搜索框弹键盘。呈现
-    /// 后 0.6 秒内系统置起的焦点一律压回，只有用户点按
-    /// 搜索条（窗口外）才放行弹键盘。
-    @State private var focusSuppressionDeadline: Date?
-    /// 待执行的详情 push 代次：侧滑接管/页面消失即递增
-    /// 作废，防止延迟 push 在错误时机落栈。
-    @State private var pendingPushGeneration = 0
+    /// 系统搜索呈现开关（searchable isPresented）：单一
+    /// 事实源，整个搜索根页生命周期只在首次出现（或被
+    /// 系统取消后重进）时由 false 置 true 一次，详情
+    /// push/pop 全程不切换——切换呈现会重构 searchable
+    /// 内容子树、吞点按并在返回时重新激活自动聚焦
+    /// （#91 三问题根源），故导航不许碰它。
+    @State private var searchPresented = false
+    /// 激活焦点一次性消费标记：搜索呈现 false→true 时
+    /// 系统会把搜索框置为第一响应者（自动弹键盘），该
+    /// 次系统写入的焦点被 onChange 同步消费一次后标记
+    /// 解除；之后焦点变化只来自用户点按搜索条，全部
+    /// 放行。无定时窗口、无反复 resign，系统只写一次、
+    /// 我们只纠正一次，不存在互相打架的闪烁。
+    @State private var suppressActivationFocus = false
+    /// 已消费的搜索 tab 进入代次（见 SearchDockStore.
+    /// activationToken）：onAppear 时与当前代次比对，
+    /// 只在切 tab 进入后首次出现时武装激活消费。
+    @State private var lastSeenActivationToken = 0
     /// chrome 形变副本的启动代次与启动时侧滑进度：
     /// 键盘收起延迟启动期间手势已结束则作废启动。
     @State private var chromeMorphGeneration = 0
@@ -989,13 +998,11 @@ struct SearchView: View {
 #endif
     init(query: String, onClose: (() -> Void)? = nil,
          onCloseChromeMorphed: (() -> Void)? = nil,
-         onPushDestination: ((Destination) -> Void)? = nil,
          usesSystemSearchField: Bool = true) {
         _model = StateObject(wrappedValue: SearchViewModel(query: query))
         _searchText = State(initialValue: query)
         self.onClose = onClose
         self.onCloseChromeMorphed = onCloseChromeMorphed
-        self.onPushDestination = onPushDestination
         self.usesSystemSearchField = usesSystemSearchField
     }
 
@@ -1021,11 +1028,45 @@ struct SearchView: View {
         }
         #if os(iOS)
         .background { swipeWidthMeasurer }
+        // 系统搜索框挂在独立锚点上，不挂 ScrollView 内容
+        // 子树：searchable 呈现激活/停用会重构其内容子树
+        // 的结构身份，卡片封面的 matchedTransitionSource
+        // 登记随之失效、push 时 zoom 源查找落空（#89
+        // 详情闪现机制）。锚点子树只有 Color.clear，结果
+        // 列表与 zoom 源在锚点之外的稳定层级登记，push
+        // 时源可被找到；搜索框注册是导航容器级行为，
+        // 锚点同在搜索 tab 导航栈内，底栏搜索条形变
+        // 不受影响。
+        .background(alignment: .topLeading) { searchFieldAnchor }
         // 搜索根页左边缘跟手侧滑：回到打开搜索前的 tab（与左上角
         // 返回、系统取消搜索同一条 closeSearch 路径）。只在搜索
         // tab 根页启用（onClose 非空）；被 push 的搜索页与 push
         // 进详情后都走系统侧滑返回，不与之冲突。
         .simultaneousGesture(searchRootSwipeBackGesture)
+        #endif
+    }
+
+    /// 系统搜索框锚点：searchable + searchFocused +
+    /// 搜索提交都挂在这颗独立小视图上（见 body 处
+    /// 注释）。被 push 进已有栈时（usesSystemSearchField
+    /// == false）锚点不挂系统搜索框，改用顶部自绘
+    /// 搜索条，避免与栈内其他 searchable 冲突崩溃。
+    @ViewBuilder
+    private var searchFieldAnchor: some View {
+        #if os(iOS)
+        Color.clear
+            .frame(width: 1, height: 1)
+            .modifier(SearchDockFieldModifier(
+                isEnabled: usesSystemSearchField,
+                text: $searchText,
+                presented: $searchPresented,
+                focused: $searchFieldFocused
+            ))
+            .onSubmit(of: .search) {
+                submitSearchAfterInputMethodCommits()
+            }
+        #else
+        Color.clear.frame(width: 1, height: 1)
         #endif
     }
 
@@ -1049,26 +1090,14 @@ struct SearchView: View {
             #endif
         }
         #if os(iOS)
-        // 系统搜索框只在栈根形态用（搜索 tab 根 / 全屏盖层根）：
-        // 搜索 tab 里它形变进底栏。被 push 进已有栈时
-        // （usesSystemSearchField == false）不用系统搜索框，改用顶部
-        // 自绘搜索条，避免与栈内其他 searchable 冲突崩溃。
-        // onClose 只决定左上角返回走哪条路，与搜索框形态无关。
-        .modifier(SearchDockFieldModifier(
-            isEnabled: usesSystemSearchField,
-            text: $searchText,
-            presented: $searchPresented,
-            focused: $searchFieldFocused
-        ))
+        // 系统搜索框在 body 的独立锚点上（searchFieldAnchor），
+        // 这里只挂被 push 形态的顶部自绘搜索条。
         .safeAreaInset(edge: .top) {
             if !usesSystemSearchField {
                 searchBar
                     .padding(.bottom, 8)
                     .background(.ultraThinMaterial)
             }
-        }
-        .onSubmit(of: .search) {
-            submitSearchAfterInputMethodCommits()
         }
         #else
         .searchable(text: $searchText, prompt: "Search songs, artists, albums, or playlists")
@@ -1132,55 +1161,58 @@ struct SearchView: View {
         }
         .onAppear {
             #if os(iOS)
-            // 回到搜索根（详情 pop 回来/切回搜索 tab）时
-            // 重新展开搜索呈现：push 前停用过呈现，查询与
-            // 结果都在，搜索条形变回来与系统行为一致。
-            // 同时清除底栏抑制并武装焦点抑制：重开呈现
-            // 不许自动弹键盘，只有用户点按搜索条才弹。
-            if onPushDestination != nil {
-                BottomDockVisibilityStore.shared.setSearchChromeSuppressed(false)
-                armFocusSuppression()
+            // 搜索呈现只在未呈现时置 true 一次（首次进入/
+            // 被系统取消后重进）：详情 pop 回来时呈现从未
+            // 停用过，这里是无操作，不重新激活、不触发
+            // 系统自动聚焦，键盘不弹、chrome 直接是搜索
+            // 条形态。激活那一次的系统自动聚焦由
+            // suppressActivationFocus 一次性消费（见下）。
+            if usesSystemSearchField && !searchPresented {
                 searchPresented = true
-            } else if usesSystemSearchField {
-                armFocusSuppression()
+            }
+            // 切 tab 进入（代次变化）才武装激活消费：
+            // 系统在切入搜索 tab 时会再次自动聚焦搜索框，
+            // 那一次写入被消费；详情 pop 回来代次不变、
+            // 不武装，用户点按搜索条立即弹键盘。
+            if searchDock.activationToken != lastSeenActivationToken {
+                lastSeenActivationToken = searchDock.activationToken
+                suppressActivationFocus = true
             }
             #endif
         }
         #if os(iOS)
+        .onChange(of: searchDock.activationToken) { _, token in
+            // 代次在主窗口切 tab 的绑定 setter 里递增，
+            // 早于系统激活聚焦写入；视图已存活时靠这里
+            // 武装（onAppear 代次比对兜底首次创建）。
+            lastSeenActivationToken = token
+            suppressActivationFocus = true
+        }
         .onChange(of: searchPresented) { _, presented in
-            // 呈现重开即武装抑制（覆盖非 onAppear 的重开
-            // 路径，如系统取消搜索后再次呈现）。
-            if presented { armFocusSuppression() }
+            // 呈现激活（含系统在切入搜索 tab 时自行置位）
+            // 即武装一次性消费：紧随其后的那一次系统
+            // 自动聚焦被消费掉，不弹键盘。
+            if presented { suppressActivationFocus = true }
         }
         .onChange(of: searchFieldFocused) { _, focused in
-            guard focused else { return }
-            if let deadline = focusSuppressionDeadline, Date() < deadline {
-                // 呈现后短窗内系统自动聚焦：压回，不弹键盘；
-                // 压回后解除武装，紧接着的用户点按不再误伤。
-                searchFieldFocused = false
-                focusSuppressionDeadline = nil
-            } else {
-                // 窗口外聚焦来自用户点按搜索条：放行并解除武装。
-                focusSuppressionDeadline = nil
-            }
+            // 只消费激活写入的那一次焦点：同步置回 false
+            // 并解除武装。系统激活只写一次，我们只纠正
+            // 一次，没有定时窗口与反复 resign，键盘不会
+            // 在弹出/收起之间跳；之后用户点按搜索条的
+            // 聚焦全部放行。
+            guard focused, suppressActivationFocus else { return }
+            suppressActivationFocus = false
+            searchFieldFocused = false
         }
         #endif
         .onDisappear {
             resignSearchInput()
             #if os(iOS)
             resetSwipeBackState()
-            pendingPushGeneration += 1
             chromeMorphGeneration += 1
             chromeMorph.end()
             #endif
         }
-        #if os(iOS)
-        // 单曲菜单的详情入口走同一条停用后 push 路径。
-        .environment(\.destinationPushOverride,
-                     onPushDestination == nil ? nil : { destination in
-                         pushDestination(destination)
-                     })
-        #endif
         #if os(iOS)
         // 跟手侧滑返回的视觉层：页面（内容 + 背景）跟随手指
         // 右移，前缘带阴影，与系统 interactive pop 一致；
@@ -1239,9 +1271,9 @@ struct SearchView: View {
                         swipeBackEngaged = true
                         swipeBackSuppressesTaps = true
                         resignSearchInput()
-                        // 侧滑接管作废待执行的详情 push，并
-                        // 启动 chrome 形变副本（#90 第 3 项）。
-                        pendingPushGeneration += 1
+                        // 侧滑接管启动 chrome 形变副本
+                        // （#90 第 3 项）；详情 push 已改直达
+                        // NavigationLink，无待执行 push 需作废。
                         armChromeMorph()
                     } else if abs(dy) > 10, abs(dy) > abs(dx) * 1.2 {
                         swipeBackRejected = true
@@ -1710,7 +1742,8 @@ struct SearchView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     SectionHeader(title: "单曲") { model.tab = .songs }
                         .padding(.horizontal, Theme.Layout.contentInset)
-                    TrackListView(tracks: Array(model.songs.prefix(6)))
+                    TrackListView(tracks: Array(model.songs.prefix(6)),
+                                  showsDestinationEntries: true)
                         .padding(.horizontal, Theme.Layout.contentInset - 10)
                 }
             }
@@ -1734,7 +1767,8 @@ struct SearchView: View {
                     .frame(minHeight: 300)
             }
         case .songs:
-            TrackListView(tracks: model.songs, registersAlbumZoomSources: true)
+            TrackListView(tracks: model.songs, registersAlbumZoomSources: true,
+                          showsDestinationEntries: true)
                 .padding(.horizontal, Theme.Layout.contentInset - 10)
         case .artists:
             CardGrid(minWidth: 140) {
@@ -1805,61 +1839,23 @@ struct SearchView: View {
         .contentShape(Rectangle())
     }
 
-    /// 搜索根页的详情 push（#90 第 5 项）：先停用搜索呈现
-    /// （isPresented=false，保留查询与结果），等 chrome
-    /// 形变落定、内容回到正常托管后再 push——searchable
-    /// 托管下 zoom 源查找失效是详情闪现的根因，停用后
-    /// 封面 zoom 与资料库/推荐/发现同一套。延迟期间侧滑
-    /// 接管或页面消失即作废（代次守卫）。
-    /// 武装焦点抑制：记录呈现时刻并立即压一次焦点；
-    /// 0.6 秒窗口内系统自动聚焦会被 onChange 压回。
-    private func armFocusSuppression() {
-        #if os(iOS)
-        focusSuppressionDeadline = Date().addingTimeInterval(0.6)
-        DispatchQueue.main.async { searchFieldFocused = false }
-        #endif
-    }
-
-    private func pushDestination(_ destination: Destination) {
-        #if os(iOS)
-        guard let onPushDestination else { return }
-        pendingPushGeneration += 1
-        let generation = pendingPushGeneration
-        // 先置底栏抑制再停用搜索呈现：停用后的 0.32 秒与
-        // zoom 期间系统底栏不闪现，搜索栈内底部恒定，
-        // 不与搜索条来回横跳（#91）。
-        BottomDockVisibilityStore.shared.setSearchChromeSuppressed(true)
-        searchPresented = false
-        resignSearchInput()
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(320))
-            guard generation == pendingPushGeneration else { return }
-            onPushDestination(destination)
-        }
-        #endif
-    }
-
-    /// 结果卡链接：搜索根页走停用后 push（带按压反馈
-    /// 弥补延迟），被 push 的搜索页走普通 NavigationLink
-    /// （无系统 searchable 托管，zoom 本就正常）。
-    @ViewBuilder
+    /// 结果卡链接：统一走值型 NavigationLink，点按第一
+    /// 下直接在搜索 tab 导航栈内 push 详情——不切换
+    /// searchPresented、不延迟、不吞点按（#91 旧路径
+    /// 先停用呈现再延迟 push，停用触发 onDisappear
+    /// 作废待执行 push，第一下只消失搜索条）。封面
+    /// zoom 源登记在卡片上（searchable 已移出内容子树，
+    /// 见 body 锚点注释），与详情页 navigationTransition
+    /// (.zoom) 规范配对；源万一未被系统找到时自动
+    /// 回退普通推入，导航本身不受影响。
     private func cardLink<Label: View>(
         destination: Destination,
         @ViewBuilder label: () -> Label
     ) -> some View {
-        if onPushDestination != nil {
-            Button {
-                pushDestination(destination)
-            } label: {
-                label()
-            }
-            .buttonStyle(PressableCardStyle())
-        } else {
-            NavigationLink(value: destination) {
-                label()
-            }
-            .buttonStyle(.plain)
+        NavigationLink(value: destination) {
+            label()
         }
+        .buttonStyle(.plain)
     }
 
     private func resignSearchInput() {
@@ -1928,17 +1924,6 @@ struct SearchView: View {
     }
 }
 
-/// 结果卡按压反馈：停用后 push 有约 0.3 秒形变等待，
-/// 按压缩放让点按即时有回应、不显得卡死。
-private struct PressableCardStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .opacity(configuration.isPressed ? 0.85 : 1)
-            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
-    }
-}
-
 private struct SearchSkeletonRow: View {
     var body: some View {
         HStack(spacing: 12) {
@@ -1971,10 +1956,10 @@ private struct SearchDockFieldModifier: ViewModifier {
                 // 形变进底栏（贴键盘上方），在全屏盖层里落回
                 // 导航栏抽屉。写死 navigationBarDrawer 会把搜索
                 // tab 的搜索条钉在顶部、形变不出来。
-                // isPresented 绑定控制搜索呈现的启停：置 false
-                // 停用呈现但保留查询（dismissSearch 会清空
-                // 查询、结果随之消失，zoom 源无从登记），
-                // 详情 push 前先停用、落定后 push（#90 第 5 项）。
+                // isPresented 绑定只由 SearchView 在首次出现
+                // 时置 true 一次（单一事实源），导航 push/pop
+                // 不切换呈现；系统取消搜索时系统自行置回
+                // false，下次进入再由 onAppear 置 true。
                 .searchable(
                     text: $text,
                     isPresented: $presented,

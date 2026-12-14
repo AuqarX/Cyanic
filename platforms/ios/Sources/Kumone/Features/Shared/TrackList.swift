@@ -55,6 +55,10 @@ struct TrackRow: View, Equatable {
     /// 资料库已下载段传入：行封面登记为专辑详情 zoom 转场源。
     /// 同一专辑只给首行登记，避免同 ID 多源。
     var zoomSourceID: String?
+    /// 搜索单曲行传入：.full 行也露出菜单「去歌手/去专辑」
+    /// 入口（搜索结果的详情入口），入口走值型
+    /// NavigationLink 直达 push。
+    var showsDestinationEntries = false
     var onPlayNext: () -> Void = {}
     var onToggleFavorite: () -> Void = {}
     let onPlay: () -> Void
@@ -74,14 +78,10 @@ struct TrackRow: View, Equatable {
             && (lhs.onRemoved == nil) == (rhs.onRemoved == nil)
             && (lhs.onDeleteDownload == nil) == (rhs.onDeleteDownload == nil)
             && lhs.zoomSourceID == rhs.zoomSourceID
+            && lhs.showsDestinationEntries == rhs.showsDestinationEntries
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    /// 搜索根页注入的 push 覆盖（见 Navigation.swift）：
-    /// 非空时菜单详情入口改走覆盖闭包（先停用搜索呈现
-    /// 再 push，zoom 源才找得到），且 .full 行也露出
-    /// 「去歌手/去专辑」入口（搜索单曲的详情入口）。
-    @Environment(\.destinationPushOverride) private var destinationPushOverride
     @ScaledMetric(relativeTo: .body) private var compactArtworkSize: CGFloat = 48
     @ScaledMetric(relativeTo: .body) private var compactRowHeight: CGFloat = 64
     @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 50
@@ -364,32 +364,16 @@ struct TrackRow: View, Equatable {
                 onDeleteDownload?()
             }
         }
-        if style == .artist || style == .playlist || destinationPushOverride != nil {
+        if style == .artist || style == .playlist || showsDestinationEntries {
             if (track.source == nil || track.source == "wy"),
                let artist = track.artists.first, artist.id > 0 {
-                if let destinationPushOverride {
-                    Button {
-                        destinationPushOverride(.artist(artist.id))
-                    } label: {
-                        Label("去歌手", systemImage: "music.mic")
-                    }
-                } else {
-                    NavigationLink(value: Destination.artist(artist.id)) {
-                        Label("去歌手", systemImage: "music.mic")
-                    }
+                NavigationLink(value: Destination.artist(artist.id)) {
+                    Label("去歌手", systemImage: "music.mic")
                 }
             }
             if (track.source == nil || track.source == "wy"), track.album.id > 0 {
-                if let destinationPushOverride {
-                    Button {
-                        destinationPushOverride(.album(track.album.id))
-                    } label: {
-                        Label("去专辑", systemImage: "opticaldisc")
-                    }
-                } else {
-                    NavigationLink(value: Destination.album(track.album.id)) {
-                        Label("去专辑", systemImage: "opticaldisc")
-                    }
+                NavigationLink(value: Destination.album(track.album.id)) {
+                    Label("去专辑", systemImage: "opticaldisc")
                 }
             }
             if #available(iOS 16.0, macOS 13.0, *) {
@@ -678,6 +662,9 @@ struct TrackListView: View {
     /// （同专辑只首行登记，避免同 ID 多源），菜单「去专辑」
     /// 随之走封面形变。默认关，其他列表行为不变。
     var registersAlbumZoomSources: Bool = false
+    /// 搜索单曲分区传入：行菜单露出「去歌手/去专辑」
+    /// 入口（见 TrackRow.showsDestinationEntries）。
+    var showsDestinationEntries: Bool = false
 
     #if os(iOS)
     @State private var showBatchDownload = false
@@ -805,6 +792,7 @@ struct TrackListView: View {
                         onRemoved: onRemoved.map { callback in { callback(track) } },
                         zoomSourceID: albumZoomOffsets.contains(index)
                             ? Self.albumZoomID(for: track) : nil,
+                        showsDestinationEntries: showsDestinationEntries,
                         onPlayNext: { player.addToPlayNext(track) },
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
