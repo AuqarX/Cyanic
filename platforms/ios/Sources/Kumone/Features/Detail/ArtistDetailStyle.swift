@@ -874,15 +874,22 @@ struct ArtistTopBar: View {
 
     /// 折叠标题：滚过封面区后居中渐显（smoothstep 交叉
     /// 淡化、末段才完全显现，与 tab 头部同曲线），搜索
-    /// 展开时让位搜索框。
+    /// 展开时让位搜索框。标题入流排在返回钮与右侧胶囊
+    /// 之间、占满中间自由空间，长标题自动折到第二行
+    /// （最多两行、居中），与两侧玻璃控件各留 8pt 间距，
+    /// 永不被控件遮挡或截断（#85 第 7 项）。两行总高
+    /// 约 38pt，仍在 44pt 栏高内，渐隐带无需适配。
     private var collapsedTitle: some View {
         let t = min(max((collapseProgress - 0.35) / 0.65, 0), 1)
         let eased = t * t * (3 - 2 * t)
         return Text(title)
-            .font(.system(size: 16, weight: .semibold))
+            .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(ink)
-            .lineLimit(1)
-            .frame(maxWidth: max(pageWidth - 250, 80))
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
+            .lineSpacing(1)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 8)
             .opacity(searchExpanded ? 0 : eased)
             .allowsHitTesting(false)
             .accessibilityHidden(collapseProgress < 0.5)
@@ -899,15 +906,13 @@ struct ArtistTopBar: View {
                     nativeCloseSearchButton
                 } else {
                     nativeBackButton
-                    Spacer(minLength: 0)
+                    collapsedTitle
                     if showsActions {
-                        nativeSearchBall
-                        nativeShareMenuCapsule
+                        nativeActionCapsule
                     }
                 }
             }
             .frame(height: 44)
-            .overlay { collapsedTitle }
         }
         .animation(spring, value: searchExpanded)
     }
@@ -931,10 +936,35 @@ struct ArtistTopBar: View {
         .accessibilityLabel("返回")
     }
 
-    /// 搜索小球与展开后的搜索框共用一个 glassEffectID，
-    /// 在 GlassEffectContainer 里液态形变（小球胀成长框、收起缩回）。
+    /// 右侧三合一胶囊（#85 第 8 项）：搜索、分享、•••
+    /// 同装一个液态玻璃胶囊，不再单独显示搜索球。胶囊与
+    /// 展开后的搜索框共用 glassEffectID "detailSearch"：
+    /// 点搜索时整颗胶囊液态拉长成搜索条（键盘弹出），
+    /// 取消后缩回胶囊；••• 是系统 Menu，从胶囊形变
+    /// 展开。三个控件各 44×44 命中区、互不串扰。
     @available(iOS 26.0, macOS 26.0, *)
-    private var nativeSearchBall: some View {
+    private var nativeActionCapsule: some View {
+        HStack(spacing: 0) {
+            nativeSearchButton
+            nativeShareButton
+            Menu {
+                nativeMenuContent
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多操作")
+        }
+        .frame(width: 132, height: 44)
+        .glassEffect(.regular.interactive(), in: Capsule())
+        .glassEffectID("detailSearch", in: glassNamespace)
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private var nativeSearchButton: some View {
         Button {
             withAnimation(spring) { searchExpanded = true }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -945,11 +975,9 @@ struct ArtistTopBar: View {
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(ink)
                 .frame(width: 44, height: 44)
-                .contentShape(Circle())
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: Circle())
-        .glassEffectID("detailSearch", in: glassNamespace)
         .accessibilityLabel("展开搜索")
     }
 
@@ -995,28 +1023,6 @@ struct ArtistTopBar: View {
         .glassEffect(.regular.interactive(), in: Circle())
         .glassEffectID("detailSearchClose", in: glassNamespace)
         .accessibilityLabel("关闭搜索")
-    }
-
-    /// 分享 + … 的原生玻璃胶囊：… 是系统 Menu，点开时菜单
-    /// 从胶囊液态形变展开，收起时缩回胶囊（录屏同款）。
-    @available(iOS 26.0, macOS 26.0, *)
-    private var nativeShareMenuCapsule: some View {
-        HStack(spacing: 0) {
-            nativeShareButton
-            Menu {
-                nativeMenuContent
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("更多操作")
-        }
-        .frame(width: 88, height: 44)
-        .glassEffect(.regular.interactive(), in: Capsule())
-        .glassEffectID("detailShareMenu", in: glassNamespace)
     }
 
     @available(iOS 26.0, macOS 26.0, *)
@@ -1090,15 +1096,13 @@ struct ArtistTopBar: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.8)))
             } else {
                 backButton
-                Spacer(minLength: 0)
+                collapsedTitle
                 if showsActions {
-                    searchBall
-                    shareAndMenuCapsule
+                    actionCapsule
                 }
             }
         }
         .frame(height: 44)
-        .overlay { collapsedTitle }
         .animation(spring, value: searchExpanded)
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showMenu)
     }
@@ -1131,7 +1135,33 @@ struct ArtistTopBar: View {
         .accessibilityLabel("返回")
     }
 
-    private var searchBall: some View {
+    /// 右侧三合一胶囊（旧系统同口径）：搜索、分享、•••
+    /// 同装一个玻璃胶囊；点搜索整栏换成搜索条（原展开
+    /// 行为），取消收回胶囊。
+    private var actionCapsule: some View {
+        HStack(spacing: 0) {
+            searchButton
+            shareButton
+            Button {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                    showMenu.toggle()
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("更多操作")
+        }
+        .frame(width: 132, height: 44)
+        .artistGlass(interactive: true, in: Capsule())
+        .overlay(Capsule().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
+    }
+
+    private var searchButton: some View {
         Button {
             closeMenu()
             withAnimation(spring) { searchExpanded = true }
@@ -1143,9 +1173,7 @@ struct ArtistTopBar: View {
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundColor(ink)
                 .frame(width: 44, height: 44)
-                .artistGlass(interactive: true, in: Circle())
-                .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
-                .contentShape(Circle())
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("展开搜索")
@@ -1177,28 +1205,6 @@ struct ArtistTopBar: View {
         .overlay(Capsule().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
         .contentShape(Capsule())
         .accessibilityLabel(searchAccessibilityLabel)
-    }
-
-    private var shareAndMenuCapsule: some View {
-        HStack(spacing: 0) {
-            shareButton
-            Button {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                    showMenu.toggle()
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(ink)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("更多操作")
-        }
-        .frame(width: 88, height: 44)
-        .artistGlass(interactive: true, in: Capsule())
-        .overlay(Capsule().strokeBorder(ink.opacity(0.16), lineWidth: 0.8))
     }
 
     @ViewBuilder
