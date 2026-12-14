@@ -172,8 +172,10 @@ private struct DetailTopBarCollapseModifier: ViewModifier {
                 geometry.contentOffset.y + geometry.contentInsets.top
             }) { _, offset in
                 let coverHeight = min(pageWidth, 560)
-                let start = coverHeight * 0.5
-                let value = min(max((offset - start) / 160, 0), 1)
+                // 完成区间放宽：滚到封面 45% 起、190pt 内
+                // 渐完，交叉淡化更从容（系统设置式口径）。
+                let start = coverHeight * 0.45
+                let value = min(max((offset - start) / 190, 0), 1)
                 if abs(progress - value) > 0.005 {
                     progress = value
                 }
@@ -822,18 +824,21 @@ struct ArtistTopBar: View {
     private var spring: Animation { .spring(response: 0.45, dampingFraction: 0.85) }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            collapseBackdrop
-
-            Group {
-                if #available(iOS 26.0, macOS 26.0, *) {
-                    nativeTopBar
-                } else {
-                    legacyTopBar
-                }
+        // 渐隐背景挂 .background（不参与布局尺寸）：旧实现
+        // 把 pageWidth 宽的背景作 ZStack 子视图，会把整栏
+        // 撑到整屏宽、顶出调用方的 16pt 水平边距，左右
+        // 控件被屏幕边缘切掉一半（#85 第 2 项根因）。挂
+        // background 后栏宽回到边距内，背景仍以整屏宽居中
+        // 溢出绘制、视觉全幅。
+        Group {
+            if #available(iOS 26.0, macOS 26.0, *) {
+                nativeTopBar
+            } else {
+                legacyTopBar
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(alignment: .top) { collapseBackdrop }
     }
 
     /// 渐隐顶栏背景：滚动越过封面区后渐入一层磨砂，背景
@@ -843,16 +848,18 @@ struct ArtistTopBar: View {
     /// 完全透明，封面照常顶到最上沿。
     private var collapseBackdrop: some View {
         let topExtension = (statusBarInset ?? 0) + 6
-        let fadeDepth: CGFloat = 38
+        // 与 tab 头部同口径调淡：材质更透、渐隐带更长、
+        // 实色段在栏体中部就开始淡，底下内容更看得清。
+        let fadeDepth: CGFloat = 52
         let totalHeight = topExtension + 44 + fadeDepth
         return Rectangle()
-            .fill(.ultraThinMaterial)
+            .fill(.ultraThinMaterial.opacity(0.55))
             .frame(width: pageWidth, height: totalHeight)
             .mask {
                 LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
-                        .init(color: .black, location: (topExtension + 44) / totalHeight),
+                        .init(color: .black, location: (topExtension + 22) / totalHeight),
                         .init(color: .clear, location: 1)
                     ],
                     startPoint: .top,
@@ -865,14 +872,18 @@ struct ArtistTopBar: View {
             .accessibilityHidden(true)
     }
 
-    /// 折叠标题：滚过封面区后居中渐显，搜索展开时让位搜索框。
+    /// 折叠标题：滚过封面区后居中渐显（smoothstep 交叉
+    /// 淡化、末段才完全显现，与 tab 头部同曲线），搜索
+    /// 展开时让位搜索框。
     private var collapsedTitle: some View {
-        Text(title)
+        let t = min(max((collapseProgress - 0.35) / 0.65, 0), 1)
+        let eased = t * t * (3 - 2 * t)
+        return Text(title)
             .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(ink)
             .lineLimit(1)
             .frame(maxWidth: max(pageWidth - 250, 80))
-            .opacity(searchExpanded ? 0 : collapseProgress)
+            .opacity(searchExpanded ? 0 : eased)
             .allowsHitTesting(false)
             .accessibilityHidden(collapseProgress < 0.5)
     }

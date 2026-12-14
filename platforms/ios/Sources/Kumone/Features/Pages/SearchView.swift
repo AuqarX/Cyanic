@@ -665,6 +665,11 @@ struct SearchView: View {
     @State private var swipeBackRejected = false
     /// 松手过阈值后的滑出动画进行中，防止重复触发。
     @State private var swipeBackCompleting = false
+    /// 侧滑已接管：结果行点按抑制开关。自接管起覆盖跟
+    /// 手、滑出、回弹全程，动画落定后才恢复——手指划过
+    /// 结果行时行不得被误触发点按，手势结束也不补发
+    /// （#85 第 3 项：误触结果行后回搜索页自动搜索）。
+    @State private var swipeBackSuppressesTaps = false
     /// 容器宽度（背景测量），用于阈值、进度与滑出目标。
     @State private var swipeContainerWidth: CGFloat = 0
     /// 侧滑下层快照（打开搜索前 tab 的真实画面）。
@@ -723,6 +728,12 @@ struct SearchView: View {
                 PlayerClearanceSpacer()
             }
             .padding(.top, 8)
+            #if os(iOS)
+            // 侧滑接管后关掉内容点按：进行中的行 press 被
+            // 取消、松手不补发点按；外层手势挂在 ZStack
+            // 上不受影响（ScrollView 本身仍接收触摸）。
+            .allowsHitTesting(!swipeBackSuppressesTaps)
+            #endif
         }
         #if os(iOS)
         // 系统搜索框只在栈根形态用（搜索 tab 根 / 全屏盖层根）：
@@ -824,8 +835,20 @@ struct SearchView: View {
                 .ignoresSafeArea()
         }
         .offset(x: swipeBackOffset)
-        .shadow(color: .black.opacity(swipeBackOffset > 0 ? 0.22 : 0),
-                radius: 14, x: -8, y: 0)
+        // 前缘分离感用渐变条代替整页 shadow：整页阴影每
+        // 帧离屏渲染是跟手卡顿来源之一；渐变条只画 16pt
+        // 窄带，跟手帧率更稳（系统 pop 的前缘暗带同理）。
+        .overlay(alignment: .leading) {
+            if swipeBackOffset > 0 {
+                LinearGradient(
+                    colors: [.black.opacity(0.16), .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 16)
+                .allowsHitTesting(false)
+            }
+        }
         // 锁定侧滑后停掉滚动，避免跟手时页面漂移或货架抢滑。
         .scrollDisabled(swipeBackEngaged)
         .allowsHitTesting(!swipeBackCompleting)
@@ -851,8 +874,11 @@ struct SearchView: View {
                 let dx = value.translation.width
                 let dy = value.translation.height
                 if !swipeBackEngaged {
-                    if dx > 10, dx > abs(dy) * 1.4 {
+                    // 接管阈值提前（6pt）：越早锁定侧滑，行
+                    // press 被取消得越早，误触窗口越小。
+                    if dx > 6, dx > abs(dy) * 1.3 {
                         swipeBackEngaged = true
+                        swipeBackSuppressesTaps = true
                         resignSearchInput()
                     } else if abs(dy) > 10, abs(dy) > abs(dx) * 1.2 {
                         swipeBackRejected = true
@@ -876,15 +902,27 @@ struct SearchView: View {
                         && value.predictedEndTranslation.width >= width * 0.5)
                 if shouldComplete {
                     swipeBackCompleting = true
-                    withAnimation(.timingCurve(0.25, 0.1, 0.25, 1, duration: 0.26),
+                    // 速度感知 spring：初速取手势预测速度
+                    // （预测终点差 / 0.25s），滑出衔接手指
+                    // 速度不顿挫；抑制点按保持到页面关闭。
+                    let velocity = (value.predictedEndTranslation.width
+                        - value.translation.width) / 0.25
+                    let remaining = max(width - swipeBackOffset, 1)
+                    let initialVelocity = Double(min(max(velocity / remaining, 0), 12))
+                    withAnimation(.interpolatingSpring(duration: 0.32, bounce: 0.08,
+                                          initialVelocity: initialVelocity),
                                   completionCriteria: .logicallyComplete) {
                         swipeBackOffset = width
                     } completion: {
                         onClose?()
                     }
                 } else {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.9),
+                                  completionCriteria: .logicallyComplete) {
                         swipeBackOffset = 0
+                    } completion: {
+                        // 回弹落定后才恢复行点按，防松手补发。
+                        swipeBackSuppressesTaps = false
                     }
                 }
             }
@@ -992,6 +1030,7 @@ struct SearchView: View {
         swipeBackEngaged = false
         swipeBackRejected = false
         swipeBackCompleting = false
+        swipeBackSuppressesTaps = false
     }
 
 #endif

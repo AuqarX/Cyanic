@@ -450,9 +450,10 @@ struct NowPlayingView: View {
                     .resizable()
                     .aspectRatio(contentMode: .fill)
                     .scaleEffect(1.25)
-                    .blur(radius: 72, opaque: true)
+                    .saturation(1.25)
+                    .blur(radius: 60, opaque: true)
                     .drawingGroup()
-                    .opacity(isLight ? 0.55 : 0.92)
+                    .opacity(isLight ? 0.55 : 0.95)
             } else {
                 LinearGradient(
                     colors: [colors.primary, colors.secondary],
@@ -460,7 +461,7 @@ struct NowPlayingView: View {
                 )
             }
             LinearGradient(
-                colors: [.black.opacity(0.18), .black.opacity(0.30), .black.opacity(0.55)],
+                colors: [.black.opacity(0.10), .black.opacity(0.22), .black.opacity(0.45)],
                 startPoint: .top, endPoint: .bottom
             )
         }
@@ -1377,7 +1378,8 @@ struct NowPlayingView: View {
     /// 歌手页均沿用原机制。
     private func appleMusicCompactLayout(size: CGSize) -> some View {
         let contentWidth = max(size.width - 48, 0)
-        let artworkDimension = min(contentWidth, size.height * 0.33, 340)
+        // 官方同款：封面占满内容宽、约屏高 38%，上限 360。
+        let artworkDimension = min(contentWidth, size.height * 0.38, 360)
         let showsExpandedArtwork = !showLyricsOnMobile && !showQueueOnMobile
 
         return VStack(spacing: 0) {
@@ -1524,14 +1526,14 @@ struct NowPlayingView: View {
         }
         .clipShape(
             RoundedRectangle(
-                cornerRadius: isExpanded ? 18 : 12,
+                cornerRadius: isExpanded ? 12 : 8,
                 style: .continuous
             )
         )
         .shadow(
-            color: .black.opacity(isExpanded ? 0.45 : 0.22),
-            radius: isExpanded ? 36 : 10,
-            y: isExpanded ? 18 : 4
+            color: .black.opacity(isExpanded ? 0.35 : 0.22),
+            radius: isExpanded ? 28 : 10,
+            y: isExpanded ? 12 : 4
         )
         // 参考视频同款：播放时封面放大到全尺寸，暂停时缩小
         // 到约 0.78 倍，弹性动画过渡。
@@ -1630,8 +1632,8 @@ struct NowPlayingView: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .shadow(color: .black.opacity(0.45), radius: 36, y: 18)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
         // 与沉浸封面同口径：播放全尺寸、暂停约 0.78 倍。
         .scaleEffect(player.isPlaying ? 1 : 0.78)
         .animation(AppAnimation.bouncy, value: player.isPlaying)
@@ -2163,10 +2165,10 @@ private struct CompactTrackHeader: View {
                 PlayerTitleRow(
                     name: player.currentTrack?.name ?? "",
                     vipLevel: player.currentTrack?.vipLevel ?? 0,
-                    titleSize: 17,
+                    titleSize: 20,
                     centered: false
                 )
-                PlayerArtistLink(font: .subheadline, opacity: 0.62)
+                PlayerArtistLink(font: .system(size: 17), opacity: 0.6)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .offset(
@@ -2278,11 +2280,25 @@ private struct CompactTrackHeader: View {
                     .onAppear { menuOpen?.wrappedValue = true }
                     .onDisappear { menuOpen?.wrappedValue = false }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 21, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.88))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                    // 官方同款：••• 在液态玻璃圆内（命中区
+                    // 仍 44pt）。
+                    Group {
+                        if #available(iOS 26.0, macOS 26.0, *) {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 20, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.88))
+                                .frame(width: 36, height: 36)
+                                .glassEffect(.regular.interactive(), in: Circle())
+                        } else {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 20, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.88))
+                                .frame(width: 36, height: 36)
+                                .artistGlass(interactive: true, in: Circle())
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
                 .accessibilityLabel("更多操作")
@@ -2358,29 +2374,32 @@ private struct CompactTransportControls: View {
     @EnvironmentObject private var player: PlayerService
 
     var body: some View {
-        HStack(spacing: 0) {
+        // 官方同款：三键居中成簇（间距 48），上一首/下
+        // 一首字形 34、播放字形 54。
+        HStack(spacing: 48) {
             Button(action: player.isFMMode ? player.fmTrash : player.previous) {
                 Image(systemName: player.isFMMode ? "trash" : "backward.fill")
-                    .font(.system(size: 36, weight: .semibold))
-                    .frame(maxWidth: .infinity, minHeight: 72)
+                    .font(.system(size: 34, weight: .semibold))
+                    .frame(width: 56, height: 64)
             }
             .accessibilityLabel(player.isFMMode ? "不喜欢" : "上一首")
 
             Button(action: player.togglePlayPause) {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 52, weight: .bold))
+                    .font(.system(size: 54, weight: .bold))
                     .contentTransition(.opacity)
-                    .frame(maxWidth: .infinity, minHeight: 80)
+                    .frame(width: 72, height: 72)
             }
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
             Button(action: player.next) {
                 Image(systemName: "forward.fill")
-                    .font(.system(size: 36, weight: .semibold))
-                    .frame(maxWidth: .infinity, minHeight: 72)
+                    .font(.system(size: 34, weight: .semibold))
+                    .frame(width: 56, height: 64)
             }
             .accessibilityLabel("下一首")
         }
+        .frame(maxWidth: .infinity)
         .foregroundStyle(.white)
         .buttonStyle(.pressable)
     }
@@ -2397,15 +2416,15 @@ private struct CompactVolumeControl: View {
     var body: some View {
         HStack(spacing: 14) {
             Image(systemName: "speaker.fill")
-                .font(.system(size: 13))
+                .font(.system(size: 12))
             MPSystemVolumeSlider(onInteraction: onInteraction)
                 .frame(height: 40)
             Image(systemName: "speaker.wave.3.fill")
-                .font(.system(size: 16))
-            // 参考视频同款：AirPlay 在音量行右端。
-            RoutePickerButton(diameter: 40, glyphSize: 18)
+                .font(.system(size: 15))
+            // 官方同款：AirPlay 在音量行右端。
+            RoutePickerButton(diameter: 44, glyphSize: 20)
         }
-        .foregroundStyle(.white.opacity(0.7))
+        .foregroundStyle(.white.opacity(0.65))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("系统音量")
         .moumusicPlayerLayout(playerLayout.entry(for: .volume, mode: settings.nowPlayingMode))
@@ -2543,7 +2562,8 @@ private struct CompactSecondaryControls: View {
     var onComments: (() -> Void)? = nil
 
     var body: some View {
-        HStack(spacing: 6) {
+        // 官方同款：四键等宽均布整行。
+        HStack(spacing: 0) {
             secondaryButton(
                 icon: showsLyrics && !showsQueue ? "quote.bubble.fill" : "quote.bubble",
                 label: showsLyrics ? "显示封面" : "显示歌词",
@@ -2554,8 +2574,6 @@ private struct CompactSecondaryControls: View {
                 secondaryButton(icon: "text.bubble", label: "评论") { onComments() }
             }
 
-            Spacer(minLength: 0)
-
             #if os(iOS)
             secondaryButton(
                 icon: player.floatingLyricsController.isActive ? "pip.exit" : "pip.enter",
@@ -2564,13 +2582,11 @@ private struct CompactSecondaryControls: View {
             ) { player.floatingLyricsController.toggle() }
             #endif
 
-            Spacer(minLength: 0)
-
             Button(action: onToggleQueue) {
                 Image(systemName: "list.bullet")
-                    .font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(showsQueue ? Theme.accent : .white.opacity(0.72))
-                    .frame(width: 44, height: 44)
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(showsQueue ? Theme.accent : .white.opacity(0.65))
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .overlay(alignment: .topTrailing) {
                         if player.shuffleEnabled {
                             Image(systemName: "shuffle")
@@ -2595,9 +2611,9 @@ private struct CompactSecondaryControls: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 22, weight: .medium))
-                .foregroundStyle(isActive ? Theme.accent : .white.opacity(0.72))
-                .frame(width: 44, height: 44)
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(isActive ? Theme.accent : .white.opacity(0.65))
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
@@ -2986,18 +3002,18 @@ struct NowPlayingScrubber: View {
                         Group {
                             if #available(iOS 26.0, macOS 26.0, *) {
                                 Label(qualityDisplayName, systemImage: "waveform")
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
                                     .glassEffect(.regular.interactive(), in: Capsule())
                             } else {
                                 Label(qualityDisplayName, systemImage: "waveform")
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
                                     .artistGlass(interactive: true, in: Capsule())
                                     .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
                             }
                         }
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.78))
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
@@ -3007,19 +3023,19 @@ struct NowPlayingScrubber: View {
                 Spacer()
                 Text(remainingDisplay)
             }
-            .font(.system(size: 12.5).monospacedDigit())
-            .foregroundStyle(.white.opacity(0.55))
+            .font(.system(size: 12).monospacedDigit())
+            .foregroundStyle(.white.opacity(0.6))
         }
         #if os(iOS)
         .moumusicPlayerLayout(playerLayout.entry(for: .progress, mode: settings.nowPlayingMode))
         #endif
     }
 
-    /// 官方同款细条：静置 5pt，拖动时加粗便于跟手。
-    private var trackHeight: CGFloat { isDragging ? 8 : 5 }
+    /// 官方同款细条：静置 4pt，拖动时加粗到 7pt 跟手。
+    private var trackHeight: CGFloat { isDragging ? 7 : 4 }
 
     private var thumbDiameter: CGFloat {
-        isDragging ? 19 : (isHovering ? 16 : 13)
+        isDragging ? 20 : (isHovering ? 16 : 13)
     }
 
     private var qualityDisplayName: String {

@@ -10,19 +10,18 @@ enum NowPlayingPresentationMetrics {
     /// about 12pt below the Dynamic Island. One additional point produces the
     /// same visible 13pt gap used below the indicator.
     static let dynamicIslandSafeAreaClearance: CGFloat = 12
-    static let indicatorTopSpacing: CGFloat = 1
+    /// 收回手柄度量按 MeloX dismissalHandle 原样
+    /// （GPL-3.0）：胶囊距顶 8pt、60×5、白色 52%；
+    /// 点按命中区全宽、高 34pt。头部起始下移至
+    /// 8+5+13=26，命中区下沿多出的 8pt 落在封面顶部
+    /// 留白带，不延伸进标题/歌手行（歌手名点按不被
+    /// 吞，2026-12-14 反馈口径不变）；下滑收回走系统
+    /// 交互式 zoom，不受命中区高度影响。
+    static let indicatorTopSpacing: CGFloat = 8
     static let indicatorToHeaderSpacing: CGFloat = 13
-    static let indicatorWidth: CGFloat = 44
+    static let indicatorWidth: CGFloat = 60
     static let indicatorHeight: CGFloat = 5
-    static let indicatorHitWidth: CGFloat = 180
-    /// 拖动条的点按命中区只覆盖胶囊所在的顶部窄带，到头部
-    /// 起始处（immersiveHeaderTopInset）为止。命中区若向下
-    /// 延伸进标题/歌手行，居中排布的歌手名点按会被拖动条
-    /// 的 onTapGesture 吞掉、误收起播放页（2026-12-14 反
-    /// 馈：各样式点歌手名都只收回不跳转）。胶囊本体仍在
-    /// 命中区内，点按收回行为不变；下滑收回走系统交互式
-    /// zoom，不受命中区高度影响。
-    static var indicatorHitHeight: CGFloat { immersiveHeaderTopInset }
+    static let indicatorHitHeight: CGFloat = 34
     static let controlsRevealHitHeight: CGFloat = 132
     static let controlsTransitionOffset: CGFloat = 30
     static let controlsTransitionScale: CGFloat = 0.97
@@ -239,15 +238,15 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             Color.clear
 
             Capsule()
-                .fill(.white.opacity(0.38))
+                .fill(.white.opacity(0.52))
                 .frame(
                     width: NowPlayingPresentationMetrics.indicatorWidth,
                     height: NowPlayingPresentationMetrics.indicatorHeight
                 )
                 .padding(.top, NowPlayingPresentationMetrics.indicatorTopSpacing)
         }
+        .frame(maxWidth: .infinity)
         .frame(
-            width: NowPlayingPresentationMetrics.indicatorHitWidth,
             height: NowPlayingPresentationMetrics.indicatorHitHeight
         )
         .accessibilityIdentifier("nowPlayingDismissIndicator")

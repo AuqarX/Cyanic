@@ -15,6 +15,10 @@ import SwiftUI
 /// 一行，天然避开灵动岛。
 struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     let title: String
+    /// 内容身份变化时把折叠状态立即复位到展开态（资料库切
+    /// 分区用）：切段同时正文跳回顶部，头部若还停在上一段
+    /// 的折叠进度上，会出现大标题与小标题同框的中间态。
+    var resetID: Int = 0
     let trailing: () -> Trailing
 
     @State private var scrollOffset: CGFloat = 0
@@ -27,13 +31,36 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     /// 大标题行与正文首项之间的间距（页面自有顶部留白之外）。
     private let contentGap: CGFloat = 6
     /// 折叠栏毛玻璃底向下渐隐的深度：内容滚到栏下时溶进
-    /// 毛玻璃再淡出，交界处没有硬线（对齐系统 soft scroll
-    /// edge 的观感，#80 版即此效果）。
-    private let fadeDepth: CGFloat = 30
+    /// 毛玻璃再淡出，交界处没有硬线。对齐系统设置页的
+    /// soft scroll edge：渐隐带拉长、材质更透，栏下内容
+    /// 仍能看清轮廓（#85 按真机反馈调淡）。
+    private let fadeDepth: CGFloat = 46
+    /// 折叠栏材质不透明度：系统设置页顶栏是轻雾面，内容
+    /// 在栏下隐约可见；整块 ultraThinMaterial 偏闷，压到
+    /// 约一半与系统观感一致。
+    private let materialOpacity: Double = 0.55
 
-    /// 折叠进度：正文上滚约 24pt 内完成大标题→小标题栏交叉淡入。
+    /// 折叠进度：正文上滚约 28pt 内完成大标题→小标题栏
+    /// 交叉淡化（系统大标题折叠同款节奏）。
     private var collapseProgress: CGFloat {
-        min(1, max(0, (scrollOffset - 4) / 20))
+        min(1, max(0, (scrollOffset - 2) / 26))
+    }
+
+    /// 大标题淡出曲线：进度过半前完全淡出，避免与居中小
+    /// 标题同框成双标题。
+    private var largeTitleOpacity: Double {
+        1 - smoothstep(0, 0.55, collapseProgress)
+    }
+
+    /// 小标题淡入曲线：大标题基本退场后才渐显，并带 6pt
+    /// 上浮落位（系统小标题交叉淡化同款）。
+    private var smallTitleOpacity: Double {
+        smoothstep(0.4, 1, collapseProgress)
+    }
+
+    private func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> Double {
+        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
+        return Double(t * t * (3 - 2 * t))
     }
 
     func body(content: Content) -> some View {
@@ -61,6 +88,11 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
                 trailingBar(phantom: phantom, progress: progress)
             }
         }
+        .onChange(of: resetID) { _, _ in
+            // 内容身份切换（资料库切分区）：头部立即复位展开
+            // 态，与正文跳回顶部同帧，不经中间折叠进度。
+            scrollOffset = 0
+        }
         .navigationTitle(title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -82,7 +114,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
         .frame(height: headerHeight)
         .frame(maxWidth: .infinity)
         .offset(y: -phantom - scrollOffset)
-        .opacity(1 - progress)
+        .opacity(largeTitleOpacity)
         .allowsHitTesting(false)
         .accessibilityHidden(progress >= 0.5)
     }
@@ -96,20 +128,25 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
                 .font(.headline)
                 .frame(maxWidth: .infinity)
                 .frame(height: barHeight)
+                .opacity(smallTitleOpacity)
+                .offset(y: (1 - CGFloat(smallTitleOpacity)) * 6)
         }
         .frame(maxWidth: .infinity)
         .background(alignment: .top) {
             // 毛玻璃底比栏体多向下延 fadeDepth，并以渐变遮罩
-            // 在延展段淡出：滚动内容进入栏下先被毛玻璃虚化、
-            // 再在交界处溶掉，没有一条硬交界线。
+            // 淡出：遮罩在栏体中段就开始变淡，内容滚到栏下
+            // 半段仍能看清、再在交界处溶掉（系统设置页同款
+            // soft edge）。材质本身再压一层不透明度，整体
+            // 更透。
             Rectangle()
                 .fill(.ultraThinMaterial)
+                .opacity(materialOpacity)
                 .frame(height: statusTop + barHeight + fadeDepth)
                 .mask {
                     LinearGradient(
                         stops: [
                             .init(color: .black, location: 0),
-                            .init(color: .black, location: (statusTop + barHeight) / (statusTop + barHeight + fadeDepth)),
+                            .init(color: .black, location: (statusTop + barHeight * 0.5) / (statusTop + barHeight + fadeDepth)),
                             .init(color: .clear, location: 1),
                         ],
                         startPoint: .top,
@@ -147,6 +184,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
 /// 非 iOS 无系统顶栏按钮行问题，保留系统大标题。
 struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     let title: String
+    var resetID: Int = 0
     let trailing: () -> Trailing
 
     func body(content: Content) -> some View {
@@ -165,9 +203,10 @@ extension View {
     /// 小标题栏行位；折叠栏毛玻璃底下沿渐隐，无硬交界线。
     func tabRootHeader<Trailing: View>(
         title: String,
+        resetID: Int = 0,
         @ViewBuilder trailing: @escaping () -> Trailing
     ) -> some View {
-        modifier(TabRootHeaderModifier(title: title, trailing: trailing))
+        modifier(TabRootHeaderModifier(title: title, resetID: resetID, trailing: trailing))
     }
 
     func tabRootHeader(title: String) -> some View {

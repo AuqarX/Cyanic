@@ -1428,20 +1428,35 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
     }
 
     private var bar: some View {
-        // zoom 源挂在整条迷你栏上（Apple Music 同款）：点
-        // 按展开时整条栏形变扩张为全屏播放页、栏内小封
-        // 面随页连续放大为大封面；下滑收回时播放页跟手
-        // 收缩回栏的位置、圆角增大，栏在末段重新显现接
-        // 住。源只登记这一处（封面不再单独登记，同 ID
-        // 双源会让系统取源不确定）。
+        // zoom 源按 MeloX 处理登记在迷你栏封面上（见
+        // IOSMiniPlayerBar.summaryButton，源自 MeloX
+        // MiniPlayerView 的 matchedTransitionSource 封面
+        // 登记，GPL-3.0）：点按展开时小封面连续放大为
+        // 大封面、播放页随之展开；下滑收回时播放页跟手
+        // 收缩回封面位置。命名空间经参数传入栏内。
         IOSMiniPlayerBar(
-            presentation: .bottomAccessory
+            presentation: .bottomAccessory,
+            transitionNamespace: transitionNamespace
         )
-        .nowPlayingTransitionSource(in: transitionNamespace)
         .environment(\.colorScheme, colorScheme)
         // accessory 在 TabView 子树内，会吃到 TabView 的
         // 底栏蓝 tint；迷你播放器恢复品牌强调色保持原样。
         .tint(Theme.accent)
+    }
+}
+
+/// MeloX 处理（GPL-3.0）：迷你栏封面作 zoom 转场源。
+/// 命名空间为 nil（非 accessory 呈现）时不登记。
+private struct MiniCoverTransitionSource: ViewModifier {
+    let namespace: Namespace.ID?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let namespace {
+            content.nowPlayingTransitionSource(in: namespace)
+        } else {
+            content
+        }
     }
 }
 
@@ -1489,9 +1504,9 @@ struct IOSMiniPlayerBar: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var accessoryPlacement
     @AppStorage("moumusic.miniPlayerSwipeTracks") private var swipeTracksEnabled = true
     let presentation: Presentation
-    // zoom 转场源登记在整条栏外层（MiniPlayerAccessoryGate
-    // 对本视图挂 nowPlayingTransitionSource），栏内封面不
-    // 再单独登记。
+    /// zoom 转场命名空间（MeloX 处理：源登记在栏内封面
+    /// 上）。非 accessory 呈现（折叠态等）为 nil、不登记。
+    var transitionNamespace: Namespace.ID? = nil
 
     /// accessory 态的显式高度：内容是 GeometryReader，没有
     /// 固有高度，accessory 容器按内容理想尺寸定高时会塌陷
@@ -1797,8 +1812,13 @@ struct IOSMiniPlayerBar: View {
                     .frame(width: artworkSize, height: artworkSize)
                     .clipShape(coverShape)
                     .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
-                    // zoom 源在整条迷你栏上（MiniPlayerAccessoryGate
-                    // 登记），封面不再单独登记，避免同 ID 双源。
+                    // MeloX 处理（GPL-3.0）：zoom 转场源登记
+                    // 在封面上，展开时小封面连续放大为大
+                    // 封面；点按目标为整块封面+文字的
+                    // Button（同 MeloX MiniPlayerView）。
+                    .modifier(MiniCoverTransitionSource(
+                        namespace: transitionNamespace
+                    ))
 
                 VStack(alignment: .leading, spacing: metadataSpacing) {
                     MiniMarqueeLine(

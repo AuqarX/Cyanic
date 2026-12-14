@@ -60,9 +60,9 @@ struct LibraryView: View {
     @AppStorage("cyanic.library.albumLayout") private var albumLayoutRaw = LibraryLayout.grid.rawValue
     @AppStorage("cyanic.library.albumSort") private var albumSortRaw = AlbumSort.name.rawValue
     @AppStorage("cyanic.library.downloadSort") private var downloadSortRaw = DownloadSort.date.rawValue
-    @AppStorage("cyanic.library.artistPlatformFilter") private var artistFilterRaw = LibraryPlatformFilter.all.rawValue
-    @AppStorage("cyanic.library.albumPlatformFilter") private var albumFilterRaw = LibraryPlatformFilter.all.rawValue
-    @AppStorage("cyanic.library.downloadPlatformFilter") private var downloadFilterRaw = LibraryPlatformFilter.all.rawValue
+    // 平台筛选四段共用一份状态（playlistFilterRaw）：切
+    // 分区时筛选球图标与口径不跳变（#85）。旧的歌手/专辑/
+    // 已下载三段独立键弃用，统一读歌单段这份。
 
     // 云端歌单与官方收藏的合并加载状态。
     @State private var cloudSummaries: [LXCatalogPlatform: [CachedPlaylistSummary]] = [:]
@@ -110,7 +110,7 @@ struct LibraryView: View {
             Group {
                 if isTabRoot {
                     scrollView
-                        .tabRootHeader(title: "资料库") { headerTrailing }
+                        .tabRootHeader(title: "资料库", resetID: segmentResetID) { headerTrailing }
                 } else {
                     scrollView
                         .navigationTitle("资料库")
@@ -127,7 +127,14 @@ struct LibraryView: View {
                 }
             }
             .onChange(of: segment) { _, _ in
-                proxy.scrollTo(Self.topAnchor, anchor: .top)
+                // 切段回顶不带动画：带动画的 scrollTo 会让头
+                // 部折叠进度逐帧经过中间值，出现大/小标题同
+                // 框的中间态（#85 视频1）。
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    proxy.scrollTo(Self.topAnchor, anchor: .top)
+                }
             }
         }
     }
@@ -146,7 +153,8 @@ struct LibraryView: View {
                 PlayerClearanceSpacer()
             }
             .padding(.top, 8)
-            .animation(.easeInOut(duration: 0.2), value: segment)
+            // 切段不做内容交叉动画：动画会牵动头部折叠与尾
+            // 随玻璃的几何插值，顶栏在切段瞬间跳变（#85）。
         }
         .refreshable { await load() }
     }
@@ -176,33 +184,23 @@ struct LibraryView: View {
 
     // MARK: - Header trailing
 
-    @ViewBuilder
+    /// 头部复位令牌：分段序号变化即令头部折叠状态归零，
+    /// 与切段回顶同帧（见 TabRootHeaderModifier.resetID）。
+    private var segmentResetID: Int {
+        LibrarySegment.allCases.firstIndex(of: segment) ?? 0
+    }
+
+    /// 四个分区右上按钮组合完全一致：平台筛选球 + 「+ •••」
+    /// 胶囊，切段不增减按钮、不换组合（#85）。+ 的导入/新建
+    /// 是全局动作，任一分区可用；••• 菜单内容按分区切换。
     private var headerTrailing: some View {
-        switch segment {
-        case .playlists:
-            HStack(spacing: 8) {
-                platformFilterMenu
-                addDotsCapsule
-            }
-        case .artists:
-            HStack(spacing: 8) {
-                segmentPlatformFilterMenu(selection: artistFilterBinding, noun: "歌手")
-                dotsBall { artistMenu }
-            }
-        case .albums:
-            HStack(spacing: 8) {
-                segmentPlatformFilterMenu(selection: albumFilterBinding, noun: "专辑")
-                dotsBall { albumMenu }
-            }
-        case .downloads:
-            HStack(spacing: 8) {
-                segmentPlatformFilterMenu(selection: downloadFilterBinding, noun: "下载")
-                dotsBall { downloadMenu }
-            }
+        HStack(spacing: 8) {
+            platformFilterMenu
+            addDotsCapsule
         }
     }
 
-    /// 歌单段：+ 与 ••• 同装一个液态玻璃胶囊。
+    /// + 与 ••• 同装一个液态玻璃胶囊（四段同款）。
     private var addDotsCapsule: some View {
         HStack(spacing: 0) {
             Menu {
@@ -226,7 +224,7 @@ struct LibraryView: View {
             .accessibilityLabel("导入或新建歌单")
 
             Menu {
-                playlistMenu
+                segmentDotsMenu
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 17, weight: .bold))
@@ -234,23 +232,20 @@ struct LibraryView: View {
                     .frame(width: 42, height: 40)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel("歌单呈现与排序")
+            .accessibilityLabel("呈现与排序")
         }
         .modifier(LibraryGlassCapsule())
     }
 
-    private func dotsBall<MenuContent: View>(@ViewBuilder _ menu: () -> MenuContent) -> some View {
-        Menu {
-            menu()
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 17, weight: .bold))
-                .foregroundStyle(.primary)
-                .frame(width: 40, height: 40)
-                .contentShape(Circle())
-                .modifier(LibraryGlassCircle())
+    /// ••• 菜单内容按当前分区切换（按钮本体四段一致）。
+    @ViewBuilder
+    private var segmentDotsMenu: some View {
+        switch segment {
+        case .playlists: playlistMenu
+        case .artists: artistMenu
+        case .albums: albumMenu
+        case .downloads: downloadMenu
         }
-        .accessibilityLabel("呈现与排序")
     }
 
     @ViewBuilder
@@ -325,38 +320,7 @@ struct LibraryView: View {
                 .contentShape(Circle())
                 .modifier(LibraryGlassCircle())
         }
-        .accessibilityLabel("筛选歌单平台，当前\(playlistFilter.displayName)")
-    }
-
-    /// 歌手/专辑/已下载段的平台筛选球（与歌单段同款口径）：
-    /// 模板图标菜单，顺序网易云 / QQ / 酷狗 / 汽水 / 全部，
-    /// 图标在前文字在后、无对勾、选中靠文字加粗。
-    private func segmentPlatformFilterMenu(
-        selection: Binding<LibraryPlatformFilter>, noun: String
-    ) -> some View {
-        Menu {
-            ForEach(LibraryPlatformFilter.menuOrder) { option in
-                let selected = option == selection.wrappedValue
-                Button {
-                    selection.wrappedValue = option
-                } label: {
-                    Label {
-                        Text(option.displayName)
-                            .font(.body.weight(selected ? .bold : .regular))
-                    } icon: {
-                        option.glyph
-                            .foregroundStyle(.primary)
-                    }
-                }
-            }
-        } label: {
-            selection.wrappedValue.glyph
-                .foregroundStyle(.primary)
-                .frame(width: 40, height: 40)
-                .contentShape(Circle())
-                .modifier(LibraryGlassCircle())
-        }
-        .accessibilityLabel("筛选\(noun)平台，当前\(selection.wrappedValue.displayName)")
+        .accessibilityLabel("筛选平台，当前\(playlistFilter.displayName)")
     }
 
     // MARK: - Persisted option bindings
@@ -400,24 +364,11 @@ struct LibraryView: View {
     private var downloadSortBinding: Binding<DownloadSort> {
         Binding(get: { downloadSort }, set: { downloadSortRaw = $0.rawValue })
     }
-    private var artistFilter: LibraryPlatformFilter {
-        LibraryPlatformFilter(rawValue: artistFilterRaw) ?? .all
-    }
-    private var artistFilterBinding: Binding<LibraryPlatformFilter> {
-        Binding(get: { artistFilter }, set: { artistFilterRaw = $0.rawValue })
-    }
-    private var albumFilter: LibraryPlatformFilter {
-        LibraryPlatformFilter(rawValue: albumFilterRaw) ?? .all
-    }
-    private var albumFilterBinding: Binding<LibraryPlatformFilter> {
-        Binding(get: { albumFilter }, set: { albumFilterRaw = $0.rawValue })
-    }
-    private var downloadFilter: LibraryPlatformFilter {
-        LibraryPlatformFilter(rawValue: downloadFilterRaw) ?? .all
-    }
-    private var downloadFilterBinding: Binding<LibraryPlatformFilter> {
-        Binding(get: { downloadFilter }, set: { downloadFilterRaw = $0.rawValue })
-    }
+    /// 四段共用同一平台筛选（与歌单段同一份状态）：切段
+    /// 时筛选球图标与口径保持不变。
+    private var artistFilter: PlaylistPlatformFilter { playlistFilter }
+    private var albumFilter: PlaylistPlatformFilter { playlistFilter }
+    private var downloadFilter: PlaylistPlatformFilter { playlistFilter }
 
     // MARK: - Loading
 
@@ -1697,7 +1648,7 @@ struct LibraryView: View {
             } else {
                 platform = .wy
             }
-            return downloadFilter.matches(platform: platform)
+            return downloadFilter.matchesDownload(platform: platform)
         }
     }
 
@@ -1923,52 +1874,29 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
         case .wy, .tx, .kg, .sd: return entry.platform == platform
         }
     }
-}
 
-/// 歌手/专辑/已下载段的平台筛选（无「本地」档）：菜单顺序
-/// 网易云 / QQ / 酷狗 / 汽水 / 全部，与全站平台切换同口径。
-private enum LibraryPlatformFilter: String, CaseIterable, Identifiable {
-    case all
-    case wy
-    case tx
-    case kg
-    case sd
-
-    var id: String { rawValue }
-
-    static let menuOrder: [LibraryPlatformFilter] = [.wy, .tx, .kg, .sd, .all]
-
-    var platform: LXCatalogPlatform? {
-        switch self {
-        case .wy: return .wy
-        case .tx: return .tx
-        case .kg: return .kg
-        case .sd: return .sd
-        case .all: return nil
-        }
-    }
-
-    var displayName: String {
-        platform?.displayName ?? "全部"
-    }
-
-    @ViewBuilder
-    var glyph: some View {
-        if let platform {
-            PlatformGlyph(platform: platform, size: 20)
-        } else {
-            Image(systemName: "square.stack.3d.up")
-                .font(.system(size: 16, weight: .semibold))
-                .frame(width: 20, height: 20)
-        }
-    }
-
-    /// 平台归属匹配：取不到来源（nil）的条目只在「全部」可见。
+    /// 歌手/专辑段的平台归属匹配：本地档只留无平台归属的
+    /// 本地收藏条目，与歌单段「本地」同一口径。
     func matches(platform entryPlatform: LXCatalogPlatform?) -> Bool {
-        guard let platform else { return true }
-        return entryPlatform == platform
+        switch self {
+        case .all: return true
+        case .local: return entryPlatform == nil
+        case .wy, .tx, .kg, .sd: return entryPlatform == platform
+        }
+    }
+
+    /// 已下载段匹配：下载文件本身都在本地，「本地」档与
+    /// 「全部」同义；其余档按来源平台筛。
+    func matchesDownload(platform entryPlatform: LXCatalogPlatform?) -> Bool {
+        switch self {
+        case .all, .local: return true
+        case .wy, .tx, .kg, .sd: return entryPlatform == platform
+        }
     }
 }
+
+/// 平台筛选四段共用 PlaylistPlatformFilter 一份状态与菜单
+/// （#85 统一口径，原歌手/专辑/已下载独立筛选枚举已删）。
 
 // MARK: - Entries
 
