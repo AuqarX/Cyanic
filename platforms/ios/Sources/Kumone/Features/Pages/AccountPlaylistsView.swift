@@ -356,8 +356,6 @@ struct AccountPlaylistTracksView: View {
                             DetailCoverHero(
                                 coverURL: heroCoverURL,
                                 pageWidth: geometry.size.width,
-                    title: title,
-                    collapseProgress: topBarCollapse,
                                 title: title,
                                 metadataLine: metadataLine,
                                 onTapCover: heroCoverURL.map { url in
@@ -395,6 +393,8 @@ struct AccountPlaylistTracksView: View {
                     searchQuery: $filter,
                     searchExpanded: $searchExpanded,
                     pageWidth: geometry.size.width,
+                    title: title,
+                    collapseProgress: topBarCollapse,
                     showsActions: true,
                     shareText: platformName.map { "\(title) - \($0)" } ?? title,
                     menuItems: menuItems,
