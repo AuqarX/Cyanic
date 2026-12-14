@@ -816,7 +816,7 @@ struct SearchView: View {
                             .lineLimit(1)
                             .padding(.horizontal, 14)
                             .frame(minHeight: 36)
-                            .background(.quaternary.opacity(0.45), in: Capsule())
+                            .background(Color.primary.opacity(0.08), in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
@@ -890,7 +890,7 @@ struct SearchView: View {
                         }
                         .padding(.horizontal, 14)
                         .frame(minHeight: 36)
-                        .background(.quaternary.opacity(0.45), in: Capsule())
+                        .background(Color.primary.opacity(0.08), in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -955,28 +955,19 @@ struct SearchView: View {
         }
     }
 
+    /// 横向分类：与资料库同款系统分段选择器（iOS 26
+    /// 液态玻璃滑块，可点选也可拖动滑动选择，滑块跟手
+    /// 拉伸、松手吸附到最近项）。切换只改 model.tab，
+    /// 已加载分类数据保留不重发请求。
     private var categoryRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(SearchViewModel.Tab.allCases) { tab in
-                    Button {
-                        model.tab = tab
-                    } label: {
-                        Text(tab.rawValue)
-                            .font(.system(size: 15,
-                                          weight: model.tab == tab ? .semibold : .regular))
-                            .foregroundStyle(model.tab == tab ? .white : .primary)
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 38)
-                            .modifier(SearchCategoryCapsuleModifier(selected: model.tab == tab))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(model.tab == tab ? .isSelected : [])
-                }
+        Picker("搜索分类", selection: $model.tab) {
+            ForEach(SearchViewModel.Tab.allCases) { tab in
+                Text(tab.rawValue).tag(tab)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
-            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: model.tab)
         }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal, Theme.Layout.contentInset)
     }
 
     private func searchErrorState(_ message: String) -> some View {
@@ -1604,24 +1595,6 @@ private struct SearchSystemFieldModifier: ViewModifier {
     }
 }
 
-/// 分类胶囊底：选中态强调色实心，未选中走液态玻璃
-/// （iOS 26 原生玻璃，旧系统回落材质）。
-private struct SearchCategoryCapsuleModifier: ViewModifier {
-    let selected: Bool
-
-    func body(content: Content) -> some View {
-        if selected {
-            content.background(Theme.accent, in: Capsule())
-        } else {
-            #if os(iOS)
-            content.liquidGlass(interactive: true, in: Capsule())
-            #else
-            content.background(.regularMaterial, in: Capsule())
-            #endif
-        }
-    }
-}
-
 /// 流式布局：胶囊左→右排布、超宽换行；超过 maxRows
 /// 排的子视图不占位不绘制（历史最多两排、更早的自动
 /// 过滤掉）。
@@ -1650,11 +1623,15 @@ private struct SearchFlowLayout: Layout {
             }
             y += row.height + spacing
         }
-        // 超出 maxRows 的子视图收进零尺寸，不绘制不占位。
+        // 超出 maxRows 的子视图移出可视区且零尺寸：放在
+        // 原点零尺寸时，带最小高度的胶囊背景仍会渲染出
+        // 一小块残影压在首个胶囊左端（#93 真机灰块），
+        // 移出可视区后不绘制、不占位、不抢命中。
         let placed = Set(rows.flatMap(\.indices))
         for index in subviews.indices where !placed.contains(index) {
-            subviews[index].place(at: bounds.origin,
-                                  proposal: ProposedViewSize(width: 0, height: 0))
+            subviews[index].place(
+                at: CGPoint(x: bounds.minX - 10000, y: bounds.minY - 10000),
+                proposal: ProposedViewSize(width: 0, height: 0))
         }
     }
 

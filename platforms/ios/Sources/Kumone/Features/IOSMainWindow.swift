@@ -50,6 +50,18 @@ public struct IOSMainWindow: View {
     @State private var homePath = NavigationPath()
     @State private var explorePath = NavigationPath()
     @State private var searchPath = NavigationPath()
+    /// 搜索内点播武装：本次播放由搜索结果页或搜索内详情页
+    /// 点播开始时置真，搜索页才出现迷你播放器且点播后
+    /// 直接展开播放页；其他 tab 点播即清零（#94）。
+    @State private var searchPlaybackArmed = false
+    /// 搜索栈 pop 回根后的底栏保持隐藏窗口：pop 开始时
+    /// 栈深立即归零，若同步放行底栏，系统会先呈现普通
+    /// 底栏、待搜索呈现就绪后再形变为搜索条（#93 真机
+    /// 底栏闪现数秒）；保持隐藏到搜索呈现就绪后再放行，
+    /// 底栏直接以搜索条形态出现。
+    @State private var searchTabBarHold = false
+    @State private var searchHoldToken = 0
+    @State private var searchOpenToken = 0
     @State private var playlistsPath = NavigationPath()
     @State private var profilePath = NavigationPath()
     @State private var settingsPath = NavigationPath()
@@ -151,6 +163,44 @@ public struct IOSMainWindow: View {
                         try? await Task.sleep(for: .milliseconds(700))
                         if !player.showNowPlaying {
                             keepMiniPlayerMounted = false
+                        }
+                    }
+                }
+            }
+            // 搜索内点播：用户点播令牌递增且当前在搜索 tab
+            // 时武装迷你栏（先挂载登记 zoom 源），随即展开
+            // 播放页走整栏形变；收回落位到搜索页内的迷你栏。
+            // 其他 tab 点播清零武装，搜索页不出现迷你栏。
+            // 自动切歌不递增令牌，不会重复展开。
+            .onChange(of: player.userPlayBeganToken) { _ in
+                if selectedTab == .search {
+                    searchPlaybackArmed = true
+                    searchOpenToken += 1
+                    let token = searchOpenToken
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(60))
+                        guard token == searchOpenToken,
+                              searchPlaybackArmed,
+                              selectedTab == .search else { return }
+                        player.showNowPlaying = true
+                    }
+                } else {
+                    searchPlaybackArmed = false
+                }
+            }
+            // 搜索栈深变化：push 后保持底栏隐藏；pop 回根后
+            // 继续保持隐藏一小段时间，等系统搜索呈现就绪
+            // 再放行，避免普通底栏先闪现再形变为搜索条。
+            .onChange(of: searchPath.count) { count in
+                searchHoldToken += 1
+                if count > 0 {
+                    searchTabBarHold = true
+                } else {
+                    let token = searchHoldToken
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(700))
+                        if token == searchHoldToken {
+                            searchTabBarHold = false
                         }
                     }
                 }
@@ -1032,18 +1082,37 @@ public struct IOSMainWindow: View {
     }
 
     /// 迷你播放器 accessory 是否显示：无当前歌曲、
-    /// 设置/歌单详情链隐藏期间不出现；搜索 tab 内任意
-    /// 深度（含 push 的歌手/歌单/专辑详情）都不出现，
-    /// 搜索流程内底部恒为搜索条形态，不与底栏来回横跳
-    /// （#91，此前 push 进详情后迷你栏恢复出现）。
+    /// 设置/歌单详情链隐藏期间不出现。搜索 tab 内仅当
+    /// 本次播放由搜索内点播开始（searchPlaybackArmed）
+    /// 时出现——点播后展开播放页、收回落位到它；其余
+    /// 情况搜索页不出现迷你栏，底部恒为搜索条形态。
     /// accessory 只有 TabView 层一份，门控按当前选中 tab 算。
     private var miniPlayerAccessoryActive: Bool {
         // 播放页呈现/收回动画期间强制保持挂载，保住 zoom 源；
         // 此时栏在播放页之下不可见，不影响各页隐藏口径。
         if keepMiniPlayerMounted { return player.hasCurrentTrack }
+        if selectedTab == .search {
+            return player.hasCurrentTrack && searchPlaybackArmed
+        }
         return player.hasCurrentTrack
             && !dockVisibility.dockHidden(for: selectedTab)
-            && selectedTab != .search
+    }
+
+    /// 某 tab 的系统底栏是否整组隐藏。搜索栈：pop 保持
+    /// 窗口内恒隐藏；武装状态（搜索内点播后）放行底栏，
+    /// 使迷你栏 accessory 能挂载并成为播放页 zoom 源/
+    /// 收回落位点（底栏在搜索 tab 下以搜索条形态呈现）；
+    /// 未武装时搜索栈任意深度隐藏，详情页不露底栏。
+    private func dockChromeHidden(for tab: IOSTab) -> Bool {
+        if tab == .search {
+            // 武装且在详情深度：放行底栏供迷你栏挂载；
+            // pop 回根的保持窗口优先于武装放行。
+            if searchPlaybackArmed && !searchPath.isEmpty { return false }
+            if searchTabBarHold { return true }
+            if searchPlaybackArmed { return false }
+            return dockVisibility.dockHidden(for: tab) || !searchPath.isEmpty
+        }
+        return dockVisibility.dockHidden(for: tab)
     }
 
     /// 系统底栏 + 滚动收缩（设置里的「滚动时收起底栏」开关控制）。
@@ -1278,19 +1347,16 @@ public struct IOSMainWindow: View {
         // 迷你播放器随底栏一起隐藏，且 accessory 内容另有
         // isActive 门控兜底）；push 的下级页由 appDestinations
         // 里的同名修饰符接力，保证整条链都不露底栏。
-        .toolbar(dockVisibility.dockHidden(for: tab)
-                 || (tab == .search && !searchPath.isEmpty)
-                 ? .hidden : .automatic,
+        .toolbar(dockChromeHidden(for: tab) ? .hidden : .automatic,
                  for: .tabBar)
         .background(Color.clear)
         // 把该 tab 的底栏隐藏状态注入栈内页面（含 push 的详情页）：
         // appDestinations 据此给下级页接力隐藏系统底栏。主窗口
         // 观察 dockVisibility，状态变化时这里重算、环境随之更新。
-        // 搜索栈任意深度同隐藏：详情页不露底栏；pop 回根后
-        // 搜索呈现从未停用，底栏直接以搜索条形态回来。
-        .environment(\.echoDockHidden,
-                     dockVisibility.dockHidden(for: tab)
-                     || (tab == .search && !searchPath.isEmpty))
+        // 搜索栈口径见 dockChromeHidden：未武装时任意深度
+        // 隐藏且 pop 后保持隐藏到搜索呈现就绪，底栏直接以
+        // 搜索条形态回来，不先闪现普通底栏。
+        .environment(\.echoDockHidden, dockChromeHidden(for: tab))
     }
 
     private func binding(for tab: IOSTab) -> Binding<NavigationPath> {

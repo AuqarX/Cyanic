@@ -356,6 +356,12 @@ final class PlayerService: ObservableObject {
     }
     @Published var activePanel: RightPanel?
     @Published var showNowPlaying = false
+    /// 用户主动点播计数：play(tracks:)/playTrack/playQueueIndex
+    /// 等用户入口每次真正开始播放时递增；自动切歌
+    /// （advanceToNext/startPlaying）不递增。主窗口据此
+    /// 判定本次播放的来源 tab（搜索内点播武装迷你栏并
+    /// 展开播放页，自动切歌不重复展开）。
+    @Published private(set) var userPlayBeganToken = 0
     /// Set by the player screen (tap on the artist); the main window pushes it onto the current tab.
     @Published var pendingDestination: Destination?
 
@@ -443,6 +449,7 @@ final class PlayerService: ObservableObject {
             if !isPlaying { togglePlayPause() }
             return
         }
+        userPlayBeganToken += 1
         currentIndex = index
         startPlaying(list[index])
     }
@@ -2166,6 +2173,7 @@ final class PlayerService: ObservableObject {
     func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
               context: PlayContext? = nil) {
         guard !tracks.isEmpty else { return }
+        userPlayBeganToken += 1
         if let context { recordRecent(context) }
         isFMMode = false
         queue = tracks
@@ -2186,6 +2194,7 @@ final class PlayerService: ObservableObject {
 
     func playTrack(_ track: Track) {
         if let idx = activeQueue.firstIndex(where: { $0.playbackKey == track.playbackKey }) {
+            userPlayBeganToken += 1
             currentIndex = idx
             startPlaying(track)
         } else {
