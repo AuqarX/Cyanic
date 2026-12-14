@@ -386,9 +386,9 @@ private enum PlaylistImportService {
 
     private static func qishuiPlaylistID(from url: URL) -> String? {
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let query = Dictionary(uniqueKeysWithValues: (components?.queryItems ?? []).map {
+        let query = Dictionary((components?.queryItems ?? []).map {
             ($0.name.lowercased(), $0.value ?? "")
-        })
+        }, uniquingKeysWith: { first, _ in first })
         if let id = query["playlist_id"] ?? query["playlistid"],
            id.range(of: #"^\d{6,}$"#, options: .regularExpression) != nil {
             return id
@@ -468,9 +468,9 @@ private enum PlaylistImportService {
     private static func playlistReference(from url: URL) -> RemotePlaylistReference? {
         guard let host = url.host?.lowercased() else { return nil }
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let query = Dictionary(uniqueKeysWithValues: (components?.queryItems ?? []).map {
+        let query = Dictionary((components?.queryItems ?? []).map {
             ($0.name.lowercased(), $0.value ?? "")
-        })
+        }, uniquingKeysWith: { first, _ in first })
         let parts = url.path.split(separator: "/").map(String.init)
 
         func firstID(after markers: [String]) -> String? {

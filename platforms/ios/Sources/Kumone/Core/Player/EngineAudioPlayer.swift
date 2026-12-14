@@ -374,9 +374,12 @@ final class EngineAudioPlayer {
             context.output = output
             context.events = events
             context.wantsPlayback = shouldPlay
+            // Anchor is set: report completion before the pump's
+            // first fill, which can block on a stalled network and
+            // would otherwise leave seekInFlight stuck true.
+            Task { @MainActor in completion() }
             Self.pump(context: context, generation: generation)
             if shouldPlay { node.play() }
-            Task { @MainActor in completion() }
         }
     }
 
@@ -924,6 +927,10 @@ extension EngineAudioPlayer {
     /// pump queue while the network delivers data; a seek/stop cancels
     /// the reader, which makes the blocked call return nil.
     private nonisolated static func pullSource(context: PumpContext) -> SourcePull {
+        // Iterative skip: a reader whose timeRange is imprecise can
+        // deliver many whole buffers before the seek target; looping
+        // keeps stack depth constant where recursion could overflow.
+        while true {
         guard let output = context.output, let reader = context.reader else {
             return .failed("解码器已释放")
         }
@@ -948,7 +955,7 @@ extension EngineAudioPlayer {
                         * buffer.format.sampleRate).rounded())
                     if skip >= Int(buffer.frameLength) {
                         context.needsTrim = true
-                        return pullSource(context: context)
+                        continue
                     }
                     if skip > 0, let channels = buffer.floatChannelData {
                         let kept = Int(buffer.frameLength) - skip
@@ -973,6 +980,7 @@ extension EngineAudioPlayer {
             }
         }
         return .buffer(buffer)
+        }
     }
 
     /// Copies a reader sample buffer (float32, interleaved or not) into

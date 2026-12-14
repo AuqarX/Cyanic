@@ -401,9 +401,9 @@ private final class EdgeDismissPanGestureRecognizer: UIPanGestureRecognizer {
 /// 有顶层守卫双保险。接管后把位移与速度回给呈现层
 /// 做跟手与松手判定。
 private struct NowPlayingEdgeDismissInstaller: UIViewControllerRepresentable {
-    var onDragChanged: (CGFloat) -> Void
-    var onDragEnded: (CGFloat, CGFloat) -> Void
-    var onDragCancelled: () -> Void
+    var onDragChanged: @MainActor (CGFloat) -> Void
+    var onDragEnded: @MainActor (CGFloat, CGFloat) -> Void
+    var onDragCancelled: @MainActor () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -523,9 +523,9 @@ private struct NowPlayingEdgeDismissInstaller: UIViewControllerRepresentable {
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var onDragChanged: ((CGFloat) -> Void)?
-        var onDragEnded: ((CGFloat, CGFloat) -> Void)?
-        var onDragCancelled: (() -> Void)?
+        var onDragChanged: (@MainActor (CGFloat) -> Void)?
+        var onDragEnded: (@MainActor (CGFloat, CGFloat) -> Void)?
+        var onDragCancelled: (@MainActor () -> Void)?
         weak var installerView: UIView?
         /// 方向锁定瞬间的横向累计位移：跟手位移以它为
         /// 零点，页面从 0 平滑跟起，不跳锁定距离那一截。
@@ -539,14 +539,16 @@ private struct NowPlayingEdgeDismissInstaller: UIViewControllerRepresentable {
                 beginTranslationX = (pan as? EdgeDismissPanGestureRecognizer)?.lockTranslationX
                     ?? translation.x
             case .changed:
-                onDragChanged?(translation.x - beginTranslationX)
+                MainActor.assumeIsolated { onDragChanged?(translation.x - beginTranslationX) }
             case .ended:
-                onDragEnded?(
-                    translation.x - beginTranslationX,
-                    pan.velocity(in: hostView).x
-                )
+                MainActor.assumeIsolated {
+                    onDragEnded?(
+                        translation.x - beginTranslationX,
+                        pan.velocity(in: hostView).x
+                    )
+                }
             case .cancelled, .failed:
-                onDragCancelled?()
+                MainActor.assumeIsolated { onDragCancelled?() }
             default:
                 break
             }

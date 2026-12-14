@@ -5118,8 +5118,9 @@ final class PlayerService: ObservableObject {
             progress = resume
             pendingSeek = resume > 0 ? resume : nil
             NowPlayingManager.shared.updateMetadata(for: activeQueue[idx], duration: duration)
+            let restoredTrack = activeQueue[idx]
             Task {
-                await loadLyrics(for: activeQueue[idx], generation: resolveGeneration)
+                await loadLyrics(for: restoredTrack, generation: resolveGeneration)
             }
         }
     }

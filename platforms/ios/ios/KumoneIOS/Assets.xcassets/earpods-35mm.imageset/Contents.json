@@ -1,10 +1,5 @@
-﻿{
-  "images": [
-    {
-      "filename": "earpods-35mm.png",
-      "idiom": "universal"
-    }
-  ],
+{
+  "images": [],
   "info": {
     "author": "xcode",
     "version": 1

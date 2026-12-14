@@ -613,7 +613,7 @@ final class HomeViewModel: ObservableObject {
             for artist in track.artists where !artist.name.isEmpty {
                 guard seen.insert(artist.name).inserted else { continue }
                 result.append(LXCatalogService.LXArtistSummary(
-                    id: platform == .sd && artist.id > 0 ? String(artist.id) : "",
+                    id: platform == .sd && artist.id > 0 ? String(artist.id) : "name:\(artist.name)",
                     name: artist.name,
                     avatarURL: artist.picUrl ?? track.album.picUrl,
                     source: platform))
@@ -1077,7 +1077,7 @@ struct HomeView: View {
                     NavigationLink(value: Destination.lxArtist(
                         source: artist.source, name: artist.name,
                         avatarURL: artist.avatarURL,
-                        artistID: artist.id.isEmpty ? nil : artist.id)) {
+                        artistID: artist.id.isEmpty || artist.id.hasPrefix("name:") ? nil : artist.id)) {
                         VStack(spacing: 10) {
                             CachedAsyncImage(url: artist.avatarURL?.resizedImageURL(256))
                                 .frame(width: 128, height: 128)

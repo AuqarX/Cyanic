@@ -713,7 +713,6 @@ struct LibraryView: View {
         }
     }
 
-    @ViewBuilder
     /// Long-press menu: the app's original playlist actions （播放 /
     /// 下一首播放 / 收藏-取消 / 导入为本地歌单 / 同步 / 导出 / 删除）,
     /// composed per entry kind. Cloud and official entries fetch
@@ -891,10 +890,14 @@ struct LibraryView: View {
             case .tx:
                 return (try? await LXCatalogService.playlistDetail(source: .tx, id: summary.id))?.tracks ?? []
             case .kg:
+                #if os(iOS)
                 guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
                         ?? KugouSessionStore.shared.cookie else { return [] }
                 let songs = (try? await KugouAPI.shared.cloudPlaylistSongs(id: summary.id, cookie: cookie)) ?? []
                 return songs.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                #else
+                return (try? await LXCatalogService.playlistDetail(source: .kg, id: summary.id))?.tracks ?? []
+                #endif
             case .sd:
                 guard let credential = QishuiSessionStore.shared.credential else { return [] }
                 return (try? await QishuiCatalogService.playlistDetail(
@@ -911,12 +914,14 @@ struct LibraryView: View {
             case .tx:
                 return (try? await LXCatalogService.playlistDetail(source: .tx, id: item.id))?.tracks ?? []
             case .kg:
+                #if os(iOS)
                 if let gid = item.cloudGID,
                    let cookie = await KugouSessionStore.shared.cookieWithDevice()
                        ?? KugouSessionStore.shared.cookie {
                     let songs = (try? await KugouAPI.shared.cloudPlaylistSongs(id: gid, cookie: cookie)) ?? []
                     return songs.compactMap { AccountPlaylistsView.kugouTrack($0) }
                 }
+                #endif
                 return (try? await LXCatalogService.playlistDetail(source: .kg, id: item.id))?.tracks ?? []
             case .sd:
                 guard let credential = QishuiSessionStore.shared.credential else { return [] }
@@ -1007,7 +1012,9 @@ struct LibraryView: View {
                 let key = "\(platform.rawValue)|\(item.id)"
                 // 酷狗官方收藏 id 形态与账号列表不一致时按名称兜底去重。
                 let nameKey = "\(platform.rawValue)|name|\(item.name)"
-                guard seenKeys.insert(key).inserted, seenKeys.insert(nameKey).inserted else { continue }
+                guard !seenKeys.contains(key), !seenKeys.contains(nameKey) else { continue }
+                seenKeys.insert(key)
+                seenKeys.insert(nameKey)
                 entries.append(LibraryPlaylistEntry(
                     id: "official|\(key)",
                     name: item.name,
@@ -1026,7 +1033,9 @@ struct LibraryView: View {
             if let platform {
                 let key = "\(platform.rawValue)|\(item.providerID)"
                 let nameKey = "\(platform.rawValue)|name|\(item.name)"
-                guard seenKeys.insert(key).inserted, seenKeys.insert(nameKey).inserted else { continue }
+                guard !seenKeys.contains(key), !seenKeys.contains(nameKey) else { continue }
+                seenKeys.insert(key)
+                seenKeys.insert(nameKey)
             }
             entries.append(LibraryPlaylistEntry(
                 id: "favorite|\(item.id)",
@@ -2056,9 +2065,9 @@ private struct PlaylistDropDelegate: DropDelegate {
 
     func dropEntered(info: DropInfo) {
         guard let draggingID, draggingID != targetID else { return }
-        // DropDelegate 回调由系统在主线程投递，重排同步执行
-        // 才能跟手；assumeIsolated 与投递线程一致。
-        MainActor.assumeIsolated { onMove(draggingID, targetID) }
+        // DropDelegate 回调线程不由协议保证，跳回主线程执行
+        // 重排，避免 assumeIsolated 在非主线程投递时 trap。
+        Task { @MainActor in onMove(draggingID, targetID) }
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {

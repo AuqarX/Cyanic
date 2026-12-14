@@ -531,7 +531,8 @@ struct NowPlayingView: View {
             guard player.currentTrack?.playbackKey == playbackKey else { return }
             // Wide video covers (e.g. 16:9) are center-cropped to a
             // square so they never overflow the artwork slot.
-            let image: UIImage = {
+            let image: PlatformImage = {
+                #if os(iOS)
                 let w = loaded.size.width, h = loaded.size.height
                 guard w > 0, h > 0, abs(w - h) / max(w, h) > 0.03,
                       let cg = loaded.cgImage else { return loaded }
@@ -540,6 +541,9 @@ struct NowPlayingView: View {
                 let rect = CGRect(x: (w * s - side) / 2, y: (h * s - side) / 2, width: side, height: side)
                 guard let cropped = cg.cropping(to: rect) else { return loaded }
                 return UIImage(cgImage: cropped, scale: s, orientation: loaded.imageOrientation)
+                #else
+                return loaded
+                #endif
             }()
             artworkImage = image
             artworkPlaybackKey = playbackKey
@@ -1950,7 +1954,9 @@ private struct LyricPresentationSheet: View {
         NavigationStack {
             LyricsSettingsView()
                 .navigationTitle("歌词设置")
+                #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
+                #endif
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成") { dismiss() }
@@ -3357,7 +3363,7 @@ private struct PlayerMarqueeText: View {
     let font: Font
     let color: Color
     var centered = false
-    var uiFont: UIFont = .boldSystemFont(ofSize: 21)
+    var uiFont: PlatformFont = .boldSystemFont(ofSize: 21)
     /// Title rows keep the VIP badge beside the name instead of the row edge.
     var fillsWidth = true
     @State private var scrollStartedAt = Date()
@@ -3369,7 +3375,7 @@ private struct PlayerMarqueeText: View {
         font: Font,
         color: Color,
         centered: Bool = false,
-        uiFont: UIFont = .boldSystemFont(ofSize: 21),
+        uiFont: PlatformFont = .boldSystemFont(ofSize: 21),
         fillsWidth: Bool = true
     ) {
         self.text = text
@@ -3426,7 +3432,7 @@ private struct PlayerMarqueeText: View {
         }
     }
 
-    private static func measuredWidth(_ text: String, font: UIFont) -> CGFloat {
+    private static func measuredWidth(_ text: String, font: PlatformFont) -> CGFloat {
         max(ceil((text as NSString).size(withAttributes: [.font: font]).width), 1)
     }
 

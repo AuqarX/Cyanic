@@ -247,7 +247,7 @@ enum QishuiCatalogService {
     }
 
     /// 「我的 → 音乐收藏」里的专辑。PC 端把图片放在 `url_cover`、歌手放在 `artists`。
-    static func collectedAlbums(limit: Int = 100,
+    static func collectedAlbums(limit: Int = 2000,
                                 credential: QishuiCredential? = nil) async throws -> [AlbumSummary] {
         let rows = try await collectionRows(kind: "album", credential: credential)
         let albums: [AlbumSummary] = rows.compactMap { raw -> AlbumSummary? in
@@ -269,7 +269,7 @@ enum QishuiCatalogService {
     }
 
     /// 「我的 → 音乐收藏」里的歌手。歌手收藏走单独的 `/luna/me/collection/artist`。
-    static func collectedArtists(limit: Int = 100,
+    static func collectedArtists(limit: Int = 2000,
                                  credential: QishuiCredential? = nil) async throws -> [ArtistSummary] {
         let rows = try await collectionRows(kind: "artist", credential: credential)
         let artists: [ArtistSummary] = rows.compactMap { raw -> ArtistSummary? in

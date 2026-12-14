@@ -752,19 +752,21 @@ struct SearchView: View {
         }
         #endif
         #if os(iOS)
-        .onChange(of: searchDock.query) { newValue in
+        .onChange(of: searchDock.query) { _, newValue in
             guard newValue != searchText else { return }
             searchText = newValue
         }
         #endif
-        .onChange(of: searchText) { newValue in
+        .onChange(of: searchText) { _, newValue in
             model.setQuery(newValue)
             #if os(iOS)
             if searchDock.query != newValue { searchDock.query = newValue }
             #endif
         }
         .navigationTitle("")
+        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 // 侧滑进行中隐藏返回按钮：导航栏是系统 chrome、
@@ -979,7 +981,7 @@ struct SearchView: View {
         GeometryReader { proxy in
             Color.clear
                 .onAppear { swipeContainerWidth = proxy.size.width }
-                .onChange(of: proxy.size.width) { newValue in
+                .onChange(of: proxy.size.width) { _, newValue in
                     swipeContainerWidth = newValue
                 }
         }

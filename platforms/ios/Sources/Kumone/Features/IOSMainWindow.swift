@@ -15,7 +15,6 @@ public struct IOSMainWindow: View {
     @StateObject private var startup = IOSStartupCoordinator.shared
     @ObservedObject private var deviceReporter = DeviceReporter.shared
     @StateObject private var dockVisibility = BottomDockVisibilityStore.shared
-    @StateObject private var workoutChrome = WorkoutChrome.shared
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
@@ -945,7 +944,7 @@ public struct IOSMainWindow: View {
         )
     }
 
-    /// 迷你播放器 accessory 是否显示：无当前歌曲、锻炼模式、
+    /// 迷你播放器 accessory 是否显示：无当前歌曲、
     /// 设置/歌单详情链隐藏期间不出现；搜索呈现期间（搜索
     /// tab 且停在搜索根页：系统搜索条展开、键盘弹起或收起都算）
     /// 也不出现，底部只留系统搜索条贴在键盘上方；从搜索
@@ -953,7 +952,6 @@ public struct IOSMainWindow: View {
     /// accessory 只有 TabView 层一份，门控按当前选中 tab 算。
     private var miniPlayerAccessoryActive: Bool {
         player.hasCurrentTrack
-            && !workoutChrome.active
             && !dockVisibility.dockHidden(for: selectedTab)
             && !(selectedTab == .search && searchPath.isEmpty)
     }
@@ -1190,7 +1188,7 @@ public struct IOSMainWindow: View {
         // 迷你播放器随底栏一起隐藏，且 accessory 内容另有
         // isActive 门控兜底）；push 的下级页由 appDestinations
         // 里的同名修饰符接力，保证整条链都不露底栏。
-        .toolbar(dockVisibility.dockHidden(for: tab) || workoutChrome.active
+        .toolbar(dockVisibility.dockHidden(for: tab)
                  ? .hidden : .automatic,
                  for: .tabBar)
         .background(Color.clear)
@@ -1198,7 +1196,7 @@ public struct IOSMainWindow: View {
         // appDestinations 据此给下级页接力隐藏系统底栏。主窗口
         // 观察 dockVisibility，状态变化时这里重算、环境随之更新。
         .environment(\.echoDockHidden,
-                     dockVisibility.dockHidden(for: tab) || workoutChrome.active)
+                     dockVisibility.dockHidden(for: tab))
     }
 
     private func binding(for tab: IOSTab) -> Binding<NavigationPath> {
@@ -1962,7 +1960,6 @@ private struct PlaybackToastOverlay: View {
     }
 }
 
-#endif
 
 private struct MiniMarqueeLine: View {
     let text: String
@@ -2015,3 +2012,5 @@ private struct MiniMarqueeLine: View {
             .fixedSize(horizontal: true, vertical: false)
     }
 }
+
+#endif

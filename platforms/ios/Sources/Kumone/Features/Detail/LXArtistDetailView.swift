@@ -30,6 +30,7 @@ private final class LXArtistDetailViewModel: ObservableObject {
             let exactMatches = results.filter { track in
                 track.artists.contains { artist in
                     let value = Self.normalized(artist.name)
+                    guard !value.isEmpty, !target.isEmpty else { return value == target }
                     return value == target || value.contains(target) || target.contains(value)
                 }
             }

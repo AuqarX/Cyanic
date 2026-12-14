@@ -1,10 +1,5 @@
 {
-  "images": [
-    {
-      "filename": "airpods-max-midnight.png",
-      "idiom": "universal"
-    }
-  ],
+  "images": [],
   "info": {
     "author": "xcode",
     "version": 1

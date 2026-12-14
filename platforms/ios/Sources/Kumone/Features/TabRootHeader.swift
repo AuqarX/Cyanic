@@ -57,7 +57,9 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
             }
         }
         .navigationTitle(title)
+        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar(.hidden, for: .navigationBar)
     }
 
@@ -77,6 +79,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
         .offset(y: -phantom - scrollOffset)
         .opacity(1 - progress)
         .allowsHitTesting(progress < 0.5)
+        .accessibilityHidden(progress >= 0.5)
     }
 
     /// 折叠后的小标题栏：居中小标题 + 右尾随控件，毛玻璃底
@@ -100,6 +103,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
         .offset(y: -(statusTop + phantom))
         .opacity(progress)
         .allowsHitTesting(progress >= 0.5)
+        .accessibilityHidden(progress < 0.5)
     }
 }
 #else
@@ -111,7 +115,9 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     func body(content: Content) -> some View {
         content
             .navigationTitle(title)
+            #if os(iOS)
             .navigationBarTitleDisplayMode(.large)
+            #endif
     }
 }
 #endif

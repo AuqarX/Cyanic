@@ -1091,7 +1091,9 @@ struct ToplistsView: View {
             }
         }
         .navigationTitle("排行榜")
+        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .task {
             if toplists.isEmpty {
                 toplists = (try? await NeteaseAPI.toplists()) ?? []

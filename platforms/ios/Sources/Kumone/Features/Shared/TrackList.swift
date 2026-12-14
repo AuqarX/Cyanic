@@ -684,7 +684,7 @@ struct TrackListView: View {
             let playingCurrent = player.isPlaying && !player.showNowPlaying
             let currentServedQuality = player.servedQuality
             let visibleTracks = displayedTracks
-            ForEach(Array(visibleTracks.enumerated()), id: \.element.playbackKey) { index, track in
+            ForEach(Array(visibleTracks.enumerated()), id: \.offset) { index, track in
                 HStack(spacing: 6) {
                     if let selection = selectedTrackKeys {
                         Button {
@@ -720,7 +720,7 @@ struct TrackListView: View {
                         servedQuality: track.playbackKey == currentKey ? currentServedQuality : nil,
                         isLocallyFavorite: favorites.contains(track),
                         isCloudFavorite: cloudFavorites.contains(track),
-                        onRemoved: { onRemoved?(track) },
+                        onRemoved: onRemoved.map { callback in { callback(track) } },
                         onPlayNext: { player.addToPlayNext(track) },
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {

@@ -1,10 +1,5 @@
 {
-  "images": [
-    {
-      "filename": "dev-010.png",
-      "idiom": "universal"
-    }
-  ],
+  "images": [],
   "info": {
     "author": "xcode",
     "version": 1

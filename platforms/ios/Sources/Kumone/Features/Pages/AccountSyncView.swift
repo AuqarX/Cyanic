@@ -108,15 +108,11 @@ struct AccountSyncView: View {
         .navigationTitle("账号同步")
         .toolbar {
             if account.isLoggedIn {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        Task { await refresh() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .disabled(isRefreshing)
-                    .accessibilityLabel("刷新账号数据")
-                }
+                #if os(iOS)
+                ToolbarItem(placement: .navigationBarTrailing) { refreshToolbarButton }
+                #else
+                ToolbarItem(placement: .primaryAction) { refreshToolbarButton }
+                #endif
             }
         }
         .task(id: account.isLoggedIn) {
@@ -126,7 +122,9 @@ struct AccountSyncView: View {
             NavigationStack {
                 LoginSheet()
                     .navigationTitle("登录账号")
+                    #if os(iOS)
                     .navigationBarTitleDisplayMode(.inline)
+                    #endif
             }
             .presentationDetents([.large])
         }
@@ -440,6 +438,16 @@ struct AccountSyncView: View {
         logoutTarget = nil
     }
 
+    private var refreshToolbarButton: some View {
+        Button {
+            Task { await refresh() }
+        } label: {
+            Image(systemName: "arrow.clockwise")
+        }
+        .disabled(isRefreshing)
+        .accessibilityLabel("刷新账号数据")
+    }
+
     private var sourceOnlyNotice: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("网易云账号与同步", systemImage: "lock.shield.fill")
@@ -649,7 +657,9 @@ struct RemotePlaylistPickerView: View {
         }
         .scrollIndicators(.hidden)
         .navigationTitle("同步歌单")
+        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("取消") { dismiss() }

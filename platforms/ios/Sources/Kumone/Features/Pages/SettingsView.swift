@@ -182,7 +182,9 @@ struct SettingsView: View {
             SettingsFloatingSearchBar(query: $settingsQuery)
         }
         .navigationTitle("Cyanic")
+        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 8) {
@@ -447,7 +449,9 @@ struct SettingsView: View {
                     SettingsFloatingSearchBar(query: $settingsQuery)
                 }
                 .navigationTitle(page.title)
+                #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
+                #endif
                 .background(settingsPageFill)
             }
         }

@@ -732,7 +732,10 @@ final class LXUserAPIService: ObservableObject {
                 do {
                     let audio = try await QishuiPlayback.resolve(trackID: trackID, lxQuality: candidate.lxType,
                                                                   expectedDuration: track.duration)
-                    let resolved = ResolvedURL(url: audio.url, quality: audio.quality)
+                    // 汽水各档都是 CENC 加密媒体，与官方路由一致先解密
+                    // 成本地文件再交给播放器，加密 URL 直接播必失败。
+                    let playable = try await QishuiPlayback.playableURL(for: audio, trackID: trackID)
+                    let resolved = ResolvedURL(url: playable, quality: audio.quality)
                     let satisfied = Self.qualityRank(audio.quality) >= Self.qualityRank(candidate.lxType)
                     DiagnosticLogStore.shared.append(level: satisfied || audio.preview ? .info : .warning, category: "汽水音源", message: "取流 \(candidate.lxType) → \(audio.quality)", detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(audio.quality) 结果=\(audio.preview ? "试听" : (satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探"))")
                     if audio.preview || satisfied { return resolved }
@@ -1131,7 +1134,10 @@ final class LXUserAPIService: ObservableObject {
         }
 
         func finish(winner outcome: SlotOutcome, phase: String) -> ResolvedURL {
-            let resolved = ResolvedURL(url: outcome.url!, quality: outcome.effectiveQuality!,
+            // runPhase guards url/quality before a winner reaches here;
+            // stay defensive so a future path cannot trap on nil.
+            let resolved = ResolvedURL(url: outcome.url ?? URL(fileURLWithPath: "/dev/null"),
+                                       quality: outcome.effectiveQuality ?? quality,
                                        platform: outcome.platform,
                                        providerLabel: outcome.providerLabel,
                                        measuredQuality: outcome.measuredQuality)
