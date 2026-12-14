@@ -14,7 +14,6 @@ struct MyProfileView: View {
     @EnvironmentObject private var kugou: KugouSessionStore
     @ObservedObject private var qishui = QishuiSessionStore.shared
     @StateObject private var moumusicServer = MoumusicServerStore.shared
-    @State private var showDownloads = false
     @State private var showSettings = false
     @State private var moreRoute: ProfileMoreRoute?
     @State private var showMoreExpanded = false
@@ -30,9 +29,9 @@ struct MyProfileView: View {
     @ObservedObject private var stats = ListeningStatsStore.shared
     @State private var signedInTarget: SignedInTarget?
     @State private var showAccountPlaylists = false
-    /// Per-platform header counts loaded with the same playlist APIs the
-    /// playlist sections use, so the header 歌单 number always matches
-    /// the section header below it. Missing = not loaded / failed.
+    /// Per-platform header counts loaded with the playlist APIs, so
+    /// the header 歌单 number matches the account's real playlists.
+    /// Missing = not loaded / failed.
     @State private var headerPlaylistCounts: [LXCatalogPlatform: Int] = [:]
     @State private var headerLikedCounts: [LXCatalogPlatform: Int] = [:]
     private enum SignedInTarget: String, Identifiable { case qq, kugou; var id: String { rawValue } }
@@ -75,14 +74,6 @@ struct MyProfileView: View {
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheetView()
-        }
-        .sheet(isPresented: $showDownloads) {
-            NavigationStack {
-                DownloadsView()
-                    .environmentObject(player)
-                    .background(FullScreenPopGestureInstaller())
-            }
-            .presentationDetents([.large])
         }
         .sheet(isPresented: $showMoumusicAdminLogin) {
             MoumusicAdminLoginView()
@@ -182,14 +173,10 @@ struct MyProfileView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        // 分区歌单与当前平台解耦：只要平台已登录就列出
-        // 该平台的歌单分区，不管当前平台是哪一个；
-        // 未登录平台整区不出现（各区自带登录判断）。
+        // 歌单统一在资料库 tab 管理，本页不再列分区歌单；
+        // 原分区位置改放听歌报告，内容直接内嵌呈现。
         quickLinks
-        PlatformPlaylistSection(platform: .wy)
-        PlatformPlaylistSection(platform: .tx)
-        PlatformPlaylistSection(platform: .kg)
-        PlatformPlaylistSection(platform: .sd)
+        listeningReportSection
     }
 
     private var neteaseProfile: some View {
@@ -531,12 +518,12 @@ struct MyProfileView: View {
         }
     }
 
-    /// Loads the header's 歌单 / 喜欢 counts from the same cached
-    /// playlist summaries the sections below render, so both numbers
-    /// always agree without a second network request: cached counts
+    /// Loads the header's 歌单 / 喜欢 counts from the cached
+    /// playlist summaries, so the numbers agree with the account's
+    /// real playlists without a second network request: cached counts
     /// paint instantly, the profile refresh and the list load run
-    /// concurrently, and the list request itself is coalesced with
-    /// the section's. Failures leave the slots on "—".
+    /// concurrently, and the list request itself is coalesced through
+    /// the shared cache. Failures leave the slots on "—".
     @MainActor
     private func loadHeaderCounts(_ platform: LXCatalogPlatform) async {
         let started = Date()
@@ -638,7 +625,7 @@ struct MyProfileView: View {
     }
 
     /// Fresh cache short-circuits; otherwise the load coalesces with
-    /// the section's request for the same platform + account.
+    /// any in-flight request for the same platform + account.
     @MainActor
     private func loadHeaderSummaries(
         cache: PlatformPlaylistListCache, account: String,
@@ -691,16 +678,15 @@ struct MyProfileView: View {
         }
     }
 
-    /// 功能入口：四个原生液态玻璃小球，居中排在账号信息与分区歌单之间。
-    /// 顺序：红心歌曲、最近播放、收藏、更多（其余功能收进「更多」展开）。
+    /// 功能入口：三个原生液态玻璃小球，居中排在账号信息下方。
+    /// 顺序：红心歌曲、最近播放、更多（其余功能收进「更多」展开）。
+    /// 收藏数据已迁资料库 tab，本页不再留收藏入口。
     private var quickLinks: some View {
         VStack(spacing: 12) {
             HStack(spacing: 0) {
                 profileBall("红心歌曲", icon: "heart.fill", tint: .pink, destination: .likedSongs)
                 Spacer(minLength: 0)
                 profileBall("最近播放", icon: "clock.fill", tint: .orange, destination: .recents)
-                Spacer(minLength: 0)
-                profileBall("收藏", icon: "bookmark.fill", tint: .yellow, destination: .collections)
                 Spacer(minLength: 0)
                 moreBall
             }
@@ -720,6 +706,48 @@ struct MyProfileView: View {
             case .devices: AudioDevicesView()
             }
         }
+    }
+
+    /// 听歌报告分区：原分区歌单位置改放听歌报告，内容直接
+    /// 内嵌呈现（与完整报告页同一份 ListeningReportContent），
+    /// 区头箭头进完整报告页。无听歌记录时诚实空态，不编数。
+    private var listeningReportSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button { moreRoute = .report } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 28, height: 28)
+                    Text("听歌报告")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(.primary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(Theme.accent)
+                    Spacer(minLength: 8)
+                    Text("查看全部")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("听歌报告，查看全部")
+
+            if stats.totalPlayCount == 0 {
+                Text("还没有听歌记录，听几首歌后这里会生成你的报告")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else {
+                ListeningReportContent(horizontalPadding: 0)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func profileBall(_ title: String, icon: String, tint: Color, destination: Destination) -> some View {
@@ -755,7 +783,6 @@ struct MyProfileView: View {
             Menu {
                 Button { moreRoute = .rank } label: { Label("听歌排行", systemImage: "chart.bar.fill") }
                 Button { moreRoute = .report } label: { Label("听歌报告", systemImage: "waveform.path.ecg") }
-                Button { showDownloads = true } label: { Label("下载管理", systemImage: "arrow.down.circle.fill") }
                 Button { moreRoute = .workout } label: { Label("锻炼", systemImage: "figure.run") }
                 Button { moreRoute = .support } label: { Label("赞助与支持", systemImage: "heart.fill") }
                 Button { moreRoute = .devices } label: { Label("音频设备", systemImage: "airpods") }
@@ -784,7 +811,6 @@ struct MyProfileView: View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
             moreItem("听歌排行", icon: "chart.bar.fill", tint: .purple) { moreRoute = .rank }
             moreItem("听歌报告", icon: "waveform.path.ecg", tint: Theme.accent) { moreRoute = .report }
-            moreItem("下载管理", icon: "arrow.down.circle.fill", tint: .blue) { showDownloads = true }
             moreItem("锻炼", icon: "figure.run", tint: .green) { moreRoute = .workout }
             moreItem("赞助与支持", icon: "heart.fill", tint: .pink) { moreRoute = .support }
             moreItem("音频设备", tint: .teal) { moreRoute = .devices } icon: {
@@ -1080,6 +1106,21 @@ private struct ListeningRibbon: View {
 private enum ListeningBlockSpan { case threeDays, week, month, custom }
 
 private struct ListeningReportView: View {
+    var body: some View {
+        ScrollView {
+            ListeningReportContent(horizontalPadding: 16)
+        }
+        .navigationTitle("听歌报告")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// 听歌报告内容（累计时长、播放/连续/今日/日均/近 7 天/
+/// 最久一天瓷砖、聆听分布色带）：完整报告页与「我的」页
+/// 内嵌分区共用同一份内容与数据口径。
+private struct ListeningReportContent: View {
+    var horizontalPadding: CGFloat = 16
+
     @ObservedObject private var stats = ListeningStatsStore.shared
     @State private var selectedDay: Int?
     @State private var blockSpan: ListeningBlockSpan = .week
@@ -1088,7 +1129,6 @@ private struct ListeningReportView: View {
     @State private var showBlockRange = false
 
     var body: some View {
-        ScrollView {
             VStack(spacing: 0) {
                 VStack(spacing: 6) {
                     Text(stats.formattedDuration)
@@ -1114,7 +1154,7 @@ private struct ListeningReportView: View {
                         reportTile("最久一天", minutesText(peakMinutes), "star")
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, horizontalPadding)
                 .padding(.top, 8)
 
                 VStack(alignment: .leading, spacing: 14) {
@@ -1141,9 +1181,9 @@ private struct ListeningReportView: View {
                     }
                     ListeningRibbon(days: blockDays, selected: $selectedDay, endDate: blockEndDay)
                 }
-                .padding(16)
+                .padding(.horizontal, horizontalPadding)
+                .padding(.vertical, 16)
             }
-        }
         .sheet(isPresented: $showBlockRange) {
             NavigationStack {
                 Form {
@@ -1161,8 +1201,6 @@ private struct ListeningReportView: View {
             }
             .presentationDetents([.medium])
         }
-        .navigationTitle("听歌报告")
-        .navigationBarTitleDisplayMode(.inline)
     }
 
     private func reportTile(_ title: String, _ value: String, _ symbol: String, wide: Bool = false) -> some View {

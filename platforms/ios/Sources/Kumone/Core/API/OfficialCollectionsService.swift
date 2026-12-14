@@ -17,6 +17,9 @@ enum OfficialCollectionsService {
         let coverURL: String?
         let artistName: String
         let source: LXCatalogPlatform
+        /// Release year when the provider exposes one (NetEase
+        /// `publishTime`); nil for platforms without year data.
+        var year: Int? = nil
     }
 
     struct ArtistItem: Identifiable, Hashable {
@@ -105,7 +108,8 @@ enum OfficialCollectionsService {
             return Collections(
                 albums: account.likedAlbums.map {
                     AlbumItem(id: String($0.id), name: $0.name, coverURL: $0.picUrl,
-                              artistName: $0.artistName, source: .wy)
+                              artistName: $0.artistName, source: .wy,
+                              year: albumYear(fromPublishTimeMS: $0.publishTime))
                 },
                 artists: account.likedArtists.map {
                     ArtistItem(id: String($0.id), name: $0.name, avatarURL: $0.picUrl, source: .wy)
@@ -494,6 +498,14 @@ enum OfficialCollectionsService {
 
     private static func logCollections(_ message: String, detail: String, failed: Bool = false) {
         DiagnosticLogStore.shared.append(level: failed ? .warning : .info, category: "我的收藏", message: message, detail: detail)
+    }
+
+    /// Release year from a NetEase millisecond publish timestamp;
+    /// nil when the provider reports no usable date.
+    private static func albumYear(fromPublishTimeMS publishTime: Int) -> Int? {
+        guard publishTime > 0 else { return nil }
+        return Calendar.current.component(
+            .year, from: Date(timeIntervalSince1970: Double(publishTime) / 1000))
     }
 
     private static func kugouCookie() async -> String? {

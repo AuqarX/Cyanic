@@ -1,0 +1,2073 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+extension Notification.Name {
+    /// 跳转资料库 tab 并选中指定段（userInfo["segment"] 为
+    /// LibrarySegment.rawValue）。「我的」页收藏球与 iPad
+    /// 侧栏本地收藏入口都走它，收藏数据只在资料库呈现。
+    static let echoOpenLibrary = Notification.Name("echo.openLibrary")
+}
+
+/// 资料库四段（原「歌单」tab 改造，2026-12-14 定版）。
+enum LibrarySegment: String, CaseIterable, Identifiable {
+    case playlists
+    case artists
+    case albums
+    case downloads
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .playlists: return "歌单"
+        case .artists: return "歌手"
+        case .albums: return "专辑"
+        case .downloads: return "已下载"
+        }
+    }
+}
+
+/// 「资料库」页：头部大标题 + 系统液态玻璃分段横条（歌单 /
+/// 歌手 / 专辑 / 已下载）。歌单段合并本地歌单与四平台云端
+/// 歌单、官方收藏歌单；歌手/专辑段承接原「收藏」页的官方
+/// 关注歌手与收藏专辑（OfficialCollectionsService 数据与同步
+/// 逻辑不变，只换呈现位置）；已下载段复用 DownloadManager。
+/// 各段右上角 ••• 走系统 Menu 液态玻璃胀开，呈现/排序选择
+/// 持久化。tab 根页用自绘大标题头，push 进入时用系统导航栏。
+struct LibraryView: View {
+    var isTabRoot: Bool = true
+
+    @State private var segment: LibrarySegment = .playlists
+    @StateObject private var store = LocalPlaylistStore.shared
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
+    @StateObject private var downloads = DownloadManager.shared
+    @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var player: PlayerService
+
+    @State private var showImport = false
+    @State private var showCreate = false
+    @State private var newName = ""
+
+    // 呈现与排序（持久化）。
+    @AppStorage("cyanic.library.playlistLayout") private var playlistLayoutRaw = LibraryLayout.list.rawValue
+    @AppStorage("cyanic.library.playlistSort") private var playlistSortRaw = PlaylistSort.manual.rawValue
+    @AppStorage("cyanic.library.playlistPlatformFilter") private var playlistFilterRaw = PlaylistPlatformFilter.all.rawValue
+    @AppStorage("cyanic.library.artistSort") private var artistSortRaw = ArtistSort.name.rawValue
+    @AppStorage("cyanic.library.albumLayout") private var albumLayoutRaw = LibraryLayout.grid.rawValue
+    @AppStorage("cyanic.library.albumSort") private var albumSortRaw = AlbumSort.name.rawValue
+    @AppStorage("cyanic.library.downloadSort") private var downloadSortRaw = DownloadSort.date.rawValue
+
+    // 云端歌单与官方收藏的合并加载状态。
+    @State private var cloudSummaries: [LXCatalogPlatform: [CachedPlaylistSummary]] = [:]
+    @State private var cloudErrors: [LXCatalogPlatform: String] = [:]
+    @State private var collections: [LXCatalogPlatform: OfficialCollectionsService.Collections] = [:]
+    @State private var collectionsErrors: [LXCatalogPlatform: String] = [:]
+    @State private var isLoading = false
+    @State private var loadGeneration = 0
+    @State private var draggingPlaylistID: UUID?
+
+    private static let topAnchor = "libraryTop"
+    private static let accountPlatforms: [LXCatalogPlatform] = [.wy, .tx, .kg, .sd]
+
+    var body: some View {
+        scrollContent
+        .sheet(isPresented: $showImport) {
+            ImportPlaylistSheet()
+        }
+        .alert("新建本地歌单", isPresented: $showCreate) {
+            TextField("歌单名称", text: $newName)
+            Button("创建") {
+                _ = store.create(name: newName)
+                newName = ""
+            }
+            Button("取消", role: .cancel) { newName = "" }
+        }
+        .task { await load() }
+        .onAppear {
+            // 登录态在别处变化后回来：还没有任何云端数据时补拉。
+            if !isLoading, cloudSummaries.isEmpty, collections.isEmpty,
+               Self.accountPlatforms.contains(where: PlatformPlaylistLoader.isLoggedIn) {
+                Task { await load() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .echoOpenLibrary)) { note in
+            if let raw = note.userInfo?["segment"] as? String,
+               let target = LibrarySegment(rawValue: raw) {
+                segment = target
+            }
+        }
+    }
+
+    private var scrollContent: some View {
+        ScrollViewReader { proxy in
+            Group {
+                if isTabRoot {
+                    scrollView
+                        .tabRootHeader(title: "资料库") { headerTrailing }
+                } else {
+                    scrollView
+                        .navigationTitle("资料库")
+                        #if os(iOS)
+                        .navigationBarTitleDisplayMode(.inline)
+                        #endif
+                        .toolbar {
+                            #if os(iOS)
+                            ToolbarItem(placement: .topBarTrailing) { headerTrailing }
+                            #else
+                            ToolbarItem(placement: .primaryAction) { headerTrailing }
+                            #endif
+                        }
+                }
+            }
+            .onChange(of: segment) { _, _ in
+                proxy.scrollTo(Self.topAnchor, anchor: .top)
+            }
+        }
+    }
+
+    /// 头部修饰符直接挂在 ScrollView 上，自绘大标题的滚动
+    /// 折叠追踪才落到这条滚动视图；分段横条的安全区内嵌
+    /// 先于头部内嵌应用，横条恒在标题行下方。
+    private var scrollView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Color.clear.frame(height: 0).id(Self.topAnchor)
+                segmentContent
+                PlayerClearanceSpacer()
+            }
+            .padding(.top, 8)
+            .animation(.easeInOut(duration: 0.2), value: segment)
+        }
+        .safeAreaInset(edge: .top, spacing: 0) { segmentBar }
+        .refreshable { await load() }
+    }
+
+    /// 系统液态玻璃横条：分段选择器可点选也可滑动切换。
+    private var segmentBar: some View {
+        Picker("资料库分类", selection: $segment) {
+            ForEach(LibrarySegment.allCases) { item in
+                Text(item.title).tag(item)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+    }
+
+    @ViewBuilder
+    private var segmentContent: some View {
+        switch segment {
+        case .playlists: playlistsSegment
+        case .artists: artistsSegment
+        case .albums: albumsSegment
+        case .downloads: downloadsSegment
+        }
+    }
+
+    // MARK: - Header trailing
+
+    @ViewBuilder
+    private var headerTrailing: some View {
+        switch segment {
+        case .playlists:
+            HStack(spacing: 8) {
+                platformFilterMenu
+                addDotsCapsule
+            }
+        case .artists:
+            dotsBall { artistMenu }
+        case .albums:
+            dotsBall { albumMenu }
+        case .downloads:
+            dotsBall { downloadMenu }
+        }
+    }
+
+    /// 歌单段：+ 与 ••• 同装一个液态玻璃胶囊。
+    private var addDotsCapsule: some View {
+        HStack(spacing: 0) {
+            Menu {
+                Button {
+                    showImport = true
+                } label: {
+                    Label("导入歌单", systemImage: "square.and.arrow.down")
+                }
+                Button {
+                    showCreate = true
+                } label: {
+                    Label("新建本地歌单", systemImage: "plus")
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 42, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("导入或新建歌单")
+
+            Menu {
+                playlistMenu
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 42, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("歌单呈现与排序")
+        }
+        .modifier(LibraryGlassCapsule())
+    }
+
+    private func dotsBall<MenuContent: View>(@ViewBuilder _ menu: () -> MenuContent) -> some View {
+        Menu {
+            menu()
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(.primary)
+                .frame(width: 40, height: 40)
+                .contentShape(Circle())
+                .modifier(LibraryGlassCircle())
+        }
+        .accessibilityLabel("呈现与排序")
+    }
+
+    @ViewBuilder
+    private var playlistMenu: some View {
+        Picker("呈现", selection: playlistLayoutBinding) {
+            Text("格状").tag(LibraryLayout.grid)
+            Text("列表").tag(LibraryLayout.list)
+        }
+        Divider()
+        Picker("排序", selection: playlistSortBinding) {
+            Text("手动").tag(PlaylistSort.manual)
+            Text("名称（A-Z）").tag(PlaylistSort.name)
+            Text("加入日期").tag(PlaylistSort.dateAdded)
+        }
+    }
+
+    @ViewBuilder
+    private var artistMenu: some View {
+        Picker("排序", selection: artistSortBinding) {
+            Text("名称（A-Z）").tag(ArtistSort.name)
+            Text("加入日期").tag(ArtistSort.dateAdded)
+        }
+    }
+
+    @ViewBuilder
+    private var albumMenu: some View {
+        Picker("呈现", selection: albumLayoutBinding) {
+            Text("格状").tag(LibraryLayout.grid)
+            Text("列表").tag(LibraryLayout.list)
+        }
+        Divider()
+        Picker("排序", selection: albumSortBinding) {
+            Text("名称").tag(AlbumSort.name)
+            Text("加入日期").tag(AlbumSort.dateAdded)
+            Text("艺人").tag(AlbumSort.artist)
+            Text("年份").tag(AlbumSort.year)
+        }
+    }
+
+    @ViewBuilder
+    private var downloadMenu: some View {
+        Picker("排序", selection: downloadSortBinding) {
+            Text("名称").tag(DownloadSort.name)
+            Text("歌手").tag(DownloadSort.artist)
+            Text("日期").tag(DownloadSort.date)
+        }
+    }
+
+    /// 切换平台（筛选歌单来源）：模板图标菜单，顺序网易云 /
+    /// QQ / 酷狗 / 汽水 / 本地 / 全部；选中靠文字加粗、无对勾
+    /// （与全站平台切换菜单同口径）。
+    private var platformFilterMenu: some View {
+        Menu {
+            ForEach(PlaylistPlatformFilter.menuOrder) { option in
+                let selected = option == playlistFilter
+                Button {
+                    playlistFilterRaw = option.rawValue
+                } label: {
+                    Label {
+                        Text(option.displayName)
+                            .font(.body.weight(selected ? .bold : .regular))
+                    } icon: {
+                        option.glyph
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
+        } label: {
+            playlistFilter.glyph
+                .foregroundStyle(.primary)
+                .frame(width: 40, height: 40)
+                .contentShape(Circle())
+                .modifier(LibraryGlassCircle())
+        }
+        .accessibilityLabel("筛选歌单平台，当前\(playlistFilter.displayName)")
+    }
+
+    // MARK: - Persisted option bindings
+
+    private var playlistLayout: LibraryLayout {
+        LibraryLayout(rawValue: playlistLayoutRaw) ?? .list
+    }
+    private var playlistLayoutBinding: Binding<LibraryLayout> {
+        Binding(get: { playlistLayout }, set: { playlistLayoutRaw = $0.rawValue })
+    }
+    private var playlistSort: PlaylistSort {
+        PlaylistSort(rawValue: playlistSortRaw) ?? .manual
+    }
+    private var playlistSortBinding: Binding<PlaylistSort> {
+        Binding(get: { playlistSort }, set: { playlistSortRaw = $0.rawValue })
+    }
+    private var playlistFilter: PlaylistPlatformFilter {
+        PlaylistPlatformFilter(rawValue: playlistFilterRaw) ?? .all
+    }
+    private var artistSort: ArtistSort {
+        ArtistSort(rawValue: artistSortRaw) ?? .name
+    }
+    private var artistSortBinding: Binding<ArtistSort> {
+        Binding(get: { artistSort }, set: { artistSortRaw = $0.rawValue })
+    }
+    private var albumLayout: LibraryLayout {
+        LibraryLayout(rawValue: albumLayoutRaw) ?? .grid
+    }
+    private var albumLayoutBinding: Binding<LibraryLayout> {
+        Binding(get: { albumLayout }, set: { albumLayoutRaw = $0.rawValue })
+    }
+    private var albumSort: AlbumSort {
+        AlbumSort(rawValue: albumSortRaw) ?? .name
+    }
+    private var albumSortBinding: Binding<AlbumSort> {
+        Binding(get: { albumSort }, set: { albumSortRaw = $0.rawValue })
+    }
+    private var downloadSort: DownloadSort {
+        DownloadSort(rawValue: downloadSortRaw) ?? .date
+    }
+    private var downloadSortBinding: Binding<DownloadSort> {
+        Binding(get: { downloadSort }, set: { downloadSortRaw = $0.rawValue })
+    }
+
+    // MARK: - Loading
+
+    private var loggedInPlatforms: [LXCatalogPlatform] {
+        Self.accountPlatforms.filter(PlatformPlaylistLoader.isLoggedIn)
+    }
+
+    /// 云端歌单与官方收藏一次合并加载：先画缓存，再四平台
+    /// 并行拉取（歌单走 PlatformPlaylistListCache 合并请求，
+    /// 收藏走 OfficialCollectionsService 官方接口）。单平台
+    /// 失败只记该平台错误，不拖垮其他平台与本地数据。
+    @MainActor
+    private func load() async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        let platforms = loggedInPlatforms
+        guard !platforms.isEmpty else { return }
+        for platform in platforms {
+            if let cached = PlatformPlaylistLoader.cachedSummaries(platform: platform) {
+                cloudSummaries[platform] = cached
+            }
+        }
+        isLoading = true
+        defer { if generation == loadGeneration { isLoading = false } }
+
+        await withTaskGroup(of: LibraryLoadResult.self) { group in
+            for platform in platforms {
+                group.addTask {
+                    do {
+                        let summaries = try await PlatformPlaylistLoader.loadSummaries(platform: platform)
+                        return .summaries(platform, .success(summaries))
+                    } catch {
+                        return .summaries(platform, .failure(LibraryLoadFailure(message: error.localizedDescription)))
+                    }
+                }
+                group.addTask {
+                    do {
+                        let loaded = try await OfficialCollectionsService.loadCollections(platform: platform)
+                        return .collections(platform, .success(loaded))
+                    } catch {
+                        return .collections(platform, .failure(LibraryLoadFailure(message: error.localizedDescription)))
+                    }
+                }
+            }
+            for await result in group {
+                guard generation == loadGeneration, !Task.isCancelled else { return }
+                switch result {
+                case .summaries(let platform, .success(let summaries)):
+                    cloudSummaries[platform] = summaries
+                    cloudErrors[platform] = nil
+                case .summaries(let platform, .failure(let error)):
+                    if cloudSummaries[platform]?.isEmpty != false {
+                        cloudErrors[platform] = error.message
+                    }
+                case .collections(let platform, .success(let loaded)):
+                    collections[platform] = loaded
+                    collectionsErrors[platform] = nil
+                case .collections(let platform, .failure(let error)):
+                    if collections[platform] == nil {
+                        collectionsErrors[platform] = error.message
+                    }
+                }
+            }
+        }
+    }
+
+    private func sectionBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle")
+            Text(text)
+                .font(.footnote)
+            Spacer(minLength: 0)
+            Button("重试") {
+                Task { await load() }
+            }
+            .font(.footnote.weight(.semibold))
+        }
+        .foregroundStyle(.secondary)
+        .padding(12)
+        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    // MARK: - Playlists segment
+
+    @ViewBuilder
+    private var playlistsSegment: some View {
+        if isLoading, playlistEntries.isEmpty {
+            ProgressView()
+                .frame(maxWidth: .infinity, minHeight: 300)
+        } else {
+            if let banner = playlistsBannerText {
+                sectionBanner(banner)
+            }
+            if playlistFilter == .all {
+                pinnedRows
+            }
+            if playlistEntries.isEmpty {
+                playlistsEmptyState
+            } else if playlistLayout == .grid {
+                playlistGrid
+            } else {
+                playlistList
+            }
+        }
+    }
+
+    private var playlistsBannerText: String? {
+        let failed = loggedInPlatforms.filter {
+            cloudErrors[$0] != nil && (cloudSummaries[$0]?.isEmpty ?? true)
+        }
+        guard !failed.isEmpty else { return nil }
+        return "\(failed.map(\.displayName).joined(separator: "、"))歌单读取失败，其他歌单已正常显示"
+    }
+
+    private var pinnedRows: some View {
+        VStack(spacing: 10) {
+            NavigationLink(value: Destination.recents) {
+                pinnedRow(icon: "clock.fill", title: "最近播放", subtitle: "播放过的歌曲",
+                          colors: [Color.blue.opacity(0.85), Color.cyan.opacity(0.7)],
+                          zoomID: "recents")
+            }
+            .buttonStyle(.plain)
+            NavigationLink(value: Destination.likedSongs) {
+                pinnedRow(icon: "heart.fill", title: "我喜欢的音乐", subtitle: likedSongsSubtitle,
+                          colors: [Theme.accent, Theme.accent.opacity(0.62)],
+                          zoomID: "likedSongs")
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    private func pinnedRow(icon: String, title: String, subtitle: String, colors: [Color],
+                           zoomID: String) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: icon)
+                .font(.system(size: 25, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 68, height: 68)
+                .background(
+                    LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
+                .libraryZoomSource(zoomID)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(12)
+        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title)，\(subtitle)")
+    }
+
+    private var likedSongsSubtitle: String {
+        guard account.isLoggedIn else {
+            let local = FavoritesStore.shared.tracks.count
+            return local == 0 ? "红心歌曲保存在本机，登录网易云可同步" : "\(local) 首 · 本地收藏"
+        }
+        let count = account.likedTrackIDs.count
+        return count == 0 ? "暂无红心歌曲" : "\(count) 首红心歌曲 · 云端同步"
+    }
+
+    private var playlistsEmptyState: some View {
+        VStack(spacing: 14) {
+            EmptyStateView(
+                icon: "music.note.list",
+                title: playlistFilter == .all ? "还没有歌单" : "该平台暂无歌单",
+                subtitle: "可以导入其他音乐软件的歌单，或在歌曲页面点“加入歌单”"
+            )
+            Button {
+                showImport = true
+            } label: {
+                Label("导入歌单", systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(.borderedProminent)
+            .frame(minHeight: 44)
+        }
+        .frame(maxWidth: .infinity, minHeight: 360)
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    private var playlistList: some View {
+        LazyVStack(spacing: 0) {
+            ForEach(Array(playlistEntries.enumerated()), id: \.element.id) { index, entry in
+                playlistLink(entry) {
+                    playlistRow(entry)
+                }
+                .contextMenu { playlistContextMenu(entry) }
+                .modifier(PlaylistDragModifier(
+                    entry: entry,
+                    enabled: playlistSort == .manual,
+                    draggingID: $draggingPlaylistID,
+                    onMove: moveLocalPlaylist
+                ))
+                if index < playlistEntries.count - 1 {
+                    Divider()
+                        .padding(.leading, Theme.Layout.contentInset + 68)
+                }
+            }
+        }
+    }
+
+    private var playlistGrid: some View {
+        CardGrid(minWidth: 150) {
+            ForEach(playlistEntries) { entry in
+                playlistLink(entry) {
+                    CoverCardBody(
+                        coverURL: entry.coverURL?.resizedImageURL(384),
+                        title: entry.name,
+                        subtitle: entry.subtitle
+                    )
+                    .overlay(alignment: .topTrailing) {
+                        entry.platformGlyphBadge
+                            .padding(6)
+                    }
+                    .libraryZoomSource(entry.zoomID)
+                }
+                .buttonStyle(.interactiveCard)
+                .contextMenu { playlistContextMenu(entry) }
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    /// 本地/收藏/官方走 value 导航（与原页面同链路），云端
+    /// 账号歌单走加载器的视图目标（酷狗/汽水需云歌单页）。
+    @ViewBuilder
+    private func playlistLink<Label: View>(
+        _ entry: LibraryPlaylistEntry,
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        switch entry.kind {
+        case .local(let playlist):
+            NavigationLink(value: Destination.localPlaylist(playlist.id)) { label() }
+                .buttonStyle(.plain)
+        case .cloud(let platform, let summary):
+            NavigationLink {
+                PlatformPlaylistLoader.destination(platform: platform, summary: summary)
+                    .libraryZoomTransition(entry.zoomID)
+            } label: { label() }
+            .buttonStyle(.plain)
+        case .favorite(let item):
+            if let destination = favoriteDestination(item) {
+                NavigationLink(value: destination) { label() }
+                    .buttonStyle(.plain)
+            } else {
+                label()
+            }
+        case .official(let item):
+            officialPlaylistLink(item) { label() }
+        }
+    }
+
+    @ViewBuilder
+    private func officialPlaylistLink<Label: View>(
+        _ playlist: OfficialCollectionsService.PlaylistItem,
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        if let gid = playlist.cloudGID {
+            #if os(iOS)
+            NavigationLink {
+                AccountPlaylistTracksView(
+                    title: playlist.name,
+                    coverURL: playlist.coverURL?.resizedImageURL(512),
+                    platformName: "酷狗音乐",
+                    cacheKey: "kg|\(PlaylistAccountFingerprint.cookie(platform: .kg, cookie: KugouSessionStore.shared.cookie))|\(gid)",
+                    progressiveLoad: { publish in
+                        guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
+                                ?? KugouSessionStore.shared.cookie else {
+                            throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
+                        }
+                        let rows = try await KugouAPI.shared.cloudPlaylistSongs(
+                            id: gid, cookie: cookie
+                        ) { accumulated in
+                            let batch = accumulated.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                            Task { @MainActor in publish(batch) }
+                        }
+                        return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                    }
+                ) {
+                    guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
+                            ?? KugouSessionStore.shared.cookie else {
+                        throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
+                    }
+                    let rows = try await KugouAPI.shared.cloudPlaylistSongs(id: gid, cookie: cookie)
+                    return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                }
+                .libraryZoomTransition("playlist|\(playlist.source.rawValue)|\(playlist.id)")
+            } label: { label() }
+            .buttonStyle(.plain)
+            #else
+            NavigationLink(value: Destination.lxPlaylist(source: .kg, id: gid)) { label() }
+                .buttonStyle(.plain)
+            #endif
+        } else if playlist.source == .wy, let id = Int(playlist.id) {
+            NavigationLink(value: Destination.playlist(id)) { label() }
+                .buttonStyle(.plain)
+        } else {
+            NavigationLink(value: Destination.lxPlaylist(source: playlist.source, id: playlist.id)) { label() }
+                .buttonStyle(.plain)
+        }
+    }
+
+    private func playlistRow(_ entry: LibraryPlaylistEntry) -> some View {
+        HStack(spacing: 12) {
+            playlistCover(entry)
+                .frame(width: 56, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .libraryZoomSource(entry.zoomID)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.name)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(entry.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            entry.platformGlyphBadge
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func playlistCover(_ entry: LibraryPlaylistEntry) -> some View {
+        if case .local(let playlist) = entry.kind,
+           playlist.sourceName != nil || playlist.remoteSource != nil {
+            ImportedPlaylistCover(playlist: playlist, size: 56)
+        } else {
+            CachedAsyncImage(url: entry.coverURL?.resizedImageURL(160), animated: false)
+                .background(.quaternary.opacity(0.5))
+                .overlay {
+                    if entry.coverURL == nil {
+                        Image(systemName: "music.note.list")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+        }
+    }
+
+    @ViewBuilder
+    /// Long-press menu: the app's original playlist actions （播放 /
+    /// 下一首播放 / 收藏-取消 / 导入为本地歌单 / 同步 / 导出 / 删除）,
+    /// composed per entry kind. Cloud and official entries fetch
+    /// their tracks through the same services the detail pages use.
+    @ViewBuilder
+    private func playlistContextMenu(_ entry: LibraryPlaylistEntry) -> some View {
+        switch entry.kind {
+        case .local(let playlist):
+            Button {
+                player.play(tracks: playlist.tracks, source: .none)
+            } label: {
+                Label("播放", systemImage: "play.fill")
+            }
+            .disabled(playlist.tracks.isEmpty)
+            Button {
+                playlist.tracks.forEach { player.addToPlayNext($0) }
+            } label: {
+                Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+            }
+            .disabled(playlist.tracks.isEmpty)
+            Divider()
+            Button {
+                Task {
+                    await account.syncLocalPlaylistToOfficialPlaylist(localPlaylistID: playlist.id)
+                }
+            } label: {
+                Label("同步到官方歌单", systemImage: "arrow.triangle.2.circlepath")
+            }
+            ShareLink(item: store.exportText(playlist)) {
+                Label("导出歌单", systemImage: "square.and.arrow.up")
+            }
+            Button("删除歌单", role: .destructive) {
+                store.delete(id: playlist.id)
+            }
+        case .favorite(let item):
+            Button {
+                Task { await playPlaylistEntry(entry, next: false) }
+            } label: {
+                Label("播放", systemImage: "play.fill")
+            }
+            Button {
+                Task { await playPlaylistEntry(entry, next: true) }
+            } label: {
+                Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+            }
+            Divider()
+            Button {
+                Task { await importPlaylistEntry(entry) }
+            } label: {
+                Label("导入为本地歌单", systemImage: "square.and.arrow.down")
+            }
+            Button("取消收藏", role: .destructive) {
+                favorites.remove(item)
+            }
+        case .cloud, .official:
+            Button {
+                Task { await playPlaylistEntry(entry, next: false) }
+            } label: {
+                Label("播放", systemImage: "play.fill")
+            }
+            Button {
+                Task { await playPlaylistEntry(entry, next: true) }
+            } label: {
+                Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+            }
+            Divider()
+            if entry.platform != .aggregate, !isOwnPlaylist(entry) {
+                Button {
+                    Task { await togglePlaylistCollected(entry) }
+                } label: {
+                    Label(
+                        isPlaylistCollected(entry) ? "取消收藏" : "收藏歌单",
+                        systemImage: isPlaylistCollected(entry) ? "bookmark.fill" : "bookmark")
+                }
+            }
+            Button {
+                Task { await importPlaylistEntry(entry) }
+            } label: {
+                Label("导入为本地歌单", systemImage: "square.and.arrow.down")
+            }
+            if let favorite = entry.favoriteToggle {
+                Button {
+                    _ = favorites.toggle(
+                        kind: .playlist, source: favorite.source,
+                        providerID: favorite.providerID, name: entry.name,
+                        coverURL: entry.coverURL)
+                } label: {
+                    Label(
+                        favorites.contains(kind: .playlist, source: favorite.source, providerID: favorite.providerID)
+                            ? "取消本地收藏" : "收藏到本地",
+                        systemImage: "bookmark")
+                }
+            }
+        }
+    }
+
+    /// Own NetEase playlists cannot be subscribed; the collect item
+    /// is hidden for them instead of failing on tap.
+    private func isOwnPlaylist(_ entry: LibraryPlaylistEntry) -> Bool {
+        guard entry.platform == .wy, case .cloud(_, let summary) = entry.kind,
+              let id = Int(summary.id), let uid = account.profile?.userId else { return false }
+        return account.userPlaylists.first { $0.id == id }?.creator?.userId == uid
+    }
+
+    private func isPlaylistCollected(_ entry: LibraryPlaylistEntry) -> Bool {
+        switch entry.kind {
+        case .official:
+            return true
+        case .cloud(let platform, let summary):
+            if platform == .wy, let id = Int(summary.id) {
+                return account.userPlaylists.first { $0.id == id }?.subscribed ?? false
+            }
+            return collections[platform]?.playlists.contains { $0.id == summary.id } ?? false
+        case .local, .favorite:
+            return false
+        }
+    }
+
+    private func togglePlaylistCollected(_ entry: LibraryPlaylistEntry) async {
+        guard let toggle = entry.favoriteToggle, let platform = entry.platform else { return }
+        let collected = isPlaylistCollected(entry)
+        do {
+            try await OfficialCollectionsService.setPlaylistCollected(
+                platform: platform, playlistID: toggle.providerID,
+                name: entry.name, coverURL: entry.coverURL, collected: !collected)
+            ToastCenter.shared.show(String(localized: collected ? "已取消收藏" : "已收藏歌单"))
+            await load()
+        } catch {
+            ToastCenter.shared.show(error.localizedDescription)
+        }
+    }
+
+    private func playPlaylistEntry(_ entry: LibraryPlaylistEntry, next: Bool) async {
+        let tracks = await fetchPlaylistTracks(entry)
+        guard !tracks.isEmpty else {
+            ToastCenter.shared.show(String(localized: "暂时无法读取这张歌单的歌曲"))
+            return
+        }
+        if next {
+            tracks.forEach { player.addToPlayNext($0) }
+        } else {
+            player.play(tracks: tracks, source: .none)
+        }
+    }
+
+    private func importPlaylistEntry(_ entry: LibraryPlaylistEntry) async {
+        let tracks = await fetchPlaylistTracks(entry)
+        guard !tracks.isEmpty else {
+            ToastCenter.shared.show(String(localized: "暂时无法读取这张歌单的歌曲"))
+            return
+        }
+        _ = store.create(name: entry.name, tracks: tracks,
+                         coverURL: entry.coverURL, sourceName: entry.platform?.displayName)
+        ToastCenter.shared.show(String(localized: "已导入为本地歌单"))
+    }
+
+    /// Track fetch for long-press play/import, using the same
+    /// services as the playlist detail pages.
+    private func fetchPlaylistTracks(_ entry: LibraryPlaylistEntry) async -> [Track] {
+        switch entry.kind {
+        case .local(let playlist):
+            return playlist.tracks
+        case .favorite(let item):
+            guard let platform = entry.platform else { return [] }
+            if platform == .wy, let id = Int(item.providerID) {
+                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+            }
+            return (try? await LXCatalogService.playlistDetail(
+                source: platform, id: item.providerID))?.tracks ?? []
+        case .cloud(let platform, let summary):
+            switch platform {
+            case .wy:
+                guard let id = Int(summary.id) else { return [] }
+                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+            case .tx:
+                return (try? await LXCatalogService.playlistDetail(source: .tx, id: summary.id))?.tracks ?? []
+            case .kg:
+                guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
+                        ?? KugouSessionStore.shared.cookie else { return [] }
+                let songs = (try? await KugouAPI.shared.cloudPlaylistSongs(id: summary.id, cookie: cookie)) ?? []
+                return songs.compactMap { AccountPlaylistsView.kugouTrack($0) }
+            case .sd:
+                guard let credential = QishuiSessionStore.shared.credential else { return [] }
+                return (try? await QishuiCatalogService.playlistDetail(
+                    id: summary.id, ownerId: summary.ownerId, limit: 1000,
+                    credential: credential))?.tracks ?? []
+            case .aggregate:
+                return []
+            }
+        case .official(let item):
+            switch item.source {
+            case .wy:
+                guard let id = Int(item.id) else { return [] }
+                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+            case .tx:
+                return (try? await LXCatalogService.playlistDetail(source: .tx, id: item.id))?.tracks ?? []
+            case .kg:
+                if let gid = item.cloudGID,
+                   let cookie = await KugouSessionStore.shared.cookieWithDevice()
+                       ?? KugouSessionStore.shared.cookie {
+                    let songs = (try? await KugouAPI.shared.cloudPlaylistSongs(id: gid, cookie: cookie)) ?? []
+                    return songs.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                }
+                return (try? await LXCatalogService.playlistDetail(source: .kg, id: item.id))?.tracks ?? []
+            case .sd:
+                guard let credential = QishuiSessionStore.shared.credential else { return [] }
+                return (try? await QishuiCatalogService.playlistDetail(
+                    id: item.id, limit: 1000, credential: credential))?.tracks ?? []
+            case .aggregate:
+                return []
+            }
+        }
+    }
+
+    private func moveLocalPlaylist(from dragging: UUID, to target: UUID) {
+        guard let from = store.playlists.firstIndex(where: { $0.id == dragging }),
+              let to = store.playlists.firstIndex(where: { $0.id == target }),
+              from != to else { return }
+        store.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
+    }
+
+    // MARK: Playlist entries
+
+    private var playlistEntries: [LibraryPlaylistEntry] {
+        let filtered = allPlaylistEntries.filter { playlistFilter.matches($0) }
+        switch playlistSort {
+        case .manual:
+            return filtered.sorted { $0.orderIndex < $1.orderIndex }
+        case .name:
+            return filtered.sorted {
+                let order = $0.name.localizedStandardCompare($1.name)
+                return order == .orderedSame ? $0.orderIndex < $1.orderIndex : order == .orderedAscending
+            }
+        case .dateAdded:
+            return filtered.sorted {
+                switch ($0.addedDate, $1.addedDate) {
+                case let (a?, b?): return a == b ? $0.orderIndex < $1.orderIndex : a > b
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return $0.orderIndex < $1.orderIndex
+                }
+            }
+        }
+    }
+
+    /// 合并顺序（手动排序的基准）：本地歌单（存储顺序）→
+    /// 云端账号歌单（网易云/QQ/酷狗/汽水）→ 官方收藏歌单
+    /// （与云端去重后剩余）→ 本地收藏歌单（去重后剩余）。
+    /// 云端与官方条目接口不给加入日期，加入日期排序时无日期
+    /// 的条目排在有日期之后并保持合并顺序，不编造日期。
+    private var allPlaylistEntries: [LibraryPlaylistEntry] {
+        var entries: [LibraryPlaylistEntry] = []
+        var seenKeys = Set<String>()
+        var order = 0
+
+        for playlist in store.playlists {
+            entries.append(LibraryPlaylistEntry(
+                id: "local|\(playlist.id.uuidString)",
+                name: playlist.name,
+                coverURL: playlist.coverURL,
+                trackCount: playlist.tracks.count,
+                platform: nil,
+                addedDate: playlist.createdAt,
+                orderIndex: order,
+                kind: .local(playlist)))
+            order += 1
+        }
+
+        let likedWyID = account.userPlaylists.first { $0.specialType == 5 }.map { String($0.id) }
+        for platform in Self.accountPlatforms {
+            for summary in cloudSummaries[platform] ?? [] {
+                // 网易云「我喜欢的音乐」已由置顶行承接，不重复列。
+                if platform == .wy, summary.id == likedWyID { continue }
+                let key = "\(platform.rawValue)|\(summary.id)"
+                guard seenKeys.insert(key).inserted else { continue }
+                entries.append(LibraryPlaylistEntry(
+                    id: "cloud|\(key)",
+                    name: summary.name,
+                    coverURL: summary.coverURL,
+                    trackCount: summary.trackCount,
+                    platform: platform,
+                    addedDate: nil,
+                    orderIndex: order,
+                    kind: .cloud(platform, summary)))
+                order += 1
+            }
+        }
+
+        for platform in Self.accountPlatforms {
+            for item in collections[platform]?.playlists ?? [] {
+                let key = "\(platform.rawValue)|\(item.id)"
+                // 酷狗官方收藏 id 形态与账号列表不一致时按名称兜底去重。
+                let nameKey = "\(platform.rawValue)|name|\(item.name)"
+                guard seenKeys.insert(key).inserted, seenKeys.insert(nameKey).inserted else { continue }
+                entries.append(LibraryPlaylistEntry(
+                    id: "official|\(key)",
+                    name: item.name,
+                    coverURL: item.coverURL,
+                    trackCount: item.trackCount,
+                    platform: platform,
+                    addedDate: nil,
+                    orderIndex: order,
+                    kind: .official(item)))
+                order += 1
+            }
+        }
+
+        for item in favorites.items where item.kind == .playlist {
+            let platform = Self.platform(forSource: item.source)
+            if let platform {
+                let key = "\(platform.rawValue)|\(item.providerID)"
+                let nameKey = "\(platform.rawValue)|name|\(item.name)"
+                guard seenKeys.insert(key).inserted, seenKeys.insert(nameKey).inserted else { continue }
+            }
+            entries.append(LibraryPlaylistEntry(
+                id: "favorite|\(item.id)",
+                name: item.name,
+                coverURL: item.coverURL,
+                trackCount: 0,
+                platform: platform,
+                addedDate: item.updatedAt,
+                orderIndex: order,
+                kind: .favorite(item)))
+            order += 1
+        }
+
+        return entries
+    }
+
+    private func favoriteDestination(_ item: FavoriteCollection) -> Destination? {
+        let source = item.source.lowercased()
+        let netease = ["wy", "163", "netease", "neteasecloudmusic", "cloudmusic"]
+        if netease.contains(source), let id = Int(item.providerID) {
+            return .playlist(id)
+        }
+        switch source {
+        case "kg", "kugou":
+            return .lxPlaylist(source: .kg, id: item.providerID)
+        case "tx", "qq", "qqmusic", "qq-music":
+            return .lxPlaylist(source: .tx, id: item.providerID)
+        case "sd", "soda", "qishui":
+            return .lxPlaylist(source: .sd, id: item.providerID)
+        default:
+            return nil
+        }
+    }
+
+    static func platform(forSource source: String) -> LXCatalogPlatform? {
+        switch source.lowercased() {
+        case "wy", "163", "netease", "neteasecloudmusic", "cloudmusic": return .wy
+        case "tx", "qq", "qqmusic", "qq-music": return .tx
+        case "kg", "kugou": return .kg
+        case "sd", "soda", "qishui": return .sd
+        default: return LXCatalogPlatform(rawValue: source.lowercased())
+        }
+    }
+
+    // MARK: - Artists segment
+
+    @ViewBuilder
+    private var artistsSegment: some View {
+        if isLoading, artistEntries.isEmpty {
+            ProgressView()
+                .frame(maxWidth: .infinity, minHeight: 300)
+        } else if artistEntries.isEmpty {
+            if let error = artistsErrorText {
+                ErrorStateView(message: error) {
+                    Task { await load() }
+                }
+                .frame(minHeight: 300)
+            } else if loggedInPlatforms.isEmpty {
+                notLoggedInState(platformName: nil)
+            } else {
+                EmptyStateView(icon: "music.microphone", title: "还没有关注歌手")
+                    .frame(minHeight: 300)
+            }
+        } else {
+            if let banner = artistsBannerText {
+                sectionBanner(banner)
+            }
+            LazyVStack(spacing: 0) {
+                ForEach(Array(artistEntries.enumerated()), id: \.element.id) { index, entry in
+                    NavigationLink(value: entry.destination) {
+                        artistRow(entry)
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu { artistContextMenu(entry) }
+                    if index < artistEntries.count - 1 {
+                        Divider()
+                            .padding(.leading, Theme.Layout.contentInset + 64)
+                    }
+                }
+            }
+        }
+    }
+
+    private func artistRow(_ entry: LibraryArtistEntry) -> some View {
+        HStack(spacing: 12) {
+            CachedAsyncImage(url: entry.avatarURL?.resizedImageURL(160))
+                .frame(width: 52, height: 52)
+                .clipShape(Circle())
+                .libraryZoomSource(entry.zoomID)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.name)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(entry.platform.displayName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            PlatformGlyph(platform: entry.platform, size: 18)
+                .foregroundStyle(.secondary)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func artistContextMenu(_ entry: LibraryArtistEntry) -> some View {
+        Button {
+            Task { await playArtistEntry(entry) }
+        } label: {
+            Label("播放热门歌曲", systemImage: "play.fill")
+        }
+        Divider()
+        if entry.isOfficial {
+            Button("取消关注", role: .destructive) {
+                Task { await unfollowArtist(entry) }
+            }
+        } else if let item = entry.favoriteItem {
+            Button("取消收藏", role: .destructive) {
+                favorites.remove(item)
+            }
+        }
+    }
+
+    private func playArtistEntry(_ entry: LibraryArtistEntry) async {
+        let tracks = await fetchArtistTracks(entry)
+        guard !tracks.isEmpty else {
+            ToastCenter.shared.show(String(localized: "暂时无法读取该歌手的歌曲"))
+            return
+        }
+        player.play(tracks: tracks, source: .none)
+    }
+
+    private func fetchArtistTracks(_ entry: LibraryArtistEntry) async -> [Track] {
+        switch entry.platform {
+        case .wy:
+            guard let id = entry.artistID.flatMap(Int.init) else { return [] }
+            return (try? await NeteaseAPI.artist(id: id))?.hotSongs ?? []
+        case .sd:
+            if let id = entry.artistID, !id.isEmpty,
+               let tracks = try? await QishuiCatalogService.artistTracks(id: id, limit: 100),
+               !tracks.isEmpty {
+                return tracks
+            }
+            return await searchArtistTracks(entry)
+        case .tx, .kg, .aggregate:
+            return await searchArtistTracks(entry)
+        }
+    }
+
+    /// Same name-filtered search the LX artist page uses for its
+    /// track list.
+    private func searchArtistTracks(_ entry: LibraryArtistEntry) async -> [Track] {
+        let results = (try? await LXCatalogService.search(
+            entry.name, platform: entry.platform, limit: 100)) ?? []
+        let target = entry.name.folding(
+            options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            .filter { !$0.isWhitespace }
+        let exact = results.filter { track in
+            track.artists.contains { artist in
+                let value = artist.name.folding(
+                    options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                    .filter { !$0.isWhitespace }
+                return value == target || value.contains(target) || target.contains(value)
+            }
+        }
+        return exact.isEmpty ? results : exact
+    }
+
+    private func unfollowArtist(_ entry: LibraryArtistEntry) async {
+        guard let artistID = entry.artistID, !artistID.isEmpty else {
+            ToastCenter.shared.show(String(localized: "未能识别该歌手在该平台的账号"))
+            return
+        }
+        do {
+            try await OfficialCollectionsService.setArtistFollowed(
+                platform: entry.platform, artistID: artistID, name: entry.name,
+                avatarURL: entry.avatarURL, followed: false)
+            ToastCenter.shared.show(String(localized: "已取消关注"))
+            await load()
+        } catch {
+            ToastCenter.shared.show(error.localizedDescription)
+        }
+    }
+
+    private var artistsErrorText: String? {
+        let messages = Self.accountPlatforms.compactMap { platform -> String? in
+            if let message = collections[platform]?.artistError { return message }
+            return collectionsErrors[platform]
+        }
+        return messages.first
+    }
+
+    private var artistsBannerText: String? {
+        let failed = Self.accountPlatforms.filter {
+            collections[$0]?.artistError != nil || collectionsErrors[$0] != nil
+        }
+        guard !failed.isEmpty else { return nil }
+        return "\(failed.map(\.displayName).joined(separator: "、"))关注歌手读取失败，其他歌手已正常显示"
+    }
+
+    private var artistEntries: [LibraryArtistEntry] {
+        var entries: [LibraryArtistEntry] = []
+        var seenKeys = Set<String>()
+        var order = 0
+
+        for platform in Self.accountPlatforms {
+            for artist in collections[platform]?.artists ?? [] {
+                let key = "\(platform.rawValue)|\(artist.id)"
+                guard seenKeys.insert(key).inserted else { continue }
+                entries.append(LibraryArtistEntry(
+                    id: "official|\(key)",
+                    name: artist.name,
+                    avatarURL: artist.avatarURL,
+                    platform: platform,
+                    artistID: artist.id,
+                    isOfficial: true,
+                    favoriteItem: nil,
+                    addedDate: nil,
+                    orderIndex: order,
+                    destination: artist.source == .wy && Int(artist.id) != nil
+                        ? .artist(Int(artist.id) ?? 0)
+                        : .lxArtist(source: artist.source, name: artist.name,
+                                    avatarURL: artist.avatarURL, artistID: artist.id)))
+                order += 1
+            }
+        }
+
+        for item in favorites.items where item.kind == .artist {
+            guard let platform = Self.platform(forSource: item.source) else { continue }
+            let artistID = item.providerID.hasPrefix("name:") ? nil : item.providerID
+            let key = "\(platform.rawValue)|\(artistID ?? "name:\(item.name)")"
+            guard seenKeys.insert(key).inserted else { continue }
+            let destination: Destination
+            if platform == .wy, let id = Int(item.providerID) {
+                destination = .artist(id)
+            } else {
+                destination = .lxArtist(source: platform, name: item.name,
+                                        avatarURL: item.coverURL, artistID: artistID)
+            }
+            entries.append(LibraryArtistEntry(
+                id: "favorite|\(item.id)",
+                name: item.name,
+                avatarURL: item.coverURL,
+                platform: platform,
+                artistID: artistID,
+                isOfficial: false,
+                favoriteItem: item,
+                addedDate: item.updatedAt,
+                orderIndex: order,
+                destination: destination))
+            order += 1
+        }
+
+        switch artistSort {
+        case .name:
+            return entries.sorted {
+                let order = $0.name.localizedStandardCompare($1.name)
+                return order == .orderedSame ? $0.orderIndex < $1.orderIndex : order == .orderedAscending
+            }
+        case .dateAdded:
+            return entries.sorted {
+                switch ($0.addedDate, $1.addedDate) {
+                case let (a?, b?): return a == b ? $0.orderIndex < $1.orderIndex : a > b
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return $0.orderIndex < $1.orderIndex
+                }
+            }
+        }
+    }
+
+    // MARK: - Albums segment
+
+    @ViewBuilder
+    private var albumsSegment: some View {
+        if isLoading, albumEntries.isEmpty {
+            ProgressView()
+                .frame(maxWidth: .infinity, minHeight: 300)
+        } else if albumEntries.isEmpty {
+            if let error = albumsErrorText {
+                ErrorStateView(message: error) {
+                    Task { await load() }
+                }
+                .frame(minHeight: 300)
+            } else if loggedInPlatforms.isEmpty {
+                notLoggedInState(platformName: nil)
+            } else if loggedInPlatforms == [.kg] {
+                EmptyStateView(icon: "square.stack", title: "酷狗官方未提供收藏专辑列表")
+                    .frame(minHeight: 300)
+            } else {
+                EmptyStateView(icon: "square.stack", title: "还没有收藏专辑")
+                    .frame(minHeight: 300)
+            }
+        } else {
+            if let banner = albumsBannerText {
+                sectionBanner(banner)
+            }
+            if albumSort == .artist {
+                albumArtistGroups
+            } else if albumLayout == .grid {
+                albumGrid(albumEntries)
+            } else {
+                albumList(albumEntries)
+            }
+        }
+    }
+
+    private var albumsErrorText: String? {
+        let messages = Self.accountPlatforms.compactMap { platform -> String? in
+            if let message = collections[platform]?.albumError { return message }
+            return collectionsErrors[platform]
+        }
+        return messages.first
+    }
+
+    private var albumsBannerText: String? {
+        let failed = Self.accountPlatforms.filter {
+            collections[$0]?.albumError != nil || collectionsErrors[$0] != nil
+        }
+        guard !failed.isEmpty else { return nil }
+        return "\(failed.map(\.displayName).joined(separator: "、"))收藏专辑读取失败，其他专辑已正常显示"
+    }
+
+    private func albumGrid(_ entries: [LibraryAlbumEntry]) -> some View {
+        CardGrid(minWidth: 150) {
+            ForEach(entries) { entry in
+                NavigationLink(value: entry.destination) {
+                    CoverCardBody(
+                        coverURL: entry.coverURL?.resizedImageURL(384),
+                        title: entry.name,
+                        subtitle: entry.subtitle
+                    )
+                    .overlay(alignment: .topTrailing) {
+                        PlatformGlyph(platform: entry.platform, size: 16)
+                            .foregroundStyle(.primary)
+                            .padding(5)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .padding(6)
+                    }
+                    .libraryZoomSource(entry.zoomID)
+                }
+                .buttonStyle(.interactiveCard)
+                .contextMenu { albumContextMenu(entry) }
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    private func albumList(_ entries: [LibraryAlbumEntry]) -> some View {
+        LazyVStack(spacing: 0) {
+            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                NavigationLink(value: entry.destination) {
+                    albumRow(entry)
+                }
+                .buttonStyle(.plain)
+                .contextMenu { albumContextMenu(entry) }
+                if index < entries.count - 1 {
+                    Divider()
+                        .padding(.leading, Theme.Layout.contentInset + 64)
+                }
+            }
+        }
+    }
+
+    private func albumRow(_ entry: LibraryAlbumEntry) -> some View {
+        HStack(spacing: 12) {
+            CachedAsyncImage(url: entry.coverURL?.resizedImageURL(160))
+                .frame(width: 52, height: 52)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .libraryZoomSource(entry.zoomID)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.name)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(entry.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            PlatformGlyph(platform: entry.platform, size: 18)
+                .foregroundStyle(.secondary)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func albumContextMenu(_ entry: LibraryAlbumEntry) -> some View {
+        Button {
+            Task { await playAlbumEntry(entry, next: false) }
+        } label: {
+            Label("播放", systemImage: "play.fill")
+        }
+        Button {
+            Task { await playAlbumEntry(entry, next: true) }
+        } label: {
+            Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+        }
+        Divider()
+        Button {
+            Task { await importAlbumEntry(entry) }
+        } label: {
+            Label("加入本地歌单", systemImage: "square.and.arrow.down")
+        }
+        if entry.isOfficial {
+            // 汽水暂无官方取消收藏专辑接口，菜单不放假动作。
+            if entry.platform == .wy || entry.platform == .tx {
+                Button("取消收藏专辑", role: .destructive) {
+                    Task { await uncollectAlbum(entry) }
+                }
+            }
+        } else if let item = entry.favoriteItem {
+            Button("取消收藏专辑", role: .destructive) {
+                favorites.remove(item)
+            }
+        }
+    }
+
+    private func playAlbumEntry(_ entry: LibraryAlbumEntry, next: Bool) async {
+        let tracks = await fetchAlbumTracks(entry)
+        guard !tracks.isEmpty else {
+            ToastCenter.shared.show(String(localized: "暂时无法读取这张专辑的歌曲"))
+            return
+        }
+        if next {
+            tracks.forEach { player.addToPlayNext($0) }
+        } else {
+            player.play(tracks: tracks, source: .none)
+        }
+    }
+
+    private func importAlbumEntry(_ entry: LibraryAlbumEntry) async {
+        let tracks = await fetchAlbumTracks(entry)
+        guard !tracks.isEmpty else {
+            ToastCenter.shared.show(String(localized: "暂时无法读取这张专辑的歌曲"))
+            return
+        }
+        _ = store.create(name: entry.name, tracks: tracks,
+                         coverURL: entry.coverURL, sourceName: entry.platform.displayName)
+        ToastCenter.shared.show(String(localized: "已加入本地歌单"))
+    }
+
+    private func fetchAlbumTracks(_ entry: LibraryAlbumEntry) async -> [Track] {
+        if entry.platform == .wy, let id = entry.albumID.flatMap(Int.init) {
+            return (try? await NeteaseAPI.album(id: id))?.songs ?? []
+        }
+        return (try? await LXCatalogService.albumTracks(
+            source: entry.platform, albumID: entry.albumID,
+            name: entry.name, artistName: entry.artistName)) ?? []
+    }
+
+    private func uncollectAlbum(_ entry: LibraryAlbumEntry) async {
+        guard let albumID = entry.albumID, !albumID.isEmpty else {
+            ToastCenter.shared.show(String(localized: "未能识别这张专辑"))
+            return
+        }
+        do {
+            try await OfficialCollectionsService.setAlbumCollected(
+                platform: entry.platform, albumID: albumID, name: entry.name,
+                coverURL: entry.coverURL, artistName: entry.artistName, collected: false)
+            ToastCenter.shared.show(String(localized: "已取消收藏专辑"))
+            await load()
+        } catch {
+            ToastCenter.shared.show(error.localizedDescription)
+        }
+    }
+
+    /// 艺人排序：按歌手名 A-Z 分组，组内专辑名升序。
+    private var albumArtistGroups: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            ForEach(albumGroups, id: \.artist) { group in
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(group.artist)
+                        .font(.title3.weight(.bold))
+                        .padding(.horizontal, Theme.Layout.contentInset)
+                    if albumLayout == .grid {
+                        albumGrid(group.albums)
+                    } else {
+                        albumList(group.albums)
+                    }
+                }
+            }
+        }
+    }
+
+    private var albumGroups: [(artist: String, albums: [LibraryAlbumEntry])] {
+        let grouped = Dictionary(grouping: albumEntries) { $0.artistName.isEmpty ? "未知歌手" : $0.artistName }
+        return grouped.keys
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .map { artist in
+                (artist: artist, albums: (grouped[artist] ?? []).sorted {
+                    $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                })
+            }
+    }
+
+    private var albumEntries: [LibraryAlbumEntry] {
+        var entries: [LibraryAlbumEntry] = []
+        var seenKeys = Set<String>()
+        var order = 0
+
+        for platform in Self.accountPlatforms {
+            for album in collections[platform]?.albums ?? [] {
+                let key = "\(platform.rawValue)|\(album.id)"
+                guard seenKeys.insert(key).inserted else { continue }
+                let destination: Destination = album.source == .wy && Int(album.id) != nil
+                    ? .album(Int(album.id) ?? 0)
+                    : .lxAlbum(source: album.source, id: album.id, name: album.name,
+                               artistName: album.artistName, coverURL: album.coverURL)
+                entries.append(LibraryAlbumEntry(
+                    id: "official|\(key)",
+                    name: album.name,
+                    coverURL: album.coverURL,
+                    artistName: album.artistName,
+                    platform: platform,
+                    albumID: album.id,
+                    isOfficial: true,
+                    favoriteItem: nil,
+                    year: album.year,
+                    addedDate: nil,
+                    orderIndex: order,
+                    destination: destination))
+                order += 1
+            }
+        }
+
+        for item in favorites.items where item.kind == .album {
+            guard let platform = Self.platform(forSource: item.source) else { continue }
+            let albumID = item.providerID.hasPrefix("name:") ? nil : item.providerID
+            let key = "\(platform.rawValue)|\(albumID ?? "name:\(item.name)")"
+            guard seenKeys.insert(key).inserted else { continue }
+            let parts = item.subtitle?.split(separator: "|", maxSplits: 1).map(String.init) ?? []
+            let artist = parts.first ?? item.subtitle ?? ""
+            let destination: Destination
+            if platform == .wy, let id = Int(item.providerID) {
+                destination = .album(id)
+            } else {
+                destination = .lxAlbum(source: platform, id: albumID, name: item.name,
+                                       artistName: artist, coverURL: item.coverURL)
+            }
+            entries.append(LibraryAlbumEntry(
+                id: "favorite|\(item.id)",
+                name: item.name,
+                coverURL: item.coverURL,
+                artistName: artist,
+                platform: platform,
+                albumID: albumID,
+                isOfficial: false,
+                favoriteItem: item,
+                year: nil,
+                addedDate: item.updatedAt,
+                orderIndex: order,
+                destination: destination))
+            order += 1
+        }
+
+        switch albumSort {
+        case .name, .artist:
+            return entries.sorted {
+                let order = $0.name.localizedStandardCompare($1.name)
+                return order == .orderedSame ? $0.orderIndex < $1.orderIndex : order == .orderedAscending
+            }
+        case .dateAdded:
+            return entries.sorted {
+                switch ($0.addedDate, $1.addedDate) {
+                case let (a?, b?): return a == b ? $0.orderIndex < $1.orderIndex : a > b
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return $0.orderIndex < $1.orderIndex
+                }
+            }
+        case .year:
+            // 年份新→旧；接口未给年份的专辑排在有年份之后，
+            // 保持合并顺序，不编造年份。
+            return entries.sorted {
+                switch ($0.year, $1.year) {
+                case let (a?, b?): return a == b ? $0.orderIndex < $1.orderIndex : a > b
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return $0.orderIndex < $1.orderIndex
+                }
+            }
+        }
+    }
+
+    // MARK: - Downloads segment
+
+    @ViewBuilder
+    private var downloadsSegment: some View {
+        if downloads.records.isEmpty, downloads.activeDownloads.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 42))
+                    .foregroundStyle(.secondary)
+                Text("暂无下载")
+                    .font(.headline)
+                Text("在歌曲列表或播放页的“更多操作”中选择下载")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity, minHeight: 360)
+            .padding(.horizontal, Theme.Layout.contentInset)
+        } else {
+            if !downloads.activeDownloads.isEmpty {
+                activeDownloadsSection
+            }
+            if downloadSort == .artist {
+                downloadArtistGroups
+            } else {
+                downloadList(sortedDownloadRecords)
+            }
+        }
+    }
+
+    private var activeDownloadsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("正在下载")
+                .font(.title3.weight(.bold))
+                .padding(.horizontal, Theme.Layout.contentInset)
+            LazyVStack(spacing: 0) {
+                ForEach(Array(downloads.activeDownloads.values)) { item in
+                    HStack(spacing: 12) {
+                        CachedAsyncImage(url: item.track.album.picUrl?.resizedImageURL(128))
+                            .frame(width: 52, height: 52)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(item.track.name)
+                                .lineLimit(1)
+                            Text("请求音质：\(item.requestedQuality.displayName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let fraction = item.fraction {
+                                ProgressView(value: fraction)
+                            } else {
+                                ProgressView()
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        if let fraction = item.fraction {
+                            Text("\(Int(fraction * 100))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                    .padding(.vertical, 8)
+                }
+            }
+        }
+    }
+
+    private var sortedDownloadRecords: [DownloadManager.Record] {
+        switch downloadSort {
+        case .name:
+            return downloads.records.sorted {
+                $0.track.name.localizedStandardCompare($1.track.name) == .orderedAscending
+            }
+        case .artist:
+            return downloads.records.sorted {
+                let order = $0.track.artistNames.localizedStandardCompare($1.track.artistNames)
+                return order == .orderedSame
+                    ? $0.track.name.localizedStandardCompare($1.track.name) == .orderedAscending
+                    : order == .orderedAscending
+            }
+        case .date:
+            return downloads.records.sorted { $0.createdAt > $1.createdAt }
+        }
+    }
+
+    private var downloadArtistGroups: some View {
+        let grouped = Dictionary(grouping: sortedDownloadRecords) {
+            $0.track.artistNames.isEmpty ? "未知歌手" : $0.track.artistNames
+        }
+        let artists = grouped.keys.sorted {
+            $0.localizedStandardCompare($1) == .orderedAscending
+        }
+        return VStack(alignment: .leading, spacing: 20) {
+            ForEach(artists, id: \.self) { artist in
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(artist)
+                        .font(.title3.weight(.bold))
+                        .padding(.horizontal, Theme.Layout.contentInset)
+                    downloadList(grouped[artist] ?? [])
+                }
+            }
+        }
+    }
+
+    /// Downloaded songs render through TrackRow so the long-press
+    /// menu is the app's original track menu （播放 / 下一首播放 /
+    /// 收藏 / 下载 / 收藏到歌单…), with 删除下载 added.
+    private func downloadList(_ records: [DownloadManager.Record]) -> some View {
+        // 同一专辑只给首行封面登记 zoom 源，避免同 ID 多源；
+        // 其余行走专辑详情时回退默认转场。
+        var seenAlbumIDs = Set<Int>()
+        let zoomRecordIDs = Set(records.compactMap { record -> String? in
+            let track = record.track
+            guard track.source == nil || track.source == "wy", track.album.id > 0,
+                  seenAlbumIDs.insert(track.album.id).inserted else { return nil }
+            return record.id
+        })
+        return LazyVStack(spacing: 0) {
+            ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
+                let isCurrent = record.track.playbackKey == player.currentTrack?.playbackKey
+                TrackRow(
+                    track: record.track,
+                    index: index,
+                    style: .compact,
+                    trailingText: AudioQuality.resolvedDisplayName(record.quality),
+                    isCurrent: isCurrent,
+                    isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                    servedQuality: isCurrent ? player.servedQuality : nil,
+                    isLocallyFavorite: favorites.contains(record.track),
+                    isCloudFavorite: cloudFavorites.contains(record.track),
+                    onDeleteDownload: { downloads.delete(record) },
+                    zoomSourceID: zoomRecordIDs.contains(record.id)
+                        ? "album|wy|\(record.track.album.id)" : nil,
+                    onPlayNext: { player.addToPlayNext(record.track) },
+                    onToggleFavorite: { toggleTrackFavoriteWithToast(record.track) },
+                    onPlay: { player.playTrack(record.track) }
+                )
+                .equatable()
+                if index < records.count - 1 {
+                    Divider()
+                        .padding(.leading, Theme.Layout.contentInset + 64)
+                }
+            }
+        }
+    }
+
+    // MARK: - Shared states
+
+    private func notLoggedInState(platformName: String?) -> some View {
+        VStack(spacing: 14) {
+            EmptyStateView(
+                icon: "person.crop.circle.badge.xmark",
+                title: platformName.map { "还没有登录\($0)" } ?? "还没有登录音乐平台",
+                subtitle: "登录后这里会显示你的官方收藏")
+            NavigationLink(value: Destination.accountSync) {
+                Text("去登录")
+                    .font(.system(size: 15, weight: .semibold))
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 10)
+                    .background(Theme.accent, in: Capsule())
+                    .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, minHeight: 300)
+    }
+}
+
+// MARK: - Options
+
+private enum LibraryLayout: String {
+    case grid
+    case list
+}
+
+private enum PlaylistSort: String {
+    case manual
+    case name
+    case dateAdded
+}
+
+private enum ArtistSort: String {
+    case name
+    case dateAdded
+}
+
+private enum AlbumSort: String {
+    case name
+    case dateAdded
+    case artist
+    case year
+}
+
+private enum DownloadSort: String {
+    case name
+    case artist
+    case date
+}
+
+private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
+    case all
+    case local
+    case wy
+    case tx
+    case kg
+    case sd
+
+    var id: String { rawValue }
+
+    /// 菜单顺序：网易云 / QQ / 酷狗 / 汽水 / 本地 / 全部。
+    static let menuOrder: [PlaylistPlatformFilter] = [.wy, .tx, .kg, .sd, .local, .all]
+
+    var platform: LXCatalogPlatform? {
+        switch self {
+        case .wy: return .wy
+        case .tx: return .tx
+        case .kg: return .kg
+        case .sd: return .sd
+        case .all, .local: return nil
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .all: return "全部"
+        case .local: return "本地"
+        case .wy, .tx, .kg, .sd: return platform?.displayName ?? rawValue
+        }
+    }
+
+    @ViewBuilder
+    var glyph: some View {
+        if let platform {
+            PlatformGlyph(platform: platform, size: 20)
+        } else if self == .local {
+            Image(systemName: "iphone")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 20, height: 20)
+        } else {
+            Image(systemName: "square.stack.3d.up")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 20, height: 20)
+        }
+    }
+
+    func matches(_ entry: LibraryPlaylistEntry) -> Bool {
+        switch self {
+        case .all: return true
+        case .local: return entry.platform == nil
+        case .wy, .tx, .kg, .sd: return entry.platform == platform
+        }
+    }
+}
+
+// MARK: - Entries
+
+private struct LibraryPlaylistEntry: Identifiable {
+    enum Kind {
+        case local(LocalPlaylist)
+        case cloud(LXCatalogPlatform, CachedPlaylistSummary)
+        case official(OfficialCollectionsService.PlaylistItem)
+        case favorite(FavoriteCollection)
+    }
+
+    let id: String
+    let name: String
+    let coverURL: String?
+    let trackCount: Int
+    /// nil 表示本地歌单。
+    let platform: LXCatalogPlatform?
+    let addedDate: Date?
+    let orderIndex: Int
+    let kind: Kind
+
+    var subtitle: String {
+        let source = platform?.displayName ?? "本地"
+        return trackCount > 0 ? "\(trackCount) 首 · \(source)" : source
+    }
+
+    @ViewBuilder
+    var platformGlyphBadge: some View {
+        if let platform {
+            PlatformGlyph(platform: platform, size: 16)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+    }
+
+    /// zoom 转场源 ID（与 Destination.zoomSourceID 同口径）。
+    var zoomID: String {
+        switch kind {
+        case .local(let playlist):
+            return "localPlaylist|\(playlist.id.uuidString)"
+        case .cloud(let platform, let summary):
+            return "playlist|\(platform.rawValue)|\(summary.id)"
+        case .official(let item):
+            return "playlist|\(item.source.rawValue)|\(item.id)"
+        case .favorite(let item):
+            return "playlist|\(platform?.rawValue ?? item.source.lowercased())|\(item.providerID)"
+        }
+    }
+
+    /// 云端/官方歌单收藏到本地的镜像键（与 FavoritesStore 同口径）。
+    var favoriteToggle: (source: String, providerID: String)? {
+        switch kind {
+        case .cloud(let platform, let summary):
+            return (platform.rawValue, summary.id)
+        case .official(let item):
+            return (item.source.rawValue, item.id)
+        case .local, .favorite:
+            return nil
+        }
+    }
+}
+
+private struct LibraryArtistEntry: Identifiable {
+    var zoomID: String {
+        "artist|\(platform.rawValue)|\(artistID ?? "name|\(name)")"
+    }
+
+    let id: String
+    let name: String
+    let avatarURL: String?
+    let platform: LXCatalogPlatform
+    let artistID: String?
+    let isOfficial: Bool
+    let favoriteItem: FavoriteCollection?
+    let addedDate: Date?
+    let orderIndex: Int
+    let destination: Destination
+}
+
+private struct LibraryAlbumEntry: Identifiable {
+    var zoomID: String {
+        "album|\(platform.rawValue)|\(albumID ?? "name|\(name)")"
+    }
+
+    let id: String
+    let name: String
+    let coverURL: String?
+    let artistName: String
+    let platform: LXCatalogPlatform
+    let albumID: String?
+    let isOfficial: Bool
+    let favoriteItem: FavoriteCollection?
+    let year: Int?
+    let addedDate: Date?
+    let orderIndex: Int
+    let destination: Destination
+
+    var subtitle: String {
+        var parts: [String] = []
+        if !artistName.isEmpty { parts.append(artistName) }
+        if let year { parts.append(String(year)) }
+        parts.append(platform.displayName)
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct LibraryLoadFailure: Error, Sendable {
+    let message: String
+}
+
+private enum LibraryLoadResult: Sendable {
+    case summaries(LXCatalogPlatform, Result<[CachedPlaylistSummary], LibraryLoadFailure>)
+    case collections(LXCatalogPlatform, Result<OfficialCollectionsService.Collections, LibraryLoadFailure>)
+}
+
+// MARK: - Glass chrome
+
+/// 液态玻璃小球（iOS 26 原生 glassEffect，旧系统自绘玻璃）。
+private struct LibraryGlassCircle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            content
+                .artistGlass(interactive: true, in: Circle())
+                .overlay(Circle().strokeBorder(.primary.opacity(0.16), lineWidth: 0.8))
+        }
+    }
+}
+
+/// 液态玻璃胶囊（+ 与 ••• 同装一囊）。
+private struct LibraryGlassCapsule: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content
+                .artistGlass(interactive: true, in: Capsule())
+                .overlay(Capsule().strokeBorder(.primary.opacity(0.16), lineWidth: 0.8))
+        }
+    }
+}
+
+// MARK: - Manual reorder
+
+/// 手动排序时本地歌单行可拖拽重排（与名称/日期排序互斥，
+/// 照 Apple Music：选手动才可拖）。云端/收藏行不参与拖拽，
+/// 其顺序跟官方与合并基准。
+private struct PlaylistDragModifier: ViewModifier {
+    let entry: LibraryPlaylistEntry
+    let enabled: Bool
+    @Binding var draggingID: UUID?
+    let onMove: @MainActor (UUID, UUID) -> Void
+
+    func body(content: Content) -> some View {
+        if enabled, case .local(let playlist) = entry.kind {
+            content
+                .onDrag {
+                    draggingID = playlist.id
+                    return NSItemProvider(object: playlist.id.uuidString as NSString)
+                }
+                .onDrop(of: [UTType.text], delegate: PlaylistDropDelegate(
+                    targetID: playlist.id,
+                    draggingID: $draggingID,
+                    onMove: onMove))
+        } else {
+            content
+        }
+    }
+}
+
+private struct PlaylistDropDelegate: DropDelegate {
+    let targetID: UUID
+    @Binding var draggingID: UUID?
+    let onMove: @MainActor (UUID, UUID) -> Void
+
+    func dropEntered(info: DropInfo) {
+        guard let draggingID, draggingID != targetID else { return }
+        // DropDelegate 回调由系统在主线程投递，重排同步执行
+        // 才能跟手；assumeIsolated 与投递线程一致。
+        MainActor.assumeIsolated { onMove(draggingID, targetID) }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingID = nil
+        return true
+    }
+}
+

@@ -281,10 +281,11 @@ public struct IOSMainWindow: View {
         .padding(.vertical, padSidebarCollapsed ? 0 : 16)
         .ignoresSafeArea(.container, edges: padSidebarCollapsed ? .all : [])
         .background(PadSidebarPalette.window.ignoresSafeArea())
-        // iPad 双栏下也监听 openSearch 通知（原只挂在
-        // tabInterface）；openSearch 会切到搜索页并收起唱片
-        // 架，与侧栏搜索项一致。
+        // iPad 双栏下也监听 openSearch / openLibrary 通知
+        // （原只挂在 tabInterface）；openSearch 会切到搜索页
+        // 并收起唱片架，与侧栏搜索项一致。
         .background { openSearchRequest }
+        .background { openLibraryRequest }
         .overlay(alignment: .topLeading) {
             if padSidebarCollapsed {
                 padSidebarToggle
@@ -450,8 +451,18 @@ public struct IOSMainWindow: View {
                     padSidebarSection("本地收藏") {
                         padSidebarLink(title: "本地收藏", icon: "heart.text.square",
                                        active: false) {
-                            openPadPlaylist(PadPlaylistItem(id: "local-favorites", name: "本地收藏",
-                                                           destination: .collections))
+                            // 本地收藏并入资料库：切到资料库 tab
+                            // 并通知其切到歌单分段，不再单独 push
+                            // .collections。通知延一拍发，等资料库
+                            // 页挂载订阅后再送达，首访不丢。
+                            selectedTab = .playlists
+                            padShelfActive = false
+                            DispatchQueue.main.async {
+                                NotificationCenter.default.post(
+                                    name: .echoOpenLibrary,
+                                    object: nil,
+                                    userInfo: ["segment": "playlists"])
+                            }
                         }
                         Text("\(favorites.tracks.count) 首歌曲 · \(favoritePlaylists.count) 个收藏歌单")
                             .font(.caption2)
@@ -908,6 +919,7 @@ public struct IOSMainWindow: View {
         // iOS 26.0，这套 API 恒可用，不再保留自定义 dock。
         iOS26TabInterface
         .background { openSearchRequest }
+        .background { openLibraryRequest }
     }
 
     /// TabView 选中绑定：重复点已选中的 tab 时回根（系统底栏
@@ -973,15 +985,15 @@ public struct IOSMainWindow: View {
                 }
             }
 
-            Tab("发现", systemImage: "safari", value: .explore) {
+            Tab("广播", systemImage: "dot.radiowaves.left.and.right", value: .explore) {
                 tabStack(.explore) {
                     DiscoverView()
                 }
             }
 
-            Tab("歌单", systemImage: "music.note.list", value: .playlists) {
+            Tab("资料库", systemImage: "square.stack.3d.up.fill", value: .playlists) {
                 tabStack(.playlists) {
-                    LocalPlaylistsView()
+                    LibraryView()
                 }
             }
 
@@ -998,6 +1010,11 @@ public struct IOSMainWindow: View {
                 }
             }
         }
+        // 底栏选中色对齐 Apple Music 蓝；只作用于底栏，
+        // 页面内 tint 在 tabStack 里恢复 Theme.accent，
+        // 迷你播放器 accessory 在 MiniPlayerAccessoryGate
+        // 里同样恢复。
+        .tint(.blue)
     }
 
     /// 搜索横条（独立视图）请求打开全站搜索的通知入口。
@@ -1006,6 +1023,18 @@ public struct IOSMainWindow: View {
             .frame(width: 0, height: 0)
             .onReceive(NotificationCenter.default.publisher(for: .echoOpenSearch)) { _ in
                 openSearch()
+            }
+    }
+
+    /// 资料库入口（「我的」页小球 / iPad 侧栏本地收藏）请求
+    /// 打开资料库 tab 的通知入口：切到资料库并收起唱片架；
+    /// 分段选择由 LibraryView 读 userInfo["segment"] 处理。
+    private var openLibraryRequest: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onReceive(NotificationCenter.default.publisher(for: .echoOpenLibrary)) { _ in
+                selectedTab = .playlists
+                padShelfActive = false
             }
     }
 
@@ -1062,7 +1091,7 @@ public struct IOSMainWindow: View {
     @ViewBuilder
     private var playlistsPage: some View {
         tabStack(.playlists) {
-            LocalPlaylistsView()
+            LibraryView()
         }
     }
 
@@ -1147,6 +1176,10 @@ public struct IOSMainWindow: View {
                             .ignoresSafeArea()
                             .allowsHitTesting(false)
                     }
+                    // 底栏选中色走系统蓝（TabView .tint(.blue)），
+                    // 页面内控件（含 push 的详情页）恢复品牌
+                    // 强调色，不被底栏蓝覆盖。
+                    .tint(Theme.accent)
             }
             .environment(\.detailTopBarInset, proxy.safeAreaInsets.top)
         }
@@ -1209,8 +1242,8 @@ struct BarItem: Identifiable {
 extension IOSMainWindow {
     static let tabItems: [BarItem] = [
         .init(tab: .home, title: "推荐", icon: "house"),
-        .init(tab: .explore, title: "发现", icon: "safari"),
-        .init(tab: .playlists, title: "歌单", icon: "music.note.list"),
+        .init(tab: .explore, title: "广播", icon: "dot.radiowaves.left.and.right"),
+        .init(tab: .playlists, title: "资料库", icon: "square.stack.3d.up.fill"),
         .init(tab: .profile, title: "我的", icon: "person.crop.circle"),
     ]
 
@@ -1341,6 +1374,9 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
             transitionNamespace: transitionNamespace
         )
         .environment(\.colorScheme, colorScheme)
+        // accessory 在 TabView 子树内，会吃到 TabView 的
+        // 底栏蓝 tint；迷你播放器恢复品牌强调色保持原样。
+        .tint(Theme.accent)
     }
 }
 

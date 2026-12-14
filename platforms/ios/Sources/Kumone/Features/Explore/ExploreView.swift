@@ -711,7 +711,7 @@ struct DiscoverView: View {
             // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
             // 滚动折叠为居中小标题栏；顶栏不再放切换平台与
             // 头像入口（平台切换保留在搜索页与「我的」页）。
-            .tabRootHeader(title: "发现")
+            .tabRootHeader(title: "广播")
         }
         .refreshable { await model.refresh() }
         .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)") {

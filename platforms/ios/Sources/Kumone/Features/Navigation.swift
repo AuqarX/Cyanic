@@ -16,7 +16,20 @@ private struct EchoDockHiddenKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+/// 资料库 zoom 转场命名空间：由 DestinationsModifier 声明并
+/// 注入导航栈，列表封面以 matchedTransitionSource 登记为源，
+/// 详情页以 navigationTransition(.zoom) 承接。栈外页面（如
+/// macOS 侧栏直达）取 nil，源与转场自动退回系统默认。
+private struct LibraryZoomNamespaceKey: EnvironmentKey {
+    static let defaultValue: Namespace.ID? = nil
+}
+
 extension EnvironmentValues {
+    var libraryZoomNamespace: Namespace.ID? {
+        get { self[LibraryZoomNamespaceKey.self] }
+        set { self[LibraryZoomNamespaceKey.self] = newValue }
+    }
+
     var openLogin: () -> Void {
         get { self[OpenLoginKey.self] }
         set { self[OpenLoginKey.self] = newValue }
@@ -101,6 +114,83 @@ enum Destination: Hashable {
     case likedSongs
     case neteaseSocial(uid: Int, kind: NeteaseAPI.SocialKind)
     case neteaseUser(UserProfile)
+
+    /// zoom 转场源 ID：与资料库列表登记的封面源同口径。无对应
+    /// 封面源的入口（推荐/搜索等）系统自动回退默认转场。
+    var zoomSourceID: String? {
+        switch self {
+        case .playlist(let id), .toplist(let id):
+            return "playlist|wy|\(id)"
+        case .lxPlaylist(let source, let id):
+            return "playlist|\(source.rawValue)|\(id)"
+        case .album(let id):
+            return "album|wy|\(id)"
+        case .lxAlbum(let source, let id, let name, _, _):
+            return "album|\(source.rawValue)|\(id ?? "name|\(name)")"
+        case .artist(let id):
+            return "artist|wy|\(id)"
+        case .lxArtist(let source, let name, _, let artistID):
+            return "artist|\(source.rawValue)|\(artistID ?? "name|\(name)")"
+        case .localPlaylist(let id):
+            return "localPlaylist|\(id.uuidString)"
+        case .likedSongs:
+            return "likedSongs"
+        case .recents:
+            return "recents"
+        case .daily, .accountSync, .toplists, .collections, .cloud,
+             .search, .localPlaylists, .neteaseSocial, .neteaseUser:
+            return nil
+        }
+    }
+}
+
+extension View {
+    /// 把封面登记为 zoom 转场源（命名空间缺失时无操作）。
+    @ViewBuilder
+    func libraryZoomSource(_ id: String?) -> some View {
+        if let id {
+            modifier(LibraryZoomSourceModifier(id: id))
+        } else {
+            self
+        }
+    }
+
+    /// 详情页承接 zoom 转场：封面源连续形变展开，侧滑返回
+    /// 跟手反向收回；无源时系统回退默认转场。
+    @ViewBuilder
+    func libraryZoomTransition(_ id: String?) -> some View {
+        if let id {
+            modifier(LibraryZoomTransitionModifier(id: id))
+        } else {
+            self
+        }
+    }
+}
+
+private struct LibraryZoomSourceModifier: ViewModifier {
+    let id: String
+    @Environment(\.libraryZoomNamespace) private var namespace
+
+    func body(content: Content) -> some View {
+        if let namespace {
+            content.matchedTransitionSource(id: id, in: namespace)
+        } else {
+            content
+        }
+    }
+}
+
+private struct LibraryZoomTransitionModifier: ViewModifier {
+    let id: String
+    @Environment(\.libraryZoomNamespace) private var namespace
+
+    func body(content: Content) -> some View {
+        if let namespace {
+            content.navigationTransition(.zoom(sourceID: id, in: namespace))
+        } else {
+            content
+        }
+    }
 }
 
 #if os(iOS)
@@ -382,9 +472,14 @@ struct NeteaseSocialUserView: View {
 /// Registers all shared navigation destinations on a stack.
 struct DestinationsModifier: ViewModifier {
     @Environment(\.echoDockHidden) private var dockHidden
+    /// 资料库封面 zoom 转场命名空间：源在栈内列表页登记，
+    /// 详情页在此承接；每条 tab 栈各一份，互不串扰。
+    @Namespace private var libraryZoomNamespace
 
     func body(content: Content) -> some View {
-        content.navigationDestination(for: Destination.self) { destination in
+        content
+            .environment(\.libraryZoomNamespace, libraryZoomNamespace)
+            .navigationDestination(for: Destination.self) { destination in
             Group {
                 switch destination {
                 case .playlist(let id):
@@ -415,7 +510,7 @@ struct DestinationsModifier: ViewModifier {
                 case .recents:
                     RecentsView()
                 case .collections:
-                    CollectionsView()
+                    LibraryView(isTabRoot: false)
                 case .cloud:
                     CloudView()
                 case .search(let query):
@@ -424,7 +519,7 @@ struct DestinationsModifier: ViewModifier {
                     // 同栈会触发 “already borrowed” 崩溃，改自绘搜索条。
                     SearchView(query: query, usesSystemSearchField: false)
                 case .localPlaylists:
-                    LocalPlaylistsView()
+                    LibraryView(isTabRoot: false)
                 case .localPlaylist(let id):
                     LocalPlaylistDetailView(playlistID: id)
                 case .likedSongs:
@@ -435,6 +530,7 @@ struct DestinationsModifier: ViewModifier {
                     NeteaseSocialUserView(profile: profile)
                 }
             }
+            .libraryZoomTransition(destination.zoomSourceID)
             .playerContentInset()
             // push 的下级页接力隐藏系统底栏：歌单详情链/设置
             // 期间整条链都不露底栏，退出链后 echoDockHidden

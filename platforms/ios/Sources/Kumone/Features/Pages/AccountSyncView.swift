@@ -768,7 +768,7 @@ struct RemotePlaylistPickerView: View {
 #if os(iOS)
 /// 账号与平台页的单平台云端歌单分区（QQ 音乐 / 酷狗 / 汽水）：
 /// 已登录平台恒显示分区，区内加载中 / 读取失败可重试 / 暂无歌单 /
-/// 歌单卡四态，与「我的」页 PlatformPlaylistSection 同口径；
+/// 歌单卡四态，与资料库歌单段同口径；
 /// 同步动作复用 PlatformCloudPlaylistsCard（勾选加入本地歌单、
 /// 已加入的自动保持更新）。网易云分区走 AccountStore 既有卡片。
 private struct AccountCloudPlatformSection: View {
@@ -817,8 +817,7 @@ private struct AccountCloudPlatformSection: View {
 
     /// Reload trigger: the section's own login flag and session
     /// revision are part of the key so a login flip after the
-    /// store's async profile refresh restarts the load (same
-    /// reasoning as PlatformPlaylistSection.loadKey).
+    /// store's async profile refresh restarts the load.
     private var loadKey: String {
         switch kind {
         case .qq:

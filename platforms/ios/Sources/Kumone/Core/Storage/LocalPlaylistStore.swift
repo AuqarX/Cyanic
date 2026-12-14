@@ -175,6 +175,11 @@ final class LocalPlaylistStore: ObservableObject {
         persist()
     }
 
+    func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+        playlists.move(fromOffsets: source, toOffset: destination)
+        persist()
+    }
+
     func add(_ track: Track, to playlistID: UUID) {
         guard let index = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         let key = trackKey(track)

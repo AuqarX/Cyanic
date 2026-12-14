@@ -46,6 +46,12 @@ struct TrackRow: View, Equatable {
     var isLocallyFavorite = false
     var isCloudFavorite = false
     var onRemoved: (() -> Void)?
+    /// Set in the library downloads segment: adds 删除下载 to the
+    /// original long-press menu without replacing its other items.
+    var onDeleteDownload: (() -> Void)?
+    /// 资料库已下载段传入：行封面登记为专辑详情 zoom 转场源。
+    /// 同一专辑只给首行登记，避免同 ID 多源。
+    var zoomSourceID: String?
     var onPlayNext: () -> Void = {}
     var onToggleFavorite: () -> Void = {}
     let onPlay: () -> Void
@@ -63,6 +69,8 @@ struct TrackRow: View, Equatable {
             && lhs.isLocallyFavorite == rhs.isLocallyFavorite
             && lhs.isCloudFavorite == rhs.isCloudFavorite
             && (lhs.onRemoved == nil) == (rhs.onRemoved == nil)
+            && (lhs.onDeleteDownload == nil) == (rhs.onDeleteDownload == nil)
+            && lhs.zoomSourceID == rhs.zoomSourceID
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -106,6 +114,7 @@ struct TrackRow: View, Equatable {
 
             if showsArtwork {
                 artwork
+                    .libraryZoomSource(zoomSourceID)
             }
 
             VStack(alignment: .leading, spacing: 2) {
@@ -340,6 +349,11 @@ struct TrackRow: View, Equatable {
             Button("从本地歌单中删除", role: .destructive) {
                 onRemoved?()
                 ToastCenter.shared.show(String(localized: "已从歌单中删除"))
+            }
+        }
+        if onDeleteDownload != nil {
+            Button("删除下载", role: .destructive) {
+                onDeleteDownload?()
             }
         }
         if style == .artist || style == .playlist {
