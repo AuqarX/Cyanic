@@ -1741,15 +1741,20 @@ enum LXCatalogService {
         }
 
         // `vs` carries VIDs but neither cover slot (25/10) is among
-        // them and the album level found nothing either: the answer
-        // is inconclusive (QQ may have moved the cover slots), so
-        // throw instead of letting the caller negative-cache a
-        // possibly wrong "no cover" verdict. The non-empty indices
-        // ride along for the diagnostic log.
-        if portrait == nil, square == nil, !vsNonEmptyIndices.isEmpty {
+        // them. When the album was located and checked (or is
+        // negative-cached by the caller), both levels were read
+        // conclusively: the song simply has no dynamic cover
+        // published in the cover slots, so return the empty
+        // verdict and let the caller cache it. Only when the
+        // album could not be located at all is the answer
+        // inconclusive — throw then, so no wrong "no cover"
+        // verdict is cached. The non-empty indices ride along
+        // for the diagnostic log either way.
+        if portrait == nil, square == nil, !vsNonEmptyIndices.isEmpty,
+           resolvedAlbumMid == nil {
             throw QQDynamicCoverLookupError(
                 stage: "歌曲详情", code: nil,
-                detail: "vs 非空下标 \(vsNonEmptyIndices)，但 25/10 槽位为空")
+                detail: "vs 非空下标 \(vsNonEmptyIndices)，但 25/10 槽位为空且专辑未定位")
         }
 
         return QQDynamicCoverVIDs(portraitVID: portrait, squareVID: square,

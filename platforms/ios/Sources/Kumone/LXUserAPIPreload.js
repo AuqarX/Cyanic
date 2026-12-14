@@ -145,6 +145,25 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
     inited: 'inited',
     updateAlert: 'updateAlert',
   }
+  // Scripts reject with Errors, strings, and plain objects
+  // alike; `err.message` alone turns the latter two into
+  // `undefined`, which the native side can only report as a
+  // generic "no valid response". Extract whatever text the
+  // rejection carries so the real reason reaches the log.
+  const errorText = (err) => {
+    if (err && typeof err.message == 'string' && err.message) return err.message
+    if (typeof err == 'string' && err) return err
+    if (err && typeof err == 'object') {
+      for (const key of ['msg', 'error', 'reason', 'detail']) {
+        if (typeof err[key] == 'string' && err[key]) return err[key]
+      }
+      try {
+        const text = JSON.stringify(err)
+        if (text && text != '{}') return text.substring(0, 200)
+      } catch (e) { /* fall through */ }
+    }
+    return '音源脚本返回了无法识别的错误'
+  }
   const eventNames = Object.values(EVENT_NAMES)
   const events = {
     request: null,
@@ -255,11 +274,11 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
         nativeCall(NATIVE_EVENTS_NAMES.response, { requestKey, status: true, result })
       }).catch(err => {
         // console.log('handleRequest err', err)
-        nativeCall(NATIVE_EVENTS_NAMES.response, { requestKey, status: false, errorMessage: err.message })
+        nativeCall(NATIVE_EVENTS_NAMES.response, { requestKey, status: false, errorMessage: errorText(err) })
       })
     } catch (err) {
       // console.log('handleRequest call err', err)
-      nativeCall(NATIVE_EVENTS_NAMES.response, { requestKey, status: false, errorMessage: err.message })
+      nativeCall(NATIVE_EVENTS_NAMES.response, { requestKey, status: false, errorMessage: errorText(err) })
     }
   }
 
@@ -333,7 +352,7 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
       }
     } catch (error) {
       // console.log(error)
-      nativeCall(NATIVE_EVENTS_NAMES.init, { info: null, status: false, errorMessage: error.message })
+      nativeCall(NATIVE_EVENTS_NAMES.init, { info: null, status: false, errorMessage: errorText(error) })
       return
     }
     nativeCall(NATIVE_EVENTS_NAMES.init, { info: sourceInfo, status: true })

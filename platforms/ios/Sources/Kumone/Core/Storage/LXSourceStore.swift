@@ -33,40 +33,72 @@ final class LXSourceStore: ObservableObject {
         return sources.first { $0.id == selectedID }
     }
 
-    /// Enabled sources in playback priority order. The selected source is
-    /// always tried first; the remaining enabled sources are tried in the
-    /// order in which the user enabled them.
+    /// Enabled sources in playback priority order: the `sources`
+    /// array order is the priority, so enabled sources are tried
+    /// top to bottom exactly as listed in the source manager.
     var playbackSources: [Source] {
-        let preferred = selectedSource.map { [$0] } ?? []
-        let rest = enabledIDs.compactMap { id in
-            sources.first { $0.id == id && $0.id != selectedID }
+        sources.filter { enabledIDs.contains($0.id) }
+    }
+
+    /// Keeps `enabledIDs` in `sources` order and `selectedID`
+    /// pointing at the first enabled source (nil when every source
+    /// is disabled, in which case playback uses official sources).
+    private func syncEnabledAndSelected() {
+        enabledIDs = sources.filter { enabledIDs.contains($0.id) }.map(\.id)
+        selectedID = enabledIDs.first
+        if let selectedID {
+            UserDefaults.standard.set(selectedID, forKey: Self.selectedKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.selectedKey)
         }
-        return preferred + rest
     }
 
     private static let selectedKey = "lx.selectedSource"
     private static let enabledKey = "lx.enabledSources"
+    private static let priorityMigrationKey = "lx.priorityOrderMigrated"
 
     private init() {
-        selectedID = UserDefaults.standard.string(forKey: Self.selectedKey)
         let data = try? Data(contentsOf: Self.fileURL)
         sources = (data.flatMap { try? JSONDecoder().decode([Source].self, from: $0) }) ?? []
-        if selectedID != nil, selectedSource == nil {
-            selectedID = sources.first?.id
+        if let storedEnabled = UserDefaults.standard.stringArray(forKey: Self.enabledKey) {
+            // A stored list is authoritative, including an empty one:
+            // the user may have disabled every source on purpose.
+            enabledIDs = sources.filter { storedEnabled.contains($0.id) }.map(\.id)
+            migratePriorityOrderIfNeeded(storedEnabled: storedEnabled)
+        } else {
+            // Installs predating the multi-source list only persisted
+            // the selected source; keep that one enabled.
+            let legacySelected = UserDefaults.standard.string(forKey: Self.selectedKey)
+            enabledIDs = sources.filter { $0.id == legacySelected }.map(\.id)
+            if enabledIDs.isEmpty, let first = sources.first {
+                enabledIDs = [first.id]
+            }
         }
-
-        let storedEnabled = UserDefaults.standard.stringArray(forKey: Self.enabledKey) ?? []
-        enabledIDs = storedEnabled.filter { id in sources.contains { $0.id == id } }
-        if enabledIDs.isEmpty {
-            enabledIDs = selectedID.map { [$0] } ?? sources.first.map { [$0.id] } ?? []
-        }
-        if let selectedID, !enabledIDs.contains(selectedID) {
-            enabledIDs.insert(selectedID, at: 0)
-        }
-        if selectedID == nil {
-            selectedID = enabledIDs.first
-        }
+        syncEnabledAndSelected()
         persistEnabled()
+    }
+
+    /// One-time upgrade: the old model kept the list alphabetical
+    /// and tried the selected source first, then the rest in
+    /// enable order. Rewrite the stored order once so the new
+    /// list-order priority reproduces exactly that playback order.
+    private func migratePriorityOrderIfNeeded(storedEnabled: [String]) {
+        guard !UserDefaults.standard.bool(forKey: Self.priorityMigrationKey) else { return }
+        UserDefaults.standard.set(true, forKey: Self.priorityMigrationKey)
+        let legacySelected = UserDefaults.standard.string(forKey: Self.selectedKey)
+        var priorityIDs: [String] = []
+        if let legacySelected, storedEnabled.contains(legacySelected) {
+            priorityIDs.append(legacySelected)
+        }
+        priorityIDs.append(contentsOf: storedEnabled.filter { $0 != legacySelected })
+        let byID = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var reordered = priorityIDs.compactMap { byID[$0] }
+        let listed = Set(priorityIDs)
+        reordered.append(contentsOf: sources.filter { !listed.contains($0.id) })
+        if reordered.map(\.id) != sources.map(\.id) {
+            sources = reordered
+            persist()
+        }
     }
 
     func importScript(_ data: Data, suggestedName: String, sourceURL: String? = nil) throws {
@@ -117,35 +149,62 @@ final class LXSourceStore: ObservableObject {
 
     /// Adds imported sources in a single transaction so a multi-source file
     /// cannot leave the store half-updated when two entries share a name.
+    /// A re-imported source keeps its position in the priority list;
+    /// new sources join at the end, enabled.
     private func commitImportedSources(_ imported: [Source]) {
-        var lastImportedID: String?
         for source in imported {
-            let replacedIDs = Set(sources.filter {
+            if let index = sources.firstIndex(where: {
                 $0.id == source.id || $0.name.caseInsensitiveCompare(source.name) == .orderedSame
-            }.map(\.id))
-            sources.removeAll { replacedIDs.contains($0.id) }
-            enabledIDs.removeAll { replacedIDs.contains($0) }
-            sources.append(source)
+            }) {
+                sources[index] = source
+            } else {
+                sources.append(source)
+            }
             if !enabledIDs.contains(source.id) {
                 enabledIDs.append(source.id)
             }
-            lastImportedID = source.id
-        }
-        sources.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        if let lastImportedID {
-            // Keep the last source as the immediately testable source while
-            // retaining the rest as enabled fallbacks.
-            selectedID = lastImportedID
-            UserDefaults.standard.set(lastImportedID, forKey: Self.selectedKey)
         }
         lastImportCount = imported.count
+        syncEnabledAndSelected()
         persist()
         LXUserAPIService.shared.loadSelectedSource()
     }
 
+    /// Inserts or replaces one source without persisting, honouring
+    /// the requested enabled state. Used by clipboard imports, where
+    /// a source exported as disabled must stay disabled.
+    @discardableResult
+    private func upsertImported(
+        script: String,
+        suggestedName: String,
+        sourceURL: String?,
+        enabled: Bool
+    ) -> Bool {
+        guard isLXScript(script) else { return false }
+        let source = decodeExport(script, suggestedName: suggestedName, sourceURL: sourceURL)
+            ?? sourceFromHeader(script, suggestedName: suggestedName, sourceURL: sourceURL)
+        guard isLXScript(source.script) else { return false }
+        if let index = sources.firstIndex(where: {
+            $0.id == source.id || $0.name.caseInsensitiveCompare(source.name) == .orderedSame
+        }) {
+            sources[index] = source
+        } else {
+            sources.append(source)
+        }
+        if enabled {
+            if !enabledIDs.contains(source.id) { enabledIDs.append(source.id) }
+        } else {
+            enabledIDs.removeAll { $0 == source.id }
+        }
+        return true
+    }
+
     /// Downloads and imports an LX User API script. The script remains local
     /// after import; the URL is metadata only and is never fetched at playback
-    /// time. This mirrors LX Mobile's explicit online-import flow.
+    /// time. GitHub links (including proxy-wrapped ones) go through
+    /// GitHubFetchService's channel chain; the stored URL is the
+    /// canonical form so re-downloads and subscription matching work
+    /// regardless of which proxy the user pasted.
     func importOnlineScript(_ rawURL: String) async throws {
         guard let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = url.scheme?.lowercased(),
@@ -154,24 +213,240 @@ final class LXSourceStore: ObservableObject {
             throw ImportError.invalidURL
         }
 
-        var request = URLRequest(url: url)
-        request.setValue("EchoMusic LX source importer", forHTTPHeaderField: "User-Agent")
-        request.setValue("text/plain, application/json, application/javascript, */*", forHTTPHeaderField: "Accept")
-        request.timeoutInterval = 30
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw ImportError.downloadFailed
+        let data: Data
+        do {
+            data = try await GitHubFetchService.fetch(url: url)
+        } catch {
+            throw ImportError.fetchFailed(error.localizedDescription)
         }
         guard data.count <= 16_000_000 else { throw ImportError.tooLarge }
 
-        let suggestedName = url.deletingPathExtension().lastPathComponent.isEmpty
-            ? (url.host ?? "LX 音源")
-            : url.deletingPathExtension().lastPathComponent
-        try importScript(data, suggestedName: suggestedName, sourceURL: url.absoluteString)
+        let canonical = GitHubFetchService.canonicalize(url)
+        let suggestedName = canonical.deletingPathExtension().lastPathComponent.isEmpty
+            ? (canonical.host ?? "LX 音源")
+            : canonical.deletingPathExtension().lastPathComponent
+        try importScript(data, suggestedName: suggestedName, sourceURL: canonical.absoluteString)
     }
 
+    /// Re-downloads a source from its stored URL and updates it in
+    /// place, keeping its position and enabled state.
+    func redownload(_ source: Source) async throws {
+        guard let rawURL = source.sourceURL,
+              let url = URL(string: rawURL) else {
+            throw ImportError.invalidURL
+        }
+        let data: Data
+        do {
+            data = try await GitHubFetchService.fetch(url: url)
+        } catch {
+            throw ImportError.fetchFailed(error.localizedDescription)
+        }
+        guard data.count <= 16_000_000 else { throw ImportError.tooLarge }
+        guard let script = decodeText(data),
+              !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ImportError.invalidEncoding
+        }
+        try updateScript(id: source.id, script: script,
+                         sourceURL: GitHubFetchService.canonicalize(url).absoluteString)
+    }
+
+    /// Replaces a source's script in place: same id, same position
+    /// in the priority list, same enabled state. Header metadata
+    /// (name/version/author) refreshes from the new script.
+    func updateScript(id: String, script: String, sourceURL: String?) throws {
+        guard let index = sources.firstIndex(where: { $0.id == id }) else {
+            throw ImportError.invalidScript
+        }
+        guard isLXScript(script) else { throw ImportError.invalidScript }
+        let old = sources[index]
+        let parsed = sourceFromHeader(script, suggestedName: old.name,
+                                      sourceURL: sourceURL ?? old.sourceURL)
+        sources[index] = Source(
+            id: old.id,
+            name: parsed.name.isEmpty ? old.name : parsed.name,
+            description: parsed.description.isEmpty ? old.description : parsed.description,
+            version: parsed.version.isEmpty ? old.version : parsed.version,
+            author: parsed.author.isEmpty ? old.author : parsed.author,
+            homepage: parsed.homepage.isEmpty ? old.homepage : parsed.homepage,
+            script: script,
+            sourceURL: sourceURL ?? old.sourceURL
+        )
+        persist()
+        LXUserAPIService.shared.loadSelectedSource()
+    }
+
+    // MARK: - Ordering
+
+    func move(fromOffsets offsets: IndexSet, toOffset destination: Int) {
+        sources.move(fromOffsets: offsets, toOffset: destination)
+        syncEnabledAndSelected()
+        persist()
+        LXUserAPIService.shared.loadSelectedSource()
+    }
+
+    func moveSource(id: String, by offset: Int) {
+        guard let index = sources.firstIndex(where: { $0.id == id }) else { return }
+        let target = index + offset
+        guard sources.indices.contains(target) else { return }
+        move(fromOffsets: [index], toOffset: target > index ? target + 1 : target)
+    }
+
+    /// Reorders the whole list to the given id order (smart sort).
+    /// Ids not listed keep their relative order at the end.
+    func reorder(ids: [String]) {
+        let byID = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var reordered = ids.compactMap { byID[$0] }
+        let listed = Set(ids)
+        reordered.append(contentsOf: sources.filter { !listed.contains($0.id) })
+        sources = reordered
+        syncEnabledAndSelected()
+        persist()
+        LXUserAPIService.shared.loadSelectedSource()
+    }
+
+    // MARK: - Clipboard export / import
+
+    private struct ClipboardExport: Codable {
+        struct Item: Codable {
+            let name: String?
+            let script: String
+            let sourceURL: String?
+            let isEnabled: Bool
+        }
+        var format = "cyanic.lx-sources"
+        var version = 1
+        let sources: [Item]
+    }
+
+    /// Every source in priority order, with script, origin URL and
+    /// enabled state, as JSON for the clipboard.
+    func exportData() throws -> String {
+        let export = ClipboardExport(sources: sources.map {
+            .init(name: $0.name, script: $0.script, sourceURL: $0.sourceURL,
+                  isEnabled: enabledIDs.contains($0.id))
+        })
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(export), as: UTF8.self)
+    }
+
+    /// Imports a clipboard export, a single script/export, or
+    /// download links (one per line). Returns how many sources
+    /// were added or replaced.
+    func importData(_ text: String) async throws -> Int {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw ImportError.invalidEncoding }
+        if let data = trimmed.data(using: .utf8),
+           let export = try? JSONDecoder().decode(ClipboardExport.self, from: data),
+           ["cyanic.lx-sources", "coda.custom-sources"].contains(export.format) {
+            var count = 0
+            for item in export.sources {
+                if upsertImported(script: item.script, suggestedName: item.name ?? "剪贴板音源",
+                                  sourceURL: item.sourceURL, enabled: item.isEnabled) {
+                    count += 1
+                }
+            }
+            guard count > 0 else { throw ImportError.invalidScript }
+            lastImportCount = count
+            syncEnabledAndSelected()
+            persist()
+            LXUserAPIService.shared.loadSelectedSource()
+            return count
+        }
+        let lines = trimmed.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        if !lines.isEmpty, lines.allSatisfy({
+            $0.lowercased().hasPrefix("http://") || $0.lowercased().hasPrefix("https://")
+        }) {
+            var count = 0
+            var lastError: Error?
+            for line in lines {
+                do {
+                    try await importOnlineScript(line)
+                    count += 1
+                } catch {
+                    lastError = error
+                }
+            }
+            if count == 0, let lastError { throw lastError }
+            return count
+        }
+        guard let data = trimmed.data(using: .utf8) else { throw ImportError.invalidEncoding }
+        try await importSourceData(data, suggestedName: "剪贴板音源")
+        return lastImportCount
+    }
+
+    // MARK: - GitHub subscription support
+
+    enum SubscriptionApplyResult {
+        case added
+        case updated
+        case unchanged
+    }
+
+    /// Header fields of a script, for subscription matching and
+    /// update prompts. Empty strings when the header omits them.
+    func parsedHeader(of script: String) -> (name: String, version: String, author: String) {
+        let parsed = sourceFromHeader(script, suggestedName: "", sourceURL: nil)
+        return (parsed.name, parsed.version, parsed.author)
+    }
+
+    func isRecognizedLXScript(_ script: String) -> Bool {
+        isLXScript(script)
+    }
+
+    func source(matchingCanonicalURL canonical: String, name: String) -> Source? {
+        sources.first { source in
+            if let existing = source.sourceURL,
+               GitHubFetchService.canonicalURLString(existing) == canonical {
+                return true
+            }
+            return !name.isEmpty
+                && source.name.caseInsensitiveCompare(name) == .orderedSame
+        }
+    }
+
+    /// Applies one script from a subscribed repository: an existing
+    /// source (matched by canonical URL, then by name) is updated
+    /// in place when its script differs; a new script is appended
+    /// enabled at the end of the priority list.
+    func applySubscriptionScript(script: String, sourceURL: String) throws -> SubscriptionApplyResult {
+        guard isLXScript(script) else { throw ImportError.invalidScript }
+        let parsed = sourceFromHeader(script, suggestedName: "GitHub 音源", sourceURL: sourceURL)
+        let canonical = GitHubFetchService.canonicalURLString(sourceURL)
+        if let match = source(matchingCanonicalURL: canonical, name: parsed.name) {
+            if match.script == script {
+                if match.sourceURL == nil {
+                    try updateScript(id: match.id, script: script, sourceURL: sourceURL)
+                }
+                return .unchanged
+            }
+            try updateScript(id: match.id, script: script, sourceURL: sourceURL)
+            return .updated
+        }
+        let source = Source(
+            id: UUID().uuidString,
+            name: parsed.name,
+            description: parsed.description,
+            version: parsed.version,
+            author: parsed.author,
+            homepage: parsed.homepage,
+            script: script,
+            sourceURL: sourceURL
+        )
+        sources.append(source)
+        enabledIDs.append(source.id)
+        syncEnabledAndSelected()
+        persist()
+        LXUserAPIService.shared.loadSelectedSource()
+        return .added
+    }
+
+    /// Makes a source the preferred one: it moves to the top of
+    /// the priority list and is enabled. Passing nil disables
+    /// every source, so playback falls back to official sources.
     func select(_ id: String?) {
-        guard id == nil || sources.contains(where: { $0.id == id }) else { return }
         // The iOS 26 search tab owns a native search field. Resigning it here
         // prevents a source tap in Settings from moving focus back to Search.
         UIApplication.shared.sendAction(
@@ -180,16 +455,23 @@ final class LXSourceStore: ObservableObject {
             from: nil,
             for: nil
         )
-        if let id, !enabledIDs.contains(id) {
-            enabledIDs.insert(id, at: 0)
+        guard let id else {
+            enabledIDs = []
+            syncEnabledAndSelected()
+            persistEnabled()
+            LXUserAPIService.shared.loadSelectedSource()
+            return
         }
-        selectedID = id
-        if let id {
-            UserDefaults.standard.set(id, forKey: Self.selectedKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: Self.selectedKey)
+        guard let index = sources.firstIndex(where: { $0.id == id }) else { return }
+        if index > 0 {
+            let source = sources.remove(at: index)
+            sources.insert(source, at: 0)
         }
-        persistEnabled()
+        if !enabledIDs.contains(id) {
+            enabledIDs.append(id)
+        }
+        syncEnabledAndSelected()
+        persist()
         LXUserAPIService.shared.loadSelectedSource()
     }
 
@@ -197,49 +479,25 @@ final class LXSourceStore: ObservableObject {
         enabledIDs.contains(id)
     }
 
-    /// Enables or disables a source without changing the preferred source.
-    /// Keep at least one source enabled so playback cannot silently fall back
-    /// to a source the user turned off.
+    /// Enables or disables a source. Disabling every source is
+    /// allowed: playback then uses official sources only.
     func setEnabled(_ id: String, enabled: Bool) {
         guard sources.contains(where: { $0.id == id }) else { return }
         if enabled {
-            guard !enabledIDs.contains(id) else { return }
-            enabledIDs.append(id)
+            if !enabledIDs.contains(id) { enabledIDs.append(id) }
         } else {
-            guard enabledIDs.count > 1 else { return }
             enabledIDs.removeAll { $0 == id }
-            if selectedID == id {
-                selectedID = enabledIDs.first
-                if let selectedID {
-                    UserDefaults.standard.set(selectedID, forKey: Self.selectedKey)
-                }
-            }
         }
+        syncEnabledAndSelected()
         persistEnabled()
-        if selectedID == id || !enabled {
-            LXUserAPIService.shared.loadSelectedSource()
-        }
+        LXUserAPIService.shared.loadSelectedSource()
     }
 
     func remove(_ source: Source) {
         sources.removeAll { $0.id == source.id }
         enabledIDs.removeAll { $0 == source.id }
-        if selectedID == source.id {
-            selectedID = enabledIDs.first ?? sources.first?.id
-        }
-        if let selectedID, !enabledIDs.contains(selectedID) {
-            enabledIDs.insert(selectedID, at: 0)
-        }
-        if enabledIDs.isEmpty, let selectedID {
-            enabledIDs = [selectedID]
-        }
+        syncEnabledAndSelected()
         persist()
-        if let selectedID {
-            UserDefaults.standard.set(selectedID, forKey: Self.selectedKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: Self.selectedKey)
-        }
-        persistEnabled()
         LXUserAPIService.shared.loadSelectedSource()
     }
 
@@ -249,6 +507,7 @@ final class LXSourceStore: ObservableObject {
         case invalidScript
         case invalidURL
         case downloadFailed
+        case fetchFailed(String)
         case tooLarge
 
         var errorDescription: String? {
@@ -258,6 +517,7 @@ final class LXSourceStore: ObservableObject {
             case .invalidScript: return "这不是可识别的 LX User API 音源"
             case .invalidURL: return "请输入有效的 HTTP 或 HTTPS 音源链接"
             case .downloadFailed: return "音源下载失败，请检查链接和网络"
+            case .fetchFailed(let detail): return detail
             case .tooLarge: return "音源文件超过 16 MB，已拒绝导入"
             }
         }

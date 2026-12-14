@@ -601,9 +601,19 @@ public struct IOSMainWindow: View {
                 // iPad 分栏没有底部 dock，侧栏这条迷你播放器就是
                 // 迷你条本体：歌单详情链/设置隐藏期间同样收起。
                 if player.hasCurrentTrack && !dockVisibility.dockHidden(for: selectedTab) {
-                    IOSMiniPlayerBar(presentation: .collapsed)
-                        .padding(.horizontal, 8)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    // 侧栏宽 232，放不下 MeloX Tablet 版的固定
+                    // 控件总宽（运输键+歌词/队列键约 360pt，
+                    // 那是为 iPad 全宽底栏 accessory 设计的），
+                    // 故侧栏用同为 MeloX 代码的手机版
+                    // MiniPlayerView（封面+歌名歌手+播放/下一
+                    // 首），数值不改。双栏下播放页常驻右栏，
+                    // 点按即回到唱片架。
+                    MiniPlayerView(
+                        artworkTransitionID: NowPlayingTransitionID.surface,
+                        artworkTransitionNamespace: nowPlayingTransition,
+                        onExpand: { padShelfActive = true }
+                    )
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
             .padding(.bottom, 12)
@@ -838,19 +848,17 @@ public struct IOSMainWindow: View {
     @available(iOS 18.0, *)
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        // 展开/收回机制：fullScreenCover +
-        // navigationTransition(.zoom) 以整条迷你栏为源
-        // （matchedTransitionSource 挂在栏容器上，Apple
-        // Music 同款），点按/上滑展开时整条栏形变扩张为
-        // 全屏播放页、栏内小封面随页连续放大；收回走系
-        // 统交互式 zoom 收回（下滑拖拽跟手驱动同一转场
-        // 进度、播放页收缩回栏的位置、松手按速度/位置完
-        // 成或回弹），顶部拖动条点按与左边缘侧滑经同一
-        // dismiss() 走 zoom 反向收回。presentationContent-
-        // Interaction(.resizes)：拖拽优先收回呈现，歌词
-        // 滚动的边缘协调由系统 zoom 收回仲裁（滚到顶继
-        // 续下拉才收回），歌词区只滚歌词。iPad 双栏嵌入
-        // 形态不经此呈现。
+        // 展开/收回机制按 MeloX：fullScreenCover +
+        // navigationTransition(.zoom)，matchedTransition-
+        // Source 登记在迷你栏封面上（MiniPlayerView），
+        // 点封面+文字展开时小封面连续放大为大封面、播
+        // 放页随之展开；下滑收回走系统交互式 zoom（跟
+        // 手拖拽驱动同一转场进度、播放页收缩回封面位
+        // 置），顶部拖动条点按经 dismiss() 走 zoom 反向
+        // 收回。presentationContentInteraction(.resizes)：
+        // 拖拽优先收回呈现，歌词滚动的边缘协调由系统
+        // zoom 收回仲裁（滚到顶继续下拉才收回），歌词
+        // 区只滚歌词。iPad 双栏嵌入形态不经此呈现。
         appContent
             .fullScreenCover(isPresented: $player.showNowPlaying) {
                 systemNowPlayingPresentation
@@ -1403,7 +1411,7 @@ private struct SoftScrollEdgeModifier: ViewModifier {
     }
 }
 
-// MARK: - Mini player bar for iOS
+// MARK: - Mini player accessory gate (bar body: Features/Player/MiniPlayer)
 
 /// 把迷你播放器挂到 TabView 的 bottom accessory 上。显隐分
 /// 两路：iOS 26.1+ 用 isEnabled 变体（系统负责出现/消失的
@@ -1413,6 +1421,7 @@ private struct SoftScrollEdgeModifier: ViewModifier {
 /// isEnabled。
 @available(iOS 26.0, *)
 private struct MiniPlayerAccessoryGate: ViewModifier {
+    @EnvironmentObject private var player: PlayerService
     let isActive: Bool
     let transitionNamespace: Namespace.ID
     let colorScheme: ColorScheme
@@ -1428,623 +1437,26 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
     }
 
     private var bar: some View {
-        // zoom 源按 MeloX 处理登记在迷你栏封面上（见
-        // IOSMiniPlayerBar.summaryButton，源自 MeloX
-        // MiniPlayerView 的 matchedTransitionSource 封面
-        // 登记，GPL-3.0）：点按展开时小封面连续放大为
-        // 大封面、播放页随之展开；下滑收回时播放页跟手
-        // 收缩回封面位置。命名空间经参数传入栏内。
-        IOSMiniPlayerBar(
-            presentation: .bottomAccessory,
-            transitionNamespace: transitionNamespace
+        // 栏体整体用 MeloX MiniPlayerView 移植版（GPL-3.0，
+        // 见 Features/Player/MiniPlayer/MiniPlayerView.swift）：
+        // zoom 源登记在其封面上，点按展开时小封面连续放
+        // 大为大封面；placement 直接读系统
+        // tabViewBottomAccessoryPlacement。挂载层仍走本
+        // Gate 的 isEnabled 分流与 miniPlayerAccessoryActive
+        // 门控。宽度对齐：栏体根视图 frame(maxWidth:
+        // .infinity) 填满系统给 accessory 的提议宽度，
+        // expanded 态下系统提议宽度即下方底栏胶囊宽度，
+        // 故迷你栏左右端与底栏左右端对齐（与旧栏同一
+        // 机制）；inline 态宽度由系统按内容定，不在此列。
+        MiniPlayerView(
+            artworkTransitionID: NowPlayingTransitionID.surface,
+            artworkTransitionNamespace: transitionNamespace,
+            onExpand: { player.showNowPlaying = true }
         )
         .environment(\.colorScheme, colorScheme)
         // accessory 在 TabView 子树内，会吃到 TabView 的
         // 底栏蓝 tint；迷你播放器恢复品牌强调色保持原样。
         .tint(Theme.accent)
-    }
-}
-
-/// MeloX 处理（GPL-3.0）：迷你栏封面作 zoom 转场源。
-/// 命名空间为 nil（非 accessory 呈现）时不登记。
-private struct MiniCoverTransitionSource: ViewModifier {
-    let namespace: Namespace.ID?
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if let namespace {
-            content.nowPlayingTransitionSource(in: namespace)
-        } else {
-            content
-        }
-    }
-}
-
-extension View {
-    @ViewBuilder
-    func nowPlayingTransitionSource(in namespace: Namespace.ID) -> some View {
-        if #available(iOS 18.0, *) {
-            matchedTransitionSource(
-                id: NowPlayingTransitionID.surface,
-                in: namespace
-            )
-        } else {
-            // Pre-18 presents full-screen with a slide transition (see
-            // legacyPresentationRoot); no matched-geometry pairing needed.
-            self
-        }
-    }
-}
-
-/// Renders the complete draggable mini-player capsule, including its glass surface.
-struct IOSMiniPlayerBar: View {
-    enum Presentation {
-        case bottomAccessory
-        case inlineAccessory
-        case legacyOverlay
-        case collapsed
-        var isInline: Bool { self == .inlineAccessory }
-        /// 折叠态：最精简的迷你播放器（封面 + 歌名 + 播放/暂停）
-        var isCompact: Bool { self == .collapsed }
-        var drawsBackground: Bool { self == .legacyOverlay || self == .collapsed }
-        /// 一条写死的高度，保证底栏换形态时这一行的总高不变。
-        var fixedHeight: CGFloat? {
-            switch self {
-            case .legacyOverlay: return 52
-            case .collapsed: return 44
-            case .bottomAccessory, .inlineAccessory: return nil
-            }
-        }
-    }
-
-    @EnvironmentObject private var player: PlayerService
-    /// 系统 accessory 当前形态：底栏展开时 accessory 在底栏
-    /// 上方（expanded），底栏收缩时收进行内（inline）。只在
-    /// accessory 呈现下有意义，其余呈现读到的是默认值。
-    @Environment(\.tabViewBottomAccessoryPlacement) private var accessoryPlacement
-    @AppStorage("moumusic.miniPlayerSwipeTracks") private var swipeTracksEnabled = true
-    let presentation: Presentation
-    /// zoom 转场命名空间（MeloX 处理：源登记在栏内封面
-    /// 上）。非 accessory 呈现（折叠态等）为 nil、不登记。
-    var transitionNamespace: Namespace.ID? = nil
-
-    /// accessory 态的显式高度：内容是 GeometryReader，没有
-    /// 固有高度，accessory 容器按内容理想尺寸定高时会塌陷
-    /// 或跳变，所以这里钉死——展开态 52、行内态 44。高度
-    /// 跟稳定 placement 走（见 stableInlinePlacement），不
-    /// 跟瞬时值，避免收起落位时高度先塌后涨。
-    private var accessoryHeight: CGFloat {
-        stableInlinePlacement ? 44 : 52
-    }
-
-    /// 系统当前报告的 placement 是否行内（瞬时值，只作稳
-    /// 定态的输入，不直接驱动布局）。
-    private var placementInlineNow: Bool {
-        accessoryPlacement == .inline
-    }
-
-    /// 稳定 placement：播放页呈现与收起落位期间冻结。收起
-    /// 时 accessory 在展开/行内容器间重挂载，系统瞬时报
-    /// 行内态——若直接驱动布局，下一首会被门控移除、封面
-    /// 与字号切行内指标，落位后 placement 恢复才补显，胶
-    /// 囊出现「只有封面歌名、控件与第二行迟到」的中间态
-    /// （2026-12-14 真机视频）。呈现期间底栏不可滚动、
-    /// placement 本就不会真变，冻结到落位后 0.8s 再同步
-    /// 瞬时值，胶囊从落位第一帧起就是完整形态；zoom 源
-    /// 快照与落位后的真实栏布局一致，不再补显跳变。
-    @State private var stableInlinePlacement = false
-    @State private var placementFrozen = false
-
-    /// 行内窄形态（accessory 收进底栏行）：收起下一首、控件
-    /// 取窄宽，与旧 inlineAccessory 呈现同一套压缩规则。
-    /// 封面/字号/间距等指标一律由它驱动：accessory 行内态
-    /// presentation 是 .bottomAccessory，只看 presentation
-    /// 会漏掉行内压缩（#55 真机反馈：44 高胶囊里仍用展开
-    /// 态指标，挤且不居中）。accessory 呈现读稳定态，瞬时
-    /// placement 翻转不进布局。
-    private var isInlinePlacement: Bool {
-        presentation.isInline || stableInlinePlacement
-    }
-
-    /// 是否 accessory 呈现（高度由 accessoryHeight 钉死）：
-    /// 只有这条路径改垂直居中与内边距，collapsed/
-    /// legacyOverlay 保持原布局不动。
-    private var isAccessoryPresentation: Bool {
-        presentation == .bottomAccessory || presentation == .inlineAccessory
-    }
-
-    /// 摘要区与播放控件的高度：accessory 呈现下与胶囊同高
-    /// （44/52），内容在胶囊里垂直居中；其余呈现保持 44。
-    private var summaryHeight: CGFloat {
-        isAccessoryPresentation ? accessoryHeight : 44
-    }
-
-    /// 内容内边距：accessory 呈现下垂直 padding 为 0（高度
-    /// 已由 frame 钉死，再留 padding 会让固定高按钮溢出
-    /// 错位）；水平方向展开态 leading 12、行内态 leading
-    /// 10（窄胶囊里不贴边），trailing 均为 6。其余呈现
-    /// 保持原 lerp 数值（morph 恒 0，即 12/6/4）。
-    private var contentLeadingPadding: CGFloat {
-        if isAccessoryPresentation { return isInlinePlacement ? 10 : 12 }
-        return lerp(12, 9)
-    }
-
-    private var contentTrailingPadding: CGFloat {
-        if isAccessoryPresentation { return 6 }
-        return lerp(6, 3)
-    }
-
-    private var contentVerticalPadding: CGFloat {
-        isAccessoryPresentation ? 0 : 4
-    }
-    /// 旧自定义 dock 的下沉形变进度已随系统底栏迁移移除；
-    /// morph 恒为 0（浮动态布局），lerp 退化为取浮动态数值，
-    /// accessory 收成行内窄形态时靠宽度门控收起下一首。
-    private var morph: CGFloat { 0 }
-
-    private func lerp(_ from: CGFloat, _ to: CGFloat) -> CGFloat {
-        from + (to - from) * morph
-    }
-    /// 整胶囊拖移切歌的跟手位移：玻璃胶囊（玻璃 + 封面 +
-    /// 文字 + 控件）作为一个整体左右移动，松手过阈值整颗滑出
-    /// 再装着新歌从另一侧滑入；不够阈值弹簧滑回原位。
-    @State private var capsuleOffset: CGFloat = 0
-    /// 切歌滑出/滑入进行中：期间忽略新拖动与控件点按，避免
-    /// 排位错乱。
-    @State private var isCommittingDrag = false
-    /// 胶囊实测宽度（内容区 + 水平内边距），切歌阈值与滑出
-    /// 距离按它算；浮动态整宽与下沉态窄胶囊各按自身宽度走。
-    @State private var capsuleWidth: CGFloat = 0
-    /// 切歌序列代次：视图消失或新一轮切歌时递增，迟到的
-    /// 异步回调凭它失效，不会把已复位的状态再改乱。
-    @State private var commitGeneration = 0
-    private enum DragAxis { case horizontal, vertical }
-    @State private var dragAxis: DragAxis?
-    /// 本次拖动中途被外部切歌（自动下一首）打断：余下手势
-    /// 不再驱动胶囊，等松手统一复位。
-    @State private var ignoreCurrentDrag = false
-    @GestureState private var isDragging = false
-
-    var body: some View {
-        playerBarSurface
-            // 整颗胶囊跟手移动：offset 作用在玻璃表面整体上，
-            // 封面、文字、控件随胶囊一起走，不是胶囊内内容移动。
-            .offset(x: capsuleOffset)
-            .contentShape(Rectangle())
-            // A recognized drag cancels the summary/control buttons' taps.
-            .highPriorityGesture(expandGesture)
-            .onChange(of: isDragging) { active in
-                if !active {
-                    dragAxis = nil
-                    ignoreCurrentDrag = false
-                    if !isCommittingDrag {
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
-                            capsuleOffset = 0
-                        }
-                    }
-                }
-            }
-            // 自动切歌/外部切歌：不做滑出滑入，胶囊直接换内容、
-            // 排位复位；自己提交的切歌由滑出/滑入序列接管。
-            .onChange(of: player.currentTrack?.playbackKey) { _ in
-                guard !isCommittingDrag else { return }
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    capsuleOffset = 0
-                }
-                if isDragging {
-                    ignoreCurrentDrag = true
-                }
-            }
-            .onDisappear {
-                commitGeneration += 1
-                isCommittingDrag = false
-                dragAxis = nil
-                ignoreCurrentDrag = false
-                capsuleOffset = 0
-            }
-            // 稳定 placement 同步：出现时先对齐瞬时值；未冻
-            // 结时跟随系统 placement（滚动收起底栏的真变化）；
-            // 播放页一呈现就冻结，收起落位 0.8s 后解冻并同
-            // 步，期间重挂载的瞬时行内报告不进布局。
-            .onAppear {
-                stableInlinePlacement = placementInlineNow
-            }
-            .onChange(of: placementInlineNow) { _, inline in
-                if !placementFrozen {
-                    stableInlinePlacement = inline
-                }
-            }
-            .task(id: player.showNowPlaying) {
-                if player.showNowPlaying {
-                    placementFrozen = true
-                } else if placementFrozen {
-                    try? await Task.sleep(for: .milliseconds(800))
-                    guard !Task.isCancelled else { return }
-                    placementFrozen = false
-                    stableInlinePlacement = placementInlineNow
-                }
-            }
-    }
-
-    @ViewBuilder
-    private var playerBarSurface: some View {
-        if presentation.drawsBackground {
-            content
-                .frame(height: presentation.fixedHeight)
-                .liquidGlass(in: Capsule())
-                // iOS 26 原生玻璃自带边缘高光，不叠自绘描边；
-                // 旧系统材质留一圈细边分清边界。
-                .overlay {
-                    if #unavailable(iOS 26.0) {
-                        Capsule()
-                            .strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
-                    }
-                }
-                .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
-        } else {
-            content
-                .frame(height: accessoryHeight)
-        }
-    }
-
-    /// 是否有上一首可切：顺序播放认队列前一条，列表循环时
-    /// 首条绕回末条；随机播放的上一首走播放历史、无法预判，
-    /// 直接交给 previous() 决定（滑出后以实际切到的歌为准）。
-    private var canGoPrevious: Bool {
-        if player.shuffleEnabled { return true }
-        let queue = player.activeQueue
-        guard !queue.isEmpty else { return false }
-        let index = player.currentIndex
-        if queue.indices.contains(index - 1) { return true }
-        return player.repeatMode == .all && index == 0 && queue.count > 1
-    }
-
-    /// 是否有下一首可切：随机播放认待播队列（next() 的实际
-    /// 去向），顺序播放认队列下一条，列表循环时末条绕回首条。
-    private var canGoNext: Bool {
-        if player.shuffleEnabled { return !player.upcomingTracks.isEmpty }
-        let queue = player.activeQueue
-        guard !queue.isEmpty else { return false }
-        let index = player.currentIndex
-        if queue.indices.contains(index + 1) { return true }
-        return player.repeatMode == .all && index == queue.count - 1 && queue.count > 1
-    }
-
-    /// 横滑拖移切歌开关：「横滑切歌」设置开且非 FM 模式。
-    private var swipeDragEnabled: Bool {
-        swipeTracksEnabled && !player.isFMMode
-    }
-
-    /// 原始拖动位移换算成胶囊实际位移：有邻条的方向 1:1
-    /// 跟手，没有邻条的方向橡皮筋阻尼（只跟手一部分、越拖
-    /// 越沉），松手滑回、不切歌。阻尼在写入时就套上，松手
-    /// 弹簧回位从实际位置连续滑回，不跳变。
-    private func dampedCapsuleOffset(for translation: CGFloat) -> CGFloat {
-        if translation > 0, !canGoPrevious { return rubberBanded(translation) }
-        if translation < 0, !canGoNext { return -rubberBanded(-translation) }
-        return translation
-    }
-
-    private func rubberBanded(_ distance: CGFloat) -> CGFloat {
-        let limit: CGFloat = 100
-        let scaled = distance * 0.35
-        return limit * scaled / (limit + scaled)
-    }
-
-    /// 胶囊水平内边距合计：实测宽度加上它才是整颗胶囊的宽。
-    /// 与 content 实际用的 padding 同源，行内/展开切换时
-    /// capsuleWidth 测量保持准确。
-    private var horizontalPadding: CGFloat {
-        contentLeadingPadding + contentTrailingPadding
-    }
-
-    private var content: some View {
-        GeometryReader { geo in
-            HStack(spacing: 0) {
-                summaryButton
-
-                Color.clear.frame(width: 2, height: 1)
-
-                Button(action: player.togglePlayPause) {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 15, weight: .bold))
-                        // 下沉时图标等比缩到约 13.5pt；用 transform
-                        // 而不是逐帧改字号，避免形变期重排。
-                        .scaleEffect(lerp(1, 0.9))
-                        .foregroundStyle(.primary)
-                        .frame(width: controlWidth, height: summaryHeight)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.pressable)
-                .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
-
-                // 下一首只认稳定 placement 与紧凑呈现：不再用
-                // 瞬时测量宽度门控——收起重挂载时容器宽度瞬
-                // 时偏窄，宽度门控会让下一首在落位后才补显。
-                // 真窄形态就是行内 placement，已由稳定态覆盖。
-                if !isInlinePlacement && !presentation.isCompact {
-                    // 下一首不整颗消失：宽度随形变连续收窄到 0 并裁剪，
-                    // 容器变窄时它被挤出去，而不是中途淡出换布局。
-                    // 宽度里含原来它与暂停键之间的 2pt 间距。
-                    Button(action: player.next) {
-                        Image(systemName: "forward.fill")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 38, height: summaryHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.pressable)
-                    .accessibilityLabel("下一首")
-                    .accessibilityHidden(morph > 0.5)
-                    .frame(width: 40 * (1 - morph), height: summaryHeight, alignment: .trailing)
-                    .clipped()
-                    .opacity(1 - morph)
-                    .allowsHitTesting(morph < 0.5)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onAppear { capsuleWidth = geo.size.width + horizontalPadding }
-            .onChange(of: geo.size.width) { capsuleWidth = $0 + horizontalPadding }
-        }
-        .padding(.leading, contentLeadingPadding)
-        .padding(.trailing, contentTrailingPadding)
-        .padding(.vertical, contentVerticalPadding)
-        .frame(maxWidth: .infinity)
-        // 切歌滑出/滑入期间控件不响应点按，落定后恢复；
-        // 外层拖动手势不受影响（仍可识别但被提交状态挡住）。
-        .allowsHitTesting(!isCommittingDrag)
-    }
-
-    /// 胶囊左侧的歌曲摘要（封面 + 歌名/第二行，第二行实时
-    /// 显示当前歌词行、无歌词时回退歌手名），整块可点进
-    /// 播放页。整胶囊拖移时随胶囊一起移动，胶囊内不再
-    /// 分页预览邻条。
-    private var summaryButton: some View {
-        Button(action: showNowPlaying) {
-            // accessory 呈现下封面与文字块在胶囊里垂直居中
-            // （.center + 下方 VStack 的 .leading）；其余呈现
-            // 保持原顶对齐，视觉不变。
-            HStack(alignment: isAccessoryPresentation ? .center : .top,
-                   spacing: lerp(8, 6)) {
-                CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(128))
-                    .frame(width: artworkSize, height: artworkSize)
-                    .clipShape(coverShape)
-                    .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
-                    // MeloX 处理（GPL-3.0）：zoom 转场源登记
-                    // 在封面上，展开时小封面连续放大为大
-                    // 封面；点按目标为整块封面+文字的
-                    // Button（同 MeloX MiniPlayerView）。
-                    .modifier(MiniCoverTransitionSource(
-                        namespace: transitionNamespace
-                    ))
-
-                VStack(alignment: .leading, spacing: metadataSpacing) {
-                    MiniMarqueeLine(
-                        text: player.currentTrack?.name ?? "",
-                        font: titleFont,
-                        color: .primary,
-                        uiFont: titleUIFont
-                    )
-                    MiniMarqueeLine(
-                        text: miniPlayerSecondLine,
-                        font: artistFont,
-                        color: .secondary,
-                        uiFont: artistUIFont
-                    )
-                }
-                .frame(maxWidth: .infinity,
-                       alignment: isAccessoryPresentation ? .leading : .topLeading)
-            }
-            .contentShape(Rectangle())
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .buttonStyle(.plain)
-        .frame(maxWidth: .infinity)
-        .frame(height: summaryHeight)
-        .accessibilityLabel(nowPlayingAccessibilityLabel)
-        .accessibilityHint("打开正在播放")
-        .accessibilityAction(named: Text("上一首")) { slideToTrack(goNext: false) }
-        .accessibilityAction(named: Text("下一首")) { slideToTrack(goNext: true) }
-    }
-
-    private var controlWidth: CGFloat {
-        if presentation.isCompact { return 40 }
-        if isInlinePlacement { return 36 }
-        return lerp(38, 30)
-    }
-
-    /// 迷你播放器第二行：实时显示 MeloX 引擎的当前歌词行，无歌词或
-    /// 当前行为空时回退歌手名。currentLyricText 是 @Published，
-    /// 行推进时立即刷新。
-    private var miniPlayerSecondLine: String {
-        if let text = player.currentLyricText?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !text.isEmpty {
-            return text
-        }
-        return player.currentTrack?.artistNames ?? ""
-    }
-
-    /// Collapsed, inline and docked covers stay circular; the floating bar keeps the rounded square.
-    /// dock 形变时圆角随进度连续长大到正圆，不瞬间换形状。
-    private var coverShape: AnyShape {
-        return presentation.isCompact || isInlinePlacement
-            ? AnyShape(Circle())
-            : AnyShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
-    }
-
-    private var artworkSize: CGFloat {
-        if presentation.isCompact { return 26 }
-        if isInlinePlacement { return 28 }
-        return lerp(36, 30)
-    }
-
-    // 字号不随形变插值：逐帧改字号会让两行文字（含跑马灯测量）
-    // 每帧重排，是收缩动画卡顿的来源之一；下沉后胶囊高 52pt，
-    // 浮动态字号放得下，固定字号观感也更稳。
-    private var titleUIFont: UIFont {
-        .systemFont(ofSize: presentation.isCompact ? 12
-                    : (isInlinePlacement ? 12 : 13.5),
-                    weight: .semibold)
-    }
-
-    private var artistUIFont: UIFont {
-        .systemFont(ofSize: presentation.isCompact ? 9
-                    : (isInlinePlacement ? 9.5 : 10.5))
-    }
-
-    private var titleFont: Font {
-        Font(titleUIFont)
-    }
-
-    private var artistFont: Font {
-        Font(artistUIFont)
-    }
-
-    private var metadataSpacing: CGFloat {
-        if presentation.isCompact { return 12 }
-        if isInlinePlacement { return 2 }
-        return 3
-    }
-
-    private var nowPlayingAccessibilityLabel: String {
-        let title = player.currentTrack?.name ?? String(localized: "正在播放")
-        guard let artist = player.currentTrack?.artistNames, !artist.isEmpty else {
-            return title
-        }
-        return "\(title)，\(artist)"
-    }
-
-    private var expandGesture: some Gesture {
-        DragGesture(minimumDistance: 8)
-            .updating($isDragging) { _, active, _ in
-                active = true
-            }
-            .onChanged { value in
-                guard !ignoreCurrentDrag else { return }
-                let dx = value.translation.width
-                let dy = value.translation.height
-                // Lock intent once; a horizontal swipe must never become an
-                // upward expansion when the finger curves before release.
-                if dragAxis == nil {
-                    dragAxis = abs(dx) >= abs(dy) ? .horizontal : .vertical
-                }
-                guard dragAxis == .horizontal, swipeDragEnabled,
-                      !isCommittingDrag else { return }
-                capsuleOffset = dampedCapsuleOffset(for: dx)
-            }
-            .onEnded { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-                let axis = dragAxis ?? (abs(dx) >= abs(dy) ? .horizontal : .vertical)
-                defer { dragAxis = nil }
-                if ignoreCurrentDrag {
-                    ignoreCurrentDrag = false
-                    return
-                }
-                if axis == .horizontal {
-                    if swipeDragEnabled, !isCommittingDrag {
-                        commitCapsuleDrag(
-                            translation: dx,
-                            predicted: value.predictedEndTranslation.width
-                        )
-                    }
-                    return
-                }
-                if capsuleOffset != 0 {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
-                        capsuleOffset = 0
-                    }
-                }
-                // 下滑不再收起底栏：系统底栏的收缩由滚动驱动
-                // （tabBarMinimizeBehavior），下滑迷你播放器
-                // 无动作；上滑仍打开播放页。
-                guard NowPlayingPresentationMetrics.shouldExpandFromMiniPlayer(
-                    translation: dy,
-                    predictedTranslation: value.predictedEndTranslation.height
-                ) else { return }
-                showNowPlaying()
-            }
-    }
-
-    /// 整胶囊切歌判定：位移足够（胶囊宽的四分之一）或带
-    /// 速度（预测位移过半宽且同向）且该方向有邻条，才提交
-    /// 切歌；否则弹簧滑回原位。判定用原始位移，阻尼只影响
-    /// 跟手观感，不影响阈值。
-    private func commitCapsuleDrag(translation: CGFloat, predicted: CGFloat) {
-        let width = max(capsuleWidth, 1)
-        let direction = translation != 0 ? translation : predicted
-        let goNext = direction < 0
-        let hasNeighbor = goNext ? canGoNext : canGoPrevious
-        let passedDistance = abs(translation) >= max(width * 0.25, 48)
-        let passedFling = abs(predicted) >= max(width * 0.5, 140)
-            && (predicted < 0) == goNext
-
-        guard hasNeighbor, passedDistance || passedFling else {
-            springBackToRest()
-            return
-        }
-        slideToTrack(goNext: goNext)
-    }
-
-    private func springBackToRest() {
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
-            capsuleOffset = 0
-        }
-    }
-
-    /// 整颗胶囊滑出 -> 切歌 -> 新胶囊从另一侧滑入落定。
-    /// 滑出与滑入同方向（左滑切下一首：旧胶囊向左滑出、
-    /// 新胶囊从右侧向左滑入），衔接连续；换内容全程在
-    /// 屏外完成，落定瞬间不闪。
-    private func slideToTrack(goNext: Bool) {
-        let hasNeighbor = goNext ? canGoNext : canGoPrevious
-        guard swipeDragEnabled, !isCommittingDrag, hasNeighbor else { return }
-        isCommittingDrag = true
-        commitGeneration += 1
-        let generation = commitGeneration
-        Haptics.tap()
-
-        // 滑出距离：胶囊自身宽度再加一段行程，整颗离开
-        // dock 行（浮动态即滑出屏幕）；新胶囊从对侧同距离
-        // 滑入，浮动态整宽与下沉态窄胶囊各按自身宽度走。
-        let exitDistance = max(capsuleWidth, 1) + 88
-        let exitOffset = goNext ? -exitDistance : exitDistance
-        withAnimation(.easeIn(duration: 0.2)) {
-            capsuleOffset = exitOffset
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.21) {
-            guard generation == commitGeneration else { return }
-            if goNext {
-                player.next()
-            } else {
-                player.previous()
-            }
-            // 胶囊在屏外换内容并瞬移到对侧，再弹簧滑入落定。
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                capsuleOffset = -exitOffset
-            }
-            withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
-                capsuleOffset = 0
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
-                guard generation == commitGeneration else { return }
-                isCommittingDrag = false
-            }
-        }
-    }
-
-    private func showNowPlaying() {
-        if #available(iOS 18.0, *) {
-            player.showNowPlaying = true
-        } else {
-            withAnimation(NowPlayingPresentationMetrics.presentationAnimation) {
-                player.showNowPlaying = true
-            }
-        }
     }
 }
 
@@ -2078,66 +1490,5 @@ private struct PlaybackToastOverlay: View {
     }
 }
 
-
-private struct MiniMarqueeLine: View {
-    let text: String
-    let font: Font
-    let color: Color
-    let uiFont: UIFont
-    @EnvironmentObject private var player: PlayerService
-    @Environment(\.scenePhase) private var scenePhase
-
-    var body: some View {
-        GeometryReader { geo in
-            let width = geo.size.width
-            let needed = (text as NSString).size(withAttributes: [.font: uiFont]).width
-            if width <= 0 {
-                // 瞬时零宽（accessory 重挂载的首帧布局）：直
-                // 接渲染文字，不走零宽 frame + 裁剪，否则整
-                // 行在落位后才补显；宽度一到真实值即切回跑
-                // 马灯布局。
-                label
-                    .frame(height: geo.size.height, alignment: .leading)
-            } else {
-            ZStack(alignment: .leading) {
-                if needed > width + 2 {
-                    // 走系统原生帧率（nil = 每 vsync、ProMotion
-                    // 自适应）；暂停播放或退到后台时停表，静态
-                    // 界面不持续提交帧。
-                    TimelineView(.animation(minimumInterval: nil,
-                                            paused: !player.isPlaying || scenePhase != .active)) { timeline in
-                        let gap = max(18, width * 0.28)
-                        let travel = needed + gap
-                        let duration = max(4.8, Double(travel) / 24)
-                        let phase = timeline.date.timeIntervalSinceReferenceDate
-                            .truncatingRemainder(dividingBy: duration)
-                        let shift = CGFloat(phase / duration) * travel
-                        HStack(spacing: gap) {
-                            label
-                            label
-                        }
-                        .offset(x: -shift)
-                    }
-                } else {
-                    label
-                        .frame(width: width, alignment: .leading)
-                }
-            }
-            .frame(width: width, height: geo.size.height, alignment: .leading)
-            .clipped()
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: ceil(uiFont.lineHeight))
-    }
-
-    private var label: some View {
-        Text(text)
-            .font(font)
-            .foregroundStyle(color)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-    }
-}
 
 #endif

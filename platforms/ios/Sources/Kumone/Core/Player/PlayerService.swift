@@ -247,7 +247,6 @@ final class PlayerService: ObservableObject {
     /// Current lyric line identity from the MeloX timeline; drives the mini
     /// player second line and the system surfaces.
     @Published private(set) var highlightedLyricID: LyricLine.ID?
-    @Published private(set) var currentLyricText: String?
     /// NetEase id resolved for lyric lookup (own id for NetEase tracks, a
     /// metadata match otherwise). Read by PlayerStore's Song mapping.
     @Published private(set) var resolvedNeteaseLyricID: Int?
@@ -692,6 +691,10 @@ final class PlayerService: ObservableObject {
     /// processing would audibly change the samples, AVPlayer otherwise
     /// (including per-track compat fallback after an engine failure).
     private func desiredBackend(for track: Track) -> PlaybackBackend {
+        // Lightweight power-saving mode never runs the engine
+        // DSP chain; processing switches keep their state but
+        // do not take effect until the mode is turned off.
+        if SettingsManager.shared.lightweightPowerSavingMode { return .avPlayer }
         guard MoumusicEqualizer.shared.isAudiblyProcessing else { return .avPlayer }
         if engineFallbackTrackKeys.contains(track.playbackKey) { return .avPlayer }
         return .engine
@@ -918,6 +921,14 @@ final class PlayerService: ObservableObject {
     private func handleEngineFailure(reason: String) {
         guard activeBackend == .engine, let track = currentTrack else { return }
         engineFallbackTrackKeys.insert(track.playbackKey)
+        // The URL that just failed on the engine chain joins
+        // the reject list: without it the compat re-resolve
+        // could hand the same dead link to AVPlayer (via the
+        // resolve cache) and waste a swap round proving it bad
+        // a second time.
+        if let failedURL = currentResolvedURL {
+            playbackRejects[track.playbackKey, default: []].insert(failedURL.absoluteString)
+        }
         DiagnosticLogStore.shared.append(
             level: .warning, category: "播放链",
             message: "引擎链失败，已回退兼容模式：《\(track.name)》",
@@ -1409,12 +1420,11 @@ final class PlayerService: ObservableObject {
         let newID = position.highlightedLyricID
         let newText = newID.flatMap { id in lines.first { $0.id == id }?.text }
             ?? lines.first?.text
-        let lineChanged = newID != highlightedLyricID || newText != currentLyricText
+        let lineChanged = newID != highlightedLyricID
         let playingChanged = isPlaying != lastSystemLyricPlaying
         // Assign only on change: these are @Published and the sampler runs
         // at 10 Hz.
         if highlightedLyricID != newID { highlightedLyricID = newID }
-        if currentLyricText != newText { currentLyricText = newText }
         lastSystemLyricPlaying = isPlaying
         #if os(iOS)
         if lineChanged {
@@ -1654,6 +1664,7 @@ final class PlayerService: ObservableObject {
     }
 #endif
     private var runtimeStarted = false
+    private var lightweightModeCancellable: AnyCancellable?
 
     private init() {
         // 冷启动打点的 t0 锚点：本单例在场景搭建期最早被触达
@@ -1679,6 +1690,30 @@ final class PlayerService: ObservableObject {
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
         shuffleEnabled = UserDefaults.standard.bool(forKey: "player.shuffle")
+        // Lightweight power-saving mode toggles take effect at
+        // once: turning it on drops next-track preparations
+        // and moves playback to the AVPlayer chain; turning it
+        // off lets the processing chain reconcile back.
+        lightweightModeCancellable = SettingsManager.shared.$lightweightPowerSavingMode
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                Task { @MainActor [weak self] in
+                guard let self else { return }
+                if enabled {
+                    self.preResolveTask?.cancel()
+                    self.preResolveTask = nil
+                    self.preResolveTargetKey = nil
+                    self.dropPreparedNext()
+#if os(iOS)
+                    LXUserAPIService.shared.cancelAllPreResolves()
+#endif
+                }
+#if os(iOS)
+                self.reconcileProcessingBackend()
+#endif
+                }
+            }
     }
 
     /// Starts the parts of the player that touch system audio and media
@@ -2551,7 +2586,7 @@ final class PlayerService: ObservableObject {
 #if os(iOS)
         if SettingsManager.shared.homeRecommendationMode == .lx,
            LXSourceStore.shared.selectedSource == nil {
-            ToastCenter.shared.show("请先在设置 → LX 音源中选择一个播放音源")
+            ToastCenter.shared.show("请先在设置 → 自定义音源中启用一个音源")
             return
         }
 #endif
@@ -2587,7 +2622,7 @@ final class PlayerService: ObservableObject {
 #if os(iOS)
         if SettingsManager.shared.homeRecommendationMode == .lx {
             guard LXSourceStore.shared.selectedSource != nil else {
-                ToastCenter.shared.show("请先在设置 → LX 音源中选择一个播放音源")
+                ToastCenter.shared.show("请先在设置 → 自定义音源中启用一个音源")
                 endHandoffBackgroundTask(reason: "漫游取歌失败")
                 return
             }
@@ -2779,6 +2814,13 @@ final class PlayerService: ObservableObject {
     /// Runs on playback start and on every queue mutation; the
     /// service cancels pre-resolves that left the window.
     private func refreshLXPreResolves() {
+        // Lightweight power-saving mode skips next-track
+        // pre-resolution; the track change resolves in the
+        // foreground instead.
+        guard !SettingsManager.shared.lightweightPowerSavingMode else {
+            LXUserAPIService.shared.cancelAllPreResolves()
+            return
+        }
         let mode = SettingsManager.shared.playbackSourceMode
         guard mode != .official
             || UserDefaults.standard.bool(forKey: "moumusic.vipThirdPartyFallback") else {
@@ -2829,6 +2871,9 @@ final class PlayerService: ObservableObject {
     }
 
     private func schedulePreResolveIfNeeded(remaining: TimeInterval) {
+        // Lightweight power-saving mode skips next-track
+        // preparation entirely.
+        guard !SettingsManager.shared.lightweightPowerSavingMode else { return }
         // Repeat-one restarts the same item in place; there is no
         // next track to prepare.
         guard repeatMode != .one else { return }
@@ -3174,7 +3219,8 @@ final class PlayerService: ObservableObject {
             message: "《\(track.name)》当前音源不可用，正在换源",
             detail: "\(reason)\n地址主机：\(url.host ?? "-")"
         )
-        ToastCenter.shared.show("音源返回的地址无法播放，正在换源重试")
+        let shortReason = reason.count > 40 ? String(reason.prefix(40)) + "…" : reason
+        ToastCenter.shared.show("音源地址无法播放（\(shortReason)），正在换源重试")
         let resumeAt = progress > 3 ? progress : nil
         startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
                      preserveTrackQualityOverride: true,
@@ -3190,6 +3236,10 @@ final class PlayerService: ObservableObject {
     private func resolveRequest(for track: Track, selectionTier: AudioQuality)
         -> (requested: AudioQuality, cappedForProcessing: Bool) {
 #if os(iOS)
+        // 轻量省电模式强制 AVPlayer 链且处理不生效：按所选档请求，不封顶。
+        if SettingsManager.shared.lightweightPowerSavingMode {
+            return (selectionTier, false)
+        }
         // 处理开启时走引擎链自解码，任何档位都按所选请求，不再封顶。
         // 只有引擎链已为本曲失败、回退兼容模式（AVPlayer + tap）时，
         // 才按旧逻辑把请求封顶到可挂 tap 的 320k，保证处理仍生效；
@@ -3306,7 +3356,6 @@ final class PlayerService: ObservableObject {
         unblockSource = nil
         isTrial = false
         highlightedLyricID = nil
-        currentLyricText = nil
         resolvedNeteaseLyricID = nil
         resetListeningSession()
         isPlaying = true

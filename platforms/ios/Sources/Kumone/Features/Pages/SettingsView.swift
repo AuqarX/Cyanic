@@ -804,7 +804,6 @@ struct SettingsView: View {
                  : "断开输出设备时继续播放，请确认周围环境适合播放。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            MiniPlayerGestureSettingsView()
 #else
             Text("播放行为设置在 iOS 上提供。")
                 .font(.caption)
@@ -987,7 +986,7 @@ struct SettingsView: View {
         settingsGroupCard("音乐插件源") {
 #if os(iOS)
             sourceManagerRow
-            Text("音源管理是独立页面：可导入文件或在线链接、切换当前音源，并测试 musicUrl 接口。")
+            Text("自定义音源是独立页面：可导入脚本、按优先级排序、订阅 GitHub 音源仓库并更新，还可管理省电模式与运行日志。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 #endif
@@ -1303,7 +1302,6 @@ struct SettingsView: View {
         vipThirdPartyFallback = false
         fadeEnabled = true
         showDeveloperToolsEntry = true
-        UserDefaults.standard.set(true, forKey: "moumusic.miniPlayerSwipeTracks")
 
         highRefresh.isForced = false
         equalizer.setBalance(0)
@@ -1692,9 +1690,11 @@ struct SettingsView: View {
             showSourceManager = true
         } label: {
             HStack {
-                Label("管理 / 导入 LX 音源", systemImage: "waveform.badge.plus")
+                Label("自定义音源", systemImage: "waveform.badge.plus")
                 Spacer()
-                Text(lxStore.selectedSource?.name ?? "未启用")
+                Text(lxStore.sources.isEmpty
+                     ? "未导入"
+                     : "\(lxStore.playbackSources.count) / \(lxStore.sources.count) 已启用")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -1770,19 +1770,6 @@ struct SettingsView: View {
 }
 
 #if os(iOS)
-private struct MiniPlayerGestureSettingsView: View {
-    @AppStorage("moumusic.miniPlayerSwipeTracks") private var miniPlayerSwipeTracks = true
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Toggle("在迷你播放器左右滑动切歌", isOn: $miniPlayerSwipeTracks)
-            Text("开启后，在底栏迷你播放器上向左或向右滑动即可切换上/下一首；纵向滑动仍然是展开播放页。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
 /// 设置底部常驻悬浮搜索条：原生液态玻璃胶囊悬浮底部，
 /// 内容在其下滚动（主页与二级页底部留白避让）。输入即过滤：
 /// 主页跨分区命中页面行，二级页按组过滤本页；点「取消」

@@ -23,6 +23,7 @@
     <key>UIBackgroundModes</key>
     <array>
         <string>audio</string>
+        <string>fetch</string>
     </array>
     <key>NSSupportsLiveActivities</key>
     <true/>
@@ -40,6 +41,7 @@
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
         <string>com.jiajia2222.moumusic.provider-refresh</string>
+        <string>com.jiajia2222.moumusic.source-update</string>
     </array>
     <key>MOUMUSIC_SERVER_URL</key>
     <string>$(MOUMUSIC_SERVER_URL)</string>

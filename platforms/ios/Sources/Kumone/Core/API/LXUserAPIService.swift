@@ -108,7 +108,12 @@ final class LXUserAPIService: ObservableObject {
             self.fingerprint = fingerprint
         }
 
-        var isReady: Bool { context != nil && !capabilities.isEmpty }
+        /// Ready means a live context with capabilities whose
+        /// `init` has not settled as a failure. Seeded
+        /// capabilities may serve before `init` lands, but a
+        /// settled failure (script error, init timeout) must not
+        /// keep answering from the stale seed forever.
+        var isReady: Bool { context != nil && !capabilities.isEmpty && initFailedMessage == nil }
     }
 
     /// One (source engine x platform) contestant in a resolve.
@@ -185,6 +190,11 @@ final class LXUserAPIService: ObservableObject {
         /// thrown errors in a row mark a candidate dead (an
         /// invalid-URL / preview answer does not).
         let countsTowardDead: Bool
+        /// The slot's ask timed out (after its one retry): two
+        /// timeouts in one resolve bench the candidate for the
+        /// remaining step-down phases so a slow script cannot
+        /// burn every tier's slice.
+        let timedOut: Bool
         let attemptLines: [String]
     }
 
@@ -239,14 +249,20 @@ final class LXUserAPIService: ObservableObject {
     @MainActor
     private final class MeasureCache {
         private var hits: [String: String] = [:]
+        private var unreachable: Set<String> = []
         private var missed: Set<String> = []
 
-        func measure(_ url: URL, duration: TimeInterval, timeout: TimeInterval) async -> String? {
+        func measure(_ url: URL, duration: TimeInterval, timeout: TimeInterval) async -> RemoteAudioInspector.HeadMeasureResult {
             let key = url.absoluteString
-            if let hit = hits[key] { return hit }
-            if missed.contains(key) { return nil }
-            let result = await RemoteAudioInspector.measuredQuality(of: url, duration: duration, timeout: timeout)
-            if let result { hits[key] = result } else { missed.insert(key) }
+            if let hit = hits[key] { return .tier(hit) }
+            if unreachable.contains(key) { return .unreachable }
+            if missed.contains(key) { return .inconclusive }
+            let result = await RemoteAudioInspector.measure(of: url, duration: duration, timeout: timeout)
+            switch result {
+            case .tier(let tier): hits[key] = tier
+            case .unreachable: unreachable.insert(key)
+            case .inconclusive: missed.insert(key)
+            }
             return result
         }
     }
@@ -298,6 +314,25 @@ final class LXUserAPIService: ObservableObject {
     /// After the first slot meets the asked tier, the remaining
     /// slots get this long to beat it before the step decides.
     private static let raceGrace: TimeInterval = 0.8
+    /// While nothing playable is held, race phases stop this
+    /// long before the overall deadline so the step-down and
+    /// last-resort phases always get a turn.
+    private static let lastResortReserve: TimeInterval = 3.5
+    /// Grace past the budget for the final 128k last-resort
+    /// race when no playable URL has been found at all.
+    private static let lastResortGrace: TimeInterval = 5
+    /// A timed-out slot ask is retried once with up to this
+    /// long a window: source scripts fan out to several
+    /// backends sequentially (helloworld allows 10 s per
+    /// backend), so a healthy-but-slow script legitimately
+    /// needs longer than the first ask's cap.
+    private static let slotRetryTimeout: TimeInterval = 12
+    /// Inline file-header measurement cap when the script's
+    /// label already meets the asked tier: fast CDNs answer
+    /// inside it and keep the verified-first behaviour; a slow
+    /// head no longer delays playback (the label starts the
+    /// track, measurement settles the badge afterwards).
+    private static let fastMeasureTimeout: TimeInterval = 1.0
     /// Resident engines kept alive; the least recently used idle
     /// engine beyond this is evicted.
     private static let maxResidentEngines = 6
@@ -317,6 +352,12 @@ final class LXUserAPIService: ObservableObject {
     /// fallback does not re-search the same song every resolve.
     private var matchCache: [String: (track: Track, at: Date)] = [:]
     private var matchMissCache: [String: Date] = [:]
+    /// File tiers measured in the background after playback
+    /// already started on a script label, keyed by URL. Applied
+    /// when the resolve lands in the cache (or patched into
+    /// the cached entry directly) so the badge's verified tier
+    /// stays truthful.
+    private var lateMeasuredByURL: [String: String] = [:]
     @Published private(set) var capabilities: [String: [String]] = [:]
     @Published private(set) var qualityCapabilities: [String: [String]] = [:]
     @Published private(set) var statusMessage = "未加载音源"
@@ -324,6 +365,17 @@ final class LXUserAPIService: ObservableObject {
     /// is loaded (switching sources, app launch) and remembered per source for the next launch.
     @Published private(set) var sourceTierSupport: Set<String> = []
     @Published private(set) var sourceSupportKnown = false
+    /// Update notices raised by source scripts (`updateAlert`),
+    /// keyed by source id. Cleared when the script changes or
+    /// the source is deleted.
+    @Published private(set) var sourceUpdateNotices: [String: LXSourceUpdateNotice] = [:]
+
+    /// A source script's `updateAlert` payload: the changelog
+    /// text and, when the script provides one, the update link.
+    struct LXSourceUpdateNotice: Equatable {
+        let log: String
+        let url: URL?
+    }
 
     /// The bundled bridge script, read off the main actor at
     /// service creation so the first engine creation does not
@@ -387,6 +439,12 @@ final class LXUserAPIService: ObservableObject {
     /// the preferred one back.
     func refreshAllSourceSupport() {
         supportRefreshTask?.cancel()
+        if SettingsManager.shared.lightweightPowerSavingMode {
+            // Lightweight power-saving mode: no background script
+            // evaluation. Engines are created on first real use.
+            recomputeCombinedSupport()
+            return
+        }
         supportRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             // Warm every enabled source's resident engine once so
@@ -408,7 +466,6 @@ final class LXUserAPIService: ObservableObject {
                     }
                 }
             }
-            guard !Task.isCancelled else { return }
             guard !Task.isCancelled else { return }
             if let preferred = LXSourceStore.shared.selectedSource, self.loadedID != preferred.id {
                 self.load(preferred)
@@ -448,6 +505,18 @@ final class LXUserAPIService: ObservableObject {
         let engine = ensureEngine(for: source)
         loadedID = source.id
         mirrorPrimaryEngine(engine)
+        // Sources deleted from the store lose their update
+        // notices; the store calls `load` on every selection
+        // change, so this is the reliable pruning point.
+        let knownIDs = Set(LXSourceStore.shared.sources.map(\.id))
+        sourceUpdateNotices = sourceUpdateNotices.filter { knownIDs.contains($0.key) }
+        // Warm every enabled source's resident engine, not just
+        // the selected one: a cold backup source otherwise pays
+        // script evaluation + init inside the first foreground
+        // resolve's budget. Warm-up waits for the deferred
+        // creation, so launch stays off the script path, and
+        // lightweight power-saving mode skips it entirely.
+        refreshAllSourceSupport()
     }
 
     /// Returns the resident engine for `source`, creating it (and
@@ -458,13 +527,22 @@ final class LXUserAPIService: ObservableObject {
         let fingerprint = fingerprint(for: source)
         if let existing = engines[source.id] {
             // A creation-pending engine is the live engine for
-            // this script version; only a settled failure (no
-            // context, not pending) is recreated, matching the
-            // old reload-on-activate behaviour.
+            // this script version; a settled failure (no context,
+            // or `init` reported an error / timed out) is
+            // recreated, matching the old reload-on-activate
+            // behaviour. A settled init failure must not keep
+            // serving from seeded capabilities: its requests
+            // would burn the full slot timeout every time.
             if existing.fingerprint == fingerprint,
-               existing.context != nil || existing.creationPending {
+               existing.creationPending
+                || (existing.context != nil && existing.initFailedMessage == nil) {
                 existing.lastUsedAt = Date()
                 return existing
+            }
+            if existing.fingerprint != fingerprint {
+                // The script changed: any update notice it raised
+                // belongs to the old version.
+                sourceUpdateNotices.removeValue(forKey: source.id)
             }
             teardownEngine(existing)
         }
@@ -619,7 +697,7 @@ final class LXUserAPIService: ObservableObject {
     private func evictIdleEnginesIfNeeded() {
         guard engines.count > Self.maxResidentEngines else { return }
         let idle = engines.values
-            .filter { $0.sourceID != loadedID && $0.pending.isEmpty }
+            .filter { $0.sourceID != loadedID && $0.pending.isEmpty && !$0.creationPending }
             .sorted { $0.lastUsedAt < $1.lastUsedAt }
         for engine in idle where engines.count > Self.maxResidentEngines {
             teardownEngine(engine)
@@ -934,9 +1012,22 @@ final class LXUserAPIService: ObservableObject {
         return hit
     }
 
+    /// Rebuilds a resolved URL with a measured tier as its
+    /// verified quality (`quality` is immutable on the value).
+    private func applyingMeasured(_ measured: String, to resolved: ResolvedURL) -> ResolvedURL {
+        ResolvedURL(url: resolved.url, quality: measured, platform: resolved.platform,
+                    providerLabel: resolved.providerLabel, measuredQuality: measured,
+                    fromCache: resolved.fromCache, fromPreResolve: resolved.fromPreResolve)
+    }
+
     private func storeInResolveCache(_ resolved: ResolvedURL, forKey key: String) {
         let now = Date()
-        resolveCache[key] = CachedResolve(resolved: resolved, storedAt: now,
+        var stored = resolved
+        if stored.measuredQuality == nil,
+           let late = lateMeasuredByURL[resolved.url.absoluteString] {
+            stored = applyingMeasured(late, to: resolved)
+        }
+        resolveCache[key] = CachedResolve(resolved: stored, storedAt: now,
                                           expiresAt: now.addingTimeInterval(Self.cacheTTL(for: resolved.url)))
         if resolveCache.count > 200 {
             resolveCache = resolveCache.filter { $0.value.expiresAt > now }
@@ -952,14 +1043,23 @@ final class LXUserAPIService: ObservableObject {
            let items = components.queryItems {
             for item in items {
                 let name = item.name.lowercased()
-                guard ["expire", "expires", "exp", "deadline", "expiretime", "expire_time"].contains(name),
+                guard ["expire", "expires", "exp", "deadline", "expiretime", "expire_time",
+                       "expire_at", "expires_at", "valid_until"].contains(name),
                       let raw = item.value, let value = Double(raw), value > 1_000_000_000 else { continue }
+                // Epoch seconds vs milliseconds: current epoch
+                // seconds are ~1.7e9, milliseconds ~1.7e12.
                 let epoch = value > 10_000_000_000 ? value / 1000 : value
                 let remaining = epoch - Date().timeIntervalSince1970 - 60
                 if remaining > 0 { return min(max(remaining, 60), 1800) }
+                // A recognised expiry that has already passed (or
+                // passes within the safety margin) must not fall
+                // through to the default TTL: the link is dead or
+                // about to die, so keep it only long enough for
+                // the imminent start, never for minutes.
+                return 30
             }
         }
-        return 480
+        return 300
     }
 
     /// Entry point shared by playback and downloads. Serves the
@@ -1074,6 +1174,13 @@ final class LXUserAPIService: ObservableObject {
     /// track changes; pre-resolves for tracks that left the
     /// upcoming window are cancelled.
     func preResolve(entries: [(track: Track, quality: String)]) {
+        // Lightweight power-saving mode skips next-track
+        // pre-resolution entirely; the foreground resolve at the
+        // track change pays the full parse instead.
+        guard !SettingsManager.shared.lightweightPowerSavingMode else {
+            cancelAllPreResolves()
+            return
+        }
         guard !LXSourceStore.shared.playbackSources.isEmpty else {
             cancelAllPreResolves()
             return
@@ -1159,6 +1266,77 @@ final class LXUserAPIService: ObservableObject {
         inFlightResolves.removeValue(forKey: key)
     }
 
+    /// Records one race-slot outcome into the shared
+    /// performance store (the settings UI's statistics and
+    /// this resolver's ordering/timeout tiering read it back).
+    private func recordSlotResult(sourceID: String, success: Bool, durationMs: Int) {
+        LXSourcePerformanceStore.shared.record(sourceID: sourceID, success: success, durationMs: durationMs)
+    }
+
+    /// First-ask timeout for a source's slot: sources with a
+    /// poor record fail fast so the race moves on; everyone
+    /// else gets the standard window (the timeout retry still
+    /// grants a longer second window).
+    private func slotTimeout(forSourceID sourceID: String) -> TimeInterval {
+        guard let stat = LXSourcePerformanceStore.shared.stat(for: sourceID),
+              stat.attempts >= 3 else {
+            return Self.raceRequestTimeout
+        }
+        if stat.successRate < 0.5 { return 4 }
+        if stat.averageDurationMs > 5000 { return Self.raceRequestTimeout }
+        return 6
+    }
+
+    /// Orders candidates by proven performance after tier:
+    /// higher success rate first, then lower average slot
+    /// time. Sources without enough samples keep user priority.
+    private func perfRank(forSourceID sourceID: String) -> (rate: Double, averageMs: Double) {
+        guard let stat = LXSourcePerformanceStore.shared.stat(for: sourceID),
+              stat.attempts >= 3 else { return (0.5, 3000) }
+        return (stat.successRate, min(stat.averageDurationMs, 60_000))
+    }
+
+    /// Measures a URL's file tier in the background after a
+    /// slot already won on its script label, then patches the
+    /// verified tier into the resolve cache (and the per-song
+    /// log) so the badge never keeps a contradicted label.
+    private func scheduleBackgroundMeasure(url: URL, duration: TimeInterval, trackName: String) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            switch await RemoteAudioInspector.measure(of: url, duration: duration, timeout: 5) {
+            case .tier(let measured):
+                self.lateMeasuredByURL[url.absoluteString] = measured
+                if self.lateMeasuredByURL.count > 100 {
+                    self.lateMeasuredByURL = Dictionary(uniqueKeysWithValues: Array(self.lateMeasuredByURL.suffix(50)))
+                }
+                for (key, entry) in self.resolveCache where entry.resolved.url == url {
+                    self.resolveCache[key] = CachedResolve(
+                        resolved: self.applyingMeasured(measured, to: entry.resolved),
+                        storedAt: entry.storedAt,
+                        expiresAt: entry.expiresAt)
+                }
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "音源请求",
+                    message: "《\(trackName)》后台文件实测完成：\(measured)",
+                    detail: "地址主机：\(url.host ?? "-")　已校正缓存中的验证档位")
+            case .unreachable:
+                // Playback started on the label, but the link
+                // is dead: drop it from the resolve cache so
+                // the next play does not reuse it. The current
+                // playback failure path re-resolves with the
+                // URL rejected.
+                let evicted = self.resolveCache.filter { $0.value.resolved.url == url }.map(\.key)
+                for key in evicted { self.resolveCache.removeValue(forKey: key) }
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "音源请求",
+                    message: "《\(trackName)》后台实测发现地址不可达",
+                    detail: "地址主机：\(url.host ?? "-")　已清除 \(evicted.count) 条解析缓存")
+            case .inconclusive:
+                break
+            }
+        }
+    }
+
     // MARK: - Racing resolve core
 
     /// Resolves through every enabled LX source. Candidates
@@ -1188,6 +1366,12 @@ final class LXUserAPIService: ObservableObject {
         var fallbackRank = -1
         var deadCandidates = Set<Int>()
         var exhaustedCandidates = Set<Int>()
+        /// Per-candidate slot timeouts this resolve: two bench
+        /// the candidate for later step-down phases.
+        var timeoutCounts: [Int: Int] = [:]
+        /// URLs proved dead during this resolve join the
+        /// caller's exclusions for every later phase.
+        var resolveExcludes = excludingURLs
         var lastFailureByCandidate: [Int: String] = [:]
         var bestRankByCandidate: [Int: Int] = [:]
         let measureCache = MeasureCache()
@@ -1200,7 +1384,7 @@ final class LXUserAPIService: ObservableObject {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "音源请求",
                 message: "《\(track.name)》LX 逐档下探结果：\(final)",
-                detail: "所选档：\(globalWanted)\n尝试：\(attempts.isEmpty ? "无" : attempts.joined(separator: "；"))\n最终档：\(final)"
+                detail: "所选档：\(globalWanted)\n尝试：\(attempts.isEmpty ? "无" : attempts.joined(separator: "；"))\n各槽失败：\(failures.isEmpty ? "无" : failures.joined(separator: "；"))\n最终档：\(final)"
             )
         }
 
@@ -1222,7 +1406,9 @@ final class LXUserAPIService: ObservableObject {
                 if let engine {
                     readyEngines.append((priority, engine))
                 } else {
-                    failures.append("\(playbackSources[priority].name): unavailable")
+                    let reason = enginesToWarm.first(where: { $0.priority == priority })?
+                        .engine.initFailedMessage ?? "音源引擎未就绪"
+                    failures.append("\(playbackSources[priority].name)：\(reason)")
                 }
             }
         }
@@ -1272,13 +1458,30 @@ final class LXUserAPIService: ObservableObject {
         // the given tier per candidate, then folds the outcomes
         // into the fallback/dead bookkeeping. Returns the winning
         // outcome when a slot satisfied its asked tier.
-        func runPhase(indices: [Int], tierFor: (RaceCandidate) -> String?, phaseName: String) async -> SlotOutcome? {
+        func runPhase(indices: [Int], tierFor: (RaceCandidate) -> String?, phaseName: String,
+                      phaseDeadline: Date? = nil, includeTimedOut: Bool = false) async -> SlotOutcome? {
+            // While nothing playable is held, phases keep a
+            // reserve before the overall deadline so the
+            // step-down / last-resort phases always get a turn:
+            // a slow high-tier ask must not starve the low tier
+            // that would have succeeded.
+            let effectiveDeadline = phaseDeadline
+                ?? (downgradedFallback == nil && winner == nil
+                    ? min(deadline, max(Date().addingTimeInterval(4),
+                                        deadline.addingTimeInterval(-Self.lastResortReserve)))
+                    : deadline)
             var requests: [SlotRequest] = []
             for index in indices {
                 let candidate = candidates[index]
                 guard let tier = tierFor(candidate) else { continue }
                 let tierRank = Self.qualityRank(tier)
                 if let best = bestRankByCandidate[index], best >= tierRank { continue }
+                // A candidate that already timed out twice this
+                // resolve sits out the remaining step-down
+                // phases: its backend chain is slow at every
+                // tier, and re-asking it only burns each tier's
+                // slice. The 128k last resort still includes it.
+                if !includeTimedOut, (timeoutCounts[index] ?? 0) >= 2 { continue }
                 let undeclaredTry = !candidate.supportedQualities.isEmpty
                     && !candidate.declaredQualities.contains(tier)
                 requests.append(SlotRequest(
@@ -1294,10 +1497,12 @@ final class LXUserAPIService: ObservableObject {
                     qualityCapabilities: candidate.engine.qualityCapabilities,
                     tier: tier,
                     wantedRank: globalWantedRank,
-                    baseTimeout: undeclaredTry ? Self.undeclaredTryTimeout : Self.raceRequestTimeout,
+                    baseTimeout: undeclaredTry
+                        ? Self.undeclaredTryTimeout
+                        : self.slotTimeout(forSourceID: candidate.engine.sourceID),
                     allowInconsistencyRetry: candidate.isOwnPlatform && tierRank >= globalWantedRank,
-                    excludingURLs: excludingURLs,
-                    deadline: deadline
+                    excludingURLs: resolveExcludes,
+                    deadline: effectiveDeadline
                 ))
             }
             guard !requests.isEmpty else { return nil }
@@ -1353,6 +1558,12 @@ final class LXUserAPIService: ObservableObject {
                 case .failed:
                     let message = outcome.failureMessage ?? "failed"
                     failures.append("\(candidate.engine.sourceName)/\(candidate.platform): \(message)")
+                    if outcome.timedOut {
+                        timeoutCounts[outcome.candidateIndex, default: 0] += 1
+                    }
+                    if let url = outcome.url {
+                        resolveExcludes.insert(url.absoluteString)
+                    }
                     if outcome.countsTowardDead {
                         if lastFailureByCandidate[outcome.candidateIndex] == message {
                             deadCandidates.insert(outcome.candidateIndex)
@@ -1381,7 +1592,8 @@ final class LXUserAPIService: ObservableObject {
         // answer must not cancel the cross platforms' chance at
         // the wanted tier.
         let ownWinnerRank = winner.map { Self.qualityRank($0.effectiveQuality ?? "") } ?? -1
-        if ownWinnerRank < globalWantedRank, !crossPlatforms.isEmpty, Date() < deadline {
+        if ownWinnerRank < globalWantedRank, !crossPlatforms.isEmpty,
+           Date() < deadline.addingTimeInterval(-1) {
             let matched = await awaitMatches(matchTask, budget: Self.crossMatchBudget, startedAt: matchStartedAt)
             let crossCandidates = await buildCandidates(
                 engines: readyEngines, track: track, primaryPlatform: primaryPlatform,
@@ -1390,8 +1602,14 @@ final class LXUserAPIService: ObservableObject {
             candidates.append(contentsOf: crossCandidates)
             anyCandidate = anyCandidate || !crossCandidates.isEmpty
             let phaseBeforeCross = winnerPhase
+            // The cross race gets at most half the remaining
+            // budget: it is a full alternative, but the
+            // step-down phases behind it still need slices.
+            let crossDeadline = min(deadline,
+                                    Date().addingTimeInterval(max(2, deadline.timeIntervalSinceNow * 0.5)))
             if let crossWinner = await runPhase(indices: Array(crossStart..<candidates.count),
-                                                tierFor: { $0.baseTier }, phaseName: "跨平台竞速") {
+                                                tierFor: { $0.baseTier }, phaseName: "跨平台竞速",
+                                                phaseDeadline: crossDeadline) {
                 if Self.qualityRank(crossWinner.effectiveQuality ?? "") >= globalWantedRank {
                     return finish(winner: crossWinner, phase: "跨平台竞速")
                 }
@@ -1406,18 +1624,24 @@ final class LXUserAPIService: ObservableObject {
         }
 
         // Step-down phases: every lower tier any candidate can
-        // still be asked for, best first. A tier that cannot beat
-        // the held fallback is skipped, and holding a fallback
-        // past six seconds ends the descent (the sequential
-        // ladder's soft cap, kept).
-        if winner == nil {
+        // still be asked for, best first. They run whenever the
+        // best held answer is below the wanted tier — a
+        // below-wanted phase winner must not cancel another
+        // candidate's chance at a tier between the two. A tier
+        // that cannot beat the held best is skipped, and holding
+        // a playable fallback past six seconds ends the descent
+        // (the sequential ladder's soft cap, kept).
+        let heldBestRank = max(fallbackRank, winner.map { Self.qualityRank($0.effectiveQuality ?? "") } ?? -1)
+        if heldBestRank < globalWantedRank {
             let stepTiers = Self.qualityOrder.reversed().filter { tier in
                 Self.qualityRank(tier) < globalWantedRank
+                    && Self.qualityRank(tier) > heldBestRank
                     && candidates.contains { $0.askableTiers.contains(tier) && Self.qualityRank(tier) < Self.qualityRank($0.baseTier) }
             }
-            for tier in stepTiers {
+            for (tierIndex, tier) in stepTiers.enumerated() {
                 if Task.isCancelled { break }
-                if Self.qualityRank(tier) <= fallbackRank { continue }
+                let currentBest = max(fallbackRank, winner.map { Self.qualityRank($0.effectiveQuality ?? "") } ?? -1)
+                if Self.qualityRank(tier) <= currentBest { continue }
                 if downgradedFallback != nil, Date().timeIntervalSince(startedAt) > 6 { break }
                 if Date() >= deadline { break }
                 let indices = candidates.indices.filter { index in
@@ -1428,8 +1652,42 @@ final class LXUserAPIService: ObservableObject {
                         && !exhaustedCandidates.contains(index)
                 }
                 guard !indices.isEmpty else { continue }
-                winner = await runPhase(indices: indices, tierFor: { _ in tier }, phaseName: "逐档下探 \(tier)")
-                if winner != nil { break }
+                // Slice the remaining budget across the tiers
+                // still to try: one slow tier (a script timing
+                // out at atmos) must not starve flac/320k/128k
+                // behind it.
+                let tiersLeft = stepTiers.count - tierIndex
+                let slice = max(1.2, deadline.timeIntervalSinceNow / Double(tiersLeft))
+                let stepDeadline = min(deadline, Date().addingTimeInterval(slice))
+                let stepWinner = await runPhase(indices: indices, tierFor: { _ in tier },
+                                                phaseName: "逐档下探 \(tier)", phaseDeadline: stepDeadline)
+                if let stepWinner,
+                   winner == nil || Self.isBetter(stepWinner, than: winner!) {
+                    winner = stepWinner
+                }
+                if let winner, Self.qualityRank(winner.effectiveQuality ?? "") >= globalWantedRank { break }
+            }
+        }
+
+        // Last resort: nothing playable yet. One final race at
+        // the lowest tier every candidate can be asked for,
+        // dead-marked candidates included, with a short grace
+        // past the budget — a slow high-tier chain must never
+        // turn into "cannot play" when a plain 128k ask would
+        // have succeeded.
+        if winner == nil, downgradedFallback == nil, !Task.isCancelled, !candidates.isEmpty {
+            let graceDeadline = max(deadline, Date().addingTimeInterval(Self.lastResortGrace))
+            let lastIndices = candidates.indices.filter {
+                candidates[$0].askableTiers.contains("128k") && !exhaustedCandidates.contains($0)
+            }
+            if !lastIndices.isEmpty {
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "音源请求",
+                    message: "《\(track.name)》高档解析未果，最后一轮 128k 兜底",
+                    detail: "所选档：\(globalWanted)　已耗时：\(String(format: "%.1f", Date().timeIntervalSince(startedAt))) 秒　候选：\(lastIndices.count) 个")
+                winner = await runPhase(indices: lastIndices, tierFor: { _ in "128k" },
+                                        phaseName: "128k 兜底", phaseDeadline: graceDeadline,
+                                        includeTimedOut: true)
             }
         }
 
@@ -1596,6 +1854,15 @@ final class LXUserAPIService: ObservableObject {
                     Self.qualityRank($0) >= 0 && Self.qualityRank($0) < Self.qualityRank(baseTier)
                 })
                 askable.insert(baseTier)
+                // QQ / Kugou file tables are exact: a tier the
+                // table does not list (e.g. atmos on a song
+                // whose files stop at flac) cannot be served,
+                // and asking for it only burns a step-down
+                // slice. NetEase tables are not exact, so wy
+                // keeps the script's full ladder.
+                if let songTiers, !songTiers.isEmpty {
+                    askable.formIntersection(songTiers.union([baseTier]))
+                }
                 candidates.append(RaceCandidate(
                     engine: engine,
                     sourcePriority: priority,
@@ -1613,6 +1880,10 @@ final class LXUserAPIService: ObservableObject {
             let leftQuality = Self.qualityRank($0.baseTier)
             let rightQuality = Self.qualityRank($1.baseTier)
             if leftQuality != rightQuality { return leftQuality > rightQuality }
+            let leftPerf = perfRank(forSourceID: $0.engine.sourceID)
+            let rightPerf = perfRank(forSourceID: $1.engine.sourceID)
+            if leftPerf.rate != rightPerf.rate { return leftPerf.rate > rightPerf.rate }
+            if leftPerf.averageMs != rightPerf.averageMs { return leftPerf.averageMs < rightPerf.averageMs }
             return $0.sourcePriority < $1.sourcePriority
         }
         return candidates
@@ -1658,15 +1929,17 @@ final class LXUserAPIService: ObservableObject {
 
     private func awaitMatches(_ matchTask: Task<[String: Track], Never>,
                               budget: TimeInterval, startedAt: Date) async -> [String: Track] {
-        let remaining = budget - Date().timeIntervalSince(startedAt)
-        guard remaining > 0 else {
-            matchTask.cancel()
-            return [:]
-        }
+        // Matches had the own-platform phase to land, but that
+        // phase usually outlasts the match budget: measuring
+        // the budget from the match start discarded matches
+        // that had already completed. Grant the budget from
+        // now instead — a completed match returns at once, an
+        // in-flight one gets the remaining window.
+        _ = startedAt
         return await withTaskGroup(of: [String: Track].self) { group in
             group.addTask { await matchTask.value }
             group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(budget * 1_000_000_000))
                 return [:]
             }
             let first = await group.next() ?? [:]
@@ -1685,8 +1958,11 @@ final class LXUserAPIService: ObservableObject {
         let box = RaceBox(count: requests.count)
         var slotTasks: [Task<Void, Never>] = []
         var timerTasks: [Task<Void, Never>] = []
-        let stepDeadline = min(requests.map(\.deadline).min() ?? Date(),
-                               Date().addingTimeInterval(Self.raceRequestTimeout + 2.5))
+        // Slots self-limit against their own deadlines
+        // (request + one timeout retry + measurement), so the
+        // step ends at the latest slot deadline.
+        let stepDeadline = requests.map(\.deadline).max()
+            ?? Date().addingTimeInterval(Self.raceRequestTimeout + 2.5)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             box.continuation = continuation
             box.onFirstSatisfied = { [weak box] in
@@ -1703,7 +1979,8 @@ final class LXUserAPIService: ObservableObject {
                                             platform: request.platform, sourceName: request.sourceName,
                                             sourcePriority: request.sourcePriority, isOwnPlatform: request.isOwnPlatform,
                                             elapsedMs: 0, requestMs: 0, measureMs: 0,
-                                            failureMessage: "resolver gone", countsTowardDead: false, attemptLines: []),
+                                            failureMessage: "resolver gone", countsTowardDead: false,
+                                            timedOut: false, attemptLines: []),
                                 wantedRank: request.wantedRank)
                         return
                     }
@@ -1735,8 +2012,9 @@ final class LXUserAPIService: ObservableObject {
 
         func outcome(kind: SlotOutcomeKind, url: URL? = nil, effective: String? = nil,
                      providerLabel: String? = nil, measured: String? = nil,
-                     failure: String? = nil, countsTowardDead: Bool = false) -> SlotOutcome {
-            SlotOutcome(candidateIndex: request.candidateIndex, kind: kind, url: url,
+                     failure: String? = nil, countsTowardDead: Bool = false,
+                     timedOut: Bool = false) -> SlotOutcome {
+            let result = SlotOutcome(candidateIndex: request.candidateIndex, kind: kind, url: url,
                         effectiveQuality: effective, providerLabel: providerLabel,
                         measuredQuality: measured, platform: request.platform,
                         sourceName: request.sourceName, sourcePriority: request.sourcePriority,
@@ -1744,18 +2022,40 @@ final class LXUserAPIService: ObservableObject {
                         elapsedMs: Date().timeIntervalSince(slotStartedAt) * 1000,
                         requestMs: requestMs, measureMs: measureMs,
                         failureMessage: failure, countsTowardDead: countsTowardDead,
-                        attemptLines: attemptLines)
+                        timedOut: timedOut, attemptLines: attemptLines)
+            // A slot cancelled because another slot already
+            // won is not a source failure; recording it would
+            // punish every losing source in every race.
+            if failure != "cancelled" {
+                recordSlotResult(sourceID: request.sourceID, success: kind != .failed,
+                                 durationMs: Int(result.elapsedMs))
+            }
+            return result
         }
 
         guard let engine = engines[request.sourceID], engine.context != nil else {
-            return outcome(kind: .failed, failure: "unavailable")
+            return outcome(kind: .failed,
+                           failure: engines[request.sourceID]?.initFailedMessage ?? "音源引擎未就绪")
         }
 
         func remainingTimeout(cap: TimeInterval) -> TimeInterval {
             min(cap, max(0.5, request.deadline.timeIntervalSinceNow))
         }
 
-        func askOnce() async throws -> (url: URL, label: String, rawLabel: String?, measured: String?, effective: String) {
+        struct AskResult {
+            let url: URL
+            let label: String
+            let rawLabel: String?
+            let measured: String?
+            let effective: String
+            /// The label met the ask but the file head did not
+            /// answer inside the fast cap: playback starts on
+            /// the label and a background measurement settles
+            /// the verified tier (badge + cache) afterwards.
+            let measurePending: Bool
+        }
+
+        func askOnce(timeoutCap: TimeInterval) async throws -> AskResult {
             let judgeableTiers = Array(Set(request.declaredQualities + request.supportedQualities + [request.tier]))
             let requestStartedAt = Date()
             let response = try await self.request(
@@ -1773,37 +2073,73 @@ final class LXUserAPIService: ObservableObject {
                         qualityCapabilities: request.qualityCapabilities
                     )
                 ],
-                timeout: remainingTimeout(cap: request.baseTimeout)
+                timeout: remainingTimeout(cap: timeoutCap)
             )
             requestMs += Date().timeIntervalSince(requestStartedAt) * 1000
-            guard let data = response["data"] as? [String: Any],
-                  let rawURL = data["url"] as? String,
-                  let url = URL(string: rawURL),
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https" else {
+            guard let (url, data) = Self.audioURLAndData(from: response) else {
                 throw SlotAskError.invalidURL
             }
             guard !request.excludingURLs.contains(url.absoluteString) else {
                 throw SlotAskError.previewExcluded
             }
-            guard !Self.isPreviewResponse(data, expectedDuration: request.track.duration) else {
+            if let data, Self.isPreviewResponse(data, expectedDuration: request.track.duration) {
                 throw SlotAskError.previewResponse
             }
-            let label = Self.resolvedQuality(data: data, requested: request.tier, available: judgeableTiers)
-            let rawLabel = (data["type"] as? String)
-                ?? (data["quality"] as? String)
-                ?? (data["format"] as? String)
+            let label = data.map { Self.resolvedQuality(data: $0, requested: request.tier, available: judgeableTiers) } ?? "unknown"
+            let rawLabel = data.flatMap { ($0["type"] as? String) ?? ($0["quality"] as? String) ?? ($0["format"] as? String) }
+            // Measurement overlap: when the script's label
+            // already meets the asked tier, only a fast head
+            // read blocks the slot; a slow CDN head settles the
+            // badge in the background instead of delaying the
+            // first sound. When the label falls short (or is
+            // unknown), the full measurement still runs inline
+            // because it can upgrade the answer.
+            let labelMeetsAsk = Self.qualityRank(label) >= Self.qualityRank(request.tier)
+            let measureCap: TimeInterval = labelMeetsAsk ? Self.fastMeasureTimeout : 2.5
             let measureStartedAt = Date()
-            let measured = await measureCache.measure(url, duration: request.track.duration,
-                                                      timeout: remainingTimeout(cap: 2.5))
+            let measureResult = await measureCache.measure(url, duration: request.track.duration,
+                                                           timeout: remainingTimeout(cap: measureCap))
             measureMs += Date().timeIntervalSince(measureStartedAt) * 1000
-            return (url, label, rawLabel, measured, measured ?? label)
+            switch measureResult {
+            case .tier(let tier):
+                return AskResult(url: url, label: label, rawLabel: rawLabel, measured: tier,
+                                 effective: tier, measurePending: false)
+            case .unreachable:
+                // The head probe proved the link dead; winning
+                // on the label would hand AVPlayer a URL it
+                // rejects, costing a full playback-failure
+                // re-resolve. Fail the slot here instead.
+                throw SlotAskError.deadURL(url)
+            case .inconclusive:
+                return AskResult(url: url, label: label, rawLabel: rawLabel, measured: nil,
+                                 effective: label, measurePending: labelMeetsAsk)
+            }
+        }
+
+        /// One ask plus a single longer retry on timeout. The
+        /// script's own in-flight dedup means the retry joins
+        /// the work the first ask started (its HTTP tasks were
+        /// cancelled, so it moves on to its next backend)
+        /// instead of duplicating it.
+        func askWithTimeoutRetry() async throws -> AskResult {
+            do {
+                return try await askOnce(timeoutCap: request.baseTimeout)
+            } catch {
+                guard case LXError.requestTimedOut = error,
+                      !Task.isCancelled, Date() < request.deadline else { throw error }
+                attemptLines.append("\(request.platform)/\(request.tier)：首问超时，长窗口重试")
+                return try await askOnce(timeoutCap: Self.slotRetryTimeout)
+            }
+        }
+
+        func logAsk(_ ask: AskResult, retry: Bool) {
+            attemptLines.append("\(request.platform)/\(request.tier)\(retry ? "重试" : "")→标签\(ask.label)/实测\(ask.measured ?? "未测出")/采用\(ask.effective)")
+            DiagnosticLogStore.shared.append(level: .info, category: "音源请求", message: "\(request.platform) 请求 \(request.tier)\(retry ? " 重试" : "") → 采用 \(ask.effective)", detail: "音源：\(request.sourceName)　竞速槽\n请求档：\(request.tier)（协议 \(protocolQualityToken(request.tier, platform: request.platform, qualityCapabilities: request.qualityCapabilities))）\n脚本返回标签：\(ask.rawLabel ?? "无")（判定 \(ask.label)）\n文件实测档：\(ask.measured ?? "无法读取")\n最终采用档：\(ask.effective)")
         }
 
         do {
-            var best = try await askOnce()
-            attemptLines.append("\(request.platform)/\(request.tier)→标签\(best.label)/实测\(best.measured ?? "未测出")/采用\(best.effective)")
-            DiagnosticLogStore.shared.append(level: .info, category: "音源请求", message: "\(request.platform) 请求 \(request.tier) → 采用 \(best.effective)", detail: "音源：\(request.sourceName)　竞速槽\n请求档：\(request.tier)（协议 \(protocolQualityToken(request.tier, platform: request.platform, qualityCapabilities: request.qualityCapabilities))）\n脚本返回标签：\(best.rawLabel ?? "无")（判定 \(best.label)）\n文件实测档：\(best.measured ?? "无法读取")\n最终采用档：\(best.effective)")
+            var best = try await askWithTimeoutRetry()
+            logAsk(best, retry: false)
             // The same song can come back as Atmos on one request
             // and as FLAC on the next (the source itself is
             // inconsistent). Before settling for a lower tier,
@@ -1813,14 +2149,17 @@ final class LXUserAPIService: ObservableObject {
                 for _ in 0..<2 {
                     if Task.isCancelled || Date() >= request.deadline { break }
                     try? await Task.sleep(nanoseconds: 150_000_000)
-                    guard let again = try? await askOnce() else { continue }
-                    attemptLines.append("\(request.platform)/\(request.tier)重试→标签\(again.label)/实测\(again.measured ?? "未测出")/采用\(again.effective)")
-                    DiagnosticLogStore.shared.append(level: .info, category: "音源请求", message: "\(request.platform) 请求 \(request.tier) 重试 → 采用 \(again.effective)", detail: "音源：\(request.sourceName)　竞速槽\n请求档：\(request.tier)（协议 \(protocolQualityToken(request.tier, platform: request.platform, qualityCapabilities: request.qualityCapabilities))）\n脚本返回标签：\(again.rawLabel ?? "无")（判定 \(again.label)）\n文件实测档：\(again.measured ?? "无法读取")\n最终采用档：\(again.effective)")
+                    guard let again = try? await askOnce(timeoutCap: request.baseTimeout) else { continue }
+                    logAsk(again, retry: true)
                     if Self.qualityRank(again.effective) > Self.qualityRank(best.effective) {
                         best = again
                     }
                     if Self.qualityRank(best.effective) >= request.wantedRank { break }
                 }
+            }
+            if best.measurePending {
+                scheduleBackgroundMeasure(url: best.url, duration: request.track.duration,
+                                          trackName: request.track.name)
             }
             if best.effective == "unknown" {
                 DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(request.platform) 请求 \(request.tier) 返回档位不明", detail: "音源：\(request.sourceName)　竞速槽　结果：保留为兜底（播放时以文件实测/文件头判定）")
@@ -1837,13 +2176,29 @@ final class LXUserAPIService: ObservableObject {
         } catch let askError as SlotAskError {
             attemptLines.append("\(request.platform)/\(request.tier)：\(askError.attemptText)")
             DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(request.platform) 请求 \(request.tier) 失败", detail: "音源：\(request.sourceName)　竞速槽　原因：\(askError.detailText)，继续逐档下探")
+            if case .deadURL(let dead) = askError {
+                return outcome(kind: .failed, url: dead, failure: askError.failureText)
+            }
             return outcome(kind: .failed, failure: askError.failureText)
         } catch is CancellationError {
             return outcome(kind: .failed, failure: "cancelled")
         } catch {
             attemptLines.append("\(request.platform)/\(request.tier)：失败（\(error.localizedDescription)）")
             DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(request.platform) 请求 \(request.tier) 失败", detail: "音源：\(request.sourceName)　竞速槽　\(error.localizedDescription)")
-            return outcome(kind: .failed, failure: error.localizedDescription, countsTowardDead: true)
+            // Only a script-thrown error marks a candidate dead
+            // after two identical repeats. A timeout means the
+            // script's backend chain is slow, not dead — the
+            // lower tiers may still answer quickly.
+            let countsTowardDead: Bool = {
+                if case LXError.javascript = error { return true }
+                return false
+            }()
+            let timedOut: Bool = {
+                if case LXError.requestTimedOut = error { return true }
+                return false
+            }()
+            return outcome(kind: .failed, failure: error.localizedDescription,
+                           countsTowardDead: countsTowardDead, timedOut: timedOut)
         }
     }
 
@@ -1851,12 +2206,19 @@ final class LXUserAPIService: ObservableObject {
         case invalidURL
         case previewExcluded
         case previewResponse
+        /// The returned URL's head probe proved the link dead
+        /// (HTTP error / connection failure / non-audio body):
+        /// AVPlayer would fail on it too, so the slot fails
+        /// here and the URL joins this resolve's exclusions
+        /// instead of winning on its label.
+        case deadURL(URL)
 
         var attemptText: String {
             switch self {
             case .invalidURL: return "无效URL"
             case .previewExcluded: return "试听地址已排除"
             case .previewResponse: return "试听片段"
+            case .deadURL: return "地址不可达"
             }
         }
 
@@ -1865,14 +2227,16 @@ final class LXUserAPIService: ObservableObject {
             case .invalidURL: return "返回无效URL"
             case .previewExcluded: return "试听地址已排除"
             case .previewResponse: return "返回试听片段"
+            case .deadURL: return "返回的播放地址无法访问"
             }
         }
 
         var failureText: String {
             switch self {
-            case .invalidURL: return "invalid URL"
-            case .previewExcluded: return "preview URL rejected"
-            case .previewResponse: return "preview response rejected"
+            case .invalidURL: return "返回了无效的播放地址"
+            case .previewExcluded: return "只返回试听地址"
+            case .previewResponse: return "只返回试听片段"
+            case .deadURL: return "音源返回的地址无法访问"
             }
         }
     }
@@ -1951,14 +2315,10 @@ final class LXUserAPIService: ObservableObject {
                 guard let response = try? await request(engine: engine, source: platform, action: "musicUrl",
                                                         info: ["type": protocolQualityToken(tier, platform: platform, qualityCapabilities: engine.qualityCapabilities), "musicInfo": info],
                                                         timeout: Self.raceRequestTimeout),
-                      let data = response["data"] as? [String: Any],
-                      let rawURL = data["url"] as? String,
-                      let url = URL(string: rawURL),
-                      let scheme = url.scheme?.lowercased(),
-                      scheme == "http" || scheme == "https",
-                      !Self.isPreviewResponse(data, expectedDuration: track.duration) else { continue }
-                let actual = Self.resolvedQuality(data: data, requested: tier,
-                                                  available: supportedQualitys.isEmpty ? [tier] : supportedQualitys)
+                      let (_, data) = Self.audioURLAndData(from: response),
+                      !(data.map { Self.isPreviewResponse($0, expectedDuration: track.duration) } ?? false) else { continue }
+                let actual = data.map { Self.resolvedQuality(data: $0, requested: tier,
+                                                  available: supportedQualitys.isEmpty ? [tier] : supportedQualitys) } ?? "unknown"
                 best = actual == "unknown" ? tier : actual
                 break
             }
@@ -1977,6 +2337,116 @@ final class LXUserAPIService: ObservableObject {
                                        detail: detail)
         statusMessage = "\(result.message)：\(detail)"
         return result
+    }
+
+    /// The quality tokens `sourceID`'s script declares per
+    /// platform, after ensuring its engine is loaded. Returns
+    /// an empty dictionary (and logs why) when the source is
+    /// missing or its script fails to initialise.
+    func capabilities(forSourceID id: String) async -> [String: [String]] {
+        guard let source = LXSourceStore.shared.sources.first(where: { $0.id == id }) else {
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "LX 音源",
+                message: "读取音源能力失败：音源不存在",
+                detail: "sourceID：\(id)")
+            return [:]
+        }
+        let engine = ensureEngine(for: source)
+        let ready = await activate(engine, waitTime: 6)
+        if ready, !engine.initSettled {
+            // Seeded capabilities answered early; wait briefly
+            // for the live `init` so the UI shows this launch's
+            // declaration, not last launch's seed.
+            await waitForEngineReady(engine, maxWait: 3)
+        }
+        guard engine.initFailedMessage == nil, !engine.qualityCapabilities.isEmpty else {
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "LX 音源",
+                message: "读取音源能力失败：「\(source.name)」",
+                detail: engine.initFailedMessage ?? "脚本没有返回平台能力")
+            return [:]
+        }
+        return engine.qualityCapabilities.filter { !$0.value.isEmpty }
+    }
+
+    /// Measures one source's real parse latency: issues a
+    /// genuine musicUrl request (the current track when the
+    /// source serves its platform, otherwise the connectivity
+    /// test track) and returns the milliseconds until a usable
+    /// direct link came back. Failures throw `LXError` with a
+    /// readable reason (script error text, timeout, or no
+    /// usable link).
+    func measureLatency(sourceID id: String) async throws -> Int {
+        guard let source = LXSourceStore.shared.sources.first(where: { $0.id == id }) else {
+            throw LXError.sourceUnavailable("音源不存在")
+        }
+        let engine = ensureEngine(for: source)
+        guard await activate(engine, waitTime: 6) else {
+            throw LXError.sourceUnavailable(engine.initFailedMessage ?? "音源脚本未就绪")
+        }
+        let platformOrder = ["wy", "kg", "tx"]
+        let supportedPlatforms = platformOrder.filter {
+            engine.capabilities[$0]?.contains("musicUrl") == true
+        }
+        guard !supportedPlatforms.isEmpty else {
+            throw LXError.sourceUnavailable("脚本没有提供 musicUrl 接口")
+        }
+        let current = PlayerService.shared.currentTrack
+        let platform = supportedPlatforms.first(where: { $0 == current?.source }) ?? supportedPlatforms[0]
+        let track: Track
+        if let current, current.source == platform {
+            track = current
+        } else if let catalogPlatform = LXCatalogPlatform(rawValue: platform),
+                  let found = try? await LXCatalogService.search("周杰伦 晴天", platform: catalogPlatform,
+                                                                 page: 1, limit: 1),
+                  let first = found.first {
+            track = first
+        } else {
+            track = sourceCheckTrack(for: platform)
+        }
+        let declared = engine.qualityCapabilities[platform, default: []]
+            .map { Self.normalizedQuality($0) }
+            .filter { Self.qualityOrder.contains($0) }
+        // A mid tier reflects a realistic ask without paying a
+        // top-tier backend chain; fall back to the lowest
+        // declared tier when 320k is not offered.
+        let tier = declared.contains("320k") ? "320k"
+            : (declared.min(by: { Self.qualityRank($0) < Self.qualityRank($1) }) ?? "128k")
+        let startedAt = Date()
+        do {
+            let response = try await request(
+                engine: engine, source: platform, action: "musicUrl",
+                info: ["type": protocolQualityToken(tier, platform: platform, qualityCapabilities: engine.qualityCapabilities),
+                       "musicInfo": musicInfo(for: track, platform: platform,
+                                              qualities: declared.isEmpty ? [tier] : declared,
+                                              qualityCapabilities: engine.qualityCapabilities)],
+                timeout: Self.slotRetryTimeout)
+            let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+            guard let (_, data) = Self.audioURLAndData(from: response),
+                  !(data.map { Self.isPreviewResponse($0, expectedDuration: track.duration) } ?? false) else {
+                throw LXError.sourceUnavailable("音源没有返回可用的播放地址")
+            }
+            recordSlotResult(sourceID: id, success: true, durationMs: elapsedMs)
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "LX 音源",
+                message: "音源「\(source.name)」解析延迟 \(elapsedMs)ms",
+                detail: "平台：\(platform)　请求档：\(tier)　曲目：《\(track.name)》")
+            return elapsedMs
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as LXError {
+            recordSlotResult(sourceID: id, success: false,
+                             durationMs: Int(Date().timeIntervalSince(startedAt) * 1000))
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "LX 音源",
+                message: "音源「\(source.name)」延迟测试失败",
+                detail: error.localizedDescription)
+            throw error
+        } catch {
+            recordSlotResult(sourceID: id, success: false,
+                             durationMs: Int(Date().timeIntervalSince(startedAt) * 1000))
+            throw LXError.javascript(error.localizedDescription)
+        }
     }
 
     func resolveLyrics(for track: Track) async throws -> ResolvedLyrics {
@@ -2088,7 +2558,7 @@ final class LXUserAPIService: ObservableObject {
             case .noSource: return "请先在“设置 → LX 音源”中导入并启用音源"
             case .resolveFailed(let failures):
                 guard !failures.isEmpty else { return "LX 音源没有返回可播放地址" }
-                return failures.prefix(2).joined(separator: "；")
+                return "LX 解析失败：" + failures.prefix(3).joined(separator: "；")
             case .sourceUnavailable(let status):
                 return status.isEmpty ? "LX 音源尚未返回可用播放接口" : status
             case .javascript(let message): return message
@@ -2157,6 +2627,8 @@ final class LXUserAPIService: ObservableObject {
         }
         guard let payload = object as? [String: Any] else { return }
         switch action {
+        case "updateAlert", "showUpdateAlert":
+            recordUpdateNotice(engine: engine, payload: payload)
         case "init":
             engine.fallbackTask?.cancel()
             engine.fallbackTask = nil
@@ -2169,6 +2641,10 @@ final class LXUserAPIService: ObservableObject {
                 return
             }
             engine.initFailedMessage = nil
+            if let info = payload["info"] as? [String: Any],
+               let alert = info["updateAlert"] as? [String: Any] {
+                recordUpdateNotice(engine: engine, payload: alert)
+            }
             if let info = payload["info"] as? [String: Any],
                let sources = info["sources"] as? [String: Any] {
                 engine.capabilities = sources.reduce(into: [:]) { result, pair in
@@ -2200,11 +2676,35 @@ final class LXUserAPIService: ObservableObject {
             if payload["status"] as? Bool == true, let result = payload["result"] as? [String: Any] {
                 engine.pending.removeValue(forKey: requestKey)?.resume(returning: result)
             } else {
-                let message = payload["errorMessage"] as? String ?? "LX 音源没有返回有效响应"
+                let message = (payload["errorMessage"] as? String)
+                    ?? (payload["message"] as? String)
+                    ?? (payload["msg"] as? String)
+                    ?? "LX 音源没有返回有效响应"
                 engine.pending.removeValue(forKey: requestKey)?.resume(throwing: LXError.javascript(message))
             }
         default: break
         }
+    }
+
+    /// Records a script's `updateAlert` for the settings UI.
+    /// Accepts the protocol's `{log, updateUrl}` shape and the
+    /// common aliases older bridges forward.
+    private func recordUpdateNotice(engine: SourceEngine, payload: [String: Any]) {
+        let log = (payload["log"] as? String)
+            ?? (payload["message"] as? String)
+            ?? (payload["updateLog"] as? String)
+            ?? ""
+        let urlText = (payload["updateUrl"] as? String)
+            ?? (payload["url"] as? String)
+            ?? (payload["link"] as? String)
+        let url = urlText.flatMap { URL(string: $0) }
+            .flatMap { ($0.scheme == "http" || $0.scheme == "https") ? $0 : nil }
+        guard !log.isEmpty || url != nil else { return }
+        sourceUpdateNotices[engine.sourceID] = LXSourceUpdateNotice(log: log, url: url)
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "LX 音源",
+            message: "音源「\(engine.sourceName)」提示有更新",
+            detail: log.isEmpty ? (url?.absoluteString ?? "") : log)
     }
 
     private func sendScriptRequest(engine: SourceEngine, requestKey: String, url: URL, options: [String: Any]) {
@@ -2297,6 +2797,12 @@ final class LXUserAPIService: ObservableObject {
     private func request(engine: SourceEngine, source: String, action: String, info: [String: Any],
                          timeout: TimeInterval = 7) async throws -> [String: Any] {
         guard engine.context != nil else { throw LXError.noSource }
+        // A settled init failure answers at once with its real
+        // reason instead of burning the full slot timeout on a
+        // script that never registered its request handler.
+        if engine.initSettled, let failure = engine.initFailedMessage {
+            throw LXError.javascript(failure)
+        }
         guard !Task.isCancelled else { throw CancellationError() }
         let requestKey = "request__\(UUID().uuidString)"
         engine.activeCallKeys.insert(requestKey)
@@ -2304,8 +2810,12 @@ final class LXUserAPIService: ObservableObject {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 engine.pending[requestKey] = continuation
-                callJS(engine: engine, action: "request", data: ["requestKey": requestKey,
-                                                                  "data": ["source": source, "action": action, "info": info]])
+                if !callJS(engine: engine, action: "request", data: ["requestKey": requestKey,
+                                                                  "data": ["source": source, "action": action, "info": info]]) {
+                    engine.pending.removeValue(forKey: requestKey)?
+                        .resume(throwing: LXError.javascript("LX 桥接未就绪，音源请求未能发出"))
+                    return
+                }
                 Task { @MainActor [weak self, weak engine] in
                     let nanoseconds = UInt64(max(0.25, timeout) * 1_000_000_000)
                     try? await Task.sleep(nanoseconds: nanoseconds)
@@ -2371,8 +2881,9 @@ final class LXUserAPIService: ObservableObject {
         }
     }
 
-    private func callJS(engine: SourceEngine, action: String, data: Any? = nil) {
-        guard let context = engine.context, let function = context.objectForKeyedSubscript("__lx_native__") else { return }
+    @discardableResult
+    private func callJS(engine: SourceEngine, action: String, data: Any? = nil) -> Bool {
+        guard let context = engine.context, let function = context.objectForKeyedSubscript("__lx_native__") else { return false }
         let encoded: String?
         // JSONSerialization throws an Objective-C exception (not a Swift
         // Error) for a scalar passed without fragment support.  LX scripts
@@ -2418,6 +2929,7 @@ final class LXUserAPIService: ObservableObject {
         } else {
             _ = function.call(withArguments: [engine.key, action])
         }
+        return true
     }
 
     private func sourceCandidates(capabilities: [String: [String]], for track: Track, action: String = "musicUrl") -> [String] {
@@ -2652,11 +3164,7 @@ final class LXUserAPIService: ObservableObject {
                 ],
                 timeout: Self.qualityProbeTimeout
             )
-            guard let data = response["data"] as? [String: Any],
-                  let rawURL = data["url"] as? String,
-                  let url = URL(string: rawURL),
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https" else {
+            guard let (url, data) = Self.audioURLAndData(from: response) else {
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "音质探测",
                     message: "\(track.name) · 请求 \(requested) 失败",
@@ -2668,16 +3176,23 @@ final class LXUserAPIService: ObservableObject {
             // The file itself is the evidence: read its header (FLAC sample rate / bit depth) or work out
             // the real bitrate from its size. Only when the file cannot be inspected does the source's
             // own label count.
-            let label = Self.resolvedQuality(
-                data: data,
+            let label = data.map { Self.resolvedQuality(
+                data: $0,
                 requested: requested,
                 available: requestedQualities
-            )
-            let measured = await RemoteAudioInspector.measuredQuality(of: url, duration: track.duration)
+            ) } ?? "unknown"
+            let measureResult = await RemoteAudioInspector.measure(of: url, duration: track.duration)
+            let measured: String?
+            let measureNote: String
+            switch measureResult {
+            case .tier(let tier): measured = tier; measureNote = tier
+            case .unreachable: measured = nil; measureNote = "地址不可达"
+            case .inconclusive: measured = nil; measureNote = "无法读取"
+            }
             DiagnosticLogStore.shared.append(
                 level: .info, category: "音质探测",
                 message: "\(track.name) · 请求 \(requested)",
-                detail: "音源标签：\(label)\n文件实测：\(measured ?? "无法读取")\n地址：\(url.host ?? "-") · .\(url.pathExtension.isEmpty ? "-" : url.pathExtension.lowercased())"
+                detail: "音源标签：\(label)\n文件实测：\(measureNote)\n地址：\(url.host ?? "-") · .\(url.pathExtension.isEmpty ? "-" : url.pathExtension.lowercased())"
             )
             if let measured {
                 qualityProbeCache[cacheKey] = (measured, Date())
@@ -2859,6 +3374,10 @@ final class LXUserAPIService: ObservableObject {
             "singer": track.artistNames,
             "source": platform,
             "songmid": songmid,
+            // Many scripts resolve their `{id}` placeholder from
+            // `id` alone; LX Mobile's MusicInfo carries the same
+            // value under both keys.
+            "id": songmid,
             "interval": String(format: "%02d:%02d", Int(track.duration) / 60, Int(track.duration) % 60),
             "albumName": track.album.name,
             "img": track.album.picUrl ?? "",
@@ -3005,6 +3524,33 @@ final class LXUserAPIService: ObservableObject {
         return nil
     }
 
+    /// Extracts the playable URL from a musicUrl response. The
+    /// LX protocol's musicUrl returns a bare URL string; most
+    /// bridges wrap it as `data.url`, but a script (or bridge)
+    /// that passes the string through must still play instead
+    /// of failing as an invalid URL.
+    private static func audioURLAndData(from response: [String: Any]) -> (url: URL, data: [String: Any]?)? {
+        func validURL(_ value: Any?) -> URL? {
+            guard let text = value as? String,
+                  let url = URL(string: text),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else { return nil }
+            return url
+        }
+        if let data = response["data"] as? [String: Any] {
+            if let url = validURL(data["url"]) ?? validURL(data["URL"]) ?? validURL(data["link"]) {
+                return (url, data)
+            }
+        }
+        if let url = validURL(response["data"]) {
+            return (url, nil)
+        }
+        if let url = validURL(response["url"]) {
+            return (url, response["data"] as? [String: Any])
+        }
+        return nil
+    }
+
     private static func isPreviewResponse(_ data: [String: Any],
                                           expectedDuration: TimeInterval) -> Bool {
         guard expectedDuration >= 60 else { return false }
@@ -3075,43 +3621,119 @@ enum RemoteAudioInspector {
         return URLSession(configuration: config)
     }()
 
-    /// A canonical tier ("flac24bit", "flac", "320k", "128k") measured from the file, or nil when the
-    /// file cannot be fetched or recognised. `timeout` bounds the
-    /// whole probe so playback resolution never waits on a slow
-    /// CDN just to verify a label.
-    static func measuredQuality(of url: URL, duration: TimeInterval,
-                                timeout: TimeInterval = 8) async -> String? {
-        await withTaskGroup(of: String?.self) { group in
+    /// What a head probe learned. `unreachable` means the link
+    /// itself is dead (HTTP error, connection failure, or a
+    /// body too short to be audio): AVPlayer would fail on it
+    /// too, so the race should reject the URL instead of
+    /// winning on its label. `inconclusive` means the head
+    /// merely did not answer in time or was not recognised:
+    /// the label may still start playback.
+    enum HeadMeasureResult: Sendable {
+        case tier(String)
+        case unreachable
+        case inconclusive
+    }
+
+    /// Measures a canonical tier ("flac24bit", "flac", "320k",
+    /// "128k") from the file head. `timeout` bounds the whole
+    /// probe so playback resolution never waits on a slow CDN
+    /// just to verify a label; a probe that times out is
+    /// `inconclusive`, never `unreachable`.
+    static func measure(of url: URL, duration: TimeInterval,
+                        timeout: TimeInterval = 8) async -> HeadMeasureResult {
+        await withTaskGroup(of: HeadMeasureResult.self) { group in
             group.addTask { await measureHead(of: url, duration: duration) }
             group.addTask {
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                return nil
+                return .inconclusive
             }
             let first = await group.next()
             group.cancelAll()
-            return first ?? nil
+            return first ?? .inconclusive
         }
     }
 
-    private static func measureHead(of url: URL, duration: TimeInterval) async -> String? {
+    private enum HeadFetch {
+        case head([UInt8], HTTPURLResponse)
+        case unreachable
+        case inconclusive
+    }
+
+    private static func measureHead(of url: URL, duration: TimeInterval) async -> HeadMeasureResult {
+        // Some CDNs refuse Range requests (403/416) yet serve
+        // the file fine to a plain GET — the same GET AVPlayer
+        // will make. Retry once without Range before giving up
+        // on the measurement.
+        if case .head(let head, let http) = await fetchHead(of: url, ranged: true) {
+            return classifyHead(head, http: http, duration: duration).map(HeadMeasureResult.tier) ?? .inconclusive
+        }
+        switch await fetchHead(of: url, ranged: false) {
+        case .head(let head, let http):
+            return classifyHead(head, http: http, duration: duration).map(HeadMeasureResult.tier) ?? .inconclusive
+        case .unreachable:
+            return .unreachable
+        case .inconclusive:
+            return .inconclusive
+        }
+    }
+
+    private static func fetchHead(of url: URL, ranged: Bool) async -> HeadFetch {
         var request = URLRequest(url: url)
-        request.setValue("bytes=0-131071", forHTTPHeaderField: "Range")
+        if ranged { request.setValue("bytes=0-131071", forHTTPHeaderField: "Range") }
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
         // Stream and stop after the first 128 KB: a server that ignores Range would otherwise send the whole file.
-        guard let (stream, response) = try? await session.bytes(for: request),
-              let http = response as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 206 else { return nil }
+        let stream: URLSession.AsyncBytes
+        let http: HTTPURLResponse
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else { return .inconclusive }
+            stream = bytes
+            http = httpResponse
+        } catch let error as URLError {
+            return error.code == .timedOut || error.code == .cancelled ? .inconclusive : .unreachable
+        } catch {
+            return .inconclusive
+        }
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            // Range refusals get the plain-GET retry; any other
+            // HTTP failure means the link is dead.
+            if ranged, http.statusCode == 403 || http.statusCode == 416 { return .inconclusive }
+            return .unreachable
+        }
         var head: [UInt8] = []
         do {
             for try await byte in stream {
                 head.append(byte)
                 if head.count >= 131_072 { break }
             }
+        } catch let error as URLError {
+            if head.count < 32 {
+                return error.code == .timedOut || error.code == .cancelled ? .inconclusive : .unreachable
+            }
         } catch {
-            if head.count < 32 { return nil }
+            if head.count < 32 { return .inconclusive }
         }
-        guard head.count >= 32 else { return nil }
-        let bytes = Array(head.prefix(64))
-        let data = head
+        // A complete body shorter than any audio header is an
+        // error page or an empty file, not a slow file.
+        guard head.count >= 32 else { return .unreachable }
+        return .head(head, http)
+    }
+
+    private static func classifyHead(_ head: [UInt8], http: HTTPURLResponse, duration: TimeInterval) -> String? {
+        // Skip an ID3v2 tag before container checks: tagged
+        // FLAC/MP3 files otherwise classify by the tag, and a
+        // tagged FLAC was misread as MP3 and bucketed by
+        // bitrate into a lossy tier.
+        var offset = 0
+        if head.count >= 10, head[0] == 0x49, head[1] == 0x44, head[2] == 0x33 {
+            let tagSize = (Int(head[6] & 0x7F) << 21) | (Int(head[7] & 0x7F) << 14)
+                | (Int(head[8] & 0x7F) << 7) | Int(head[9] & 0x7F)
+            let hasFooter = head[5] & 0x10 != 0
+            let candidate = 10 + tagSize + (hasFooter ? 10 : 0)
+            if candidate > 0, candidate + 32 <= head.count { offset = candidate }
+        }
+        let data = Array(head.dropFirst(offset))
+        let bytes = Array(data.prefix(64))
 
         // FLAC: "fLaC", then the STREAMINFO block carries sample rate, channels and bit depth.
         if bytes.starts(with: [0x66, 0x4C, 0x61, 0x43]) {
@@ -3176,9 +3798,13 @@ enum RemoteAudioInspector {
         }
 
         // MP3: bitrate = bytes * 8 / seconds, which needs the total length and the duration.
-        let isMP3 = bytes.starts(with: [0x49, 0x44, 0x33]) || (bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0)
-        guard isMP3 else { return nil }
-        return lossyTier(totalBytes: totalLength(of: http, received: data.count), duration: duration)
+        // A bare 0xFFEx sync also matches encrypted or random
+        // heads; require a plausible frame header (valid
+        // version/layer, bitrate and sample-rate indices).
+        guard bytes.count >= 3, bytes[0] == 0xFF, bytes[1] & 0xE0 == 0xE0,
+              (bytes[1] >> 3) & 0x03 != 0x01, (bytes[1] >> 1) & 0x03 != 0x00,
+              bytes[2] >> 4 != 0x0F, (bytes[2] >> 2) & 0x03 != 0x03 else { return nil }
+        return lossyTier(totalBytes: totalLength(of: http, received: head.count), duration: duration)
     }
 
     /// Only what the header proves: more than two channels is surround, 24-bit at 176.4 kHz or

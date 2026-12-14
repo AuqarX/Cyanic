@@ -19,6 +19,7 @@ struct MoumusicIOSApp: App {
 /// same check when the app returns to the foreground.
 final class MoumusicAppDelegate: NSObject, UIApplicationDelegate {
     static let providerRefreshIdentifier = "com.jiajia2222.moumusic.provider-refresh"
+    static let sourceUpdateIdentifier = "com.jiajia2222.moumusic.source-update"
 
     func application(
         _ application: UIApplication,
@@ -35,8 +36,25 @@ final class MoumusicAppDelegate: NSObject, UIApplicationDelegate {
             }
             self.handleProviderRefresh(task)
         }
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: Self.sourceUpdateIdentifier,
+            using: nil
+        ) { task in
+            guard let task = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            self.handleSourceUpdate(task)
+        }
         scheduleProviderRefresh()
+        scheduleSourceUpdate()
         return true
+    }
+
+    func applicationDidBecomeActive(_ application: UIApplication) {
+        Task { @MainActor in
+            await LXGitHubSubscriptionStore.shared.autoUpdateIfNeeded()
+        }
     }
 
     func application(
@@ -53,6 +71,7 @@ final class MoumusicAppDelegate: NSObject, UIApplicationDelegate {
 
     func applicationDidEnterBackground(_ application: UIApplication) {
         scheduleProviderRefresh()
+        scheduleSourceUpdate()
     }
 
     private func handleProviderRefresh(_ task: BGAppRefreshTask) {
@@ -67,6 +86,26 @@ final class MoumusicAppDelegate: NSObject, UIApplicationDelegate {
     private func scheduleProviderRefresh() {
         let request = BGAppRefreshTaskRequest(identifier: Self.providerRefreshIdentifier)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 12 * 60 * 60)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    /// Daily GitHub source-subscription sync. The task only does
+    /// work when the user enabled 定时自动更新音源; the same 24h
+    /// gate runs on foreground via `autoUpdateIfNeeded`.
+    private func handleSourceUpdate(_ task: BGAppRefreshTask) {
+        scheduleSourceUpdate()
+        let work = Task { @MainActor in
+            if LXGitHubSubscriptionStore.shared.autoUpdateEnabled {
+                _ = await LXGitHubSubscriptionStore.shared.syncNow()
+            }
+            task.setTaskCompleted(success: true)
+        }
+        task.expirationHandler = { work.cancel() }
+    }
+
+    private func scheduleSourceUpdate() {
+        let request = BGAppRefreshTaskRequest(identifier: Self.sourceUpdateIdentifier)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 24 * 60 * 60)
         try? BGTaskScheduler.shared.submit(request)
     }
 }

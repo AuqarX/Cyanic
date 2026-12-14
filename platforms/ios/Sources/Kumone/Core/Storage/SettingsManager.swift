@@ -393,6 +393,7 @@ final class SettingsManager: ObservableObject {
         static let autoPauseOnRouteChange = "settings.autoPauseOnRouteChange"
         static let resumePlaybackPosition = "settings.resumePlaybackPosition"
         static let vocalSeparation = "settings.vocalSeparation"
+        static let lightweightPowerSavingMode = "cyanic.lightweightPowerSavingMode"
     }
 
     /// Legacy single-tier preference. Kept as a mirror of the Wi-Fi
@@ -573,6 +574,12 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(resumePlaybackPosition, forKey: Keys.resumePlaybackPosition) }
     }
 
+    /// 轻量省电模式：开启后跳过锁屏动态封面的下载与生成、播放前
+    /// 预解析与引擎 DSP 处理（播放侧门控读同一设置），降低发热与耗电。
+    @Published var lightweightPowerSavingMode: Bool {
+        didSet { UserDefaults.standard.set(lightweightPowerSavingMode, forKey: Keys.lightweightPowerSavingMode) }
+    }
+
     /// 人声分离：打开后播放器右侧出现人声 / 原声 / 伴奏推子。
     @Published var vocalSeparationEnabled: Bool {
         didSet {
@@ -636,6 +643,7 @@ final class SettingsManager: ObservableObject {
         // 关闭状态下把音频侧的分量也归零，避免残留上次的分离程度。
         // 只清持久化值/已存在的实例，不为此在启动路径上实例化均衡器。
         if !storedVocalSeparation { MoumusicEqualizer.clearVocalSteps() }
+        lightweightPowerSavingMode = defaults.object(forKey: Keys.lightweightPowerSavingMode) as? Bool ?? false
         // Start path monitoring only after every stored property is
         // initialized: the handler captures self, which is illegal
         // mid-initialization. Defer the monitor start itself past
@@ -701,6 +709,7 @@ final class SettingsManager: ObservableObject {
         vocalSeparationEnabled = storedVocalSeparation
         // 关闭状态下把音频侧的分量也归零，避免残留上次的分离程度。
         if !storedVocalSeparation { MoumusicEqualizer.clearVocalSteps() }
+        lightweightPowerSavingMode = defaults.object(forKey: Keys.lightweightPowerSavingMode) as? Bool ?? false
     }
 }
 
