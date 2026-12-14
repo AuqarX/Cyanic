@@ -87,6 +87,21 @@ actor QQMusicAPI {
     /// persisted so the account keeps one stable device across launches.
     private var singerDevice: SingerDevice?
     private var singerDeviceBootstrap: Task<SingerDevice, Error>?
+    /// Last device-bootstrap failure (message + time). The QIMEI/GetSession
+    /// bootstrap is retried at most once per cooldown window; without this,
+    /// every collections load re-ran the full bootstrap per section and
+    /// flooded the log with identical bootstrap-failed lines.
+    private var singerDeviceFailure: (message: String, at: Date)?
+    /// In-flight euin resolutions keyed by numeric uin, so the three
+    /// collection sections share one homepage/musicu lookup instead of
+    /// stampeding it three times (真机日志里一轮出现 12 次主页请求).
+    private var encryptedUINFlights: [String: (id: UUID, task: Task<String, Error>)] = [:]
+    /// Short-lived cache for the cookie-euin fallback. The authoritative
+    /// homepage value is cached permanently in `encryptedUINCache`; the
+    /// fallback is only trusted for a few minutes so a transient homepage
+    /// failure cannot pin a possibly-wrong euin for the whole process,
+    /// while repeated loads inside one visit do not re-run every form.
+    private var encryptedUINFallbackCache: [String: (euin: String, at: Date)] = [:]
 
     struct AccountPlaylist: Identifiable, Hashable, Sendable {
         let id: String
@@ -308,6 +323,57 @@ actor QQMusicAPI {
         }
     }
 
+    /// True when an error is task/URL cancellation rather than a real
+    /// transport failure. Collection routes must propagate cancellation
+    /// immediately: treating 已取消 as a route failure made a page exit
+    /// mid-load surface as「全部路线失败」on every section.
+    private static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        return Task.isCancelled
+    }
+
+    /// tmeLoginType for a cookie field set: explicit cookie value first,
+    /// then WeChat markers, else QQ (2). Mirrors the reference clients.
+    private static func loginType(in fields: [String: String], musicKey: String) -> Int {
+        if let raw = fields["tmeLoginType"] ?? fields["music_login_type"],
+           let value = Int(raw), (1...2).contains(value) {
+            return value
+        }
+        if musicKey.hasPrefix("W_X") || fields["wxuin"] != nil || fields["login_type"] == "2" {
+            return 1
+        }
+        return 2
+    }
+
+    /// Credential completeness snapshot for logs and refresh decisions.
+    /// Presence only — values are never logged or returned.
+    struct CredentialCompleteness: Sendable {
+        let hasMusicKey: Bool
+        let hasSKey: Bool
+        let hasPSKey: Bool
+        let hasRefreshMaterial: Bool
+        let missingWebKeys: [String]
+
+        var logDetail: String {
+            "hasMusicKey=\(hasMusicKey ? "1" : "0") hasSkey=\(hasSKey ? "1" : "0") hasPSkey=\(hasPSKey ? "1" : "0") hasRefresh=\(hasRefreshMaterial ? "1" : "0") missingWebKeys=\(missingWebKeys.joined(separator: ","))"
+        }
+    }
+
+    static func credentialCompleteness(cookie: String) -> CredentialCompleteness {
+        let fields = cookieFields(cookie)
+        func present(_ keys: [String]) -> Bool {
+            keys.contains { !(fields[$0] ?? "").isEmpty }
+        }
+        let webKeys = ["uin", "p_uin", "p_skey", "skey", "pt4_token", "qm_keyst", "qqmusic_key", "musickey", "tmeLoginType"]
+        return CredentialCompleteness(
+            hasMusicKey: present(["musickey", "qqmusic_key", "qm_keyst", "music_key", "wxskey", "wx_skey"]),
+            hasSKey: present(["skey"]),
+            hasPSKey: present(["p_skey"]),
+            hasRefreshMaterial: present(["refresh_token", "refresh_key", "psrf_qqrefresh_token", "wxrefresh_token"]),
+            missingWebKeys: webKeys.filter { (fields[$0] ?? "").isEmpty })
+    }
+
     /// Resolves the account's encrypt_uin (euin) for the musicu collection
     /// modules, which key on the encrypted form rather than the numeric
     /// uin. Same homepage endpoint the profile read uses; c6 host first
@@ -315,6 +381,28 @@ actor QQMusicAPI {
     /// value itself is never logged, only whether it was obtained.
     private func encryptedUIN(cookie: String, uin: String, gtk: Int) async throws -> String {
         if let cached = encryptedUINCache[uin], !cached.isEmpty { return cached }
+        if let flight = encryptedUINFlights[uin] {
+            return try await flight.task.value
+        }
+        let task = Task { try await self.resolveEncryptedUIN(cookie: cookie, uin: uin, gtk: gtk) }
+        let flightID = UUID()
+        encryptedUINFlights[uin] = (flightID, task)
+        defer {
+            // Only clear our own flight: a joiner resuming late must
+            // not evict a newer flight another caller already started.
+            if encryptedUINFlights[uin]?.id == flightID {
+                encryptedUINFlights[uin] = nil
+            }
+        }
+        return try await task.value
+    }
+
+    private func resolveEncryptedUIN(cookie: String, uin: String, gtk: Int) async throws -> String {
+        if let cached = encryptedUINCache[uin], !cached.isEmpty { return cached }
+        if let fallback = encryptedUINFallbackCache[uin],
+           Date().timeIntervalSince(fallback.at) < 180 {
+            return fallback.euin
+        }
         let fields = Self.cookieFields(cookie)
         var cookieEUIN: String? = nil
         var cookieEUINKey = "-"
@@ -394,10 +482,22 @@ actor QQMusicAPI {
                 URLQueryItem(name: "needNewCode", value: "0"),
             ], cookie: cookie, userAgent: userAgent),
         ]
+        // musicu GetLoginUserInfo first: it rides the same authenticated
+        // channel as the collection modules, so it can resolve the euin
+        // even when the legacy homepage cgi rejects a musickey-only
+        // session with code=1000 (the rsc cgi validates the ptlogin
+        // skey session, which web/QR logins may not carry).
+        if let musicuEUIN = try await loginUserInfoEUIN(cookie: cookie, uin: uin, fields: fields) {
+            let equal = cookieEUIN.map { $0 == musicuEUIN }
+            Self.collectionLog("收藏加密标识", detail: "source=musicu-GetLoginUserInfo len=\(musicuEUIN.count) cookieKey=\(cookieEUINKey) cookieLen=\(cookieEUIN?.count ?? 0) equal=\(equal.map { $0 ? "1" : "0" } ?? "-")")
+            encryptedUINCache[uin] = musicuEUIN
+            return musicuEUIN
+        }
         var lastCode = -1
         var homepageEUIN: String? = nil
         var homepageForm = "-"
         for form in forms {
+            try Task.checkCancellation()
             var components = URLComponents(string: "https://\(form.host)/rsc/fcgi-bin/fcg_get_profile_homepage.fcg")!
             components.queryItems = form.query
             var request = URLRequest(url: components.url!)
@@ -426,6 +526,7 @@ actor QQMusicAPI {
                     break
                 }
             } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
                 Self.collectionLog("收藏加密标识请求失败", detail: "host=\(form.host) form=\(form.name) \(error.localizedDescription)", failed: true)
             }
         }
@@ -437,9 +538,73 @@ actor QQMusicAPI {
         }
         if let cookieEUIN {
             Self.collectionLog("收藏加密标识", detail: "source=cookie(主页接口未取得 code=\(lastCode)) key=\(cookieEUINKey) len=\(cookieEUIN.count)", failed: true)
+            encryptedUINFallbackCache[uin] = (cookieEUIN, Date())
             return cookieEUIN
         }
         throw APIError.serverMessage("QQ 收藏读取失败：未能取得账号加密标识（主页接口 code \(lastCode)）")
+    }
+
+    /// euin from musicu `music.UserInfo.userInfoServer/GetLoginUserInfo`,
+    /// the authenticated login-user lookup the reference clients use for
+    /// profile data. Tries the Android device comm (authst + device
+    /// session) and then the web comm; returns nil when neither answers
+    /// with an euin-shaped field. Key names are logged, never values.
+    private func loginUserInfoEUIN(cookie: String, uin: String, fields: [String: String]) async throws -> String? {
+        let musicKey = ["musickey", "qqmusic_key", "qm_keyst", "music_key", "wxskey", "wx_skey"]
+            .compactMap { fields[$0] }.first { !$0.isEmpty } ?? ""
+        guard !musicKey.isEmpty else { return nil }
+        let loginType = Self.loginType(in: fields, musicKey: musicKey)
+        var attempts: [(name: String, comm: [String: Any], cookie: String, ua: String, referer: String?)] = []
+        var device: SingerDevice? = nil
+        do {
+            device = try await readySingerDevice()
+        } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
+            Self.collectionLog("收藏加密标识设备会话失败", detail: "\(error.localizedDescription)；GetLoginUserInfo 改用精简 comm", failed: true)
+        }
+        var androidComm: [String: Any]
+        if let device {
+            androidComm = device.commFields
+        } else {
+            androidComm = [
+                "ct": 11, "cv": 14090008, "v": 14090008, "chid": "10003505", "tmeAppID": "qqmusic",
+                "QIMEI": "", "QIMEI36": "", "OpenUDID": Self.singerLiteGUID(), "udid": Self.singerLiteGUID(),
+                "OpenUDID2": Self.singerLiteGUID(), "aid": Self.singerLiteAID(), "os_ver": "10",
+                "phonetype": "MI 6", "devicelevel": "29", "newdevicelevel": "29",
+                "rom": "xiaomi/iarim/sagit:10/eomam.200122.001/1234567:user/release-keys",
+            ]
+        }
+        androidComm["qq"] = uin
+        androidComm["authst"] = musicKey
+        androidComm["tmeLoginType"] = loginType
+        attempts.append(("android", androidComm, Self.minimalMusicCookie(fields: fields, uin: uin),
+                         "QQMusic 14090008(android 10)", nil))
+        let webComm: [String: Any] = [
+            "ct": 24, "cv": 0, "uin": Int(uin).map { $0 as Any } ?? uin,
+            "format": "json", "g_tk": Self.hash5381(musicKey),
+            "authst": musicKey, "tmeLoginType": loginType,
+        ]
+        attempts.append(("web", webComm, cookie, userAgent, "https://y.qq.com/"))
+        let euinKeys = ["euin", "encrypt_uin", "encryptUin", "encrypted_uin", "enc_uin", "encuin"]
+        for attempt in attempts {
+            try Task.checkCancellation()
+            do {
+                let outcome = try await musicuRPC(comm: attempt.comm, cookieHeader: attempt.cookie,
+                                                  userAgent: attempt.ua, referer: attempt.referer,
+                                                  module: "music.UserInfo.userInfoServer",
+                                                  method: "GetLoginUserInfo", param: [:])
+                let info = (outcome.data["info"] as? [String: Any]) ?? [:]
+                let euin = Self.text(in: info, keys: euinKeys) ?? Self.text(in: outcome.data, keys: euinKeys)
+                Self.collectionLog("收藏加密标识(musicu)", detail: "attempt=\(attempt.name) code=\(outcome.code) msg=\(outcome.message) euin=\(euin.map { "有(len=\($0.count))" } ?? "无") infoKeys=\(info.keys.sorted().joined(separator: ",")) dataKeys=\(outcome.dataKeys)", failed: outcome.code != 0)
+                if let euin, !euin.isEmpty, euin != uin, euin != "0" {
+                    return euin
+                }
+            } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
+                Self.collectionLog("收藏加密标识(musicu)请求失败", detail: "attempt=\(attempt.name) \(error.localizedDescription)", failed: true)
+            }
+        }
+        return nil
     }
 
     /// Minimal music cookie the reference clients send to u.y.qq.com and
@@ -452,7 +617,10 @@ actor QQMusicAPI {
         guard !key.isEmpty else {
             return fields.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
         }
-        return "uin=\(uin); qqmusic_uin=\(uin); qm_keyst=\(key); qqmusic_key=\(key)"
+        // The reference clients' cookie builder always carries
+        // tmeLoginType; omitting it left the homepage cgi answering
+        // code=1000 for musickey-only sessions.
+        return "uin=\(uin); qqmusic_uin=\(uin); qm_keyst=\(key); qqmusic_key=\(key); tmeLoginType=\(loginType(in: fields, musicKey: key))"
     }
 
     /// Sorted cookie key names of a Cookie header (names only, never
@@ -499,7 +667,14 @@ actor QQMusicAPI {
         request.setValue(cookie, forHTTPHeaderField: "Cookie")
         request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
+            throw error
+        }
         guard Self.isSuccess(response), let root = Self.jsonObject(from: data),
               let req = root["req_0"] as? [String: Any] else {
             Self.collectionLog("QQ \(section)(musicu) 响应无法识别", detail: "interface=\(module)/\(method) http=\((response as? HTTPURLResponse)?.statusCode ?? -1)", failed: true)
@@ -652,7 +827,13 @@ actor QQMusicAPI {
         // Actor session (automatic cookie handling disabled) so the
         // Cookie header sent is exactly the caller's string; the shared
         // session could merge its own jar cookies into the header.
-        let (data, _) = try await session.data(for: request)
+        let data: Data
+        do {
+            (data, _) = try await session.data(for: request)
+        } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
+            throw error
+        }
         guard let root = Self.jsonObject(from: data) else {
             throw APIError.invalidResponse
         }
@@ -685,6 +866,7 @@ actor QQMusicAPI {
         do {
             euin = try await encryptedUIN(cookie: cookie, uin: cred.uin, gtk: cred.gtkMusic)
         } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
             Self.collectionLog("QQ 关注歌手加密标识缺失", detail: "\(error.localizedDescription)；musicu 改试数字 HostUin，旧接口照常", failed: true)
             summaries.append("euin:missing")
         }
@@ -700,11 +882,12 @@ actor QQMusicAPI {
                 fullDevice = try await readySingerDevice()
                 Self.collectionLog("QQ 关注歌手设备会话就绪", detail: "qimei=\(fullDevice?.qimei36?.isEmpty == false ? "1" : "0") session=\(fullDevice?.sid?.isEmpty == false ? "1" : "0")")
             } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
                 Self.collectionLog("QQ 关注歌手设备会话失败", detail: "\(error.localizedDescription)；安卓全量档跳过，继续精简档", failed: true)
                 summaries.append("device:bootstrap-failed")
             }
             if let euin, let fullDevice {
-                let first = await singerMusicuAttempt(name: "android-full", comm: androidComm(cred: cred, device: fullDevice, loginType: cred.loginType),
+                let first = try await singerMusicuAttempt(name: "android-full", comm: androidComm(cred: cred, device: fullDevice, loginType: cred.loginType),
                                                       cookieHeader: Self.minimalMusicCookie(fields: cred.fields, uin: cred.uin),
                                                       userAgent: "QQMusic 14090008(android 10)", referer: nil,
                                                       hostUin: euin, hostUinForm: "euin(len=\(euin.count))", cred: cred, loginType: cred.loginType)
@@ -714,7 +897,7 @@ actor QQMusicAPI {
                     sawEmptySuccess = true
                 } else if first.code == 1000 {
                     let flipped = cred.loginType == 1 ? 2 : 1
-                    let second = await singerMusicuAttempt(name: "android-flip", comm: androidComm(cred: cred, device: fullDevice, loginType: flipped),
+                    let second = try await singerMusicuAttempt(name: "android-flip", comm: androidComm(cred: cred, device: fullDevice, loginType: flipped),
                                                            cookieHeader: Self.minimalMusicCookie(fields: cred.fields, uin: cred.uin),
                                                            userAgent: "QQMusic 14090008(android 10)", referer: nil,
                                                            hostUin: euin, hostUinForm: "euin(len=\(euin.count))", cred: cred, loginType: flipped)
@@ -726,7 +909,7 @@ actor QQMusicAPI {
                 }
             }
             if let euin {
-                let lite = await singerMusicuAttempt(name: "android-lite", comm: androidComm(cred: cred, device: nil, loginType: cred.loginType),
+                let lite = try await singerMusicuAttempt(name: "android-lite", comm: androidComm(cred: cred, device: nil, loginType: cred.loginType),
                                                      cookieHeader: Self.minimalMusicCookie(fields: cred.fields, uin: cred.uin),
                                                      userAgent: "QQMusic 14090008(android 10)", referer: nil,
                                                      hostUin: euin, hostUinForm: "euin(len=\(euin.count))", cred: cred, loginType: cred.loginType)
@@ -735,7 +918,7 @@ actor QQMusicAPI {
                     if !singers.isEmpty { return singers }
                     sawEmptySuccess = true
                 }
-                let desktop = await singerMusicuAttempt(name: "desktop", comm: Self.desktopComm(cred: cred),
+                let desktop = try await singerMusicuAttempt(name: "desktop", comm: Self.desktopComm(cred: cred),
                                                         cookieHeader: Self.minimalMusicCookie(fields: cred.fields, uin: cred.uin),
                                                         userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                                                         referer: "https://y.qq.com/",
@@ -745,7 +928,7 @@ actor QQMusicAPI {
                     if !singers.isEmpty { return singers }
                     sawEmptySuccess = true
                 }
-                let web = await singerMusicuAttempt(name: "web", comm: Self.webComm(cred: cred),
+                let web = try await singerMusicuAttempt(name: "web", comm: Self.webComm(cred: cred),
                                                     cookieHeader: Self.augmentedWebCookie(cookie: cookie, cred: cred),
                                                     userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                                                     referer: "https://y.qq.com/",
@@ -757,7 +940,7 @@ actor QQMusicAPI {
                 }
             }
             // Numeric HostUin on the strongest available Android comm.
-            let numeric = await singerMusicuAttempt(name: "android-uin", comm: androidComm(cred: cred, device: fullDevice, loginType: cred.loginType),
+            let numeric = try await singerMusicuAttempt(name: "android-uin", comm: androidComm(cred: cred, device: fullDevice, loginType: cred.loginType),
                                                     cookieHeader: Self.minimalMusicCookie(fields: cred.fields, uin: cred.uin),
                                                     userAgent: "QQMusic 14090008(android 10)", referer: nil,
                                                     hostUin: cred.uin, hostUinForm: "uin(len=\(cred.uin.count))", cred: cred, loginType: cred.loginType)
@@ -768,7 +951,7 @@ actor QQMusicAPI {
             }
         }
 
-        let legacy = await legacySingerAttempts(cookie: cookie, cred: cred)
+        let legacy = try await legacySingerAttempts(cookie: cookie, cred: cred)
         summaries.append(contentsOf: legacy.summaries)
         if let singers = legacy.singers {
             if !singers.isEmpty { return singers }
@@ -788,7 +971,7 @@ actor QQMusicAPI {
             return "登录态缺 musickey，请重新扫码或网页登录 QQ 音乐"
         }
         if cred.missingWebKeys.contains("p_skey"), cred.missingWebKeys.contains("skey") {
-            return "musicu 凭证被拒且登录态缺 p_skey/skey，请重新登录 QQ 音乐后再试"
+            return "安卓设备通道与网页通道均被拒且登录态缺 p_skey/skey，musickey 多半已失效，请重新登录 QQ 音乐后再试"
         }
         return "各形态均被官方拒绝（code 1000），多为 musickey 已失效，请重新登录 QQ 音乐后再试"
     }
@@ -854,7 +1037,7 @@ actor QQMusicAPI {
                                     gtkMusic: gtkMusic, gtkLegacy: gtkLegacy, gtkLegacySource: gtkLegacySource,
                                     gtkPSkey: gtkPSkey, cookieKeys: cookieKeys, missingWebKeys: missingWebKeys,
                                     fields: fields)
-        Self.collectionLog("QQ 收藏凭证", detail: "uinLen=\(cred.uin.count) cookieKeys=\(cookieKeys.joined(separator: ",")) missingWebKeys=\(missingWebKeys.joined(separator: ",")) musicKeySource=\(musicKeySource) loginType=\(loginType)(\(loginTypeSource)) gtkMusicSource=\(musicKeySource) gtkLegacySource=\(gtkLegacySource) hasPSkey=\(gtkPSkey != nil ? "1" : "0")")
+        Self.collectionLog("QQ 收藏凭证", detail: "uinLen=\(cred.uin.count) cookieKeys=\(cookieKeys.joined(separator: ",")) missingWebKeys=\(missingWebKeys.joined(separator: ",")) musicKeySource=\(musicKeySource) loginType=\(loginType)(\(loginTypeSource)) gtkMusicSource=\(musicKeySource) gtkLegacySource=\(gtkLegacySource) hasSkey=\((fields["skey"] ?? "").isEmpty ? "0" : "1") hasPSkey=\(gtkPSkey != nil ? "1" : "0") hasRefresh=\(Self.credentialCompleteness(cookie: cookie).hasRefreshMaterial ? "1" : "0")")
         return cred
     }
 
@@ -898,10 +1081,14 @@ actor QQMusicAPI {
     }
 
     private static func desktopComm(cred: SingerCredential) -> [String: Any] {
+        // Login-required modules validate comm.authst + tmeLoginType;
+        // the bare desktop/web comms without them were guaranteed
+        // code=1000 on RelationList regardless of the Cookie header.
         [
             "ct": 19, "cv": 2201, "chid": "0",
             "uin": Int(cred.uin).map { $0 as Any } ?? cred.uin, "g_tk": cred.gtkMusic,
             "guid": UUID().uuidString.replacingOccurrences(of: "-", with: "").uppercased(),
+            "authst": cred.musicKey, "tmeLoginType": cred.loginType,
         ]
     }
 
@@ -909,6 +1096,7 @@ actor QQMusicAPI {
         [
             "ct": 24, "cv": 4747474, "platform": "yqq.json", "chid": "0",
             "uin": Int(cred.uin).map { $0 as Any } ?? cred.uin, "g_tk": cred.gtkMusic, "g_tk_new_20200303": cred.gtkMusic,
+            "authst": cred.musicKey, "tmeLoginType": cred.loginType,
         ]
     }
 
@@ -943,7 +1131,7 @@ actor QQMusicAPI {
 
     private func singerMusicuAttempt(name: String, comm: [String: Any], cookieHeader: String,
                                      userAgent: String, referer: String?, hostUin: String, hostUinForm: String,
-                                     cred: SingerCredential, loginType: Int) async -> SingerAttemptResult {
+                                     cred: SingerCredential, loginType: Int) async throws -> SingerAttemptResult {
         let pageSize = 100
         var singers: [FollowedSinger] = []
         var seen: Set<String> = []
@@ -959,6 +1147,7 @@ actor QQMusicAPI {
                                                      userAgent: userAgent, referer: referer,
                                                      hostUin: hostUin, from: page * pageSize, size: pageSize)
             } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
                 Self.collectionLog("QQ 关注歌手(musicu)", detail: "attempt=\(name) comm=ct\(ct)/cv\(cv) commKeys=\(commKeys) authstKey=\(hasAuthst ? cred.musicKeySource : "-") loginType=\(loginType)(\(loginType == cred.loginType ? cred.loginTypeSource : "flipped")) hostUinForm=\(hostUinForm) sentCookieKeys=\(Self.cookieKeyList(cookieHeader)) page=\(page + 1) transportError=\(error.localizedDescription)", failed: true)
                 return SingerAttemptResult(singers: nil, code: -1, summary: "transport")
             }
@@ -1062,7 +1251,7 @@ actor QQMusicAPI {
         let referer: String
     }
 
-    private func legacySingerAttempts(cookie: String, cred: SingerCredential) async -> (singers: [FollowedSinger]?, summaries: [String]) {
+    private func legacySingerAttempts(cookie: String, cred: SingerCredential) async throws -> (singers: [FollowedSinger]?, summaries: [String]) {
         let webCookie = Self.augmentedWebCookie(cookie: cookie, cred: cred)
         let minimalCookie = Self.minimalMusicCookie(fields: cred.fields, uin: cred.uin)
         let variants: [LegacySingerVariant] = [
@@ -1079,7 +1268,7 @@ actor QQMusicAPI {
         var summaries: [String] = []
         var sawEmptySuccess = false
         for variant in variants {
-            let result = await legacySingerVariant(variant: variant, cred: cred)
+            let result = try await legacySingerVariant(variant: variant, cred: cred)
             summaries.append("\(variant.name):\(result.summary)")
             if let singers = result.singers {
                 if !singers.isEmpty { return (singers, summaries) }
@@ -1090,7 +1279,7 @@ actor QQMusicAPI {
     }
 
     private func legacySingerVariant(variant: LegacySingerVariant,
-                                     cred: SingerCredential) async -> SingerAttemptResult {
+                                     cred: SingerCredential) async throws -> SingerAttemptResult {
         var singers: [FollowedSinger] = []
         var seen: Set<String> = []
         for page in 1...4 {
@@ -1122,6 +1311,7 @@ actor QQMusicAPI {
                 root = fetched.root
                 http = fetched.http
             } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
                 Self.collectionLog("QQ 关注歌手(旧接口)", detail: "attempt=\(variant.name) host=\(variant.host) gtkKey=\(variant.gtkSource) gtkNewKey=\(cred.musicKeySource) hostUinForm=\(variant.hostUin == "0" ? "0" : "uin(len=\(cred.uin.count))") sentCookieKeys=\(Self.cookieKeyList(variant.cookie)) page=\(page) transportError=\(error.localizedDescription)", failed: true)
                 return SingerAttemptResult(singers: nil, code: -1, summary: "transport")
             }
@@ -1155,7 +1345,14 @@ actor QQMusicAPI {
         request.setValue(referer, forHTTPHeaderField: "Referer")
         request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
+            throw error
+        }
         let http = (response as? HTTPURLResponse)?.statusCode ?? -1
         guard let root = Self.jsonObject(from: data) else {
             throw APIError.invalidResponse
@@ -1208,6 +1405,12 @@ actor QQMusicAPI {
         if let singerDevice, let expiry = singerDevice.qimeiExpiry, expiry > Date(), singerDevice.sid != nil {
             return singerDevice
         }
+        // Negative cache: a failed bootstrap (e.g. QIMEI proxy outage)
+        // is retried at most once per cooldown instead of on every
+        // collection section of every load.
+        if let failure = singerDeviceFailure, Date().timeIntervalSince(failure.at) < 300 {
+            throw APIError.serverMessage(failure.message)
+        }
         var device = singerDevice ?? Self.loadSingerDevice() ?? SingerDevice()
         Self.saveSingerDevice(device)
         let session = self.session
@@ -1233,10 +1436,17 @@ actor QQMusicAPI {
         }
         singerDeviceBootstrap = task
         defer { singerDeviceBootstrap = nil }
-        let ready = try await task.value
-        singerDevice = ready
-        Self.saveSingerDevice(ready)
-        return ready
+        do {
+            let ready = try await task.value
+            singerDevice = ready
+            singerDeviceFailure = nil
+            Self.saveSingerDevice(ready)
+            return ready
+        } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
+            singerDeviceFailure = (error.localizedDescription, Date())
+            throw error
+        }
     }
 
     private static func loadSingerDevice() -> SingerDevice? {
@@ -1257,7 +1467,14 @@ actor QQMusicAPI {
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "comm": device.commFields, "req_0": ["module": module, "method": method, "param": param],
         ])
-        let (bytes, response) = try await session.data(for: request)
+        let bytes: Data
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.data(for: request)
+        } catch {
+            if isCancellation(error) { throw CancellationError() }
+            throw error
+        }
         guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status) else {
             throw APIError.serverMessage("QQ 音乐设备会话 HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)")
         }
@@ -1336,8 +1553,13 @@ actor QQMusicAPI {
         let (bytes, response) = try await session.data(for: request)
         let http = response as? HTTPURLResponse
         let outer = jsonObject(from: bytes)
-        let inner = outer?["data"] as? [String: Any]
-        let data = inner?["data"] as? [String: Any]
+        // The proxy wraps the QIMEI payload as a JSON *string* in
+        // outer.data ({"code":0,"data":"{\"code\":0,\"data\":{...}}"}).
+        // Casting it straight to a dictionary always failed, so the
+        // bootstrap reported 设备验证失败（0） even on HTTP 200 success
+        // and the Android channel never obtained uid/sid.
+        let inner = jsonDictionary(outer?["data"])
+        let data = jsonDictionary(inner?["data"]) ?? inner
         guard http?.statusCode == 200, let q16 = identifierText(data?["q16"]), let q36 = identifierText(data?["q36"]) else {
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -1347,8 +1569,10 @@ actor QQMusicAPI {
                 throw SingerQimeiClockError(serverTime: serverTime)
             }
             let code = identifierText(inner?["code"]) ?? identifierText(outer?["code"]) ?? String(http?.statusCode ?? 0)
+            collectionLog("QQ 设备验证(QIMEI)失败", detail: "http=\(http?.statusCode ?? -1) outerKeys=\((outer ?? [:]).keys.sorted().joined(separator: ",")) innerKeys=\((inner ?? [:]).keys.sorted().joined(separator: ",")) dataKeys=\((data ?? [:]).keys.sorted().joined(separator: ",")) code=\(code)", failed: true)
             throw APIError.serverMessage("QQ 音乐设备验证失败（\(code)）")
         }
+        collectionLog("QQ 设备验证(QIMEI)成功", detail: "q16=len\(q16.count) q36=len\(q36.count)")
         device.qimei = q16
         device.qimei36 = q36
         device.qimeiExpiry = Date().addingTimeInterval(86_400)
@@ -1390,12 +1614,33 @@ actor QQMusicAPI {
         return text.isEmpty ? nil : text
     }
 
-    /// 关注 / 取消关注歌手（`fcg_order_singer_add` / `fcg_order_singer_del`）。
-    /// 写后由服务层用 musicu 关注列表回读确认，写接口本身补齐身份参数并留日志。
+    /// Dictionary from a value that may itself be a JSON string (the
+    /// QIMEI proxy double-wraps its payload this way).
+    private static func jsonDictionary(_ value: Any?) -> [String: Any]? {
+        if let dictionary = value as? [String: Any] { return dictionary }
+        if let text = value as? String, let data = text.data(using: .utf8) {
+            return jsonObject(from: data)
+        }
+        return nil
+    }
+
+    /// 关注 / 取消关注歌手。主路线是网页端同款的
+    /// `Concern.ConcernSystemServer/cgi_concern_user_v2`（u6 musics.fcg
+    /// ag-1 信封，Coda 同款实现）：它用 musickey 会话即可写，不依赖
+    /// ptlogin skey。老 cgi `fcg_order_singer_add/del` 只作兜底——它
+    /// 校验 skey 会话，musickey-only 登录态一律回 not login。
+    /// 写后由服务层用 musicu 关注列表回读确认。
     func setSingerFollowed(mid: String, followed: Bool, cookie: String) async throws {
+        let cred = try singerCredential(cookie: cookie)
+        do {
+            try await webConcernWrite(mid: mid, followed: followed, cookie: cookie, cred: cred)
+            return
+        } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
+            Self.collectionLog(followed ? "QQ 关注歌手(Concern)失败，转旧接口" : "QQ 取消关注歌手(Concern)失败，转旧接口", detail: error.localizedDescription, failed: true)
+        }
         // Same legacy signing split as the read path: g_tk hashes the
         // ptlogin skey, g_tk_new_20200303 the musickey.
-        let cred = try singerCredential(cookie: cookie)
         let path = followed ? "fcg_order_singer_add.fcg" : "fcg_order_singer_del.fcg"
         let webCookie = Self.augmentedWebCookie(cookie: cookie, cred: cred)
         let root = try await legacyGET(
@@ -1427,6 +1672,268 @@ actor QQMusicAPI {
         }
     }
 
+    // MARK: 关注歌手 Concern 写通道（网页端同款）
+
+    /// Follow/unfollow through `Concern.ConcernSystemServer` on the
+    /// u6 musics.fcg ag-1 envelope — the write path y.qq.com itself
+    /// uses, ported from Coda's QQMusicCollectionTransport. It
+    /// authenticates with the musickey session (g_tk_new hashes the
+    /// musickey; g_tk hashes skey when present, else the musickey),
+    /// so it works for web/QR logins that carry no p_skey/skey.
+    private func webConcernWrite(mid: String, followed: Bool, cookie: String, cred: SingerCredential) async throws {
+        let data = try await webArtistCall(
+            method: "cgi_concern_user_v2",
+            param: ["opertype": followed ? 0 : 1, "source": 0,
+                    "userinfo": ["userid": mid, "usertype": 1], "encrypt_singerid": 1],
+            cookie: cookie, cred: cred)
+        Self.collectionLog(followed ? "QQ 关注歌手(Concern)" : "QQ 取消关注歌手(Concern)",
+                           detail: "interface=Concern.ConcernSystemServer/cgi_concern_user_v2 opertype=\(followed ? 0 : 1) dataKeys=\(data.keys.sorted().joined(separator: ",")) \(Self.credentialCompleteness(cookie: cookie).logDetail)")
+    }
+
+    /// One ConcernSystemServer call over the website's zzc/ag-1
+    /// envelope: AES-GCM body, SHA-1-derived zzc signature, XOR-masked
+    /// response. The transport key/masks are the published protocol
+    /// constants of that endpoint (same constants as Coda's port of
+    /// yakult-green-tea/qq-music-api, MIT).
+    private func webArtistCall(method: String, param: [String: Any],
+                               cookie: String, cred: SingerCredential) async throws -> [String: Any] {
+        let owner: Any = cred.uin.count < 14 ? (Int(cred.uin) ?? 0) as Any : cred.uin
+        let comm: [String: Any] = [
+            "cv": 4747474, "ct": 24, "format": "json", "inCharset": "utf-8", "outCharset": "utf-8",
+            "notice": 0, "platform": "yqq.json", "needNewCode": 1, "uin": owner,
+            "g_tk": cred.gtkLegacy, "g_tk_new_20200303": cred.gtkMusic,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: [
+            "comm": comm, "req_0": ["module": "Concern.ConcernSystemServer", "method": method, "param": param],
+        ])
+        let key = SymmetricKey(data: Data([189, 48, 95, 16, 208, 255, 116, 182, 239, 84, 218, 184, 53, 181, 225, 207]))
+        let sealed = try AES.GCM.seal(body, using: key)
+        guard let ciphertext = sealed.combined else { throw APIError.invalidResponse }
+        var components = URLComponents(string: "https://u6.y.qq.com/cgi-bin/musics.fcg")!
+        components.queryItems = [
+            URLQueryItem(name: "_", value: String(Int(Date().timeIntervalSince1970 * 1000))),
+            URLQueryItem(name: "encoding", value: "ag-1"),
+            URLQueryItem(name: "sign", value: Self.webSignature(body)),
+        ]
+        var request = URLRequest(url: components.url!, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.augmentedWebCookie(cookie: cookie, cred: cred), forHTTPHeaderField: "Cookie")
+        request.httpBody = ciphertext.base64EncodedData()
+        try Task.checkCancellation()
+        let bytes: Data
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.data(for: request)
+        } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
+            throw error
+        }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw APIError.serverMessage("QQ 关注歌手失败（Concern HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)）")
+        }
+        let mask: [UInt8] = [122, 63, 140, 29, 94, 155, 47, 10, 108, 77, 126, 139, 31, 58, 92, 157, 14, 43, 111, 74, 129]
+        let decoded = Data(bytes.enumerated().map { $0.element ^ mask[$0.offset % mask.count] })
+        guard let root = Self.jsonObject(from: decoded) ?? Self.jsonObject(from: Data(String(decoding: decoded, as: UTF8.self).utf8)),
+              let block = root["req_0"] as? [String: Any] else {
+            throw APIError.invalidResponse
+        }
+        let rootCode = Self.integer(in: root, keys: ["code"]) ?? 0
+        let blockCode = Self.integer(in: block, keys: ["code"]) ?? -1
+        let data = (block["data"] as? [String: Any]) ?? [:]
+        Self.collectionLog("QQ 关注歌手(Concern)响应", detail: "method=\(method) http=\(http.statusCode) rootCode=\(rootCode) code=\(blockCode) dataKeys=\(data.keys.sorted().joined(separator: ","))", failed: blockCode != 0)
+        if blockCode == 1000 || rootCode == 1000 { throw APIError.unavailable }
+        guard rootCode == 0, blockCode == 0 else {
+            throw APIError.serverMessage("QQ 关注歌手失败（Concern code \(blockCode)）")
+        }
+        return data
+    }
+
+    private static func webSignature(_ body: Data) -> String {
+        let digest = Array(Insecure.SHA1.hash(data: body))
+        let hex = Array(digest.map { String(format: "%02X", $0) }.joined())
+        let prefix = String([23, 14, 6, 36, 16, 7, 19].map { hex[$0] })
+        let suffix = String([16, 1, 32, 12, 19, 27, 8, 5].map { hex[$0] })
+        let mask: [UInt8] = [89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179]
+        let middle = Data(zip(digest, mask).map { $0 ^ $1 }).base64EncodedString().filter { !"/+=".contains($0) }
+        return ("zzc" + prefix + middle + suffix).lowercased()
+    }
+
+    // MARK: 收藏专辑写入与状态
+
+    /// Whether the account has collected an album, via the official
+    /// `AlbumFavRead/IsAlbumFan` state probe (data.m_fan[mid]).
+    func albumCollectedState(mid: String, cookie: String) async throws -> Bool {
+        let cred = try singerCredential(cookie: cookie)
+        let owner: Any = Int(cred.uin).map { $0 as Any } ?? cred.uin
+        let data = try await deviceCollectionCall(
+            module: "music.musicasset.AlbumFavRead", method: "IsAlbumFan",
+            param: ["uin": owner, "v_albumMid": [mid]], cred: cred)
+        guard let fan = (data["m_fan"] as? [String: Any])?[mid] as? NSNumber,
+              CFGetTypeID(fan) == CFBooleanGetTypeID() else {
+            Self.collectionLog("QQ 专辑收藏状态响应无法识别", detail: "interface=music.musicasset.AlbumFavRead/IsAlbumFan dataKeys=\(data.keys.sorted().joined(separator: ","))", failed: true)
+            throw APIError.invalidResponse
+        }
+        return fan.boolValue
+    }
+
+    /// 收藏 / 取消收藏专辑：musicu `music.musicasset.AlbumFavWrite`
+    /// （FavAlbum / CancelFavAlbum，param uin=数字 uin + v_albumMid，
+    /// 与 Coda 同款形态）走安卓设备通道；失败时换 euin 形态再试。
+    /// 写后由服务层用 IsAlbumFan 回读确认。
+    func setAlbumCollected(mid: String, collected: Bool, cookie: String) async throws {
+        let cred = try singerCredential(cookie: cookie)
+        let method = collected ? "FavAlbum" : "CancelFavAlbum"
+        let owner: Any = Int(cred.uin).map { $0 as Any } ?? cred.uin
+        do {
+            try await albumFavWrite(method: method, owner: owner, ownerForm: "uin", mid: mid, cred: cred)
+            return
+        } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
+            Self.collectionLog(collected ? "QQ 收藏专辑写入(uin 形态)失败，换 euin 形态" : "QQ 取消收藏专辑写入(uin 形态)失败，换 euin 形态", detail: error.localizedDescription, failed: true)
+        }
+        let euin = try await encryptedUIN(cookie: cookie, uin: cred.uin, gtk: cred.gtkMusic)
+        try await albumFavWrite(method: method, owner: euin, ownerForm: "euin", mid: mid, cred: cred)
+    }
+
+    private func albumFavWrite(method: String, owner: Any, ownerForm: String, mid: String, cred: SingerCredential) async throws {
+        let data = try await deviceCollectionCall(
+            module: "music.musicasset.AlbumFavWrite", method: method,
+            param: ["uin": owner, "v_albumMid": [mid]], cred: cred)
+        let result = Self.integer(in: data, keys: ["result", "ret", "code"]) ?? 0
+        let failed = ((data["v_failedAlbumId"] as? [Any] ?? []) + (data["v_failedAlbumMid"] as? [Any] ?? []))
+            .compactMap { Self.text($0) }
+        Self.collectionLog(method == "FavAlbum" ? "QQ 收藏专辑(musicu)" : "QQ 取消收藏专辑(musicu)",
+                           detail: "interface=music.musicasset.AlbumFavWrite/\(method) ownerForm=\(ownerForm) result=\(result) failed=\(failed.joined(separator: ",")) dataKeys=\(data.keys.sorted().joined(separator: ","))", failed: result != 0 || !failed.isEmpty)
+        guard result == 0, failed.isEmpty else {
+            throw APIError.serverMessage(method == "FavAlbum" ? "QQ 收藏专辑失败（result \(result)）" : "QQ 取消收藏专辑失败（result \(result)）")
+        }
+    }
+
+    /// One collection RPC on the Android device channel (QIMEI +
+    /// GetSession uid/sid + qq/authst/tmeLoginType comm), the channel
+    /// the reference clients use for login-required modules. Returns
+    /// the module `data` object; a non-zero module code throws.
+    private func deviceCollectionCall(module: String, method: String, param: [String: Any],
+                                      cred: SingerCredential) async throws -> [String: Any] {
+        var device: SingerDevice? = nil
+        do {
+            device = try await readySingerDevice()
+        } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
+            Self.collectionLog("QQ 收藏写入设备会话失败", detail: "\(error.localizedDescription)；改用精简 comm", failed: true)
+        }
+        let comm = androidComm(cred: cred, device: device, loginType: cred.loginType)
+        let outcome = try await musicuRPC(comm: comm,
+                                          cookieHeader: Self.minimalMusicCookie(fields: cred.fields, uin: cred.uin),
+                                          userAgent: "QQMusic 14090008(android 10)", referer: nil,
+                                          module: module, method: method, param: param)
+        Self.collectionLog("QQ 收藏写入(musicu)", detail: "interface=\(module)/\(method) device=\(device != nil ? "1" : "0") http=\(outcome.http) code=\(outcome.code) msg=\(outcome.message) dataKeys=\(outcome.dataKeys)", failed: outcome.code != 0)
+        if outcome.code == 1000 { throw APIError.unavailable }
+        guard outcome.code == 0 else {
+            throw APIError.serverMessage("QQ 收藏写入失败（\(method) code \(outcome.code)）")
+        }
+        return outcome.data
+    }
+
+    // MARK: 凭证刷新
+
+    /// Renews the musickey with the saved refresh material through
+    /// `music.login.LoginServer/Login` on the device channel (the
+    /// official renewal route; Coda's renewCredential uses the same
+    /// call). Accepts both the QR-login field names (refresh_token /
+    /// openid / unionid) and the web-login psrf_* equivalents.
+    /// Returns the merged cookie with the renewed key, or nil when
+    /// there is no refresh material or QQ rejects it. Presence and
+    /// result codes are logged; values never are.
+    func refreshSession(cookie: String) async -> String? {
+        let fields = Self.cookieFields(cookie)
+        let completeness = Self.credentialCompleteness(cookie: cookie)
+        guard completeness.hasRefreshMaterial else {
+            Self.collectionLog("QQ 凭证刷新跳过", detail: "无刷新材料 \(completeness.logDetail)", failed: true)
+            return nil
+        }
+        let cred: SingerCredential
+        do {
+            cred = try singerCredential(cookie: cookie)
+        } catch {
+            Self.collectionLog("QQ 凭证刷新跳过", detail: "凭证不可用 \(error.localizedDescription)", failed: true)
+            return nil
+        }
+        let param: [String: Any] = [
+            "openid": fields["openid"] ?? fields["psrf_qqopenid"] ?? "",
+            "refresh_token": fields["refresh_token"] ?? fields["psrf_qqrefresh_token"] ?? fields["wxrefresh_token"] ?? "",
+            "str_musicid": cred.uin,
+            "musickey": cred.musicKey,
+            "unionid": fields["unionid"] ?? fields["psrf_qqunionid"] ?? fields["wxunionid"] ?? "",
+            "refresh_key": fields["refresh_key"] ?? "",
+            "loginMode": 2,
+        ]
+        var device: SingerDevice? = nil
+        do {
+            device = try await readySingerDevice()
+        } catch {
+            Self.collectionLog("QQ 凭证刷新设备会话失败", detail: "\(error.localizedDescription)；改用精简 comm", failed: true)
+        }
+        let comm = androidComm(cred: cred, device: device, loginType: cred.loginType)
+        let outcome: SingerCallOutcome
+        do {
+            outcome = try await musicuRPC(comm: comm,
+                                          cookieHeader: Self.minimalMusicCookie(fields: cred.fields, uin: cred.uin),
+                                          userAgent: "QQMusic 14090008(android 10)", referer: nil,
+                                          module: "music.login.LoginServer", method: "Login", param: param)
+        } catch {
+            Self.collectionLog("QQ 凭证刷新请求失败", detail: error.localizedDescription, failed: true)
+            return nil
+        }
+        let data = outcome.data
+        let newKey = Self.text(in: data, keys: ["musickey"]) ?? ""
+        let newID = Self.text(in: data, keys: ["str_musicid", "musicid"]) ?? ""
+        Self.collectionLog("QQ 凭证刷新", detail: "interface=music.login.LoginServer/Login device=\(device != nil ? "1" : "0") http=\(outcome.http) code=\(outcome.code) msg=\(outcome.message) newKey=\(newKey.isEmpty ? "0" : "1") idMatch=\(newID == cred.uin ? "1" : "0") dataKeys=\(outcome.dataKeys) \(completeness.logDetail)", failed: outcome.code != 0 || newKey.isEmpty)
+        guard outcome.code == 0, !newKey.isEmpty, newID.isEmpty || newID == cred.uin else {
+            return nil
+        }
+        var merged = fields
+        merged["musickey"] = newKey
+        merged["qm_keyst"] = newKey
+        merged["qqmusic_key"] = newKey
+        if let euin = Self.text(in: data, keys: ["encryptUin", "euin", "encrypt_uin"]), !euin.isEmpty {
+            merged["encryptUin"] = euin
+            merged["euin"] = euin
+            encryptedUINCache[cred.uin] = euin
+        }
+        if let refreshToken = Self.text(in: data, keys: ["refresh_token"]), !refreshToken.isEmpty {
+            merged["refresh_token"] = refreshToken
+            merged["psrf_qqrefresh_token"] = refreshToken
+        }
+        if let refreshKey = Self.text(in: data, keys: ["refresh_key"]), !refreshKey.isEmpty {
+            merged["refresh_key"] = refreshKey
+        }
+        if let openID = Self.text(in: data, keys: ["openid"]), !openID.isEmpty {
+            merged["openid"] = openID
+            merged["psrf_qqopenid"] = openID
+        }
+        if let unionID = Self.text(in: data, keys: ["unionid"]), !unionID.isEmpty {
+            merged["unionid"] = unionID
+            merged["psrf_qqunionid"] = unionID
+        }
+        let created = Self.text(in: data, keys: ["musickeyCreateTime"]) ?? String(Int(Date().timeIntervalSince1970))
+        merged["musickeyCreateTime"] = created
+        merged["psrf_musickey_createtime"] = created
+        if let lifetime = Self.text(in: data, keys: ["keyExpiresIn"]), !lifetime.isEmpty {
+            merged["keyExpiresIn"] = lifetime
+        }
+        if let loginType = Self.integer(in: data, keys: ["loginType"]), (1...2).contains(loginType) {
+            merged["music_login_type"] = String(loginType)
+            merged["tmeLoginType"] = String(loginType)
+        }
+        return merged.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+    }
+
     /// 收藏的专辑：musicu `music.musicasset.AlbumFavRead/CgiGetAlbumFavInfo`
     /// 为主（现有通道 + 安卓通道各一档），老 cgi
     /// `fcg_get_profile_order_asset`（reqtype=2）两变体兜底。
@@ -1451,6 +1958,7 @@ actor QQMusicAPI {
         do {
             euin = try await encryptedUIN(cookie: cookie, uin: auth.uin, gtk: auth.gtk)
         } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
             Self.collectionLog("QQ 收藏专辑加密标识缺失", detail: "\(error.localizedDescription)；跳过 musicu 两档，直接试旧接口", failed: true)
             summaries.append("euin:missing")
         }
@@ -1463,12 +1971,13 @@ actor QQMusicAPI {
                 if musicu.accountEmpty { sawAccountEmpty = true }
                 parseMissRaw = max(parseMissRaw, musicu.parseMissRaw)
             } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
                 if error.localizedDescription.contains("已失效") { throw error }
                 Self.collectionLog("QQ 收藏专辑 musicu 路线失败", detail: error.localizedDescription, failed: true)
                 summaries.append("musicu:fail")
             }
             if !cred.musicKey.isEmpty {
-                let android = await androidCollectedAlbums(euin: euin, cred: cred)
+                let android = try await androidCollectedAlbums(euin: euin, cred: cred)
                 summaries.append("android:\(android.summary)")
                 if !android.albums.isEmpty { return android.albums }
                 if android.accountEmpty { sawAccountEmpty = true }
@@ -1478,7 +1987,7 @@ actor QQMusicAPI {
             }
         }
 
-        let legacy = await legacyCollectedAlbums(cookie: cookie, auth: auth, cred: cred)
+        let legacy = try await legacyCollectedAlbums(cookie: cookie, auth: auth, cred: cred)
         summaries.append(contentsOf: legacy.summaries)
         if !legacy.albums.isEmpty { return legacy.albums }
         if legacy.accountEmpty { sawAccountEmpty = true }
@@ -1544,11 +2053,12 @@ actor QQMusicAPI {
     /// uin field while AlbumFavRead keys on the euin parameter; when
     /// those disagree the module answers total=0, so this channel is
     /// tried before falling back to the legacy cgi.
-    private func androidCollectedAlbums(euin: String, cred: SingerCredential) async -> (albums: [CollectedAlbum], accountEmpty: Bool, parseMissRaw: Int, summary: String) {
+    private func androidCollectedAlbums(euin: String, cred: SingerCredential) async throws -> (albums: [CollectedAlbum], accountEmpty: Bool, parseMissRaw: Int, summary: String) {
         var device: SingerDevice? = nil
         do {
             device = try await readySingerDevice()
         } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
             Self.collectionLog("QQ 收藏专辑设备会话失败", detail: "\(error.localizedDescription)；安卓档改用精简 comm", failed: true)
         }
         let comm = androidComm(cred: cred, device: device, loginType: cred.loginType)
@@ -1567,6 +2077,7 @@ actor QQMusicAPI {
                                               module: "music.musicasset.AlbumFavRead", method: "CgiGetAlbumFavInfo",
                                               param: ["euin": euin, "offset": page * pageSize, "size": pageSize])
             } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
                 Self.collectionLog("QQ 收藏专辑(musicu)", detail: "attempt=android commKeys=\(comm.keys.sorted().joined(separator: ",")) authstKey=\(cred.musicKeySource) loginType=\(cred.loginType)(\(cred.loginTypeSource)) sentCookieKeys=\(Self.cookieKeyList(cookieHeader)) page=\(page + 1) transportError=\(error.localizedDescription)", failed: true)
                 return (albums, false, parseMissRaw, "transport")
             }
@@ -1598,7 +2109,7 @@ actor QQMusicAPI {
 
     private func legacyCollectedAlbums(cookie: String,
                                        auth: (uin: String, gtk: Int, hasCredential: Bool),
-                                       cred: SingerCredential) async -> (albums: [CollectedAlbum], accountEmpty: Bool, parseMissRaw: Int, summaries: [String]) {
+                                       cred: SingerCredential) async throws -> (albums: [CollectedAlbum], accountEmpty: Bool, parseMissRaw: Int, summaries: [String]) {
         let variants = [
             LegacyAlbumVariant(name: "legacy-identity", cookie: cookie, minimal: false),
             LegacyAlbumVariant(name: "legacy-minimal", cookie: Self.minimalMusicCookie(fields: cred.fields, uin: cred.uin), minimal: true),
@@ -1607,7 +2118,7 @@ actor QQMusicAPI {
         var sawAccountEmpty = false
         var parseMissRaw = 0
         for variant in variants {
-            let result = await legacyAlbumVariant(variant: variant, auth: auth)
+            let result = try await legacyAlbumVariant(variant: variant, auth: auth)
             summaries.append("\(variant.name):\(result.summary)")
             if !result.albums.isEmpty { return (result.albums, false, parseMissRaw, summaries) }
             if result.accountEmpty { sawAccountEmpty = true }
@@ -1617,7 +2128,7 @@ actor QQMusicAPI {
     }
 
     private func legacyAlbumVariant(variant: LegacyAlbumVariant,
-                                    auth: (uin: String, gtk: Int, hasCredential: Bool)) async -> (albums: [CollectedAlbum], accountEmpty: Bool, parseMissRaw: Int, summary: String) {
+                                    auth: (uin: String, gtk: Int, hasCredential: Bool)) async throws -> (albums: [CollectedAlbum], accountEmpty: Bool, parseMissRaw: Int, summary: String) {
         var albums: [CollectedAlbum] = []
         var seen: Set<String> = []
         var sawTotalZero = false
@@ -1648,6 +2159,7 @@ actor QQMusicAPI {
                     query: query,
                     cookie: variant.cookie)
             } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
                 Self.collectionLog("QQ 收藏专辑(旧接口)", detail: "attempt=\(variant.name) sentCookieKeys=\(Self.cookieKeyList(variant.cookie)) page=\(page + 1) transportError=\(error.localizedDescription)", failed: true)
                 return (albums, false, parseMissRaw, "transport")
             }
@@ -1712,12 +2224,14 @@ actor QQMusicAPI {
             }
             return musicu
         } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
             let primary = error
             if primary.localizedDescription.contains("已失效") { throw primary }
             Self.collectionLog("QQ 收藏歌单 musicu 路线失败，转旧接口", detail: primary.localizedDescription, failed: true)
             do {
                 return try await legacyCollectedPlaylists(cookie: cookie, auth: auth)
             } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
                 throw APIError.serverMessage("QQ 收藏歌单读取失败（\(primary.localizedDescription)；旧接口：\(error.localizedDescription)）")
             }
         }
@@ -1799,11 +2313,13 @@ actor QQMusicAPI {
             try await musicuSetPlaylistCollected(id: id, collected: collected, euin: euin, cookie: cookie, auth: auth)
             return
         } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
             let primary = error
             Self.collectionLog("QQ 收藏歌单写入 musicu 路线失败，转旧接口", detail: primary.localizedDescription, failed: true)
             do {
                 try await legacySetPlaylistCollected(id: id, collected: collected, cookie: cookie, auth: auth)
             } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
                 throw APIError.serverMessage("\(collected ? "QQ 收藏歌单失败" : "QQ 取消收藏失败")（\(primary.localizedDescription)；旧接口：\(error.localizedDescription)）")
             }
         }
@@ -1813,16 +2329,34 @@ actor QQMusicAPI {
                                             auth: (uin: String, gtk: Int, hasCredential: Bool)) async throws {
         let method = collected ? "FavPlaylist" : "CancelFavPlaylist"
         let playlistID: Any = Int(id).map { $0 as Any } ?? id
-        let data = try await musicuCollection(
-            module: "music.musicasset.PlaylistFavWrite", method: method,
-            param: ["uin": euin, "v_playlistId": [playlistID]],
-            cookie: cookie, auth: auth, section: collected ? "收藏歌单" : "取消收藏歌单")
-        let result = Self.integer(in: data, keys: ["result", "ret", "code"]) ?? 0
-        let failedIDs = (data["v_failedPlaylistId"] as? [Any] ?? []).compactMap { Self.text($0) }
-        Self.collectionLog(collected ? "QQ 收藏歌单(musicu)" : "QQ 取消收藏歌单(musicu)", detail: "interface=music.musicasset.PlaylistFavWrite/\(method) code=0 result=\(result) failed=\(failedIDs.joined(separator: ",")) dataKeys=\(data.keys.sorted().joined(separator: ","))", failed: result != 0 || failedIDs.contains(id))
-        guard result == 0, !failedIDs.contains(id) else {
-            throw APIError.serverMessage(collected ? "QQ 收藏歌单失败（result \(result)）" : "QQ 取消收藏失败（result \(result)）")
+        // Read keys on the euin, but the reference write clients pass
+        // the numeric uin as the owner; try euin first (this app's
+        // proven read form), then numeric, before the legacy cgi.
+        let owners: [(form: String, value: Any)] = [
+            ("euin", euin),
+            ("uin", Int(auth.uin).map { $0 as Any } ?? auth.uin),
+        ]
+        var lastError: Error?
+        for owner in owners {
+            do {
+                let data = try await musicuCollection(
+                    module: "music.musicasset.PlaylistFavWrite", method: method,
+                    param: ["uin": owner.value, "v_playlistId": [playlistID]],
+                    cookie: cookie, auth: auth, section: collected ? "收藏歌单" : "取消收藏歌单")
+                let result = Self.integer(in: data, keys: ["result", "ret", "code"]) ?? 0
+                let failedIDs = (data["v_failedPlaylistId"] as? [Any] ?? []).compactMap { Self.text($0) }
+                Self.collectionLog(collected ? "QQ 收藏歌单(musicu)" : "QQ 取消收藏歌单(musicu)", detail: "interface=music.musicasset.PlaylistFavWrite/\(method) ownerForm=\(owner.form) code=0 result=\(result) failed=\(failedIDs.joined(separator: ",")) dataKeys=\(data.keys.sorted().joined(separator: ","))", failed: result != 0 || failedIDs.contains(id))
+                guard result == 0, !failedIDs.contains(id) else {
+                    throw APIError.serverMessage(collected ? "QQ 收藏歌单失败（result \(result)）" : "QQ 取消收藏失败（result \(result)）")
+                }
+                return
+            } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
+                lastError = error
+                Self.collectionLog(collected ? "QQ 收藏歌单写入失败" : "QQ 取消收藏歌单写入失败", detail: "ownerForm=\(owner.form) \(error.localizedDescription)", failed: true)
+            }
         }
+        throw lastError ?? APIError.invalidResponse
     }
 
     /// 老 cgi 收藏 / 取消收藏歌单（`fcg_qm_order_diss`，optype 1=收藏 2=取消）。
@@ -2207,8 +2741,26 @@ actor QQMusicAPI {
                 setCookieValue(musicKey, for: "qm_keyst")
                 setCookieValue(musicKey, for: "qqmusic_key")
             }
-            if let musicID = Self.text(data["musicid"]), !musicID.isEmpty {
+            if let musicID = Self.text(data["str_musicid"]) ?? Self.text(data["musicid"]), !musicID.isEmpty {
                 setCookieValue(musicID, for: "uin")
+                setCookieValue(musicID, for: "str_musicid")
+            }
+            // Keep the full credential set QQ issues here: encryptUin
+            // keys the collection modules, and openid/refresh_token/
+            // refresh_key are what musickey renewal needs later.
+            // Dropping them (the old behaviour) left QR sessions with
+            // no euin and no way to renew an expired key.
+            for key in ["encryptUin", "openid", "unionid", "refresh_token", "refresh_key", "musickeyCreateTime", "keyExpiresIn"] {
+                if let value = Self.text(data[key]), !value.isEmpty {
+                    setCookieValue(value, for: key)
+                }
+            }
+            if let euin = Self.text(data["encryptUin"]), !euin.isEmpty {
+                setCookieValue(euin, for: "euin")
+            }
+            if let loginType = Self.integer(in: data, keys: ["loginType"]), (1...2).contains(loginType) {
+                setCookieValue(String(loginType), for: "music_login_type")
+                setCookieValue(String(loginType), for: "tmeLoginType")
             }
         }
 
@@ -2255,6 +2807,7 @@ actor QQMusicAPI {
         guard Self.hasMusicCredential(Self.cookieFields(cookieHeader())) else {
             throw APIError.oauthFailed
         }
+        Self.oauthLog("登录凭证完整性", Self.credentialCompleteness(cookie: cookieHeader()).logDetail)
     }
 
     /// Resolve an authorized QQ Music URL through the account session. A
@@ -2744,7 +3297,15 @@ actor QQMusicAPI {
             "pt2gguin", "pt4_token", "qqmusic_uin", "qqmusic_key", "qm_keyst",
             "music_key", "wxskey", "wx_skey", "musickey", "musicid", "loginUin",
             "pskey", "pt_login_sig", "pt4_aid", "ptnick", "nick", "nickname",
-            "psrf_access_token", "psrf_qq_access_token", "psrf_qqopenid"
+            "psrf_access_token", "psrf_qq_access_token", "psrf_qqopenid",
+            // Full credential set: euin keys the collection modules and
+            // the refresh fields are what musickey renewal needs. The
+            // old allow-list dropped all of these after QR login.
+            "str_musicid", "encryptUin", "euin", "openid", "unionid",
+            "refresh_token", "refresh_key", "musickeyCreateTime", "keyExpiresIn",
+            "music_login_type", "tmeLoginType",
+            "psrf_qqrefresh_token", "psrf_qqunionid", "psrf_musickey_createtime",
+            "wxrefresh_token", "wxunionid"
         ])
         var selected: [String: HTTPCookie] = [:]
         for cookie in cookieStorage.cookies ?? [] where allowed.contains(cookie.name) {
@@ -2784,16 +3345,19 @@ actor QQMusicAPI {
     }
 
     private static func mergedCookie(original: String, response: HTTPURLResponse?) -> String? {
-        guard let response,
-              let header = response.allHeaderFields.first(where: {
-                  String(describing: $0.key).lowercased() == "set-cookie"
-              })?.value else { return nil }
+        guard let response, let url = response.url else { return nil }
+        // Parse Set-Cookie with HTTPCookie: splitting the combined
+        // header on "," corrupts values whose Expires attribute
+        // contains a comma and silently drops rotated credentials.
+        var headers: [String: String] = [:]
+        for (key, value) in response.allHeaderFields {
+            headers[String(describing: key)] = String(describing: value)
+        }
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
+        guard !cookies.isEmpty else { return nil }
         var values = cookieFields(original)
-        let text = String(describing: header)
-        for part in text.split(separator: ",") {
-            let pair = part.split(separator: ";", maxSplits: 1).first.map(String.init) ?? ""
-            let fields = pair.split(separator: "=", maxSplits: 1).map(String.init)
-            if fields.count == 2 { values[fields[0].trimmingCharacters(in: .whitespaces)] = fields[1] }
+        for cookie in cookies where !cookie.value.isEmpty {
+            values[cookie.name] = cookie.value
         }
         return values.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
     }

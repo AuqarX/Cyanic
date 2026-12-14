@@ -224,13 +224,15 @@ enum QishuiMapping {
             artists = list.map {
                 ArtistRef(id: QishuiFields.int($0["id"]) ?? 0,
                           name: QishuiFields.text($0["name"]) ?? "",
-                          picUrl: QishuiFields.imageURL($0["avatar"]) ?? QishuiFields.imageURL($0["url_cover"]))
+                          picUrl: QishuiFields.imageURL($0["avatar"]) ?? QishuiFields.imageURL($0["url_cover"]),
+                          providerID: QishuiFields.text($0["id"]))
             }
         } else if let list = object["singers"] as? [[String: Any]] {
             artists = list.map {
                 ArtistRef(id: QishuiFields.int($0["id"]) ?? 0,
                           name: QishuiFields.text($0["name"]) ?? "",
-                          picUrl: QishuiFields.imageURL($0["avatar"]))
+                          picUrl: QishuiFields.imageURL($0["avatar"]),
+                          providerID: QishuiFields.text($0["id"]))
             }
         } else if let artist = QishuiFields.text(object["artist"] ?? object["singer"]) {
             artists = [ArtistRef(id: 0, name: artist)]

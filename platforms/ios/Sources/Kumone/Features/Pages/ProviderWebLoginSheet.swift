@@ -145,28 +145,16 @@ struct ProviderWebLoginSheet: View {
             return
         }
         isReadingCookies = true
-        store.getAllCookies { cookies in
-            var values: [String: String] = [:]
-            for cookie in cookies where provider.accepts(domain: cookie.domain) {
-                values[cookie.name] = cookie.value
+        Task { @MainActor in
+            let header = await settledCookieHeader(from: store, settleSeconds: 3)
+            guard provider.looksLoggedIn(header) else {
+                let names = header.split(separator: ";").compactMap { $0.split(separator: "=").first.map { String($0).trimmingCharacters(in: .whitespaces) } }.joined(separator: ",")
+                DiagnosticLogStore.shared.append(level: .warning, category: "\(provider.title)登录", message: "网页登录未检测到登录状态", detail: "cookies=\(names)")
+                isReadingCookies = false
+                errorMessage = "还没有检测到\(provider.title)登录状态，请先完成手机号/网页登录后再点“登录完成”"
+                return
             }
-            let snapshot = values
-            let header = values
-                .sorted { $0.key < $1.key }
-                .map { "\($0.key)=\($0.value)" }
-                .joined(separator: "; ")
-
-            Task { @MainActor in
-                let accepted = provider.looksLoggedIn(header)
-                guard accepted else {
-                    let names = header.split(separator: ";").compactMap { $0.split(separator: "=").first.map { String($0).trimmingCharacters(in: .whitespaces) } }.joined(separator: ",")
-                    DiagnosticLogStore.shared.append(level: .warning, category: "\(provider.title)登录", message: "网页登录未检测到登录状态", detail: "cookies=\(names) | t.len=\(snapshot["t"]?.count ?? -1) KugooID=\(snapshot["KugooID"] ?? "-") kg_login=\(snapshot["kg_login"] ?? "-") UserName.len=\(snapshot["UserName"]?.count ?? -1)")
-                    isReadingCookies = false
-                    errorMessage = "还没有检测到\(provider.title)登录状态，请先完成手机号/网页登录后再点“登录完成”"
-                    return
-                }
-                await signIn(cookie: provider.normalized(header))
-            }
+            await signIn(cookie: provider.normalized(header))
         }
     }
 
@@ -180,23 +168,97 @@ struct ProviderWebLoginSheet: View {
             }
             let header = await cookieHeader(from: store)
             if provider.looksLoggedIn(header) {
-                await signIn(cookie: provider.normalized(header))
-                return
+                // Do not sign in on the first musickey sighting: the
+                // ptlogin redirect chain sets p_skey/skey/p_uin on
+                // .qq.com a moment after y.qq.com sets qqmusic_key,
+                // and signing in immediately persisted a session
+                // without them (真机: missingWebKeys=p_uin,p_skey,
+                // skey,pt4_token). Settle briefly, merging snapshots,
+                // until the ptlogin keys arrive or the window ends.
+                let settled = await settledCookieHeader(from: store, settleSeconds: 6, initial: header)
+                if provider.looksLoggedIn(settled) {
+                    await signIn(cookie: provider.normalized(settled))
+                    return
+                }
             }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
     }
 
+    /// Polls the cookie store for up to `settleSeconds`, merging every
+    /// snapshot (later non-empty values win per name, broad-domain
+    /// values preferred), and returns early once the QQ ptlogin keys
+    /// (p_skey or skey) are present. For non-QQ providers this is a
+    /// single read.
+    @MainActor
+    private func settledCookieHeader(from store: WKHTTPCookieStore, settleSeconds: Double,
+                                     initial: String = "") async -> String {
+        var merged = Self.cookieFields(initial)
+        let deadline = Date().addingTimeInterval(settleSeconds)
+        while true {
+            let snapshot = await cookieFields(from: store)
+            for (name, value) in snapshot where !value.isEmpty {
+                merged[name] = value
+            }
+            let header = merged.sorted { $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            if provider != .qqMusic { return header }
+            // Nothing to settle for until a music credential exists.
+            if !provider.looksLoggedIn(header) { return header }
+            if !(merged["p_skey"] ?? "").isEmpty || !(merged["skey"] ?? "").isEmpty {
+                DiagnosticLogStore.shared.append(level: .info, category: "\(provider.title)登录", message: "网页登录凭证已完整", detail: QQMusicAPI.credentialCompleteness(cookie: header).logDetail)
+                return header
+            }
+            if Date() >= deadline || Task.isCancelled {
+                DiagnosticLogStore.shared.append(level: .warning, category: "\(provider.title)登录", message: "网页登录凭证未等到 p_skey/skey", detail: QQMusicAPI.credentialCompleteness(cookie: header).logDetail)
+                return header
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+    }
+
     private func cookieHeader(from store: WKHTTPCookieStore) async -> String {
+        await cookieFields(from: store).sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    /// All provider cookies in the store, deduplicated by name with
+    /// the broad-domain (.qq.com/.y.qq.com) value preferred over a
+    /// host-only one and empty values never overwriting real ones.
+    /// The old last-write-wins merge could keep a stale host-scoped
+    /// value and drop the ptlogin session cookie.
+    private func cookieFields(from store: WKHTTPCookieStore) async -> [String: String] {
         await withCheckedContinuation { continuation in
             store.getAllCookies { cookies in
-                var values: [String: String] = [:]
+                var selected: [String: HTTPCookie] = [:]
                 for cookie in cookies where self.provider.accepts(domain: cookie.domain) {
-                    values[cookie.name] = cookie.value
+                    guard let current = selected[cookie.name] else {
+                        selected[cookie.name] = cookie
+                        continue
+                    }
+                    if Self.preferCookie(cookie, over: current) {
+                        selected[cookie.name] = cookie
+                    }
                 }
-                continuation.resume(returning: values.sorted { $0.key < $1.key }
-                    .map { "\($0.key)=\($0.value)" }.joined(separator: "; "))
+                continuation.resume(returning: selected.mapValues(\.value))
             }
+        }
+    }
+
+    private static func preferCookie(_ candidate: HTTPCookie, over current: HTTPCookie) -> Bool {
+        if candidate.value.isEmpty != current.value.isEmpty { return !candidate.value.isEmpty }
+        let candidateBroad = candidate.domain.hasPrefix(".")
+        let currentBroad = current.domain.hasPrefix(".")
+        if candidateBroad != currentBroad { return candidateBroad }
+        if candidate.path.count != current.path.count { return candidate.path.count > current.path.count }
+        return candidate.domain.count < current.domain.count
+    }
+
+    private static func cookieFields(_ header: String) -> [String: String] {
+        header.split(separator: ";").reduce(into: [String: String]()) { result, item in
+            let pair = item.split(separator: "=", maxSplits: 1).map(String.init)
+            guard pair.count == 2 else { return }
+            result[pair[0].trimmingCharacters(in: .whitespaces)] = pair[1]
         }
     }
 

@@ -4,15 +4,22 @@ struct ArtistRef: Codable, Hashable, Identifiable, Sendable {
     let id: Int
     let name: String
     let picUrl: String?
+    /// 平台原生歌手 ID 的文本形（QQ singermid / 酷狗 singerid /
+    /// 汽水 artist id）。QQ 的 singermid 是字母数字串、装不进
+    /// Int 型 `id`，此前随歌曲一起被丢弃，导致从歌曲/搜索进
+    /// 歌手页时关注解析不到歌手账号。解析歌曲时把原生 ID
+    /// 存在这里，歌手页关注/简介直接用它，不再靠名字猜。
+    var providerID: String? = nil
 
-    init(id: Int, name: String, picUrl: String? = nil) {
+    init(id: Int, name: String, picUrl: String? = nil, providerID: String? = nil) {
         self.id = id
         self.name = name
         self.picUrl = picUrl
+        self.providerID = providerID
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, picUrl, img1v1Url, avatar, cover
+        case id, name, picUrl, img1v1Url, avatar, cover, providerID
     }
 
     init(from decoder: Decoder) throws {
@@ -23,6 +30,8 @@ struct ArtistRef: Codable, Hashable, Identifiable, Sendable {
             ?? (try? c.decode(String.self, forKey: .img1v1Url))
             ?? (try? c.decode(String.self, forKey: .avatar))
             ?? (try? c.decode(String.self, forKey: .cover))
+        // 旧缓存没有此字段，缺省为 nil，不影响解码。
+        providerID = try? c.decodeIfPresent(String.self, forKey: .providerID)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -30,6 +39,7 @@ struct ArtistRef: Codable, Hashable, Identifiable, Sendable {
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
         try c.encodeIfPresent(picUrl, forKey: .picUrl)
+        try c.encodeIfPresent(providerID, forKey: .providerID)
     }
 }
 

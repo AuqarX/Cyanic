@@ -54,6 +54,10 @@ final class SearchViewModel: ObservableObject {
         let neteaseID: Int?
         let source: LXCatalogPlatform
         var avatarURL: String?
+        /// 平台原生歌手 ID（QQ mid / 酷狗 singerid / 汽水 id），
+        /// 从搜索歌曲的歌手引用带出，点进歌手页时直接传入，
+        /// 关注/简介不用再靠名字解析。
+        var providerID: String? = nil
     }
 
     struct AlbumResult: Hashable, Identifiable {
@@ -457,12 +461,18 @@ final class SearchViewModel: ObservableObject {
                         name: name,
                         neteaseID: artist.id > 0 && trackSource == .wy ? artist.id : nil,
                         source: trackSource,
-                        avatarURL: artist.picUrl
+                        avatarURL: artist.picUrl,
+                        providerID: artist.providerID
+                            ?? (artist.id > 0 && trackSource != .wy ? String(artist.id) : nil)
                     ))
-                } else if let avatarURL = artist.picUrl,
-                          let index = artistResults.firstIndex(where: { $0.id == key }),
-                          artistResults[index].avatarURL == nil {
-                    artistResults[index].avatarURL = avatarURL
+                } else if let index = artistResults.firstIndex(where: { $0.id == key }) {
+                    if artistResults[index].avatarURL == nil, let avatarURL = artist.picUrl {
+                        artistResults[index].avatarURL = avatarURL
+                    }
+                    if artistResults[index].providerID == nil {
+                        artistResults[index].providerID = artist.providerID
+                            ?? (artist.id > 0 && trackSource != .wy ? String(artist.id) : nil)
+                    }
                 }
             }
 
@@ -1286,7 +1296,7 @@ struct SearchView: View {
                     source: artist.source,
                     name: artist.name,
                     avatarURL: artist.avatarURL,
-                    artistID: nil
+                    artistID: artist.providerID
                 )) {
                     artistCard(artist)
                 }

@@ -60,8 +60,12 @@ struct LXAlbumDetailView: View {
         albumID ?? "name:\(albumName)|artist:\(artistName)"
     }
 
+    /// Official QQ collect state once read back; nil until known, in
+    /// which case the local mirror drives the button.
+    @State private var officialFavorite: Bool?
+
     private var isFavorite: Bool {
-        favorites.contains(kind: .album, source: source.rawValue, providerID: providerID)
+        officialFavorite ?? favorites.contains(kind: .album, source: source.rawValue, providerID: providerID)
     }
 
     private var filteredTracks: [Track] {
@@ -127,6 +131,10 @@ struct LXAlbumDetailView: View {
         .task(id: "\(source.rawValue)-\(albumID ?? "")-\(albumName)-\(artistName)") {
             await model.load(source: source, albumID: albumID,
                              albumName: albumName, artistName: artistName)
+            if source == .tx, let albumID, !albumID.isEmpty,
+               let state = await OfficialCollectionsService.albumCollectedState(platform: .tx, albumID: albumID) {
+                officialFavorite = state
+            }
         }
         #if os(iOS)
         .fullScreenCover(item: $previewImage) { image in
@@ -266,6 +274,27 @@ struct LXAlbumDetailView: View {
     }
 
     private func toggleFavorite() {
+        // QQ albums sync through the official AlbumFavWrite endpoint
+        // (write → IsAlbumFan read-back → local mirror). The local
+        // toggle remains for platforms without an official album
+        // collect route wired here, and when the album has no
+        // provider id to write against.
+        if source == .tx, let albumID, !albumID.isEmpty,
+           OfficialCollectionsService.isLoggedIn(.tx) {
+            let target = !isFavorite
+            Task {
+                do {
+                    try await OfficialCollectionsService.setAlbumCollected(
+                        platform: .tx, albumID: albumID, name: albumName,
+                        coverURL: coverURL, artistName: artistName, collected: target)
+                    officialFavorite = target
+                    ToastCenter.shared.show(target ? "已收藏专辑" : "已取消收藏专辑")
+                } catch {
+                    ToastCenter.shared.show(error.localizedDescription)
+                }
+            }
+            return
+        }
         let added = favorites.toggle(
             kind: .album,
             source: source.rawValue,

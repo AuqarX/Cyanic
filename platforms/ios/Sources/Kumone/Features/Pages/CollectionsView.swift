@@ -38,6 +38,10 @@ struct CollectionsView: View {
     @State private var platform: CollectionPlatform = .wy
     @State private var loadState: LoadState = .idle
     @State private var collections = OfficialCollectionsService.Collections()
+    /// Monotonic load generation: overlapping loads (.task, onAppear,
+    /// retry, pull-to-refresh) must not let a stale or cancelled load
+    /// overwrite a newer result with a failure state.
+    @State private var loadGeneration = 0
 
     @EnvironmentObject private var account: AccountStore
     @StateObject private var favorites = FavoritesStore.shared
@@ -161,6 +165,8 @@ struct CollectionsView: View {
     // MARK: - Loading
 
     private func load() async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
         guard let lx = platform.lxPlatform,
               OfficialCollectionsService.hasOfficialAccount(lx) else {
             loadState = .loaded
@@ -173,9 +179,16 @@ struct CollectionsView: View {
         }
         loadState = .loading
         do {
-            collections = try await OfficialCollectionsService.loadCollections(platform: lx)
+            let loaded = try await OfficialCollectionsService.loadCollections(platform: lx)
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            collections = loaded
             loadState = .loaded
+        } catch is CancellationError {
+            // Page exit / platform switch cancelled this load; the
+            // newer load (or the next appearance) owns the state.
+            return
         } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             loadState = .failed(error.localizedDescription)
         }
     }

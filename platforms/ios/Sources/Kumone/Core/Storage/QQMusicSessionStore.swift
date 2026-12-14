@@ -39,6 +39,14 @@ final class QQMusicSessionStore: ObservableObject {
 
     private let keychainService = "com.moumusic.qqmusic.session"
     private var storedCookie: String?
+    /// Single-flight musickey renewal plus its failure cooldown, so a
+    /// rejected refresh is not retried on every collections load.
+    private var refreshTask: (id: UUID, task: Task<String?, Never>)?
+    private var refreshRetryAt: Date?
+    /// Last successful renewal this launch. Renewal cannot mint an
+    /// skey/p_skey (LoginServer only rotates the musickey), so a
+    /// missing-skey session must not re-renew on every read.
+    private var lastRenewalAt: Date?
 
     private init() {
         storedCookie = ProviderSessionSupport.readCookie(service: keychainService)
@@ -102,6 +110,13 @@ final class QQMusicSessionStore: ObservableObject {
         applyCounts(profile)
         isLoggedIn = true
         sessionRevision &+= 1
+        DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐登录", message: "登录凭证完整性", detail: QQMusicAPI.credentialCompleteness(cookie: storedCookie ?? cookie).logDetail)
+        // A fresh web/QR session may carry only a musickey; renew it
+        // once in the background so collection reads start from a
+        // complete, long-lived credential.
+        Task { @MainActor [weak self] in
+            _ = await self?.freshCookie()
+        }
         refreshVIP()
     }
 
@@ -114,8 +129,88 @@ final class QQMusicSessionStore: ObservableObject {
         }
     }
 
+    /// Cookie for account reads, renewed first when the saved session
+    /// is incomplete (no skey/p_skey) or its musickey is expired /
+    /// near expiry and refresh material exists. Renewal goes through
+    /// the official LoginServer route; on failure the saved cookie
+    /// is returned unchanged and the caller surfaces QQ's rejection.
+    func freshCookie() async -> String? {
+        guard let storedCookie else { return nil }
+        guard needsRenewal(storedCookie) else { return storedCookie }
+        if let refreshTask { return await refreshTask.task.value ?? storedCookie }
+        if let refreshRetryAt, refreshRetryAt > Date() { return storedCookie }
+        let snapshot = storedCookie
+        let task = Task { @MainActor [weak self] () -> String? in
+            guard let self else { return nil }
+            guard let renewed = await QQMusicAPI.shared.refreshSession(cookie: snapshot) else {
+                if self.storedCookie == snapshot {
+                    self.refreshRetryAt = Date().addingTimeInterval(300)
+                }
+                return nil
+            }
+            guard self.storedCookie == snapshot else { return self.storedCookie }
+            try? ProviderSessionSupport.writeCookie(renewed, service: self.keychainService)
+            self.storedCookie = renewed
+            self.refreshRetryAt = nil
+            self.lastRenewalAt = Date()
+            self.sessionRevision &+= 1
+            DiagnosticLogStore.shared.append(level: .info, category: "QQ 音乐登录", message: "凭证已自动续期", detail: QQMusicAPI.credentialCompleteness(cookie: renewed).logDetail)
+            return renewed
+        }
+        let refreshID = UUID()
+        refreshTask = (refreshID, task)
+        defer {
+            if refreshTask?.id == refreshID { refreshTask = nil }
+        }
+        return await task.value ?? storedCookie
+    }
+
+    /// Renew when the musickey is expired / within six hours of
+    /// expiry, or when the ptlogin keys are missing (web/QR sessions
+    /// that only carry a musickey) and the musickey is not fresh:
+    /// renewal rotates the musickey and backfills euin/refresh
+    /// fields, but it cannot mint an skey, so a just-renewed session
+    /// must not renew again on the next read. Without refresh
+    /// material there is nothing to renew with, so the saved cookie
+    /// is used as-is.
+    private func needsRenewal(_ cookie: String) -> Bool {
+        let completeness = QQMusicAPI.credentialCompleteness(cookie: cookie)
+        guard completeness.hasRefreshMaterial, completeness.hasMusicKey else { return false }
+        let fields = cookie.split(separator: ";").reduce(into: [String: String]()) { result, item in
+            let pair = item.split(separator: "=", maxSplits: 1).map(String.init)
+            guard pair.count == 2 else { return }
+            result[pair[0].trimmingCharacters(in: .whitespaces)] = pair[1].trimmingCharacters(in: .whitespaces)
+        }
+        let now = Date().timeIntervalSince1970
+        // musickeyCreateTime is epoch seconds; tolerate a
+        // millisecond value from a future server change.
+        var created = (fields["musickeyCreateTime"] ?? fields["psrf_musickey_createtime"]).flatMap(Double.init)
+        if let value = created, value > 1_000_000_000_000 { created = value / 1000 }
+        let lifetime = fields["keyExpiresIn"].flatMap(Double.init)
+        if let created, created > 0 {
+            let expiry = created + (lifetime ?? 7 * 24 * 3600)
+            if now + 6 * 3600 >= expiry { return true }
+            if !completeness.hasSKey && !completeness.hasPSKey {
+                let renewedRecently = lastRenewalAt.map { now - $0.timeIntervalSince1970 < 12 * 3600 } ?? false
+                return now - created > 12 * 3600 && !renewedRecently
+            }
+            return false
+        }
+        // Unknown musickey age: renew a missing-skey session once
+        // per launch to normalize it; a complete session with an
+        // unknown age is left alone.
+        if !completeness.hasSKey && !completeness.hasPSKey {
+            return lastRenewalAt == nil
+        }
+        return false
+    }
+
     func refreshProfile() async {
-        guard let storedCookie else { return }
+        guard storedCookie != nil else { return }
+        // Renew an incomplete/expired musickey first; the profile
+        // endpoint rejecting an expired key must not strand the
+        // session when QQ can still renew it.
+        guard let storedCookie = await freshCookie() else { return }
         let revision = sessionRevision
         guard let profile = try? await QQMusicAPI.shared.profile(cookie: storedCookie) else {
             guard self.storedCookie == storedCookie, sessionRevision == revision else { return }
@@ -148,6 +243,10 @@ final class QQMusicSessionStore: ObservableObject {
     }
 
     func signOut() {
+        refreshTask?.task.cancel()
+        refreshTask = nil
+        refreshRetryAt = nil
+        lastRenewalAt = nil
         ProviderSessionSupport.deleteCookie(service: keychainService)
         storedCookie = nil
         profileName = nil

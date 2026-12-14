@@ -95,6 +95,10 @@ struct LXArtistDetailView: View {
     /// still being read back.
     @State private var followState: Bool?
     @State private var followBusy = false
+    /// Official biography (or honest basic-info fallback) for the
+    /// info sheet; nil until the brief load finishes, during which
+    /// the sheet shows the same basic-info fallback.
+    @State private var artistBrief: String?
 
     private var effectiveArtistID: String? {
         if let artistID, !artistID.isEmpty { return artistID }
@@ -227,6 +231,7 @@ struct LXArtistDetailView: View {
         .task(id: "\(source.rawValue)-\(artistID ?? artistName)") {
             await model.load(source: source, artistName: artistName, artistID: artistID)
             await refreshFollowState()
+            await loadBrief()
         }
         .sheet(isPresented: $showInfo) {
             ArtistInfoSheet(
@@ -234,7 +239,10 @@ struct LXArtistDetailView: View {
                 imageURL: resolvedImageURL,
                 alias: source.displayName,
                 detailLine: model.tracks.isEmpty ? nil : "\(model.tracks.count) 首歌曲",
-                brief: nil
+                // 官方简介未到之前先给官方目录基本信息，
+                // 不再显示「暂无艺人简介」。
+                brief: artistBrief ?? LXCatalogService.basicArtistInfo(
+                    source: source, name: artistName, tracks: model.tracks)
             )
         }
         .navigationDestination(isPresented: $showAllSongs) {
@@ -249,33 +257,37 @@ struct LXArtistDetailView: View {
 
     // MARK: - Follow (official sync + local mirror)
 
-    /// Resolves the official artist id when the entry did not carry one:
-    /// Qishui/NetEase ids ride on the loaded tracks' artist refs; QQ/Kugou
-    /// resolve through catalogue singer search.
+    /// Resolves the official artist id when the entry did not carry
+    /// one. Order: (1) the loaded tracks' artist refs — QQ mid /
+    /// Kugou singerid / Qishui & NetEase ids now ride on the songs
+    /// themselves; (2) the platform's official singer/song search
+    /// (LXCatalogService.resolveArtistID, exact-name verified);
+    /// (3) Qishui's collected-artist list as a last resort. Follow
+    /// only proceeds when one route identifies the singer.
     private func resolveArtistIDIfNeeded() async {
         guard effectiveArtistID == nil else { return }
-        switch source {
-        case .sd, .wy:
-            let target = artistName.lowercased()
-            for track in model.tracks {
-                for artist in track.artists where artist.id > 0 {
-                    let name = artist.name.lowercased()
-                    if name == target || name.contains(target) || target.contains(name) {
-                        resolvedArtistID = String(artist.id)
-                        return
-                    }
-                }
-            }
-            if source == .sd, let credential = QishuiSessionStore.shared.credential,
-               let artists = try? await QishuiCatalogService.collectedArtists(credential: credential),
-               let match = artists.first(where: { $0.name == artistName }) {
-                resolvedArtistID = match.id
-            }
-        case .tx, .kg:
-            resolvedArtistID = await LXCatalogService.resolveArtistID(source: source, name: artistName)
-        case .aggregate:
-            break
+        if let id = LXCatalogService.artistID(fromTracks: model.tracks, name: artistName) {
+            resolvedArtistID = id
+            return
         }
+        resolvedArtistID = await LXCatalogService.resolveArtistID(source: source, name: artistName)
+        if resolvedArtistID == nil, source == .sd,
+           let credential = QishuiSessionStore.shared.credential,
+           let artists = try? await QishuiCatalogService.collectedArtists(credential: credential),
+           let match = artists.first(where: { $0.name == artistName }) {
+            resolvedArtistID = match.id
+        }
+    }
+
+    /// Loads the official biography for the info sheet. Resolves
+    /// the singer id first (same routes as follow), then asks the
+    /// platform's official detail endpoint; the service falls back
+    /// to official catalogue basic info when no biography exists.
+    private func loadBrief() async {
+        await resolveArtistIDIfNeeded()
+        artistBrief = await LXCatalogService.artistBrief(
+            source: source, name: artistName,
+            artistID: effectiveArtistID, tracks: model.tracks)
     }
 
     /// Reads the official follow state back (official wins) and mirrors it
@@ -385,7 +397,12 @@ struct LXArtistDetailView: View {
                 if model.isLoading {
                     ToastCenter.shared.show(String(localized: "正在刷新"))
                 } else {
-                    Task { await model.load(source: source, artistName: artistName, artistID: artistID) }
+                    Task {
+                        artistBrief = nil
+                        await model.load(source: source, artistName: artistName, artistID: artistID)
+                        await refreshFollowState()
+                        await loadBrief()
+                    }
                 }
             }
         ]
@@ -400,6 +417,8 @@ struct LXArtistDetailView: View {
             name: artistName,
             subtitle: source.displayName,
             detailLine: model.tracks.isEmpty ? nil : "\(model.tracks.count) 首歌曲",
+            // 三圆钮居中：简介（i）、播放、收藏（星）。
+            // 随机播放圆钮已删，随机播放保留在右上「…」菜单。
             buttons: [
                 ArtistHeroButton(id: "info", systemImage: "info", accessibilityLabel: "艺人简介") {
                     showInfo = true
@@ -407,10 +426,6 @@ struct LXArtistDetailView: View {
                 ArtistHeroButton(id: "play", systemImage: "play.fill", isProminent: true,
                                  isDisabled: model.tracks.isEmpty, accessibilityLabel: "播放热门歌曲") {
                     player.play(tracks: model.tracks, source: .none)
-                },
-                ArtistHeroButton(id: "shuffle", systemImage: "shuffle",
-                                 isDisabled: model.tracks.isEmpty, accessibilityLabel: "随机播放") {
-                    player.play(tracks: model.tracks.shuffled(), source: .none)
                 },
                 ArtistHeroButton(id: "follow", systemImage: isFollowed ? "star.fill" : "star",
                                  isDisabled: followBusy,

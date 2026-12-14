@@ -364,17 +364,23 @@ final class PlayerService: ObservableObject {
         case "", "wy", "163", "netease", "neteasecloudmusic", "cloudmusic":
             return artist.id > 0
                 ? .artist(artist.id)
-                : .lxArtist(source: .wy, name: artist.name, avatarURL: artist.picUrl, artistID: nil)
+                : .lxArtist(source: .wy, name: artist.name, avatarURL: artist.picUrl,
+                            artistID: artist.providerID)
         default:
             let key = ["qq", "qqmusic", "qq-music"].contains(source) ? "tx" : (source == "kugou" ? "kg" : source)
             guard let platform = LXCatalogPlatform(rawValue: key) else {
                 ToastCenter.shared.show("暂不支持打开该平台的歌手页")
                 return nil
             }
-            // Qishui tracks carry the numeric artist id; other LX platforms
-            // resolve it on the artist page through catalogue search.
+            // Tracks carry the platform-native singer id (QQ mid /
+            // Kugou singerid / Qishui artist id) on the artist ref;
+            // pass it through so follow/brief on the artist page
+            // never has to guess the singer from the name alone.
+            // The page still resolves by official search when a
+            // track arrived without one.
+            let providerID = artist.providerID ?? (artist.id > 0 ? String(artist.id) : nil)
             return .lxArtist(source: platform, name: artist.name, avatarURL: artist.picUrl,
-                             artistID: platform == .sd && artist.id > 0 ? String(artist.id) : nil)
+                             artistID: providerID)
         }
     }
 
@@ -899,6 +905,7 @@ final class PlayerService: ObservableObject {
                 self.isBuffering = false
                 self.lyricSeekRevision &+= 1
                 self.updateSystemLyric()
+                self.handoffFirstAudioReached()
             }
         }
         return player
@@ -918,7 +925,8 @@ final class PlayerService: ObservableObject {
         ToastCenter.shared.show("引擎链失败，已回退兼容模式")
         let resumeAt = progress > 3 ? progress : nil
         startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
-                     preserveTrackQualityOverride: true)
+                     preserveTrackQualityOverride: true,
+                     autoAdvance: currentStartWasAutoAdvance)
     }
 
     /// Engine-chain twin of `observePlaybackFailure`'s watchdog: a
@@ -1532,6 +1540,102 @@ final class PlayerService: ObservableObject {
     private var itemStatusObservation: NSKeyValueObservation?
     private var playbackWatchdog: Task<Void, Never>?
     private var consecutiveFailures = 0
+
+    // MARK: - Background handoff (曲末衔接)
+    //
+    // A track that ends in the background must not start its source
+    // resolution at the end event: once the audio stops, iOS can
+    // suspend the app within seconds and the network resolve (LX JS
+    // sources especially) may never finish, which reads as "下一首
+    // 卡住 / 直接结束播放". Instead the next track is resolved and
+    // its player prepared while the current one still has ~20 s to
+    // play, under a background task that is held until the next
+    // track produces audio. The pre-resolve runs the exact same
+    // `resolveStream` path as a normal start and caches its result,
+    // so the LX pre-resolution work and this handoff share one
+    // resolution and one cache instead of resolving twice.
+
+    /// The outcome of resolving one track's stream, independent of
+    /// who asked (normal start vs. background pre-resolve).
+    private struct ResolvedStream {
+        let url: URL
+        var servedQuality: String?
+        var providerLabel: String?
+        var measuredTier: String?
+        var sourceLabel: String?
+        var platform: String?
+        /// User notices collected during a silent (pre-resolve) run;
+        /// replayed when the cached stream is actually consumed.
+        var notices: [String] = []
+#if os(macOS)
+        var trialInfo = false
+        var durationMs: Int?
+        var level: String?
+#endif
+    }
+
+    private enum StreamResolution {
+        case resolved(ResolvedStream)
+        /// Same track resolved too often in 30 s (preview churn).
+        case burstBlocked(count: Int)
+        /// No LX source and no usable official account.
+        case noSourceAvailable
+        /// Source resolution threw and no fallback rescued it.
+        case failed(Error)
+        /// Resolution finished without a playable URL.
+        case noURL(detail: String?)
+        /// The caller lost interest mid-resolve (track changed).
+        case superseded
+    }
+
+    /// A next track resolved ahead of its start, with its AVPlayer
+    /// item pre-built (AVPlayer chain) so the end-of-track switch is
+    /// a local item swap, not a network wait.
+    private struct PreparedNext {
+        let trackKey: String
+        let requestedQuality: AudioQuality
+        let sourceMode: PlaybackSourceMode
+        let stream: ResolvedStream
+        let preparedAt: Date
+        var avItem: AVPlayerItem?
+        var avAsset: AVURLAsset?
+
+        /// Signed source URLs expire; a preparation older than this
+        /// is re-resolved instead of trusted.
+        var isFresh: Bool { Date().timeIntervalSince(preparedAt) < 150 }
+    }
+
+    private struct ConsumedPrepared {
+        let stream: ResolvedStream
+        let item: AVPlayerItem?
+        let asset: AVURLAsset?
+    }
+
+    private var preparedNext: PreparedNext?
+    private var preResolveTask: Task<Void, Never>?
+    /// playbackKey of the track the in-flight pre-resolve targets.
+    private var preResolveTargetKey: String?
+    /// Last pre-resolve failure per track, so a failing source is
+    /// retried on a backoff instead of every position tick (which
+    /// would also burn the track's resolve-burst budget before its
+    /// real start).
+    private var preResolveFailure: (key: String, at: Date)?
+    /// Safety net for a missed end-of-track event (either chain).
+    private var endWatchdogTask: Task<Void, Never>?
+    /// resolveGeneration whose end event was already handled, so the
+    /// watchdog can never double-advance.
+    private var endHandledGeneration = -1
+    private var lastTrackEndedAt: Date?
+    /// The current start came from an automatic advance (track end /
+    /// skip), not a user tap: failures retry once, then skip.
+    private var currentStartWasAutoAdvance = false
+    private var autoAdvanceRetriesUsed = 0
+    /// Set when an auto-advance start is waiting for its first audio;
+    /// the first-audio hooks release the handoff background task.
+    private var handoffAwaitingFirstAudio = false
+#if os(iOS)
+    private var handoffBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+#endif
     private var scrobbled = false
     private var startScrobbled = false
     private var listeningSeconds: TimeInterval = 0
@@ -1637,6 +1741,17 @@ final class PlayerService: ObservableObject {
                 self?.handleAudioInterruption(note)
             }
         }
+        // A media-services reset invalidates the audio session and
+        // can stop the engine outright; re-activate and rebuild
+        // instead of leaving a silent, still-"playing" queue.
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleMediaServicesReset()
+            }
+        }
         // Pause when the output route disappears (headphones unplugged).
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
@@ -1688,6 +1803,9 @@ final class PlayerService: ObservableObject {
                 guard self.activeBackend == .avPlayer else { return }
                 #endif
                 self.isBuffering = self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                if self.engine.timeControlStatus == .playing {
+                    self.handoffFirstAudioReached()
+                }
                 if self.engine.timeControlStatus == .playing, !self.isBuffering,
                    !self.isScrubbing, self.lyricSeekTarget == nil {
                     self.lyricSeekRevision &+= 1
@@ -1815,6 +1933,11 @@ final class PlayerService: ObservableObject {
             if progress > itemSeconds { progress = itemSeconds }
         }
 
+        // Background handoff upkeep runs on the corrected duration:
+        // pre-resolve the next track inside the last 20 s, arm the
+        // end watchdog inside the last 3 s.
+        updateHandoffPreparation(position: seconds)
+
         // The scrubber does not need per-tick publishes. Half a
         // second is still smoother than the eye needs. While a seek
         // is in flight the thumb stays at the requested target
@@ -1850,6 +1973,24 @@ final class PlayerService: ObservableObject {
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
 
+    private func handleMediaServicesReset() {
+        DiagnosticLogStore.shared.append(
+            level: .warning, category: "后台衔接",
+            message: "媒体服务已重置，恢复音频链",
+            detail: "播放链：\(activeBackend == .engine ? "engine" : "player")，\(isPlaying ? "播放中" : "暂停中")")
+        activateAudioSession()
+        guard currentTrack != nil else { return }
+        if activeBackend == .engine {
+            enginePlayer?.recoverAfterMediaReset()
+        } else if isPlaying, engine.currentItem != nil,
+                  engine.timeControlStatus == .paused {
+            // AVPlayer usually survives a reset; if it came back
+            // paused mid-track, press play again. A failed item
+            // still routes through the bad-source fallback.
+            backendPlay()
+        }
+    }
+
     private func handleAudioInterruption(_ note: Notification) {
         guard let typeValue = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
@@ -1869,11 +2010,24 @@ final class PlayerService: ObservableObject {
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
             guard wasPlayingBeforeInterruption, options.contains(.shouldResume) else { return }
             wasPlayingBeforeInterruption = false
-            try? AVAudioSession.sharedInstance().setActive(true)
-            backendPlay()
+            activateAudioSession()
+            if activeBackend == .engine {
+                // The system may have stopped the engine and flushed
+                // its scheduled buffers while we were interrupted;
+                // resumeAfterInterruption rebuilds the pump at the
+                // frozen position instead of pressing play on a
+                // dead graph.
+                enginePlayer?.resumeAfterInterruption()
+            } else {
+                backendPlay()
+            }
             isPlaying = true
             refreshLyricsSync()
             NowPlayingManager.shared.updateElapsed(progress, rate: Double(playbackRate))
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "后台衔接",
+                message: "中断结束，已恢复播放",
+                detail: "播放链：\(activeBackend == .engine ? "engine" : "player")，位置 \(String(format: "%.1f", progress)) 秒")
         @unknown default:
             break
         }
@@ -1923,6 +2077,9 @@ final class PlayerService: ObservableObject {
         } else {
             ToastCenter.shared.show(String(localized: "已添加到下一首播放"))
             publishWidgetSnapshot()
+#if os(iOS)
+            refreshLXPreResolves()
+#endif
         }
     }
 
@@ -1949,6 +2106,9 @@ final class PlayerService: ObservableObject {
             queue = head + list
         }
         publishWidgetSnapshot()
+#if os(iOS)
+        refreshLXPreResolves()
+#endif
     }
 
     /// 相似歌曲: queues NetEase's similar songs (`/v1/discovery/simiSong`) after the current track.
@@ -1966,6 +2126,9 @@ final class PlayerService: ObservableObject {
             let fresh = songs.map { $0.normalizedForLXPlayback() }.filter { !existing.contains($0.playbackKey) }
             playNextList.append(contentsOf: fresh)
             ToastCenter.shared.show("已添加 \(fresh.count) 首相似歌曲到下一首播放")
+#if os(iOS)
+            refreshLXPreResolves()
+#endif
         }
     }
 
@@ -2079,6 +2242,8 @@ final class PlayerService: ObservableObject {
         }
         if isPlaying {
             pauseWithFade()
+            handoffAwaitingFirstAudio = false
+            endHandoffBackgroundTask(reason: "用户暂停")
         } else if !backendHasItem {
             // Restored session: re-resolve the source and keep the saved position.
             let resumeAt = SettingsManager.shared.resumePlaybackPosition ? pendingSeek : nil
@@ -2094,6 +2259,10 @@ final class PlayerService: ObservableObject {
     func pause() {
         pauseWithFade()
         NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+        // A user pause abandons any in-flight handoff; the prepared
+        // stream stays cached for the next play.
+        handoffAwaitingFirstAudio = false
+        endHandoffBackgroundTask(reason: "用户暂停")
     }
 
     func next() {
@@ -2306,11 +2475,17 @@ final class PlayerService: ObservableObject {
             }
         }
         persistState()
+#if os(iOS)
+        refreshLXPreResolves()
+#endif
     }
 
     func cycleRepeatMode() {
         guard !isFMMode else { return }
         repeatMode = repeatMode.next
+#if os(iOS)
+        refreshLXPreResolves()
+#endif
     }
 
     /// Single-button mode cycle for the iOS minimal transport row:
@@ -2327,6 +2502,9 @@ final class PlayerService: ObservableObject {
         }
         repeatMode = mode.repeatMode
         if !queue.isEmpty { persistState() }
+#if os(iOS)
+        refreshLXPreResolves()
+#endif
     }
 
     /// Jump to a track in the upcoming list (queue panel click).
@@ -2347,6 +2525,9 @@ final class PlayerService: ObservableObject {
         guard track.playbackKey != currentTrack?.playbackKey else { return }
         if let idx = playNextList.firstIndex(where: { $0.playbackKey == track.playbackKey }) {
             playNextList.remove(at: idx)
+#if os(iOS)
+            refreshLXPreResolves()
+#endif
             return
         }
         if let idx = queue.firstIndex(where: { $0.playbackKey == track.playbackKey }), idx != currentIndex || shuffleEnabled {
@@ -2355,6 +2536,9 @@ final class PlayerService: ObservableObject {
         if let idx = shuffledQueue.firstIndex(where: { $0.playbackKey == track.playbackKey }) {
             shuffledQueue.remove(at: idx)
         }
+#if os(iOS)
+        refreshLXPreResolves()
+#endif
     }
 
     // MARK: - Personal FM
@@ -2401,6 +2585,7 @@ final class PlayerService: ObservableObject {
         if SettingsManager.shared.homeRecommendationMode == .lx {
             guard LXSourceStore.shared.selectedSource != nil else {
                 ToastCenter.shared.show("请先在设置 → LX 音源中选择一个播放音源")
+                endHandoffBackgroundTask(reason: "漫游取歌失败")
                 return
             }
             if fmUpcoming.isEmpty {
@@ -2418,10 +2603,11 @@ final class PlayerService: ObservableObject {
             }
             guard !fmUpcoming.isEmpty else {
                 ToastCenter.shared.show("LX 漫游暂时没有歌曲，请检查网络或更换推荐平台")
+                endHandoffBackgroundTask(reason: "漫游取歌失败")
                 return
             }
             let track = fmUpcoming.removeFirst()
-            startPlaying(track, indexUnchanged: true)
+            startPlaying(track, indexUnchanged: true, autoAdvance: true)
             return
         }
 #endif
@@ -2433,14 +2619,18 @@ final class PlayerService: ObservableObject {
                 }
                 if attempt == 2 {
                     ToastCenter.shared.show(String(localized: "获取私人漫游数据失败"))
+                    endHandoffBackgroundTask(reason: "漫游取歌失败")
                     return
                 }
                 try? await Task.sleep(for: .seconds(1))
             }
         }
-        guard !fmUpcoming.isEmpty else { return }
+        guard !fmUpcoming.isEmpty else {
+            endHandoffBackgroundTask(reason: "漫游取歌失败")
+            return
+        }
         let track = fmUpcoming.removeFirst()
-        startPlaying(track, indexUnchanged: true)
+        startPlaying(track, indexUnchanged: true, autoAdvance: true)
         if fmUpcoming.count < 1 {
             if let more = try? await NeteaseAPI.personalFM() {
                 fmUpcoming.append(contentsOf: more)
@@ -2451,13 +2641,21 @@ final class PlayerService: ObservableObject {
     // MARK: - Advancing
 
     private func advanceToNext(userInitiated: Bool) {
+        if !userInitiated {
+            // Hold background time from the advance itself: FM mode
+            // fetches its next batch before startPlaying runs, and
+            // that fetch must not race app suspension. A fresh
+            // auto-advance target also gets its own one-retry budget.
+            beginHandoffBackgroundTask(reason: "曲末衔接")
+            autoAdvanceRetriesUsed = 0
+        }
         if isFMMode {
             Task { await fmAdvance() }
             return
         }
         if !playNextList.isEmpty {
             let track = playNextList.removeFirst()
-            startPlaying(track, indexUnchanged: true)
+            startPlaying(track, indexUnchanged: true, autoAdvance: !userInitiated)
             return
         }
         guard !activeQueue.isEmpty else { return }
@@ -2468,22 +2666,42 @@ final class PlayerService: ObservableObject {
                     ToastCenter.shared.show(String(localized: "已经是最后一首了"))
                 } else {
                     isPlaying = false
+                    handoffAwaitingFirstAudio = false
                     // 队列自然播完：把进度归零再持久化，下次启动不会又停在
                     // 结尾位置（否则会显示成上一次听完时的进度）。
                     progress = 0
                     refreshLyricsSync()
                     NowPlayingManager.shared.updateElapsed(0, rate: 0)
                     savePlaybackProgress()
+                    DiagnosticLogStore.shared.append(
+                        level: .info, category: "后台衔接",
+                        message: "队列播完，正常结束",
+                        detail: "最后一首结束且未开启列表循环，锁屏状态已同步为暂停。")
+                    endHandoffBackgroundTask(reason: "队列结束")
                 }
                 return
             }
             idx = 0
         }
         currentIndex = idx
-        startPlaying(activeQueue[idx])
+        startPlaying(activeQueue[idx], autoAdvance: !userInitiated)
     }
 
     private func handleItemEnded() {
+        endHandledGeneration = resolveGeneration
+        lastTrackEndedAt = Date()
+        endWatchdogTask?.cancel()
+        endWatchdogTask = nil
+        var endDetailLines = ["歌曲：《\(currentTrack?.name ?? "-")》"]
+#if os(iOS)
+        endDetailLines.append("播放链：\(activeBackend == .engine ? "engine" : "player")")
+        endDetailLines.append("应用状态：\(UIApplication.shared.applicationState == .background ? "后台" : "前台")")
+#endif
+        endDetailLines.append("下一首预备：\(preparedNext != nil ? "已备好" : (preResolveTask != nil ? "预解析进行中" : "未预备"))")
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "后台衔接",
+            message: "曲末事件，开始衔接",
+            detail: endDetailLines.joined(separator: "\n"))
         scrobbleIfNeeded(completed: true)
         if sleepTimer.consumeEndOfCurrentTrack() {
             progress = duration
@@ -2494,6 +2712,7 @@ final class PlayerService: ObservableObject {
 #else
             engine.replaceCurrentItem(with: nil)
 #endif
+            endHandoffBackgroundTask(reason: "睡眠定时到点")
             return
         }
         if repeatMode == .one, !isFMMode {
@@ -2502,9 +2721,389 @@ final class PlayerService: ObservableObject {
             seek(to: 0)
             backendPlay()
             isPlaying = true
+            // A fresh playthrough of the same generation: the end
+            // watchdog must be allowed to guard its end too.
+            endHandledGeneration = -1
             return
         }
         advanceToNext(userInitiated: false)
+    }
+
+    // MARK: - Background handoff machinery
+
+    /// The track `advanceToNext` would start, without mutating the
+    /// queue. Mirrors its order: FM upcoming, play-next list, queue
+    /// successor, repeat-all wrap.
+    private func peekNextTrack() -> Track? {
+        if isFMMode { return fmUpcoming.first }
+        if let first = playNextList.first { return first }
+        guard !activeQueue.isEmpty, currentIndex >= 0 else { return nil }
+        let idx = currentIndex + 1
+        if idx < activeQueue.count { return activeQueue[idx] }
+        return repeatMode == .all ? activeQueue.first : nil
+    }
+
+    /// The next `limit` tracks `advanceToNext` would start, in
+    /// order, without mutating the queue. Mirrors
+    /// `peekNextTrack` (FM upcoming, play-next list, queue
+    /// successors, repeat-all wrap); repeat-one has no next.
+    private func peekUpcomingTracks(limit: Int) -> [Track] {
+        if repeatMode == .one, !isFMMode { return [] }
+        if isFMMode { return Array(fmUpcoming.prefix(limit)) }
+        var result: [Track] = []
+        result.append(contentsOf: playNextList.prefix(limit))
+        guard result.count < limit, !activeQueue.isEmpty, currentIndex >= 0 else {
+            return result
+        }
+        var idx = currentIndex + 1
+        while result.count < limit {
+            if idx >= activeQueue.count {
+                guard repeatMode == .all else { break }
+                idx = 0
+            }
+            if idx == currentIndex { break }
+            result.append(activeQueue[idx])
+            idx += 1
+        }
+        return result
+    }
+
+#if os(iOS)
+    /// Warms the LX resolve cache for the next two queue entries
+    /// at the tier each start will request. The曲末 handoff
+    /// preparation (last 20 s) and a manual skip then consume a
+    /// ready direct link instead of resolving at the switch.
+    /// Runs on playback start and on every queue mutation; the
+    /// service cancels pre-resolves that left the window.
+    private func refreshLXPreResolves() {
+        let mode = SettingsManager.shared.playbackSourceMode
+        guard mode != .official
+            || UserDefaults.standard.bool(forKey: "moumusic.vipThirdPartyFallback") else {
+            LXUserAPIService.shared.cancelAllPreResolves()
+            return
+        }
+        let currentKey = currentTrack?.playbackKey
+        let entries: [(track: Track, quality: String)] = peekUpcomingTracks(limit: 2)
+            .filter { track in
+                track.playbackKey != currentKey
+                    && DownloadManager.shared.record(for: track) == nil
+            }
+            .map { track in
+                let normalized = track.normalizedForLXPlayback()
+                let (requested, _) = resolveRequest(
+                    for: normalized,
+                    selectionTier: SettingsManager.shared.effectiveAudioQuality)
+                return (track: normalized, quality: requested.rawValue)
+            }
+        guard !entries.isEmpty else {
+            LXUserAPIService.shared.cancelAllPreResolves()
+            return
+        }
+        LXUserAPIService.shared.preResolve(entries: entries)
+    }
+#endif
+
+    /// Per-tick handoff upkeep, driven by the shared position tick
+    /// (AVPlayer periodic observer / engine ticker): start the next
+    /// track's pre-resolve inside the last 20 s, arm the end
+    /// watchdog inside the last 3 s, and revive a system-stopped
+    /// engine before the listener notices a frozen position.
+    private func updateHandoffPreparation(position: TimeInterval) {
+        guard isPlaying, backendHasItem, currentTrack != nil, duration > 0 else { return }
+#if os(iOS)
+        if activeBackend == .engine {
+            enginePlayer?.recoverIfStopped()
+        }
+#endif
+        let remaining = duration - position
+        guard remaining > 0 else { return }
+        if remaining <= 20 {
+            schedulePreResolveIfNeeded(remaining: remaining)
+        }
+        if remaining <= 3 {
+            armEndWatchdog(remaining: remaining)
+        }
+    }
+
+    private func schedulePreResolveIfNeeded(remaining: TimeInterval) {
+        // Repeat-one restarts the same item in place; there is no
+        // next track to prepare.
+        guard repeatMode != .one else { return }
+        // Normalize first: startPlaying resolves the normalized track,
+        // and normalization can change the playbackKey (source alias
+        // mapping), so the preparation must be keyed — and resolved —
+        // against the normalized identity.
+        guard let next = peekNextTrack()?.normalizedForLXPlayback() else { return }
+        let key = next.playbackKey
+        if let prepared = preparedNext, prepared.trackKey == key, prepared.isFresh {
+            return
+        }
+        if preResolveTargetKey == key, preResolveTask != nil { return }
+        if let failure = preResolveFailure, failure.key == key,
+           Date().timeIntervalSince(failure.at) < 6 {
+            return
+        }
+        preResolveTask?.cancel()
+        preResolveTargetKey = key
+        beginHandoffBackgroundTask(reason: "预解析下一首")
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "后台衔接",
+            message: "开始预备下一首：《\(next.name)》",
+            detail: String(format: "当前曲剩余 %.1f 秒，后台完成取链与播放器预备", remaining))
+        let startedAt = Date()
+        preResolveTask = Task { [weak self] in
+            guard let self else { return }
+            await self.performPreResolve(next: next, startedAt: startedAt)
+        }
+    }
+
+    private func performPreResolve(next: Track, startedAt: Date) async {
+        let key = next.playbackKey
+        // The next track starts with no per-track override (startPlaying
+        // clears it), so its request tier is the settings selection.
+        let selection = SettingsManager.shared.effectiveAudioQuality
+        let (requested, _) = resolveRequest(for: next, selectionTier: selection)
+        let resolution = await resolveStream(
+            for: next, requestedQuality: requested, announce: false
+        ) { [weak self] in
+            self?.preResolveTargetKey == key
+        }
+        guard preResolveTargetKey == key else { return }
+        switch resolution {
+        case .resolved(let stream):
+            var avItem: AVPlayerItem?
+            var avAsset: AVURLAsset?
+#if os(iOS)
+            if desiredBackend(for: next) == .engine {
+                // Engine chain: load the next asset's metadata and
+                // pre-create its reader so the switch only has to
+                // reconfigure the graph and start the pump.
+                let player = enginePlayer ?? makeEnginePlayer()
+                enginePlayer = player
+                await player.prepare(url: stream.url, logLabel: next.name)
+            } else {
+                let asset = Self.needsPreciseTiming(stream.url)
+                    ? AVURLAsset(url: stream.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+                    : AVURLAsset(url: stream.url)
+                let item = AVPlayerItem(asset: asset)
+                item.preferredForwardBufferDuration = 20
+                avAsset = asset
+                avItem = item
+                // Warm the asset (manifest / headers / first range)
+                // so the item is playable the moment it is swapped in.
+                _ = try? await asset.load(.isPlayable)
+            }
+#endif
+            guard preResolveTargetKey == key else { return }
+            preparedNext = PreparedNext(
+                trackKey: key,
+                requestedQuality: requested,
+                sourceMode: SettingsManager.shared.playbackSourceMode,
+                stream: stream,
+                preparedAt: Date(),
+                avItem: avItem,
+                avAsset: avAsset
+            )
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "后台衔接",
+                message: "下一首预备完成：《\(next.name)》",
+                detail: [
+                    String(format: "预备耗时 %.2f 秒", Date().timeIntervalSince(startedAt)),
+                    "来源：\(stream.sourceLabel ?? "-")",
+                    "地址主机：\(stream.url.host ?? "-")",
+                ].joined(separator: "\n"))
+        case .superseded:
+            break
+        case .burstBlocked(let count):
+            logPreResolveFailure(next: next, reason: "30 秒内反复解析 \(count) 次")
+        case .noSourceAvailable:
+            logPreResolveFailure(next: next, reason: "没有可用的播放音源")
+        case .failed(let error):
+            logPreResolveFailure(next: next, reason: error.localizedDescription)
+        case .noURL(let detail):
+            logPreResolveFailure(next: next, reason: detail ?? "音源未返回可用地址")
+        }
+        if preResolveTargetKey == key {
+            preResolveTask = nil
+            preResolveTargetKey = nil
+        }
+    }
+
+    private func logPreResolveFailure(next: Track, reason: String) {
+        preResolveFailure = (next.playbackKey, Date())
+        // A failed preparation is not yet a failed handoff: the real
+        // start resolves again (and its failure path retries/skips).
+        DiagnosticLogStore.shared.append(
+            level: .warning, category: "后台衔接",
+            message: "下一首预备失败：《\(next.name)》",
+            detail: "\(reason)\n曲末将按正常流程重新解析。")
+    }
+
+    /// Hands the prepared stream to a starting track when it still
+    /// matches what that start would request (same track, tier and
+    /// source mode, fresh, URL not since rejected).
+    private func consumePreparedNext(for track: Track,
+                                     requestedQuality: AudioQuality) -> ConsumedPrepared? {
+        guard let prepared = preparedNext else { return nil }
+        let key = track.playbackKey
+        guard prepared.trackKey == key else { return nil }
+        let urlText = prepared.stream.url.absoluteString
+        guard prepared.requestedQuality == requestedQuality,
+              prepared.sourceMode == SettingsManager.shared.playbackSourceMode,
+              prepared.isFresh,
+              !(playbackRejects[key]?.contains(urlText) ?? false),
+              !(previewRejects[key]?.contains(urlText) ?? false) else {
+            dropPreparedNext()
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "后台衔接",
+                message: "预备结果已过期，重新解析",
+                detail: "《\(track.name)》的预备与当前请求不一致（音质/音源模式变化、地址过期或已被拒）。")
+            return nil
+        }
+        preparedNext = nil
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "后台衔接",
+            message: "衔接命中预解析：《\(track.name)》",
+            detail: "直接使用曲末前备好的地址起播，不再联网等待。")
+        return ConsumedPrepared(stream: prepared.stream,
+                                item: prepared.avItem, asset: prepared.avAsset)
+    }
+
+    private func dropPreparedNext() {
+        preparedNext = nil
+#if os(iOS)
+        enginePlayer?.discardPrepared()
+#endif
+    }
+
+    /// Backstop for a missed end-of-track event. The AVPlayer end
+    /// notification and the engine pump's played-back completion are
+    /// both normally reliable, but a system-stopped engine or a
+    /// suspended callback would otherwise leave the queue frozen at
+    /// the end position forever. Fires only when the position is at
+    /// the end and the end was not already handled for this
+    /// generation, so it can never double-advance.
+    private func armEndWatchdog(remaining: TimeInterval) {
+        guard endWatchdogTask == nil else { return }
+        let generation = resolveGeneration
+        endWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(remaining + 2.5))
+            guard let self, !Task.isCancelled else { return }
+            self.endWatchdogTask = nil
+            guard generation == self.resolveGeneration,
+                  self.endHandledGeneration != generation,
+                  self.isPlaying, self.duration > 0 else { return }
+            let position = self.backendPosition
+            let backendEnded: Bool = {
+#if os(iOS)
+                if self.activeBackend == .engine {
+                    return self.enginePlaybackEnded || !(self.enginePlayer?.isPlaying ?? false)
+                }
+#endif
+                return self.engine.timeControlStatus == .paused
+                    && position >= self.duration - 1.5
+            }()
+            guard backendEnded || position >= self.duration - 0.5 else { return }
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "后台衔接",
+                message: "结束看门狗触发衔接",
+                detail: String(format: "曲末事件未到，位置 %.1f / %.1f 秒，按正常结束推进。", position, self.duration))
+            self.handleItemEnded()
+        }
+    }
+
+    /// Terminal stop for a failed start: state, lock screen and the
+    /// handoff background task all settle together so the system
+    /// surfaces never claim playback that is not happening.
+    private func stopAfterPlaybackFailure() {
+        isPlaying = false
+        handoffAwaitingFirstAudio = false
+        NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+        endHandoffBackgroundTask(reason: "播放失败停下")
+    }
+
+    /// Auto-advance failure fallback: skip to the next track and
+    /// keep the queue playing instead of silently ending it. Bounded
+    /// by the shared consecutive-failure budget so a dead source
+    /// cannot spin through the whole queue.
+    private func skipAfterHandoffFailure(track: Track, reason: String) {
+        consecutiveFailures += 1
+        guard consecutiveFailures < 5 else {
+            DiagnosticLogStore.shared.append(
+                level: .error, category: "后台衔接",
+                message: "连续衔接失败，已停下队列",
+                detail: "《\(track.name)》：\(reason)\n连续失败 \(consecutiveFailures) 首，不再自动跳过。")
+            ToastCenter.shared.show("连续多首播放失败，已停止播放")
+            stopAfterPlaybackFailure()
+            return
+        }
+        DiagnosticLogStore.shared.append(
+            level: .warning, category: "后台衔接",
+            message: "衔接失败，跳下一首继续播",
+            detail: "《\(track.name)》：\(reason)\n连续失败 \(consecutiveFailures) 首。")
+        advanceToNext(userInitiated: false)
+    }
+
+    /// First audio of an auto-advanced track: the handoff is done,
+    /// release the background task and log the audible gap.
+    private func handoffFirstAudioReached() {
+        guard handoffAwaitingFirstAudio else { return }
+        handoffAwaitingFirstAudio = false
+        let gap = lastTrackEndedAt.map { Date().timeIntervalSince($0) }
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "后台衔接",
+            message: "衔接完成：《\(currentTrack?.name ?? "-")》已出声",
+            detail: gap.map { String(format: "曲末到出声间隔 %.2f 秒", $0) } ?? "无曲末间隔记录")
+        endHandoffBackgroundTask(reason: "下一首已出声")
+    }
+
+    /// Re-asserts the playback audio session. The category is set at
+    /// runtime start, but interruptions, media-service resets and
+    /// settings toggles can deactivate or reconfigure it; every
+    /// track start re-activates so background playback never begins
+    /// on a dead session.
+    private func activateAudioSession() {
+#if os(iOS)
+        do {
+            let mixOptions: AVAudioSession.CategoryOptions = UserDefaults.standard.bool(forKey: "moumusic.mixWithOthers") ? [.mixWithOthers] : []
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: mixOptions)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "后台衔接",
+                message: "音频会话激活失败",
+                detail: error.localizedDescription)
+        }
+#endif
+    }
+
+    private func beginHandoffBackgroundTask(reason: String) {
+#if os(iOS)
+        guard handoffBackgroundTask == .invalid else { return }
+        handoffBackgroundTask = UIApplication.shared.beginBackgroundTask(
+            withName: "TrackHandoff"
+        ) { [weak self] in
+            Task { @MainActor in
+                self?.endHandoffBackgroundTask(reason: "系统到期强制释放")
+            }
+        }
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "后台衔接",
+            message: "已申请后台延长期",
+            detail: "原因：\(reason)")
+#endif
+    }
+
+    private func endHandoffBackgroundTask(reason: String) {
+#if os(iOS)
+        guard handoffBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(handoffBackgroundTask)
+        handoffBackgroundTask = .invalid
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "后台衔接",
+            message: "已释放后台延长期",
+            detail: "原因：\(reason)")
+#endif
     }
 
     /// 第三方音源有时只保证「有 URL」：地址可能是 403、HTML 页面或读不了的流。
@@ -2549,8 +3148,23 @@ final class PlayerService: ObservableObject {
         if seconds.isFinite, duration > 30, seconds > duration - 3 { return }
         let key = track.playbackKey
         let rejected = playbackRejects[key] ?? []
-        // 每个地址最多让四轮换源；全都不行时保留原本的播放失败提示，避免死循环。
-        guard rejected.count < 4, !rejected.contains(url.absoluteString) else { return }
+        // 同一地址的重复失败回调（状态观察 + 失败通知）只处理一次。
+        if rejected.contains(url.absoluteString) { return }
+        // 每个地址最多让四轮换源；预算耗尽后不能静默停在坏条目上：
+        // 衔接场景跳下一首继续播，手动播放明确停下并提示。
+        guard rejected.count < 4 else {
+            if currentStartWasAutoAdvance {
+                skipAfterHandoffFailure(track: track, reason: "换源四轮仍失败：\(reason)")
+            } else {
+                DiagnosticLogStore.shared.append(
+                    level: .error, category: "播放换源",
+                    message: "《\(track.name)》换源四轮仍失败，已停止播放",
+                    detail: reason)
+                ToastCenter.shared.show("《\(track.name)》音源不可用，已停止播放")
+                stopAfterPlaybackFailure()
+            }
+            return
+        }
         playbackRejects[key, default: []].insert(url.absoluteString)
         DiagnosticLogStore.shared.append(
             level: .warning, category: "播放换源",
@@ -2560,28 +3174,18 @@ final class PlayerService: ObservableObject {
         ToastCenter.shared.show("音源返回的地址无法播放，正在换源重试")
         let resumeAt = progress > 3 ? progress : nil
         startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
-                     preserveTrackQualityOverride: true)
+                     preserveTrackQualityOverride: true,
+                     autoAdvance: currentStartWasAutoAdvance)
     }
 
     // MARK: - Source resolution
 
-    private func startPlaying(_ track: Track, indexUnchanged: Bool = false,
-                              resumeAt: TimeInterval? = nil,
-                              preserveTrackQualityOverride: Bool = false) {
-        resolveTask?.cancel()
-        lyricsTask?.cancel()
-        let track = track.normalizedForLXPlayback()
-        if !preserveTrackQualityOverride {
-            trackQualityOverride = nil
-        }
-        // Capture the request for this track before launching the async
-        // resolver. Reading `currentQuality` inside that task is racy: a fast
-        // next/previous tap can replace the current track and its override
-        // before the old task gets scheduled, making the new song inherit the
-        // previous song's lossless request.
-        let selectionTier = currentQuality
-        var requestedQuality = selectionTier
-        var cappedForProcessing = false
+    /// The tier a track's stream should be requested at, given the
+    /// user's selection. Shared by `startPlaying` and the handoff
+    /// pre-resolve so a prepared stream is requested at exactly the
+    /// tier its start will ask for.
+    private func resolveRequest(for track: Track, selectionTier: AudioQuality)
+        -> (requested: AudioQuality, cappedForProcessing: Bool) {
 #if os(iOS)
         // 处理开启时走引擎链自解码，任何档位都按所选请求，不再封顶。
         // 只有引擎链已为本曲失败、回退兼容模式（AVPlayer + tap）时，
@@ -2590,10 +3194,49 @@ final class PlayerService: ObservableObject {
         if MoumusicEqualizer.shared.isAudiblyProcessing,
            engineFallbackTrackKeys.contains(track.playbackKey),
            Self.qualityNeedsTapDowngrade(selectionTier) {
-            requestedQuality = .exhigh
-            cappedForProcessing = true
+            return (.exhigh, true)
         }
 #endif
+        return (selectionTier, false)
+    }
+
+    private func startPlaying(_ track: Track, indexUnchanged: Bool = false,
+                              resumeAt: TimeInterval? = nil,
+                              preserveTrackQualityOverride: Bool = false,
+                              autoAdvance: Bool = false) {
+        resolveTask?.cancel()
+        lyricsTask?.cancel()
+        let track = track.normalizedForLXPlayback()
+        if !preserveTrackQualityOverride {
+            trackQualityOverride = nil
+        }
+        currentStartWasAutoAdvance = autoAdvance
+        handoffAwaitingFirstAudio = autoAdvance
+        endWatchdogTask?.cancel()
+        endWatchdogTask = nil
+        // A preparation for a different track is stale the moment
+        // playback jumps elsewhere; a preparation for this track is
+        // exactly what the resolver is about to consume.
+        if let prepared = preparedNext, prepared.trackKey != track.playbackKey {
+            dropPreparedNext()
+        }
+        if let target = preResolveTargetKey, target != track.playbackKey {
+            preResolveTask?.cancel()
+            preResolveTask = nil
+            preResolveTargetKey = nil
+        }
+        activateAudioSession()
+        if autoAdvance {
+            beginHandoffBackgroundTask(reason: "曲末衔接")
+        }
+        // Capture the request for this track before launching the async
+        // resolver. Reading `currentQuality` inside that task is racy: a fast
+        // next/previous tap can replace the current track and its override
+        // before the old task gets scheduled, making the new song inherit the
+        // previous song's lossless request.
+        let selectionTier = currentQuality
+        let (requestedQuality, cappedForProcessing) = resolveRequest(
+            for: track, selectionTier: selectionTier)
         // Stop and detach the previous item before starting an asynchronous
         // URL/lyric resolution. Otherwise a fast next/previous tap leaves the
         // old AVPlayerItem audible until the new source responds.
@@ -2678,6 +3321,16 @@ final class PlayerService: ObservableObject {
         AudioSpectrum.shared.beginPreparing()
         resolveGeneration += 1
         let generation = resolveGeneration
+        // Loading state from the moment the resolve starts: the
+        // player shows buffering until the new item produces
+        // audio (the position tick keeps it honest afterwards).
+        isBuffering = true
+#if os(iOS)
+        // LX-layer pre-resolves for other tracks stop competing
+        // with this start; a pre-resolve for this track is
+        // promoted by coalescing instead of duplicated.
+        LXUserAPIService.shared.prioritizeForeground(trackKey: track.playbackKey)
+#endif
 
         NowPlayingManager.shared.updateMetadata(for: track, duration: track.duration)
         persistState()
@@ -2725,9 +3378,13 @@ final class PlayerService: ObservableObject {
     /// (restore-seek gate included). Extracted from `resolveAndLoad`
     /// so the engine chain can take the same resolved URL instead.
     private func startAVPlayerItem(track: Track, url: URL, asset: AVURLAsset,
-                                   generation: Int) -> AVPlayerItem {
-        let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 0
+                                   generation: Int,
+                                   preparedItem: AVPlayerItem? = nil) -> AVPlayerItem {
+        // A handoff-prepared item already carries its forward buffer;
+        // resetting the buffer duration would throw that head start
+        // away, so only fresh items get the streaming default.
+        let item = preparedItem ?? AVPlayerItem(asset: asset)
+        if preparedItem == nil { item.preferredForwardBufferDuration = 0 }
         AudioSpectrum.shared.markUntappable()
 
         if let old = endObserver {
@@ -2862,11 +3519,23 @@ final class PlayerService: ObservableObject {
         return item
     }
 
-    private func resolveAndLoad(_ track: Track, generation: Int,
-                                requestedQuality: AudioQuality) async {
-        guard !Task.isCancelled, generation == resolveGeneration else { return }
-        // 每次重新解析都从「未在续播窗口」开始，避免上一次失败的 seek 让标志位卡住。
-        isRestoringSeek = false
+    /// Resolves one track's stream URL and served-quality facts.
+    /// Shared by normal starts (`resolveAndLoad`) and the background
+    /// handoff pre-resolve, so both run one resolution path and the
+    /// pre-resolve cache is the only extra state. `announce` gates
+    /// user-facing toasts: a silent pre-resolve collects them into
+    /// `ResolvedStream.notices` for replay at consumption.
+    /// `isStillValid` replaces the resolve-generation checks: a
+    /// normal start passes its generation, a pre-resolve passes its
+    /// target key.
+    private func resolveStream(for track: Track, requestedQuality: AudioQuality,
+                               announce: Bool,
+                               isStillValid: @MainActor () -> Bool) async -> StreamResolution {
+        guard !Task.isCancelled, isStillValid() else { return .superseded }
+        var notices: [String] = []
+        func notice(_ text: String) {
+            if announce { ToastCenter.shared.show(text) } else { notices.append(text) }
+        }
         // 同一首歌 30 秒内被反复解析时强制停下：试听/解密每次都是新地址，URL 去重会失效。
         let burstKey = track.playbackKey
         let burstNow = Date()
@@ -2880,16 +3549,8 @@ final class PlayerService: ObservableObject {
             }
         }
         if recentResolves.count > 6 {
-            DiagnosticLogStore.shared.append(
-                level: .error, category: "播放音源",
-                message: "《\(track.name)》30 秒内反复解析 \(recentResolves.count) 次，已停止自动换源",
-                detail: "试听/解密地址每次都不同，URL 去重失效；请检查音源或稍后手动重播。"
-            )
-            ToastCenter.shared.show("音源反复返回试听片段，已停止自动换源")
-            isPlaying = false
-            return
+            return .burstBlocked(count: recentResolves.count)
         }
-        let resolveStartedAt = Date()
         let quality = requestedQuality.rawValue
 #if os(macOS)
         let isLXCatalogTrack = track.source != nil
@@ -2939,10 +3600,7 @@ final class PlayerService: ObservableObject {
             // Qishui is not an LX platform: its own resolver must run first.
             let thirdPartyFirst = playbackMode == .automatic && hasLXSource && !isQishui
             guard hasLXSource || (playbackMode != .thirdParty && hasOfficialAccount) else {
-                guard generation == resolveGeneration else { return }
-                ToastCenter.shared.show("请先登录账号或在设置 → LX 音源中选择播放音源")
-                isPlaying = false
-                return
+                return .noSourceAvailable
             }
             // 自动模式：账号只能给出比所选音质低的档位（例如非会员选了环绕声 / 母带，只拿到 320k）时，
             // 先记下账号的结果，再向三方音源要所选音质；三方没有更好的才用回账号的结果。
@@ -2985,9 +3643,9 @@ final class PlayerService: ObservableObject {
                 && !accountIsVIP && hasLXSource
                 && UserDefaults.standard.bool(forKey: "moumusic.vipThirdPartyFallback")
             if vipFallbackAllowed {
-                ToastCenter.shared.show("当前账号不是会员，正在使用第三方音源播放会员歌曲")
+                notice("当前账号不是会员，正在使用第三方音源播放会员歌曲")
             } else if resolvedURL == nil, playbackMode == .official, isVIPSong, !accountIsVIP, !previewFallback {
-                ToastCenter.shared.show("会员歌曲需要会员账号；可在设置里开启「账号模式下用第三方音源播放会员歌曲」")
+                notice("会员歌曲需要会员账号；可在设置里开启「账号模式下用第三方音源播放会员歌曲」")
             }
 
             if resolvedURL == nil, playbackMode != .official || vipFallbackAllowed || previewFallback, hasLXSource {
@@ -3004,8 +3662,9 @@ final class PlayerService: ObservableObject {
                 // URL even when asked for Atmos/Master. Probe the resulting
                 // asset before handing it to AVPlayer, then ask the remaining
                 // enabled source candidates for a full-length stream.
+                let lxStartedAt = Date()
                 for attempt in 0..<4 {
-                    guard !Task.isCancelled, generation == resolveGeneration else { return }
+                    guard !Task.isCancelled, isStillValid() else { return .superseded }
                     do {
                         let candidate = try await LXUserAPIService.shared.resolveMusicURL(
                             for: track,
@@ -3019,6 +3678,15 @@ final class PlayerService: ObservableObject {
                         break
                     } catch {
                         lastError = error
+                        // Each LX resolve is already budget-capped;
+                        // when two slow attempts both failed, more
+                        // retries only stall the handoff (or the
+                        // skip) before the official rescue / failure
+                        // path runs. Fast failures keep the full
+                        // retry count (provider waking up).
+                        if attempt >= 1, Date().timeIntervalSince(lxStartedAt) > 10 {
+                            break
+                        }
                         if attempt < 3 {
                             try? await Task.sleep(for: .milliseconds(350))
                         }
@@ -3047,13 +3715,13 @@ final class PlayerService: ObservableObject {
                 // Only the account-mode fallback is worth a notice: with a third-party source chosen
                 // on purpose, "会员歌曲将通过第三方音源播放" is just noise.
                 if previewFallback {
-                    ToastCenter.shared.show("汽水只提供试听，已用第三方音源播放完整版")
+                    notice("汽水只提供试听，已用第三方音源播放完整版")
                 } else if vipFallbackAllowed, track.isVIP,
                    UserDefaults.standard.object(forKey: "moumusic.vipReminder") as? Bool ?? true {
-                    ToastCenter.shared.show("会员歌曲，已通过第三方音源播放")
+                    notice("会员歌曲，已通过第三方音源播放")
                 }
             } catch {
-                guard !Task.isCancelled, generation == resolveGeneration else { return }
+                guard !Task.isCancelled, isStillValid() else { return .superseded }
                 var rescue = officialFallback
                 if rescue == nil, thirdPartyFirst, hasOfficialAccount {
                     rescue = await resolveOfficialAudio(for: track, quality: requestedQuality)
@@ -3064,19 +3732,11 @@ final class PlayerService: ObservableObject {
                     servedByLXQuality = officialFallback.quality
                     servedBySourceLabel = officialFallback.sourceLabel
                 } else {
-                consecutiveFailures += 1
-                DiagnosticLogStore.shared.append(
-                    level: .error,
-                    category: "Playback",
-                    message: "播放失败",
-                    detail: error.localizedDescription
-                )
-                ToastCenter.shared.show("《\(track.name)》播放失败：\(error.localizedDescription)")
-                // A source-level error is not fixed by immediately trying five
-                // more queue entries. Keep the current song visible so the user
-                // can adjust the source or retry after reading the real error.
-                isPlaying = false
-                return
+                    // The caller decides what a source-level error
+                    // means: a manual start stops on this song so
+                    // the user can read the real error, a background
+                    // handoff retries once and then skips.
+                    return .failed(error)
                 }
             }
             }
@@ -3093,39 +3753,163 @@ final class PlayerService: ObservableObject {
                 resolvedURL = URL(string: urlString.replacingOccurrences(of: "http://", with: "https://"))
             }
         }
-        guard generation == resolveGeneration else { return }
+        guard isStillValid() else { return .superseded }
 
         // Keep the legacy desktop-only fallback isolated from iOS. iOS must
         // never silently turn a failed source request into another URL.
         if resolvedURL == nil || data?.freeTrialInfo != nil, SettingsManager.shared.enableUnblock {
             if let unblocked = await UnblockService.resolve(track) {
-                guard generation == resolveGeneration else { return }
+                guard isStillValid() else { return .superseded }
                 resolvedURL = unblocked.url
                 unblockSource = unblocked.source
                 data = nil
-                ToastCenter.shared.show(String(localized: "已使用第三方音源：\(unblocked.source)"))
+                notice(String(localized: "已使用第三方音源：\(unblocked.source)"))
             }
         }
 #endif
 
-        guard generation == resolveGeneration else { return }
+        guard isStillValid() else { return .superseded }
 
         guard let url = resolvedURL else {
-            consecutiveFailures += 1
             let reason = track.playability(privilege: nil,
                                            isLoggedIn: AccountStore.shared.isLoggedIn,
                                            vipType: AccountStore.shared.vipType).reason
             let detail = reason ?? (lastOfficialFailure.isEmpty ? nil : "账号音源未返回完整音频（\(String(lastOfficialFailure.prefix(80)))）")
-            ToastCenter.shared.show(String(localized: "《\(track.name)》无法播放\(detail.map { "：\($0)" } ?? "")"))
-            if consecutiveFailures < 5 {
-                advanceToNext(userInitiated: false)
-            } else {
-                isPlaying = false
+            return .noURL(detail: detail)
+        }
+
+        var stream = ResolvedStream(
+            url: url,
+            servedQuality: servedByLXQuality,
+            providerLabel: servedByLXProviderLabel,
+            measuredTier: servedByLXMeasuredTier,
+            sourceLabel: servedBySourceLabel,
+            platform: servedByPlatform,
+            notices: notices
+        )
+#if os(macOS)
+        stream.trialInfo = data?.freeTrialInfo != nil
+        stream.durationMs = data?.time
+        stream.level = data?.level
+#endif
+        return .resolved(stream)
+    }
+
+    private func resolveAndLoad(_ track: Track, generation: Int,
+                                requestedQuality: AudioQuality) async {
+        guard !Task.isCancelled, generation == resolveGeneration else { return }
+        // 每次重新解析都从「未在续播窗口」开始，避免上一次失败的 seek 让标志位卡住。
+        isRestoringSeek = false
+        let resolveStartedAt = Date()
+        // The loading state raised in startPlaying clears on any
+        // exit that did not start playback; once an item is live
+        // the position tick owns `isBuffering`.
+        var didStartPlayback = false
+        defer {
+            if generation == resolveGeneration, !didStartPlayback {
+                isBuffering = false
             }
-            return
+        }
+
+        // 曲末衔接：上一首结束前已预解析好的地址直接取用，不等结束
+        // 事件后才联网解析（后台联网易被系统挂起）。预解析正在进行
+        // 时等它完成取用成果，同一首歌不解析两遍。
+        var consumed: ConsumedPrepared?
+        if let prepared = consumePreparedNext(for: track, requestedQuality: requestedQuality) {
+            consumed = prepared
+        } else if preResolveTargetKey == track.playbackKey, let task = preResolveTask {
+            await task.value
+            guard !Task.isCancelled, generation == resolveGeneration else { return }
+            consumed = consumePreparedNext(for: track, requestedQuality: requestedQuality)
+        }
+
+        let stream: ResolvedStream
+        if let consumed {
+            stream = consumed.stream
+            for notice in stream.notices { ToastCenter.shared.show(notice) }
+        } else {
+            let resolution = await resolveStream(
+                for: track, requestedQuality: requestedQuality, announce: true
+            ) { [weak self] in
+                self?.resolveGeneration == generation
+            }
+            guard generation == resolveGeneration else { return }
+            switch resolution {
+            case .superseded:
+                return
+            case .burstBlocked(let count):
+                if currentStartWasAutoAdvance {
+                    skipAfterHandoffFailure(track: track, reason: "30 秒内反复解析 \(count) 次")
+                } else {
+                    DiagnosticLogStore.shared.append(
+                        level: .error, category: "播放音源",
+                        message: "《\(track.name)》30 秒内反复解析 \(count) 次，已停止自动换源",
+                        detail: "试听/解密地址每次都不同，URL 去重失效；请检查音源或稍后手动重播。"
+                    )
+                    ToastCenter.shared.show("音源反复返回试听片段，已停止自动换源")
+                    stopAfterPlaybackFailure()
+                }
+                return
+            case .noSourceAvailable:
+                if currentStartWasAutoAdvance {
+                    skipAfterHandoffFailure(track: track, reason: "没有可用的播放音源")
+                } else {
+                    ToastCenter.shared.show("请先登录账号或在设置 → LX 音源中选择播放音源")
+                    stopAfterPlaybackFailure()
+                }
+                return
+            case .failed(let error):
+                // 衔接失败先重试一次（同一首歌重新解析），仍失败才
+                // 跳下一首；手动播放保持原行为：停在当前歌并报错，
+                // 让用户能看清音源错误。
+                if currentStartWasAutoAdvance, autoAdvanceRetriesUsed == 0 {
+                    autoAdvanceRetriesUsed = 1
+                    DiagnosticLogStore.shared.append(
+                        level: .warning, category: "后台衔接",
+                        message: "衔接解析失败，重试一次",
+                        detail: "《\(track.name)》：\(error.localizedDescription)")
+                    await resolveAndLoad(track, generation: generation,
+                                         requestedQuality: requestedQuality)
+                    return
+                }
+                if currentStartWasAutoAdvance {
+                    skipAfterHandoffFailure(track: track, reason: error.localizedDescription)
+                } else {
+                    consecutiveFailures += 1
+                    DiagnosticLogStore.shared.append(
+                        level: .error, category: "Playback",
+                        message: "播放失败", detail: error.localizedDescription)
+                    ToastCenter.shared.show("《\(track.name)》播放失败：\(error.localizedDescription)")
+                    stopAfterPlaybackFailure()
+                }
+                return
+            case .noURL(let detail):
+                consecutiveFailures += 1
+                ToastCenter.shared.show(String(localized: "《\(track.name)》无法播放\(detail.map { "：\($0)" } ?? "")"))
+                if consecutiveFailures < 5 {
+                    if currentStartWasAutoAdvance {
+                        DiagnosticLogStore.shared.append(
+                            level: .warning, category: "后台衔接",
+                            message: "衔接无可用地址，跳下一首",
+                            detail: "《\(track.name)》\(detail.map { "：\($0)" } ?? "")")
+                    }
+                    advanceToNext(userInitiated: false)
+                } else {
+                    stopAfterPlaybackFailure()
+                }
+                return
+            case .resolved(let resolved):
+                stream = resolved
+            }
         }
 
         consecutiveFailures = 0
+        let url = stream.url
+        let servedByLXQuality = stream.servedQuality
+        let servedByLXProviderLabel = stream.providerLabel
+        let servedByLXMeasuredTier = stream.measuredTier
+        let servedBySourceLabel = stream.sourceLabel
+        let servedByPlatform = stream.platform
 #if os(iOS)
         currentResolvedURL = url
 #endif
@@ -3138,12 +3922,12 @@ final class PlayerService: ObservableObject {
         // has loaded the audio track.
         servedSourceLabel = servedBySourceLabel
 #else
-        publishServedQuality(displayRaw: servedByLXQuality ?? data?.level,
-                             providerLabel: servedByLXProviderLabel ?? servedByLXQuality ?? data?.level,
+        publishServedQuality(displayRaw: servedByLXQuality ?? stream.level,
+                             providerLabel: servedByLXProviderLabel ?? servedByLXQuality ?? stream.level,
                              measuredTier: servedByLXMeasuredTier,
                              basis: servedByLXMeasuredTier != nil ? "解析时文件头实测" : "音源返回标签（macOS 无文件实测）",
                              for: track)
-        if data?.freeTrialInfo != nil {
+        if stream.trialInfo {
             isTrial = true
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
         }
@@ -3154,15 +3938,14 @@ final class PlayerService: ObservableObject {
         // has to be spliced in here or not at all. Sources that refuse byte-range
         // requests never resolve a track — those play untapped and the UI falls
         // back to its decorative animation.
-        let asset: AVURLAsset
+        // A handoff-prepared asset has already loaded its tracks and
+        // warmed the connection; reuse it instead of starting cold.
         // Precise timing only for MP3 (VBR seeks otherwise land on an estimated byte offset and the
         // lyrics drift); on other remote formats it makes AVPlayer scan the stream first, which froze
         // loading and fast scrubbing.
-        if Self.needsPreciseTiming(url) {
-            asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-        } else {
-            asset = AVURLAsset(url: url)
-        }
+        let asset: AVURLAsset = consumed?.asset ?? (Self.needsPreciseTiming(url)
+            ? AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            : AVURLAsset(url: url))
         // Start streaming immediately: AVPlayer buffers while it plays. The audio track is
         // probed in the background afterwards (spectrum tap + verified quality) instead of
         // delaying the first sound.
@@ -3210,11 +3993,14 @@ final class PlayerService: ObservableObject {
                             fadeIn: seekPosition == nil)
             isPlaying = true
         } else {
-            item = startAVPlayerItem(track: track, url: url, asset: asset, generation: generation)
+            item = startAVPlayerItem(track: track, url: url, asset: asset, generation: generation,
+                                     preparedItem: consumed?.item)
         }
 #else
-        item = startAVPlayerItem(track: track, url: url, asset: asset, generation: generation)
+        item = startAVPlayerItem(track: track, url: url, asset: asset, generation: generation,
+                                 preparedItem: consumed?.item)
 #endif
+        didStartPlayback = true
 
         let providerQualitySnapshot = servedByLXProviderLabel ?? servedByLXQuality
         let resolveMeasuredSnapshot = servedByLXMeasuredTier
@@ -3330,7 +4116,8 @@ final class PlayerService: ObservableObject {
                     ].joined(separator: "\n")
                 )
                 ToastCenter.shared.show("音源返回的是试听片段，正在换源重试")
-                self.startPlaying(track, indexUnchanged: true, resumeAt: nil, preserveTrackQualityOverride: true)
+                self.startPlaying(track, indexUnchanged: true, resumeAt: nil, preserveTrackQualityOverride: true,
+                                  autoAdvance: self.currentStartWasAutoAdvance)
                 return
             }
             // The audio came from another platform and is not the same length as this song's own entry: lyrics from
@@ -3404,9 +4191,16 @@ final class PlayerService: ObservableObject {
         }
 
         beginListeningStart(track: track)
+#if os(iOS)
+        // Playback is live: warm the LX resolve cache for the
+        // next two queue entries now, so both a manual skip and
+        // the曲末 handoff preparation find the direct link ready
+        // instead of resolving at the switch.
+        refreshLXPreResolves()
+#endif
 
 #if os(macOS)
-        if let time = data?.time, time > 0 {
+        if let time = stream.durationMs, time > 0 {
             duration = TimeInterval(time) / 1000
             NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
         }

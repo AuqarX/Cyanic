@@ -45,7 +45,7 @@ struct MyProfileView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                // 平台切换入口在发现/推荐页；切换后强制重建整段主页，
+                // 平台切换入口在搜索页与本页账号区；切换后强制重建整段主页，
                 // 避免 SwiftUI 复用上一平台的歌单/头像状态，
                 // 出现「已经是新平台但还显示旧歌单」。
                 platformHome
@@ -54,6 +54,12 @@ struct MyProfileView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
+        }
+        // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
+        // 右上账号/深浅/设置玻璃胶囊保留在大标题行与折叠栏；
+        // 滚动折叠为居中小标题栏。
+        .tabRootHeader(title: "我的") {
+            profileHeaderCapsule
         }
         .scrollIndicators(.hidden)
         .task {
@@ -66,35 +72,6 @@ struct MyProfileView: View {
         }
         .fullScreenCover(item: $previewImage) { image in
             ImagePreviewViewer(image: image)
-        }
-        // 系统原生大标题：顶部左上大字，滚动折叠成导航栏里
-        // 居中的小标题（灵动岛下方那一行），滚回顶部恢复。
-        .navigationTitle("我的")
-        .navigationBarTitleDisplayMode(.large)
-        .toolbar {
-            // 账号与平台入口：与深浅切换、设置同处右上角玻璃容器，
-            // 目的地与设置页账号卡一致（Destination.accountSync）。
-            ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink(value: Destination.accountSync) {
-                    Image(systemName: "person.2.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                }
-                .accessibilityLabel("账号与平台")
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                ThemeRevealButton()
-                    .font(.system(size: 16, weight: .semibold))
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    CrashCatcher.mark("设置入口：我的页面 gearshape")
-                    showSettings = true
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                }
-                .accessibilityLabel("设置")
-            }
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheetView()
@@ -146,6 +123,39 @@ struct MyProfileView: View {
 
 
 
+
+    /// 右上角玻璃胶囊：账号与平台、深浅切换、设置同处一个
+    /// 液态玻璃胶囊（原系统工具栏三件套的自绘等价物），在
+    /// 大标题行与折叠小标题栏各一份、交叉淡入。账号入口
+    /// 目的地与设置页账号卡一致（Destination.accountSync）。
+    private var profileHeaderCapsule: some View {
+        HStack(spacing: 4) {
+            NavigationLink(value: Destination.accountSync) {
+                Image(systemName: "person.2.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 40, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("账号与平台")
+            ThemeRevealButton()
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 40, height: 44)
+                .contentShape(Rectangle())
+            Button {
+                CrashCatcher.mark("设置入口：我的页面 gearshape")
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 40, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("设置")
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 44)
+        .glassEffect(.regular.interactive(), in: Capsule())
+    }
 
     private var activeProfilePlatform: LXCatalogPlatform {
         settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform

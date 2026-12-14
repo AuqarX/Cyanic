@@ -729,11 +729,6 @@ struct HomeView: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var settings: SettingsManager
-#if os(iOS)
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
-    @EnvironmentObject private var kugou: KugouSessionStore
-    @State private var showPlatformAccount = false
-#endif
     @StateObject private var model = HomeViewModel.shared
 #if os(iOS)
     @ObservedObject private var remoteControl = RemoteControlStore.shared
@@ -767,61 +762,11 @@ struct HomeView: View {
                 .contentShape(Rectangle())
             }
             .scrollBounceBehavior(.always)
+            // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
+            // 滚动折叠为居中小标题栏；顶栏不再放切换平台与
+            // 头像入口（平台切换保留在搜索页与「我的」页）。
+            .tabRootHeader(title: "推荐")
         }
-        // 系统原生大标题：顶部左上大字，滚动折叠成导航栏里
-        // 居中的小标题（灵动岛下方那一行），滚回顶部恢复。
-        .navigationTitle("推荐")
-        .navigationBarTitleDisplayMode(.large)
-        #if os(iOS)
-        .toolbar {
-            if UIDevice.current.userInterfaceIdiom != .pad {
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        Section("首页推荐平台") {
-                            ForEach(homePlatforms) { platform in
-                                // 菜单行：图标在前、文字在后（Label 形态），
-                                // 不加对勾；选中态仅以文字加粗区分，图标恒
-                                // .primary（浅黑深白），不用强调色。
-                                let selected = isHomePlatform(platform)
-                                Button {
-                                    selectHomePlatform(platform)
-                                } label: {
-                                    Label {
-                                        Text(platform.displayName)
-                                            .font(.body.weight(selected ? .bold : .regular))
-                                    } icon: {
-                                        PlatformGlyph(platform: platform, size: 20)
-                                            .foregroundStyle(.primary)
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        HomePlatformBadge(platform: selectedHomePlatform)
-                    }
-                    .accessibilityLabel("当前首页平台：\(selectedHomePlatform.displayName)，点击切换")
-                    .accessibilityHint("选择首页推荐平台")
-                }
-                .echoCircleItem()
-                if selectedHomePlatform == .tx || selectedHomePlatform == .kg {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            showPlatformAccount = true
-                        } label: {
-                            platformAccountMark
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(selectedHomePlatform.displayName)账号")
-                    }
-                    .echoCircleItem()
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    EchoAvatarButton()
-                }
-                .echoCircleItem()
-            }
-        }
-        #endif
         .task(id: homeTaskID) {
             await loadCurrentHome()
         }
@@ -836,12 +781,6 @@ struct HomeView: View {
             await loadCurrentHome(force: true)
         }
         #if os(iOS)
-        .sheet(isPresented: $showPlatformAccount) {
-            PlatformAccountPage(platform: selectedHomePlatform)
-                .environmentObject(qqMusic)
-                .environmentObject(kugou)
-                .environmentObject(player)
-        }
         .task { await RemoteControlStore.shared.refreshIfNeeded() }
         .onChange(of: remoteControl.announcementText) { _ in presentAnnouncementIfNew() }
         .onChange(of: remoteControl.announcementEnabled) { _ in presentAnnouncementIfNew() }
@@ -1435,39 +1374,6 @@ struct HomeView: View {
     private var homePlatforms: [LXCatalogPlatform] {
         LXCatalogPlatform.switcherCases
     }
-
-#if os(iOS)
-    private var selectedHomePlatform: LXCatalogPlatform {
-        settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform
-    }
-
-    private var platformAccountMark: some View {
-        let loggedIn = selectedHomePlatform == .kg ? kugou.isLoggedIn : qqMusic.isLoggedIn
-        let avatarURL = selectedHomePlatform == .kg ? kugou.avatarURL : qqMusic.avatarURL
-        return ZStack {
-            Circle().fill(.ultraThinMaterial)
-            if loggedIn, let avatarURL {
-                CachedAsyncImage(url: avatarURL.resizedImageURL(160)) {
-                    Image(systemName: "person.crop.circle.fill")
-                        .resizable().scaledToFit().foregroundStyle(.secondary)
-                }
-                .frame(width: 42, height: 42)
-                .clipShape(Circle())
-            } else {
-                Image(systemName: loggedIn ? "person.crop.circle.fill" : "person.crop.circle.badge.plus")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(width: 42, height: 42)
-        .clipShape(Circle())
-        .overlay {
-            Circle().strokeBorder(.white.opacity(0.55), lineWidth: 1.5)
-        }
-        .fixedSize()
-    }
-
-#endif
 
     private func isHomePlatform(_ platform: LXCatalogPlatform) -> Bool {
         if platform == .wy { return settings.homeRecommendationMode == .netease }

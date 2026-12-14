@@ -817,7 +817,10 @@ struct SettingsView: View {
                     Text(mode.displayName).tag(mode)
                 }
             }
-            Text("选择播放页的布局风格；沉浸、经典、简洁、歌词、唱片和唱片架互不覆盖。")
+            Text("选择播放页的布局风格；Apple Music/AMLL、唱片模式与唱片架互不覆盖。旧样式（经典、简洁、旧 AMLL）升级后自动切换到 Apple Music/AMLL。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(settings.nowPlayingMode.summary)
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Button {
@@ -1361,7 +1364,7 @@ struct SettingsView: View {
         "播放与音频": "播放来源 第三方音源 回退 切换平台 均衡器 声道 人声分离 会员 vip 降级",
         "音质选择": "音质 期望音质 播放音质 无线 蜂窝 网络 wifi 总是最高 母带 无损",
         "播放行为": "与其他音频同时播放 淡入淡出 启动自动播放 断点续播 耳机暂停 迷你播放器 滑动切歌 睡眠 定时",
-        "播放器界面": "播放器模式 唱片 布局 封面 歌词布局",
+        "播放器界面": "播放器模式 播放器样式 Apple Music AMLL 唱片模式 唱片架 布局 封面 歌词布局",
         "壁纸": "动态壁纸 自定义壁纸 图片背景 背景 同步 模糊 metal 流体 云层",
         "歌词": "样式 逐字 翻译 注音 偏移 提前 同步 来源 amll qq 自定义 悬浮窗 实时活动 通知 外观 内容 交互 动画 字号 字重 刷新率 跟随 对唱 长按 辉光 间奏 melisma",
         "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态封面 动态效果 低分辨率",

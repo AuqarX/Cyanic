@@ -708,56 +708,17 @@ struct DiscoverView: View {
                 .padding(.horizontal, horizontalPadding(width: geo.size.width))
                 .padding(.bottom, 28)
             }
+            // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
+            // 滚动折叠为居中小标题栏；顶栏不再放切换平台与
+            // 头像入口（平台切换保留在搜索页与「我的」页）。
+            .tabRootHeader(title: "发现")
         }
         .refreshable { await model.refresh() }
-        // 系统原生大标题：顶部左上大字，滚动折叠成导航栏里
-        // 居中的小标题（灵动岛下方那一行），滚回顶部恢复。
-        .navigationTitle("发现")
-        .navigationBarTitleDisplayMode(.large)
-#if os(iOS)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Menu {
-                    Section("切换平台") {
-                        ForEach(LXCatalogPlatform.switcherCases) { platform in
-                            // 菜单行：图标在前、文字在后（Label 形态），
-                            // 不加对勾；选中态以文字加粗 + 图标强调色区分。
-                            let selected = barPlatform == platform
-                            Button {
-                                settings.homeRecommendationMode = platform == .wy ? .netease : .lx
-                                settings.homeRecommendationPlatform = platform
-                            } label: {
-                                Label {
-                                    Text(platform.displayName)
-                                        .font(.body.weight(selected ? .bold : .regular))
-                                } icon: {
-                                    PlatformGlyph(platform: platform, size: 20)
-                                        .foregroundStyle(.primary)
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HomePlatformBadge(platform: barPlatform)
-                }
-                .accessibilityLabel("切换平台")
-            }
-            .echoCircleItem()
-            ToolbarItem(placement: .topBarTrailing) {
-                EchoAvatarButton()
-            }
-            .echoCircleItem()
-        }
-#endif
         .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)") {
             model.followHome(platform: settings.homeRecommendationPlatform,
                              mode: settings.homeRecommendationMode.rawValue)
             await model.load(category: model.category)
         }
-    }
-
-    private var barPlatform: LXCatalogPlatform {
-        settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform
     }
 
     // MARK: - 分类条

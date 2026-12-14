@@ -389,9 +389,26 @@ enum LXCatalogService {
                 }
                 addQualityMetadata(&metadata, from: item, source: .kg)
                 if let image { metadata["coverURL"] = image }
+                // 酷狗歌曲行带 singerid：随歌曲带走，歌手页关注
+                // 直接用它，不再只靠名字搜索解析。
+                let singerID = firstText(item["SingerId"], item["singerid"],
+                                         item["singer_id"], item["author_id"])
+                if let singerID, !singerID.isEmpty, singerID != "0" {
+                    metadata["singerId"] = singerID
+                }
+                var trackArtists = artists(from: firstText(item["Singers"], item["singername"], item["artist"]))
+                if let singerID, !singerID.isEmpty, singerID != "0", !trackArtists.isEmpty {
+                    // 行内 singerid 对应主唱（首位歌手）。
+                    trackArtists[0].providerID = singerID
+                    if trackArtists[0].id <= 0, let numeric = Int(singerID) {
+                        trackArtists[0] = ArtistRef(id: numeric, name: trackArtists[0].name,
+                                                    picUrl: trackArtists[0].picUrl,
+                                                    providerID: singerID)
+                    }
+                }
                 output.append(Track(id: id,
                                     name: firstText(item["SongName"], item["songname"], item["filename"]) ?? "",
-                                    artists: artists(from: firstText(item["Singers"], item["singername"], item["artist"])),
+                                    artists: trackArtists,
                                     album: AlbumRef(id: Int(albumID) ?? 0,
                                                    name: firstText(item["AlbumName"], item["album_name"], item["albumname"]) ?? "",
                                                    picUrl: image),
@@ -486,8 +503,13 @@ enum LXCatalogService {
                             "albumMid": albumMid,
                             "albumId": albumMid]
             addQualityMetadata(&metadata, from: item, source: .tx)
+            let trackArtists = qqArtists(item["singer"] ?? item["singers"] ?? item["artist"])
+            if let singerMid = trackArtists.compactMap(\.providerID).first,
+               !singerMid.isEmpty {
+                metadata["singerMid"] = singerMid
+            }
             return Track(id: id, name: firstText(item["title"], item["songname"], item["songName"], item["name"]) ?? "",
-                         artists: qqArtists(item["singer"] ?? item["singers"] ?? item["artist"]),
+                         artists: trackArtists,
                          album: AlbumRef(id: firstInt(album?["id"], album?["albumid"], item["albumid"]) ?? 0,
                                         name: firstText(album?["name"], album?["title"], item["albumname"]) ?? "", picUrl: image),
                          durationMS: seconds(item["interval"] ?? item["duration"]) * 1000,
@@ -739,9 +761,18 @@ enum LXCatalogService {
 
     private static func qqArtists(_ value: Any?) -> [ArtistRef] {
         if let list = value as? [[String: Any]] {
-            return list.enumerated().map { ArtistRef(id: int($0.element["id"]) ?? -($0.offset + 1),
-                                                     name: firstText($0.element["name"], $0.element["title"], $0.element["singername"]) ?? "",
-                                                     picUrl: normalizedImageURL(firstText($0.element["picurl"], $0.element["picUrl"], $0.element["avatar"]))) }
+            return list.enumerated().map { offset, element in
+                // QQ 歌手对象同时带数字 id 与 singermid；关注/简介
+                // 只认 mid，必须随歌曲带走，不能只留数字 id。
+                let mid = firstText(element["mid"], element["singermid"],
+                                    element["singer_mid"], element["singerMid"], element["MID"])
+                let pic = normalizedImageURL(firstText(element["picurl"], element["picUrl"], element["avatar"]))
+                    ?? mid.flatMap { normalizedImageURL("https://y.gtimg.cn/music/photo_new/T001R300x300M000\($0).jpg") }
+                return ArtistRef(id: int(element["id"]) ?? -(offset + 1),
+                                 name: firstText(element["name"], element["title"], element["singername"]) ?? "",
+                                 picUrl: pic,
+                                 providerID: mid)
+            }
         }
         if let object = value as? [String: Any] {
             return qqArtists(object["list"] ?? object["singer"] ?? object["items"])
@@ -2084,6 +2115,9 @@ enum LXCatalogService {
         let durationValue: Any?
         let albumImageURL: String?
         var metadata: [String: String] = [:]
+        // 带平台原生歌手 ID 的歌手引用（QQ mid / 酷狗 singerid）；
+        // 为空时退回按名字拆分的老路。
+        var resolvedArtists: [ArtistRef] = []
 
         switch source {
         case .kg:
@@ -2123,6 +2157,22 @@ enum LXCatalogService {
             }
             addQualityMetadata(&metadata, from: item, source: source)
             if let albumImageURL { metadata["coverURL"] = albumImageURL }
+            let kugouSingerID = firstText(item["singerid"], item["SingerId"],
+                                          item["singer_id"], item["author_id"],
+                                          nestedAudio?["singerid"], nestedAudio?["author_id"])
+            if let kugouSingerID, !kugouSingerID.isEmpty, kugouSingerID != "0" {
+                metadata["singerId"] = kugouSingerID
+                var parsed = artists(from: artistText)
+                if !parsed.isEmpty {
+                    parsed[0].providerID = kugouSingerID
+                    if parsed[0].id <= 0, let numeric = Int(kugouSingerID) {
+                        parsed[0] = ArtistRef(id: numeric, name: parsed[0].name,
+                                              picUrl: parsed[0].picUrl,
+                                              providerID: kugouSingerID)
+                    }
+                }
+                resolvedArtists = parsed
+            }
         case .tx:
             rawID = text(item["mid"]) ?? text(item["songmid"]) ?? text(item["id"])
             name = text(item["title"]) ?? text(item["name"]) ?? ""
@@ -2143,6 +2193,13 @@ enum LXCatalogService {
             metadata["albumId"] = albumMid
             addQualityMetadata(&metadata, from: item, source: source)
             if let albumImageURL { metadata["coverURL"] = albumImageURL }
+            // singer 是歌手对象数组时按对象解析（带 mid）；老接口
+            // 给纯文本时 qqArtists 内部退回按名字拆分。
+            resolvedArtists = qqArtists(item["singer"] ?? item["singers"] ?? item["artist"])
+            if let singerMid = resolvedArtists.compactMap(\.providerID).first,
+               !singerMid.isEmpty {
+                metadata["singerMid"] = singerMid
+            }
         case .aggregate, .wy, .sd:
             return nil
         }
@@ -2154,7 +2211,8 @@ enum LXCatalogService {
         // provider ids, otherwise derive a stable positive FNV-1a value.
         let numericID = Int(rawID) ?? stableNumericID(rawID)
         guard numericID > 0 else { return nil }
-        return Track(id: numericID, name: name, artists: artists(from: artistText),
+        return Track(id: numericID, name: name,
+                     artists: resolvedArtists.isEmpty ? artists(from: artistText) : resolvedArtists,
                      album: AlbumRef(id: albumID, name: albumName, picUrl: albumImageURL),
                      durationMS: durationSeconds(durationValue, source: source) * 1000,
                      source: source.sourceID, sourceMetadata: metadata)
@@ -2330,50 +2388,422 @@ extension LXCatalogService {
     }
 
     /// Resolves a singer name to the platform's official artist id
-    /// (QQ singermid / Kugou singerid). Other platforms have no name→id
-    /// catalogue lookup here and return nil.
+    /// (QQ singermid / Kugou singerid / NetEase numeric id / Qishui
+    /// artist id). Routes, in order: the platform's official singer
+    /// search, then the platform's official song search (song rows
+    /// carry the singer id). A candidate is accepted only on a
+    /// normalized exact-name match, or a unique partial match —
+    /// never the first row blindly, so follow can never land on the
+    /// wrong singer. Returns nil when no route identifies the singer.
     static func resolveArtistID(source: LXCatalogPlatform, name: String) async -> String? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        let resolved: (id: String, route: String)?
         switch source {
         case .tx:
-            let body = try? JSONSerialization.data(withJSONObject: [
-                "comm": ["ct": 24, "cv": 0],
-                "req": ["module": "music.search.SearchCgiService",
-                        "method": "DoSearchForQQMusicDesktop",
-                        "param": ["query": trimmed, "search_type": 1, "num_per_page": 10,
-                                  "page_num": 1] as [String: Any]],
-            ] as [String: Any])
-            guard let root = try? await fetchObject(URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
-                                                    method: "POST", body: body,
-                                                    headers: ["Content-Type": "application/json",
-                                                              "Referer": "https://y.qq.com/"]) as? [String: Any] else { return nil }
-            let data = ((root["req"] as? [String: Any])?["data"] as? [String: Any]) ?? [:]
-            let singer = (data["body"] as? [String: Any])?["singer"] as? [String: Any] ?? [:]
-            let rows = (singer["list"] as? [[String: Any]])
-                ?? (singer["item_singer"] as? [[String: Any]]) ?? []
-            let candidates: [(mid: String, name: String)] = rows.compactMap { row in
-                guard let mid = firstText(row["mid"], row["singerMID"], row["singer_mid"], row["singermid"]),
-                      !mid.isEmpty else { return nil }
-                return (mid, firstText(row["name"], row["singerName"], row["singer_name"]) ?? "")
+            if let id = await qqSingerSearchID(name: trimmed) {
+                resolved = (id, "musicu DoSearchForQQMusicDesktop(search_type=1)")
+            } else if let id = await songSearchArtistID(source: .tx, name: trimmed) {
+                resolved = (id, "QQ 歌曲搜索 singer.mid")
+            } else {
+                resolved = nil
             }
-            if let exact = candidates.first(where: { $0.name == trimmed }) { return exact.mid }
-            return candidates.first?.mid
         case .kg:
-            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
-            guard let url = URL(string: "http://msearchretry.kugou.com/api/v3/search/singer?keyword=\(encoded)&page=1&pagesize=10"),
-                  let root = try? await fetchObject(url) as? [String: Any] else { return nil }
+            if let id = await kugouSingerSearchID(name: trimmed) {
+                resolved = (id, "酷狗 search/singer")
+            } else if let id = await songSearchArtistID(source: .kg, name: trimmed) {
+                resolved = (id, "酷狗歌曲搜索 singerid")
+            } else {
+                resolved = nil
+            }
+        case .wy:
+            if let id = await neteaseArtistSearchID(name: trimmed) {
+                resolved = (id, "网易云歌手搜索(type=100)")
+            } else if let id = await songSearchArtistID(source: .wy, name: trimmed) {
+                resolved = (id, "网易云歌曲搜索 artist.id")
+            } else {
+                resolved = nil
+            }
+        case .sd:
+            if let id = await songSearchArtistID(source: .sd, name: trimmed) {
+                resolved = (id, "汽水歌曲搜索 artist.id")
+            } else {
+                resolved = nil
+            }
+        case .aggregate:
+            resolved = nil
+        }
+        logSection(source, page: "歌手页", section: "歌手ID解析",
+                   endpoint: resolved?.route ?? "全部路线未命中",
+                   count: resolved == nil ? 0 : 1)
+        return resolved?.id
+    }
+
+    /// Normalized comparison key for singer names (case/diacritic/
+    /// whitespace insensitive), shared by every resolution route.
+    private static func normalizedArtistName(_ value: String) -> String {
+        value
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            .filter { !$0.isWhitespace }
+    }
+
+    /// Picks the candidate whose name matches exactly (normalized);
+    /// failing that, a unique partial match. Multiple partial
+    /// matches are ambiguous and resolve to nil.
+    private static func pickArtistCandidate(_ candidates: [(id: String, name: String)],
+                                            target: String) -> String? {
+        let key = normalizedArtistName(target)
+        guard !key.isEmpty else { return nil }
+        if let exact = candidates.first(where: { normalizedArtistName($0.name) == key }) {
+            return exact.id
+        }
+        let partials = candidates.filter {
+            let name = normalizedArtistName($0.name)
+            return !name.isEmpty && (name.contains(key) || key.contains(name))
+        }
+        return partials.count == 1 ? partials[0].id : nil
+    }
+
+    /// QQ official singer search (desktop search_type=1). Parses
+    /// every singer-list envelope QQ has used for this route.
+    private static func qqSingerSearchID(name: String) async -> String? {
+        let body = try? JSONSerialization.data(withJSONObject: [
+            "comm": ["ct": 24, "cv": 0],
+            "req": ["module": "music.search.SearchCgiService",
+                    "method": "DoSearchForQQMusicDesktop",
+                    "param": ["query": name, "search_type": 1, "num_per_page": 10,
+                              "page_num": 1] as [String: Any]],
+        ] as [String: Any])
+        guard let root = try? await fetchObject(URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
+                                                method: "POST", body: body,
+                                                headers: ["Content-Type": "application/json",
+                                                          "Referer": "https://y.qq.com/"]) as? [String: Any] else { return nil }
+        let req = root["req"] as? [String: Any] ?? [:]
+        guard int(req["code"]) == 0 || req["code"] == nil else { return nil }
+        let data = req["data"] as? [String: Any] ?? [:]
+        let bodyObject = data["body"] as? [String: Any] ?? [:]
+        let singer = bodyObject["singer"] as? [String: Any] ?? [:]
+        var rows: [[String: Any]] = []
+        rows += singer["list"] as? [[String: Any]] ?? []
+        rows += singer["item_singer"] as? [[String: Any]] ?? []
+        rows += bodyObject["item_singer"] as? [[String: Any]] ?? []
+        rows += (data["singer"] as? [String: Any])?["list"] as? [[String: Any]] ?? []
+        // 直达歌手（zhida）有时直接带单个歌手对象。
+        if let zhidaSinger = (bodyObject["zhida"] as? [String: Any])?["singer"] as? [String: Any] {
+            rows.append(zhidaSinger)
+        }
+        let candidates: [(id: String, name: String)] = rows.compactMap { row in
+            guard let mid = firstText(row["mid"], row["singerMID"], row["singer_mid"],
+                                      row["singermid"], row["singerMid"]),
+                  !mid.isEmpty else { return nil }
+            return (mid, firstText(row["name"], row["singerName"], row["singer_name"],
+                                   row["singername"]) ?? "")
+        }
+        return pickArtistCandidate(candidates, target: name)
+    }
+
+    /// Kugou official singer search; both search hosts are tried.
+    private static func kugouSingerSearchID(name: String) async -> String? {
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
+        let urls = [
+            "https://msearchretry.kugou.com/api/v3/search/singer?keyword=\(encoded)&page=1&pagesize=10",
+            "http://msearchretry.kugou.com/api/v3/search/singer?keyword=\(encoded)&page=1&pagesize=10",
+        ]
+        for urlString in urls {
+            guard let url = URL(string: urlString),
+                  let root = try? await fetchObject(url) as? [String: Any] else { continue }
             let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
             let candidates: [(id: String, name: String)] = rows.compactMap { row in
                 guard let id = firstText(row["singerid"], row["singer_id"], row["id"]),
                       !id.isEmpty, id != "0" else { return nil }
-                return (id, firstText(row["singername"], row["name"]) ?? "")
+                return (id, firstText(row["singername"], row["name"], row["singer_name"]) ?? "")
             }
-            if let exact = candidates.first(where: { $0.name == trimmed }) { return exact.id }
-            return candidates.first?.id
-        default:
-            return nil
+            if let id = pickArtistCandidate(candidates, target: name) { return id }
         }
+        return nil
+    }
+
+    /// NetEase official artist search (cloudsearch type=100 through
+    /// the existing NeteaseAPI search path).
+    private static func neteaseArtistSearchID(name: String) async -> String? {
+        guard let result = try? await NeteaseAPI.search(name, type: .artists, limit: 20),
+              let artists = result.artists else { return nil }
+        let candidates: [(id: String, name: String)] = artists.compactMap {
+            $0.id > 0 ? (String($0.id), $0.name) : nil
+        }
+        return pickArtistCandidate(candidates, target: name)
+    }
+
+    /// Song-search route: the platform's official song search for
+    /// the singer name, reading the singer id off the returned song
+    /// rows (providerID / numeric id / row metadata). The most
+    /// frequent exact-name candidate wins, so one malformed row
+    /// cannot hijack the resolution.
+    private static func songSearchArtistID(source: LXCatalogPlatform, name: String) async -> String? {
+        guard let tracks = try? await search(name, platform: source, limit: 50),
+              !tracks.isEmpty else { return nil }
+        return artistID(fromTracks: tracks, name: name)
+    }
+
+    /// Extracts the official singer id for `name` from loaded
+    /// tracks: exact-name artist refs first (providerID, then
+    /// numeric id), then per-row singer metadata. Shared by the
+    /// song-search route and the artist page's loaded tracks.
+    static func artistID(fromTracks tracks: [Track], name: String) -> String? {
+        let key = normalizedArtistName(name)
+        guard !key.isEmpty else { return nil }
+        var counts: [String: Int] = [:]
+        var order: [String] = []
+        func note(_ candidate: String?) {
+            guard let candidate, !candidate.isEmpty, candidate != "0" else { return }
+            if counts[candidate] == nil { order.append(candidate) }
+            counts[candidate, default: 0] += 1
+        }
+        for track in tracks {
+            var trackMatches = false
+            for artist in track.artists where normalizedArtistName(artist.name) == key {
+                trackMatches = true
+                // 原生 ID 优先：QQ 的数字 id 不是 singermid，
+                // 拿它去关注必然失败，只在没有原生 ID 时才用。
+                if let providerID = artist.providerID, !providerID.isEmpty {
+                    note(providerID)
+                } else if artist.id > 0 {
+                    note(String(artist.id))
+                }
+            }
+            if trackMatches {
+                note(track.sourceMetadata["singerMid"])
+                note(track.sourceMetadata["singerId"])
+                note(track.sourceMetadata["artistId"])
+            }
+        }
+        // 出现次数最高者胜出；并列时取最先出现者（搜索排序靠前）。
+        return order.max { (counts[$0] ?? 0) < (counts[$1] ?? 0) }
+    }
+
+    // MARK: - 歌手简介（官方详情接口 + 官方目录基本信息兜底）
+
+    /// Singer biography for the artist page info sheet. Tries the
+    /// platform's official singer-detail endpoint first; when the
+    /// platform returns no biography, composes an honest basic-info
+    /// block from official catalogue data already loaded (singer
+    /// name, song count, representative works, albums) instead of
+    /// inventing a biography. Never returns an empty string.
+    static func artistBrief(source: LXCatalogPlatform, name: String,
+                            artistID: String?, tracks: [Track]) async -> String {
+        let official: String?
+        switch source {
+        case .tx:
+            official = await qqSingerBrief(mid: artistID)
+        case .kg:
+            official = await kugouSingerBrief(id: artistID)
+        case .sd:
+            if let artistID, !artistID.isEmpty {
+                official = await QishuiCatalogService.artistDetailInfo(id: artistID)?.brief
+            } else {
+                official = nil
+            }
+        case .wy:
+            if let artistID, let id = Int(artistID),
+               let response = try? await NeteaseAPI.artist(id: id),
+               let brief = response.artist.briefDesc?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !brief.isEmpty {
+                official = brief
+            } else {
+                official = nil
+            }
+        case .aggregate:
+            official = nil
+        }
+        if let official, !official.isEmpty {
+            logSection(source, page: "歌手页", section: "艺人简介",
+                       endpoint: briefEndpoint(source), count: 1)
+            return official
+        }
+        logSection(source, page: "歌手页", section: "艺人简介",
+                   endpoint: "官方简介未返回，用官方目录基本信息兜底", count: 0)
+        return basicArtistInfo(source: source, name: name, tracks: tracks)
+    }
+
+    private static func briefEndpoint(_ source: LXCatalogPlatform) -> String {
+        switch source {
+        case .tx: return "music.musichallSinger.SingerInfoInter/GetSingerDetail"
+        case .kg: return "mobilecdnbj.kugou.com/api/v3/singer/info"
+        case .sd: return "/luna/pc/artists/<id>"
+        case .wy: return "/api/artist/<id> briefDesc"
+        case .aggregate: return "-"
+        }
+    }
+
+    /// Honest fallback built only from official catalogue data on
+    /// the page: name, platform, loaded song count, representative
+    /// works and albums. Clearly labelled as basic info, never
+    /// presented as a biography. Internal so the artist page can
+    /// show it while the official brief is still loading.
+    static func basicArtistInfo(source: LXCatalogPlatform, name: String,
+                                tracks: [Track]) -> String {
+        var lines: [String] = ["\(name) · \(source.displayName)", ""]
+        lines.append("官方暂未返回艺人简介，以下为官方目录基本信息：")
+        if tracks.isEmpty {
+            lines.append("· 歌曲：官方目录暂未返回该歌手的歌曲")
+            return lines.joined(separator: "\n")
+        }
+        lines.append("· 歌曲：本页已收录 \(tracks.count) 首")
+        var seenSongs: Set<String> = []
+        let works = tracks.map(\.name).filter { !$0.isEmpty && seenSongs.insert($0).inserted }
+        if !works.isEmpty {
+            lines.append("· 代表作：\(works.prefix(3).map { "《\($0)》" }.joined(separator: "、"))")
+        }
+        var seenAlbums: Set<String> = []
+        let albums = tracks.map(\.album.name).filter { !$0.isEmpty && seenAlbums.insert($0).inserted }
+        if !albums.isEmpty {
+            let listed = albums.prefix(3).map { "《\($0)》" }.joined(separator: "、")
+            lines.append(albums.count > 3
+                ? "· 专辑：\(listed)等 \(albums.count) 张"
+                : "· 专辑：\(listed)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// QQ singer biography: musicu GetSingerDetail first, then the
+    /// legacy singer-desc XML endpoint.
+    private static func qqSingerBrief(mid: String?) async -> String? {
+        guard let mid, !mid.isEmpty else { return nil }
+        let body = try? JSONSerialization.data(withJSONObject: [
+            "comm": ["ct": 24, "cv": 0],
+            "req": ["module": "music.musichallSinger.SingerInfoInter",
+                    "method": "GetSingerDetail",
+                    "param": ["singer_mids": [mid], "group_singer": true,
+                              "wiki_singer": true, "ex_singer": true,
+                              "pic": true, "photos": false] as [String: Any]],
+        ] as [String: Any])
+        if let root = try? await fetchObject(URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
+                                              method: "POST", body: body,
+                                              headers: ["Content-Type": "application/json",
+                                                        "Referer": "https://y.qq.com/"]) as? [String: Any],
+           let brief = officialBioText(in: root) {
+            return brief
+        }
+        // 旧版歌手简介 XML（y.qq.com 歌手页同源数据）。
+        let encoded = mid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? mid
+        if let url = URL(string: "https://c.y.qq.com/splcloud/fcgi-bin/fcg_get_singer_desc.fcg?singermid=\(encoded)&utf8=1&format=xml"),
+           let xml = try? await fetchText(url),
+           let brief = bioText(fromXML: xml) {
+            return brief
+        }
+        return nil
+    }
+
+    /// Kugou singer biography from the official singer-info CDN
+    /// endpoint (same host family as the chart routes).
+    private static func kugouSingerBrief(id: String?) async -> String? {
+        guard let id, !id.isEmpty, id != "0" else { return nil }
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id
+        let urls = [
+            "https://mobilecdnbj.kugou.com/api/v3/singer/info?singerid=\(encoded)&with_res_tag=1",
+            "http://mobilecdnbj.kugou.com/api/v3/singer/info?singerid=\(encoded)&with_res_tag=1",
+        ]
+        for urlString in urls {
+            guard let url = URL(string: urlString),
+                  let root = try? await fetchObject(url) as? [String: Any],
+                  let brief = officialBioText(in: root) else { continue }
+            return brief
+        }
+        return nil
+    }
+
+    /// Finds a biography string inside an official detail payload:
+    /// walks dictionaries for desc/intro/brief-style keys (never
+    /// album/song descriptions), unwraps embedded wiki XML, and
+    /// returns the longest plausible biography text.
+    private static func officialBioText(in value: Any?, depth: Int = 0) -> String? {
+        guard depth <= 6, let value else { return nil }
+        var candidates: [String] = []
+        collectBioCandidates(in: value, depth: depth, into: &candidates)
+        return candidates.max { $0.count < $1.count }
+    }
+
+    private static func collectBioCandidates(in value: Any, depth: Int,
+                                             into candidates: inout [String]) {
+        guard depth <= 6 else { return }
+        if let object = value as? [String: Any] {
+            for (key, child) in object {
+                let lowered = key.lowercased()
+                let isBioKey = ["desc", "intro", "brief", "biograph", "wiki"]
+                    .contains { lowered.contains($0) }
+                    && !["album", "song", "mv", "playlist", "pic", "photo", "url"]
+                        .contains { lowered.contains($0) }
+                if isBioKey, let raw = child as? String,
+                   let cleaned = cleanedBioText(raw) {
+                    candidates.append(cleaned)
+                }
+                collectBioCandidates(in: child, depth: depth + 1, into: &candidates)
+            }
+        } else if let array = value as? [Any] {
+            for child in array {
+                collectBioCandidates(in: child, depth: depth + 1, into: &candidates)
+            }
+        }
+    }
+
+    /// Extracts `<desc>`/`<singer_desc>` text from singer-desc XML.
+    private static func bioText(fromXML xml: String) -> String? {
+        for tag in ["desc", "singer_desc", "introduction", "intro"] {
+            if let captured = firstCapture("<\(tag)>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?</\(tag)>", in: xml),
+               let cleaned = cleanedBioText(captured) {
+                return cleaned
+            }
+        }
+        return cleanedBioText(xml)
+    }
+
+    /// Cleans a biography payload: unwraps embedded XML desc tags,
+    /// strips markup, decodes entities, and rejects URLs, empty
+    /// text and implausibly short fragments.
+    private static func cleanedBioText(_ raw: String) -> String? {
+        var value = raw
+        if value.contains("<desc") || value.contains("<singer_desc") {
+            if let captured = firstCapture("<(?:singer_)?desc>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?</(?:singer_)?desc>", in: value) {
+                value = captured
+            }
+        }
+        value = value
+            .replacingOccurrences(of: "<br>", with: "\n")
+            .replacingOccurrences(of: "<br/>", with: "\n")
+            .replacingOccurrences(of: "<br />", with: "\n")
+            .replacingOccurrences(of: "</p>", with: "\n")
+        if let expression = try? NSRegularExpression(pattern: "<[^>]+>") {
+            value = expression.stringByReplacingMatches(
+                in: value, range: NSRange(location: 0, length: value.utf16.count),
+                withTemplate: "")
+        }
+        value = value
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+        // 连续空行收成至多一个空行，首尾空白去掉。
+        var lines: [String] = []
+        var lastWasBlank = true
+        for line in value.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if !lastWasBlank { lines.append("") }
+                lastWasBlank = true
+            } else {
+                lines.append(trimmed)
+                lastWasBlank = false
+            }
+        }
+        while lines.last == "" { lines.removeLast() }
+        let cleaned = lines.joined(separator: "\n")
+        guard cleaned.count >= 10,
+              !cleaned.hasPrefix("http://"), !cleaned.hasPrefix("https://") else { return nil }
+        return String(cleaned.prefix(4000))
     }
 
     /// 新碟上架。QQ 走 musicu `NewAlbumServer.get_new_album_info`，

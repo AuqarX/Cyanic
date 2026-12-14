@@ -115,16 +115,16 @@ enum OfficialCollectionsService {
                                  trackCount: $0.trackCount, source: .wy)
                 })
         case .tx:
-            guard let cookie = QQMusicSessionStore.shared.cookie else {
+            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
                 throw ServiceError.message("请先登录 QQ 音乐")
             }
-            logCollections("QQ 收藏读取开始", detail: "sections=专辑/歌手/歌单")
+            logCollections("QQ 收藏读取开始", detail: "sections=专辑/歌手/歌单 \(QQMusicAPI.credentialCompleteness(cookie: cookie).logDetail)")
             async let albumsAttempt = attempt { try await QQMusicAPI.shared.collectedAlbums(cookie: cookie) }
             async let singersAttempt = attempt { try await QQMusicAPI.shared.followedSingers(cookie: cookie) }
             async let playlistsAttempt = attempt { try await QQMusicAPI.shared.collectedPlaylists(cookie: cookie) }
-            let (albums, albumError) = await albumsAttempt
-            let (singers, artistError) = await singersAttempt
-            let (playlists, playlistError) = await playlistsAttempt
+            let (albums, albumError) = try await albumsAttempt
+            let (singers, artistError) = try await singersAttempt
+            let (playlists, playlistError) = try await playlistsAttempt
             let result = Collections(
                 albums: (albums ?? []).map {
                     AlbumItem(id: $0.mid, name: $0.name, coverURL: $0.coverURL,
@@ -147,8 +147,8 @@ enum OfficialCollectionsService {
             logCollections("酷狗收藏读取开始", detail: "sections=歌手/歌单（专辑官方未提供）")
             async let singersAttempt = attempt { try await KugouAPI.shared.followedSingers(cookie: cookie) }
             async let rowsAttempt = attempt { try await KugouAPI.shared.accountListRows(cookie: cookie) }
-            let (singers, artistError) = await singersAttempt
-            let (rows, playlistError) = await rowsAttempt
+            let (singers, artistError) = try await singersAttempt
+            let (rows, playlistError) = try await rowsAttempt
             let collected = (rows ?? []).filter { !$0.isOwn }
             let result = Collections(
                 // Kugou exposes no verified official collected-album endpoint.
@@ -173,9 +173,9 @@ enum OfficialCollectionsService {
             async let albumsAttempt = attempt { try await QishuiCatalogService.collectedAlbums(credential: credential) }
             async let artistsAttempt = attempt { try await QishuiCatalogService.collectedArtists(credential: credential) }
             async let playlistsAttempt = attempt { try await QishuiCatalogService.collectedPlaylists(credential: credential) }
-            let (albums, albumError) = await albumsAttempt
-            let (artists, artistError) = await artistsAttempt
-            let (playlists, playlistError) = await playlistsAttempt
+            let (albums, albumError) = try await albumsAttempt
+            let (artists, artistError) = try await artistsAttempt
+            let (playlists, playlistError) = try await playlistsAttempt
             let result = Collections(
                 albums: (albums ?? []).map {
                     AlbumItem(id: $0.id, name: $0.name, coverURL: $0.coverURL,
@@ -210,7 +210,7 @@ enum OfficialCollectionsService {
                 await AccountStore.shared.refreshSublists()
                 return AccountStore.shared.likedArtists.contains { $0.id == id }
             case .tx:
-                guard let cookie = QQMusicSessionStore.shared.cookie else { return nil }
+                guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
                 let singers = try await QQMusicAPI.shared.followedSingers(cookie: cookie)
                 return singers.contains { $0.mid == artistID }
             case .kg:
@@ -249,7 +249,7 @@ enum OfficialCollectionsService {
                 throw ServiceError.message(followed ? "网易云关注歌手未生效，请稍后重试" : "网易云取消关注未生效，请稍后重试")
             }
         case .tx:
-            guard let cookie = QQMusicSessionStore.shared.cookie else {
+            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
                 throw ServiceError.message("请先登录 QQ 音乐")
             }
             try await QQMusicAPI.shared.setSingerFollowed(mid: artistID, followed: followed, cookie: cookie)
@@ -301,7 +301,7 @@ enum OfficialCollectionsService {
                 guard let id = Int(playlistID), let uid = AccountStore.shared.profile?.userId else { return nil }
                 return AccountStore.shared.userPlaylists.first { $0.id == id }?.creator?.userId == uid
             case .tx:
-                guard let cookie = QQMusicSessionStore.shared.cookie else { return nil }
+                guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
                 let own = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
                 return own.contains { $0.id == playlistID }
             case .kg:
@@ -332,7 +332,7 @@ enum OfficialCollectionsService {
                 await AccountStore.shared.refreshLibrary()
                 return AccountStore.shared.userPlaylists.first { $0.id == id }?.subscribed
             case .tx:
-                guard let cookie = QQMusicSessionStore.shared.cookie else { return nil }
+                guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
                 let lists = try await QQMusicAPI.shared.collectedPlaylists(cookie: cookie)
                 return lists.contains { $0.id == playlistID }
             case .kg:
@@ -369,7 +369,7 @@ enum OfficialCollectionsService {
                 throw ServiceError.message(collected ? "网易云收藏歌单未生效，请稍后重试" : "网易云取消收藏未生效，请稍后重试")
             }
         case .tx:
-            guard let cookie = QQMusicSessionStore.shared.cookie else {
+            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
                 throw ServiceError.message("请先登录 QQ 音乐")
             }
             try await QQMusicAPI.shared.setPlaylistCollected(id: playlistID, collected: collected, cookie: cookie)
@@ -411,15 +411,83 @@ enum OfficialCollectionsService {
             collected: collected)
     }
 
+    // MARK: - Album collect state
+
+    /// Official collected state for an album, or nil when it cannot
+    /// be determined (not logged in, read failed).
+    static func albumCollectedState(platform: LXCatalogPlatform, albumID: String) async -> Bool? {
+        guard hasOfficialAccount(platform), isLoggedIn(platform), !albumID.isEmpty else { return nil }
+        do {
+            switch platform {
+            case .tx:
+                guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
+                return try await QQMusicAPI.shared.albumCollectedState(mid: albumID, cookie: cookie)
+            case .wy:
+                guard let id = Int(albumID) else { return nil }
+                return try await NeteaseAPI.albumDynamic(id: id).isSub
+            case .kg, .sd, .aggregate:
+                return nil
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    /// Collects/uncollects an album through the official endpoint,
+    /// verifies by reading the official state back, then mirrors
+    /// locally. Throws on failure without touching the local mirror.
+    static func setAlbumCollected(platform: LXCatalogPlatform, albumID: String,
+                                  name: String, coverURL: String?, artistName: String,
+                                  collected: Bool) async throws {
+        guard !albumID.isEmpty else {
+            throw ServiceError.message("未能识别这张\(platform.displayName)专辑")
+        }
+        switch platform {
+        case .tx:
+            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
+                throw ServiceError.message("请先登录 QQ 音乐")
+            }
+            try await QQMusicAPI.shared.setAlbumCollected(mid: albumID, collected: collected, cookie: cookie)
+            let state = try await QQMusicAPI.shared.albumCollectedState(mid: albumID, cookie: cookie)
+            guard state == collected else {
+                throw ServiceError.message(collected ? "QQ 收藏专辑未生效，请稍后重试" : "QQ 取消收藏专辑未生效，请稍后重试")
+            }
+        case .wy:
+            guard let id = Int(albumID) else {
+                throw ServiceError.message("未能识别这张网易云专辑")
+            }
+            try await NeteaseAPI.subscribeAlbum(id: id, subscribe: collected)
+            let dynamic = try await NeteaseAPI.albumDynamic(id: id)
+            let state = dynamic.isSub ?? false
+            guard state == collected else {
+                throw ServiceError.message(collected ? "网易云收藏专辑未生效，请稍后重试" : "网易云取消收藏专辑未生效，请稍后重试")
+            }
+        case .kg, .sd, .aggregate:
+            throw ServiceError.message("\(platform.displayName)暂无官方收藏专辑接口")
+        }
+        FavoritesStore.shared.setCollected(
+            kind: .album, source: platform.rawValue, providerID: albumID,
+            name: name, coverURL: coverURL,
+            subtitle: artistName.isEmpty ? platform.displayName : artistName,
+            collected: collected)
+    }
+
     // MARK: - Helpers
 
     /// Runs one collection section and converts failure into a message so
     /// the remaining sections still load. Errors are converted to text
     /// inside the child task; only Sendable values cross back.
-    private static func attempt<T: Sendable>(_ body: @Sendable () async throws -> T) async -> (T?, String?) {
+    /// Cancellation is rethrown: a cancelled load (page exit, platform
+    /// switch) must not surface as a per-section failure.
+    private static func attempt<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> (T?, String?) {
         do {
             return (try await body(), nil)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         } catch {
+            if Task.isCancelled { throw CancellationError() }
             return (nil, error.localizedDescription)
         }
     }

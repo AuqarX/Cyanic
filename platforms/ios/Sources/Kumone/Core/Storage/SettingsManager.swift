@@ -303,30 +303,48 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 }
 
 #if os(iOS)
+/// 播放器样式只剩三样式：Apple Music/AMLL（原沉浸模式改名，
+/// rawValue 保持 "immersive" 以兼容已存偏好）、唱片模式、唱片架。
+/// 经典模式、简洁模式与旧 Apple Music/AMLL 样式（classic /
+/// minimal / lyrics / amll）已删除，旧存量一律经
+/// `migrated(rawValue:)` 落到 Apple Music/AMLL。
 enum NowPlayingMode: String, CaseIterable, Identifiable {
-    case classic
     case immersive
-    case minimal
-    case lyrics
-    case amll
     case vinyl
     case shelf
 
     var id: String { rawValue }
 
-    /// Stored `.lyrics` stays decodable; the picker only offers AMLL.
     static var pickerCases: [NowPlayingMode] {
-        allCases.filter { $0 != .lyrics }
+        allCases
+    }
+
+    /// 持久化迁移：已删除样式的旧 rawValue（classic / minimal /
+    /// lyrics / amll）与未知值一律落到新 Apple Music/AMLL 样式；
+    /// 唱片模式与唱片架原样保留。
+    static func migrated(rawValue: String?) -> NowPlayingMode {
+        if rawValue == NowPlayingMode.vinyl.rawValue { return .vinyl }
+        if rawValue == NowPlayingMode.shelf.rawValue { return .shelf }
+        return .immersive
     }
 
     var displayName: String {
         switch self {
-        case .classic: return String(localized: "经典模式")
-        case .immersive: return String(localized: "沉浸模式")
-        case .minimal: return String(localized: "简洁模式")
-        case .lyrics, .amll: return String(localized: "Apple Music / AMLL")
+        case .immersive: return String(localized: "Apple Music/AMLL")
         case .vinyl: return String(localized: "唱片模式")
         case .shelf: return String(localized: "唱片架")
+        }
+    }
+
+    /// 样式选择设置页的说明文案，与播放页实际排布保持一致。
+    var summary: String {
+        switch self {
+        case .immersive:
+            return String(localized: "官方 Apple Music 播放页排布：大封面居中、歌名与歌手居左、进度与播放控件、音量条，底部是歌词与播放队列；背景为封面模糊延展。")
+        case .vinyl:
+            return String(localized: "黑胶唱盘旋转播放，点唱盘进入歌词页；进度条两端显示已播与剩余时间。")
+        case .shelf:
+            return String(localized: "横向唱片架滑动选碟，聚焦的唱片预览歌词；进度条两端显示已播与剩余时间。")
         }
     }
 }
@@ -584,11 +602,17 @@ final class SettingsManager: ObservableObject {
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) ?? .auto
         #if os(iOS)
-        let storedMode = defaults.string(forKey: Keys.nowPlayingMode).flatMap(NowPlayingMode.init) ?? .immersive
-        nowPlayingMode = storedMode == .lyrics ? .amll : storedMode
-        if storedMode == .lyrics {
-            defaults.set(NowPlayingMode.amll.rawValue, forKey: Keys.nowPlayingMode)
+        // 已删除样式（classic / minimal / lyrics / amll）的存量
+        // 一律迁移到 Apple Music/AMLL，并把迁移结果写回，
+        // 保证下次启动与设置页读到的都是新样式。
+        let storedRawMode = defaults.string(forKey: Keys.nowPlayingMode)
+        let migratedMode = NowPlayingMode.migrated(rawValue: storedRawMode)
+        nowPlayingMode = migratedMode
+        if storedRawMode != migratedMode.rawValue {
+            defaults.set(migratedMode.rawValue, forKey: Keys.nowPlayingMode)
         }
+        // 简洁模式的封面/歌词切换偏好随样式删除一并清理。
+        defaults.removeObject(forKey: "nowPlaying.minimalShowsLyrics")
         lockScreenImmersiveArtwork = defaults.object(forKey: Keys.lockScreenImmersiveArtwork) as? Bool ?? true
         lockScreenAnimatedArtworkAutoPlay = defaults.object(forKey: Keys.lockScreenAnimatedAutoPlay) as? Bool ?? true
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false
@@ -640,8 +664,11 @@ final class SettingsManager: ObservableObject {
         appearance = defaults.string(forKey: Keys.appearance)
             .flatMap(AppAppearance.init) ?? .auto
 #if os(iOS)
-        nowPlayingMode = defaults.string(forKey: Keys.nowPlayingMode)
-            .flatMap(NowPlayingMode.init) ?? .immersive
+        // 备份恢复带回的旧样式同样迁移到 Apple Music/AMLL
+        // （赋值触发 didSet，迁移结果随即写回）。
+        nowPlayingMode = NowPlayingMode.migrated(
+            rawValue: defaults.string(forKey: Keys.nowPlayingMode)
+        )
         lockScreenImmersiveArtwork = defaults.object(forKey: Keys.lockScreenImmersiveArtwork) as? Bool ?? true
         lockScreenAnimatedArtworkAutoPlay = defaults.object(forKey: Keys.lockScreenAnimatedAutoPlay) as? Bool ?? true
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false

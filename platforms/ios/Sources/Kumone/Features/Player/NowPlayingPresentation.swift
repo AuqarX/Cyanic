@@ -19,7 +19,7 @@ enum NowPlayingPresentationMetrics {
     /// 起始处（immersiveHeaderTopInset）为止。命中区若向下
     /// 延伸进标题/歌手行，居中排布的歌手名点按会被拖动条
     /// 的 onTapGesture 吞掉、误收起播放页（2026-12-14 反
-    /// 馈：六种样式点歌手名都只收回不跳转）。胶囊本体仍在
+    /// 馈：各样式点歌手名都只收回不跳转）。胶囊本体仍在
     /// 命中区内，点按收回行为不变；下滑收回走系统交互式
     /// zoom，不受命中区高度影响。
     static var indicatorHitHeight: CGFloat { immersiveHeaderTopInset }
@@ -183,7 +183,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             // zoom 收回又以纵向拖拽为主，侧滑此前基本无
             // 反应。收回仍经 dismiss() 置 isPresented=false，
             // 与下滑收回同一条 zoom 反向落回迷你播放器。
-            let isInteractive = proxy.size.width < 720 && mode != .classic && mode != .shelf
+            let isInteractive = proxy.size.width < 720 && mode != .shelf
             let usesCustomDrag = isInteractive && !usesSystemInteractiveDismissal
             // 顶部拖动条只在手机宽度出现（MeloX 竖屏同款）；
             // 横屏靠系统下滑收回与页内关闭按钮。

@@ -9,7 +9,7 @@ import Security
 /// user supplied; this class only implements the LX 2.0 host protocol.
 @MainActor
 final class LXUserAPIService: ObservableObject {
-    struct ResolvedURL {
+    struct ResolvedURL: Sendable {
         let url: URL
         /// The tier the stream is verified to play at: the
         /// file-measured tier when the header could be read, else
@@ -28,6 +28,13 @@ final class LXUserAPIService: ObservableObject {
         /// during resolution; nil when the header could not be
         /// read (the label then stands, unverified).
         var measuredQuality: String? = nil
+        /// True when this answer came from the resolve cache
+        /// (the URL was resolved earlier and is still inside its
+        /// TTL) instead of a fresh source request.
+        var fromCache: Bool = false
+        /// True when a background pre-resolve produced this URL
+        /// before playback asked for it.
+        var fromPreResolve: Bool = false
     }
 
     struct ResolvedLyrics {
@@ -51,10 +58,58 @@ final class LXUserAPIService: ObservableObject {
         var isAvailable: Bool { status == .available }
     }
 
-    private struct MusicURLCandidate {
-        let source: LXSourceStore.Source
+    /// One resident JSContext per imported source script. Engines
+    /// are created once and kept alive across resolves (script
+    /// evaluation + `init` happen a single time per script
+    /// version), so several sources can race in parallel and a
+    /// pre-resolve never has to reload a script that playback is
+    /// about to need. All engine state is main-actor isolated,
+    /// matching the JSContext access pattern.
+    @MainActor
+    private final class SourceEngine {
+        let sourceID: String
+        let sourceName: String
+        /// MD5 of script + version; a changed script gets a fresh
+        /// engine (and a fresh capability cache entry).
+        let fingerprint: String
+        var context: JSContext?
+        var key = ""
+        var capabilities: [String: [String]] = [:]
+        var qualityCapabilities: [String: [String]] = [:]
+        /// Capabilities were seeded from the persisted cache, so
+        /// requests may start before this launch's `init` lands.
+        var capabilitiesFromCache = false
+        /// `init` arrived (or the fallback timer fired / script
+        /// evaluation failed): waiting callers may proceed.
+        var initSettled = false
+        var initFailedMessage: String?
+        var initStartedAt = Date()
+        var initElapsedMs: Double?
+        var pending: [String: CheckedContinuation<[String: Any], Error>] = [:]
+        var tasks: [String: URLSessionDataTask] = [:]
+        /// Script HTTP requestKey -> the musicUrl call keys that
+        /// were active when the script issued it. A race loser can
+        /// cancel exactly the HTTP tasks it alone owns.
+        var taskOwners: [String: Set<String>] = [:]
+        var activeCallKeys: Set<String> = []
+        var fallbackTask: Task<Void, Never>?
+        var lastUsedAt = Date()
+
+        init(sourceID: String, sourceName: String, fingerprint: String) {
+            self.sourceID = sourceID
+            self.sourceName = sourceName
+            self.fingerprint = fingerprint
+        }
+
+        var isReady: Bool { context != nil && !capabilities.isEmpty }
+    }
+
+    /// One (source engine x platform) contestant in a resolve.
+    private struct RaceCandidate {
+        let engine: SourceEngine
         let sourcePriority: Int
         let platform: String
+        let isOwnPlatform: Bool
         let track: Track
         let supportedQualities: [String]
         /// Tiers the script itself declares for this platform
@@ -62,7 +117,155 @@ final class LXUserAPIService: ObservableObject {
         /// these by actual response, so an incomplete per-song
         /// size table cannot cap playback at 128k.
         let declaredQualities: [String]
-        let requestedQuality: String
+        /// Highest tier this candidate is asked for first (the
+        /// requested tier capped by what it can serve, or the
+        /// requested tier itself as an undeclared try).
+        let baseTier: String
+        /// Every tier this candidate may be asked for, normalized:
+        /// `baseTier` plus the declared/supported tiers below it.
+        let askableTiers: Set<String>
+    }
+
+    /// Sendable inputs for one race slot (one candidate asked for
+    /// one tier). Slots run as main-actor tasks; only value types
+    /// cross into them.
+    private struct SlotRequest: Sendable {
+        let candidateIndex: Int
+        let sourceID: String
+        let sourceName: String
+        let sourcePriority: Int
+        let platform: String
+        let isOwnPlatform: Bool
+        let track: Track
+        let supportedQualities: [String]
+        let declaredQualities: [String]
+        let qualityCapabilities: [String: [String]]
+        let tier: String
+        let wantedRank: Int
+        let baseTimeout: TimeInterval
+        let allowInconsistencyRetry: Bool
+        let excludingURLs: Set<String>
+        let deadline: Date
+    }
+
+    private enum SlotOutcomeKind: Sendable {
+        /// Effective (measured-first) tier meets the asked tier.
+        case satisfied
+        /// A playable URL below the asked tier; held as fallback.
+        case downgraded
+        /// A playable URL whose tier could not be determined.
+        case unknownTier
+        /// No usable URL from this slot.
+        case failed
+    }
+
+    private struct SlotOutcome: Sendable {
+        let candidateIndex: Int
+        let kind: SlotOutcomeKind
+        let url: URL?
+        let effectiveQuality: String?
+        let providerLabel: String?
+        let measuredQuality: String?
+        let platform: String
+        let sourceName: String
+        let sourcePriority: Int
+        let isOwnPlatform: Bool
+        let elapsedMs: Double
+        let requestMs: Double
+        let measureMs: Double
+        let failureMessage: String?
+        /// True only for thrown request errors: two identical
+        /// thrown errors in a row mark a candidate dead (an
+        /// invalid-URL / preview answer does not).
+        let countsTowardDead: Bool
+        let attemptLines: [String]
+    }
+
+    /// Collects race-slot outcomes on the main actor and releases
+    /// the waiting tier step at the first decision point: a slot
+    /// meeting the wanted tier wins at once; the first slot
+    /// meeting the asked tier starts a short grace window for the
+    /// rest to beat it; otherwise the step ends when every slot
+    /// settled or the step deadline fired.
+    @MainActor
+    private final class RaceBox {
+        private(set) var outcomes: [SlotOutcome] = []
+        private var remaining: Int
+        var continuation: CheckedContinuation<Void, Never>?
+        private var finished = false
+        /// First slot whose effective tier met the wanted tier.
+        private(set) var instantWinner: SlotOutcome?
+        var onFirstSatisfied: (() -> Void)?
+        private var graceStarted = false
+
+        init(count: Int) { remaining = count }
+
+        func add(_ outcome: SlotOutcome, wantedRank: Int) {
+            guard !finished else { return }
+            outcomes.append(outcome)
+            remaining -= 1
+            if outcome.kind == .satisfied,
+               let effective = outcome.effectiveQuality,
+               LXUserAPIService.qualityRank(effective) >= wantedRank {
+                instantWinner = outcome
+                finish()
+                return
+            }
+            if outcome.kind == .satisfied, !graceStarted {
+                graceStarted = true
+                onFirstSatisfied?()
+            }
+            if remaining <= 0 { finish() }
+        }
+
+        func finish() {
+            guard !finished else { return }
+            finished = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
+    /// Per-resolve file-header measurement cache shared by the
+    /// race slots (a URL measured once is never re-measured
+    /// within the same resolve).
+    @MainActor
+    private final class MeasureCache {
+        private var hits: [String: String] = [:]
+        private var missed: Set<String> = []
+
+        func measure(_ url: URL, duration: TimeInterval, timeout: TimeInterval) async -> String? {
+            let key = url.absoluteString
+            if let hit = hits[key] { return hit }
+            if missed.contains(key) { return nil }
+            let result = await RemoteAudioInspector.measuredQuality(of: url, duration: duration, timeout: timeout)
+            if let result { hits[key] = result } else { missed.insert(key) }
+            return result
+        }
+    }
+
+    private enum ResolveOrigin: Sendable {
+        case foreground
+        case preResolve
+        case download
+    }
+
+    private struct CachedResolve {
+        let resolved: ResolvedURL
+        let storedAt: Date
+        let expiresAt: Date
+    }
+
+    @MainActor
+    private final class InFlightResolve {
+        let task: Task<ResolvedURL, Error>
+        let origin: ResolveOrigin
+        var foregroundWaiters = 0
+
+        init(task: Task<ResolvedURL, Error>, origin: ResolveOrigin) {
+            self.task = task
+            self.origin = origin
+        }
     }
 
     static let shared = LXUserAPIService()
@@ -70,17 +273,43 @@ final class LXUserAPIService: ObservableObject {
     // Quality discovery must not hold the sheet open behind a dead source.
     // The actual playback resolver intentionally uses a longer timeout.
     private static let qualityProbeTimeout: TimeInterval = 1.8
+    /// Per-source musicUrl request timeout inside a race: a hung
+    /// source fails fast instead of holding playback for 20 s.
+    private static let raceRequestTimeout: TimeInterval = 7
+    /// A tier the source never declared is only a try.
+    private static let undeclaredTryTimeout: TimeInterval = 3
+    /// Hard cap on one foreground LX resolve; past it the caller
+    /// falls back to the official route instead of waiting on.
+    private static let foregroundResolveBudget: TimeInterval = 12
+    /// Pre-resolves run while a song plays, so they may use more
+    /// of the ladder before giving up.
+    private static let preResolveBudget: TimeInterval = 25
+    private static let downloadResolveBudget: TimeInterval = 20
+    /// Cross-platform catalogue matching budget, overlapped with
+    /// the own-platform race phase.
+    private static let crossMatchBudget: TimeInterval = 2.5
+    /// After the first slot meets the asked tier, the remaining
+    /// slots get this long to beat it before the step decides.
+    private static let raceGrace: TimeInterval = 0.8
+    /// Resident engines kept alive; the least recently used idle
+    /// engine beyond this is evicted.
+    private static let maxResidentEngines = 6
 
     private let session: URLSession
     /// Confirmed probe answers per song / platform / tier, so opening the picker again does not re-request them.
     private var qualityProbeCache: [String: (value: String, at: Date)] = [:]
-    private var context: JSContext?
-    private var key = ""
+    private var engines: [String: SourceEngine] = [:]
+    /// The primary (user-selected) engine, mirrored into the
+    /// published capability state for the settings UI.
     private var loadedID: String?
-    private var tasks: [String: URLSessionDataTask] = [:]
-    private var pending: [String: CheckedContinuation<[String: Any], Error>] = [:]
-    private var sourceInitializationTask: Task<Void, Never>?
-    private var pendingInitializationID: String?
+    private var preloadScript: String?
+    private var resolveCache: [String: CachedResolve] = [:]
+    private var inFlightResolves: [String: InFlightResolve] = [:]
+    private var preResolveKeys: Set<String> = []
+    /// Catalogue matches per song/platform, so a cross-platform
+    /// fallback does not re-search the same song every resolve.
+    private var matchCache: [String: (track: Track, at: Date)] = [:]
+    private var matchMissCache: [String: Date] = [:]
     @Published private(set) var capabilities: [String: [String]] = [:]
     @Published private(set) var qualityCapabilities: [String: [String]] = [:]
     @Published private(set) var statusMessage = "未加载音源"
@@ -125,10 +354,20 @@ final class LXUserAPIService: ObservableObject {
         supportRefreshTask?.cancel()
         supportRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            for source in LXSourceStore.shared.playbackSources {
-                guard !Task.isCancelled else { return }
-                _ = await self.activate(source, waitTime: 5)
+            // Warm every enabled source's resident engine once so
+            // playback never pays script evaluation + init inline.
+            // Engines stay alive afterwards; nothing is reloaded
+            // back and forth.
+            let enginesToWarm = LXSourceStore.shared.playbackSources.map { self.ensureEngine(for: $0) }
+            await withTaskGroup(of: Void.self) { group in
+                for engine in enginesToWarm {
+                    group.addTask { @MainActor [weak self] in
+                        guard let self else { return }
+                        _ = await self.activate(engine, waitTime: 5)
+                    }
+                }
             }
+            guard !Task.isCancelled else { return }
             guard !Task.isCancelled else { return }
             if let preferred = LXSourceStore.shared.selectedSource, self.loadedID != preferred.id {
                 self.load(preferred)
@@ -149,76 +388,185 @@ final class LXUserAPIService: ObservableObject {
     /// launching.
     func ensureSelectedSourceLoaded() {
         let selectedID = LXSourceStore.shared.selectedID
-        guard loadedID != selectedID else { return }
+        guard loadedID != selectedID || loadedID.flatMap({ engines[$0] }) == nil else { return }
         loadSelectedSource()
     }
 
+    /// Makes `source` the primary engine (the one mirrored into
+    /// the published capability state). Other sources' engines
+    /// stay resident and keep serving in-flight requests:
+    /// switching the primary no longer tears a script down.
     func load(_ source: LXSourceStore.Source?) {
-        sourceInitializationTask?.cancel()
-        sourceInitializationTask = nil
-
-        // Importing/selecting a second source invalidates requests issued by
-        // the previous JavaScript context.  Cancel the URL tasks and finish
-        // their continuations before replacing the context; otherwise an old
-        // callback can keep the previous source alive while the new source is
-        // being installed.
-        tasks.values.forEach { $0.cancel() }
-        tasks.removeAll()
-        let staleRequests = pending
-        pending.removeAll()
-        staleRequests.values.forEach { $0.resume(throwing: LXError.noSource) }
-
-        pendingInitializationID = source?.id
-        context = nil
-        loadedID = source?.id
-        capabilities = [:]
-        qualityCapabilities = [:]
-        statusMessage = source == nil ? "未选择音源" : "正在加载音源"
-        guard let source,
-              let preloadURL = Bundle.module.url(forResource: "LXUserAPIPreload", withExtension: "js"),
-              let preload = try? String(contentsOf: preloadURL, encoding: .utf8) else {
-            pendingInitializationID = nil
-            statusMessage = "LX 预加载桥接文件不存在"
+        guard let source else {
+            loadedID = nil
+            capabilities = [:]
+            qualityCapabilities = [:]
+            statusMessage = "未选择音源"
             return
         }
+        let engine = ensureEngine(for: source)
+        loadedID = source.id
+        mirrorPrimaryEngine(engine)
+    }
 
+    /// Returns the resident engine for `source`, creating it (and
+    /// evaluating the script exactly once for this script
+    /// version) when needed. A failed engine is recreated on the
+    /// next call, matching the old reload-on-activate behaviour.
+    private func ensureEngine(for source: LXSourceStore.Source) -> SourceEngine {
+        let fingerprint = Self.fingerprint(for: source)
+        if let existing = engines[source.id] {
+            if existing.fingerprint == fingerprint, existing.context != nil {
+                existing.lastUsedAt = Date()
+                return existing
+            }
+            teardownEngine(existing)
+        }
+        let engine = SourceEngine(sourceID: source.id, sourceName: source.name, fingerprint: fingerprint)
+        engines[source.id] = engine
+        seedCapabilitiesFromCache(engine)
+        createContext(for: engine, source: source)
+        evictIdleEnginesIfNeeded()
+        return engine
+    }
+
+    private static func fingerprint(for source: LXSourceStore.Source) -> String {
+        md5Hex(source.script + "|" + source.version)
+    }
+
+    private func createContext(for engine: SourceEngine, source: LXSourceStore.Source) {
+        engine.initStartedAt = Date()
+        guard let preload = loadPreloadScript() else {
+            engine.initSettled = true
+            engine.initFailedMessage = "LX 预加载桥接文件不存在"
+            if loadedID == engine.sourceID { statusMessage = engine.initFailedMessage ?? statusMessage }
+            return
+        }
         guard let js = JSContext() else {
-            pendingInitializationID = nil
-            statusMessage = "LX JavaScript 运行环境初始化失败"
+            engine.initSettled = true
+            engine.initFailedMessage = "LX JavaScript 运行环境初始化失败"
+            if loadedID == engine.sourceID { statusMessage = engine.initFailedMessage ?? statusMessage }
             return
         }
         js.exceptionHandler = { _, exception in
             if let exception { print("[LX] JavaScript error: \(exception)") }
         }
-        context = js
-        key = UUID().uuidString
-        installHostFunctions(in: js)
+        engine.context = js
+        engine.key = UUID().uuidString
+        installHostFunctions(in: js, engine: engine)
         js.evaluateScript(preload)
         if let exception = js.exception {
-            context = nil
-            pendingInitializationID = nil
-            statusMessage = "LX 桥接加载失败：\(exception.toString())"
+            engine.context = nil
+            engine.initSettled = true
+            engine.initFailedMessage = "LX 桥接加载失败：\(exception.toString())"
+            if loadedID == engine.sourceID { statusMessage = engine.initFailedMessage ?? statusMessage }
             return
         }
         let setup = js.objectForKeyedSubscript("lx_setup")
-        setup?.call(withArguments: [key, source.id, source.name, source.description,
+        setup?.call(withArguments: [engine.key, source.id, source.name, source.description,
                                     source.version, source.author, source.homepage, source.script])
         if let exception = js.exception {
-            context = nil
-            pendingInitializationID = nil
-            statusMessage = "LX 音源初始化失败：\(exception.toString())"
+            engine.context = nil
+            engine.initSettled = true
+            engine.initFailedMessage = "LX 音源初始化失败：\(exception.toString())"
+            if loadedID == engine.sourceID { statusMessage = engine.initFailedMessage ?? statusMessage }
             return
         }
         _ = js.evaluateScript(source.script)
         if let exception = js.exception {
-            context = nil
-            pendingInitializationID = nil
-            statusMessage = "LX 音源脚本错误：\(exception.toString())"
+            engine.context = nil
+            engine.initSettled = true
+            engine.initFailedMessage = "LX 音源脚本错误：\(exception.toString())"
             print("[LX] failed to load source \(source.name): \(exception)")
+            if loadedID == engine.sourceID { statusMessage = engine.initFailedMessage ?? statusMessage }
+            return
         }
-        if context != nil {
-            scheduleInitializationFallback(for: source.id)
+        scheduleInitializationFallback(for: engine)
+    }
+
+    private func loadPreloadScript() -> String? {
+        if let preloadScript { return preloadScript }
+        guard let preloadURL = Bundle.module.url(forResource: "LXUserAPIPreload", withExtension: "js"),
+              let preload = try? String(contentsOf: preloadURL, encoding: .utf8) else { return nil }
+        preloadScript = preload
+        return preload
+    }
+
+    private func teardownEngine(_ engine: SourceEngine) {
+        engine.fallbackTask?.cancel()
+        engine.fallbackTask = nil
+        engine.tasks.values.forEach { $0.cancel() }
+        engine.tasks.removeAll()
+        engine.taskOwners.removeAll()
+        let staleRequests = engine.pending
+        engine.pending.removeAll()
+        staleRequests.values.forEach { $0.resume(throwing: LXError.noSource) }
+        engine.context = nil
+        if engines[engine.sourceID] === engine {
+            engines.removeValue(forKey: engine.sourceID)
         }
+    }
+
+    private func evictIdleEnginesIfNeeded() {
+        guard engines.count > Self.maxResidentEngines else { return }
+        let idle = engines.values
+            .filter { $0.sourceID != loadedID && $0.pending.isEmpty }
+            .sorted { $0.lastUsedAt < $1.lastUsedAt }
+        for engine in idle where engines.count > Self.maxResidentEngines {
+            teardownEngine(engine)
+        }
+    }
+
+    /// Mirrors the primary engine into the published state the
+    /// settings UI reads.
+    private func mirrorPrimaryEngine(_ engine: SourceEngine) {
+        capabilities = engine.capabilities
+        qualityCapabilities = engine.qualityCapabilities
+        if let failed = engine.initFailedMessage {
+            statusMessage = failed
+        } else if engine.isReady {
+            let active = engine.capabilities
+                .filter { !$0.value.isEmpty }
+                .map { "\($0.key): \($0.value.joined(separator: ", "))" }
+                .sorted()
+            statusMessage = active.isEmpty
+                ? "音源已加载，但没有可用接口"
+                : "音源已加载（\(active.joined(separator: "；"))）"
+        } else {
+            statusMessage = "正在加载音源"
+        }
+    }
+
+    // MARK: - Capability cache
+
+    private func capabilityCacheKey(for engine: SourceEngine) -> String {
+        "moumusic.lx.capabilities.\(engine.sourceID).\(engine.fingerprint)"
+    }
+
+    /// Seeds an engine with the capabilities its script declared
+    /// last launch (same script fingerprint), so the first
+    /// resolve does not wait for `init` before it can build
+    /// candidates. The live `init` overwrites the seed when it
+    /// lands.
+    private func seedCapabilitiesFromCache(_ engine: SourceEngine) {
+        guard let data = UserDefaults.standard.data(forKey: capabilityCacheKey(for: engine)),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        let caps = (object["capabilities"] as? [String: [String]]) ?? [:]
+        let qualityCaps = (object["qualityCapabilities"] as? [String: [String]]) ?? [:]
+        guard !caps.isEmpty else { return }
+        engine.capabilities = caps
+        engine.qualityCapabilities = qualityCaps
+        engine.capabilitiesFromCache = true
+    }
+
+    private func persistCapabilities(of engine: SourceEngine) {
+        let object: [String: Any] = [
+            "capabilities": engine.capabilities,
+            "qualityCapabilities": engine.qualityCapabilities,
+        ]
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        UserDefaults.standard.set(data, forKey: capabilityCacheKey(for: engine))
     }
 
     func resolveMusicURL(for track: Track, quality: String,
@@ -262,72 +610,17 @@ final class LXUserAPIService: ObservableObject {
             }
             throw error
         }
-#if false
-        ensureSelectedSourceLoaded()
-        await waitForSourceReady()
-        guard context != nil else { throw LXError.noSource }
-        guard capabilities.values.contains(where: { $0.contains("musicUrl") }) else {
-            throw LXError.sourceUnavailable(statusMessage)
-        }
-        let primarySource = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? "wy"
-        var failures: [String] = []
-
-        for platform in sourceCandidates(for: track, action: "musicUrl") {
-            let platformName = LXCatalogPlatform.displayName(for: platform)
-            let requestTrack: Track
-            if platform == primarySource {
-                requestTrack = track
-            } else {
-                // IDs are platform-specific. An ID from one platform cannot
-                // be sent to another platform's source, so match first.
-                guard let matched = await LXCatalogService.matchingTrack(track, on: platform) else {
-                    failures.append("\(platformName)：找不到对应歌曲")
-                    continue
-                }
-                requestTrack = matched
-            }
-
-            let supportedQualitys = supportedQualityNames(for: requestTrack, platform: platform)
-            let requestedQuality = Self.lxQuality(for: quality,
-                                                  supported: supportedQualitys.isEmpty ? ["128k"] : supportedQualitys)
-            do {
-                let response = try await request(source: platform, action: "musicUrl",
-                                                 info: ["type": protocolQualityToken(requestedQuality, platform: platform),
-                                                        "musicInfo": musicInfo(for: requestTrack,
-                                                                                platform: platform,
-                                                                                qualities: supportedQualitys)])
-                guard let data = response["data"] as? [String: Any],
-                      let rawURL = data["url"] as? String,
-                      let url = URL(string: rawURL),
-                      let scheme = url.scheme?.lowercased(),
-                      scheme == "http" || scheme == "https" else {
-                    failures.append("\(platformName)：没有返回有效播放地址")
-                    continue
-                }
-                let actualQuality = Self.resolvedQuality(
-                    data: data,
-                    requested: requestedQuality,
-                    available: supportedQualitys.isEmpty ? ["128k"] : supportedQualitys
-                )
-                return ResolvedURL(url: url, quality: actualQuality)
-            } catch {
-                failures.append("\(platformName)：\(error.localizedDescription)")
-            }
-        }
-        throw LXError.resolveFailed(failures.isEmpty
-            ? ["当前音源没有可用的 musicUrl 平台"]
-            : failures)
-#endif
     }
 
     /// Download resolution follows the imported LX sources only, for
-    /// every platform including NetEase: the user's selected source
-    /// resolves first, backup sources only when it produced no URL.
-    /// Downloads never fall back to an official account chain; when
-    /// every imported source fails, the download fails with the same
+    /// every platform including NetEase: the enabled sources race
+    /// per tier and the first verified answer wins. Downloads
+    /// never fall back to an official account chain; when every
+    /// imported source fails, the download fails with the same
     /// error the playback resolver would surface.
     func resolveDownloadURL(for track: Track, quality: String) async throws -> ResolvedURL {
-        try await resolveMusicURLAcrossSources(for: track, quality: quality, excludingURLs: [])
+        try await resolveMusicURLAcrossSources(for: track, quality: quality, excludingURLs: [],
+                                               origin: .download)
     }
 
     /// Resolves through an authenticated provider account when that provider
@@ -504,68 +797,293 @@ final class LXUserAPIService: ObservableObject {
     }
 
 
-    /// The first enabled source (the one the user picked) does the whole job: own platform, other platforms,
-    /// step-down. Backup sources are only asked when it produced no URL at all. Only one script can be loaded at
-    /// a time, so touching a backup source on every request meant reloading scripts back and forth and waiting
-    /// on slow backups whenever the primary merely lacked the top tier.
-    private func resolveMusicURLAcrossSources(for track: Track, quality: String,
-                                              excludingURLs: Set<String>) async throws -> ResolvedURL {
-        let all = LXSourceStore.shared.playbackSources
-        guard !all.isEmpty else { throw LXError.noSource }
-        do {
-            return try await resolveMusicURLAcrossSources(for: track, quality: quality, excludingURLs: excludingURLs,
-                                                          sources: Array(all.prefix(1)))
-        } catch {
-            if Task.isCancelled { throw error }
-            guard all.count > 1 else { throw error }
-            return try await resolveMusicURLAcrossSources(for: track, quality: quality, excludingURLs: excludingURLs,
-                                                          sources: Array(all.dropFirst()))
+    // MARK: - Resolve cache, coalescing and pre-resolve
+
+    /// Cache identity for one resolve: song + requested tier +
+    /// the enabled source set (script fingerprints included, so
+    /// editing a script invalidates its cached answers).
+    private func resolveCacheKey(for track: Track, quality: String) -> String {
+        let wanted = Self.normalizedQuality(Self.requestedToken(for: quality))
+        let signature = LXSourceStore.shared.playbackSources
+            .map { "\($0.id):\(Self.fingerprint(for: $0))" }
+            .joined(separator: ",")
+        return "\(track.playbackKey)|\(wanted)|\(signature)"
+    }
+
+    private func cachedResolve(forKey key: String, excludingURLs: Set<String>) -> ResolvedURL? {
+        guard let entry = resolveCache[key] else { return nil }
+        guard Date() < entry.expiresAt else {
+            resolveCache.removeValue(forKey: key)
+            return nil
+        }
+        guard !excludingURLs.contains(entry.resolved.url.absoluteString) else { return nil }
+        var hit = entry.resolved
+        hit.fromCache = true
+        return hit
+    }
+
+    private func storeInResolveCache(_ resolved: ResolvedURL, forKey key: String) {
+        let now = Date()
+        resolveCache[key] = CachedResolve(resolved: resolved, storedAt: now,
+                                          expiresAt: now.addingTimeInterval(Self.cacheTTL(for: resolved.url)))
+        if resolveCache.count > 200 {
+            resolveCache = resolveCache.filter { $0.value.expiresAt > now }
         }
     }
 
+    /// Conservative URL lifetime: a signed expiry in the query
+    /// wins (minus a safety margin, clamped); otherwise eight
+    /// minutes. Signed CDN links commonly live minutes to hours,
+    /// so an unlabelled link is never trusted for long.
+    private static func cacheTTL(for url: URL) -> TimeInterval {
+        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let items = components.queryItems {
+            for item in items {
+                let name = item.name.lowercased()
+                guard ["expire", "expires", "exp", "deadline", "expiretime", "expire_time"].contains(name),
+                      let raw = item.value, let value = Double(raw), value > 1_000_000_000 else { continue }
+                let epoch = value > 10_000_000_000 ? value / 1000 : value
+                let remaining = epoch - Date().timeIntervalSince1970 - 60
+                if remaining > 0 { return min(max(remaining, 60), 1800) }
+            }
+        }
+        return 480
+    }
+
+    /// Entry point shared by playback and downloads. Serves the
+    /// resolve cache, coalesces concurrent resolves of the same
+    /// song+tier onto one race (a foreground resolve joining a
+    /// pre-resolve promotes it instead of duplicating work), and
+    /// bounds the foreground wait so a slow source set falls back
+    /// to the official route instead of stalling playback.
     private func resolveMusicURLAcrossSources(for track: Track, quality: String,
                                               excludingURLs: Set<String>,
-                                              sources playbackSources: [LXSourceStore.Source]) async throws -> ResolvedURL {
-        guard !playbackSources.isEmpty else { throw LXError.noSource }
+                                              origin: ResolveOrigin = .foreground) async throws -> ResolvedURL {
+        let all = LXSourceStore.shared.playbackSources
+        guard !all.isEmpty else { throw LXError.noSource }
+        let normalized = track.normalizedForLXPlayback()
+        let key = resolveCacheKey(for: normalized, quality: quality)
+        if let hit = cachedResolve(forKey: key, excludingURLs: excludingURLs) {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "LX 解析提速",
+                message: "《\(normalized.name)》解析缓存命中",
+                detail: "档位：\(hit.quality)　实测：\(hit.measuredQuality ?? "未测出")　来源：\(origin == .preResolve ? "预解析" : "前台")　缓存年龄：\(Int(Date().timeIntervalSince(resolveCache[key]?.storedAt ?? Date()))) 秒"
+            )
+            return hit
+        }
+        // An exclusion list (preview/bad-URL retries) changes the
+        // answer, so those resolves run their own race instead of
+        // joining a plain one.
+        guard excludingURLs.isEmpty else {
+            let resolved = try await resolveAcrossSourcesCore(
+                for: normalized, quality: quality, excludingURLs: excludingURLs,
+                sources: all, budget: Self.foregroundResolveBudget, origin: origin)
+            storeInResolveCache(resolved, forKey: key)
+            return resolved
+        }
+        let (entry, isNew) = startResolve(for: normalized, quality: quality, key: key, origin: origin)
+        if origin != .preResolve {
+            entry.foregroundWaiters += 1
+        }
+        defer {
+            if origin != .preResolve {
+                entry.foregroundWaiters -= 1
+            }
+            // Only the creator retires the entry: a foreground
+            // caller that timed out waiting on a promoted
+            // pre-resolve must not orphan the still-running race
+            // (its result still lands in the cache, and the next
+            // caller should keep coalescing onto it).
+            if isNew, inFlightResolves[key] === entry {
+                inFlightResolves.removeValue(forKey: key)
+            }
+        }
+        if !isNew {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "LX 解析提速",
+                message: "《\(normalized.name)》合并到进行中的解析",
+                detail: "进行中解析来源：\(entry.origin == .preResolve ? "预解析" : "前台")　本次来源：\(origin == .preResolve ? "预解析" : "前台")"
+            )
+        }
+        if entry.origin == .preResolve, origin != .preResolve {
+            // Promoted pre-resolve: the foreground wait keeps its
+            // own cap even though the background race may run
+            // longer; on timeout the race continues and its result
+            // still lands in the cache for the next attempt.
+            var promoted = try await awaitResolve(entry.task, timeout: Self.foregroundResolveBudget)
+            promoted.fromPreResolve = true
+            return promoted
+        }
+        return try await entry.task.value
+    }
 
-        let primaryPlatform = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? "wy"
-        var failures: [String] = []
-        var downgradedFallback: ResolvedURL?
-        let startedAt = Date()
-        var anyCandidate = false
+    private func startResolve(for track: Track, quality: String, key: String,
+                              origin: ResolveOrigin) -> (InFlightResolve, Bool) {
+        if let existing = inFlightResolves[key] {
+            return (existing, false)
+        }
+        let sources = LXSourceStore.shared.playbackSources
+        let budget: TimeInterval
+        switch origin {
+        case .foreground: budget = Self.foregroundResolveBudget
+        case .preResolve: budget = Self.preResolveBudget
+        case .download: budget = Self.downloadResolveBudget
+        }
+        let task = Task<ResolvedURL, Error> { @MainActor [weak self] in
+            guard let self else { throw LXError.noSource }
+            let resolved = try await self.resolveAcrossSourcesCore(
+                for: track, quality: quality, excludingURLs: [],
+                sources: sources, budget: budget, origin: origin)
+            self.storeInResolveCache(resolved, forKey: key)
+            return resolved
+        }
+        let entry = InFlightResolve(task: task, origin: origin)
+        inFlightResolves[key] = entry
+        return (entry, true)
+    }
 
-        // Two passes, like Beans: first the song's own platform (no catalogue matching, so the very first
-        // request goes out immediately and a hit returns at once); only when that does not satisfy the
-        // requested tier, the other platforms (which need a catalogue search each).
-        // Pass 0: own platform, requested tier only. Pass 1: other platforms, requested tier only, 2 s budget.
-        // Pass 2: own platform again, stepping down tier by tier. A downgraded answer held from an
-        // earlier pass does not cancel pass 2: asking explicitly for the next tier down can serve
-        // more than the downgraded answer to the top-tier request did.
-        let crossPlatformDeadline: TimeInterval = 2
-        var deadCandidates = Set<String>()
-        var crossStartedAt: Date?
-        // Per-tier attempt trail, logged once at the end so the
-        // highest tier this song really has can be read back.
-        var attempts: [String] = []
-        let globalWanted = Self.normalizedQuality(Self.requestedToken(for: quality))
-        let globalWantedRank = Self.qualityRank(globalWanted)
-        // File-header measurements, cached per URL for this
-        // resolve: the script's label is a claim, the header is
-        // evidence. Acceptance and step-down decisions below run
-        // on the measured tier whenever one could be read, so a
-        // lower-tier file can never masquerade as the requested
-        // tier, and a tier measured below the request counts as
-        // unavailable and the ladder keeps descending.
-        var measuredCache: [String: String] = [:]
-        var measuredMissed = Set<String>()
-        func measure(_ url: URL, duration: TimeInterval) async -> String? {
-            let key = url.absoluteString
-            if let hit = measuredCache[key] { return hit }
-            if measuredMissed.contains(key) { return nil }
-            let result = await RemoteAudioInspector.measuredQuality(of: url, duration: duration, timeout: 2.5)
-            if let result { measuredCache[key] = result } else { measuredMissed.insert(key) }
+    private func awaitResolve(_ task: Task<ResolvedURL, Error>, timeout: TimeInterval) async throws -> ResolvedURL {
+        try await withThrowingTaskGroup(of: ResolvedURL.self) { group in
+            group.addTask { try await task.value }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                throw LXError.requestTimedOut
+            }
+            guard let result = try await group.next() else { throw LXError.requestTimedOut }
+            group.cancelAll()
             return result
         }
+    }
+
+    /// Background-resolves the upcoming tracks so a track change
+    /// finds the direct link already in the cache. Called with
+    /// the next one or two queue entries (each with the tier its
+    /// start will request) whenever the queue or the playing
+    /// track changes; pre-resolves for tracks that left the
+    /// upcoming window are cancelled.
+    func preResolve(entries: [(track: Track, quality: String)]) {
+        guard !LXSourceStore.shared.playbackSources.isEmpty else {
+            cancelAllPreResolves()
+            return
+        }
+        var wantedKeys = Set<String>()
+        for entry in entries {
+            let track = entry.track
+            let quality = entry.quality
+            let normalized = track.normalizedForLXPlayback()
+            let key = resolveCacheKey(for: normalized, quality: quality)
+            wantedKeys.insert(key)
+            if cachedResolve(forKey: key, excludingURLs: []) != nil {
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "LX 解析提速",
+                    message: "《\(normalized.name)》预解析跳过（缓存已就绪）",
+                    detail: "档位：\(Self.normalizedQuality(Self.requestedToken(for: quality)))"
+                )
+                continue
+            }
+            let (entry, isNew) = startResolve(for: normalized, quality: quality, key: key, origin: .preResolve)
+            if isNew {
+                preResolveKeys.insert(key)
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "LX 解析提速",
+                    message: "《\(normalized.name)》预解析开始",
+                    detail: "档位：\(Self.normalizedQuality(Self.requestedToken(for: quality)))　预算：\(Int(Self.preResolveBudget)) 秒"
+                )
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    do {
+                        let resolved = try await entry.task.value
+                        DiagnosticLogStore.shared.append(
+                            level: .info, category: "LX 解析提速",
+                            message: "《\(normalized.name)》预解析完成",
+                            detail: "档位：\(resolved.quality)　实测：\(resolved.measuredQuality ?? "未测出")　已入缓存"
+                        )
+                    } catch is CancellationError {
+                        DiagnosticLogStore.shared.append(
+                            level: .info, category: "LX 解析提速",
+                            message: "《\(normalized.name)》预解析已取消（队列变化）",
+                            detail: "该曲已不在即将播放窗口内"
+                        )
+                    } catch {
+                        DiagnosticLogStore.shared.append(
+                            level: .warning, category: "LX 解析提速",
+                            message: "《\(normalized.name)》预解析失败",
+                            detail: "\(error.localizedDescription)（切到该曲时将前台重试）"
+                        )
+                    }
+                    self.preResolveKeys.remove(key)
+                    if self.inFlightResolves[key] === entry {
+                        self.inFlightResolves.removeValue(forKey: key)
+                    }
+                }
+            }
+        }
+        for key in preResolveKeys where !wantedKeys.contains(key) {
+            cancelPreResolve(forKey: key)
+        }
+    }
+
+    /// A foreground resolve for `trackKey` is starting: stale
+    /// pre-resolves for other tracks stop competing for the
+    /// sources, while a matching pre-resolve is left running to
+    /// be promoted by coalescing.
+    func prioritizeForeground(trackKey: String) {
+        for key in preResolveKeys where !key.hasPrefix(trackKey + "|") {
+            cancelPreResolve(forKey: key)
+        }
+    }
+
+    func cancelAllPreResolves() {
+        for key in Array(preResolveKeys) {
+            cancelPreResolve(forKey: key)
+        }
+    }
+
+    private func cancelPreResolve(forKey key: String) {
+        preResolveKeys.remove(key)
+        guard let entry = inFlightResolves[key], entry.origin == .preResolve,
+              entry.foregroundWaiters == 0 else { return }
+        entry.task.cancel()
+        inFlightResolves.removeValue(forKey: key)
+    }
+
+    // MARK: - Racing resolve core
+
+    /// Resolves through every enabled LX source. Candidates
+    /// (source x platform) race per tier: the song's own platform
+    /// first, then the other platforms (their catalogue matches
+    /// run concurrently with the own-platform phase), then the
+    /// step-down tiers best-first. Within a tier the first
+    /// verified answer at the wanted tier wins at once; a
+    /// downgraded answer is held as fallback while lower tiers
+    /// are asked explicitly, exactly like the sequential ladder
+    /// did. Acceptance always runs on the file-measured tier
+    /// when one could be read.
+    private func resolveAcrossSourcesCore(for track: Track, quality: String,
+                                          excludingURLs: Set<String>,
+                                          sources playbackSources: [LXSourceStore.Source],
+                                          budget: TimeInterval,
+                                          origin: ResolveOrigin) async throws -> ResolvedURL {
+        guard !playbackSources.isEmpty else { throw LXError.noSource }
+        let startedAt = Date()
+        let deadline = startedAt.addingTimeInterval(budget)
+        let primaryPlatform = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? "wy"
+        let globalWanted = Self.normalizedQuality(Self.requestedToken(for: quality))
+        let globalWantedRank = Self.qualityRank(globalWanted)
+        var failures: [String] = []
+        var attempts: [String] = []
+        var downgradedFallback: ResolvedURL?
+        var fallbackRank = -1
+        var deadCandidates = Set<Int>()
+        var exhaustedCandidates = Set<Int>()
+        var lastFailureByCandidate: [Int: String] = [:]
+        var bestRankByCandidate: [Int: Int] = [:]
+        let measureCache = MeasureCache()
+        var winner: SlotOutcome?
+        var winnerPhase = ""
+        var raceMs = 0.0
+        var measureMsTotal = 0.0
+
         func logAttemptSummary(final: String) {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "音源请求",
@@ -573,45 +1091,346 @@ final class LXUserAPIService: ObservableObject {
                 detail: "所选档：\(globalWanted)\n尝试：\(attempts.isEmpty ? "无" : attempts.joined(separator: "；"))\n最终档：\(final)"
             )
         }
-        for passIndex in 0..<3 {
-        if passIndex == 1 { crossStartedAt = Date() }
-        if passIndex == 2, let held = downgradedFallback,
-           Self.qualityRank(held.quality) >= globalWantedRank { break }
-        var candidates: [MusicURLCandidate] = []
 
-        // Collect all possible source/platform/quality combinations first.
-        // This prevents a low-quality result from the preferred source from
-        // masking a higher-quality result exposed by another enabled source.
-        for (sourcePriority, source) in playbackSources.enumerated() {
-            guard await activate(source) else {
-                failures.append("\(source.name): unavailable")
-                continue
-            }
-            let platforms = sourceCandidates(for: track, action: "musicUrl")
-            if platforms.isEmpty {
-                failures.append("\(source.name): no musicUrl platform")
-                continue
-            }
-
-            for platform in platforms {
-                if (platform == primaryPlatform) != (passIndex != 1) { continue }
-                if passIndex == 1, let began = crossStartedAt, Date().timeIntervalSince(began) > crossPlatformDeadline { continue }
-                let requestTrack: Track
-                if platform == primaryPlatform {
-                    requestTrack = track
-                } else {
-                    // IDs are platform-specific. Match the song before using
-                    // a different platform's musicUrl endpoint.
-                    guard let matched = await LXCatalogService.matchingTrack(track, on: platform) else {
-                        failures.append("\(source.name)/\(platform): track not found")
-                        continue
-                    }
-                    requestTrack = matched
+        // Phase 0: warm every engine concurrently. Resident
+        // engines with seeded capabilities answer at once; only a
+        // cold script pays its one-time init here.
+        let initStartedAt = Date()
+        var readyEngines: [(priority: Int, engine: SourceEngine)] = []
+        let enginesToWarm = playbackSources.enumerated().map { (priority: $0.offset, engine: ensureEngine(for: $0.element)) }
+        await withTaskGroup(of: (Int, SourceEngine?).self) { group in
+            for item in enginesToWarm {
+                group.addTask { @MainActor [weak self] in
+                    guard let self else { return (item.priority, nil) }
+                    let ready = await self.activate(item.engine, waitTime: 5)
+                    return (item.priority, ready ? item.engine : nil)
                 }
+            }
+            for await (priority, engine) in group {
+                if let engine {
+                    readyEngines.append((priority, engine))
+                } else {
+                    failures.append("\(playbackSources[priority].name): unavailable")
+                }
+            }
+        }
+        readyEngines.sort { $0.priority < $1.priority }
+        let initMs = Date().timeIntervalSince(initStartedAt) * 1000
+        let residentNote = initMs < 50 ? "引擎常驻/能力缓存命中" : "含冷启动初始化"
 
-                var supported = supportedQualityNamesForPlayback(for: requestTrack, platform: platform)
-                // QQ / Kugou publish which files a song really has: name only those tiers (no doomed requests).
-                let songTiers = (platform == "tx" || platform == "kg") ? await PlatformQualityInfo.shared.tiers(for: requestTrack) : nil
+
+        // Catalogue matches for the cross platforms run from the
+        // start, overlapped with the own-platform phase below.
+        let crossPlatforms = Set(readyEngines.flatMap {
+            sourceCandidates(capabilities: $0.engine.capabilities, for: track, action: "musicUrl")
+        }).subtracting([primaryPlatform]).sorted()
+        let matchStartedAt = Date()
+        let matchTask = Task { @MainActor [weak self] in
+            guard let self else { return [String: Track]() }
+            return await self.matchedTracks(for: track, platforms: crossPlatforms)
+        }
+
+        func finish(winner outcome: SlotOutcome, phase: String) -> ResolvedURL {
+            let resolved = ResolvedURL(url: outcome.url!, quality: outcome.effectiveQuality!,
+                                       platform: outcome.platform,
+                                       providerLabel: outcome.providerLabel,
+                                       measuredQuality: outcome.measuredQuality)
+            logAttemptSummary(final: resolved.quality)
+            self.logResolveTiming(track: track, origin: origin, initMs: initMs, initNote: residentNote,
+                             matchMs: Date().timeIntervalSince(matchStartedAt) * 1000,
+                             raceMs: raceMs, measureMs: measureMsTotal,
+                             totalMs: Date().timeIntervalSince(startedAt) * 1000,
+                             winner: "\(outcome.sourceName)/\(outcome.platform)（\(phase)，槽耗时 \(Int(outcome.elapsedMs))ms）",
+                             finalQuality: resolved.quality)
+            return resolved
+        }
+
+        // Own-platform candidates need no matching; build them
+        // (and their QQ/Kugou song-tier tables) right away.
+        let ownCandidates = await buildCandidates(
+            engines: readyEngines, track: track, primaryPlatform: primaryPlatform,
+            quality: quality, matchedTracks: [:], ownOnly: true, failures: &failures)
+        var candidates = ownCandidates
+        var anyCandidate = !candidates.isEmpty
+
+        // Runs one race phase over the given candidate indices at
+        // the given tier per candidate, then folds the outcomes
+        // into the fallback/dead bookkeeping. Returns the winning
+        // outcome when a slot satisfied its asked tier.
+        func runPhase(indices: [Int], tierFor: (RaceCandidate) -> String?, phaseName: String) async -> SlotOutcome? {
+            var requests: [SlotRequest] = []
+            for index in indices {
+                let candidate = candidates[index]
+                guard let tier = tierFor(candidate) else { continue }
+                let tierRank = Self.qualityRank(tier)
+                if let best = bestRankByCandidate[index], best >= tierRank { continue }
+                let undeclaredTry = !candidate.supportedQualities.isEmpty
+                    && !candidate.declaredQualities.contains(tier)
+                requests.append(SlotRequest(
+                    candidateIndex: index,
+                    sourceID: candidate.engine.sourceID,
+                    sourceName: candidate.engine.sourceName,
+                    sourcePriority: candidate.sourcePriority,
+                    platform: candidate.platform,
+                    isOwnPlatform: candidate.isOwnPlatform,
+                    track: candidate.track,
+                    supportedQualities: candidate.supportedQualities,
+                    declaredQualities: candidate.declaredQualities,
+                    qualityCapabilities: candidate.engine.qualityCapabilities,
+                    tier: tier,
+                    wantedRank: globalWantedRank,
+                    baseTimeout: undeclaredTry ? Self.undeclaredTryTimeout : Self.raceRequestTimeout,
+                    allowInconsistencyRetry: candidate.isOwnPlatform && tierRank >= globalWantedRank,
+                    excludingURLs: excludingURLs,
+                    deadline: deadline
+                ))
+            }
+            guard !requests.isEmpty else { return nil }
+            let phaseStartedAt = Date()
+            let outcomes = await self.raceSlots(requests, measureCache: measureCache)
+            raceMs += Date().timeIntervalSince(phaseStartedAt) * 1000
+            var phaseWinner: SlotOutcome?
+            for outcome in outcomes {
+                attempts.append(contentsOf: outcome.attemptLines)
+                measureMsTotal += outcome.measureMs
+                let candidate = candidates[outcome.candidateIndex]
+                switch outcome.kind {
+                case .satisfied:
+                    guard let url = outcome.url, let effective = outcome.effectiveQuality else { continue }
+                    let resolved = ResolvedURL(url: url, quality: effective, platform: outcome.platform,
+                                               providerLabel: outcome.providerLabel,
+                                               measuredQuality: outcome.measuredQuality)
+                    let rank = Self.qualityRank(effective)
+                    bestRankByCandidate[outcome.candidateIndex] = max(bestRankByCandidate[outcome.candidateIndex] ?? -1, rank)
+                    if rank >= globalWantedRank {
+                        winnerPhase = phaseName
+                        return outcome
+                    }
+                    if phaseWinner == nil || Self.isBetter(outcome, than: phaseWinner!) {
+                        phaseWinner = outcome
+                    }
+                    if rank > fallbackRank {
+                        downgradedFallback = resolved
+                        fallbackRank = rank
+                    }
+                case .downgraded:
+                    guard let url = outcome.url, let effective = outcome.effectiveQuality else { continue }
+                    let resolved = ResolvedURL(url: url, quality: effective, platform: outcome.platform,
+                                               providerLabel: outcome.providerLabel,
+                                               measuredQuality: outcome.measuredQuality)
+                    let rank = Self.qualityRank(effective)
+                    bestRankByCandidate[outcome.candidateIndex] = max(bestRankByCandidate[outcome.candidateIndex] ?? -1, rank)
+                    if rank > fallbackRank {
+                        downgradedFallback = resolved
+                        fallbackRank = rank
+                    }
+                    failures.append("\(candidate.engine.sourceName)/\(candidate.platform): returned \(effective), not \(requests.first(where: { $0.candidateIndex == outcome.candidateIndex })?.tier ?? "?")")
+                case .unknownTier:
+                    guard let url = outcome.url else { continue }
+                    if downgradedFallback == nil {
+                        downgradedFallback = ResolvedURL(url: url, quality: "unknown", platform: outcome.platform,
+                                                         providerLabel: outcome.providerLabel,
+                                                         measuredQuality: outcome.measuredQuality)
+                    }
+                    // The source does not label its tiers: lower
+                    // asks would only repeat the unknown answer.
+                    exhaustedCandidates.insert(outcome.candidateIndex)
+                case .failed:
+                    let message = outcome.failureMessage ?? "failed"
+                    failures.append("\(candidate.engine.sourceName)/\(candidate.platform): \(message)")
+                    if outcome.countsTowardDead {
+                        if lastFailureByCandidate[outcome.candidateIndex] == message {
+                            deadCandidates.insert(outcome.candidateIndex)
+                        }
+                        lastFailureByCandidate[outcome.candidateIndex] = message
+                    }
+                }
+            }
+            if let phaseWinner {
+                winnerPhase = phaseName
+            }
+            return phaseWinner
+        }
+
+        // Phase A: own platform at each candidate's base tier.
+        winner = await runPhase(indices: Array(candidates.indices), tierFor: { $0.baseTier }, phaseName: "本平台竞速")
+        if let winner, Self.qualityRank(winner.effectiveQuality ?? "") >= globalWantedRank {
+            return finish(winner: winner, phase: "本平台竞速")
+        }
+
+        // Phase B: cross platforms at their base tiers. Matches
+        // had the whole own-platform phase to land; whatever is
+        // still missing after the match budget is skipped. The
+        // phase runs whenever the own platform did not already
+        // satisfy the wanted tier: a downgraded own-platform
+        // answer must not cancel the cross platforms' chance at
+        // the wanted tier.
+        let ownWinnerRank = winner.map { Self.qualityRank($0.effectiveQuality ?? "") } ?? -1
+        if ownWinnerRank < globalWantedRank, !crossPlatforms.isEmpty, Date() < deadline {
+            let matched = await awaitMatches(matchTask, budget: Self.crossMatchBudget, startedAt: matchStartedAt)
+            let crossCandidates = await buildCandidates(
+                engines: readyEngines, track: track, primaryPlatform: primaryPlatform,
+                quality: quality, matchedTracks: matched, ownOnly: false, failures: &failures)
+            let crossStart = candidates.count
+            candidates.append(contentsOf: crossCandidates)
+            anyCandidate = anyCandidate || !crossCandidates.isEmpty
+            let phaseBeforeCross = winnerPhase
+            if let crossWinner = await runPhase(indices: Array(crossStart..<candidates.count),
+                                                tierFor: { $0.baseTier }, phaseName: "跨平台竞速") {
+                if Self.qualityRank(crossWinner.effectiveQuality ?? "") >= globalWantedRank {
+                    return finish(winner: crossWinner, phase: "跨平台竞速")
+                }
+                if winner == nil || Self.isBetter(crossWinner, than: winner!) {
+                    winner = crossWinner
+                } else {
+                    winnerPhase = phaseBeforeCross
+                }
+            }
+        } else {
+            matchTask.cancel()
+        }
+
+        // Step-down phases: every lower tier any candidate can
+        // still be asked for, best first. A tier that cannot beat
+        // the held fallback is skipped, and holding a fallback
+        // past six seconds ends the descent (the sequential
+        // ladder's soft cap, kept).
+        if winner == nil {
+            let stepTiers = Self.qualityOrder.reversed().filter { tier in
+                Self.qualityRank(tier) < globalWantedRank
+                    && candidates.contains { $0.askableTiers.contains(tier) && Self.qualityRank(tier) < Self.qualityRank($0.baseTier) }
+            }
+            for tier in stepTiers {
+                if Task.isCancelled { break }
+                if Self.qualityRank(tier) <= fallbackRank { continue }
+                if downgradedFallback != nil, Date().timeIntervalSince(startedAt) > 6 { break }
+                if Date() >= deadline { break }
+                let indices = candidates.indices.filter { index in
+                    let candidate = candidates[index]
+                    return candidate.askableTiers.contains(tier)
+                        && Self.qualityRank(tier) < Self.qualityRank(candidate.baseTier)
+                        && !deadCandidates.contains(index)
+                        && !exhaustedCandidates.contains(index)
+                }
+                guard !indices.isEmpty else { continue }
+                winner = await runPhase(indices: indices, tierFor: { _ in tier }, phaseName: "逐档下探 \(tier)")
+                if winner != nil { break }
+            }
+        }
+
+        if let winner {
+            return finish(winner: winner, phase: winnerPhase)
+        }
+        if let downgradedFallback {
+            logAttemptSummary(final: downgradedFallback.quality)
+            logResolveTiming(track: track, origin: origin, initMs: initMs, initNote: residentNote,
+                             matchMs: Date().timeIntervalSince(matchStartedAt) * 1000,
+                             raceMs: raceMs, measureMs: measureMsTotal,
+                             totalMs: Date().timeIntervalSince(startedAt) * 1000,
+                             winner: "兜底（\(downgradedFallback.platform ?? primaryPlatform)）",
+                             finalQuality: downgradedFallback.quality)
+            return downgradedFallback
+        }
+        logAttemptSummary(final: "无可用音源")
+        logResolveTiming(track: track, origin: origin, initMs: initMs, initNote: residentNote,
+                         matchMs: Date().timeIntervalSince(matchStartedAt) * 1000,
+                         raceMs: raceMs, measureMs: measureMsTotal,
+                         totalMs: Date().timeIntervalSince(startedAt) * 1000,
+                         winner: "无", finalQuality: "无")
+        if Task.isCancelled { throw CancellationError() }
+        if !anyCandidate && failures.isEmpty {
+            throw LXError.sourceUnavailable("No enabled LX source exposes musicUrl")
+        }
+        throw LXError.resolveFailed(failures)
+
+    }
+
+    /// Tie-break between two satisfying outcomes: higher tier,
+    /// then the song's own platform, then source priority, then
+    /// faster slot.
+    private static func isBetter(_ lhs: SlotOutcome, than rhs: SlotOutcome) -> Bool {
+        let leftRank = qualityRank(lhs.effectiveQuality ?? "")
+        let rightRank = qualityRank(rhs.effectiveQuality ?? "")
+        if leftRank != rightRank { return leftRank > rightRank }
+        if lhs.isOwnPlatform != rhs.isOwnPlatform { return lhs.isOwnPlatform }
+        if lhs.sourcePriority != rhs.sourcePriority { return lhs.sourcePriority < rhs.sourcePriority }
+        return lhs.elapsedMs < rhs.elapsedMs
+    }
+
+    private func logResolveTiming(track: Track, origin: ResolveOrigin, initMs: Double, initNote: String,
+                                  matchMs: Double, raceMs: Double, measureMs: Double, totalMs: Double,
+                                  winner: String, finalQuality: String) {
+        let originName: String
+        switch origin {
+        case .foreground: originName = "前台"
+        case .preResolve: originName = "预解析"
+        case .download: originName = "下载"
+        }
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "LX 解析提速",
+            message: "《\(track.name)》解析耗时 \(String(format: "%.2f", totalMs / 1000)) 秒 → \(finalQuality)",
+            detail: [
+                "来源：\(originName)",
+                "脚本初始化：\(Int(initMs))ms（\(initNote)）",
+                "跨平台匹配：\(Int(matchMs))ms（与本平台竞速重叠）",
+                "竞速请求：\(Int(raceMs))ms",
+                "文件头实测：\(Int(measureMs))ms（各槽并行，含重叠）",
+                "胜出：\(winner)",
+                "总耗时：\(Int(totalMs))ms",
+            ].joined(separator: "\n")
+        )
+    }
+
+    /// Builds race candidates for the ready engines. With
+    /// `ownOnly` only the song's own platform is built (no
+    /// catalogue matching needed); otherwise only the cross
+    /// platforms present in `matchedTracks`. QQ/Kugou song-tier
+    /// tables are fetched concurrently.
+    private func buildCandidates(engines readyEngines: [(priority: Int, engine: SourceEngine)],
+                                 track: Track, primaryPlatform: String, quality: String,
+                                 matchedTracks: [String: Track], ownOnly: Bool,
+                                 failures: inout [String]) async -> [RaceCandidate] {
+        // Resolve the request track per platform first.
+        var platformTracks: [String: Track] = [:]
+        if ownOnly {
+            platformTracks[primaryPlatform] = track
+        } else {
+            platformTracks = matchedTracks
+        }
+        // QQ / Kugou publish which files a song really has: fetch
+        // those tables concurrently (one lookup per platform).
+        var songTiersByPlatform: [String: Set<String>] = [:]
+        let tierPlatforms = platformTracks.keys.filter { $0 == "tx" || $0 == "kg" }
+        if !tierPlatforms.isEmpty {
+            await withTaskGroup(of: (String, Set<String>?).self) { group in
+                for platform in tierPlatforms {
+                    guard let requestTrack = platformTracks[platform] else { continue }
+                    group.addTask { @MainActor in
+                        (platform, await PlatformQualityInfo.shared.tiers(for: requestTrack))
+                    }
+                }
+                for await (platform, tiers) in group {
+                    if let tiers { songTiersByPlatform[platform] = tiers }
+                }
+            }
+        }
+
+        var candidates: [RaceCandidate] = []
+        for (priority, engine) in readyEngines {
+            let platforms = sourceCandidates(capabilities: engine.capabilities, for: track, action: "musicUrl")
+            if platforms.isEmpty {
+                if ownOnly { failures.append("\(engine.sourceName): no musicUrl platform") }
+                continue
+            }
+            for platform in platforms {
+                if (platform == primaryPlatform) != ownOnly { continue }
+                guard let requestTrack = platformTracks[platform] else {
+                    failures.append("\(engine.sourceName)/\(platform): track not found")
+                    continue
+                }
+                var supported = supportedQualityNamesForPlayback(for: requestTrack, platform: platform,
+                                                                 qualityCapabilities: engine.qualityCapabilities)
+                let songTiers = songTiersByPlatform[platform]
                 if let songTiers, !songTiers.isEmpty {
                     supported = Self.qualityOrder.filter(songTiers.contains)
                 }
@@ -619,287 +1438,328 @@ final class LXUserAPIService: ObservableObject {
                     let table = songTiers.map { "平台文件表：" + Self.qualityOrder.filter($0.contains).joined(separator: "、") } ?? "平台文件表读取失败"
                     DiagnosticLogStore.shared.append(level: .info, category: "音质表", message: "\(platform) 《\(requestTrack.name)》", detail: table)
                 }
-                // The script's own declaration is the ladder playback
-                // steps down. `supported` additionally intersects the
-                // per-song size table, which can be incomplete (a
-                // song whose metadata only carries a 128k size would
-                // otherwise be capped at 128k without ever asking
-                // for more). QQ / Kugou song file tables are exact,
-                // so those still cap the ladder.
+                // The script's own declaration is the ladder
+                // playback steps down. `supported` additionally
+                // intersects the per-song size table, which can be
+                // incomplete (a song whose metadata only carries a
+                // 128k size would otherwise be capped at 128k
+                // without ever asking for more). QQ / Kugou song
+                // file tables are exact, so those still cap it.
                 let declared = Self.qualityOrder.filter { tier in
-                    qualityCapabilities[platform, default: []]
+                    engine.qualityCapabilities[platform, default: []]
                         .map { Self.normalizedQuality($0) }
                         .contains(tier)
                 }
-                // Capabilities not known yet (source still loading, quality list not refreshed): ask for the
-                // tier the user chose instead of silently falling back to 128k.
-                var requested: String
+                // Capabilities not known yet (source still loading,
+                // quality list not refreshed): ask for the tier the
+                // user chose instead of silently falling back to
+                // 128k.
+                var baseTier: String
                 if let songTiers, !songTiers.isEmpty {
-                    requested = Self.lxQuality(for: quality, supported: supported)
+                    baseTier = Self.lxQuality(for: quality, supported: supported)
                 } else if !declared.isEmpty {
-                    requested = Self.lxQuality(for: quality, supported: declared)
+                    baseTier = Self.lxQuality(for: quality, supported: declared)
                 } else {
-                    requested = supported.isEmpty
+                    baseTier = supported.isEmpty
                         ? Self.normalizedQuality(Self.requestedToken(for: quality))
                         : Self.lxQuality(for: quality, supported: supported)
                 }
-                // Only NetEase's protocol table lists the top tiers; other platforms stop at Hi-Res there. A
-                // script may still serve more, so ask for the tier the user chose anyway (own platform, first
-                // pass); if it refuses, the step-down pass falls back to what the source declares.
+                // Only NetEase's protocol table lists the top
+                // tiers; other platforms stop at Hi-Res there. A
+                // script may still serve more, so ask for the tier
+                // the user chose anyway; if it refuses, the
+                // step-down phases fall back to what it declares.
                 let wanted = Self.normalizedQuality(Self.requestedToken(for: quality))
                 if platform != "wy", !supported.isEmpty, songTiers == nil,
-                   Self.qualityRank(wanted) > Self.qualityRank(requested) {
-                    requested = wanted
+                   Self.qualityRank(wanted) > Self.qualityRank(baseTier) {
+                    baseTier = wanted
                 }
-                candidates.append(MusicURLCandidate(
-                    source: source,
-                    sourcePriority: sourcePriority,
+                let ladder = !declared.isEmpty
+                    ? declared
+                    : (supported.isEmpty ? Self.qualityOrder : supported)
+                var askable = Set(ladder.map(Self.normalizedQuality).filter {
+                    Self.qualityRank($0) >= 0 && Self.qualityRank($0) < Self.qualityRank(baseTier)
+                })
+                askable.insert(baseTier)
+                candidates.append(RaceCandidate(
+                    engine: engine,
+                    sourcePriority: priority,
                     platform: platform,
+                    isOwnPlatform: platform == primaryPlatform,
                     track: requestTrack,
                     supportedQualities: supported,
                     declaredQualities: declared,
-                    requestedQuality: requested
+                    baseTier: baseTier,
+                    askableTiers: askable
                 ))
             }
         }
-
         candidates.sort {
-            let leftQuality = Self.qualityRank($0.requestedQuality)
-            let rightQuality = Self.qualityRank($1.requestedQuality)
+            let leftQuality = Self.qualityRank($0.baseTier)
+            let rightQuality = Self.qualityRank($1.baseTier)
             if leftQuality != rightQuality { return leftQuality > rightQuality }
             return $0.sourcePriority < $1.sourcePriority
         }
+        return candidates
+    }
 
-        anyCandidate = anyCandidate || !candidates.isEmpty
-        for candidate in candidates {
-            if deadCandidates.contains("\(candidate.source.id)/\(candidate.platform)") { continue }
-            // Already holding a lower-tier answer: do not keep every other source busy for long.
-            if downgradedFallback != nil, Date().timeIntervalSince(startedAt) > 6 { break }
-            guard await activate(candidate.source) else {
-                failures.append("\(candidate.source.name)/\(candidate.platform): unavailable")
+    /// Catalogue matches for every cross platform, concurrently,
+    /// with a session cache (matches are stable; misses retry
+    /// after a short negative-cache window).
+    private func matchedTracks(for track: Track, platforms: [String]) async -> [String: Track] {
+        guard !platforms.isEmpty else { return [:] }
+        var result: [String: Track] = [:]
+        var toFetch: [String] = []
+        for platform in platforms {
+            let key = "\(track.playbackKey)|\(platform)"
+            if let hit = matchCache[key], Date().timeIntervalSince(hit.at) < 1800 {
+                result[platform] = hit.track
+            } else if let missedAt = matchMissCache[key], Date().timeIntervalSince(missedAt) < 30 {
                 continue
+            } else {
+                toFetch.append(platform)
             }
-            let askedRank = Self.qualityRank(candidate.requestedQuality)
-            // What the user chose, not what this platform was asked for: a platform that lacks that tier is not
-            // "satisfied" by its best lower one, so the other platforms get their turn (pass 1) before stepping down.
-            let wantedRank = max(askedRank, Self.qualityRank(Self.normalizedQuality(Self.requestedToken(for: quality))))
-            // The requested tier first, then every lower tier this source declares, best first: when the
-            // song lacks the requested tier the source is asked for the next best one instead of giving up.
-            // The ladder is the script's declaration (falling back to the supported list, then the full
-            // order when nothing is declared yet), and tiers that cannot beat the answer already held
-            // are skipped.
-            let fallbackRank = downgradedFallback.map { Self.qualityRank($0.quality) } ?? -1
-            var lowerTiers: [String] = []
-            let ladder = !candidate.declaredQualities.isEmpty
-                ? candidate.declaredQualities
-                : (candidate.supportedQualities.isEmpty ? Self.qualityOrder : candidate.supportedQualities)
-            for tier in ladder.map(Self.normalizedQuality) {
-                let rank = Self.qualityRank(tier)
-                if rank >= 0, rank < askedRank, rank > fallbackRank, !lowerTiers.contains(tier) { lowerTiers.append(tier) }
-            }
-            lowerTiers.sort { Self.qualityRank($0) > Self.qualityRank($1) }
-            // The step-down pass does not repeat an undeclared tier that pass 0 already asked for, nor
-            // a tier the held fallback already matches or beats.
-            let declaredLadder = ladder.map(Self.normalizedQuality)
-            let firstTier: [String] = {
-                if passIndex == 2 {
-                    if fallbackRank >= askedRank { return [] }
-                    if !declaredLadder.contains(candidate.requestedQuality) { return [] }
+        }
+        guard !toFetch.isEmpty else { return result }
+        await withTaskGroup(of: (String, Track?).self) { group in
+            for platform in toFetch {
+                group.addTask { @MainActor in
+                    (platform, await LXCatalogService.matchingTrack(track, on: platform))
                 }
-                return [candidate.requestedQuality]
-            }()
-            var lastTierError: String?
-            var candidateBestRank = fallbackRank
-            var isFirstTier = true
-            for tier in firstTier + lowerTiers {
-                // Tiers are walked best-first; once a tier cannot
-                // beat the best answer held for this candidate, the
-                // rest cannot either. Passes 0/1 normally stop
-                // after the requested tier — they only continue
-                // down the ladder when the file itself measured
-                // below the tier just asked for (that tier is
-                // proven unavailable, so the next one is asked
-                // explicitly instead of waiting for pass 2).
-                if !isFirstTier, Self.qualityRank(tier) <= candidateBestRank { break }
-                isFirstTier = false
-                if passIndex == 1, let began = crossStartedAt, Date().timeIntervalSince(began) > crossPlatformDeadline { break }
-                do {
-                    let response = try await request(
-                        source: candidate.platform,
-                        action: "musicUrl",
-                        info: [
-                            "type": protocolQualityToken(tier, platform: candidate.platform),
-                            "musicInfo": musicInfo(
-                                for: candidate.track,
-                                platform: candidate.platform,
-                                qualities: candidate.supportedQualities.isEmpty
-                                    ? ["128k", "320k", "flac", "flac24bit"] : candidate.supportedQualities
-                            )
-                        ],
-                        // A tier the source never declared is only a try (3 s); a Hi-Res or better request gets 5 s, because a source
-                        // that hangs on the top tier must not hold playback for the full 20 s before the step-down.
-                        timeout: (!candidate.supportedQualities.isEmpty && !declaredLadder.contains(Self.normalizedQuality(tier))) ? 3 : (Self.qualityRank(tier) >= 3 ? 5 : 20)
-                    )
-                    guard let data = response["data"] as? [String: Any],
-                          let rawURL = data["url"] as? String,
-                          let url = URL(string: rawURL),
-                          let scheme = url.scheme?.lowercased(),
-                          scheme == "http" || scheme == "https" else {
-                        failures.append("\(candidate.source.name)/\(candidate.platform): invalid URL (\(tier))")
-                        attempts.append("\(candidate.platform)/\(tier)：无效URL")
-                        DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 失败", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　原因：返回无效URL，继续逐档下探")
-                        continue
-                    }
-                    guard !excludingURLs.contains(url.absoluteString) else {
-                        failures.append("\(candidate.source.name)/\(candidate.platform): preview URL rejected")
-                        attempts.append("\(candidate.platform)/\(tier)：试听地址已排除")
-                        DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 失败", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　原因：试听地址已排除，继续逐档下探")
-                        continue
-                    }
-                    guard !Self.isPreviewResponse(data, expectedDuration: candidate.track.duration) else {
-                        failures.append("\(candidate.source.name)/\(candidate.platform): preview response rejected")
-                        attempts.append("\(candidate.platform)/\(tier)：试听片段")
-                        DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 失败", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　原因：返回试听片段，继续逐档下探")
-                        continue
-                    }
-
-                    // Judge the answer against everything the script
-                    // declares plus the tier just asked for: the
-                    // per-song supported intersection must not turn
-                    // a real returned tier into "unknown".
-                    let judgeableTiers = Array(Set(candidate.declaredQualities + candidate.supportedQualities + [tier]))
-                    let labelQuality = Self.resolvedQuality(
-                        data: data,
-                        requested: tier,
-                        available: judgeableTiers
-                    )
-                    let rawLabel = (data["type"] as? String)
-                        ?? (data["quality"] as? String)
-                        ?? (data["format"] as? String)
-                    // Verify against the file itself before any
-                    // acceptance decision: the measured tier is the
-                    // truth, the script's label only a claim. A
-                    // file measured below the requested tier proves
-                    // that tier unavailable from this source, so
-                    // the ladder keeps descending instead of
-                    // dressing the lower file in the requested
-                    // tier's name.
-                    var bestURL = url
-                    var bestLabel = labelQuality
-                    var bestRawLabel = rawLabel
-                    var bestMeasured = await measure(url, duration: candidate.track.duration)
-                    var bestQuality = bestMeasured ?? labelQuality
-                    attempts.append("\(candidate.platform)/\(tier)→标签\(labelQuality)/实测\(bestMeasured ?? "未测出")/采用\(bestQuality)")
-                    DiagnosticLogStore.shared.append(level: .info, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) → 采用 \(bestQuality)", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)\n请求档：\(tier)（协议 \(protocolQualityToken(tier, platform: candidate.platform))）\n脚本返回标签：\(rawLabel ?? "无")（判定 \(labelQuality)）\n文件实测档：\(bestMeasured ?? "无法读取")\n最终采用档：\(bestQuality)")
-                    // The same song can come back as Atmos on one request and as FLAC on the next (the source
-                    // itself is inconsistent). Before settling for a lower tier, ask for the requested one again
-                    // a couple of times: each retry costs a fraction of a second.
-                    if passIndex == 0, askedRank >= wantedRank, Self.qualityRank(bestQuality) < wantedRank {
-                        for _ in 0..<2 {
-                            try? await Task.sleep(nanoseconds: 150_000_000)
-                            guard let again = try? await request(
-                                source: candidate.platform,
-                                action: "musicUrl",
-                                info: [
-                                    "type": protocolQualityToken(tier, platform: candidate.platform),
-                                    "musicInfo": musicInfo(
-                                        for: candidate.track,
-                                        platform: candidate.platform,
-                                        qualities: candidate.supportedQualities.isEmpty
-                                            ? ["128k", "320k", "flac", "flac24bit"] : candidate.supportedQualities
-                                    )
-                                ]
-                            ),
-                                  let againData = again["data"] as? [String: Any],
-                                  let againRaw = againData["url"] as? String,
-                                  let againURL = URL(string: againRaw),
-                                  let againScheme = againURL.scheme?.lowercased(),
-                                  againScheme == "http" || againScheme == "https",
-                                  !excludingURLs.contains(againURL.absoluteString),
-                                  !Self.isPreviewResponse(againData, expectedDuration: candidate.track.duration) else { continue }
-                            let againLabel = Self.resolvedQuality(
-                                data: againData,
-                                requested: tier,
-                                available: judgeableTiers
-                            )
-                            let againRawLabel = (againData["type"] as? String)
-                                ?? (againData["quality"] as? String)
-                                ?? (againData["format"] as? String)
-                            let againMeasured = await measure(againURL, duration: candidate.track.duration)
-                            let againQuality = againMeasured ?? againLabel
-                            attempts.append("\(candidate.platform)/\(tier)重试→标签\(againLabel)/实测\(againMeasured ?? "未测出")/采用\(againQuality)")
-                            DiagnosticLogStore.shared.append(level: .info, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 重试 → 采用 \(againQuality)", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)\n请求档：\(tier)（协议 \(protocolQualityToken(tier, platform: candidate.platform))）\n脚本返回标签：\(againRawLabel ?? "无")（判定 \(againLabel)）\n文件实测档：\(againMeasured ?? "无法读取")\n最终采用档：\(againQuality)")
-                            if Self.qualityRank(againQuality) > Self.qualityRank(bestQuality) {
-                                bestURL = againURL
-                                bestLabel = againLabel
-                                bestRawLabel = againRawLabel
-                                bestMeasured = againMeasured
-                                bestQuality = againQuality
-                            }
-                            if Self.qualityRank(bestQuality) >= wantedRank { break }
-                        }
-                    }
-                    let resolved = ResolvedURL(url: bestURL, quality: bestQuality, platform: candidate.platform,
-                                               providerLabel: bestRawLabel ?? bestLabel,
-                                               measuredQuality: bestMeasured)
-                    let actualRank = Self.qualityRank(bestQuality)
-                    // The file itself came back below the tier just
-                    // asked for: that tier is proven unavailable
-                    // here, whatever the label claimed.
-                    let measuredDowngrade = bestMeasured.map { Self.qualityRank($0) < Self.qualityRank(tier) } ?? false
-                    if bestQuality == "unknown" {
-                        // The source does not say which tier it served and the file could not be measured:
-                        // keep it as a fallback and do not spend more requests on this source's lower tiers.
-                        DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 返回档位不明", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　结果：保留为兜底（播放时以文件实测/文件头判定）")
-                        if downgradedFallback == nil { downgradedFallback = resolved }
-                        break
-                    }
-                    if actualRank >= wantedRank {
-                        logAttemptSummary(final: bestQuality)
-                        return resolved
-                    }
-                    // A source can claim Atmos/Master capability globally while returning a lower tier for
-                    // this particular track. Keep the BEST such answer as the last resort and let the other
-                    // enabled sources try for the requested tier.
-                    if downgradedFallback == nil || actualRank > Self.qualityRank(downgradedFallback?.quality ?? "") {
-                        downgradedFallback = resolved
-                    }
-                    candidateBestRank = max(candidateBestRank, actualRank)
-                    failures.append("\(candidate.source.name)/\(candidate.platform): returned \(bestQuality), not \(tier)")
-                    DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 返回 \(bestQuality)，低于所选档", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　所选档：\(globalWanted)　脚本标签：\(bestLabel)　文件实测：\(bestMeasured ?? "无法读取")　结果：保留为兜底，继续逐档下探")
-                    // A label-only downgrade keeps the pass rhythm
-                    // (other platforms first, step-down in pass 2).
-                    // A measured downgrade proves this tier
-                    // unavailable, so the next tier down is asked
-                    // right away in this pass; the loop head stops
-                    // once a tier cannot beat the held answer.
-                    if passIndex != 2 && !measuredDowngrade { break }
-                } catch {
-                    attempts.append("\(candidate.platform)/\(tier)：失败（\(error.localizedDescription)）")
-                    DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(candidate.platform) 请求 \(tier) 失败", detail: "音源：\(candidate.source.name)　轮次：\(passIndex)　\(error.localizedDescription)")
-                    // The same failure for two tiers in a row is not about the tier (for example every API of the
-                    // source failed): stepping down further only burns time, so stop on this platform for this song.
-                    if lastTierError == error.localizedDescription {
-                        deadCandidates.insert("\(candidate.source.id)/\(candidate.platform)")
-                        failures.append("\(candidate.source.name)/\(candidate.platform): \(error.localizedDescription)")
-                        break
-                    }
-                    lastTierError = error.localizedDescription
-                    failures.append("\(candidate.source.name)/\(candidate.platform): \(error.localizedDescription)")
+            }
+            for await (platform, matched) in group {
+                let key = "\(track.playbackKey)|\(platform)"
+                if let matched {
+                    result[platform] = matched
+                    matchCache[key] = (matched, Date())
+                    matchMissCache.removeValue(forKey: key)
+                } else {
+                    matchMissCache[key] = Date()
                 }
             }
         }
+        return result
+    }
+
+    private func awaitMatches(_ matchTask: Task<[String: Track], Never>,
+                              budget: TimeInterval, startedAt: Date) async -> [String: Track] {
+        let remaining = budget - Date().timeIntervalSince(startedAt)
+        guard remaining > 0 else {
+            matchTask.cancel()
+            return [:]
+        }
+        return await withTaskGroup(of: [String: Track].self) { group in
+            group.addTask { await matchTask.value }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                return [:]
+            }
+            let first = await group.next() ?? [:]
+            group.cancelAll()
+            if first.isEmpty { matchTask.cancel() }
+            return first
+        }
+    }
+
+    /// Runs the slots of one tier step concurrently and returns
+    /// their outcomes at the box's decision point. Losing slots
+    /// are cancelled, which drops their pending script requests
+    /// and the HTTP tasks they alone own.
+    private func raceSlots(_ requests: [SlotRequest], measureCache: MeasureCache) async -> [SlotOutcome] {
+        guard !requests.isEmpty else { return [] }
+        let box = RaceBox(count: requests.count)
+        var slotTasks: [Task<Void, Never>] = []
+        var timerTasks: [Task<Void, Never>] = []
+        let stepDeadline = min(requests.map(\.deadline).min() ?? Date(),
+                               Date().addingTimeInterval(Self.raceRequestTimeout + 2.5))
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            box.continuation = continuation
+            box.onFirstSatisfied = { [weak box] in
+                timerTasks.append(Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: UInt64(Self.raceGrace * 1_000_000_000))
+                    box?.finish()
+                })
+            }
+            for request in requests {
+                slotTasks.append(Task { @MainActor [weak self] in
+                    guard let self else {
+                        box.add(SlotOutcome(candidateIndex: request.candidateIndex, kind: .failed, url: nil,
+                                            effectiveQuality: nil, providerLabel: nil, measuredQuality: nil,
+                                            platform: request.platform, sourceName: request.sourceName,
+                                            sourcePriority: request.sourcePriority, isOwnPlatform: request.isOwnPlatform,
+                                            elapsedMs: 0, requestMs: 0, measureMs: 0,
+                                            failureMessage: "resolver gone", countsTowardDead: false, attemptLines: []),
+                                wantedRank: request.wantedRank)
+                        return
+                    }
+                    let outcome = await self.runSlot(request, measureCache: measureCache)
+                    box.add(outcome, wantedRank: request.wantedRank)
+                })
+            }
+            let waitSeconds = max(0.1, stepDeadline.timeIntervalSinceNow)
+            timerTasks.append(Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(waitSeconds * 1_000_000_000))
+                box.finish()
+            })
+        }
+        slotTasks.forEach { $0.cancel() }
+        timerTasks.forEach { $0.cancel() }
+        return box.outcomes
+    }
+
+    /// One candidate asked for one tier: request, validate,
+    /// verify against the file header, and (for the own-platform
+    /// wanted tier) retry an inconsistent downgrade twice, like
+    /// the sequential ladder did. The measured tier is the truth;
+    /// the script's label is only a claim.
+    private func runSlot(_ request: SlotRequest, measureCache: MeasureCache) async -> SlotOutcome {
+        let slotStartedAt = Date()
+        var attemptLines: [String] = []
+        var requestMs = 0.0
+        var measureMs = 0.0
+
+        func outcome(kind: SlotOutcomeKind, url: URL? = nil, effective: String? = nil,
+                     providerLabel: String? = nil, measured: String? = nil,
+                     failure: String? = nil, countsTowardDead: Bool = false) -> SlotOutcome {
+            SlotOutcome(candidateIndex: request.candidateIndex, kind: kind, url: url,
+                        effectiveQuality: effective, providerLabel: providerLabel,
+                        measuredQuality: measured, platform: request.platform,
+                        sourceName: request.sourceName, sourcePriority: request.sourcePriority,
+                        isOwnPlatform: request.isOwnPlatform,
+                        elapsedMs: Date().timeIntervalSince(slotStartedAt) * 1000,
+                        requestMs: requestMs, measureMs: measureMs,
+                        failureMessage: failure, countsTowardDead: countsTowardDead,
+                        attemptLines: attemptLines)
         }
 
-        if let downgradedFallback {
-            logAttemptSummary(final: downgradedFallback.quality)
-            return downgradedFallback
+        guard let engine = engines[request.sourceID], engine.context != nil else {
+            return outcome(kind: .failed, failure: "unavailable")
         }
-        logAttemptSummary(final: "无可用音源")
-        if !anyCandidate && failures.isEmpty {
-            throw LXError.sourceUnavailable("No enabled LX source exposes musicUrl")
+
+        func remainingTimeout(cap: TimeInterval) -> TimeInterval {
+            min(cap, max(0.5, request.deadline.timeIntervalSinceNow))
         }
-        throw LXError.resolveFailed(failures)
+
+        func askOnce() async throws -> (url: URL, label: String, rawLabel: String?, measured: String?, effective: String) {
+            let judgeableTiers = Array(Set(request.declaredQualities + request.supportedQualities + [request.tier]))
+            let requestStartedAt = Date()
+            let response = try await self.request(
+                engine: engine,
+                source: request.platform,
+                action: "musicUrl",
+                info: [
+                    "type": self.protocolQualityToken(request.tier, platform: request.platform,
+                                                 qualityCapabilities: request.qualityCapabilities),
+                    "musicInfo": self.musicInfo(
+                        for: request.track,
+                        platform: request.platform,
+                        qualities: request.supportedQualities.isEmpty
+                            ? ["128k", "320k", "flac", "flac24bit"] : request.supportedQualities,
+                        qualityCapabilities: request.qualityCapabilities
+                    )
+                ],
+                timeout: remainingTimeout(cap: request.baseTimeout)
+            )
+            requestMs += Date().timeIntervalSince(requestStartedAt) * 1000
+            guard let data = response["data"] as? [String: Any],
+                  let rawURL = data["url"] as? String,
+                  let url = URL(string: rawURL),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                throw SlotAskError.invalidURL
+            }
+            guard !request.excludingURLs.contains(url.absoluteString) else {
+                throw SlotAskError.previewExcluded
+            }
+            guard !Self.isPreviewResponse(data, expectedDuration: request.track.duration) else {
+                throw SlotAskError.previewResponse
+            }
+            let label = Self.resolvedQuality(data: data, requested: request.tier, available: judgeableTiers)
+            let rawLabel = (data["type"] as? String)
+                ?? (data["quality"] as? String)
+                ?? (data["format"] as? String)
+            let measureStartedAt = Date()
+            let measured = await measureCache.measure(url, duration: request.track.duration,
+                                                      timeout: remainingTimeout(cap: 2.5))
+            measureMs += Date().timeIntervalSince(measureStartedAt) * 1000
+            return (url, label, rawLabel, measured, measured ?? label)
+        }
+
+        do {
+            var best = try await askOnce()
+            attemptLines.append("\(request.platform)/\(request.tier)→标签\(best.label)/实测\(best.measured ?? "未测出")/采用\(best.effective)")
+            DiagnosticLogStore.shared.append(level: .info, category: "音源请求", message: "\(request.platform) 请求 \(request.tier) → 采用 \(best.effective)", detail: "音源：\(request.sourceName)　竞速槽\n请求档：\(request.tier)（协议 \(protocolQualityToken(request.tier, platform: request.platform, qualityCapabilities: request.qualityCapabilities))）\n脚本返回标签：\(best.rawLabel ?? "无")（判定 \(best.label)）\n文件实测档：\(best.measured ?? "无法读取")\n最终采用档：\(best.effective)")
+            // The same song can come back as Atmos on one request
+            // and as FLAC on the next (the source itself is
+            // inconsistent). Before settling for a lower tier,
+            // ask for the requested one again a couple of times.
+            if request.allowInconsistencyRetry,
+               Self.qualityRank(best.effective) < request.wantedRank {
+                for _ in 0..<2 {
+                    if Task.isCancelled || Date() >= request.deadline { break }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard let again = try? await askOnce() else { continue }
+                    attemptLines.append("\(request.platform)/\(request.tier)重试→标签\(again.label)/实测\(again.measured ?? "未测出")/采用\(again.effective)")
+                    DiagnosticLogStore.shared.append(level: .info, category: "音源请求", message: "\(request.platform) 请求 \(request.tier) 重试 → 采用 \(again.effective)", detail: "音源：\(request.sourceName)　竞速槽\n请求档：\(request.tier)（协议 \(protocolQualityToken(request.tier, platform: request.platform, qualityCapabilities: request.qualityCapabilities))）\n脚本返回标签：\(again.rawLabel ?? "无")（判定 \(again.label)）\n文件实测档：\(again.measured ?? "无法读取")\n最终采用档：\(again.effective)")
+                    if Self.qualityRank(again.effective) > Self.qualityRank(best.effective) {
+                        best = again
+                    }
+                    if Self.qualityRank(best.effective) >= request.wantedRank { break }
+                }
+            }
+            if best.effective == "unknown" {
+                DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(request.platform) 请求 \(request.tier) 返回档位不明", detail: "音源：\(request.sourceName)　竞速槽　结果：保留为兜底（播放时以文件实测/文件头判定）")
+                return outcome(kind: .unknownTier, url: best.url, effective: best.effective,
+                               providerLabel: best.rawLabel ?? best.label, measured: best.measured)
+            }
+            let kind: SlotOutcomeKind = Self.qualityRank(best.effective) >= Self.qualityRank(request.tier)
+                ? .satisfied : .downgraded
+            if kind == .downgraded {
+                DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(request.platform) 请求 \(request.tier) 返回 \(best.effective)，低于所选档", detail: "音源：\(request.sourceName)　竞速槽　脚本标签：\(best.label)　文件实测：\(best.measured ?? "无法读取")　结果：保留为兜底，继续逐档下探")
+            }
+            return outcome(kind: kind, url: best.url, effective: best.effective,
+                           providerLabel: best.rawLabel ?? best.label, measured: best.measured)
+        } catch let askError as SlotAskError {
+            attemptLines.append("\(request.platform)/\(request.tier)：\(askError.attemptText)")
+            DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(request.platform) 请求 \(request.tier) 失败", detail: "音源：\(request.sourceName)　竞速槽　原因：\(askError.detailText)，继续逐档下探")
+            return outcome(kind: .failed, failure: askError.failureText)
+        } catch is CancellationError {
+            return outcome(kind: .failed, failure: "cancelled")
+        } catch {
+            attemptLines.append("\(request.platform)/\(request.tier)：失败（\(error.localizedDescription)）")
+            DiagnosticLogStore.shared.append(level: .warning, category: "音源请求", message: "\(request.platform) 请求 \(request.tier) 失败", detail: "音源：\(request.sourceName)　竞速槽　\(error.localizedDescription)")
+            return outcome(kind: .failed, failure: error.localizedDescription, countsTowardDead: true)
+        }
+    }
+
+    private enum SlotAskError: Error {
+        case invalidURL
+        case previewExcluded
+        case previewResponse
+
+        var attemptText: String {
+            switch self {
+            case .invalidURL: return "无效URL"
+            case .previewExcluded: return "试听地址已排除"
+            case .previewResponse: return "试听片段"
+            }
+        }
+
+        var detailText: String {
+            switch self {
+            case .invalidURL: return "返回无效URL"
+            case .previewExcluded: return "试听地址已排除"
+            case .previewResponse: return "返回试听片段"
+            }
+        }
+
+        var failureText: String {
+            switch self {
+            case .invalidURL: return "invalid URL"
+            case .previewExcluded: return "preview URL rejected"
+            case .previewResponse: return "preview response rejected"
+            }
+        }
     }
 
     /// Performs a real, read-only musicUrl request against the selected LX
@@ -913,7 +1773,7 @@ final class LXUserAPIService: ObservableObject {
                                      message: "未选择音源",
                                      detail: "请先导入并启用一个 LX User API 音源。")
         }
-        guard context != nil else {
+        guard let engine = loadedID.flatMap({ engines[$0] }), engine.context != nil else {
             return SourceCheckResult(status: .unavailable,
                                      message: "音源脚本加载失败",
                                      detail: statusMessage)
@@ -921,10 +1781,10 @@ final class LXUserAPIService: ObservableObject {
 
         let platformOrder = ["wy", "kg", "tx"]
         let supportedPlatforms = platformOrder.filter {
-            capabilities[$0]?.contains("musicUrl") == true
+            engine.capabilities[$0]?.contains("musicUrl") == true
         }
         guard !supportedPlatforms.isEmpty else {
-            let detail = capabilities.isEmpty
+            let detail = engine.capabilities.isEmpty
                 ? "脚本没有返回平台能力。"
                 : "脚本已加载，但没有提供 musicUrl 接口。"
             return SourceCheckResult(status: .unavailable,
@@ -950,8 +1810,10 @@ final class LXUserAPIService: ObservableObject {
                 track = result?.first ?? sourceCheckTrack(for: platform)
             }
 
-            let supportedQualitys = supportedQualityNames(for: track, platform: platform)
-            let info = musicInfo(for: track, platform: platform, qualities: supportedQualitys)
+            let supportedQualitys = supportedQualityNames(for: track, platform: platform,
+                                                           qualityCapabilities: engine.qualityCapabilities)
+            let info = musicInfo(for: track, platform: platform, qualities: supportedQualitys,
+                                 qualityCapabilities: engine.qualityCapabilities)
             // Probe from the top: the test reports the best tier the source really serves, not the one
             // picked in settings (which only ever asked for a single tier).
             let ladder = (supportedQualitys.isEmpty
@@ -964,8 +1826,9 @@ final class LXUserAPIService: ObservableObject {
             tiers.sort { Self.qualityRank($0) > Self.qualityRank($1) }
             var best: String?
             for tier in tiers.prefix(8) {
-                guard let response = try? await request(source: platform, action: "musicUrl",
-                                                        info: ["type": protocolQualityToken(tier, platform: platform), "musicInfo": info]),
+                guard let response = try? await request(engine: engine, source: platform, action: "musicUrl",
+                                                        info: ["type": protocolQualityToken(tier, platform: platform, qualityCapabilities: engine.qualityCapabilities), "musicInfo": info],
+                                                        timeout: Self.raceRequestTimeout),
                       let data = response["data"] as? [String: Any],
                       let rawURL = data["url"] as? String,
                       let url = URL(string: rawURL),
@@ -1007,32 +1870,6 @@ final class LXUserAPIService: ObservableObject {
             }
         }
         return try await resolveLyricsAcrossSources(for: track)
-#if false
-        ensureSelectedSourceLoaded()
-        await waitForSourceReady()
-        guard context != nil else { throw LXError.noSource }
-        let primarySource = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? "wy"
-        for platform in sourceCandidates(for: track, action: "lyric") {
-            guard capabilities[platform]?.contains("lyric") == true else { continue }
-            let requestTrack: Track
-            if platform == primarySource {
-                requestTrack = track
-            } else {
-                guard let matched = await LXCatalogService.matchingTrack(track, on: platform) else { continue }
-                requestTrack = matched
-            }
-            for attempt in 0..<2 {
-                guard let response = try? await request(source: platform, action: "lyric",
-                                                        info: ["type": "lyric", "musicInfo": musicInfo(for: requestTrack, platform: platform)]),
-                      let lyrics = await lyricPayload(from: response) else {
-                    if attempt == 0 { try? await Task.sleep(for: .milliseconds(350)) }
-                    continue
-                }
-                return lyrics
-            }
-        }
-        throw LXError.resolveFailed([])
-#endif
     }
     private func resolveLyricsAcrossSources(for track: Track) async throws -> ResolvedLyrics {
         let playbackSources = LXSourceStore.shared.playbackSources
@@ -1040,24 +1877,28 @@ final class LXUserAPIService: ObservableObject {
 
         let primaryPlatform = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? "wy"
         for source in playbackSources {
-            guard await activate(source) else { continue }
-            for platform in sourceCandidates(for: track, action: "lyric") {
+            let engine = ensureEngine(for: source)
+            guard await activate(engine) else { continue }
+            for platform in sourceCandidates(capabilities: engine.capabilities, for: track, action: "lyric") {
                 let requestTrack: Track
                 if platform == primaryPlatform {
                     requestTrack = track
                 } else {
-                    guard let matched = await LXCatalogService.matchingTrack(track, on: platform) else { continue }
+                    guard let matched = await matchedTracks(for: track, platforms: [platform])[platform] else { continue }
                     requestTrack = matched
                 }
 
                 for attempt in 0..<2 {
                     guard let response = try? await request(
+                        engine: engine,
                         source: platform,
                         action: "lyric",
                         info: [
                             "type": "lyric",
-                            "musicInfo": musicInfo(for: requestTrack, platform: platform)
-                        ]
+                            "musicInfo": musicInfo(for: requestTrack, platform: platform,
+                                                   qualityCapabilities: engine.qualityCapabilities)
+                        ],
+                        timeout: Self.raceRequestTimeout
                     ), let lyrics = await lyricPayload(from: response) else {
                         if attempt == 0 { try? await Task.sleep(for: .milliseconds(350)) }
                         continue
@@ -1134,7 +1975,7 @@ final class LXUserAPIService: ObservableObject {
         }
     }
 
-    private func installHostFunctions(in js: JSContext) {
+    private func installHostFunctions(in js: JSContext, engine: SourceEngine) {
         let consoleLog: @convention(block) (String) -> Void = { message in
             print("[LX] \(message)")
         }
@@ -1145,10 +1986,10 @@ final class LXUserAPIService: ObservableObject {
         console?.setObject(consoleLog, forKeyedSubscript: "error" as NSString)
         js.setObject(console, forKeyedSubscript: "console" as NSString)
 
-        let nativeCall: @convention(block) (String, String, String) -> Void = { [weak self] key, action, data in
+        let nativeCall: @convention(block) (String, String, String) -> Void = { [weak self, weak engine] key, action, data in
             Task { @MainActor in
-                guard let self, self.key == key else { return }
-                self.handleNativeCall(action: action, data: data)
+                guard let self, let engine, engine.key == key else { return }
+                self.handleNativeCall(engine: engine, action: action, data: data)
             }
         }
         js.setObject(nativeCall, forKeyedSubscript: "__lx_native_call__" as NSString)
@@ -1173,56 +2014,61 @@ final class LXUserAPIService: ObservableObject {
         js.setObject(aes, forKeyedSubscript: "__lx_native_call__utils_aes_encrypt" as NSString)
         js.setObject(rsa, forKeyedSubscript: "__lx_native_call__utils_rsa_encrypt" as NSString)
 
-        let timeout: @convention(block) (Int, Int) -> Void = { [weak self] id, delay in
+        let timeout: @convention(block) (Int, Int) -> Void = { [weak self, weak engine] id, delay in
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(max(0, delay))) {
-                Task { @MainActor in self?.callJS(action: "__set_timeout__", data: id) }
+                Task { @MainActor in
+                    guard let self, let engine else { return }
+                    self.callJS(engine: engine, action: "__set_timeout__", data: id)
+                }
             }
         }
         js.setObject(timeout, forKeyedSubscript: "__lx_native_call__set_timeout" as NSString)
     }
 
-    private func handleNativeCall(action: String, data: String) {
+    private func handleNativeCall(engine: SourceEngine, action: String, data: String) {
         guard let payloadData = data.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: payloadData) else { return }
         if action == "cancelRequest", let requestKey = object as? String {
-            tasks.removeValue(forKey: requestKey)?.cancel()
+            engine.tasks.removeValue(forKey: requestKey)?.cancel()
+            engine.taskOwners.removeValue(forKey: requestKey)
             return
         }
         guard let payload = object as? [String: Any] else { return }
         switch action {
         case "init":
-            sourceInitializationTask?.cancel()
-            sourceInitializationTask = nil
-            pendingInitializationID = nil
+            engine.fallbackTask?.cancel()
+            engine.fallbackTask = nil
+            engine.initSettled = true
+            engine.initElapsedMs = Date().timeIntervalSince(engine.initStartedAt) * 1000
             guard payload["status"] as? Bool != false else {
-                statusMessage = (payload["errorMessage"] as? String).map { "LX 音源初始化失败：\($0)" }
+                engine.initFailedMessage = (payload["errorMessage"] as? String).map { "LX 音源初始化失败：\($0)" }
                     ?? "LX 音源初始化失败"
+                if loadedID == engine.sourceID { statusMessage = engine.initFailedMessage ?? statusMessage }
                 return
             }
+            engine.initFailedMessage = nil
             if let info = payload["info"] as? [String: Any],
                let sources = info["sources"] as? [String: Any] {
-                capabilities = sources.reduce(into: [:]) { result, pair in
+                engine.capabilities = sources.reduce(into: [:]) { result, pair in
                     guard let value = pair.value as? [String: Any] else { return }
                     let actions = value["actions"] as? [String] ?? []
                     result[pair.key] = actions
                 }
-                qualityCapabilities = sources.reduce(into: [:]) { result, pair in
+                engine.qualityCapabilities = sources.reduce(into: [:]) { result, pair in
                     guard let value = pair.value as? [String: Any] else { return }
                     result[pair.key] = value["qualitys"] as? [String] ?? []
                 }
-                let active = capabilities
-                    .filter { !$0.value.isEmpty }
-                    .map { "\($0.key): \($0.value.joined(separator: ", "))" }
-                    .sorted()
-                statusMessage = active.isEmpty
-                    ? "音源已加载，但没有可用接口"
-                    : "音源已加载（\(active.joined(separator: "；"))）"
+                engine.capabilitiesFromCache = false
+                persistCapabilities(of: engine)
+                if loadedID == engine.sourceID {
+                    mirrorPrimaryEngine(engine)
+                }
             }
         case "request":
             if let requestKey = payload["requestKey"] as? String,
                let url = payload["url"] as? String,
                let requestURL = URL(string: url) {
-                sendScriptRequest(requestKey: requestKey, url: requestURL,
+                sendScriptRequest(engine: engine, requestKey: requestKey, url: requestURL,
                                   options: payload["options"] as? [String: Any] ?? [:])
             }
         case "cancelRequest":
@@ -1230,16 +2076,16 @@ final class LXUserAPIService: ObservableObject {
         case "response":
             guard let requestKey = payload["requestKey"] as? String else { return }
             if payload["status"] as? Bool == true, let result = payload["result"] as? [String: Any] {
-                pending.removeValue(forKey: requestKey)?.resume(returning: result)
+                engine.pending.removeValue(forKey: requestKey)?.resume(returning: result)
             } else {
                 let message = payload["errorMessage"] as? String ?? "LX 音源没有返回有效响应"
-                pending.removeValue(forKey: requestKey)?.resume(throwing: LXError.javascript(message))
+                engine.pending.removeValue(forKey: requestKey)?.resume(throwing: LXError.javascript(message))
             }
         default: break
         }
     }
 
-    private func sendScriptRequest(requestKey: String, url: URL, options: [String: Any]) {
+    private func sendScriptRequest(engine: SourceEngine, requestKey: String, url: URL, options: [String: Any]) {
         var request = URLRequest(url: url)
         request.httpMethod = (options["method"] as? String ?? "GET").uppercased()
         // Match LX Mobile's request helper. A number of source backends reject
@@ -1273,14 +2119,16 @@ final class LXUserAPIService: ObservableObject {
             }
         }
         if let timeout = options["timeout"] as? Double, timeout > 0 { request.timeoutInterval = min(timeout / 1000, 60) }
+        let wantsBinary = options["binary"] as? Bool == true
 
-        let task = session.dataTask(with: request) { [weak self] data, response, error in
+        let task = session.dataTask(with: request) { [weak self, weak engine] data, response, error in
             Task { @MainActor in
-                guard let self else { return }
-                self.tasks.removeValue(forKey: requestKey)
+                guard let self, let engine else { return }
+                engine.tasks.removeValue(forKey: requestKey)
+                engine.taskOwners.removeValue(forKey: requestKey)
                 let rawBody = data ?? Data()
                 let body: Any
-                if options["binary"] as? Bool == true {
+                if wantsBinary {
                     // Binary responses are not parsed. The current LX source
                     // bridge only uses textual/JSON responses, but preserving
                     // this branch keeps the User API contract intact.
@@ -1304,28 +2152,53 @@ final class LXUserAPIService: ObservableObject {
                                   "ok": (200..<300).contains(http?.statusCode ?? 0)],
                 ]
                 if let error { result["error"] = error.localizedDescription }
-                self.callJS(action: "response", data: result)
+                self.callJS(engine: engine, action: "response", data: result)
             }
         }
-        tasks[requestKey] = task
+        engine.tasks[requestKey] = task
+        engine.taskOwners[requestKey] = engine.activeCallKeys
         task.resume()
     }
 
-    private func request(source: String, action: String, info: [String: Any],
-                         timeout: TimeInterval = 20) async throws -> [String: Any] {
-        guard context != nil else { throw LXError.noSource }
+    /// Cancels the script HTTP tasks that only the given
+    /// musicUrl call owns (a race loser or a timed-out request).
+    /// Tasks issued while several calls were active are left
+    /// alone: their responses are dropped by the pending map
+    /// instead of risking a sibling call's request.
+    private func cancelOwnedTasks(engine: SourceEngine, callKey: String) {
+        for (scriptKey, owners) in engine.taskOwners where owners == [callKey] {
+            engine.tasks.removeValue(forKey: scriptKey)?.cancel()
+            engine.taskOwners.removeValue(forKey: scriptKey)
+        }
+    }
+
+    private func request(engine: SourceEngine, source: String, action: String, info: [String: Any],
+                         timeout: TimeInterval = 7) async throws -> [String: Any] {
+        guard engine.context != nil else { throw LXError.noSource }
+        guard !Task.isCancelled else { throw CancellationError() }
         let requestKey = "request__\(UUID().uuidString)"
-        return try await withCheckedThrowingContinuation { continuation in
-            pending[requestKey] = continuation
-            callJS(action: "request", data: ["requestKey": requestKey,
-                                                "data": ["source": source, "action": action, "info": info]])
-            Task { @MainActor [weak self] in
-                let nanoseconds = UInt64(max(0.25, timeout) * 1_000_000_000)
-                try? await Task.sleep(nanoseconds: nanoseconds)
-                guard let self,
-                       let pendingRequest = self.pending.removeValue(forKey: requestKey) else { return }
-                self.tasks.removeValue(forKey: requestKey)?.cancel()
-                pendingRequest.resume(throwing: LXError.requestTimedOut)
+        engine.activeCallKeys.insert(requestKey)
+        defer { engine.activeCallKeys.remove(requestKey) }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                engine.pending[requestKey] = continuation
+                callJS(engine: engine, action: "request", data: ["requestKey": requestKey,
+                                                                  "data": ["source": source, "action": action, "info": info]])
+                Task { @MainActor [weak self, weak engine] in
+                    let nanoseconds = UInt64(max(0.25, timeout) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: nanoseconds)
+                    guard let self, let engine,
+                          let pendingRequest = engine.pending.removeValue(forKey: requestKey) else { return }
+                    self.cancelOwnedTasks(engine: engine, callKey: requestKey)
+                    pendingRequest.resume(throwing: LXError.requestTimedOut)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self, weak engine] in
+                guard let self, let engine,
+                      let pendingRequest = engine.pending.removeValue(forKey: requestKey) else { return }
+                self.cancelOwnedTasks(engine: engine, callKey: requestKey)
+                pendingRequest.resume(throwing: CancellationError())
             }
         }
     }
@@ -1336,11 +2209,16 @@ final class LXUserAPIService: ObservableObject {
     /// arrive.  We still stop after a bounded interval and report the source
     /// state instead of inventing capabilities.
     private func waitForSourceReady(maxWait: TimeInterval = 6) async {
-        guard loadedID != nil else { return }
+        guard let loadedID, let engine = engines[loadedID] else { return }
+        await waitForEngineReady(engine, maxWait: maxWait)
+    }
+
+    private func waitForEngineReady(_ engine: SourceEngine, maxWait: TimeInterval) async {
+        guard engine.context != nil else { return }
         let attempts = max(1, Int(ceil(maxWait / 0.05)))
         for _ in 0..<attempts {
             guard !Task.isCancelled else { return }
-            if !capabilities.isEmpty || context == nil || pendingInitializationID == nil { return }
+            if engine.initSettled || engine.context == nil { return }
             do {
                 try await Task.sleep(for: .milliseconds(50))
             } catch {
@@ -1349,23 +2227,25 @@ final class LXUserAPIService: ObservableObject {
         }
     }
 
-    /// Never leave the manager in a permanent loading state.  Crucially this
+    /// Never leave an engine in a permanent loading state.  Crucially this
     /// timeout must not manufacture a platform/quality capability table: that
     /// made unsupported routes appear selectable and broke genuine playback.
-    private func scheduleInitializationFallback(for sourceID: String) {
-        sourceInitializationTask = Task { @MainActor [weak self] in
+    private func scheduleInitializationFallback(for engine: SourceEngine) {
+        engine.fallbackTask = Task { @MainActor [weak self, weak engine] in
             try? await Task.sleep(for: .seconds(6))
-            guard !Task.isCancelled,
-                  let self,
-                  self.pendingInitializationID == sourceID,
-                  self.loadedID == sourceID else { return }
-            self.pendingInitializationID = nil
-            self.statusMessage = "音源未在 6 秒内返回平台能力，请重新加载或更换音源"
+            guard !Task.isCancelled, let self, let engine,
+                  !engine.initSettled,
+                  self.engines[engine.sourceID] === engine else { return }
+            engine.initSettled = true
+            engine.initFailedMessage = "音源未在 6 秒内返回平台能力，请重新加载或更换音源"
+            if self.loadedID == engine.sourceID {
+                self.statusMessage = engine.initFailedMessage ?? self.statusMessage
+            }
         }
     }
 
-    private func callJS(action: String, data: Any? = nil) {
-        guard let context, let function = context.objectForKeyedSubscript("__lx_native__") else { return }
+    private func callJS(engine: SourceEngine, action: String, data: Any? = nil) {
+        guard let context = engine.context, let function = context.objectForKeyedSubscript("__lx_native__") else { return }
         let encoded: String?
         // JSONSerialization throws an Objective-C exception (not a Swift
         // Error) for a scalar passed without fragment support.  LX scripts
@@ -1407,13 +2287,13 @@ final class LXUserAPIService: ObservableObject {
             encoded = nil
         }
         if let encoded {
-            _ = function.call(withArguments: [key, action, encoded])
+            _ = function.call(withArguments: [engine.key, action, encoded])
         } else {
-            _ = function.call(withArguments: [key, action])
+            _ = function.call(withArguments: [engine.key, action])
         }
     }
 
-    private func sourceCandidates(for track: Track, action: String = "musicUrl") -> [String] {
+    private func sourceCandidates(capabilities: [String: [String]], for track: Track, action: String = "musicUrl") -> [String] {
         let primary = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? "wy"
         var values: [String] = []
 
@@ -1435,17 +2315,17 @@ final class LXUserAPIService: ObservableObject {
         }
     }
 
-    private func activate(_ source: LXSourceStore.Source,
+    /// Waits until the engine can serve requests. An engine whose
+    /// capabilities were seeded from the persisted cache is ready
+    /// immediately; the live `init` still refreshes them in the
+    /// background.
+    private func activate(_ engine: SourceEngine,
                           waitTime: TimeInterval = 6) async -> Bool {
         guard !Task.isCancelled else { return false }
-        if loadedID != source.id || context == nil {
-            load(source)
-        }
-        await waitForSourceReady(maxWait: waitTime)
-        return !Task.isCancelled
-            && loadedID == source.id
-            && context != nil
-            && !capabilities.isEmpty
+        engine.lastUsedAt = Date()
+        if engine.isReady { return true }
+        await waitForEngineReady(engine, maxWait: waitTime)
+        return !Task.isCancelled && engine.isReady
     }
 
     private func canonicalPlatform(_ value: String?) -> String? {
@@ -1516,9 +2396,12 @@ final class LXUserAPIService: ObservableObject {
             guard !Task.isCancelled else { break }
             // The picker should not wait for the full playback/source startup
             // budget. Playback keeps the longer default; quality discovery can
-            // retry when the source has finished initializing.
-            guard await activate(source, waitTime: Self.qualityProbeTimeout) else { continue }
-            let platforms = sourceCandidates(for: track, action: "musicUrl")
+            // retry when the source has finished initializing. A
+            // resident engine with cached capabilities is ready at
+            // once.
+            let engine = ensureEngine(for: source)
+            guard await activate(engine, waitTime: Self.qualityProbeTimeout) else { continue }
+            let platforms = sourceCandidates(capabilities: engine.capabilities, for: track, action: "musicUrl")
             // Quality probing is per-song and performs real network requests.
             // Probe the track's own catalogue first; only use one fallback
             // catalogue when that source cannot serve the primary platform.
@@ -1533,17 +2416,18 @@ final class LXUserAPIService: ObservableObject {
                 if platform == primaryPlatform {
                     qualityTrack = track
                 } else {
-                    guard let matched = await LXCatalogService.matchingTrack(track, on: platform) else { continue }
+                    guard let matched = await matchedTracks(for: track, platforms: [platform])[platform] else { continue }
                     qualityTrack = matched
                 }
-                let declaredQualities = supportedQualityNames(for: qualityTrack, platform: platform)
+                let declaredQualities = supportedQualityNames(for: qualityTrack, platform: platform,
+                                                               qualityCapabilities: engine.qualityCapabilities)
                 // `qualitys` describes what the adapter claims to support,
                 // not what this particular song actually has.  Probe the
                 // song's musicUrl response before exposing a quality picker;
                 // otherwise a source that declares lossless/master globally
                 // makes a 128K-only track advertise unavailable tiers.
                 available.formUnion(await probeQualityNames(
-                    source: source,
+                    engine: engine,
                     platform: platform,
                     track: qualityTrack,
                     declared: declaredQualities
@@ -1602,7 +2486,7 @@ final class LXUserAPIService: ObservableObject {
     }
 
     private func probeQualityName(
-        source: LXSourceStore.Source,
+        engine: SourceEngine,
         platform: String,
         track: Track,
         requested: String,
@@ -1612,14 +2496,16 @@ final class LXUserAPIService: ObservableObject {
         if let hit = qualityProbeCache[cacheKey], Date().timeIntervalSince(hit.at) < 600 { return hit.value }
         do {
             let response = try await request(
+                engine: engine,
                 source: platform,
                 action: "musicUrl",
                 info: [
-                    "type": protocolQualityToken(requested, platform: platform),
+                    "type": protocolQualityToken(requested, platform: platform, qualityCapabilities: engine.qualityCapabilities),
                     "musicInfo": musicInfo(
                         for: track,
                         platform: platform,
-                        qualities: requestedQualities
+                        qualities: requestedQualities,
+                        qualityCapabilities: engine.qualityCapabilities
                     )
                 ],
                 timeout: Self.qualityProbeTimeout
@@ -1632,7 +2518,7 @@ final class LXUserAPIService: ObservableObject {
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "音质探测",
                     message: "\(track.name) · 请求 \(requested) 失败",
-                    detail: "音源：\(source.name)　平台：\(platform)　原因：返回无效URL"
+                    detail: "音源：\(engine.sourceName)　平台：\(platform)　原因：返回无效URL"
                 )
                 return nil
             }
@@ -1664,19 +2550,19 @@ final class LXUserAPIService: ObservableObject {
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "音质探测",
                 message: "\(track.name) · 请求 \(requested) 失败",
-                detail: "音源：\(source.name)　平台：\(platform)　原因：\(error.localizedDescription)"
+                detail: "音源：\(engine.sourceName)　平台：\(platform)　原因：\(error.localizedDescription)"
             )
             return nil
         }
     }
 
     private func probeQualityNames(
-        source: LXSourceStore.Source,
+        engine: SourceEngine,
         platform: String,
         track: Track,
         declared: [String]
     ) async -> Set<String> {
-        guard await activate(source, waitTime: Self.qualityProbeTimeout) else { return [] }
+        guard await activate(engine, waitTime: Self.qualityProbeTimeout) else { return [] }
         let all = declared.isEmpty ? ["128k"] : declared
         let startedAt = Date()
         let premiumFloor = Self.qualityRank("flac")
@@ -1687,7 +2573,7 @@ final class LXUserAPIService: ObservableObject {
         // Stage 1: the tiers worth knowing about. A lossless / Hi-Res / Spatial file answers for every lower
         // tier too, so 320k and 128k are not probed (and not logged) at all when one of these is confirmed.
         if !premium.isEmpty {
-            verified = await probeBatch(source: source, platform: platform, track: track, tiers: premium,
+            verified = await probeBatch(engine: engine, platform: platform, track: track, tiers: premium,
                                         allDeclared: all, budget: everyday.isEmpty ? 2.0 : 1.4)
             if verified.contains(where: { Self.qualityRank($0) >= premiumFloor }) {
                 verified.formUnion(everyday.map(Self.normalizedQuality))
@@ -1696,7 +2582,7 @@ final class LXUserAPIService: ObservableObject {
         }
         // Stage 2: nothing premium: find out which of the everyday tiers the song really has.
         let remaining = max(0.6, 2.0 - Date().timeIntervalSince(startedAt))
-        verified.formUnion(await probeBatch(source: source, platform: platform, track: track,
+        verified.formUnion(await probeBatch(engine: engine, platform: platform, track: track,
                                             tiers: everyday.isEmpty ? all : everyday,
                                             allDeclared: all, budget: remaining))
         return verified
@@ -1705,7 +2591,7 @@ final class LXUserAPIService: ObservableObject {
     /// Probes the given tiers at the same time and returns what has been confirmed when all answered or the
     /// budget (seconds) ran out.
     private func probeBatch(
-        source: LXSourceStore.Source,
+        engine: SourceEngine,
         platform: String,
         track: Track,
         tiers: [String],
@@ -1721,7 +2607,7 @@ final class LXUserAPIService: ObservableObject {
                 tasks.append(Task { @MainActor [weak self] in
                     if let self, !Task.isCancelled,
                        let actual = await self.probeQualityName(
-                        source: source,
+                        engine: engine,
                         platform: platform,
                         track: track,
                         requested: requested,
@@ -1756,7 +2642,8 @@ final class LXUserAPIService: ObservableObject {
     /// returned quality before the tier reaches the UI.
     /// Like `supportedQualityNames`, but an unknown capability stays unknown (empty) instead of being
     /// pretended to be "128k only": playback then asks for the tier the user chose and walks down from there.
-    private func supportedQualityNamesForPlayback(for track: Track, platform: String) -> [String] {
+    private func supportedQualityNamesForPlayback(for track: Track, platform: String,
+                                                  qualityCapabilities: [String: [String]]) -> [String] {
         let order = Self.qualityOrder
         let declared = qualityCapabilities[platform, default: []]
             .map { Self.normalizedQuality($0) }
@@ -1768,7 +2655,8 @@ final class LXUserAPIService: ObservableObject {
         return sourceNames
     }
 
-    private func supportedQualityNames(for track: Track, platform: String) -> [String] {
+    private func supportedQualityNames(for track: Track, platform: String,
+                                       qualityCapabilities: [String: [String]]) -> [String] {
         let order = Self.qualityOrder
         let declared = qualityCapabilities[platform, default: []]
             .map { Self.normalizedQuality($0) }
@@ -1786,7 +2674,8 @@ final class LXUserAPIService: ObservableObject {
     /// Preserve the token expected by the selected LX script. The UI treats
     /// aliases such as master/jymaster as one tier, but the request keeps the
     /// exact token advertised by the active source.
-    private func protocolQualityToken(_ quality: String, platform: String) -> String {
+    private func protocolQualityToken(_ quality: String, platform: String,
+                                      qualityCapabilities: [String: [String]]) -> String {
         let canonical = Self.normalizedQuality(quality)
         if let declared = qualityCapabilities[platform, default: []].first(where: { Self.normalizedQuality($0) == canonical }) {
             return declared
@@ -1797,7 +2686,8 @@ final class LXUserAPIService: ObservableObject {
     }
 
     private func musicInfo(for track: Track, platform: String,
-                           qualities requestedQualities: [String]? = nil) -> [String: Any] {
+                           qualities requestedQualities: [String]? = nil,
+                           qualityCapabilities: [String: [String]]) -> [String: Any] {
         // LX's User API receives the legacy MusicInfo object, not Kumone's
         // internal Track. This mirrors LX Mobile's toOldMusicInfo() exactly.
         let songmid = track.sourceMetadata["songmid"]
@@ -1807,7 +2697,7 @@ final class LXUserAPIService: ObservableObject {
         let canonicalQualities = requestedQualities?.isEmpty == false
             ? requestedQualities!
             : (Self.qualityNames(for: track).isEmpty ? ["128k"] : Self.qualityNames(for: track))
-        let qualities = canonicalQualities.map { protocolQualityToken($0, platform: platform) }
+        let qualities = canonicalQualities.map { protocolQualityToken($0, platform: platform, qualityCapabilities: qualityCapabilities) }
         let qualityInfo = canonicalQualities.enumerated().map { index, canonical in
             let protocolToken = qualities[index]
             let size = track.sourceMetadata["lx.quality.\(canonical).size"]

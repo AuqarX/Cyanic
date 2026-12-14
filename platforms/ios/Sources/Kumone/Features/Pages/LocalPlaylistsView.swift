@@ -5,7 +5,6 @@ struct LocalPlaylistsView: View {
     @StateObject private var store = LocalPlaylistStore.shared
     @ObservedObject private var favorites = FavoritesStore.shared
     @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var settings: SettingsManager
     @State private var showImport = false
     @State private var showCreate = false
     @State private var newName = ""
@@ -86,55 +85,14 @@ struct LocalPlaylistsView: View {
             // 能完整滚出小球下方，不被遮挡。
             Color.clear.frame(height: 72)
         }
+        // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
+        // 滚动折叠为居中小标题栏；顶栏不再放切换平台与
+        // 头像入口（平台切换保留在搜索页与「我的」页）。
+        .tabRootHeader(title: "本地歌单")
         .overlay(alignment: .bottomTrailing) {
             playlistActionBall
                 .padding(.trailing, 16)
                 .padding(.bottom, 16)
-        }
-        // 系统原生大标题：顶部左上大字，滚动折叠成导航栏里
-        // 居中的小标题（灵动岛下方那一行），滚回顶部恢复。
-        .navigationTitle("本地歌单")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.large)
-        #endif
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Menu {
-                    Section("切换平台") {
-                        ForEach(LXCatalogPlatform.switcherCases) { platform in
-                            // 菜单行：图标在前、文字在后（Label 形态），
-                            // 不加对勾；选中态以文字加粗 + 图标强调色区分。
-                            let selected = platform == (settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform)
-                            Button {
-                                settings.homeRecommendationMode = platform == .wy ? .netease : .lx
-                                settings.homeRecommendationPlatform = platform
-                            } label: {
-                                Label {
-                                    Text(platform.displayName)
-                                        .font(.body.weight(selected ? .bold : .regular))
-                                } icon: {
-                                    PlatformGlyph(platform: platform, size: 20)
-                                        .foregroundStyle(.primary)
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HomePlatformBadge(
-                        platform: settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform
-                    )
-                }
-                .accessibilityLabel("切换平台")
-            }
-#if os(iOS)
-            .echoCircleItem()
-#endif
-            ToolbarItem(placement: .topBarTrailing) {
-                EchoAvatarButton()
-            }
-#if os(iOS)
-            .echoCircleItem()
-#endif
         }
         .sheet(isPresented: $showImport) {
             ImportPlaylistSheet()

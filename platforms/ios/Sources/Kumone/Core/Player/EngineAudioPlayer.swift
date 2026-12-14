@@ -68,6 +68,29 @@ final class EngineAudioPlayer {
     private var sourceSampleRate: Double = 0
     private var sourceChannels: Int = 0
     private var activeReader: AVAssetReader?
+
+    /// Next track's asset metadata and pre-created reader, prepared
+    /// during the current track's last seconds so the handoff switch
+    /// only reconfigures the graph and starts the pump. The reader
+    /// is already reading (network warm); it is independent of the
+    /// playing pump and never touches the graph, so preparing can
+    /// not disturb the audible track.
+    private struct PreparedSource {
+        let url: URL
+        let asset: AVURLAsset
+        let track: AVAssetTrack
+        let duration: TimeInterval
+        let sampleRate: Double
+        let channels: Int
+        let formatID: AudioFormatID
+        var readerBundle: ReaderBundle?
+    }
+    private var preparedSource: PreparedSource?
+    /// Bumped by every prepare/discard so a superseded prepare that
+    /// resumes from its awaits cannot overwrite a newer one.
+    private var prepareGeneration = 0
+
+    var isEngineRunning: Bool { engine.isRunning }
     private var loadGeneration = 0
     /// Media time at the current pump generation's frame zero.
     private var positionAnchor: TimeInterval = 0
@@ -144,6 +167,51 @@ final class EngineAudioPlayer {
     /// Loads `url` and starts the decode pump at `startAt`. Failures are
     /// reported through `onEvent(.failed)`; this method itself only
     /// returns once the first audio is scheduled (or the load failed).
+    /// Prepares `url` for a handoff switch: loads the asset metadata
+    /// and pre-creates a reader that starts downloading immediately.
+    /// Failures are silent — `load` redoes the work and reports
+    /// through the normal failure path.
+    func prepare(url: URL, logLabel: String) async {
+        if preparedSource?.url == url { return }
+        discardPrepared()
+        prepareGeneration += 1
+        let generation = prepareGeneration
+        let asset = AVURLAsset(url: url)
+        do {
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            guard generation == prepareGeneration, let track = tracks.first else { return }
+            let assetDuration = try await asset.load(.duration).seconds
+            let descriptions = try await track.load(.formatDescriptions)
+            guard generation == prepareGeneration,
+                  let description = descriptions.first,
+                  let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
+                  basic.mSampleRate > 0 else { return }
+            let channels = max(Int(basic.mChannelsPerFrame), 1)
+            var prepared = PreparedSource(
+                url: url, asset: asset, track: track,
+                duration: assetDuration.isFinite ? max(assetDuration, 0) : 0,
+                sampleRate: basic.mSampleRate, channels: channels,
+                formatID: basic.mFormatID, readerBundle: nil)
+            prepared.readerBundle = makeReader(
+                asset: asset, track: track, startAt: 0,
+                channels: channels, sampleRate: basic.mSampleRate,
+                startReading: false)
+            preparedSource = prepared
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "后台衔接",
+                message: "引擎链已预备下一首：《\(logLabel)》",
+                detail: "元数据已加载，解码器已预创建，曲末切换只剩图重构与起泵。")
+        } catch {
+            // Silent: load() retries fully and surfaces real failures.
+        }
+    }
+
+    func discardPrepared() {
+        prepareGeneration += 1
+        preparedSource?.readerBundle?.reader.cancelReading()
+        preparedSource = nil
+    }
+
     func load(url: URL, logLabel: String, startAt: TimeInterval,
               rate: Float, autoplay: Bool) async {
         stopInternal()
@@ -152,6 +220,42 @@ final class EngineAudioPlayer {
         self.logLabel = logLabel
         currentRate = rate
         emit(.buffering(true))
+
+        // Handoff fast path: this URL was prepared during the
+        // previous track's last seconds. Reuse its metadata and
+        // (for a from-zero start) its already-reading decoder.
+        if let prepared = preparedSource {
+            preparedSource = nil
+            if prepared.url == url {
+                do {
+                    asset = prepared.asset
+                    audioTrack = prepared.track
+                    duration = prepared.duration
+                    sourceSampleRate = prepared.sampleRate
+                    sourceChannels = prepared.channels
+                    let graphRate = min(max(sourceSampleRate, 8_000), 192_000)
+                    try configureGraph(sampleRate: graphRate)
+                    guard generation == loadGeneration else { return }
+                    installSpectrumTap()
+                    applyRate()
+                    engine.mainMixerNode.outputVolume = gain
+                    logLoad(formatID: prepared.formatID, graphRate: graphRate)
+                    hasLoadedTrack = true
+                    positionAnchor = startAt
+                    timelineAnchored = false
+                    isPlaying = autoplay
+                    let bundle = startAt == 0 ? prepared.readerBundle : nil
+                    if bundle == nil { prepared.readerBundle?.reader.cancelReading() }
+                    guard startPump(generation: generation, startAt: startAt,
+                                    preparedBundle: bundle) else { return }
+                    return
+                } catch {
+                    fail(generation, error.localizedDescription)
+                    return
+                }
+            }
+            prepared.readerBundle?.reader.cancelReading()
+        }
 
         let asset = AVURLAsset(url: url)
         do {
@@ -358,6 +462,40 @@ final class EngineAudioPlayer {
     /// buffers; rebuild the graph and resume the pump at the position
     /// the listener had reached.
     private func handleConfigurationChange() {
+        rebuildGraphAndResume(reason: "路由/配置变化")
+    }
+
+    /// The system stopped the engine under us (background pressure,
+    /// route loss without a configuration notification, …) while
+    /// the queue believes it is playing. Called from the position
+    /// ticker; a running engine makes this a no-op.
+    func recoverIfStopped() {
+        guard hasLoadedTrack, isPlaying, graphConfigured, !engine.isRunning else { return }
+        rebuildGraphAndResume(reason: "引擎被系统停掉")
+    }
+
+    /// Interruption ended and playback should resume. A stopped
+    /// engine may also have lost its scheduled buffers, so rebuild
+    /// the pump at the frozen position instead of pressing play on
+    /// a dead graph.
+    func resumeAfterInterruption() {
+        guard hasLoadedTrack else { return }
+        isPlaying = true
+        if engine.isRunning {
+            play()
+        } else {
+            rebuildGraphAndResume(reason: "中断结束后引擎未运行")
+        }
+    }
+
+    /// Media services were reset: the graph's hardware side is
+    /// invalid even if `isRunning` still claims otherwise.
+    func recoverAfterMediaReset() {
+        guard hasLoadedTrack else { return }
+        rebuildGraphAndResume(reason: "媒体服务重置")
+    }
+
+    private func rebuildGraphAndResume(reason: String) {
         guard hasLoadedTrack, graphConfigured else { return }
         let position = currentTime
         let wasPlaying = isPlaying
@@ -368,7 +506,7 @@ final class EngineAudioPlayer {
         do {
             try configureGraph(sampleRate: min(max(sourceSampleRate, 8_000), 192_000))
         } catch {
-            fail(generation, "路由变化后引擎重建失败：\(error.localizedDescription)")
+            fail(generation, "引擎重建失败（\(reason)）：\(error.localizedDescription)")
             return
         }
         installSpectrumTap()
@@ -381,8 +519,8 @@ final class EngineAudioPlayer {
         if wasPlaying { playerNode.play() }
         DiagnosticLogStore.shared.append(
             level: .info, category: "播放链",
-            message: "引擎链路由变化后已恢复：《\(logLabel)》",
-            detail: String(format: "恢复位置 %.1f 秒，%@播放", position, wasPlaying ? "继续" : "保持暂停"))
+            message: "引擎链已恢复：《\(logLabel)》",
+            detail: String(format: "原因：%@，恢复位置 %.1f 秒，%@播放", reason, position, wasPlaying ? "继续" : "保持暂停"))
     }
 
     // MARK: - Pump plumbing (main-actor side)
@@ -411,6 +549,14 @@ final class EngineAudioPlayer {
 
     private func makeReader(startAt: TimeInterval) -> ReaderBundle? {
         guard let asset, let audioTrack else { return nil }
+        return makeReader(asset: asset, track: audioTrack, startAt: startAt,
+                          channels: sourceChannels, sampleRate: sourceSampleRate)
+    }
+
+    private func makeReader(asset: AVURLAsset, track: AVAssetTrack,
+                            startAt: TimeInterval, channels: Int,
+                            sampleRate: Double,
+                            startReading: Bool = true) -> ReaderBundle? {
         do {
             let reader = try AVAssetReader(asset: asset)
             let settings: [String: Any] = [
@@ -418,17 +564,23 @@ final class EngineAudioPlayer {
                 AVLinearPCMBitDepthKey: 32,
                 AVLinearPCMIsFloatKey: true,
                 AVLinearPCMIsNonInterleaved: true,
-                AVNumberOfChannelsKey: sourceChannels,
-                AVSampleRateKey: sourceSampleRate,
+                AVNumberOfChannelsKey: channels,
+                AVSampleRateKey: sampleRate,
             ]
-            let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: settings)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
             output.alwaysCopiesSampleData = false
             guard reader.canAdd(output) else { return nil }
             reader.add(output)
             reader.timeRange = CMTimeRange(
                 start: CMTime(seconds: max(startAt, 0), preferredTimescale: 600),
                 duration: .positiveInfinity)
-            guard reader.startReading() else { return nil }
+            // A prepared reader waits unstarted until the handoff:
+            // starting it at prepare time would hold an idle network
+            // connection for the rest of the current track, which
+            // some servers drop before the switch.
+            if startReading {
+                guard reader.startReading() else { return nil }
+            }
             return ReaderBundle(reader: reader, output: output)
         } catch {
             return nil
@@ -436,8 +588,16 @@ final class EngineAudioPlayer {
     }
 
     @discardableResult
-    private func startPump(generation: Int, startAt: TimeInterval) -> Bool {
-        guard let bundle = makeReader(startAt: startAt) else {
+    private func startPump(generation: Int, startAt: TimeInterval,
+                           preparedBundle: ReaderBundle? = nil) -> Bool {
+        var bundle = preparedBundle
+        if let prepared = bundle, prepared.reader.status == .unknown,
+           !prepared.reader.startReading() {
+            // The prepared reader refused to start; build a fresh one
+            // instead of failing the track over a stale preparation.
+            bundle = nil
+        }
+        guard let bundle = bundle ?? makeReader(startAt: startAt) else {
             fail(generation, "无法创建解码器")
             return false
         }

@@ -381,6 +381,67 @@ enum QishuiCatalogService {
         return tracks
     }
 
+    struct ArtistDetailInfo: Sendable {
+        let brief: String?
+        let songCount: Int?
+        let albumCount: Int?
+    }
+
+    /// 歌手详情（`/luna/pc/artists/<id>`，与歌手歌曲同一官方
+    /// 接口）：取官方简介文本与歌曲/专辑计数。简介字段名随
+    /// 协议版本漂移，按 desc/intro/brief/signature 等键递归
+    /// 查找，取不到返回 brief=nil 由上层用官方目录基本信息
+    /// 兜底，不编造传记。
+    static func artistDetailInfo(id: String) async -> ArtistDetailInfo? {
+        guard !id.isEmpty, id.allSatisfy(\.isNumber) else { return nil }
+        let cookie = await currentAccountCookie()
+        guard let root = try? await QishuiClient.shared.get(path: "/luna/pc/artists/\(id)",
+                                                            extras: [:], cookie: cookie) else {
+            return nil
+        }
+        let body = (root["data"] as? [String: Any]) ?? root
+        let artist = (body["artist"] as? [String: Any]) ?? body
+        var briefCandidates: [String] = []
+        collectBriefCandidates(in: artist, depth: 0, into: &briefCandidates)
+        if briefCandidates.isEmpty {
+            collectBriefCandidates(in: body, depth: 0, into: &briefCandidates)
+        }
+        let brief = briefCandidates.max { $0.count < $1.count }
+        let songCount = QishuiFields.int(artist["track_count"] ?? artist["song_count"]
+                                         ?? artist["songs_count"] ?? artist["music_count"])
+            ?? QishuiFields.int(body["track_count"] ?? body["song_count"])
+        let albumCount = QishuiFields.int(artist["album_count"] ?? artist["albums_count"])
+            ?? QishuiFields.int(body["album_count"])
+        collectionLog("歌手详情解析", detail: "brief=\(brief == nil ? "无" : "有(\(brief?.count ?? 0)字)") songs=\(songCount.map(String.init) ?? "-") albums=\(albumCount.map(String.init) ?? "-") artistKeys=\(artist.keys.sorted().joined(separator: ","))")
+        return ArtistDetailInfo(brief: brief, songCount: songCount, albumCount: albumCount)
+    }
+
+    private static func collectBriefCandidates(in value: Any, depth: Int,
+                                               into candidates: inout [String]) {
+        guard depth <= 5 else { return }
+        if let object = value as? [String: Any] {
+            for (key, child) in object {
+                let lowered = key.lowercased()
+                let isBioKey = ["desc", "intro", "brief", "biograph", "signature", "profile"]
+                    .contains { lowered.contains($0) }
+                    && !["album", "song", "track", "playlist", "cover", "url", "pic"]
+                        .contains { lowered.contains($0) }
+                if isBioKey, let raw = QishuiFields.text(child) {
+                    let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cleaned.count >= 6,
+                       !cleaned.hasPrefix("http://"), !cleaned.hasPrefix("https://") {
+                        candidates.append(String(cleaned.prefix(4000)))
+                    }
+                }
+                collectBriefCandidates(in: child, depth: depth + 1, into: &candidates)
+            }
+        } else if let array = value as? [Any] {
+            for child in array {
+                collectBriefCandidates(in: child, depth: depth + 1, into: &candidates)
+            }
+        }
+    }
+
     /// 歌手歌曲：先用歌手详情的热门歌曲，再用 `/artists/<id>/tracks` 补全。
     static func artistTracks(id: String, limit: Int = 100) async throws -> [Track] {
         guard !id.isEmpty, id.allSatisfy(\.isNumber) else {
