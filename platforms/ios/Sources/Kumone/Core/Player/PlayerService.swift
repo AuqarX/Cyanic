@@ -4074,8 +4074,30 @@ final class PlayerService: ObservableObject {
             // AVFoundation often cannot read a streamed FLAC in time: then read the file header itself.
             // The header measurement taken during resolution is the
             // same evidence, so it stands when a re-probe fails.
-            let fileTier: String? = measured == nil
-                ? (await RemoteAudioInspector.measuredQuality(of: url, duration: track.duration)) ?? resolveMeasuredSnapshot : nil
+            let fileTier: String?
+            let fileUnreachable: Bool
+            if measured == nil {
+                switch await RemoteAudioInspector.measure(of: url, duration: track.duration) {
+                case .tier(let tier):
+                    fileTier = tier
+                    fileUnreachable = false
+                case .unreachable:
+                    // The head probe proved the link itself dead:
+                    // the resolve-time snapshot came from that
+                    // same link, so it no longer counts as file
+                    // evidence. Playback failure handling owns
+                    // the re-resolve; the badge falls through to
+                    // URL inference / provider label.
+                    fileTier = nil
+                    fileUnreachable = true
+                case .inconclusive:
+                    fileTier = resolveMeasuredSnapshot
+                    fileUnreachable = false
+                }
+            } else {
+                fileTier = nil
+                fileUnreachable = false
+            }
             // When the file cannot be measured and the source gave no label, the file name still says a lot (QQ
             // prefixes every tier, .flac is lossless).
             let providerUnknown = providerQualitySnapshot == nil || AudioQuality.isUnknownResolvedQuality(providerQualitySnapshot ?? "")
@@ -4088,6 +4110,7 @@ final class PlayerService: ObservableObject {
             let shownBasis: String = {
                 if measured != nil { return "音频轨道实测" }
                 if fileTier != nil { return "文件头实测" }
+                if fileUnreachable { return "文件头实测确认地址不可达（显示沿用地址推断/音源标签）" }
                 if urlTier != nil { return "地址文件名推断（音源未返回标签）" }
                 if providerQualitySnapshot != nil { return "音源返回标签（文件未测出码率，不按 128k 处理）" }
                 return "无可用证据"
