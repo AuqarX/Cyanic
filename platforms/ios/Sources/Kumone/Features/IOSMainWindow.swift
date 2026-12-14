@@ -24,6 +24,11 @@ public struct IOSMainWindow: View {
     /// 当前平台（非网易云）的账号歌单，侧栏随平台切换。
     @State private var padPlatformPlaylists: [PadPlaylistItem] = []
     @Namespace private var nowPlayingTransition
+    /// 播放页呈现期间（含收回动画）保持迷你栏挂载：zoom 源
+    /// 登记在栏体上，收回动画中途源被卸载会让整栏形变失效
+    /// 回退默认转场。showNowPlaying 变 false 后延迟 0.7 秒
+    /// 再释放，覆盖收回动画时长。
+    @State private var keepMiniPlayerMounted = false
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -135,6 +140,20 @@ public struct IOSMainWindow: View {
             .onChange(of: player.floatingLyricsController.restorationRequestID) { _ in
                 player.showNowPlaying = true
                 player.floatingLyricsController.completeRestoration(success: true)
+            }
+            // zoom 源存活守卫：呈现与收回动画期间迷你栏必须留在
+            // 层级里（见 keepMiniPlayerMounted 注释）。
+            .onChange(of: player.showNowPlaying) { show in
+                if show {
+                    keepMiniPlayerMounted = true
+                } else {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(700))
+                        if !player.showNowPlaying {
+                            keepMiniPlayerMounted = false
+                        }
+                    }
+                }
             }
             // 歌单详情链：详情页 onAppear 递增 token 时捕获当前
             // tab 与栈深（此时 path 已包含详情页；legacy 链接
@@ -601,16 +620,13 @@ public struct IOSMainWindow: View {
                 // iPad 分栏没有底部 dock，侧栏这条迷你播放器就是
                 // 迷你条本体：歌单详情链/设置隐藏期间同样收起。
                 if player.hasCurrentTrack && !dockVisibility.dockHidden(for: selectedTab) {
-                    // 侧栏宽 232，放不下 MeloX Tablet 版的固定
-                    // 控件总宽（运输键+歌词/队列键约 360pt，
-                    // 那是为 iPad 全宽底栏 accessory 设计的），
-                    // 故侧栏用同为 MeloX 代码的手机版
-                    // MiniPlayerView（封面+歌名歌手+播放/下一
-                    // 首），数值不改。双栏下播放页常驻右栏，
-                    // 点按即回到唱片架。
-                    MiniPlayerView(
-                        artworkTransitionID: NowPlayingTransitionID.surface,
-                        artworkTransitionNamespace: nowPlayingTransition,
+                    // 侧栏宽 232，用系统原生迷你栏（封面+歌名
+                    // 歌手+播放/下一首）。双栏下播放页常驻右
+                    // 栏，点按即回到唱片架；此处登记的 zoom 源
+                    // 无目标承接（双栏不盖全屏播放页），无害。
+                    MiniPlayerBar(
+                        transitionID: NowPlayingTransitionID.surface,
+                        transitionNamespace: nowPlayingTransition,
                         onExpand: { padShelfActive = true }
                     )
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -848,17 +864,21 @@ public struct IOSMainWindow: View {
     @available(iOS 18.0, *)
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        // 展开/收回机制按 MeloX：fullScreenCover +
+        // 展开/收回走系统 zoom 整栏形变：fullScreenCover +
         // navigationTransition(.zoom)，matchedTransition-
-        // Source 登记在迷你栏封面上（MiniPlayerView），
-        // 点封面+文字展开时小封面连续放大为大封面、播
-        // 放页随之展开；下滑收回走系统交互式 zoom（跟
-        // 手拖拽驱动同一转场进度、播放页收缩回封面位
-        // 置），顶部拖动条点按经 dismiss() 走 zoom 反向
-        // 收回。presentationContentInteraction(.resizes)：
-        // 拖拽优先收回呈现，歌词滚动的边缘协调由系统
-        // zoom 收回仲裁（滚到顶继续下拉才收回），歌词
-        // 区只滚歌词。iPad 双栏嵌入形态不经此呈现。
+        // Source 登记在迷你栏容器（整栏）上（MiniPlayerBar
+        // 根视图最外层），命名空间 nowPlayingTransition 在
+        // 本 View 层声明、源与目标共用同一实例与 ID
+        // （NowPlayingTransitionID.surface，全软件唯一）。
+        // 点栏时整条胶囊长成全屏页、小封面随页连续放大；
+        // 下滑收回走系统交互式 zoom（跟手拖拽驱动同一转
+        // 场进度、页面收缩回整栏、松手按速度/位置完成或
+        // 回弹），顶部拖动条点按与左边缘手势经 dismiss()
+        // 走 zoom 反向收回。presentationContentInteraction
+        // (.resizes)：拖拽优先收回呈现，歌词滚动与收回的
+        // 仲裁由系统处理（歌词滚到顶继续下拉才收回）。
+        // 目标转场直接挂在 cover 内容根上，不经环境值中
+        // 转、不被条件修饰符包裹。iPad 双栏嵌入不经此呈现。
         appContent
             .fullScreenCover(isPresented: $player.showNowPlaying) {
                 systemNowPlayingPresentation
@@ -1019,7 +1039,10 @@ public struct IOSMainWindow: View {
     /// push 进详情页后恢复（歌单详情链仍按自己的规则隐藏）。
     /// accessory 只有 TabView 层一份，门控按当前选中 tab 算。
     private var miniPlayerAccessoryActive: Bool {
-        player.hasCurrentTrack
+        // 播放页呈现/收回动画期间强制保持挂载，保住 zoom 源；
+        // 此时栏在播放页之下不可见，不影响各页隐藏口径。
+        if keepMiniPlayerMounted { return player.hasCurrentTrack }
+        return player.hasCurrentTrack
             && !dockVisibility.dockHidden(for: selectedTab)
             && !(selectedTab == .search && searchPath.isEmpty)
     }
@@ -1411,7 +1434,7 @@ private struct SoftScrollEdgeModifier: ViewModifier {
     }
 }
 
-// MARK: - Mini player accessory gate (bar body: Features/Player/MiniPlayer)
+// MARK: - Mini player accessory gate (bar body: Features/Player/MiniPlayerBar)
 
 /// 把迷你播放器挂到 TabView 的 bottom accessory 上。显隐分
 /// 两路：iOS 26.1+ 用 isEnabled 变体（系统负责出现/消失的
@@ -1437,20 +1460,21 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
     }
 
     private var bar: some View {
-        // 栏体整体用 MeloX MiniPlayerView 移植版（GPL-3.0，
-        // 见 Features/Player/MiniPlayer/MiniPlayerView.swift）：
-        // zoom 源登记在其封面上，点按展开时小封面连续放
-        // 大为大封面；placement 直接读系统
-        // tabViewBottomAccessoryPlacement。挂载层仍走本
-        // Gate 的 isEnabled 分流与 miniPlayerAccessoryActive
-        // 门控。宽度对齐：栏体根视图 frame(maxWidth:
-        // .infinity) 填满系统给 accessory 的提议宽度，
-        // expanded 态下系统提议宽度即下方底栏胶囊宽度，
-        // 故迷你栏左右端与底栏左右端对齐（与旧栏同一
-        // 机制）；inline 态宽度由系统按内容定，不在此列。
-        MiniPlayerView(
-            artworkTransitionID: NowPlayingTransitionID.surface,
-            artworkTransitionNamespace: transitionNamespace,
+        // 栏体为系统原生迷你栏（见
+        // Features/Player/MiniPlayerBar.swift）：zoom 源登记
+        // 在整栏容器上，点按时整条胶囊形变为全屏播放页、
+        // 下滑收回时页面收缩回整栏；placement 直接读系统
+        // tabViewBottomAccessoryPlacement，expanded/inline
+        // 两态源 ID 一致。挂载层走本 Gate 的 isEnabled 分流
+        // 与 miniPlayerAccessoryActive 门控（含呈现期间的
+        // 源存活守卫）。宽度对齐：栏体根视图
+        // frame(maxWidth: .infinity) 填满系统给 accessory
+        // 的提议宽度，expanded 态下系统提议宽度即下方底栏
+        // 胶囊宽度，故迷你栏左右端与底栏左右端对齐；
+        // inline 态宽度由系统按内容定，不在此列。
+        MiniPlayerBar(
+            transitionID: NowPlayingTransitionID.surface,
+            transitionNamespace: transitionNamespace,
             onExpand: { player.showNowPlaying = true }
         )
         .environment(\.colorScheme, colorScheme)

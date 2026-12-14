@@ -10,13 +10,12 @@ enum NowPlayingPresentationMetrics {
     /// about 12pt below the Dynamic Island. One additional point produces the
     /// same visible 13pt gap used below the indicator.
     static let dynamicIslandSafeAreaClearance: CGFloat = 12
-    /// 收回手柄度量按 MeloX dismissalHandle 原样
-    /// （GPL-3.0）：胶囊距顶 8pt、60×5、白色 52%；
-    /// 点按命中区全宽、高 34pt。头部起始下移至
-    /// 8+5+13=26，命中区下沿多出的 8pt 落在封面顶部
-    /// 留白带，不延伸进标题/歌手行（歌手名点按不被
-    /// 吞，2026-12-14 反馈口径不变）；下滑收回走系统
-    /// 交互式 zoom，不受命中区高度影响。
+    /// 收回手柄度量按官方播放页同款：胶囊距顶 8pt、
+    /// 60×5、白色 52%；点按命中区全宽、高 34pt。头部
+    /// 起始下移至 8+5+13=26，命中区下沿多出的 8pt 落
+    /// 在封面顶部留白带，不延伸进标题/歌手行（歌手名
+    /// 点按不被吞）；下滑收回走系统交互式 zoom，手柄
+    /// 点按以 simultaneous 识别、不挡下滑拖拽起手。
     static let indicatorTopSpacing: CGFloat = 8
     static let indicatorToHeaderSpacing: CGFloat = 13
     static let indicatorWidth: CGFloat = 60
@@ -116,18 +115,20 @@ struct IOSNowPlayingPresentation<Content: View>: View {
 
     var body: some View {
         GeometryReader { proxy in
-            // MeloX 机制（usesSystemInteractiveDismissal）：
-            // fullScreenCover + zoom 转场，下滑收回走系统交
-            // 互式 zoom 收回（跟手拖拽、落回迷你播放器封
-            // 面），本层只垫全屏底色并叠 MeloX 同款顶部拖
-            // 动条（点按收回）；歌词滚动与收回的仲裁由系统
-            // zoom 收回 + presentationContentInteraction
-            // (.resizes) 处理（滚到顶继续下拉才收回）。
-            // 自绘拖拽只留给 pre-iOS 18 的 legacy 呈现（部署
-            // 目标 iOS 26，实际不可达，仅保编译与兜底）。
+            // 系统 zoom 整栏形变（usesSystemInteractiveDismissal）：
+            // fullScreenCover + navigationTransition(.zoom)，
+            // 下滑收回走系统交互式 zoom（跟手拖拽驱动同一
+            // 转场进度、页面收缩回整栏），本层只垫全屏底色、
+            // 叠顶部拖动条（点按收回）并安装左边缘收回手
+            // 势（触发系统 zoom 反向收回）；歌词滚动与收回
+            // 的仲裁由系统 zoom 收回 +
+            // presentationContentInteraction(.resizes) 处理
+            // （歌词滚到顶继续下拉才收回）。自绘拖拽只留给
+            // pre-iOS 18 的 legacy 呈现（部署目标 iOS 26，
+            // 实际不可达，仅保编译与兜底）。
             let isInteractive = proxy.size.width < 720 && mode != .shelf
             let usesCustomDrag = isInteractive && !usesSystemInteractiveDismissal
-            // 顶部拖动条只在手机宽度出现（MeloX 竖屏同款）；
+            // 顶部拖动条只在手机宽度出现（官方竖屏同款）；
             // 横屏靠系统下滑收回与页内关闭按钮。
             let showsDismissalHandle = usesSystemInteractiveDismissal
                 && proxy.size.width < 720
@@ -144,6 +145,11 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background { Color.black.ignoresSafeArea() }
+            .background {
+                if showsDismissalHandle {
+                    NowPlayingEdgeDismissInstaller(onTrigger: { dismiss() })
+                }
+            }
             .offset(y: usesCustomDrag ? dragOffset : 0)
         }
     }
@@ -156,13 +162,16 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             .accessibilityAction(named: Text("关闭播放页"), dismiss)
     }
 
-    /// MeloX 同款顶部拖动条：点按收回播放页（zoom 反向落
-    /// 回迷你播放器封面）；下滑收回本身由系统交互式 zoom
-    /// 收回接管，这里不挂拖拽手势、不与系统仲裁打架。
+    /// 官方同款顶部拖动条：点按收回播放页（zoom 反向收缩
+    /// 回整栏）；下滑收回本身由系统交互式 zoom 收回接管。
+    /// 点按以 simultaneous 识别，手柄区起手的下滑拖拽不被
+    /// 点按识别延迟、直接进入系统收回。
     private var dismissalHandle: some View {
         dragIndicatorSurface
             .contentShape(Rectangle())
-            .onTapGesture { dismiss() }
+            .simultaneousGesture(
+                TapGesture().onEnded { dismiss() }
+            )
             .accessibilityElement()
             .accessibilityLabel("收起播放页")
             .accessibilityHint("点按收回迷你播放器")
@@ -229,6 +238,143 @@ struct IOSNowPlayingPresentation<Content: View>: View {
         } else {
             isPresented = false
         }
+    }
+}
+
+/// 左边缘右滑收回：UIScreenEdgePanGestureRecognizer 装在播放页
+/// 宿主视图上，与系统下滑收回共存。系统 zoom 的交互进度只由
+/// 系统自身的下滑拖拽驱动，边缘手势无法 scrub 同一进度，故
+/// 边缘手势以小阈值触发 dismiss()，由系统 zoom 反向动画把
+/// 页面收缩回整栏（与手柄点按同一路径）。
+///
+/// 灵敏度与仲裁：起手 8pt 内做方向锁——竖直主导立即失败让
+/// 歌词滚动接管；水平主导后，位移 ≥20pt 或位移 ≥10pt 且
+/// 速度 ≥450pt/s 即触发。播放页上有 sheet/弹窗时不触发
+/// （presentedViewController 非空），避免误收播放页。
+private struct NowPlayingEdgeDismissInstaller: UIViewRepresentable {
+    let onTrigger: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onTrigger: onTrigger)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        context.coordinator.anchorView = view
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onTrigger = onTrigger
+        context.coordinator.attachIfNeeded()
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onTrigger: () -> Void
+        weak var anchorView: UIView?
+
+        private weak var installedOn: UIView?
+        private var recognizer: UIScreenEdgePanGestureRecognizer?
+        private var triggered = false
+        private var directionLocked = false
+
+        init(onTrigger: @escaping () -> Void) {
+            self.onTrigger = onTrigger
+        }
+
+        func attachIfNeeded() {
+            guard let anchor = anchorView,
+                  let host = anchor.superview,
+                  installedOn !== host else { return }
+            detach()
+            let edgePan = UIScreenEdgePanGestureRecognizer(
+                target: self,
+                action: #selector(handleEdgePan(_:))
+            )
+            edgePan.edges = .left
+            edgePan.delegate = self
+            edgePan.cancelsTouchesInView = false
+            host.addGestureRecognizer(edgePan)
+            recognizer = edgePan
+            installedOn = host
+        }
+
+        func detach() {
+            if let recognizer {
+                installedOn?.removeGestureRecognizer(recognizer)
+            }
+            recognizer = nil
+            installedOn = nil
+        }
+
+        @objc private func handleEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let translation = recognizer.translation(in: view)
+            let velocity = recognizer.velocity(in: view)
+
+            switch recognizer.state {
+            case .began:
+                triggered = false
+                directionLocked = false
+            case .changed:
+                if !directionLocked {
+                    if abs(translation.y) > 12,
+                       abs(translation.y) > abs(translation.x) {
+                        // 竖直主导：失败让歌词滚动接管。
+                        recognizer.isEnabled = false
+                        recognizer.isEnabled = true
+                        return
+                    }
+                    if translation.x > 8 {
+                        directionLocked = true
+                    }
+                }
+                if !triggered,
+                   translation.x >= 20
+                    || (translation.x >= 10 && velocity.x >= 450) {
+                    triggered = true
+                    onTrigger()
+                }
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let host = installedOn,
+                  let owner = host.owningViewController else {
+                return true
+            }
+            // 播放页上盖着 sheet/弹窗时，边缘手势归上层呈现，
+            // 不收回播放页。
+            return owner.presentedViewController == nil
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+    }
+}
+
+private extension UIView {
+    var owningViewController: UIViewController? {
+        var responder: UIResponder? = self
+        while let current = responder {
+            if let viewController = current as? UIViewController {
+                return viewController
+            }
+            responder = current.next
+        }
+        return nil
     }
 }
 

@@ -122,24 +122,22 @@ struct NowPlayingView: View {
             // stretch the ZStack and push the corner overlays off-screen.
             .frame(width: geo.size.width, height: geo.size.height)
             #if os(iOS)
-            // 控件自动收起的交互感知：任意点按/拖动都恢复控件并
-            // 重置计时。用 simultaneous 与歌词滚动、按钮、下滑
-            // 收回共存，不抢手势；收起状态下歌词行点按 seek 由
-            // 歌词层按 isInterfaceHidden 自行拦截（只恢复不 seek）。
+            // 控件自动收起的交互感知：点按恢复控件并重置计时，
+            // simultaneous 与按钮共存不抢手势；拖动类交互由各
+            // 控件自身感知（进度拖动走 isScrubbing 阻断收起、
+            // 歌词滚动走 onInterfaceInteraction）。整页不再挂
+            // DragGesture，避免与系统 zoom 下滑收回的拖拽竞争、
+            // 拖慢收回起手。收起状态下歌词行点按 seek 由歌词
+            // 层按 isInterfaceHidden 自行拦截（只恢复不 seek）。
             .simultaneousGesture(
                 TapGesture().onEnded { noteControlsInteraction() }
             )
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 12)
-                    .onChanged { _ in noteControlsInteraction() }
-            )
             #endif
-            // 下滑收回走系统 sheet 原生拖拽：歌词滚动与收回的
-            // 仲裁由 presentationContentInteraction(.scrolls)
-            // 协调（歌词滚到顶继续下拉才收回），本页不再自绘
-            // 收回手势；左边缘收回走呈现层的自绘边缘 pan
-            // （左边缘 32pt 整高触发带右滑跟手收回，见
-            // NowPlayingPresentation）。
+            // 下滑收回走系统 zoom 交互收回：歌词滚动与收回的
+            // 仲裁由 presentationContentInteraction(.resizes)
+            // 协调（歌词滚到顶继续下拉才收回），本页不自绘
+            // 收回手势；左边缘收回走呈现层的边缘手势触发
+            // 系统 zoom 反向收回（见 NowPlayingPresentation）。
             .overlay(alignment: .topLeading) {
                 if !embedded, showsCloseChrome(isCompact: isCompact) || settings.nowPlayingMode == .shelf {
                     Button {
@@ -1270,7 +1268,7 @@ struct NowPlayingView: View {
         // 底部控件簇比旧版多音量条与功能行，唱盘尺寸系数
         // 相应收一档，小屏也不溢出。
         let artworkDim = min(size.width - 72, size.height * 0.36, 290)
-        return VStack(spacing: 16) {
+        return VStack(spacing: 10) {
             // 顶部让开关闭/••• 悬浮 chrome。
             Color.clear.frame(height: compactTitleTopPadding)
 
@@ -1331,7 +1329,7 @@ struct NowPlayingView: View {
             compactTrackMetaView
 
             autoHideControls {
-                VStack(spacing: 16) {
+                VStack(spacing: 14) {
                     NowPlayingScrubber(onShowQuality: {})
                     CompactTransportControls()
                     CompactVolumeControl(onInteraction: { noteControlsInteraction() })
@@ -1389,7 +1387,10 @@ struct NowPlayingView: View {
 
             Group {
                 if showsExpandedArtwork {
-                    VStack(spacing: 20) {
+                    // 官方同款紧凑组：弹性留白全部放在封面上方，
+                    // 封面→歌名/歌手→进度条→时间贴紧成组，不再
+                    // 在歌名与进度条之间留大片空白。
+                    VStack(spacing: 0) {
                         Spacer(minLength: 8)
                         Color.clear
                             .frame(width: artworkDimension, height: artworkDimension)
@@ -1414,8 +1415,7 @@ struct NowPlayingView: View {
                             sheetOpen: $headerSheetOpen
                         )
                         .contentShape(Rectangle())
-
-                        Spacer(minLength: 0)
+                        .padding(.top, 18)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -1489,7 +1489,7 @@ struct NowPlayingView: View {
     /// 底部控件簇（官方顺序）：进度条、播放控件、音量条、
     /// 功能行（歌词、评论、AirPlay、队列）。
     private var appleMusicControls: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             NowPlayingScrubber(onShowQuality: {})
             CompactTransportControls()
             CompactVolumeControl(onInteraction: { noteControlsInteraction() })
@@ -1501,7 +1501,7 @@ struct NowPlayingView: View {
                 onComments: { activeSheet = .comments }
             )
         }
-        .padding(.top, 14)
+        .padding(.top, 10)
         .padding(.bottom, 20)
         .accessibilityIdentifier("immersiveControls")
     }
@@ -2942,7 +2942,7 @@ struct NowPlayingScrubber: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 6) {
             GeometryReader { geo in
                 let width = geo.size.width
                 ZStack(alignment: .leading) {
@@ -2976,7 +2976,7 @@ struct NowPlayingScrubber: View {
                         }
                 )
             }
-            .frame(height: 28)
+            .frame(height: 32)
             .onHover { hovering in
                 withAnimation(AppAnimation.quick) { isHovering = hovering }
             }
@@ -3031,11 +3031,12 @@ struct NowPlayingScrubber: View {
         #endif
     }
 
-    /// 官方同款细条：静置 4pt，拖动时加粗到 7pt 跟手。
-    private var trackHeight: CGFloat { isDragging ? 7 : 4 }
+    /// 进度条加粗（#88）：静置 6pt，拖动时 9pt 跟手；拇指
+    /// 与命中区（32pt 高）同步放大，拖动不丢手。
+    private var trackHeight: CGFloat { isDragging ? 9 : 6 }
 
     private var thumbDiameter: CGFloat {
-        isDragging ? 20 : (isHovering ? 16 : 13)
+        isDragging ? 24 : (isHovering ? 18 : 16)
     }
 
     private var qualityDisplayName: String {
