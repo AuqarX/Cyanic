@@ -24,6 +24,10 @@ struct MiniPlayerBar: View {
     let transitionNamespace: Namespace.ID
     let onExpand: () -> Void
 
+    /// 横滑切歌已接管本次触摸：点按展开须让路，避免滑完
+    /// 切歌又误触发展开。拖动结束短暂保留后复位。
+    @State private var swipeConsumed = false
+
     var body: some View {
         if let track = player.currentTrack {
             barContent(track)
@@ -85,54 +89,7 @@ struct MiniPlayerBar: View {
             .accessibilityValue(Text(verbatim: track.artistNames))
             .accessibilityHint("打开播放页")
 
-            if player.isBuffering {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(width: buttonHitSize, height: buttonHitSize)
-            } else {
-                Button {
-                    player.togglePlayPause()
-                } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: playGlyphSize, weight: .semibold))
-                        .contentTransition(
-                            accessibilityReduceMotion
-                                ? .identity
-                                : .symbolEffect(
-                                    .replace.downUp.wholeSymbol,
-                                    options: .speed(1.6)
-                                )
-                        )
-                        .animation(
-                            accessibilityReduceMotion
-                                ? nil
-                                : .snappy(duration: 0.2, extraBounce: 0),
-                            value: player.isPlaying
-                        )
-                        .frame(width: buttonHitSize, height: buttonHitSize)
-                        .contentShape(.circle)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    player.isPlaying
-                        ? L10n.string("ui.player.pause")
-                        : L10n.string("ui.common.play")
-                )
-            }
-
-            if !isInline {
-                Button {
-                    player.next()
-                } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: nextGlyphSize, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: buttonHitSize, height: buttonHitSize)
-                        .contentShape(.circle)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.string("ui.player.next"))
-            }
+            transportButtons
         }
         // #91 左组（封面+歌名/歌手）整体右移：左内边距加大，
         // 右端按钮内边距与安全区口径不变。
@@ -141,8 +98,8 @@ struct MiniPlayerBar: View {
         .padding(.vertical, isInline ? 4 : 8)
         .frame(maxWidth: .infinity)
         .contentShape(.rect)
-        .onTapGesture { onExpand() }
-        .simultaneousGesture(barSwipeGesture)
+        .onTapGesture { if !swipeConsumed { onExpand() } }
+        .highPriorityGesture(barSwipeGesture)
         .accessibilityAction(named: L10n.string("ui.player.previous")) {
             player.previous()
         }
@@ -154,10 +111,86 @@ struct MiniPlayerBar: View {
         .matchedTransitionSource(id: transitionID, in: transitionNamespace)
     }
 
-    /// 上滑展开、横滑切歌。simultaneous 与栏内按钮共存：
-    /// 点按（无位移）走按钮/点按展开，拖动过阈值才触发滑动动作。
+    /// 播放/下一首键组：播放字形在命中框内右对齐、组内
+    /// 间距收紧，视觉间距约 18pt（#94 前居中字形间距
+    /// 约 36pt 显得空）；命中框仍 44（inline 36），播放
+    /// 字形恒大于下一首。缓冲转圈与播放字形同右对齐，
+    /// 状态切换不跳位。
+    private var transportButtons: some View {
+        HStack(spacing: 4) {
+            if player.isBuffering {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: buttonHitSize, height: buttonHitSize, alignment: .trailing)
+            } else {
+                playPauseButton
+            }
+
+            if !isInline {
+                nextButton
+            }
+        }
+    }
+
+    private var playPauseButton: some View {
+        Button {
+            player.togglePlayPause()
+        } label: {
+            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                .font(.system(size: playGlyphSize, weight: .semibold))
+                .contentTransition(
+                    accessibilityReduceMotion
+                        ? .identity
+                        : .symbolEffect(
+                            .replace.downUp.wholeSymbol,
+                            options: .speed(1.6)
+                        )
+                )
+                .animation(
+                    accessibilityReduceMotion
+                        ? nil
+                        : .snappy(duration: 0.2, extraBounce: 0),
+                    value: player.isPlaying
+                )
+                .frame(width: buttonHitSize, height: buttonHitSize, alignment: .trailing)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            player.isPlaying
+                ? L10n.string("ui.player.pause")
+                : L10n.string("ui.common.play")
+        )
+    }
+
+    private var nextButton: some View {
+        Button {
+            player.next()
+        } label: {
+            Image(systemName: "forward.fill")
+                .font(.system(size: nextGlyphSize, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: buttonHitSize, height: buttonHitSize)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.string("ui.player.next"))
+    }
+
+    /// 上滑展开、横滑切歌（左滑下一首、右滑上一首）。
+    /// 高优先级拖动：过最小距离即接管，栏内按钮的点按
+    /// 随之取消，不会滑切歌时误触播放/展开；横向占优
+    /// 过阈值即标记 swipeConsumed，松手时点按展开让路。
+    /// 无位移点按拖动不识别，按钮与点按展开照常。
     private var barSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 16)
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if abs(dx) > 20, abs(dx) > abs(dy) * 1.2 {
+                    swipeConsumed = true
+                }
+            }
             .onEnded { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
@@ -169,6 +202,10 @@ struct MiniPlayerBar: View {
                     } else {
                         player.previous()
                     }
+                    Haptics.tap()
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    swipeConsumed = false
                 }
             }
     }
