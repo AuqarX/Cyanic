@@ -2441,6 +2441,8 @@ private struct LyricsTranslationToggleButton: View {
                 .contentShape(Circle())
             }
             .buttonStyle(.pressable)
+            // 遮蔽歌词列祖先长按（切换歌词样式），长按按钮不误触发。
+            .onLongPressGesture(minimumDuration: 0.45) {}
             .accessibilityLabel(enabled ? "隐藏歌词翻译" : "显示歌词翻译")
             .accessibilityAddTraits(enabled ? .isSelected : [])
             .accessibilityIdentifier("lyricsTranslationToggle")
@@ -2591,7 +2593,7 @@ private struct TrackFavoriteStarButton: View {
     var showsBackground: Bool = true
 
     var body: some View {
-        if let track = player.currentTrack {
+        if let track = player.currentTrack, !controlsHidden {
             let liked = TrackFavoriteAction.isLiked(track)
             Button {
                 if controlsHidden {
@@ -2628,6 +2630,7 @@ private struct TrackFavoriteStarButton: View {
             .accessibilityLabel(liked ? "取消收藏" : "收藏歌曲")
             .accessibilityAddTraits(liked ? .isSelected : [])
             .accessibilityIdentifier("trackFavoriteStar")
+            .transition(.opacity)
         }
     }
 

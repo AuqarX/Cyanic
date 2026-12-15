@@ -110,6 +110,7 @@ struct NowPlayingLyricsPage: View {
                 isInterfaceHidden: isInterfaceHidden,
                 bottomOverlayHeight: appleMusicBottomOverlayHeight,
                 reduceMotion: accessibilityReduceMotion,
+                showsTranslation: settings.lyricsTranslationEnabled,
                 onInterfaceVisibilityChange: onInterfaceVisibilityChange,
                 onInitialFocusPrepared: onInitialFocusPrepared,
                 onShareLyric: { line in
@@ -208,6 +209,9 @@ private struct MelismaLyricsPageContent: View, Equatable {
     let isInterfaceHidden: Bool
     let bottomOverlayHeight: CGFloat
     let reduceMotion: Bool
+    /// 翻译开关快照：参与 Equatable 比较，保证沉浸歌词
+    /// 翻译按钮切换时 Melisma 立即重建 config 生效。
+    let showsTranslation: Bool
     let onInterfaceVisibilityChange: ((Bool) -> Void)?
     let onInitialFocusPrepared: (() -> Void)?
     let onShareLyric: (LyricLine) -> Void
@@ -219,6 +223,7 @@ private struct MelismaLyricsPageContent: View, Equatable {
               lhs.isInterfaceHidden == rhs.isInterfaceHidden,
               lhs.bottomOverlayHeight == rhs.bottomOverlayHeight,
               lhs.reduceMotion == rhs.reduceMotion,
+              lhs.showsTranslation == rhs.showsTranslation,
               lhs.lyrics.count == rhs.lyrics.count
         else { return false }
         let sameStorage = lhs.lyrics.withUnsafeBufferPointer { a in
