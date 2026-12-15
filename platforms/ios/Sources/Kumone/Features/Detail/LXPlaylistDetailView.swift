@@ -331,6 +331,7 @@ struct LXPlaylistDetailView: View {
             } else {
                 TrackListView(
                     tracks: filteredTracks,
+                    queueTracks: detail.tracks,
                     style: .playlist,
                     showsSummary: false,
                     showsBatchDownload: false,
@@ -401,8 +402,9 @@ struct LXPlaylistDetailView: View {
 
     private func playAll(_ detail: LXPlaylistDetail, shuffled: Bool) {
         guard !detail.tracks.isEmpty else { return }
-        player.play(tracks: shuffled ? detail.tracks.shuffled() : detail.tracks,
-                    source: .none, context: .recents)
+        player.play(tracks: detail.tracks,
+                    source: .none, startAtIndex: nil, context: .recents,
+                    shuffleOrder: shuffled)
     }
 
     /// 进页回读官方收藏状态（官方为准）并镜像到本地收藏。

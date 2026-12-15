@@ -218,7 +218,7 @@ struct LikedSongsView: View {
                         hero(pageWidth: geometry.size.width)
 
                         DetailActionRow(
-                            isPlayEnabled: !visibleTracks.isEmpty,
+                            isPlayEnabled: !tracks.isEmpty,
                             isFavorite: false,
                             favoriteSystemImage: thirdButtonIcon,
                             favoriteFilledSystemImage: thirdButtonIcon,
@@ -374,6 +374,7 @@ struct LikedSongsView: View {
             } else {
                 TrackListView(
                     tracks: visibleTracks,
+                    queueTracks: tracks,
                     style: .playlist,
                     source: .none,
                     showsSummary: false,
@@ -387,11 +388,12 @@ struct LikedSongsView: View {
     // MARK: - Actions
 
     private func playAll(shuffled: Bool) {
-        guard !visibleTracks.isEmpty else {
+        guard !tracks.isEmpty else {
             ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
             return
         }
-        player.play(tracks: shuffled ? visibleTracks.shuffled() : visibleTracks, source: .none)
+        player.play(tracks: tracks, source: .none,
+                    startAtIndex: nil, shuffleOrder: shuffled)
     }
 
     /// 操作行第三钮：iOS 批量下载、macOS 刷新（下载面板仅 iOS）。
@@ -813,7 +815,7 @@ struct LocalPlaylistDetailView: View {
             favoriteLabel: "导出歌单",
             shareText: store.exportText(playlist),
             shareLabel: "导出歌单",
-            onShuffle: { player.play(tracks: playlist.tracks.shuffled(), source: .none) },
+            onShuffle: { player.play(tracks: playlist.tracks, source: .none, startAtIndex: nil, shuffleOrder: true) },
             onPlay: { player.play(tracks: playlist.tracks, source: .none) },
             onToggleFavorite: {}
         )
@@ -840,6 +842,7 @@ struct LocalPlaylistDetailView: View {
             } else {
                 TrackListView(
                     tracks: filtered,
+                    queueTracks: playlist.tracks,
                     style: .playlist,
                     source: .none,
                     onRemoved: { track in
@@ -981,7 +984,7 @@ struct LocalPlaylistDetailView: View {
                 if playlist.tracks.isEmpty {
                     ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
                 } else {
-                    player.play(tracks: playlist.tracks.shuffled(), source: .none)
+                    player.play(tracks: playlist.tracks, source: .none, startAtIndex: nil, shuffleOrder: true)
                 }
             },
             ArtistMenuItem(

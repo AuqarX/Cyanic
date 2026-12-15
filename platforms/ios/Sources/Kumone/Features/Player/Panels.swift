@@ -169,13 +169,12 @@ struct QueuePanel: View {
                         if !player.upcomingTracks.isEmpty {
                             sectionLabel("即将播放")
                                 .padding(.top, 10)
-                            ForEach(Array(player.upcomingTracks.prefix(100).enumerated()),
-                                    id: \.offset) { _, track in
+                            ForEach(Array(player.upcomingEntries.prefix(100))) { entry in
                                 QueueRow(
-                                    track: track, isCurrent: false,
+                                    track: entry.track, isCurrent: false,
                                     isPlayingCurrent: false,
-                                    onJump: { player.jumpTo(track) },
-                                    onRemove: { player.removeFromUpcoming(track) }
+                                    onJump: { player.jumpToQueuePosition(entry.position) },
+                                    onRemove: { player.removeUpcoming(atPosition: entry.position) }
                                 )
                                 .equatable()
                             }

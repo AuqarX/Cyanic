@@ -60,9 +60,13 @@ struct DownloadsView: View {
                             }
                         }
 
-                        ForEach(downloads.records) { record in
+                        ForEach(Array(downloads.records.enumerated()), id: \.element.id) { index, record in
                             Button {
-                                player.playTrack(record.track)
+                                // 队列为全部下载曲目，点中行按其
+                                // 在完整列表中的位置起播。
+                                player.play(
+                                    tracks: downloads.records.map(\.track),
+                                    source: .none, startAtIndex: index)
                                 dismiss()
                             } label: {
                                 HStack(spacing: 12) {

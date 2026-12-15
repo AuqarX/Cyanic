@@ -17,51 +17,15 @@ enum RepeatMode: String, CaseIterable {
     }
 }
 
-/// User-facing playback modes. The two shuffle variants are kept separate so
-/// users can choose either a one-pass random order or a random order that
-/// loops when the queue is exhausted.
-enum PlaybackMode: String, CaseIterable, Identifiable {
-    case sequential
-    case repeatAll
-    case repeatOne
-    case shuffle
-    case shuffleRepeat
+/// One row of the effective queue: the position in the effective
+/// order plus the track occurrence at that position. Positions are
+/// occurrence-accurate, so duplicate songs in one queue stay
+/// distinct rows (unlike playbackKey identity).
+struct QueueEntry: Identifiable {
+    let position: Int
+    let track: Track
 
-    var id: Self { self }
-
-    var title: String {
-        switch self {
-        case .sequential: return "顺序播放"
-        case .repeatAll: return "列表循环"
-        case .repeatOne: return "单曲循环"
-        case .shuffle: return "随机播放"
-        case .shuffleRepeat: return "随机循环"
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .sequential: return "arrow.right"
-        case .repeatAll: return "repeat"
-        case .repeatOne: return "repeat.1"
-        case .shuffle, .shuffleRepeat: return "shuffle"
-        }
-    }
-
-    var shuffleEnabled: Bool { self == .shuffle || self == .shuffleRepeat }
-
-    var repeatMode: RepeatMode {
-        switch self {
-        case .sequential, .shuffle: return .off
-        case .repeatAll, .shuffleRepeat: return .all
-        case .repeatOne: return .one
-        }
-    }
-
-    var next: PlaybackMode {
-        let all = Self.allCases
-        return all[(all.firstIndex(of: self)! + 1) % all.count]
-    }
+    var id: Int { position }
 }
 
 /// Where the current queue came from — used for scrobbling and UI affordances.
@@ -156,8 +120,19 @@ final class PlayerService: ObservableObject {
     // MARK: - Observable state
 
     @Published private(set) var queue: [Track] = []
-    @Published private(set) var shuffledQueue: [Track] = []
-    @Published private(set) var playNextList: [Track] = []
+    /// 生效顺序：`queue` 的下标排列（恒为 queue.indices 的
+    /// 一个排列）。顺序播放时即原始顺序；随机开启时为
+    /// 「已播历史 + 当前 + 随机待播」。队列的单一事实源，
+    /// 下一首/上一首/预备下一首全部按它推导。
+    @Published private(set) var effectiveOrder: [Int] = []
+    /// 「下一首播放」插入的 queue 下标（FIFO 顺序），在
+    /// 生效序中紧跟当前曲之后成块；开始播放或被跳过后
+    /// 退出本表（条目本身留在队列里成为普通出现位置）。
+    private var playNextIndices: [Int] = []
+    /// 随机+列表循环回绕时预生成的下一轮顺序：预备下一首
+    /// （peek）与真正回绕共用同一份，避免预解析的目标与
+    /// 实际回绕落点不一致。队列/模式任何变动即失效。
+    private var pendingCycleOrder: [Int]?
     @Published private(set) var currentIndex = -1
     @Published private(set) var currentTrack: Track?
     /// 冷启动续播恢复是否已落定（同步快照 + 后台队列合并全部
@@ -287,16 +262,86 @@ final class PlayerService: ObservableObject {
         didSet { UserDefaults.standard.set(shuffleEnabled, forKey: "player.shuffle") }
     }
 
-    var playbackMode: PlaybackMode {
-        if shuffleEnabled {
-            return repeatMode == .all ? .shuffleRepeat : .shuffle
-        }
-        switch repeatMode {
-        case .off: return .sequential
-        case .all: return .repeatAll
-        case .one: return .repeatOne
+    /// Apple Music AutoPlay: when the effective order runs out
+    /// with repeat off, similar songs are appended and playback
+    /// continues. Persisted like shuffle/repeat.
+    @Published var autoPlayEnabled = false {
+        didSet {
+            UserDefaults.standard.set(autoPlayEnabled, forKey: "player.autoPlay")
+            if autoPlayEnabled {
+                prefetchAutoPlayIfNeeded()
+            } else {
+                autoPlayFetchTask?.cancel()
+                autoPlayFetchTask = nil
+            }
         }
     }
+
+    /// Apple Music Song Transitions (crossfade): natural track
+    /// changes overlap the outgoing tail with the incoming head.
+    /// The queue button and 设置 → 播放行为 share this state.
+    @Published var crossfadeEnabled = false {
+        didSet {
+            UserDefaults.standard.set(crossfadeEnabled, forKey: "player.crossfade")
+            if !crossfadeEnabled { cancelCrossfade() }
+        }
+    }
+
+    /// Crossfade overlap in seconds (official range 1–12).
+    @Published var crossfadeDuration: Double = 6 {
+        didSet {
+            let clamped = min(max(crossfadeDuration, 1), 12)
+            if clamped != crossfadeDuration {
+                crossfadeDuration = clamped
+                return
+            }
+            UserDefaults.standard.set(crossfadeDuration, forKey: "player.crossfadeDuration")
+        }
+    }
+
+    /// Whether AutoPlay can fetch similar songs for the current
+    /// queue's tail. Local/unknown-source tracks have no similar
+    /// source, so the queue button disables (official behaviour
+    /// for imported music).
+    var autoPlayAvailable: Bool {
+        guard !isFMMode, let seed = autoPlaySeedTrack else { return false }
+        return Self.autoPlayPlatform(for: seed) != nil
+    }
+
+    private var autoPlaySeedTrack: Track? {
+        if let lastPosition = effectiveOrder.indices.last,
+           effectiveOrder.indices.contains(lastPosition) {
+            return queue[effectiveOrder[lastPosition]]
+        }
+        return currentTrack
+    }
+
+    private static func autoPlayPlatform(for track: Track) -> LXCatalogPlatform? {
+        let source = (track.source ?? track.sourceMetadata["source"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch source {
+        case "", "wy", "163", "netease", "neteasecloudmusic", "cloudmusic":
+            return .wy
+        case "tx", "qq", "qqmusic", "qq-music":
+            return .tx
+        case "kg", "kugou":
+            return .kg
+        case "sd", "soda", "sodamusic", "soda-music", "qishui", "qishui-music":
+            return .sd
+        default:
+            return nil
+        }
+    }
+
+    func toggleAutoPlay() {
+        guard !isFMMode, autoPlayAvailable else { return }
+        autoPlayEnabled.toggle()
+    }
+
+    func toggleCrossfade() {
+        crossfadeEnabled.toggle()
+    }
+
     @Published var volume: Float = 1 {
         didSet {
 #if os(iOS)
@@ -412,13 +457,26 @@ final class PlayerService: ObservableObject {
         showNowPlaying = false
     }
 
-    /// The list the player is walking through (shuffled or ordered).
-    var activeQueue: [Track] { shuffleEnabled ? shuffledQueue : queue }
+    /// The list the player is walking through, in effective order.
+    var activeQueue: [Track] {
+        effectiveOrder.compactMap { queue.indices.contains($0) ? queue[$0] : nil }
+    }
+
+    /// Upcoming rows of the current cycle (effective positions
+    /// after the current one), occurrence-accurate. The queue UI
+    /// iterates these so duplicate songs keep distinct identities
+    /// and row actions land on the exact occurrence tapped.
+    var upcomingEntries: [QueueEntry] {
+        guard currentIndex >= 0, currentIndex + 1 < effectiveOrder.count else {
+            return []
+        }
+        return ((currentIndex + 1)..<effectiveOrder.count).prefix(200).map { position in
+            QueueEntry(position: position, track: queue[effectiveOrder[position]])
+        }
+    }
 
     var upcomingTracks: [Track] {
-        guard !activeQueue.isEmpty, currentIndex >= 0 else { return playNextList }
-        let rest = activeQueue.suffix(from: min(currentIndex + 1, activeQueue.count))
-        return playNextList + Array(rest.prefix(200))
+        upcomingEntries.map(\.track)
     }
 
     func publishWidgetSnapshot(elapsed: Double? = nil, duration: Double? = nil) {
@@ -443,15 +501,102 @@ final class PlayerService: ObservableObject {
     }
 
     func playQueueIndex(_ index: Int) {
-        let list = activeQueue
-        guard index >= 0, index < list.count else { return }
+        guard effectiveOrder.indices.contains(index) else { return }
         if index == currentIndex {
             if !isPlaying { togglePlayPause() }
             return
         }
         userPlayBeganToken += 1
-        currentIndex = index
-        startPlaying(list[index])
+        jumpToEffectivePosition(index)
+    }
+
+    /// Track-based jump kept for CarPlay's Up Next list, which
+    /// hands back a track rather than a position: lands on the
+    /// first upcoming occurrence of that track.
+    func jumpTo(_ track: Track) {
+        let key = track.playbackKey
+        if let entry = upcomingEntries.first(where: { $0.track.playbackKey == key }) {
+            jumpToQueuePosition(entry.position)
+            return
+        }
+        if let position = effectiveOrder.firstIndex(where: {
+            queue[$0].playbackKey == key
+        }) {
+            jumpToQueuePosition(position)
+        }
+    }
+
+    /// Queue-row tap: jump within the effective order without the
+    /// user-play token (the player is already open; arming logic
+    /// for fresh taps does not apply).
+    func jumpToQueuePosition(_ position: Int) {
+        guard effectiveOrder.indices.contains(position), position != currentIndex else {
+            return
+        }
+        jumpToEffectivePosition(position)
+    }
+
+    /// Starts the effective position, keeping the play-next block
+    /// semantics: tapping a queued play-next entry skips the
+    /// entries queued before it; tapping any other row moves the
+    /// pending play-next block to right after the tapped row.
+    private func jumpToEffectivePosition(_ position: Int) {
+        guard effectiveOrder.indices.contains(position) else { return }
+        var targetPosition = position
+        let targetQueueIndex = effectiveOrder[position]
+        if let blockOffset = playNextIndices.firstIndex(of: targetQueueIndex) {
+            if blockOffset > 0 {
+                let skipped = Array(playNextIndices[..<blockOffset])
+                removeQueueEntries(skipped)
+                let removedBefore = skipped.filter { $0 < targetQueueIndex }.count
+                guard let found = effectiveOrder.firstIndex(of: targetQueueIndex - removedBefore) else {
+                    return
+                }
+                targetPosition = found
+            }
+        } else if !playNextIndices.isEmpty {
+            let block = playNextIndices
+            var order = effectiveOrder.filter { !block.contains($0) }
+            guard let basePosition = order.firstIndex(of: targetQueueIndex) else { return }
+            order.insert(contentsOf: block, at: basePosition + 1)
+            effectiveOrder = order
+            targetPosition = basePosition
+        }
+        startEffectivePosition(targetPosition, autoAdvance: false)
+    }
+
+    /// Starts playback at an effective position. Play-next entries
+    /// at or before the new position (including the one starting)
+    /// leave the pending block: they have been reached or passed.
+    private func startEffectivePosition(_ position: Int, autoAdvance: Bool) {
+        guard effectiveOrder.indices.contains(position) else { return }
+        currentIndex = position
+        if !playNextIndices.isEmpty {
+            playNextIndices.removeAll { queueIndex in
+                guard let entryPosition = effectiveOrder.firstIndex(of: queueIndex) else {
+                    return true
+                }
+                return entryPosition <= position
+            }
+        }
+        startPlaying(queue[effectiveOrder[position]], autoAdvance: autoAdvance)
+    }
+
+    /// Removes queue entries by queue index and remaps every
+    /// index-based structure. Callers only remove entries after
+    /// the current position, so `currentIndex` stays valid.
+    private func removeQueueEntries(_ queueIndices: [Int]) {
+        guard !queueIndices.isEmpty else { return }
+        let removed = Set(queueIndices)
+        queue = queue.enumerated()
+            .filter { !removed.contains($0.offset) }
+            .map(\.element)
+        func remap(_ index: Int) -> Int {
+            index - removed.filter { $0 < index }.count
+        }
+        effectiveOrder = effectiveOrder.filter { !removed.contains($0) }.map(remap)
+        playNextIndices = playNextIndices.filter { !removed.contains($0) }.map(remap)
+        pendingCycleOrder = nil
     }
 
     private func widgetQueueItems() -> [WidgetQueueItem] {
@@ -464,28 +609,22 @@ final class PlayerService: ObservableObject {
                 current: true
             ))
         }
-        for track in playNextList.prefix(3) {
+        guard currentIndex >= 0, !effectiveOrder.isEmpty else { return items }
+        var positions: [Int] = []
+        if repeatMode != .one {
+            positions.append(contentsOf: (currentIndex + 1)..<effectiveOrder.count)
+            if repeatMode == .all {
+                positions.append(contentsOf: 0..<currentIndex)
+            }
+        }
+        for position in positions.prefix(6) {
+            let track = queue[effectiveOrder[position]]
             items.append(WidgetQueueItem(
                 title: track.name,
                 artist: track.artistNames,
-                index: -1,
+                index: position,
                 current: false
             ))
-        }
-        if currentIndex >= 0 {
-            let list = activeQueue
-            let end = min(list.count, currentIndex + 1 + 6)
-            if currentIndex + 1 < end {
-                for idx in (currentIndex + 1)..<end {
-                    let track = list[idx]
-                    items.append(WidgetQueueItem(
-                        title: track.name,
-                        artist: track.artistNames,
-                        index: idx,
-                        current: false
-                    ))
-                }
-            }
         }
         return Array(items.prefix(7))
     }
@@ -1762,6 +1901,11 @@ final class PlayerService: ObservableObject {
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
         shuffleEnabled = UserDefaults.standard.bool(forKey: "player.shuffle")
+        autoPlayEnabled = UserDefaults.standard.bool(forKey: "player.autoPlay")
+        crossfadeEnabled = UserDefaults.standard.bool(forKey: "player.crossfade")
+        if let storedCrossfade = UserDefaults.standard.object(forKey: "player.crossfadeDuration") as? Double {
+            crossfadeDuration = min(max(storedCrossfade, 1), 12)
+        }
         // Lightweight power-saving mode toggles take effect at
         // once: turning it on drops next-track preparations
         // and moves playback to the AVPlayer chain; turning it
@@ -2172,31 +2316,56 @@ final class PlayerService: ObservableObject {
     ///   playing an ad-hoc selection (search results, a single track) omit it.
     func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
               context: PlayContext? = nil) {
+        let startIndex = track.flatMap { startTrack in
+            tracks.firstIndex { $0.playbackKey == startTrack.playbackKey }
+        }
+        play(tracks: tracks, source: source, startAtIndex: startIndex, context: context)
+    }
+
+    /// Occurrence-accurate entry point: `startAtIndex` is the
+    /// tapped row's index in `tracks` (the full, unfiltered
+    /// context list), so duplicate songs start at the exact
+    /// occurrence tapped. `shuffleOrder` is the detail pages'
+    /// shuffle-play button: it turns shuffle on and walks a
+    /// shuffled effective order over the untouched original list.
+    func play(tracks: [Track], source: PlaySource, startAtIndex: Int?,
+              context: PlayContext? = nil, shuffleOrder: Bool = false) {
         guard !tracks.isEmpty else { return }
         userPlayBeganToken += 1
         if let context { recordRecent(context) }
         isFMMode = false
         queue = tracks
         self.source = source
-        playNextList.removeAll()
-        // When shuffle is already enabled, starting a playlist should not
-        // silently pin the first catalogue item. An explicit `startAt` still
-        // wins when the user tapped a particular song.
-        let startTrack = track ?? (shuffleEnabled ? tracks.randomElement()! : tracks[0])
+        playNextIndices = []
+        pendingCycleOrder = nil
+        if shuffleOrder {
+            shuffleEnabled = true
+        }
         if shuffleEnabled {
-            reshuffle(keeping: startTrack)
+            // An explicit tapped song leads the shuffled order; a
+            // plain play-all starts from a random entry.
+            let startQueueIndex = startAtIndex.flatMap {
+                tracks.indices.contains($0) ? $0 : nil
+            } ?? Int.random(in: tracks.indices)
+            var rest = tracks.indices.filter { $0 != startQueueIndex }
+            rest.shuffle()
+            effectiveOrder = [startQueueIndex] + rest
             currentIndex = 0
         } else {
-            currentIndex = tracks.firstIndex(where: { $0.playbackKey == startTrack.playbackKey }) ?? 0
+            effectiveOrder = Array(tracks.indices)
+            currentIndex = startAtIndex.flatMap {
+                tracks.indices.contains($0) ? $0 : nil
+            } ?? 0
         }
-        startPlaying(activeQueue[currentIndex])
+        startEffectivePosition(currentIndex, autoAdvance: false)
     }
 
     func playTrack(_ track: Track) {
-        if let idx = activeQueue.firstIndex(where: { $0.playbackKey == track.playbackKey }) {
+        if let position = effectiveOrder.firstIndex(where: {
+            queue[$0].playbackKey == track.playbackKey
+        }) {
             userPlayBeganToken += 1
-            currentIndex = idx
-            startPlaying(track)
+            jumpToEffectivePosition(position)
         } else {
             play(tracks: [track], source: .none)
         }
@@ -2204,8 +2373,19 @@ final class PlayerService: ObservableObject {
 
     /// Insert a track right after the current one.
     func addToPlayNext(_ track: Track, playNow: Bool = false) {
-        playNextList.append(track)
-        if playNow || currentTrack == nil {
+        if currentTrack == nil || effectiveOrder.isEmpty {
+            // Nothing is playing: the queued song becomes the queue.
+            isFMMode = false
+            queue = [track]
+            effectiveOrder = [0]
+            playNextIndices = []
+            pendingCycleOrder = nil
+            currentIndex = 0
+            startPlaying(track)
+            return
+        }
+        insertPlayNextEntries([track])
+        if playNow {
             advanceToNext(userInitiated: true)
         } else {
             ToastCenter.shared.show(String(localized: "已添加到下一首播放"))
@@ -2216,28 +2396,44 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    /// Appends entries to the queue and splices them into the
+    /// effective order as the play-next block right after the
+    /// current position (FIFO: earlier insertions play first).
+    private func insertPlayNextEntries(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        let base = queue.count
+        queue.append(contentsOf: tracks)
+        let newIndices = Array(base..<(base + tracks.count))
+        let insertPosition = min(
+            max(currentIndex + 1, 0) + playNextIndices.count,
+            effectiveOrder.count
+        )
+        effectiveOrder.insert(contentsOf: newIndices, at: insertPosition)
+        playNextIndices.append(contentsOf: newIndices)
+        pendingCycleOrder = nil
+    }
+
     /// 长按拖动调整即将播放的顺序。`toOffset` 是即将播放列表里的目标位置。
-    /// 重排后统一写回当前队列尾部，保证后续播放顺序与界面一致。
+    /// 重排只动生效序中当前曲之后的一段，原始顺序保持不变。
     func moveUpcoming(fromOffsets: IndexSet, toOffset: Int) {
-        var list = upcomingTracks
-        guard !list.isEmpty else { return }
-        let moving = fromOffsets.sorted().map { list[$0] }
+        guard currentIndex >= 0, currentIndex + 1 < effectiveOrder.count else { return }
+        var segment = Array(effectiveOrder[(currentIndex + 1)...])
+        guard !segment.isEmpty else { return }
+        let moving = fromOffsets.sorted().map { segment[$0] }
         guard !moving.isEmpty else { return }
         for index in fromOffsets.sorted(by: >) {
-            list.remove(at: index)
+            segment.remove(at: index)
         }
         let removed = fromOffsets.filter { $0 < toOffset }.count
-        let target = min(max(toOffset - removed, 0), list.count)
-        list.insert(contentsOf: moving, at: target)
+        let target = min(max(toOffset - removed, 0), segment.count)
+        segment.insert(contentsOf: moving, at: target)
 
-        playNextList = []
-        if shuffleEnabled {
-            let head = Array(shuffledQueue.prefix(max(currentIndex + 1, 0)))
-            shuffledQueue = head + list
-        } else {
-            let head = Array(queue.prefix(max(currentIndex + 1, 0)))
-            queue = head + list
+        effectiveOrder = Array(effectiveOrder[...currentIndex]) + segment
+        if !playNextIndices.isEmpty {
+            let blockSet = Set(playNextIndices)
+            playNextIndices = segment.filter { blockSet.contains($0) }
         }
+        pendingCycleOrder = nil
         publishWidgetSnapshot()
 #if os(iOS)
         refreshLXPreResolves()
@@ -2255,9 +2451,9 @@ final class PlayerService: ObservableObject {
                 ToastCenter.shared.show("没有找到相似歌曲")
                 return
             }
-            let existing = Set((activeQueue + playNextList).map(\.playbackKey))
+            let existing = Set(activeQueue.map(\.playbackKey))
             let fresh = songs.map { $0.normalizedForLXPlayback() }.filter { !existing.contains($0.playbackKey) }
-            playNextList.append(contentsOf: fresh)
+            insertPlayNextEntries(fresh)
             ToastCenter.shared.show("已添加 \(fresh.count) 首相似歌曲到下一首播放")
 #if os(iOS)
             refreshLXPreResolves()
@@ -2339,6 +2535,7 @@ final class PlayerService: ObservableObject {
     }
 
     private func pauseWithFade() {
+        cancelCrossfade()
         isPlaying = false
         AudioSpectrum.shared.reset()
         // 暂停即以当前位置冻结歌词，避免暂停后继续外推。
@@ -2399,25 +2596,40 @@ final class PlayerService: ObservableObject {
     }
 
     func next() {
-        advanceToNext(userInitiated: true)
+        cancelCrossfade()
+        guard crossfadeEnabled else {
+            advanceToNext(userInitiated: true)
+            return
+        }
+        // Manual skips only micro-fade (~0.3 s) against
+        // clicks; the full overlap is for natural ends.
+        fadeVolume(to: 0, duration: 0.15) { [weak self] in
+            guard let self else { return }
+            self.advanceToNext(userInitiated: true)
+            self.fadeVolume(to: 1, duration: 0.3)
+        }
     }
 
     func previous() {
         if isFMMode { return }
-        if progress > 4 || activeQueue.isEmpty {
+        cancelCrossfade()
+        let position = backendHasItem ? livePlaybackTime : progress
+        if position > 3 || effectiveOrder.isEmpty || currentIndex <= 0 {
+            // Past the first seconds (or already at the first
+            // effective entry): restart the current song. Previous
+            // never wraps to the end of the queue.
             seek(to: 0)
             return
         }
-        var idx = currentIndex - 1
-        if idx < 0 {
-            guard repeatMode == .all else {
-                seek(to: 0)
-                return
+        if crossfadeEnabled {
+            fadeVolume(to: 0, duration: 0.15) { [weak self] in
+                guard let self, self.currentIndex > 0 else { return }
+                self.startEffectivePosition(self.currentIndex - 1, autoAdvance: false)
+                self.fadeVolume(to: 1, duration: 0.3)
             }
-            idx = activeQueue.count - 1
+            return
         }
-        currentIndex = idx
-        startPlaying(activeQueue[idx])
+        startEffectivePosition(currentIndex - 1, autoAdvance: false)
     }
 
     /// While the scrubber is dragged, the engine still reports the old
@@ -2453,6 +2665,7 @@ final class PlayerService: ObservableObject {
     /// never piles up requests on a streaming asset.
     func seek(to seconds: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
         guard seconds.isFinite, seconds >= 0 else { return }
+        if !crossfadeStartInFlight { cancelCrossfade() }
         let seconds = duration > 0 ? min(seconds, duration) : seconds
         updateListeningTime()
         listeningAnchor = nil
@@ -2589,21 +2802,45 @@ final class PlayerService: ObservableObject {
     func toggleShuffle() {
         guard !isFMMode else { return }
         shuffleEnabled.toggle()
+        pendingCycleOrder = nil
         if shuffleEnabled {
-            if let current = currentTrack {
-                reshuffle(keeping: current)
-                currentIndex = 0
+            if currentIndex >= 0, effectiveOrder.indices.contains(currentIndex) {
+                // Current song stays pinned at its position: the
+                // heard history keeps its order (so Previous walks
+                // back through what actually played), the play-next
+                // block stays next, everything else shuffles.
+                let history = Array(effectiveOrder[...currentIndex])
+                let historySet = Set(history)
+                let blockSet = Set(playNextIndices)
+                var rest = queue.indices.filter {
+                    !historySet.contains($0) && !blockSet.contains($0)
+                }
+                rest.shuffle()
+                effectiveOrder = history + playNextIndices + rest
             } else if !queue.isEmpty {
-                // A restored queue can exist before the current item is
-                // resolved. Build the shuffled order now instead of leaving
-                // `activeQueue` empty until the next play request.
-                shuffledQueue = queue.shuffled()
+                // A restored queue can exist before the current
+                // item is resolved. Build the shuffled order now
+                // instead of leaving the queue unwalkable.
+                effectiveOrder = Array(queue.indices).shuffled()
                 currentIndex = -1
             }
         } else {
-            if let current = currentTrack {
-                currentIndex = queue.firstIndex(where: { $0.playbackKey == current.playbackKey }) ?? 0
-            } else {
+            if currentIndex >= 0, effectiveOrder.indices.contains(currentIndex) {
+                // Back to the original order, current song pinned;
+                // the play-next block stays right after it.
+                let currentQueueIndex = effectiveOrder[currentIndex]
+                let blockSet = Set(playNextIndices)
+                var order = queue.indices.filter { !blockSet.contains($0) }
+                if let basePosition = order.firstIndex(of: currentQueueIndex) {
+                    order.insert(contentsOf: playNextIndices, at: basePosition + 1)
+                    effectiveOrder = order
+                    currentIndex = basePosition
+                } else {
+                    effectiveOrder = Array(queue.indices)
+                    currentIndex = currentQueueIndex
+                }
+            } else if !queue.isEmpty {
+                effectiveOrder = Array(queue.indices)
                 currentIndex = -1
             }
         }
@@ -2616,59 +2853,19 @@ final class PlayerService: ObservableObject {
     func cycleRepeatMode() {
         guard !isFMMode else { return }
         repeatMode = repeatMode.next
+        pendingCycleOrder = nil
 #if os(iOS)
         refreshLXPreResolves()
 #endif
     }
 
-    /// Single-button mode cycle for the iOS minimal transport row:
-    /// sequential → loop all → loop one → shuffle → sequential.
-    func cyclePlaybackMode() {
-        guard !isFMMode else { return }
-        setPlaybackMode(playbackMode.next)
-    }
-
-    func setPlaybackMode(_ mode: PlaybackMode) {
-        guard !isFMMode else { return }
-        if mode.shuffleEnabled != shuffleEnabled {
-            toggleShuffle()
-        }
-        repeatMode = mode.repeatMode
-        if !queue.isEmpty { persistState() }
-#if os(iOS)
-        refreshLXPreResolves()
-#endif
-    }
-
-    /// Jump to a track in the upcoming list (queue panel click).
-    func jumpTo(_ track: Track) {
-        if let idx = activeQueue.firstIndex(where: { $0.playbackKey == track.playbackKey }) {
-            if idx == currentIndex { return }
-            currentIndex = idx
-            startPlaying(track)
+    /// Removes one upcoming row (by effective position) from
+    /// both the original order and the effective order.
+    func removeUpcoming(atPosition position: Int) {
+        guard effectiveOrder.indices.contains(position), position > currentIndex else {
             return
         }
-        if let nextIdx = playNextList.firstIndex(where: { $0.playbackKey == track.playbackKey }) {
-            playNextList.removeSubrange(0...nextIdx)
-            startPlaying(track, indexUnchanged: true)
-        }
-    }
-
-    func removeFromUpcoming(_ track: Track) {
-        guard track.playbackKey != currentTrack?.playbackKey else { return }
-        if let idx = playNextList.firstIndex(where: { $0.playbackKey == track.playbackKey }) {
-            playNextList.remove(at: idx)
-#if os(iOS)
-            refreshLXPreResolves()
-#endif
-            return
-        }
-        if let idx = queue.firstIndex(where: { $0.playbackKey == track.playbackKey }), idx != currentIndex || shuffleEnabled {
-            queue.remove(at: idx)
-        }
-        if let idx = shuffledQueue.firstIndex(where: { $0.playbackKey == track.playbackKey }) {
-            shuffledQueue.remove(at: idx)
-        }
+        removeQueueEntries([effectiveOrder[position]])
 #if os(iOS)
         refreshLXPreResolves()
 #endif
@@ -2690,8 +2887,9 @@ final class PlayerService: ObservableObject {
         shuffleEnabled = false
         repeatMode = .off
         queue = []
-        shuffledQueue = []
-        playNextList = []
+        effectiveOrder = []
+        playNextIndices = []
+        pendingCycleOrder = nil
         currentIndex = -1
         source = .none
         Task { await fmAdvance() }
@@ -2786,38 +2984,204 @@ final class PlayerService: ObservableObject {
             Task { await fmAdvance() }
             return
         }
-        if !playNextList.isEmpty {
-            let track = playNextList.removeFirst()
-            startPlaying(track, indexUnchanged: true, autoAdvance: !userInitiated)
+        guard !effectiveOrder.isEmpty, currentIndex >= 0 else { return }
+        let nextPosition = currentIndex + 1
+        if nextPosition < effectiveOrder.count {
+            startEffectivePosition(nextPosition, autoAdvance: !userInitiated)
             return
         }
-        guard !activeQueue.isEmpty else { return }
-        var idx = currentIndex + 1
-        if idx >= activeQueue.count {
-            guard repeatMode == .all else {
-                if userInitiated {
-                    ToastCenter.shared.show(String(localized: "已经是最后一首了"))
-                } else {
-                    isPlaying = false
-                    handoffAwaitingFirstAudio = false
-                    // 队列自然播完：把进度归零再持久化，下次启动不会又停在
-                    // 结尾位置（否则会显示成上一次听完时的进度）。
-                    progress = 0
-                    refreshLyricsSync()
-                    NowPlayingManager.shared.updateElapsed(0, rate: 0)
-                    savePlaybackProgress()
-                    DiagnosticLogStore.shared.append(
-                        level: .info, category: "后台衔接",
-                        message: "队列播完，正常结束",
-                        detail: "最后一首结束且未开启列表循环，锁屏状态已同步为暂停。")
-                    endHandoffBackgroundTask(reason: "队列结束")
+        // At the last effective entry. Repeat-one natural ends
+        // never reach here (handleItemEnded replays in place);
+        // a repeat-one advance is a manual skip or a failure
+        // skip, and wraps like repeat-all.
+        switch repeatMode {
+        case .off:
+            if userInitiated {
+                ToastCenter.shared.show(String(localized: "已经是最后一首了"))
+            } else if autoPlayEnabled, autoPlayAvailable {
+                // AutoPlay: fetch the next similar batch and keep
+                // playing; a failed fetch stops with the real
+                // reason instead of retrying forever.
+                beginHandoffBackgroundTask(reason: "自动续播取歌")
+                autoPlayFetchTask?.cancel()
+                autoPlayFetchTask = Task { [weak self] in
+                    guard let self else { return }
+                    let appended = await self.fetchAndAppendAutoPlayBatch()
+                    guard !Task.isCancelled else { return }
+                    self.autoPlayFetchTask = nil
+                    // The user may have paused while the batch
+                    // was fetching: keep the appended songs but
+                    // do not restart playback behind their back.
+                    guard self.isPlaying else { return }
+                    if appended > 0, self.currentIndex + 1 < self.effectiveOrder.count {
+                        self.startEffectivePosition(self.currentIndex + 1, autoAdvance: true)
+                    } else {
+                        self.stopAtQueueEnd()
+                    }
                 }
-                return
+            } else {
+                stopAtQueueEnd()
             }
-            idx = 0
+        case .all:
+            if shuffleEnabled {
+                effectiveOrder = consumeCycleOrder()
+            }
+            startEffectivePosition(0, autoAdvance: !userInitiated)
+        case .one:
+            startEffectivePosition(0, autoAdvance: !userInitiated)
         }
-        currentIndex = idx
-        startPlaying(activeQueue[idx], autoAdvance: !userInitiated)
+    }
+
+    /// Natural queue end with repeat off (and no AutoPlay
+    /// batch forthcoming): settle state, lock screen and the
+    /// handoff background task together.
+    private func stopAtQueueEnd() {
+        isPlaying = false
+        handoffAwaitingFirstAudio = false
+        // 队列自然播完：把进度归零再持久化，下次启动不会又停在
+        // 结尾位置（否则会显示成上一次听完时的进度）。
+        progress = 0
+        refreshLyricsSync()
+        NowPlayingManager.shared.updateElapsed(0, rate: 0)
+        savePlaybackProgress()
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "后台衔接",
+            message: "队列播完，正常结束",
+            detail: "最后一首结束且未开启列表循环，锁屏状态已同步为暂停。")
+        endHandoffBackgroundTask(reason: "队列结束")
+    }
+
+    // MARK: - AutoPlay （自动续播）
+
+    private var autoPlayFetchTask: Task<Void, Never>?
+
+    /// Prefetch trigger: entering the last two effective
+    /// positions with repeat off fetches the next similar batch
+    /// early, so the queue page shows the continuation and the
+    /// handoff never waits on the network. One retry max.
+    private func prefetchAutoPlayIfNeeded() {
+        guard autoPlayEnabled, autoPlayAvailable, repeatMode == .off,
+              !isFMMode, currentIndex >= 0,
+              effectiveOrder.count - currentIndex <= 2,
+              autoPlayFetchTask == nil else { return }
+        autoPlayFetchTask = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.fetchAndAppendAutoPlayBatch()
+            if !Task.isCancelled { self.autoPlayFetchTask = nil }
+        }
+    }
+
+    /// Fetches one similar batch seeded by the queue tail and
+    /// appends it to both orders. Returns how many songs were
+    /// appended. Sources: NetEase official similar songs;
+    /// QQ/Kugou/Qishui official recommendation batches with
+    /// same-artist songs first (those catalogues expose no
+    /// per-song similar endpoint in this app).
+    private func fetchAndAppendAutoPlayBatch() async -> Int {
+        guard let seed = autoPlaySeedTrack,
+              let platform = Self.autoPlayPlatform(for: seed) else { return 0 }
+        let existing = Set(activeQueue.map(\.playbackKey))
+        var fetched: [Track] = []
+        var failureReason: String?
+        for attempt in 0..<2 {
+            do {
+                switch platform {
+                case .wy:
+                    var seedID: Int? = seed.id > 0 ? seed.id : nil
+                    if seedID == nil {
+                        seedID = try? await NeteaseAPI.matchingSong(for: seed, requireDuration: false)?.id
+                    }
+                    guard let seedID else { throw AutoPlayFetchError.noSeed }
+                    fetched = try await NeteaseAPI.similarSongs(id: seedID, limit: 20)
+                case .tx, .kg, .sd:
+                    let batch = try await LXCatalogService.recommendedTracks(platform: platform, limit: 30)
+                    let seedArtists = Set(seed.artists.map(\.name))
+                    fetched = batch.sorted { lhs, rhs in
+                        let lhsSame = lhs.artists.contains { seedArtists.contains($0.name) }
+                        let rhsSame = rhs.artists.contains { seedArtists.contains($0.name) }
+                        return lhsSame && !rhsSame
+                    }
+                case .aggregate:
+                    throw AutoPlayFetchError.noSeed
+                }
+                failureReason = nil
+                break
+            } catch {
+                failureReason = error.localizedDescription
+                if attempt == 0 {
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+        }
+        let fresh = fetched
+            .map { $0.normalizedForLXPlayback() }
+            .filter { !existing.contains($0.playbackKey) }
+        let batch = Array(fresh.prefix(15))
+        guard !batch.isEmpty else {
+            if let failureReason {
+                ToastCenter.shared.show("自动续播取歌失败：\(failureReason)")
+            } else {
+                ToastCenter.shared.show("自动续播没有找到新的相似歌曲")
+            }
+            return 0
+        }
+        appendAutoPlayBatch(batch)
+        return batch.count
+    }
+
+    private enum AutoPlayFetchError: LocalizedError {
+        case noSeed
+        var errorDescription: String? { "没有可用的相似歌曲种子" }
+    }
+
+    /// Appends an AutoPlay batch to the queue tail. Under
+    /// shuffle the batch is internally shuffled; appended
+    /// songs are ordinary queue entries (deletable, movable,
+    /// covered by pre-resolve and cover prefetch).
+    private func appendAutoPlayBatch(_ batch: [Track]) {
+        guard !batch.isEmpty else { return }
+        let base = queue.count
+        queue.append(contentsOf: batch)
+        var newIndices = Array(base..<(base + batch.count))
+        if shuffleEnabled { newIndices.shuffle() }
+        effectiveOrder.append(contentsOf: newIndices)
+        pendingCycleOrder = nil
+        persistState()
+        publishWidgetSnapshot()
+#if os(iOS)
+        refreshLXPreResolves()
+#endif
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "自动续播",
+            message: "已追加 \(batch.count) 首相似歌曲",
+            detail: "队列共 \(queue.count) 首，继续播放。")
+    }
+
+    /// The next shuffle cycle: a fresh permutation whose first
+    /// entry is not the song that just finished the previous
+    /// cycle (when the queue holds more than one entry).
+    private func makeCycleOrder() -> [Int] {
+        var order = Array(queue.indices).shuffled()
+        if order.count > 1, let lastPlayed = effectiveOrder.last,
+           order.first == lastPlayed {
+            order.swapAt(0, 1)
+        }
+        return order
+    }
+
+    /// The pending cycle order, generated once and shared by
+    /// next-track peeking (pre-resolve / cover prefetch) and the
+    /// actual wrap, so preparation targets the real landing.
+    private func pendingCycleOrderForPeek() -> [Int] {
+        if let pendingCycleOrder { return pendingCycleOrder }
+        let order = makeCycleOrder()
+        pendingCycleOrder = order
+        return order
+    }
+
+    private func consumeCycleOrder() -> [Int] {
+        defer { pendingCycleOrder = nil }
+        return pendingCycleOrder ?? makeCycleOrder()
     }
 
     private func handleItemEnded() {
@@ -2836,7 +3200,8 @@ final class PlayerService: ObservableObject {
             message: "曲末事件，开始衔接",
             detail: endDetailLines.joined(separator: "\n"))
         scrobbleIfNeeded(completed: true)
-        if sleepTimer.consumeEndOfCurrentTrack() {
+        if sleepStopAtTrackEnd || sleepTimer.consumeEndOfCurrentTrack() {
+            sleepStopAtTrackEnd = false
             progress = duration
             updateSystemLyric()
             pause()
@@ -2862,41 +3227,191 @@ final class PlayerService: ObservableObject {
         advanceToNext(userInitiated: false)
     }
 
-    // MARK: - Background handoff machinery
+    // MARK: - Crossfade （歌曲过渡）
 
-    /// The track `advanceToNext` would start, without mutating the
-    /// queue. Mirrors its order: FM upcoming, play-next list, queue
-    /// successor, repeat-all wrap.
-    private func peekNextTrack() -> Track? {
-        if isFMMode { return fmUpcoming.first }
-        if let first = playNextList.first { return first }
-        guard !activeQueue.isEmpty, currentIndex >= 0 else { return nil }
-        let idx = currentIndex + 1
-        if idx < activeQueue.count { return activeQueue[idx] }
-        return repeatMode == .all ? activeQueue.first : nil
+    /// Secondary player carrying the outgoing track's tail
+    /// while the incoming track starts on the main chain.
+    private var crossfadeOutgoingPlayer: AVPlayer?
+    private var crossfadeOutgoingEngine: EngineAudioPlayer?
+    private var crossfadeRampTask: Task<Void, Never>?
+    /// resolveGeneration whose crossfade already began, so the
+    /// per-tick trigger fires once per track.
+    private var crossfadeBeganGeneration = -1
+    /// The crossfade trigger consumed the sleep timer's
+    /// end-of-track stop; the natural end must honour it.
+    private var sleepStopAtTrackEnd = false
+    /// True while a crossfade-initiated start is in flight, so
+    /// startPlaying does not cancel the outgoing tail it owns.
+    private var crossfadeStartInFlight = false
+
+    private var crossfadeActive: Bool {
+        crossfadeOutgoingPlayer != nil || crossfadeOutgoingEngine != nil
     }
 
-    /// The next `limit` tracks `advanceToNext` would start, in
-    /// order, without mutating the queue. Mirrors
-    /// `peekNextTrack` (FM upcoming, play-next list, queue
-    /// successors, repeat-all wrap); repeat-one has no next.
+    /// Begins the overlap when the remaining time enters the
+    /// crossfade window: the outgoing tail moves to a
+    /// secondary player (AVPlayer chain: second AVPlayer on
+    /// the same asset; engine chain: second EngineAudioPlayer
+    /// on the same URL) and ramps down while the incoming
+    /// track starts on the main chain and ramps up. The
+    /// current track switches at overlap start, so lyrics,
+    /// Now Playing and the scrubber follow the incoming song.
+    private func beginCrossfadeIfNeeded() {
+        guard crossfadeEnabled, crossfadeDuration > 0, isPlaying,
+              backendHasItem, currentTrack != nil,
+              crossfadeBeganGeneration != resolveGeneration,
+              !crossfadeActive, !isFMMode else { return }
+        // A natural target must exist (repeat-one replays,
+        // repeat-all wraps, AutoPlay batches are prefetched
+        // into the queue before this point).
+        guard peekNextTrack() != nil else { return }
+        // The sleep timer's end-of-track stop wins over the
+        // transition: consume it here and let the natural end
+        // honour it instead of crossfading past it.
+        if sleepTimer.consumeEndOfCurrentTrack() {
+            sleepStopAtTrackEnd = true
+            crossfadeBeganGeneration = resolveGeneration
+            return
+        }
+        guard captureCrossfadeTail() else { return }
+        crossfadeBeganGeneration = resolveGeneration
+        let overlap = crossfadeDuration
+        crossfadeStartInFlight = true
+        if repeatMode == .one {
+            resetListeningSession()
+            if let track = currentTrack { beginListeningStart(track: track) }
+            seek(to: 0)
+            backendPlay()
+            isPlaying = true
+            endHandledGeneration = -1
+        } else {
+            advanceToNext(userInitiated: false)
+        }
+        crossfadeStartInFlight = false
+        rampCrossfade(duration: overlap)
+    }
+
+    /// Moves the outgoing tail onto a secondary player at the
+    /// current position. Returns false when no tail can be
+    /// captured (no resolved URL / no item), in which case
+    /// the natural end performs the ordinary handoff.
+    private func captureCrossfadeTail() -> Bool {
+        let position = livePlaybackTime
+        let rate = playbackRate
+#if os(iOS)
+        if activeBackend == .engine {
+            guard let url = currentResolvedURL else { return false }
+            let tail = EngineAudioPlayer()
+            tail.onEvent = nil
+            crossfadeOutgoingEngine = tail
+            tail.setGain(1)
+            Task { await tail.load(url: url, logLabel: "crossfade-tail", startAt: position, rate: rate, autoplay: true) }
+            return true
+        }
+#endif
+        guard let url = currentResolvedURL else { return false }
+        let asset = AVURLAsset(url: url)
+        let item = AVPlayerItem(asset: asset)
+        let tail = AVPlayer(playerItem: item)
+        tail.volume = 1
+        crossfadeOutgoingPlayer = tail
+        tail.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                  toleranceBefore: CMTime(seconds: 0.25, preferredTimescale: 600),
+                  toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600)) { _ in
+            Task { @MainActor in tail.playImmediately(atRate: rate) }
+        }
+        return true
+    }
+
+    /// Equal-power-ish ramp: outgoing 1→0 while the main
+    /// chain's gain goes 0→1 across the overlap. The main
+    /// chain gain is driven through backendGain so both
+    /// chains (AVPlayer volume / engine mixer gain) follow.
+    private func rampCrossfade(duration: Double) {
+        crossfadeRampTask?.cancel()
+        backendGain = 0
+        crossfadeRampTask = Task { @MainActor [weak self] in
+            let steps = 24
+            for step in 1...steps {
+                try? await Task.sleep(nanoseconds: UInt64(duration / Double(steps) * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                let fraction = Float(step) / Float(steps)
+                self.backendGain = fraction
+                self.crossfadeOutgoingPlayer?.volume = 1 - fraction
+                self.crossfadeOutgoingEngine?.setGain(1 - fraction)
+            }
+            self?.finishCrossfade()
+        }
+    }
+
+    private func finishCrossfade() {
+        crossfadeRampTask?.cancel()
+        crossfadeRampTask = nil
+        crossfadeOutgoingPlayer?.pause()
+        crossfadeOutgoingPlayer?.replaceCurrentItem(with: nil)
+        crossfadeOutgoingPlayer = nil
+        crossfadeOutgoingEngine?.stop()
+        crossfadeOutgoingEngine = nil
+        if isPlaying { backendGain = 1 }
+    }
+
+    /// Cancels any in-flight overlap and settles on the main
+    /// chain: outgoing tail stops, gain returns to unity (or
+    /// the pause fade owns it). Called on pause, seek, manual
+    /// skips and when crossfade is switched off.
+    private func cancelCrossfade() {
+        guard crossfadeActive || crossfadeRampTask != nil else { return }
+        finishCrossfade()
+    }
+
+    // MARK: - Background handoff machinery
+
+    /// The track a natural advance would start, without
+    /// mutating playback state. Mirrors `advanceToNext`:
+    /// FM upcoming, repeat-one replay, effective successor,
+    /// repeat-all wrap (reshuffled cycle under shuffle).
+    private func peekNextTrack() -> Track? {
+        if isFMMode { return fmUpcoming.first }
+        guard !effectiveOrder.isEmpty, currentIndex >= 0 else { return nil }
+        if repeatMode == .one { return queue[effectiveOrder[currentIndex]] }
+        let nextPosition = currentIndex + 1
+        if nextPosition < effectiveOrder.count {
+            return queue[effectiveOrder[nextPosition]]
+        }
+        guard repeatMode == .all else { return nil }
+        if shuffleEnabled {
+            return pendingCycleOrderForPeek().first.map { queue[$0] }
+        }
+        return queue[effectiveOrder[0]]
+    }
+
+    /// Natural-advance target for cover prefetch and other
+    /// next-track preparation outside the service.
+    var naturalNextTrack: Track? { peekNextTrack() }
+
+    /// The next `limit` tracks a natural advance would start,
+    /// in order, without mutating playback state. Repeat-one
+    /// has no next (the current song replays), so pre-resolve
+    /// windows stay empty under it.
     private func peekUpcomingTracks(limit: Int) -> [Track] {
         if repeatMode == .one, !isFMMode { return [] }
         if isFMMode { return Array(fmUpcoming.prefix(limit)) }
+        guard !effectiveOrder.isEmpty, currentIndex >= 0, limit > 0 else { return [] }
+        let currentQueueIndex = effectiveOrder[currentIndex]
         var result: [Track] = []
-        result.append(contentsOf: playNextList.prefix(limit))
-        guard result.count < limit, !activeQueue.isEmpty, currentIndex >= 0 else {
-            return result
-        }
-        var idx = currentIndex + 1
+        var cycle = effectiveOrder
+        var position = currentIndex + 1
         while result.count < limit {
-            if idx >= activeQueue.count {
+            if position >= cycle.count {
                 guard repeatMode == .all else { break }
-                idx = 0
+                cycle = shuffleEnabled ? pendingCycleOrderForPeek() : effectiveOrder
+                position = 0
+                if cycle.isEmpty { break }
             }
-            if idx == currentIndex { break }
-            result.append(activeQueue[idx])
-            idx += 1
+            let queueIndex = cycle[position]
+            if queueIndex == currentQueueIndex { break }
+            result.append(queue[queueIndex])
+            position += 1
         }
         return result
     }
@@ -2959,11 +3474,19 @@ final class PlayerService: ObservableObject {
 #endif
         let remaining = duration - position
         guard remaining > 0 else { return }
-        if remaining <= 20 {
+        // With crossfade on, the next track must be ready
+        // before the overlap starts: preparation begins at
+        // crossfade duration + margin instead of the last 20 s.
+        let prepareWindow = crossfadeEnabled ? max(20, crossfadeDuration + 8) : 20
+        if remaining <= prepareWindow {
             schedulePreResolveIfNeeded(remaining: remaining)
         }
         if remaining <= 3 {
             armEndWatchdog(remaining: remaining)
+        }
+        prefetchAutoPlayIfNeeded()
+        if crossfadeEnabled, remaining <= crossfadeDuration {
+            beginCrossfadeIfNeeded()
         }
     }
 
@@ -3354,6 +3877,7 @@ final class PlayerService: ObservableObject {
                               resumeAt: TimeInterval? = nil,
                               preserveTrackQualityOverride: Bool = false,
                               autoAdvance: Bool = false) {
+        if !crossfadeStartInFlight { cancelCrossfade() }
         resolveTask?.cancel()
         lyricsTask?.cancel()
         let track = track.normalizedForLXPlayback()
@@ -5081,14 +5605,6 @@ final class PlayerService: ObservableObject {
         syncListeningFinish(sourceID: sourceID, seconds: reported)
     }
 
-    // MARK: - Shuffle helpers
-
-    private func reshuffle(keeping first: Track) {
-        var rest = queue.filter { $0.playbackKey != first.playbackKey }
-        rest.shuffle()
-        shuffledQueue = [first] + rest
-    }
-
     // MARK: - Persistence
 
     private static let recentContextsLimit = 6
@@ -5178,6 +5694,13 @@ final class PlayerService: ObservableObject {
         var currentKey: String?
         var repeatMode: String
         var shuffle: Bool
+        /// Effective order (queue indices), current position in
+        /// it, and pending play-next entries. Optional so state
+        /// files from before the index-based queue still decode;
+        /// restore rebuilds the order when they are absent.
+        var effectiveOrder: [Int]? = nil
+        var currentPosition: Int? = nil
+        var playNextIndices: [Int]? = nil
         /// Optional so state files written before recents existed still decode.
         var recentContexts: [PlayContext]?
         var recentTracks: [Track]?
@@ -5265,6 +5788,9 @@ final class PlayerService: ObservableObject {
             currentKey: currentTrack?.playbackKey,
             repeatMode: repeatMode.rawValue,
             shuffle: shuffleEnabled,
+            effectiveOrder: effectiveOrder,
+            currentPosition: currentIndex >= 0 ? currentIndex : nil,
+            playNextIndices: playNextIndices,
             recentContexts: recentContexts,
             recentTracks: recentTracks,
             currentTime: progress
@@ -5375,7 +5901,8 @@ final class PlayerService: ObservableObject {
             // 迷你栏与自动起播仍可用（切歌等队列功能降级）。
             if let track = currentTrack, queue.isEmpty {
                 queue = [track]
-                shuffledQueue = [track]
+                effectiveOrder = [0]
+                playNextIndices = []
                 currentIndex = 0
             }
             autoplayAfterLaunchRestoreIfNeeded()
@@ -5391,7 +5918,8 @@ final class PlayerService: ObservableObject {
         guard !state.queue.isEmpty else {
             if let track = currentTrack, queue.isEmpty {
                 queue = [track]
-                shuffledQueue = [track]
+                effectiveOrder = [0]
+                playNextIndices = []
                 currentIndex = 0
             }
             autoplayAfterLaunchRestoreIfNeeded()
@@ -5412,15 +5940,51 @@ final class PlayerService: ObservableObject {
             recentTracks = Array(seeded.prefix(Self.recentTracksLimit))
         }
         shuffleEnabled = state.shuffle
-        if shuffleEnabled {
-            shuffledQueue = queue.shuffled()
-        }
-        let restoredIndex = state.currentKey.flatMap { key in
-            activeQueue.firstIndex(where: { $0.playbackKey == key })
+        pendingCycleOrder = nil
+        // Restore the saved effective order when it is still a
+        // permutation of the restored queue; older state files
+        // (and truncated queues) rebuild it around the current
+        // song instead.
+        let savedOrder = state.effectiveOrder
+        let orderIsValid = savedOrder.map {
+            $0.count == queue.count && Set($0) == Set(queue.indices)
+        } ?? false
+        let restoredQueueIndex = state.currentKey.flatMap { key in
+            queue.firstIndex { $0.playbackKey == key }
         } ?? state.currentID.flatMap { id in
-            activeQueue.firstIndex(where: { $0.id == id })
+            queue.firstIndex { $0.id == id }
         }
-        if let idx = restoredIndex {
+        if orderIsValid, let savedOrder {
+            effectiveOrder = savedOrder
+            playNextIndices = (state.playNextIndices ?? []).filter {
+                queue.indices.contains($0)
+            }
+        } else {
+            playNextIndices = []
+            if shuffleEnabled {
+                if let restoredQueueIndex {
+                    var rest = queue.indices.filter { $0 != restoredQueueIndex }
+                    rest.shuffle()
+                    effectiveOrder = [restoredQueueIndex] + rest
+                } else {
+                    effectiveOrder = Array(queue.indices).shuffled()
+                }
+            } else {
+                effectiveOrder = Array(queue.indices)
+            }
+        }
+        let restoredPosition: Int? = {
+            if orderIsValid, let savedPosition = state.currentPosition,
+               effectiveOrder.indices.contains(savedPosition),
+               state.currentKey == nil
+                || queue[effectiveOrder[savedPosition]].playbackKey == state.currentKey {
+                return savedPosition
+            }
+            return restoredQueueIndex.flatMap { queueIndex in
+                effectiveOrder.firstIndex(of: queueIndex)
+            }
+        }()
+        if let idx = restoredPosition {
             currentIndex = idx
             currentTrack = activeQueue[idx]
             duration = activeQueue[idx].duration
@@ -5437,7 +6001,8 @@ final class PlayerService: ObservableObject {
             // 状态队列里找不到快照曲目（队列已被改写）：快照
             // 曲目单曲成队保底，不丢当前曲。
             queue = [track]
-            shuffledQueue = [track]
+            effectiveOrder = [0]
+            playNextIndices = []
             currentIndex = 0
         }
         autoplayAfterLaunchRestoreIfNeeded()

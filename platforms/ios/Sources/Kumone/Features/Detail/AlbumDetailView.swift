@@ -166,6 +166,7 @@ struct AlbumDetailView: View {
             } else {
                 TrackListView(
                     tracks: filteredTracks,
+                    queueTracks: tracks,
                     style: .playlist,
                     source: .album(albumID),
                     context: .album(id: albumID, name: album.name),
@@ -306,9 +307,11 @@ struct AlbumDetailView: View {
 
     private func playAll(_ album: AlbumDetail, shuffled: Bool) {
         guard !tracks.isEmpty else { return }
-        player.play(tracks: shuffled ? tracks.shuffled() : tracks,
+        player.play(tracks: tracks,
                     source: .album(albumID),
-                    context: .album(id: albumID, name: album.name))
+                    startAtIndex: nil,
+                    context: .album(id: albumID, name: album.name),
+                    shuffleOrder: shuffled)
     }
 
     private func toggleFavorite(_ album: AlbumDetail) {

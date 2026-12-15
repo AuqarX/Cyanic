@@ -94,7 +94,7 @@ struct MiniPlayerBar: View {
         // #91 左组（封面+歌名/歌手）整体右移：左内边距加大，
         // 右端按钮内边距与安全区口径不变。
         .padding(.leading, isInline ? 12 : 17)
-        .padding(.trailing, isInline ? 8 : 12)
+        .padding(.trailing, isInline ? 12 : 12)
         .padding(.vertical, isInline ? 4 : 8)
         .frame(maxWidth: .infinity)
         .contentShape(.rect)
@@ -111,7 +111,9 @@ struct MiniPlayerBar: View {
         .matchedTransitionSource(id: transitionID, in: transitionNamespace)
     }
 
-    /// 播放/下一首键组：播放字形在命中框内右对齐、组内
+    /// 播放/下一首键组：展开态播放字形在命中框内右对齐；
+    /// inline 态（与底栏并排）字形居中、右内边距 12，字形
+    /// 合计左移约 15pt 不再贴右边缘，命中框仍 36。组内
     /// 间距收紧，视觉间距约 18pt（#94 前居中字形间距
     /// 约 36pt 显得空）；命中框仍 44（inline 36），播放
     /// 字形恒大于下一首。缓冲转圈与播放字形同右对齐，
@@ -121,7 +123,7 @@ struct MiniPlayerBar: View {
             if player.isBuffering {
                 ProgressView()
                     .controlSize(.small)
-                    .frame(width: buttonHitSize, height: buttonHitSize, alignment: .trailing)
+                    .frame(width: buttonHitSize, height: buttonHitSize, alignment: isInline ? .center : .trailing)
             } else {
                 playPauseButton
             }
@@ -152,7 +154,7 @@ struct MiniPlayerBar: View {
                         : .snappy(duration: 0.2, extraBounce: 0),
                     value: player.isPlaying
                 )
-                .frame(width: buttonHitSize, height: buttonHitSize, alignment: .trailing)
+                .frame(width: buttonHitSize, height: buttonHitSize, alignment: isInline ? .center : .trailing)
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)

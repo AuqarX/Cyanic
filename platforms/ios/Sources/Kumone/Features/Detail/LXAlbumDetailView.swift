@@ -199,6 +199,7 @@ struct LXAlbumDetailView: View {
                 } else {
                     TrackListView(
                         tracks: filteredTracks,
+                        queueTracks: model.tracks,
                         style: .playlist,
                         showsSummary: false,
                         showsBatchDownload: false
@@ -274,8 +275,9 @@ struct LXAlbumDetailView: View {
 
     private func playAll(shuffled: Bool) {
         guard !model.tracks.isEmpty else { return }
-        player.play(tracks: shuffled ? model.tracks.shuffled() : model.tracks,
-                    source: .none, context: .recents)
+        player.play(tracks: model.tracks,
+                    source: .none, startAtIndex: nil, context: .recents,
+                    shuffleOrder: shuffled)
     }
 
     private func toggleFavorite() {

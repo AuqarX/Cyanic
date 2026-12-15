@@ -145,6 +145,22 @@ final class FavoritesStore: ObservableObject {
         return true
     }
 
+    /// Explicitly sets a track's local favorite state. Official-sync
+    /// paths use this after the official write reads back verified,
+    /// so the local mirror never leads the official state.
+    func setTrack(_ track: Track, liked: Bool) {
+        ensureLoadedForMutation()
+        if liked {
+            if !tracks.contains(where: { $0.playbackKey == track.playbackKey }) {
+                tracks.insert(track, at: 0)
+                persistTracks()
+            }
+        } else if tracks.contains(where: { $0.playbackKey == track.playbackKey }) {
+            tracks.removeAll { $0.playbackKey == track.playbackKey }
+            persistTracks()
+        }
+    }
+
     /// Used by the backup importer.  De-duplicate by playbackKey so an older
     /// backup cannot create repeated rows after a newer local favorite exists.
     func replaceTracks(_ newTracks: [Track]) {

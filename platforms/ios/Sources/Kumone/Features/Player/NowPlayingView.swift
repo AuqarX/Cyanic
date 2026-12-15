@@ -73,6 +73,12 @@ struct NowPlayingView: View {
     /// 拖动进度期间不收起。仅 iOS 非嵌入（iPad 双栏常驻）时生效
     /// （状态跨平台声明，macOS 上恒为不收起）。
     @State private var controlsHidden = false
+    /// 队列/歌词开合时歌名行（含星星与 •••）的连续形变命名空间。
+    @Namespace private var headerMorphNamespace
+    /// 唱片模式唱盘→头部小唱片的形变命名空间。
+    @Namespace private var vinylMorphNamespace
+    /// 头部小唱片的旋转状态：与唱盘同速续转，形变不跳角。
+    @State private var vinylHeaderRotation = RecordRotationState()
     /// 封顶下沉计算用的实测高度（封面组/唱盘组/控件簇/标题行）：
     /// 控件收起后其高度偏好消失，合并时保留最后一次实测值。
     @State private var playerMeasuredHeights: [PlayerHeightSlot: CGFloat] = [:]
@@ -216,6 +222,11 @@ struct NowPlayingView: View {
                     #endif
 
                     if !(isCompact && settings.nowPlayingMode == .immersive) {
+                        TrackFavoriteStarButton(
+                            controlsHidden: controlsHidden,
+                            onControlsInteraction: { noteControlsInteraction() },
+                            showsBackground: moreMenuShowsBackground
+                        )
                         nowPlayingMoreMenu
                     }
                 }
@@ -1027,6 +1038,28 @@ struct NowPlayingView: View {
         #endif
     }
 
+    /// 唱片架队列按钮：官方高亮（打开=白圆+深图标），
+    /// 悬浮在控件簇上方右端，不挤动底部控件。
+    private var shelfQueueButton: some View {
+        Button {
+            noteControlsInteraction()
+            withAnimation(ImmersiveArtworkTransition.animation) {
+                showQueueOnMobile.toggle()
+            }
+        } label: {
+            Image(systemName: "list.bullet")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(showQueueOnMobile ? Color.black.opacity(0.85) : .white.opacity(0.85))
+                .frame(width: 36, height: 36)
+                .background(showQueueOnMobile ? Color.white : Color.white.opacity(0.14), in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable)
+        .accessibilityLabel(showQueueOnMobile ? "关闭播放队列" : "显示播放队列")
+        .accessibilityAddTraits(showQueueOnMobile ? .isSelected : [])
+    }
+
     /// 唱片架顶部：歌名/歌手跟随聚焦的唱片（不触发播放）。
     private var shelfTrackHeader: some View {
         let track = shelfFocusTrack
@@ -1077,6 +1110,11 @@ struct NowPlayingView: View {
                     isInterfaceHidden: controlsHidden,
                     onInterfaceInteraction: { noteControlsInteraction() }
                 )
+                .overlay(alignment: .bottomLeading) {
+                    LyricsTranslationToggleButton()
+                        .padding(.leading, 16)
+                        .padding(.bottom, 16)
+                }
             } else if let track = shelfFocusTrack, let lines = shelfFocusLyrics[track.id] {
                 // Static preview of a non-playing track: plain rows, no seek.
                 ScrollView(.vertical, showsIndicators: false) {
@@ -1142,10 +1180,14 @@ struct NowPlayingView: View {
         let headerInset: CGFloat = (embedded && !fillsWindow) ? 28 : 78
         return VStack(spacing: 2) {
             shelfTrackHeader
-                .padding(.horizontal, headerInset)
+                .padding(.leading, showQueueOnMobile ? 84 : headerInset)
+                .padding(.trailing, max(headerInset, 116))
                 .padding(.top, 6)
                 .offset(y: shelfIsPad ? (fillsWindow ? 20 : 8) : 0)
 
+            // 队列开合形变：同一 SCNView 连续收缩/放大，
+            // 打开时整架缩到头部小封面位（居中封面随之落位），
+            // 不重建 3D 场景、无双影。
             RecordShelfView(
                 tracks: player.activeQueue,
                 currentIndex: player.currentIndex,
@@ -1153,12 +1195,22 @@ struct NowPlayingView: View {
                 wide: shelfIsPad && fillsWindow,
                 landscape: size.width > size.height,
                 isPad: shelfIsPad,
+                centerCoverScale: player.isPlaying ? 1 : 0.733,
                 onSelect: player.playQueueIndex,
                 onFocus: { index in
                     if shelfFocus != index { shelfFocus = index }
                 }
             )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(
+                width: showQueueOnMobile ? 56 : nil,
+                height: showQueueOnMobile ? 56 : nil
+            )
+            .frame(
+                maxWidth: .infinity,
+                maxHeight: showQueueOnMobile ? 8 : .infinity,
+                alignment: showQueueOnMobile ? .topLeading : .center
+            )
+            .offset(y: showQueueOnMobile ? -56 : 0)
             .mask {
                 LinearGradient(stops: [
                     .init(color: shelfIsPad ? .clear : .black, location: 0),
@@ -1169,8 +1221,19 @@ struct NowPlayingView: View {
             }
             .padding(.horizontal, !shelfIsPad && landscape ? -18 : 0)
             .clipped()
+            .allowsHitTesting(!showQueueOnMobile)
 
-            if showsSideLyrics {
+            if showQueueOnMobile {
+                CompactQueueContent()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, 16)
+                    .transition(.asymmetric(
+                        insertion: .opacity
+                            .combined(with: .offset(y: 14))
+                            .animation(.spring(response: 0.38, dampingFraction: 0.9).delay(0.06)),
+                        removal: .opacity.animation(.easeOut(duration: 0.16))
+                    ))
+            } else if showsSideLyrics {
                 // 歌词已经移到右侧栏，这里只留一点缝给底部控件。
                 Color.clear.frame(height: 8)
             } else {
@@ -1216,6 +1279,11 @@ struct NowPlayingView: View {
         .padding(.bottom, shelfIsPad ? (fillsWindow ? 26 : 6) : 0)
         .frame(width: size.width, height: size.height, alignment: .top)
         .clipped()
+        .overlay(alignment: .bottomTrailing) {
+            shelfQueueButton
+                .padding(.trailing, 18)
+                .padding(.bottom, controlsHeight + 12)
+        }
     }
 
     /// 聚焦到非当前播放曲目时，单独拉一份歌词做预览（只展示，不播放）。
@@ -1356,7 +1424,8 @@ struct NowPlayingView: View {
         VStack(spacing: 14) {
             shelfTrackHeader
                 .padding(.top, compactTitleTopPadding)
-                .padding(.leading, topChromeLeadingInset)
+                .padding(.leading, showQueueOnMobile ? 84 : topChromeLeadingInset)
+                .padding(.trailing, 100)
             RecordShelfView(
                 tracks: player.activeQueue,
                 currentIndex: player.currentIndex,
@@ -1364,13 +1433,34 @@ struct NowPlayingView: View {
                 wide: shelfIsPad && fillsWindow,
                 landscape: size.width > size.height,
                 isPad: shelfIsPad,
+                centerCoverScale: player.isPlaying ? 1 : 0.733,
                 onSelect: player.playQueueIndex,
                 onFocus: { index in
                     if shelfFocus != index { shelfFocus = index }
                 }
             )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(
+                width: showQueueOnMobile ? 56 : nil,
+                height: showQueueOnMobile ? 56 : nil
+            )
+            .frame(
+                maxWidth: .infinity,
+                maxHeight: showQueueOnMobile ? 8 : .infinity,
+                alignment: showQueueOnMobile ? .topLeading : .center
+            )
+            .offset(y: showQueueOnMobile ? -64 : 0)
             .padding(.bottom, 10)
+            .allowsHitTesting(!showQueueOnMobile)
+            if showQueueOnMobile {
+                CompactQueueContent()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.asymmetric(
+                        insertion: .opacity
+                            .combined(with: .offset(y: 14))
+                            .animation(.spring(response: 0.38, dampingFraction: 0.9).delay(0.06)),
+                        removal: .opacity.animation(.easeOut(duration: 0.16))
+                    ))
+            }
             autoHideControls {
                 VStack(spacing: 18) {
                     NowPlayingScrubber(onShowQuality: {})
@@ -1381,6 +1471,11 @@ struct NowPlayingView: View {
             }
         }
         .padding(.horizontal, 12)
+        .overlay(alignment: .bottomTrailing) {
+            shelfQueueButton
+                .padding(.trailing, 12)
+                .padding(.bottom, 132)
+        }
     }
     #endif
 
@@ -1417,6 +1512,7 @@ struct NowPlayingView: View {
                     HStack(spacing: 12) {
                         VinylRecordView(artworkImage: artworkImage, size: 52)
                             .frame(width: 52, height: 52)
+                            .matchedGeometryEffect(id: "vinylArtwork", in: vinylMorphNamespace)
                         Text("点击唱片返回")
                             .font(.footnote)
                             .foregroundStyle(.white.opacity(0.65))
@@ -1431,9 +1527,27 @@ struct NowPlayingView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .transition(.opacity)
             } else if showQueueOnMobile {
-                CompactQueueContent()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.opacity)
+                VStack(spacing: 12) {
+                    HStack(spacing: 12) {
+                        TimelineView(.animation(paused: !player.isPlaying)) { timeline in
+                            VinylRecordView(artworkImage: artworkImage, size: 52)
+                                .rotationEffect(.degrees(vinylHeaderRotation.currentAngle(at: timeline.date)))
+                        }
+                        .frame(width: 52, height: 52)
+                        .matchedGeometryEffect(id: "vinylArtwork", in: vinylMorphNamespace)
+                        vinylHeaderMetaView
+                            .matchedGeometryEffect(id: "vinylMeta", in: vinylMorphNamespace, properties: .position)
+                        Spacer(minLength: 0)
+                    }
+                    CompactQueueContent()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .transition(.asymmetric(
+                            insertion: .opacity
+                                .combined(with: .offset(y: 14))
+                                .animation(.spring(response: 0.38, dampingFraction: 0.9).delay(0.06)),
+                            removal: .opacity.animation(.easeOut(duration: 0.16))
+                        ))
+                }
             } else {
                 // 唱盘顶部留白按实测高度计算：控件可见时唱盘
                 // 在上方区域居中（与原双 Spacer 均分一致）；
@@ -1472,14 +1586,23 @@ struct NowPlayingView: View {
                         onPreviousTrack: player.previous
                     )
                     .frame(maxWidth: .infinity)
+                    .scaleEffect(player.isPlaying ? 1 : 0.733)
+                    .animation(.spring(response: 0.45, dampingFraction: 0.78), value: player.isPlaying)
+                    .matchedGeometryEffect(id: "vinylArtwork", in: vinylMorphNamespace)
                     .modifier(measureHeight(.vinylTurntable))
                     Spacer(minLength: 0)
                 }
             }
 
             Color.clear.frame(height: 10)
-            compactTrackMetaView
-                .modifier(measureHeight(.vinylMeta))
+            if showQueueOnMobile {
+                Color.clear
+                    .frame(height: measuredHeight(.vinylMeta, fallback: 48))
+            } else {
+                compactTrackMetaView
+                    .matchedGeometryEffect(id: "vinylMeta", in: vinylMorphNamespace, properties: .position)
+                    .modifier(measureHeight(.vinylMeta))
+            }
 
             Color.clear.frame(height: 11)
             autoHideControls {
@@ -1503,10 +1626,24 @@ struct NowPlayingView: View {
         .onPreferenceChange(PlayerHeightPreferenceKey.self) { values in
             absorbMeasuredHeights(values)
         }
+        .onChange(of: player.isPlaying) { _, playing in
+            if playing {
+                vinylHeaderRotation.start()
+            } else {
+                vinylHeaderRotation.stop()
+            }
+        }
+        .onChange(of: player.currentTrack?.playbackKey) { _ in
+            vinylHeaderRotation.reset()
+            if player.isPlaying { vinylHeaderRotation.start() }
+        }
+        .onAppear {
+            if player.isPlaying { vinylHeaderRotation.start() }
+        }
     }
 
     private func toggleVinylLyrics() {
-        withAnimation(AppAnimation.standard) {
+        withAnimation(ImmersiveArtworkTransition.animation) {
             if showQueueOnMobile {
                 showQueueOnMobile = false
                 showLyricsOnMobile = true
@@ -1516,8 +1653,24 @@ struct NowPlayingView: View {
         }
     }
 
+    /// 队列头部歌名行：与底部 meta 同内容、字号略小，
+    /// matchedGeometry 与底部 meta 连续移动。
+    private var vinylHeaderMetaView: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            PlayerTitleRow(
+                name: player.currentTrack?.name ?? "",
+                vipLevel: player.currentTrack?.vipLevel ?? 0,
+                titleSize: 18,
+                centered: false,
+                marquee: false
+            )
+            PlayerArtistLink(font: .system(size: 15), opacity: 0.6, centered: false)
+        }
+        .contentShape(Rectangle())
+    }
+
     private func toggleVinylQueue() {
-        withAnimation(AppAnimation.standard) {
+        withAnimation(ImmersiveArtworkTransition.animation) {
             showQueueOnMobile.toggle()
         }
     }
@@ -1534,8 +1687,13 @@ struct NowPlayingView: View {
     /// 歌手页均沿用原机制。
     private func appleMusicCompactLayout(size: CGSize) -> some View {
         let contentWidth = max(size.width - 48, 0)
-        // 官方同款：封面占满内容宽、约屏高 38%，上限 360。
-        let artworkDimension = min(contentWidth, size.height * 0.38, 360)
+        // 官方量测：播放态封面宽 = 屏宽×0.853（440pt 屏 375pt），
+        // 暂停态为其 0.733 倍绕中心缩放；屏高不足时按
+        // 「封面底边→歌名块顶边 42pt」等比收（歌名以下锚定）。
+        let topInsetForArtwork = NowPlayingPresentationMetrics.immersiveHeaderTopInset
+        let controlsHeightForArtwork = measuredHeight(.appleMusicControls, fallback: 270)
+        let heightCap = size.height - topInsetForArtwork - controlsHeightForArtwork - 88
+        let artworkDimension = max(120, min(size.width * 0.853, heightCap))
         let showsExpandedArtwork = !showLyricsOnMobile && !showQueueOnMobile
 
         return VStack(spacing: 0) {
@@ -1589,7 +1747,10 @@ struct NowPlayingView: View {
                             CompactTrackHeader(
                                 showsExpandedArtwork: true,
                                 menuOpen: $moreMenuOpen,
-                                sheetOpen: $headerSheetOpen
+                                sheetOpen: $headerSheetOpen,
+                                controlsHidden: controlsHidden,
+                                onControlsInteraction: { noteControlsInteraction() },
+                                morphNamespace: headerMorphNamespace
                             )
                             .contentShape(Rectangle())
                             .padding(.top, 18)
@@ -1604,6 +1765,9 @@ struct NowPlayingView: View {
                             showsExpandedArtwork: false,
                             menuOpen: $moreMenuOpen,
                             sheetOpen: $headerSheetOpen,
+                            controlsHidden: controlsHidden,
+                            onControlsInteraction: { noteControlsInteraction() },
+                            morphNamespace: headerMorphNamespace,
                             onArtworkTap: {
                                 if controlsHidden {
                                     noteControlsInteraction()
@@ -1627,7 +1791,13 @@ struct NowPlayingView: View {
 
                         if showQueueOnMobile {
                             CompactQueueContent()
-                                .transition(.opacity)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .transition(.asymmetric(
+                                    insertion: .opacity
+                                        .combined(with: .offset(y: 14))
+                                        .animation(.spring(response: 0.38, dampingFraction: 0.9).delay(0.06)),
+                                    removal: .opacity.animation(.easeOut(duration: 0.16))
+                                ))
                         } else {
                             IOSImmersiveLyricsColumn(
                                 isInterfaceHidden: controlsHidden,
@@ -1718,14 +1888,33 @@ struct NowPlayingView: View {
             )
         )
         .shadow(
-            color: .black.opacity(isExpanded ? 0.35 : 0.22),
-            radius: isExpanded ? 28 : 10,
-            y: isExpanded ? 12 : 4
+            color: .black.opacity(shadowOpacity(isExpanded: isExpanded)),
+            radius: shadowRadius(isExpanded: isExpanded),
+            y: shadowOffsetY(isExpanded: isExpanded)
         )
-        // 参考视频同款：播放时封面放大到全尺寸，暂停时缩小
-        // 到约 0.78 倍，弹性动画过渡。
-        .scaleEffect(isExpanded && !player.isPlaying ? 0.78 : 1)
-        .animation(AppAnimation.bouncy, value: player.isPlaying)
+        // 官方量测：暂停/播放宽比 0.733，绕封面中心缩放
+        // （布局帧不变，歌名与控件两态同位）；弹簧
+        // response 0.45 / damping 0.78，放大带一次过冲。
+        // 尺寸状态与队列形变（帧插值）正交叠乘，形变中
+        // 点播放/暂停只改缩放目标、不跳变。
+        .scaleEffect(isExpanded && !player.isPlaying ? 0.733 : 1)
+        .animation(.spring(response: 0.45, dampingFraction: 0.78), value: player.isPlaying)
+        .animation(ImmersiveArtworkTransition.animation, value: isExpanded)
+    }
+
+    private func shadowOpacity(isExpanded: Bool) -> Double {
+        guard isExpanded else { return 0.22 }
+        return player.isPlaying ? 0.38 : 0.28
+    }
+
+    private func shadowRadius(isExpanded: Bool) -> CGFloat {
+        guard isExpanded else { return 10 }
+        return player.isPlaying ? 30 : 20
+    }
+
+    private func shadowOffsetY(isExpanded: Bool) -> CGFloat {
+        guard isExpanded else { return 4 }
+        return player.isPlaying ? 14 : 9
     }
 
     private func toggleAppleMusicLyrics() {
@@ -1934,12 +2123,11 @@ struct NowPlayingView: View {
 
     @ViewBuilder
     private func nowPlayingLibraryActions(_ track: Track) -> some View {
-        let liked = favorites.contains(track)
+        let liked = TrackFavoriteAction.isLiked(track)
         Button {
-            let isLiked = favorites.toggle(track)
-            ToastCenter.shared.show(isLiked ? "已加入本地收藏" : "已取消本地收藏")
+            TrackFavoriteAction.toggle(track)
         } label: {
-            Label(liked ? "取消收藏" : "收藏歌曲", systemImage: liked ? "heart.fill" : "heart")
+            Label(liked ? "取消收藏" : "收藏歌曲", systemImage: liked ? "star.fill" : "star")
         }
 
         Button {
@@ -2147,6 +2335,11 @@ struct NowPlayingView: View {
                 }
                 ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
             }
+            .overlay(alignment: .bottomLeading) {
+                LyricsTranslationToggleButton()
+                    .padding(.leading, 4)
+                    .padding(.bottom, 12)
+            }
     }
 
 }
@@ -2218,6 +2411,43 @@ private struct FloatingLyricsMenuToggle: View {
 }
 #endif
 
+/// 沉浸歌词左下翻译开关（Apple Music 式）：仅当前歌词带
+/// 翻译行时出现，绑定 MeloX 既有翻译状态（与歌词设置页
+/// 双向同步、跨歌保留）。沉浸态常驻，不随控件渐隐消失。
+private struct LyricsTranslationToggleButton: View {
+    @EnvironmentObject private var player: PlayerService
+
+    var body: some View {
+        if player.lyricsStore.lyrics.contains(where: \.hasTranslation) {
+            let enabled = AppSettings.shared.lyricsTranslationEnabled
+            Button {
+                AppSettings.shared.lyricsTranslationEnabled.toggle()
+            } label: {
+                Group {
+                    if #available(iOS 26.0, macOS 26.0, *) {
+                        Image(systemName: "translate")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(enabled ? Theme.accent : .white.opacity(0.75))
+                            .frame(width: 40, height: 40)
+                            .glassEffect(.regular.interactive(), in: Circle())
+                    } else {
+                        Image(systemName: "translate")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(enabled ? Theme.accent : .white.opacity(0.75))
+                            .frame(width: 40, height: 40)
+                            .artistGlass(interactive: true, in: Circle())
+                    }
+                }
+                .contentShape(Circle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(enabled ? "隐藏歌词翻译" : "显示歌词翻译")
+            .accessibilityAddTraits(enabled ? .isSelected : [])
+            .accessibilityIdentifier("lyricsTranslationToggle")
+        }
+    }
+}
+
 #if os(iOS)
 private struct IOSImmersiveLyricsColumn: View {
     @EnvironmentObject private var player: PlayerService
@@ -2243,6 +2473,11 @@ private struct IOSImmersiveLyricsColumn: View {
                 ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
             }
             .accessibilityIdentifier("syncedLyricsScroll")
+            .overlay(alignment: .bottomLeading) {
+                LyricsTranslationToggleButton()
+                    .padding(.leading, 4)
+                    .padding(.bottom, 12)
+            }
     }
 }
 
@@ -2250,13 +2485,7 @@ private struct IOSImmersiveLyricsColumn: View {
 
 private enum ImmersiveArtworkTransition {
     /// A time-based ease-out curve stays fluid at the display's native refresh rate.
-    static let animation = Animation.timingCurve(
-        0.16,
-        1,
-        0.3,
-        1,
-        duration: 0.42
-    )
+    static let animation = Animation.spring(response: 0.38, dampingFraction: 0.88)
     static let compactArtworkDimension: CGFloat = 62
     static let compactHeaderSpacing: CGFloat = 13
     static let expandedMetadataOffset = -(
@@ -2316,6 +2545,101 @@ private struct PlayerHeightMeasureModifier: ViewModifier {
     }
 }
 
+/// 曲目收藏的共享状态与切换逻辑：星星按钮与各处 ••• 菜单
+/// 共用。网易云已登录走官方写→回读→镜像（状态以官方回读
+/// 为准）；未登录/无官方接口走本地收藏并明示。
+@MainActor
+enum TrackFavoriteAction {
+    static func isLiked(_ track: Track) -> Bool {
+        if let official = OfficialCollectionsService.trackLikedState(track) {
+            return official
+        }
+        return FavoritesStore.shared.contains(track)
+    }
+
+    static func toggle(_ track: Track) {
+        if OfficialCollectionsService.hasOfficialTrackLike(track),
+           AccountStore.shared.isLoggedIn {
+            let target = !isLiked(track)
+            Task { @MainActor in
+                do {
+                    try await OfficialCollectionsService.setTrackLiked(track, liked: target)
+                    ToastCenter.shared.show(target ? "已收藏到网易云「我喜欢」" : "已取消网易云收藏")
+                } catch {
+                    ToastCenter.shared.show(error.localizedDescription)
+                }
+            }
+            return
+        }
+        let isLiked = FavoritesStore.shared.toggle(track)
+        ToastCenter.shared.show(isLiked ? "已加入本地收藏" : "已取消本地收藏")
+    }
+}
+
+/// 收藏星星按钮（Apple Music 式）：••• 左侧的独立圆钮，
+/// 容器与 ••• 对齐。控件收起时点按只恢复控件不误触发。
+private struct TrackFavoriteStarButton: View {
+    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var account = AccountStore.shared
+    @State private var isToggling = false
+
+    var controlsHidden: Bool = false
+    var onControlsInteraction: (() -> Void)? = nil
+    /// 与 ••• 同款玻璃圆（沉浸头部）或暗色圆底（右上悬浮区）。
+    var glassStyle: Bool = false
+    var showsBackground: Bool = true
+
+    var body: some View {
+        if let track = player.currentTrack {
+            let liked = TrackFavoriteAction.isLiked(track)
+            Button {
+                if controlsHidden {
+                    onControlsInteraction?()
+                    return
+                }
+                onControlsInteraction?()
+                guard !isToggling else { return }
+                isToggling = true
+                TrackFavoriteAction.toggle(track)
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(600))
+                    isToggling = false
+                }
+            } label: {
+                Group {
+                    if glassStyle {
+                        if #available(iOS 26.0, macOS 26.0, *) {
+                            starGlyph(liked: liked)
+                                .glassEffect(.regular.interactive(), in: Circle())
+                        } else {
+                            starGlyph(liked: liked)
+                                .artistGlass(interactive: true, in: Circle())
+                        }
+                    } else {
+                        starGlyph(liked: liked)
+                            .background(.white.opacity(showsBackground ? 0.14 : 0), in: Circle())
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(liked ? "取消收藏" : "收藏歌曲")
+            .accessibilityAddTraits(liked ? .isSelected : [])
+            .accessibilityIdentifier("trackFavoriteStar")
+        }
+    }
+
+    private func starGlyph(liked: Bool) -> some View {
+        Image(systemName: liked ? "star.fill" : "star")
+            .font(.system(size: glassStyle ? 17 : 16, weight: .semibold))
+            .foregroundStyle(liked ? Theme.accent : .white)
+            .frame(width: glassStyle ? 36 : 44, height: glassStyle ? 36 : 44)
+            .contentShape(Circle())
+    }
+}
+
 /// Compact action menu shared by the full player and the immersive header.
 /// Transport stays visually quiet while shuffle/repeat remain one tap away.
 private struct PlayerPlaybackModeMenu: View {
@@ -2335,12 +2659,53 @@ private struct PlayerPlaybackModeMenu: View {
                 player.cycleRepeatMode()
             } label: {
                 Label(
-                    player.repeatMode == .off ? "开启循环播放" : "切换循环模式",
+                    repeatMenuTitle,
                     systemImage: player.repeatMode == .one ? "repeat.1" : "repeat"
+                )
+            }
+            Button {
+                player.toggleAutoPlay()
+            } label: {
+                Label(
+                    player.autoPlayEnabled ? "关闭自动续播" : "自动续播",
+                    systemImage: "infinity"
+                )
+            }
+            .disabled(!player.autoPlayAvailable)
+            Button {
+                player.toggleCrossfade()
+            } label: {
+                Label(
+                    player.crossfadeEnabled ? "关闭歌曲过渡" : "歌曲过渡",
+                    systemImage: "arrow.left.and.right"
                 )
             }
         } label: {
             Label("播放模式", systemImage: "shuffle")
+        }
+    }
+
+    private var repeatMenuTitle: String {
+        switch player.repeatMode {
+        case .off: return "循环：关（点按开启列表循环）"
+        case .all: return "循环：列表循环（点按切换单曲循环）"
+        case .one: return "循环：单曲循环（点按关闭）"
+        }
+    }
+}
+
+/// 歌名行在「大封面下方」与「队列/歌词头部」两态间的连续
+/// 形变：同一行视图按 matchedGeometry 插值位置，不交叉淡入。
+private struct HeaderMorphModifier: ViewModifier {
+    let namespace: Namespace.ID?
+
+    func body(content: Content) -> some View {
+        if let namespace {
+            content.matchedGeometryEffect(
+                id: "trackHeader", in: namespace, properties: .position
+            )
+        } else {
+            content
         }
     }
 }
@@ -2366,6 +2731,11 @@ private struct CompactTrackHeader: View {
     /// 与播放页共享：菜单/弹窗打开期间暂停底部控件自动收起。
     var menuOpen: Binding<Bool>? = nil
     var sheetOpen: Binding<Bool>? = nil
+    /// 控件收起时星星点按只恢复控件（与封面点按同口径）。
+    var controlsHidden: Bool = false
+    var onControlsInteraction: (() -> Void)? = nil
+    /// 大封面态与队列/歌词态之间歌名行的连续形变命名空间。
+    var morphNamespace: Namespace.ID? = nil
     /// 歌词/队列态点小封面返回大封面页（官方同款）；大封面
     /// 态小封面槽被歌名行盖住，不传即不响应。
     var onArtworkTap: (() -> Void)? = nil
@@ -2390,11 +2760,16 @@ private struct CompactTrackHeader: View {
                 PlayerTitleRow(
                     name: player.currentTrack?.name ?? "",
                     vipLevel: player.currentTrack?.vipLevel ?? 0,
-                    titleSize: 20,
-                    centered: false
+                    titleSize: showsExpandedArtwork ? 20 : 18,
+                    centered: false,
+                    marquee: showsExpandedArtwork
                 )
-                PlayerArtistLink(font: .system(size: 17), opacity: 0.6)
+                PlayerArtistLink(
+                    font: .system(size: showsExpandedArtwork ? 17 : 15),
+                    opacity: 0.6
+                )
             }
+            .animation(ImmersiveArtworkTransition.animation, value: showsExpandedArtwork)
             .frame(maxWidth: .infinity, alignment: .leading)
             .offset(
                 x: showsExpandedArtwork
@@ -2405,14 +2780,18 @@ private struct CompactTrackHeader: View {
             .accessibilityIdentifier("immersiveTrackMetadata")
 
             if let track = player.currentTrack {
+                TrackFavoriteStarButton(
+                    controlsHidden: controlsHidden,
+                    onControlsInteraction: onControlsInteraction,
+                    glassStyle: true
+                )
                 Menu {
                     Group {
-                    let liked = favorites.contains(track)
+                    let liked = TrackFavoriteAction.isLiked(track)
                     Button {
-                        let isLiked = favorites.toggle(track)
-                        ToastCenter.shared.show(isLiked ? "已加入本地收藏" : "已取消本地收藏")
+                        TrackFavoriteAction.toggle(track)
                     } label: {
-                        Label(liked ? "取消收藏" : "收藏歌曲", systemImage: liked ? "heart.fill" : "heart")
+                        Label(liked ? "取消收藏" : "收藏歌曲", systemImage: liked ? "star.fill" : "star")
                     }
 
                     Button {
@@ -2530,6 +2909,7 @@ private struct CompactTrackHeader: View {
                 .accessibilityIdentifier("immersiveMoreMenu")
             }
         }
+        .modifier(HeaderMorphModifier(namespace: morphNamespace))
         .accessibilityElement(children: .contain)
         .contentShape(Rectangle())
         .onLongPressGesture(minimumDuration: 0.45) {
@@ -2810,15 +3190,29 @@ private struct CompactSecondaryControls: View {
             Button(action: onToggleQueue) {
                 Image(systemName: "list.bullet")
                     .font(.system(size: 20, weight: .medium))
-                    .foregroundStyle(showsQueue ? Theme.accent : .white.opacity(0.65))
+                    .foregroundStyle(showsQueue ? Color.black.opacity(0.85) : .white.opacity(0.65))
+                    .frame(width: 36, height: 36)
+                    .background(showsQueue ? Color.white : Color.clear, in: Circle())
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .overlay(alignment: .topTrailing) {
-                        if player.shuffleEnabled {
-                            Image(systemName: "shuffle")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(Theme.accent)
-                                .offset(x: 2, y: 2)
+                        HStack(spacing: 1) {
+                            if player.shuffleEnabled {
+                                Image(systemName: "shuffle")
+                            }
+                            if player.repeatMode != .off {
+                                Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
+                            }
+                            if player.autoPlayEnabled {
+                                Image(systemName: "infinity")
+                            }
+                            if player.crossfadeEnabled {
+                                CrossfadeGlyph(color: showsQueue ? Color.black.opacity(0.85) : Theme.accent)
+                                    .frame(width: 13, height: 9)
+                            }
                         }
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(showsQueue ? Color.black.opacity(0.85) : Theme.accent)
+                        .offset(x: 2, y: 2)
                     }
                     .contentShape(Rectangle())
             }
@@ -2849,39 +3243,39 @@ private struct CompactSecondaryControls: View {
 
 private struct CompactQueueContent: View {
     @EnvironmentObject private var player: PlayerService
-    @State private var queueAnchor = UUID()
-    /// 点“定位当前”后短暂点亮当前歌曲那一行，避免滚过去了却看不出是它。
-    @State private var locatesCurrent = false
-    @State private var locateHighlightTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
+            // Apple Music 四胶囊：随机 / 循环 / 自动续播 / 歌曲过渡。
             HStack(spacing: 10) {
                 modeButton(
-                    icon: "arrow.right",
-                    label: "顺序播放",
-                    isActive: !player.shuffleEnabled && player.repeatMode == .off,
-                    action: enableSequentialPlayback
-                )
-                modeButton(
-                    icon: "shuffle",
                     label: player.shuffleEnabled ? "关闭随机播放" : "随机播放",
                     isActive: player.shuffleEnabled,
                     action: player.toggleShuffle
-                )
-                modeButton(
-                    icon: "repeat",
-                    label: "列表循环",
-                    isActive: player.repeatMode == .all
                 ) {
-                    player.repeatMode = player.repeatMode == .all ? .off : .all
+                    Image(systemName: "shuffle")
                 }
                 modeButton(
-                    icon: "repeat.1",
-                    label: "单曲循环",
-                    isActive: player.repeatMode == .one
+                    label: repeatLabel,
+                    isActive: player.repeatMode != .off,
+                    action: player.cycleRepeatMode
                 ) {
-                    player.repeatMode = player.repeatMode == .one ? .off : .one
+                    Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
+                }
+                modeButton(
+                    label: player.autoPlayEnabled ? "关闭自动续播" : "自动续播",
+                    isActive: player.autoPlayEnabled,
+                    isEnabled: player.autoPlayAvailable,
+                    action: player.toggleAutoPlay
+                ) {
+                    Image(systemName: "infinity")
+                }
+                modeButton(
+                    label: player.crossfadeEnabled ? "关闭歌曲过渡" : "歌曲过渡",
+                    isActive: player.crossfadeEnabled,
+                    action: player.toggleCrossfade
+                ) {
+                    CrossfadeGlyph(color: player.crossfadeEnabled ? Color.black.opacity(0.76) : .white.opacity(0.76))
                 }
             }
 
@@ -2890,17 +3284,6 @@ private struct CompactQueueContent: View {
                     .font(.title3.weight(.bold))
                     .foregroundStyle(.white)
                 Spacer()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.3)) {
-                        queueAnchor = UUID()
-                    }
-                    flashCurrentRow()
-                } label: {
-                    Label("定位当前", systemImage: "scope")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-                .buttonStyle(.plain)
                 Text("\(player.upcomingTracks.count) 首")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.46))
@@ -2922,40 +3305,28 @@ private struct CompactQueueContent: View {
                             CompactQueueRow(track: current, isCurrent: true)
                                 .id("queue-current")
                                 .padding(.vertical, 3)
-                                // 直接画在行内容上：listRowBackground 在 List 里
-                                // 不一定跟随状态刷新，之前点了“定位当前”看不到高亮。
-                                .background {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(Theme.accent.opacity(locatesCurrent ? 0.20 : 0))
-                                        .overlay {
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .strokeBorder(Theme.accent.opacity(locatesCurrent ? 0.70 : 0),
-                                                              lineWidth: 1.2)
-                                        }
-                                        .padding(.horizontal, 6)
-                                }
                                 .modifier(QueueRowChrome())
                         }
-                        ForEach(Array(player.upcomingTracks.enumerated()), id: \.element.playbackKey) { _, track in
-                            CompactQueueRow(track: track)
-                                .id(track.playbackKey)
+                        ForEach(player.upcomingEntries) { entry in
+                            CompactQueueRow(track: entry.track, position: entry.position)
+                                .id(entry.position)
                                 .modifier(QueueRowChrome())
                                 // 自带拖拽预览是纯黑无边缘的快照，换成圆角描边的浮动卡片。
                                 .onDrag {
-                                    NSItemProvider(object: track.playbackKey as NSString)
+                                    NSItemProvider(object: entry.track.playbackKey as NSString)
                                 } preview: {
-                                    QueueDragPreview(track: track)
+                                    QueueDragPreview(track: entry.track)
                                 }
                                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                     Button(role: .destructive) {
-                                        player.removeFromUpcoming(track)
+                                        player.removeUpcoming(atPosition: entry.position)
                                     } label: {
                                         Label("移除", systemImage: "trash")
                                     }
                                 }
                                 .contextMenu {
                                     Button(role: .destructive) {
-                                        player.removeFromUpcoming(track)
+                                        player.removeUpcoming(atPosition: entry.position)
                                     } label: {
                                         Label("从队列移除", systemImage: "trash")
                                     }
@@ -2974,10 +3345,10 @@ private struct CompactQueueContent: View {
                             endPoint: .bottom
                         )
                     )
-                    .onChange(of: queueAnchor) { _ in
-                        withAnimation(.easeInOut(duration: 0.3)) {
-                            proxy.scrollTo("queue-current", anchor: .center)
-                        }
+                    // 打开队列时一次性定位到当前行（官方行为），
+                    // 不再保留手动「定位当前」控件。
+                    .onAppear {
+                        proxy.scrollTo("queue-current", anchor: .top)
                     }
                 }
             }
@@ -2985,26 +3356,29 @@ private struct CompactQueueContent: View {
         .padding(.top, 6)
     }
 
-    private func flashCurrentRow() {
-        locateHighlightTask?.cancel()
-        withAnimation(.easeOut(duration: 0.18)) { locatesCurrent = true }
-        locateHighlightTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_400_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.45)) { locatesCurrent = false }
+    private var repeatLabel: String {
+        switch player.repeatMode {
+        case .off: return "开启列表循环"
+        case .all: return "切换为单曲循环"
+        case .one: return "关闭循环播放"
         }
     }
 
-    private func modeButton(
-        icon: String,
+    private func modeButton<Glyph: View>(
         label: String,
         isActive: Bool,
-        action: @escaping () -> Void
+        isEnabled: Bool = true,
+        action: @escaping () -> Void,
+        @ViewBuilder glyph: () -> Glyph
     ) -> some View {
         Button(action: action) {
-            Image(systemName: icon)
+            glyph()
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(isActive ? Color.black.opacity(0.76) : .white.opacity(0.76))
+                .foregroundStyle(
+                    isActive
+                        ? Color.black.opacity(0.76)
+                        : .white.opacity(isEnabled ? 0.76 : 0.30)
+                )
                 .frame(maxWidth: .infinity, minHeight: 42)
                 .background(
                     isActive ? AnyShapeStyle(.white.opacity(0.66)) : AnyShapeStyle(.white.opacity(0.1)),
@@ -3012,28 +3386,55 @@ private struct CompactQueueContent: View {
                 )
         }
         .buttonStyle(.pressable)
+        .disabled(!isEnabled)
         .accessibilityLabel(label)
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
+}
 
-    private func enableSequentialPlayback() {
-        if player.shuffleEnabled {
-            player.toggleShuffle()
+/// 歌曲过渡（交叉淡入淡出）字形：两条交叉曲线，与 Apple Music
+/// 队列按钮一致。SF Symbols 无同款符号，用 Path 自绘。
+private struct CrossfadeGlyph: View {
+    var color: Color = .white
+
+    var body: some View {
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
+            var fadeOut = Path()
+            fadeOut.move(to: CGPoint(x: w * 0.08, y: h * 0.28))
+            fadeOut.addCurve(
+                to: CGPoint(x: w * 0.92, y: h * 0.74),
+                control1: CGPoint(x: w * 0.45, y: h * 0.28),
+                control2: CGPoint(x: w * 0.55, y: h * 0.74)
+            )
+            var fadeIn = Path()
+            fadeIn.move(to: CGPoint(x: w * 0.08, y: h * 0.74))
+            fadeIn.addCurve(
+                to: CGPoint(x: w * 0.92, y: h * 0.28),
+                control1: CGPoint(x: w * 0.45, y: h * 0.74),
+                control2: CGPoint(x: w * 0.55, y: h * 0.28)
+            )
+            let style = StrokeStyle(lineWidth: 1.8, lineCap: .round)
+            context.stroke(fadeOut, with: .color(color), style: style)
+            context.stroke(fadeIn, with: .color(color), style: style)
         }
-        player.repeatMode = .off
+        .frame(width: 22, height: 16)
     }
 }
 
 private struct CompactQueueRow: View {
     let track: Track
     var isCurrent: Bool = false
+    /// 生效序位置（待播行点播用）；当前行无位置。
+    var position: Int? = nil
 
     @EnvironmentObject private var player: PlayerService
 
     var body: some View {
         Button {
-            guard !isCurrent else { return }
-            player.jumpTo(track)
+            guard !isCurrent, let position else { return }
+            player.jumpToQueuePosition(position)
         } label: {
             HStack(spacing: 11) {
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(120), animated: false)
@@ -3623,6 +4024,8 @@ private struct PlayerTitleRow: View {
     let vipLevel: Int
     let titleSize: CGFloat
     var centered = false
+    /// 队列/歌词头部小歌名不跑马灯（截断）；大封面态长歌名滚动。
+    var marquee = true
 
     private var isVIP: Bool { vipLevel > 0 }
 
@@ -3631,7 +4034,16 @@ private struct PlayerTitleRow: View {
         // 长歌名仍占满剩余宽度并滚动，徽章固定在行尾。
         // 居中模式下左侧留一个等宽占位，让文字本身居中，VIP 只跟在文字后面，不参与居中。
         Group {
-            if #available(iOS 16.0, *) {
+            if !marquee {
+                HStack(spacing: 6) {
+                    Text(name)
+                        .font(.system(size: titleSize, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if isVIP { VIPBadge(level: vipLevel) }
+                }
+            } else if #available(iOS 16.0, *) {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 6) {
                         if centered, isVIP { VIPBadge(level: vipLevel).hidden() }
@@ -3730,7 +4142,7 @@ private struct PlayerMarqueeText: View {
                         // 自适应）；暂停播放或退到后台时停表，静态
                         // 界面不持续提交帧。
                         TimelineView(.animation(minimumInterval: nil,
-                                                paused: !player.isPlaying || scenePhase != .active)) { timeline in
+                                                paused: scenePhase != .active)) { timeline in
                             let gap = max(72, width * 0.5)
                             let travel = needed + gap
                             let duration = max(4.0, Double(travel) / 32)
@@ -3750,6 +4162,22 @@ private struct PlayerMarqueeText: View {
                 }
                 .frame(width: width, height: geo.size.height, alignment: .leading)
                 .clipped()
+                .mask {
+                    if overflows {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black, location: 0.06),
+                                .init(color: .black, location: 0.94),
+                                .init(color: .clear, location: 1)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    } else {
+                        Color.black
+                    }
+                }
                 .onAppear { scrollStartedAt = Date() }
                 .onChange(of: text) { _ in scrollStartedAt = Date() }
                 .onChange(of: width) { _ in scrollStartedAt = Date() }

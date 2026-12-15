@@ -643,8 +643,30 @@ struct TrackBatchDownloadButton: View {
 }
 #endif
 
+/// Finds the `ordinal`-th (1-based) occurrence of `key` in a
+/// queue list, for occurrence-accurate starts from filtered
+/// detail lists. Falls back to the first occurrence, then to
+/// the head of the queue, matching the old startAt behaviour
+/// for rows whose occurrence cannot be located.
+func queueOccurrenceIndex(queue: [Track], key: String, ordinal: Int) -> Int? {
+    guard !queue.isEmpty else { return nil }
+    var seen = 0
+    for (index, track) in queue.enumerated() where track.playbackKey == key {
+        seen += 1
+        if seen == ordinal { return index }
+    }
+    return queue.firstIndex { $0.playbackKey == key } ?? 0
+}
+
 struct TrackListView: View {
     let tracks: [Track]
+    /// The full, unfiltered context list the playback queue is
+    /// built from. Detail pages pass their complete track list
+    /// here while `tracks` carries the in-page search filter
+    /// result for display: filtering is a view concern and must
+    /// never shrink the queue. Nil (the default) queues from
+    /// `tracks` itself, as before.
+    var queueTracks: [Track]? = nil
     var style: TrackRowStyle = .full
     var privileges: [Int: TrackPrivilege] = [:]
     var source: PlaySource = .none
@@ -803,7 +825,8 @@ struct TrackListView: View {
                         onPlayNext: { player.addToPlayNext(track) },
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
-                        player.play(tracks: playableTracks, source: source, startAt: track,
+                        player.play(tracks: playableQueueTracks, source: source,
+                                    startAtIndex: queueStartIndex(forDisplayIndex: index),
                                     context: context)
                     }
                     .equatable()
@@ -847,8 +870,31 @@ struct TrackListView: View {
         #endif
     }
 
-    private var playableTracks: [Track] {
-        tracks.filter { playability(of: $0) == .playable }
+    /// The queue a row tap builds: the full context list (or
+    /// the display list when no separate context was passed),
+    /// minus unplayable tracks — the same playability filter
+    /// the queue always went through.
+    private var playableQueueTracks: [Track] {
+        (queueTracks ?? tracks).filter { playability(of: $0) == .playable }
+    }
+
+    /// Maps a tapped display row to its occurrence in the
+    /// playable queue. Occurrences are counted by playbackKey
+    /// in display order; a filter matches every occurrence of
+    /// a key or none (its predicates read the same fields the
+    /// key is built from), so the display ordinal equals the
+    /// queue ordinal even under an active search filter.
+    private func queueStartIndex(forDisplayIndex index: Int) -> Int? {
+        let queue = playableQueueTracks
+        guard tracks.indices.contains(index), !queue.isEmpty else { return nil }
+        let key = tracks[index].playbackKey
+        var ordinal = 0
+        for displayIndex in 0...index
+        where tracks[displayIndex].playbackKey == key
+            && playability(of: tracks[displayIndex]) == .playable {
+            ordinal += 1
+        }
+        return queueOccurrenceIndex(queue: queue, key: key, ordinal: ordinal)
     }
 
     private func playability(of track: Track) -> TrackPlayability {

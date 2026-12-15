@@ -374,7 +374,7 @@ public struct IOSMainWindow: View {
                                         in: nowPlayingTransition
                                     )
                                 )
-                                .presentationContentInteraction(.resizes)
+                                .presentationContentInteraction(.scrolls)
                                 .presentationBackground(.clear)
                                 .statusBarHidden(true)
                         } else {
@@ -935,7 +935,9 @@ public struct IOSMainWindow: View {
         // 拖拽驱动同一转场进度、页面收缩回整栏、松手按
         // 速度/位置完成或回弹），顶部拖动条点按与左边缘
         // 手势经 dismiss() 走 zoom 反向收回。
-        // presentationContentInteraction(.resizes)：拖拽
+        // presentationContentInteraction(.scrolls)：内容区
+        // 竖滑优先滚内容（队列/歌词），收回靠手柄、左边缘
+        // 与顶边过滚，拖拽
         // 优先收回呈现，歌词滚动与收回的仲裁由系统处理
         // （歌词滚到顶继续下拉才收回）。目标转场直接挂在
         // 内容根上，不经环境值中转、不被条件修饰符包裹。
@@ -949,7 +951,7 @@ public struct IOSMainWindow: View {
                             in: nowPlayingTransition
                         )
                     )
-                    .presentationContentInteraction(.resizes)
+                    .presentationContentInteraction(.scrolls)
                     .presentationBackground(.clear)
                     .statusBarHidden(true)
             }

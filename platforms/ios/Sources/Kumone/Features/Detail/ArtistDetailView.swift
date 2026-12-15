@@ -335,8 +335,17 @@ struct ArtistDetailView: View {
                         onPlayNext: { player.addToPlayNext(track) },
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
-                        player.play(tracks: isSearching ? tracks : hotSongs,
-                                    source: .artist(artistID), startAt: track,
+                        // 队列恒为「歌曲排行」分区完整列表：页内搜索
+                        // 只是视图过滤，点中过滤行按出现次序映射回
+                        // 完整列表的对应位置。
+                        let ordinal = tracks[0...index].filter {
+                            $0.playbackKey == track.playbackKey
+                        }.count
+                        player.play(tracks: hotSongs,
+                                    source: .artist(artistID),
+                                    startAtIndex: queueOccurrenceIndex(
+                                        queue: hotSongs, key: track.playbackKey,
+                                        ordinal: ordinal),
                                     context: .artist(id: artistID, name: artist.name))
                     }
                     .equatable()
@@ -402,9 +411,11 @@ struct ArtistDetailView: View {
 
     private func playHot(shuffled: Bool) {
         guard let artist, !hotSongs.isEmpty else { return }
-        player.play(tracks: shuffled ? hotSongs.shuffled() : hotSongs,
+        player.play(tracks: hotSongs,
                     source: .artist(artistID),
-                    context: .artist(id: artistID, name: artist.name))
+                    startAtIndex: nil,
+                    context: .artist(id: artistID, name: artist.name),
+                    shuffleOrder: shuffled)
     }
 
     // MARK: - Loading / actions (unchanged logic)

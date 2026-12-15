@@ -391,7 +391,8 @@ struct LXArtistDetailView: View {
                 if model.tracks.isEmpty {
                     ToastCenter.shared.show(String(localized: "暂无热门歌曲"))
                 } else {
-                    player.play(tracks: model.tracks.shuffled(), source: .none)
+                    player.play(tracks: model.tracks, source: .none,
+                                startAtIndex: nil, shuffleOrder: true)
                 }
             },
             ArtistMenuItem(
@@ -468,8 +469,17 @@ struct LXArtistDetailView: View {
                         onPlayNext: { player.addToPlayNext(track) },
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
-                        player.play(tracks: isSearching ? tracks : model.tracks,
-                                    source: .none, startAt: track)
+                        // 队列恒为歌手完整曲目列表：页内搜索只是
+                        // 视图过滤，点中过滤行按出现次序映射回
+                        // 完整列表的对应位置。
+                        let ordinal = tracks[0...index].filter {
+                            $0.playbackKey == track.playbackKey
+                        }.count
+                        player.play(tracks: model.tracks,
+                                    source: .none,
+                                    startAtIndex: queueOccurrenceIndex(
+                                        queue: model.tracks, key: track.playbackKey,
+                                        ordinal: ordinal))
                     }
                     .equatable()
                     if index < tracks.count - 1 {

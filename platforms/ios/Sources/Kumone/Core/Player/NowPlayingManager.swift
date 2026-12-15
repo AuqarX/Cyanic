@@ -434,7 +434,7 @@ final class NowPlayingManager {
     private func scheduleNextTrackPrefetch() {
         guard #available(iOS 26.0, *),
               SettingsManager.shared.lockScreenAnimatedArtworkAutoPlay,
-              let next = player?.upcomingTracks.first,
+              let next = player?.naturalNextTrack,
               next.playbackKey != currentTrack?.playbackKey else { return }
         let generation = artworkGeneration
         let lowResolution = SettingsManager.shared.lockScreenAnimatedArtworkLowResolution

@@ -476,6 +476,51 @@ enum OfficialCollectionsService {
             collected: collected)
     }
 
+    // MARK: - Track like state
+
+    /// Whether this track's platform has an official track-like
+    /// endpoint wired in this app. Only NetEase exposes one
+    /// (`/api/radio/like` + liked-id readback); QQ/Kugou/Qishui
+    /// track likes fall back to the local favorite口径.
+    static func hasOfficialTrackLike(_ track: Track) -> Bool {
+        let source = (track.source ?? track.sourceMetadata["source"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return source.isEmpty
+            || ["wy", "163", "netease", "neteasecloudmusic", "cloudmusic"].contains(source)
+    }
+
+    /// Official liked state for a track, or nil when it cannot
+    /// be determined (no official endpoint, not logged in).
+    /// Reads the official liked-id set refreshed from the
+    /// account library, never the local mirror.
+    static func trackLikedState(_ track: Track) -> Bool? {
+        guard hasOfficialTrackLike(track), AccountStore.shared.isLoggedIn,
+              track.id > 0 else { return nil }
+        return AccountStore.shared.isLiked(track.id)
+    }
+
+    /// Likes/unlikes a track through the official NetEase
+    /// endpoint, verifies by reading the official liked set
+    /// back, then mirrors locally. Throws on failure without
+    /// touching the local mirror.
+    static func setTrackLiked(_ track: Track, liked: Bool) async throws {
+        guard hasOfficialTrackLike(track) else {
+            throw ServiceError.message("该平台暂无官方收藏歌曲接口")
+        }
+        guard AccountStore.shared.isLoggedIn else {
+            throw ServiceError.message("请先登录网易云音乐")
+        }
+        guard track.id > 0 else {
+            throw ServiceError.message("未能识别这首网易云歌曲")
+        }
+        try await NeteaseAPI.likeTrack(id: track.id, like: liked)
+        await AccountStore.shared.refreshLibrary()
+        guard AccountStore.shared.isLiked(track.id) == liked else {
+            throw ServiceError.message(liked ? "网易云收藏歌曲未生效，请稍后重试" : "网易云取消收藏未生效，请稍后重试")
+        }
+        FavoritesStore.shared.setTrack(track, liked: liked)
+    }
+
     // MARK: - Helpers
 
     /// Runs one collection section and converts failure into a message so

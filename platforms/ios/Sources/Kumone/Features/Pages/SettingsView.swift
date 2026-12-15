@@ -46,6 +46,7 @@ struct SettingsSheetView: View {
 
 struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsManager
+    @EnvironmentObject private var player: PlayerService
     @ObservedObject private var account = AccountStore.shared
 #if os(iOS)
     @Environment(\.dismiss) private var dismiss
@@ -790,6 +791,28 @@ struct SettingsView: View {
                     try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: options)
                 }
             Toggle("播放暂停淡入淡出", isOn: $fadeEnabled)
+            Picker("歌曲过渡", selection: $player.crossfadeEnabled) {
+                Text("关闭").tag(false)
+                Text("交叉淡入淡出").tag(true)
+            }
+            if player.crossfadeEnabled {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("淡入淡出时长")
+                        Spacer()
+                        Text("\(Int(player.crossfadeDuration.rounded())) 秒")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(value: $player.crossfadeDuration, in: 1...12, step: 1)
+                        .accessibilityLabel("淡入淡出时长")
+                        .accessibilityValue("\(Int(player.crossfadeDuration.rounded())) 秒")
+                }
+                .frame(minHeight: 44)
+            }
+            Text("自然切歌时上一首尾部淡出、下一首头部淡入重叠过渡；手动切歌只做短暂微淡。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Toggle("启动时自动播放上次歌曲", isOn: $settings.resumePlaybackPosition)
             Text(settings.resumePlaybackPosition
                  ? "重新打开应用时，会从上次听到的进度继续播放。"

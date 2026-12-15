@@ -368,7 +368,7 @@ struct AccountPlaylistTracksView: View {
                         }
 
                         DetailActionRow(
-                            isPlayEnabled: !filteredTracks.isEmpty,
+                            isPlayEnabled: !tracks.isEmpty,
                             isFavorite: false,
                             favoriteSystemImage: "arrow.down.circle",
                             favoriteFilledSystemImage: "arrow.down.circle",
@@ -454,6 +454,7 @@ struct AccountPlaylistTracksView: View {
             } else {
                 TrackListView(
                     tracks: filteredTracks,
+                    queueTracks: tracks,
                     style: .playlist,
                     source: .none,
                     showsSummary: false,
@@ -468,11 +469,12 @@ struct AccountPlaylistTracksView: View {
     // MARK: - Actions
 
     private func playAll(shuffled: Bool) {
-        guard !filteredTracks.isEmpty else {
+        guard !tracks.isEmpty else {
             ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
             return
         }
-        player.play(tracks: shuffled ? filteredTracks.shuffled() : filteredTracks, source: .none)
+        player.play(tracks: tracks, source: .none,
+                    startAtIndex: nil, shuffleOrder: shuffled)
     }
 
     private func batchDownload() {

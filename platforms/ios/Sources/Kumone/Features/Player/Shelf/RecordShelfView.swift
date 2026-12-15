@@ -15,6 +15,9 @@ struct RecordShelfView: UIViewRepresentable {
     var wide: Bool = false
     var landscape: Bool = true
     var isPad: Bool = false
+    /// 居中（展开）封面的播放/暂停缩放：播放 1、暂停 0.733，
+    /// 与其他样式同弹簧；其余封面不动。
+    var centerCoverScale: CGFloat = 1
     var onSelect: (Int) -> Void
     /// 滑动浏览时聚焦到哪张唱片（只切换标题/歌词，不触发播放）。
     var onFocus: ((Int) -> Void)? = nil
@@ -42,6 +45,7 @@ struct RecordShelfView: UIViewRepresentable {
     func updateUIView(_ view: SCNView, context: Context) {
         context.coordinator.onSelect = onSelect
         context.coordinator.onFocus = onFocus
+        context.coordinator.setCenterCoverScale(centerCoverScale)
         context.coordinator.configure(wide: wide, landscape: landscape, isPad: isPad)
         context.coordinator.sync(tracks: tracks, currentIndex: currentIndex, artwork: currentArtwork)
     }
@@ -86,6 +90,17 @@ struct RecordShelfView: UIViewRepresentable {
         private var coverAnchor = -1000
         private var dragStart: CGFloat = 0
         private var displayLink: CADisplayLink?
+        /// 居中封面缩放弹簧（response≈0.45、damping≈0.78）。
+        private var centerScale: CGFloat = 1
+        private var centerScaleVelocity: CGFloat = 0
+        private var centerScaleTarget: CGFloat = 1
+        private var centerScaleIndex: Int?
+
+        func setCenterCoverScale(_ scale: CGFloat) {
+            guard abs(scale - centerScaleTarget) > 0.0005 else { return }
+            centerScaleTarget = scale
+            wake()
+        }
         /// 静止时停止重绘，交互时再唤醒（省电）。
         private weak var sceneView: SCNView?
         private var idleFrames = 0
@@ -269,6 +284,13 @@ struct RecordShelfView: UIViewRepresentable {
                 }
             }
 
+            let centerStep = springStep(centerScale, centerScaleVelocity,
+                                        target: centerScaleTarget, dt: dt,
+                                        stiffness: 195, damping: 22)
+            centerScale = centerStep.value
+            centerScaleVelocity = centerStep.velocity
+            centerScaleIndex = layoutIndex ?? (trackIDs.isEmpty ? nil : Int(scroll.rounded()))
+
             for album in albums {
                 let want: CGFloat = album.index == expandedIndex ? 1 : 0
                 let step = springStep(album.mix, album.velocity, target: want, dt: dt,
@@ -290,6 +312,7 @@ struct RecordShelfView: UIViewRepresentable {
 
             // 全部静止后降温：连续 40 帧无运动就停掉渲染，交互时再唤醒。
             let moving = isDragging || abs(scrollVelocity) > 0.01 || abs(layoutVelocity) > 0.01
+                || abs(centerScaleVelocity) > 0.01 || abs(centerScale - centerScaleTarget) > 0.0008
                 || abs(scroll - targetScroll) > 0.0008
                 || abs(layoutMix - (expandedIndex == nil ? 0 : 1)) > 0.0008
                 || pendingExpand != nil || configurationElapsed < 0.62
@@ -651,7 +674,9 @@ struct RecordShelfView: UIViewRepresentable {
                                                 ry,
                                                 frontTiltZ * Float(album.mix))
             // 展开时略微缩小，横屏里封面不会顶满画面。
-            let shrink = albumScale * (1 - 0.05 * Float(album.mix))
+            // 居中封面另乘播放/暂停缩放（绕自身中心，其余不动）。
+            let centerFactor: Float = album.index == centerScaleIndex ? Float(centerScale) : 1
+            let shrink = albumScale * (1 - 0.05 * Float(album.mix)) * centerFactor
             album.node.scale = SCNVector3(shrink, shrink, shrink * thicknessFactor)
             album.node.opacity = 1
             album.node.isHidden = abs(offset) > CGFloat(windowRadius)

@@ -1695,21 +1695,52 @@ struct LibraryView: View {
     }
 
     private var sortedDownloadRecords: [DownloadManager.Record] {
+        sortDownloadRecords(filteredDownloadRecords)
+    }
+
+    /// 全部下载（不含平台筛选）按当前排序：已下载点播的
+    /// 队列来源，平台筛选只是视图过滤。
+    private var sortedAllDownloadRecords: [DownloadManager.Record] {
+        sortDownloadRecords(downloads.records)
+    }
+
+    private func sortDownloadRecords(
+        _ records: [DownloadManager.Record]
+    ) -> [DownloadManager.Record] {
         switch downloadSort {
         case .name:
-            return filteredDownloadRecords.sorted {
+            return records.sorted {
                 $0.track.name.localizedStandardCompare($1.track.name) == .orderedAscending
             }
         case .artist:
-            return filteredDownloadRecords.sorted {
+            return records.sorted {
                 let order = $0.track.artistNames.localizedStandardCompare($1.track.artistNames)
                 return order == .orderedSame
                     ? $0.track.name.localizedStandardCompare($1.track.name) == .orderedAscending
                     : order == .orderedAscending
             }
         case .date:
-            return filteredDownloadRecords.sorted { $0.createdAt > $1.createdAt }
+            return records.sorted { $0.createdAt > $1.createdAt }
         }
+    }
+
+    /// 已下载点播：队列为完整下载列表（歌手分组时为该歌手
+    /// 分区），点中行按其在队列中的确切位置起播。
+    private func playDownload(_ record: DownloadManager.Record) {
+        let context: [DownloadManager.Record]
+        if downloadSort == .artist {
+            let artist = record.track.artistNames.isEmpty
+                ? "未知歌手" : record.track.artistNames
+            context = sortedAllDownloadRecords.filter {
+                ($0.track.artistNames.isEmpty ? "未知歌手" : $0.track.artistNames) == artist
+            }
+        } else {
+            context = sortedAllDownloadRecords
+        }
+        player.play(
+            tracks: context.map(\.track),
+            source: .none,
+            startAtIndex: context.firstIndex { $0.id == record.id })
     }
 
     private var downloadArtistGroups: some View {
@@ -1762,7 +1793,7 @@ struct LibraryView: View {
                         ? "album|wy|\(record.track.album.id)" : nil,
                     onPlayNext: { player.addToPlayNext(record.track) },
                     onToggleFavorite: { toggleTrackFavoriteWithToast(record.track) },
-                    onPlay: { player.playTrack(record.track) }
+                    onPlay: { playDownload(record) }
                 )
                 .equatable()
                 if index < records.count - 1 {

@@ -404,6 +404,7 @@ struct PlaylistDetailView: View {
             } else {
                 TrackListView(
                     tracks: model.filteredTracks,
+                    queueTracks: model.tracks,
                     style: .playlist,
                     privileges: model.privileges,
                     source: .playlist(playlistID),
@@ -500,9 +501,11 @@ struct PlaylistDetailView: View {
 
     private func playAll(shuffled: Bool) {
         guard let detail = model.detail, !playable.isEmpty else { return }
-        player.play(tracks: shuffled ? playable.shuffled() : playable,
+        player.play(tracks: playable,
                     source: .playlist(playlistID),
-                    context: .playlist(id: playlistID, name: detail.name))
+                    startAtIndex: nil,
+                    context: .playlist(id: playlistID, name: detail.name),
+                    shuffleOrder: shuffled)
     }
 
     /// 收藏歌单：已登录且非自己/我喜欢歌单时同步官方订阅并镜像本地；
