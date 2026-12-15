@@ -1,6 +1,6 @@
 name: iOS unsigned IPAs
 
-# Two unsigned IPAs. Never creates a release.
+# Two unsigned IPAs. Successful main builds auto-create a GitHub Release (build-N, auto-incremented).
 #   full   : platforms/ios (Echo Music, iOS 26+, all features)
 #   compat : platforms/ios + platforms/ios15 (same sources, iOS 15-18)
 on:
@@ -179,6 +179,58 @@ jobs:
           export VERSION="$(grep -m1 '^MARKETING_VERSION' platforms/ios/ios/Config/Shared.xcconfig | sed -E 's/.*= *//')"
           export NOTES="$(git log -1 --pretty=%s)"
           python3 .github/scripts/publish_update.py
+
+  release:
+    needs: [full]
+    if: github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[no-release]')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: cyanic-auto-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Cyanic-full-ios26-unsigned
+          path: dl
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --quiet
+          MAX=$(git tag -l 'build-*' | sed -n 's/^build-\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)
+          NEXT=$(( ${MAX:-0} + 1 ))
+          while git rev-parse "build-$NEXT" >/dev/null 2>&1; do NEXT=$((NEXT + 1)); done
+          TAG="build-$NEXT"
+          echo "Next build number: $NEXT (tag $TAG)"
+          PREV=$(git tag -l 'build-*' --sort=-v:refname | head -n 1 || true)
+          {
+            echo "Cyanic Build $NEXT"
+            echo
+            if [ -n "$PREV" ]; then
+              echo "Changes since $PREV:"
+              git log "$PREV..HEAD" --pretty='- %s' || true
+            else
+              git log -1 --pretty='- %s'
+            fi
+            echo
+            echo "Commit: $GITHUB_SHA"
+            echo
+            echo "IPA: Cyanic-full-ios26-unsigned.ipa，未签名，需用侧载工具导入安装。"
+          } > release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dl/Cyanic-full-ios26-unsigned.ipa --clobber
+          else
+            gh release create "$TAG" dl/Cyanic-full-ios26-unsigned.ipa --title "Cyanic Build $NEXT" --notes-file release-notes.md --target "$GITHUB_SHA"
+          fi
+          echo "Release $TAG published."
 
   publish-compat:
     needs: [compat]
