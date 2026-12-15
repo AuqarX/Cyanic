@@ -265,6 +265,7 @@ struct StandardLyricsView: View {
 private struct StandardLyricRowView: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Environment(\.effectiveLyricsRefreshRate) private var effectiveLyricsRefreshRate
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(PlayerStore.self) private var player
 
     let line: LyricLine
@@ -364,7 +365,7 @@ private struct StandardLyricRowView: View, Equatable {
             TimelineView(
                 .animation(
                     minimumInterval: effectiveLyricsRefreshRate.timelineMinimumInterval,
-                    paused: !player.isPlaying
+                    paused: !player.isPlaying || scenePhase != .active
                 )
             ) { timeline in
                 let playbackTime = player.estimatedProgress(at: timeline.date)

@@ -233,10 +233,9 @@ enum OfficialCollectionsService {
         }
     }
 
-    /// Follows/unfollows through the official endpoint, verifies by reading
-    /// back, then mirrors into the local收藏歌手 list. Throws a user-facing
-    /// message on any failure and leaves the local mirror untouched.
-    static func setArtistFollowed(platform: LXCatalogPlatform, artistID: String,
+    /// 官方同步歌手关注：官方写→回读验证。只动官方，
+    /// 本地意图由动作层先行落盘（本地优先语义）。
+    static func syncArtistFollowedOfficially(platform: LXCatalogPlatform, artistID: String,
                                   name: String, avatarURL: String?,
                                   followed: Bool) async throws {
         guard !artistID.isEmpty else {
@@ -280,13 +279,15 @@ enum OfficialCollectionsService {
         case .aggregate:
             throw ServiceError.message("\(platform.displayName)暂无官方关注接口")
         }
-        mirrorArtist(platform: platform, artistID: artistID, name: name,
-                     avatarURL: avatarURL, followed: followed)
     }
 
+    /// 官方状态回读后对齐本地镜像；有未同步本地意图时
+    /// 不覆盖（本地意图优先）。
     static func mirrorArtist(platform: LXCatalogPlatform, artistID: String,
                              name: String, avatarURL: String?, followed: Bool) {
         guard !artistID.isEmpty else { return }
+        guard PendingFavoriteSyncStore.shared.intent(
+            kind: .artist, source: platform.rawValue, providerID: artistID) == nil else { return }
         FavoritesStore.shared.setCollected(
             kind: .artist, source: platform.rawValue, providerID: artistID,
             name: name, coverURL: avatarURL, subtitle: platform.displayName,
@@ -356,10 +357,8 @@ enum OfficialCollectionsService {
         }
     }
 
-    /// Collects/uncollects through the official endpoint, verifies by
-    /// reading back, then mirrors locally. Throws on failure without
-    /// touching the local mirror.
-    static func setPlaylistCollected(platform: LXCatalogPlatform, playlistID: String,
+    /// 官方同步歌单收藏：官方写→回读验证。只动官方。
+    static func syncPlaylistCollectedOfficially(platform: LXCatalogPlatform, playlistID: String,
                                      name: String, coverURL: String?,
                                      collected: Bool) async throws {
         switch platform {
@@ -403,12 +402,14 @@ enum OfficialCollectionsService {
         case .aggregate:
             throw ServiceError.message("\(platform.displayName)暂无官方收藏接口")
         }
-        mirrorPlaylist(platform: platform, playlistID: playlistID, name: name,
-                       coverURL: coverURL, collected: collected)
     }
 
+    /// 官方状态回读后对齐本地镜像；有未同步本地意图时
+    /// 不覆盖（本地意图优先）。
     static func mirrorPlaylist(platform: LXCatalogPlatform, playlistID: String,
                                name: String, coverURL: String?, collected: Bool) {
+        guard PendingFavoriteSyncStore.shared.intent(
+            kind: .playlist, source: platform.rawValue, providerID: playlistID) == nil else { return }
         FavoritesStore.shared.setCollected(
             kind: .playlist, source: platform.rawValue, providerID: playlistID,
             name: name, coverURL: coverURL, subtitle: platform.displayName,
@@ -437,10 +438,8 @@ enum OfficialCollectionsService {
         }
     }
 
-    /// Collects/uncollects an album through the official endpoint,
-    /// verifies by reading the official state back, then mirrors
-    /// locally. Throws on failure without touching the local mirror.
-    static func setAlbumCollected(platform: LXCatalogPlatform, albumID: String,
+    /// 官方同步专辑收藏：官方写→回读验证。只动官方。
+    static func syncAlbumCollectedOfficially(platform: LXCatalogPlatform, albumID: String,
                                   name: String, coverURL: String?, artistName: String,
                                   collected: Bool) async throws {
         guard !albumID.isEmpty else {
@@ -469,11 +468,105 @@ enum OfficialCollectionsService {
         case .kg, .sd, .aggregate:
             throw ServiceError.message("\(platform.displayName)暂无官方收藏专辑接口")
         }
+    }
+
+    // MARK: - 实体收藏动作层（本地优先）
+
+    /// 官方状态（回读），读不到返回 nil。
+    static func entityOfficialState(kind: FavoriteCollectionKind, platform: LXCatalogPlatform,
+                                    providerID: String, name: String) async -> Bool? {
+        switch kind {
+        case .artist:
+            return await artistFollowState(platform: platform, artistID: providerID, name: name)
+        case .album:
+            return await albumCollectedState(platform: platform, albumID: providerID)
+        case .playlist:
+            return await playlistCollectedState(platform: platform, playlistID: providerID)
+        }
+    }
+
+    /// 按待同步条目执行官方同步（队列重试用）。
+    static func syncEntryOfficially(_ entry: PendingFavoriteSyncStore.Entry) async throws {
+        guard let platform = LXCatalogPlatform(rawValue: entry.source) else {
+            throw ServiceError.message("该平台暂无官方收藏接口")
+        }
+        if entry.kind == "track" {
+            guard let track = entry.track else {
+                throw ServiceError.message("待同步曲目数据不完整")
+            }
+            try await syncTrackLikedOfficially(track, liked: entry.liked)
+            return
+        }
+        guard let kind = FavoriteCollectionKind(rawValue: entry.kind) else {
+            throw ServiceError.message("待同步收藏数据不完整")
+        }
+        switch kind {
+        case .artist:
+            try await syncArtistFollowedOfficially(
+                platform: platform, artistID: entry.providerID, name: entry.name,
+                avatarURL: entry.coverURL, followed: entry.liked)
+        case .album:
+            try await syncAlbumCollectedOfficially(
+                platform: platform, albumID: entry.providerID, name: entry.name,
+                coverURL: entry.coverURL, artistName: entry.subtitle ?? "",
+                collected: entry.liked)
+        case .playlist:
+            try await syncPlaylistCollectedOfficially(
+                platform: platform, playlistID: entry.providerID, name: entry.name,
+                coverURL: entry.coverURL, collected: entry.liked)
+        }
+    }
+
+    /// 显示口径的实体收藏状态：本地明确意图优先，其次
+    /// 本地镜像与官方状态任一为真。
+    @MainActor
+    static func entityDisplayCollected(kind: FavoriteCollectionKind, platform: LXCatalogPlatform,
+                                       providerID: String, officialState: Bool?) -> Bool {
+        if let intent = PendingFavoriteSyncStore.shared.intent(
+            kind: kind, source: platform.rawValue, providerID: providerID) {
+            return intent
+        }
+        return FavoritesStore.shared.contains(
+            kind: kind, source: platform.rawValue, providerID: providerID)
+            || (officialState ?? false)
+    }
+
+    /// 关注/收藏动作（本地优先）：本地意图立即落盘，
+    /// 随后异步官方同步；失败保留本地并进待同步队列，
+    /// Toast 说明真实原因。歌手用「关注」措辞，其余「收藏」。
+    @MainActor
+    static func setEntityCollected(kind: FavoriteCollectionKind, platform: LXCatalogPlatform,
+                                   providerID: String, name: String, coverURL: String?,
+                                   subtitle: String?, collected target: Bool) {
+        let verb = kind == .artist ? "关注" : "收藏"
         FavoritesStore.shared.setCollected(
-            kind: .album, source: platform.rawValue, providerID: albumID,
-            name: name, coverURL: coverURL,
-            subtitle: artistName.isEmpty ? platform.displayName : artistName,
-            collected: collected)
+            kind: kind, source: platform.rawValue, providerID: providerID,
+            name: name, coverURL: coverURL, subtitle: subtitle, collected: target)
+        // 专辑官方收藏接口只有网易云/QQ：其余平台只做本地
+        // 收藏，不进待同步队列、不报同步失败。
+        let albumSyncable = kind != .album || platform == .wy || platform == .tx
+        let syncable = hasOfficialAccount(platform) && albumSyncable
+            && !providerID.hasPrefix("name:")
+        if syncable {
+            PendingFavoriteSyncStore.shared.recordEntity(
+                kind: kind, platform: platform, providerID: providerID,
+                name: name, coverURL: coverURL, subtitle: subtitle, liked: target)
+        }
+        guard syncable, isLoggedIn(platform) else {
+            ToastCenter.shared.show(target ? "已\(verb)" : "已取消\(verb)")
+            return
+        }
+        Task { @MainActor in
+            let (ok, reason) = await PendingFavoriteSyncStore.shared.syncNow(
+                kind: kind.rawValue, source: platform.rawValue, providerID: providerID)
+            if ok {
+                ToastCenter.shared.show(target ? "已\(verb)" : "已取消\(verb)")
+            } else {
+                ToastCenter.shared.show(target
+                    ? "已\(verb)，官方同步失败（\(reason ?? "请稍后重试")）"
+                    : "已取消\(verb)，官方同步失败（\(reason ?? "请稍后重试")）")
+            }
+        }
     }
 
     // MARK: - Track like state
@@ -516,11 +609,11 @@ enum OfficialCollectionsService {
         }
     }
 
-    /// Likes/unlikes a track through the platform's official
-    /// endpoint, verifies by reading the official liked list
-    /// back, then mirrors locally. Throws on failure without
-    /// touching the local mirror.
-    static func setTrackLiked(_ track: Track, liked: Bool) async throws {
+    /// 官方同步一首曲目的收藏状态：官方写→回读验证。
+    /// 只动官方与官方镜像，不改本地收藏意图（本地优先
+    /// 语义由 TrackFavoriteAction 先行落盘，失败进
+    /// PendingFavoriteSyncStore 队列）。失败抛错。
+    static func syncTrackLikedOfficially(_ track: Track, liked: Bool) async throws {
         guard let platform = trackPlatform(track) else {
             throw ServiceError.message("该歌曲暂无官方收藏接口")
         }
@@ -538,6 +631,8 @@ enum OfficialCollectionsService {
             guard AccountStore.shared.isLiked(track.id) == liked else {
                 throw ServiceError.message(liked ? "网易云收藏歌曲未生效，请稍后重试" : "网易云取消收藏未生效，请稍后重试")
             }
+            // 官方已验证：同步更新云端索引分片，避免红心回弹。
+            CloudFavoriteStore.shared.applyTrack(track, liked: liked)
         case .tx:
             guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
                 throw ServiceError.message("请先登录 QQ 音乐")
@@ -586,8 +681,6 @@ enum OfficialCollectionsService {
         case .aggregate:
             throw ServiceError.message("该歌曲暂无官方收藏接口")
         }
-        FavoritesStore.shared.setTrack(track, liked: liked)
-        CloudFavoriteStore.shared.applyTrack(track, liked: liked)
     }
 
     // MARK: - Helpers

@@ -28,6 +28,7 @@ struct NowPlayingView: View {
 
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var favorites = FavoritesStore.shared
     #if os(iOS)
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
@@ -930,6 +931,12 @@ struct NowPlayingView: View {
         // 本环。播放页呈现在后台时不再 4 Hz 空转唤醒。
         controlsAutoHideTask = Task { @MainActor in
             while !Task.isCancelled {
+                // 后台不判定隐藏（页面不可见）：长睡等回前台，
+                // 回前台后按交互时间重新判定。
+                if scenePhase != .active {
+                    try? await Task.sleep(for: .seconds(5))
+                    continue
+                }
                 if controlsAutoHideBlocked {
                     lastControlsInteraction = Date()
                     if controlsHidden {
@@ -1535,7 +1542,7 @@ struct NowPlayingView: View {
             } else if showQueueOnMobile {
                 VStack(spacing: 12) {
                     HStack(spacing: 12) {
-                        TimelineView(.animation(paused: !player.isPlaying)) { timeline in
+                        TimelineView(.animation(paused: !player.isPlaying || scenePhase != .active)) { timeline in
                             VinylRecordView(artworkImage: artworkImage, size: 52)
                                 .rotationEffect(.degrees(vinylHeaderRotation.currentAngle(at: timeline.date)))
                         }
@@ -2603,35 +2610,49 @@ private struct PlayerHeightMeasureModifier: ViewModifier {
 }
 
 /// 曲目收藏的共享状态与切换逻辑：星星按钮与各处 ••• 菜单
-/// 共用。网易云已登录走官方写→回读→镜像（状态以官方回读
-/// 为准）；未登录/无官方接口走本地收藏存储。
+/// 共用。本地优先：点按先更新本地收藏并即时显示，随后
+/// 异步官方同步（写→回读验证）；同步失败保留本地意图并
+/// 进待同步队列，Toast 说明真实原因。显示状态 = 本地
+/// 明确意图优先，其次官方镜像。
 @MainActor
 enum TrackFavoriteAction {
     static func isLiked(_ track: Track) -> Bool {
+        if let intent = PendingFavoriteSyncStore.shared.intent(for: track) {
+            return intent
+        }
         if let official = OfficialCollectionsService.trackLikedState(track) {
-            return official
+            return official || FavoritesStore.shared.contains(track)
         }
         return FavoritesStore.shared.contains(track)
     }
 
     static func toggle(_ track: Track) {
-        // 四平台官方同步：按歌曲自身平台的登录态判定，
-        // 官方写→回读→镜像；未登录/无官方接口走本地存储。
-        if let platform = OfficialCollectionsService.trackPlatform(track),
-           OfficialCollectionsService.isLoggedIn(platform) {
-            let target = !isLiked(track)
-            Task { @MainActor in
-                do {
-                    try await OfficialCollectionsService.setTrackLiked(track, liked: target)
-                    ToastCenter.shared.show(target ? "已收藏" : "已取消收藏")
-                } catch {
-                    ToastCenter.shared.show(error.localizedDescription)
-                }
-            }
+        setLiked(track, liked: !isLiked(track))
+    }
+
+    static func setLiked(_ track: Track, liked target: Bool) {
+        // 本地意图立即落盘，星星/红心立刻跟随，不等官方。
+        FavoritesStore.shared.setTrack(track, liked: target)
+        guard let platform = OfficialCollectionsService.trackPlatform(track) else {
+            ToastCenter.shared.show(target ? "已收藏" : "已取消收藏")
             return
         }
-        let isLiked = FavoritesStore.shared.toggle(track)
-        ToastCenter.shared.show(isLiked ? "已收藏" : "已取消收藏")
+        PendingFavoriteSyncStore.shared.record(track, liked: target, platform: platform)
+        guard OfficialCollectionsService.isLoggedIn(platform) else {
+            ToastCenter.shared.show(target ? "已收藏" : "已取消收藏")
+            return
+        }
+        Task { @MainActor in
+            let (ok, reason) = await PendingFavoriteSyncStore.shared.syncNow(
+                kind: "track", source: platform.rawValue, providerID: track.playbackKey)
+            if ok {
+                ToastCenter.shared.show(target ? "已收藏" : "已取消收藏")
+            } else {
+                ToastCenter.shared.show(target
+                    ? "已收藏，官方同步失败（\(reason ?? "请稍后重试")）"
+                    : "已取消收藏，官方同步失败（\(reason ?? "请稍后重试")）")
+            }
+        }
     }
 }
 
@@ -2642,6 +2663,7 @@ private struct TrackFavoriteStarButton: View {
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var account = AccountStore.shared
     @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
+    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
     @State private var isToggling = false
 
     var controlsHidden: Bool = false

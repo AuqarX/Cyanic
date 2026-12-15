@@ -43,6 +43,15 @@ final class EngineAudioPlayer {
 
     var onEvent: ((Event) -> Void)?
 
+    /// Only the main engine player feeds the spectrum analyzer.
+    /// Crossfade tail players must not: their tap feed would replace
+    /// the analyzer's store and the bars would meter the outgoing
+    /// track (and stay frozen after the fade, since the main feed
+    /// writes to the superseded store).
+    var feedsSpectrum = true
+    private var spectrumTapInstalled = false
+    private var spectrumStateObserver: NSObjectProtocol?
+
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let eqNode = AVAudioUnitEQ(numberOfBands: MoumusicEqualizer.bandFrequencies.count)
@@ -138,11 +147,15 @@ final class EngineAudioPlayer {
         ) { [weak self] _ in
             Task { @MainActor in self?.handleConfigurationChange() }
         }
+        observeSpectrumAnalysisState()
     }
 
     deinit {
         if let configurationObserver {
             NotificationCenter.default.removeObserver(configurationObserver)
+        }
+        if let spectrumStateObserver {
+            NotificationCenter.default.removeObserver(spectrumStateObserver)
         }
     }
 
@@ -445,16 +458,54 @@ final class EngineAudioPlayer {
     }
 
     private func installSpectrumTap() {
+        guard feedsSpectrum, graphConfigured else { return }
+        // The tap only exists while the FFT actually runs
+        // (foreground + bars visible): an installed-but-idle tap
+        // still wakes the render thread per buffer and pins the
+        // mixer's rendering cadence.
+        guard AudioSpectrum.shared.isAnalysisEnabled else {
+            removeSpectrumTap()
+            return
+        }
         engine.mainMixerNode.removeTap(onBus: 0)
         let feed = AudioSpectrum.shared.makeEngineTapFeed()
         engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
             feed(buffer)
         }
+        spectrumTapInstalled = true
+    }
+
+    private func removeSpectrumTap() {
+        guard spectrumTapInstalled else { return }
+        engine.mainMixerNode.removeTap(onBus: 0)
+        spectrumTapInstalled = false
+    }
+
+    /// Follows AudioSpectrum's effective analysis state: analysis
+    /// turning on (re)installs the tap on a configured graph;
+    /// turning off removes it so the mixer renders untapped.
+    func observeSpectrumAnalysisState() {
+        guard spectrumStateObserver == nil else { return }
+        spectrumStateObserver = NotificationCenter.default.addObserver(
+            forName: AudioSpectrum.analysisStateDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.feedsSpectrum else { return }
+                if AudioSpectrum.shared.isAnalysisEnabled {
+                    self.installSpectrumTap()
+                } else {
+                    self.removeSpectrumTap()
+                }
+            }
+        }
     }
 
     private func applyEQ() {
         let equalizer = MoumusicEqualizer.shared
-        eqNode.bypass = !equalizer.isEnabled
+        // Flat curve = identity filter: bypass the node outright
+        // instead of running ten biquads per sample for nothing.
+        eqNode.bypass = !equalizer.isEnabled || equalizer.isFlat
         eqNode.globalGain = Float(equalizer.preampGain)
         for (index, band) in eqNode.bands.enumerated() where index < equalizer.bandGains.count {
             band.gain = Float(equalizer.bandGains[index])

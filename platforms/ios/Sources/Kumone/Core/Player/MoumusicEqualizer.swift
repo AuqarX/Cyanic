@@ -142,6 +142,10 @@ final class MoumusicEqualizer: ObservableObject {
     private let lock = NSLock()
     private var processingEnabled = false
     private var processingPreampLinear: Float = 1
+    /// True while every band gain and the preamp sit at 0 dB: the
+    /// biquad cascade is then an identity, and both chains skip it
+    /// outright instead of filtering every sample for nothing.
+    private var processingFlat = true
     private var processingBalance: Float = 0
     private var processingVocalSteps: Int = 0
     private var processingFormatIsFloat32 = false
@@ -233,6 +237,7 @@ final class MoumusicEqualizer: ObservableObject {
         selectedCustomPresetName = nil
         lock.lock()
         processingPreampLinear = Self.linearGain(for: normalized)
+        processingFlat = bandGains.allSatisfy { $0 == 0 } && processingPreampLinear == 1
         lock.unlock()
         schedulePersist()
     }
@@ -339,6 +344,13 @@ final class MoumusicEqualizer: ObservableObject {
 
     // MARK: Engine-chain DSP (AVAudioEngine path)
 
+    /// True while the EQ curve is an identity (all bands and the
+    /// preamp at 0 dB). The engine chain bypasses its EQ node
+    /// entirely in that state instead of filtering for nothing.
+    var isFlat: Bool {
+        bandGains.allSatisfy { $0 == 0 } && preampGain == 0
+    }
+
     /// Lock-protected snapshot of the parameters the engine chain's buffer
     /// DSP needs. Read once per scheduled buffer so a fader move takes
     /// effect on the next buffer.
@@ -440,7 +452,8 @@ final class MoumusicEqualizer: ObservableObject {
         defer { lock.unlock() }
         let balanceActive = abs(processingBalance) > 0.001
         let vocalActive = processingVocalSteps != 0
-        guard processingFormatIsFloat32, processingEnabled || balanceActive || vocalActive else { return }
+        let eqActive = processingEnabled && !processingFlat
+        guard processingFormatIsFloat32, eqActive || balanceActive || vocalActive else { return }
 
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
         if vocalActive {
@@ -464,7 +477,7 @@ final class MoumusicEqualizer: ObservableObject {
                 for frame in 0..<framesToProcess {
                     let sampleIndex = frame * channelCount + channelOffset
                     var sample = samples[sampleIndex]
-                    if processingEnabled {
+                    if eqActive {
                         sample *= processingPreampLinear
                         for bandIndex in coefficients.indices {
                             let stateIndex = stateOffset + bandIndex
@@ -583,6 +596,8 @@ final class MoumusicEqualizer: ObservableObject {
         coefficients = zip(Self.bandFrequencies, Self.normalizedGains(gains)).map {
             MoumusicBiquad.peaking(frequency: $0.0, gain: $0.1, sampleRate: sampleRate)
         }
+        processingFlat = Self.normalizedGains(gains).allSatisfy { $0 == 0 }
+            && processingPreampLinear == 1
     }
 }
 

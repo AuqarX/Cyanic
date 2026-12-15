@@ -684,11 +684,155 @@ actor QQMusicAPI {
         let payloadData = (req["data"] as? [String: Any]) ?? req
         if code != 0 {
             let message = Self.text(in: req, keys: ["msg", "message"]) ?? Self.text(in: payloadData, keys: ["msg", "message"]) ?? ""
-            Self.collectionLog("QQ \(section)(musicu) 读取失败", detail: "interface=\(module)/\(method) code=\(code) msg=\(message) paramKeys=\(param.keys.sorted().joined(separator: ",")) comm=\(webComm ? "web" : "app") dataKeys=\(payloadData.keys.sorted().joined(separator: ","))", failed: true)
+            Self.collectionLog("QQ \(section)(musicu) 读取失败", detail: "interface=\(module)/\(method) code=\(code) msg=\(message) paramKeys=\(param.keys.sorted().joined(separator: ",")) comm=\(webComm ? "web" : "app") cookieKeys=\(Self.cookieKeyList(cookie)) dataKeys=\(payloadData.keys.sorted().joined(separator: ","))", failed: true)
             if code == 1000 { throw APIError.unavailable }
+            if code == 80105 {
+                throw APIError.serverMessage("QQ \(section)失败（musicu code 80105）：QQ 登录凭证可能不完整，请重新登录 QQ 后重试")
+            }
             throw APIError.serverMessage("QQ \(section)读取失败（musicu code \(code)\(message.isEmpty ? "" : "：\(message)")）")
         }
         return payloadData
+    }
+
+    /// 「我喜欢」的真实 tid：musicasset 读写接口以 dirId 201
+    /// 定位目录、tid 定位歌单本体，tid 传 0 在部分账号上
+    /// 返回 80105（真机 #96）。从已验证可读的
+    /// PlaylistBaseRead.GetPlaylistByUin 解析 dirId=201 行。
+    private func likedPlaylistTID(cookie: String,
+                                  auth: (uin: String, gtk: Int, hasCredential: Bool)) async -> Int? {
+        guard let data = try? await musicuCollection(
+            module: "music.musicasset.PlaylistBaseRead", method: "GetPlaylistByUin",
+            param: ["uin": auth.uin], cookie: cookie, auth: auth, section: "歌单列表")
+        else { return nil }
+        let rows = Self.collectionRows(in: data, keys: ["v_playlist", "playlist", "list"])
+        for row in rows {
+            let dirID = Self.integer(in: row, keys: ["dirId", "dirid", "dir_id"]) ?? -1
+            let tid = Self.integer(in: row, keys: ["tid"]) ?? 0
+            if dirID == 201, tid > 0 {
+                Self.collectionLog("QQ 我喜欢 tid 解析", detail: "tid=\(tid) rows=\(rows.count)")
+                return tid
+            }
+        }
+        for row in rows {
+            let name = Self.text(in: row, keys: ["dirName", "diss_name", "name"]) ?? ""
+            let tid = Self.integer(in: row, keys: ["tid"]) ?? 0
+            if name.contains("喜欢"), tid > 0 {
+                Self.collectionLog("QQ 我喜欢 tid 解析(按名)", detail: "tid=\(tid) rows=\(rows.count)")
+                return tid
+            }
+        }
+        Self.collectionLog("QQ 我喜欢 tid 解析失败", detail: "rows=\(rows.count) firstKeys=\(Self.firstRowKeys(rows))", failed: true)
+        return nil
+    }
+
+    /// 读「我喜欢」歌曲原始行（收藏索引与写后回读用）。
+    /// 三条路线逐级兜底，每条都带登录态：
+    /// A. PlaylistDetailRead.GetPlaylistDetail(dirId 201 + 真实 tid)
+    /// B. DissInfo uniform_get_Dissinfo（公开详情已验证路线
+    ///    + 本人 uin/authst comm + enc_host_uin=euin）
+    /// C. 老 cgi fcg_ucc_getcdinfo_byids_cp（loginUin/hostUin
+    ///    =本人 + Cookie，此前匿名参数读私有歌单必空）
+    func likedSongRows(cookie: String) async throws -> [[String: Any]] {
+        let auth = try collectionAuth(cookie: cookie)
+        let tid = await likedPlaylistTID(cookie: cookie, auth: auth)
+        var lastError: Error?
+
+        // 路线 A
+        do {
+            var rows: [[String: Any]] = []
+            var begin = 0
+            for _ in 0..<10 {
+                let data = try await musicuCollection(
+                    module: "music.musicasset.PlaylistDetailRead", method: "GetPlaylistDetail",
+                    param: ["dirId": 201, "tid": tid ?? 0, "bFmtUtf8": true,
+                            "song_begin": begin, "song_num": 1000],
+                    cookie: cookie, auth: auth, section: "我喜欢歌曲")
+                let page = Self.collectionRows(in: data, keys: ["v_songlist", "songlist", "songList", "v_list", "list"])
+                rows += page
+                Self.collectionLog("QQ 我喜欢读取 A", detail: "interface=music.musicasset.PlaylistDetailRead/GetPlaylistDetail tid=\(tid ?? 0) begin=\(begin) page=\(page.count) total=\(rows.count) dataKeys=\(data.keys.sorted().joined(separator: ","))")
+                if page.count < 1000 { break }
+                begin += page.count
+            }
+            return rows
+        } catch {
+            if Self.isCancellation(error) { throw CancellationError() }
+            lastError = error
+            Self.collectionLog("QQ 我喜欢读取 A 失败，转 B", detail: error.localizedDescription, failed: true)
+        }
+
+        // 路线 B
+        if let tid {
+            do {
+                let euin = (try? await encryptedUIN(cookie: cookie, uin: auth.uin, gtk: auth.gtk)) ?? ""
+                var rows: [[String: Any]] = []
+                var begin = 0
+                for _ in 0..<10 {
+                    let data = try await musicuCollection(
+                        module: "music.srfDissInfo.aiDissInfo", method: "uniform_get_Dissinfo",
+                        param: ["disstid": tid, "userinfo": 1, "tag": 1, "orderlist": 1,
+                                "song_begin": begin, "song_num": 1000, "onlysonglist": 0,
+                                "enc_host_uin": euin],
+                        cookie: cookie, auth: auth, section: "我喜欢歌曲")
+                    let page = Self.collectionRows(in: data, keys: ["songlist", "v_songlist", "songList", "v_list", "list"])
+                    rows += page
+                    Self.collectionLog("QQ 我喜欢读取 B", detail: "interface=music.srfDissInfo.aiDissInfo/uniform_get_Dissinfo tid=\(tid) euin=\(euin.isEmpty ? "空" : "有") begin=\(begin) page=\(page.count) total=\(rows.count)")
+                    if page.count < 1000 { break }
+                    begin += page.count
+                }
+                return rows
+            } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
+                lastError = error
+                Self.collectionLog("QQ 我喜欢读取 B 失败，转 C", detail: error.localizedDescription, failed: true)
+            }
+        }
+
+        // 路线 C
+        if let tid {
+            do {
+                let rows = try await legacyLikedSongRows(tid: tid, cookie: cookie, auth: auth)
+                Self.collectionLog("QQ 我喜欢读取 C", detail: "interface=fcg_ucc_getcdinfo_byids_cp tid=\(tid) rows=\(rows.count)")
+                return rows
+            } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
+                lastError = error
+                Self.collectionLog("QQ 我喜欢读取 C 失败", detail: error.localizedDescription, failed: true)
+            }
+        }
+
+        throw lastError ?? APIError.invalidResponse
+    }
+
+    private func legacyLikedSongRows(tid: Int, cookie: String,
+                                     auth: (uin: String, gtk: Int, hasCredential: Bool)) async throws -> [[String: Any]] {
+        var components = URLComponents(string: "https://c.y.qq.com/qzone/fcgi-bin/fcg_ucc_getcdinfo_byids_cp.fcg")!
+        components.queryItems = [
+            URLQueryItem(name: "type", value: "1"), URLQueryItem(name: "json", value: "1"),
+            URLQueryItem(name: "utf8", value: "1"), URLQueryItem(name: "onlysong", value: "0"),
+            URLQueryItem(name: "new_format", value: "1"), URLQueryItem(name: "disstid", value: String(tid)),
+            URLQueryItem(name: "loginUin", value: auth.uin), URLQueryItem(name: "hostUin", value: auth.uin),
+            URLQueryItem(name: "format", value: "json"), URLQueryItem(name: "inCharset", value: "utf8"),
+            URLQueryItem(name: "outCharset", value: "utf-8"), URLQueryItem(name: "notice", value: "0"),
+            URLQueryItem(name: "platform", value: "yqq.json"), URLQueryItem(name: "needNewCode", value: "0"),
+            URLQueryItem(name: "g_tk", value: String(auth.gtk)),
+            URLQueryItem(name: "g_tk_new_20200303", value: String(auth.gtk)),
+        ]
+        var request = URLRequest(url: components.url!)
+        request.timeoutInterval = 20
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await session.data(for: request)
+        guard Self.isSuccess(response), let root = Self.jsonObject(from: data) else {
+            throw APIError.invalidResponse
+        }
+        let code = Self.integer(in: root, keys: ["code"]) ?? -1
+        if code == 1000 { throw APIError.unavailable }
+        guard code == 0 else {
+            throw APIError.serverMessage("QQ 我喜欢歌曲读取失败（旧接口 code \(code)）")
+        }
+        let cd = Self.collectionRows(in: root, keys: ["cdlist", "playlist"]).first ?? [:]
+        return Self.collectionRows(in: cd, keys: ["songlist", "songList", "v_songlist", "list"])
     }
 
     private static func collectionRows(in data: [String: Any], keys: [String]) -> [[String: Any]] {
@@ -2319,21 +2463,45 @@ actor QQMusicAPI {
         default: writeType = 1
         }
         let method = liked ? "AddSonglist" : "DelSonglist"
-        let data = try await musicuCollection(
-            module: "music.musicasset.PlaylistDetailWrite", method: method,
-            param: ["dirId": 201, "tid": 0, "bFmtUtf8": true,
-                    "v_songInfo": [["songId": songID, "songType": writeType]]],
-            cookie: cookie, auth: auth,
-            section: liked ? "收藏歌曲" : "取消收藏歌曲")
-        let retCode = Self.integer(in: data, keys: ["retCode", "ret", "result"]) ?? 0
-        Self.collectionLog(liked ? "QQ 收藏歌曲(musicu)" : "QQ 取消收藏歌曲(musicu)",
-                           detail: "interface=music.musicasset.PlaylistDetailWrite/\(method) songId=\(songID) songType=\(writeType) retCode=\(retCode) dataKeys=\(data.keys.sorted().joined(separator: ","))",
-                           failed: retCode != 0 && retCode != 80092)
-        // 80092 是「已存在/不存在」类状态码，成败由服务层
-        // 回读「我喜欢」列表定夺，这里不直接判失败。
-        guard retCode == 0 || retCode == 80092 else {
-            throw APIError.serverMessage(liked ? "QQ 收藏歌曲失败（retCode \(retCode)）" : "QQ 取消收藏歌曲失败（retCode \(retCode)）")
+        // tid 传 0 在部分账号返回 80105（真机 #96）：先解析
+        // 「我喜欢」真实 tid 写入，app comm 不通再换 web comm，
+        // 最后以 tid 0 + web comm 兜底；每条尝试都记日志。
+        let resolvedTID = await likedPlaylistTID(cookie: cookie, auth: auth)
+        var attempts: [(tid: Int, webComm: Bool)] = []
+        if let resolvedTID {
+            attempts.append((resolvedTID, false))
+            attempts.append((resolvedTID, true))
         }
+        attempts.append((0, true))
+        var lastError: Error?
+        for attempt in attempts {
+            do {
+                let data = try await musicuCollection(
+                    module: "music.musicasset.PlaylistDetailWrite", method: method,
+                    param: ["dirId": 201, "tid": attempt.tid, "bFmtUtf8": true,
+                            "v_songInfo": [["songId": songID, "songType": writeType]]],
+                    cookie: cookie, auth: auth,
+                    section: liked ? "收藏歌曲" : "取消收藏歌曲",
+                    webComm: attempt.webComm)
+                let retCode = Self.integer(in: data, keys: ["retCode", "ret", "result"]) ?? 0
+                Self.collectionLog(liked ? "QQ 收藏歌曲(musicu)" : "QQ 取消收藏歌曲(musicu)",
+                                   detail: "interface=music.musicasset.PlaylistDetailWrite/\(method) songId=\(songID) songType=\(writeType) tid=\(attempt.tid) comm=\(attempt.webComm ? "web" : "app") retCode=\(retCode) dataKeys=\(data.keys.sorted().joined(separator: ","))",
+                                   failed: retCode != 0 && retCode != 80092)
+                // 80092 是「已存在/不存在」类状态码，成败由服务层
+                // 回读「我喜欢」列表定夺，这里不直接判失败。
+                guard retCode == 0 || retCode == 80092 else {
+                    throw APIError.serverMessage(liked ? "QQ 收藏歌曲失败（retCode \(retCode)）" : "QQ 取消收藏歌曲失败（retCode \(retCode)）")
+                }
+                return
+            } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
+                lastError = error
+                Self.collectionLog(liked ? "QQ 收藏歌曲写入尝试失败" : "QQ 取消收藏歌曲写入尝试失败",
+                                   detail: "tid=\(attempt.tid) comm=\(attempt.webComm ? "web" : "app") \(error.localizedDescription)",
+                                   failed: true)
+            }
+        }
+        throw lastError ?? APIError.invalidResponse
     }
 
     /// 收藏 / 取消收藏歌单：musicu `music.musicasset.PlaylistFavWrite`

@@ -45,13 +45,13 @@ struct ImportedPlaylistCover: View {
             }
         }
         .frame(width: size, height: size)
-        .task(id: covers.map(\.absoluteString).joined(separator: "|")) {
-            guard covers.count > 1 else { return }
+        // scenePhase 进 task id：进后台直接取消轮换任务
+        // （多格实例叠加时每格都在切图），回前台重启。
+        .task(id: covers.map(\.absoluteString).joined(separator: "|") + "|\(scenePhase == .active)") {
+            guard covers.count > 1, scenePhase == .active else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled else { return }
-                // 后台不轮换（多格实例叠加时每格都在切图）。
-                guard scenePhase == .active else { continue }
                 index = (index + 1) % max(covers.count, 1)
             }
         }

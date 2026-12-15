@@ -336,7 +336,7 @@ struct ArtistDetailView: View {
                         isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
                         servedQuality: isCurrent ? player.servedQuality : nil,
                         isLocallyFavorite: favorites.contains(track),
-                        isCloudFavorite: cloudFavorites.contains(track),
+                        isCloudFavorite: cloudFavorites.displayContains(track),
                         onPlayNext: { player.addToPlayNext(track) },
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
@@ -435,12 +435,15 @@ struct ArtistDetailView: View {
             if account.isLoggedIn {
                 await account.refreshSublists()
             }
-            isFollowed = response.artist.followed || account.likedArtists.contains { $0.id == artistID }
+            isFollowed = OfficialCollectionsService.entityDisplayCollected(
+                kind: .artist, platform: .wy, providerID: String(artistID),
+                officialState: response.artist.followed || account.likedArtists.contains { $0.id == artistID })
             if account.isLoggedIn {
-                // 官方状态为准，同步本地收藏歌手镜像。
+                // 官方状态对齐本地镜像（有未同步意图时不覆盖）。
                 OfficialCollectionsService.mirrorArtist(
                     platform: .wy, artistID: String(artistID), name: response.artist.name,
-                    avatarURL: response.artist.picUrl, followed: isFollowed)
+                    avatarURL: response.artist.picUrl,
+                    followed: response.artist.followed || account.likedArtists.contains { $0.id == artistID })
             }
             isLoading = false
 
@@ -463,29 +466,16 @@ struct ArtistDetailView: View {
     }
 
     private func toggleFollow() {
-        guard account.isLoggedIn, !isLoading, !isUpdatingFollow else { return }
+        guard !isLoading, !isUpdatingFollow else { return }
         let targetFollowed = !isFollowed
         isUpdatingFollow = true
-        Task { @MainActor in
-            defer { isUpdatingFollow = false }
-            do {
-                try await NeteaseAPI.subscribeArtist(id: artistID, subscribe: targetFollowed)
-            } catch {
-                ToastCenter.shared.show(error.localizedDescription)
-                return
-            }
-            await account.refreshSublists()
-            // 回读官方关注列表确认真的生效，未生效不改本地镜像。
-            guard account.likedArtists.contains(where: { $0.id == artistID }) == targetFollowed else {
-                ToastCenter.shared.show(targetFollowed ? "网易云关注歌手未生效，请稍后重试" : "网易云取消关注未生效，请稍后重试")
-                return
-            }
-            isFollowed = targetFollowed
-            OfficialCollectionsService.mirrorArtist(
-                platform: .wy, artistID: String(artistID), name: artist?.name ?? "网易云歌手",
-                avatarURL: artist?.picUrl, followed: targetFollowed)
-            ToastCenter.shared.show(targetFollowed ? String(localized: "已关注歌手") : String(localized: "已取消关注"))
-        }
+        // 本地优先：本地意图立即生效，官方同步失败进待同步队列。
+        isFollowed = targetFollowed
+        OfficialCollectionsService.setEntityCollected(
+            kind: .artist, platform: .wy, providerID: String(artistID),
+            name: artist?.name ?? "网易云歌手", coverURL: artist?.picUrl,
+            subtitle: "网易云音乐", collected: targetFollowed)
+        isUpdatingFollow = false
     }
 
     private var loadingState: some View {

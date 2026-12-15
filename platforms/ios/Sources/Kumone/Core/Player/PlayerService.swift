@@ -1004,7 +1004,9 @@ final class PlayerService: ObservableObject {
             Task { @MainActor in self?.handleItemEnded() }
         }
         fadeTask?.cancel()
-        engine.volume = 1
+        // 过渡斜坡进行中时新条目以斜坡增益入场，不许
+        // 重置为全音量冲掉斜坡（#96 双声冲顶根因）。
+        engine.volume = crossfadeTailActivated ? crossfadeMainGain : 1
         engine.replaceCurrentItem(with: item)
         observePlaybackFailure(track: track, item: item, url: url, generation: generation)
         attachSpectrumTap(to: item, asset: asset, generation: generation)
@@ -1145,8 +1147,16 @@ final class PlayerService: ObservableObject {
                 // 主线程。恢复播放时 backendPlay 重启。
                 guard self.isPlaying else { return }
                 self.handlePositionTick()
-                // 后台降到 4 Hz 唤醒（tick 本体另有抽稀）。
-                try? await Task.sleep(for: .milliseconds(self.isInBackground ? 250 : 100))
+                // 后台 1 Hz 唤醒；仅在曲末预备窗口、过渡进行中
+                // 或 seek 保持期间保持 4 Hz（衔接判定需要细粒度）。
+                let backgroundFastLane = self.crossfadeTailActivated
+                    || self.lyricSeekTarget != nil
+                    || (self.duration > 0
+                        && self.duration - self.backendPosition <= 30)
+                let intervalMs = self.isInBackground
+                    ? (backgroundFastLane ? 250 : 1000)
+                    : 100
+                try? await Task.sleep(for: .milliseconds(intervalMs))
             }
         }
     }
@@ -1713,8 +1723,6 @@ final class PlayerService: ObservableObject {
     #endif
 
     private var timeObserver: Any?
-    /// Tick counter for background decimation of the 0.1 s observer.
-    private var timeObserverTick = 0
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var resolveGeneration = 0
@@ -1965,9 +1973,19 @@ final class PlayerService: ObservableObject {
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                // 回前台恢复频谱分析（后台期间 FFT 已停）。
-                AudioSpectrum.shared.setAnalysisEnabled(true)
-                guard let self, self.currentTrack != nil else { return }
+                // 回前台恢复：频谱分析（仍受条可见性门控）、
+                // 0.1 秒位置观察、低延迟 IO buffer、后台延后
+                // 的动态封面补生成。
+                AudioSpectrum.shared.setAppInForeground(true)
+                guard let self else { return }
+                self.installTimeObserver()
+                self.applyIOBufferDuration(background: false)
+                NowPlayingManager.shared.resumePendingDynamicArtwork()
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "后台治理",
+                    message: "回前台：已恢复前台工作集",
+                    detail: "位置观察 0.1s、IO buffer 0.01s、频谱分析随条可见性、动态封面补生成、歌词同步恢复")
+                guard self.currentTrack != nil else { return }
                 self.publishWidgetSnapshot()
                 // Reanchor from the engine after background suspension; a
                 // projected clock may span missed engine events.
@@ -1984,10 +2002,21 @@ final class PlayerService: ObservableObject {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    // 进后台停频谱 FFT（条不可见仍全速分析是
-                    // 后台耗电源之一）；EQ 处理在 tap 内先于
-                    // 分析执行，不受影响。
-                    AudioSpectrum.shared.setAnalysisEnabled(false)
+                    // 进后台治理：停频谱 FFT 并卸引擎 tap
+                    // （EQ 在 AVPlayer tap 内先于分析执行，
+                    // 不受影响）、位置观察降 1 Hz、IO buffer
+                    // 放大、全状态周期落盘停（只剩 10 秒位置
+                    // 落盘）、动态封面只读缓存不生成、歌词
+                    // 视图同步与跑马灯/轮换随 scenePhase 停。
+                    // 后台保留：音频渲染、曲末 30 秒预备窗口、
+                    // 10 秒位置落盘、锁屏歌词行变化推送。
+                    AudioSpectrum.shared.setAppInForeground(false)
+                    self.installTimeObserver()
+                    self.applyIOBufferDuration(background: true)
+                    DiagnosticLogStore.shared.append(
+                        level: .info, category: "后台治理",
+                        message: "进后台：已停非必要工作",
+                        detail: "频谱 FFT 停+引擎 tap 卸、位置观察 1s、IO buffer 0.15s、全状态周期落盘停、动态封面仅缓存、歌词视图同步停、跑马灯/封面轮换停；保留音频渲染/曲末预备/10 秒位置落盘/锁屏歌词推送")
                     self.settlePausedListeningSession()
                     // The periodic persist only runs every 5 s while
                     // playing; save once more on the way out so a
@@ -2047,17 +2076,16 @@ final class PlayerService: ObservableObject {
         }
         #endif
 
-        // The 0.1 s observer owns only coarse UI state (progress thumb,
-        // duration correction, fade self-healing). Lyric time is fed to the
-        // cursor by the 33 ms sampling loop below; this observer never
-        // rewrites a lyric sample.
-        timeObserver = engine.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.handlePositionTick()
-            }
-        }
+        // The position observer owns only coarse state (progress
+        // thumb, duration correction, fade self-healing, handoff
+        // upkeep). Lyric time is fed by the transition-scheduled
+        // sampling loop below; this observer never rewrites a lyric
+        // sample. Cadence: 0.1 s in the foreground, 1 s in the
+        // background — the background body needs nothing finer
+        // (handoff windows are tens of seconds wide, the lock
+        // screen extrapolates from the Now Playing anchor), and a
+        // 10 Hz main-runloop wakeup all night is pure drain.
+        installTimeObserver()
 
         statusObservation = engine.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in
@@ -2093,30 +2121,64 @@ final class PlayerService: ObservableObject {
         restoreState()
     }
 
-    /// Coarse 0.1 s position body shared by the AVPlayer periodic
+    /// (Re)installs the AVPlayer periodic observer at the cadence
+    /// for the current app state. Exactly one observer exists at
+    /// any time: the old token is removed before the new one is
+    /// added, so foreground/background flips can never stack
+    /// duplicate observers.
+    private func installTimeObserver() {
+        if let timeObserver {
+            engine.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+        #if os(iOS)
+        let interval = UIApplication.shared.applicationState == .background ? 1.0 : 0.1
+        #else
+        let interval = 0.1
+        #endif
+        timeObserver = engine.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: interval, preferredTimescale: 600), queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handlePositionTick()
+            }
+        }
+    }
+
+    private var lastAppliedIOBufferDuration: TimeInterval = -1
+
+    /// IO buffer sizing by app state. The background value
+    /// (0.15 s) cuts the real-time render thread's wakeup rate
+    /// roughly an order of magnitude versus the low-latency
+    /// foreground value; nothing audible changes (the extra
+    /// latency only shifts output timing, and the position
+    /// anchors read the player timeline, not the output clock).
+    /// Applied only on state flips so a playing engine is not
+    /// reconfigured repeatedly; the per-tick recoverIfStopped
+    /// backstop covers a graph that hiccups on the switch.
+    private func applyIOBufferDuration(background: Bool) {
+        #if os(iOS)
+        let target: TimeInterval = background ? 0.15 : 0.01
+        guard target != lastAppliedIOBufferDuration else { return }
+        lastAppliedIOBufferDuration = target
+        try? AVAudioSession.sharedInstance().setPreferredIOBufferDuration(target)
+        #endif
+    }
+
+    /// Coarse position body shared by the AVPlayer periodic
     /// observer and the engine-chain ticker: progress publishing,
-    /// per-second position persistence, fade self-healing and duration
+    /// position persistence, fade self-healing and duration
     /// correction. Lyric time is fed by the transition-scheduled
     /// sampler, never by this tick.
     private func handlePositionTick() {
-        timeObserverTick &+= 1
         sleepTimer.fireIfDue()
         // Listening time accumulates by wall-clock difference
         // (systemUptime anchor), so its cadence does not
-        // affect the total; keep it on every tick.
+        // affect the total; keep it on every tick. The tick
+        // itself runs at 0.1 s foreground / 1 s background
+        // (observer cadence + engine ticker), so no further
+        // thinning happens here.
         updateListeningTime()
-        #if os(iOS)
-        // Background playback only needs the coarse body at
-        // 2 Hz: nothing renders, the system extrapolates the
-        // lock-screen elapsed time, and lyric line changes
-        // are driven by the transition-scheduled sampler.
-        // Seek holds and scrubbing keep the full 10 Hz.
-        if UIApplication.shared.applicationState == .background,
-           lyricSeekTarget == nil, !isScrubbing,
-           timeObserverTick % 5 != 0 {
-            return
-        }
-        #endif
         if isScrubbing {
             // 拖动手势被打断时 onEnded 可能不来：预览停滞超过 5 秒
             // 视为拖动已结束，交还引擎，避免歌词时钟冻结在拖动位置。
@@ -2231,9 +2293,12 @@ final class PlayerService: ObservableObject {
                 nowPlayingAnchorElapsed,
                 rate: nowPlayingAnchorRate
             )
-            // 全状态落盘（编码最多 1000 首队列）后台拉长到
-            // 30 秒；队列/曲目变化与进后台瞬间另有即时保存。
-            if isPlaying, Date().timeIntervalSince(lastProgressPersistAt) >= (isInBackground ? 30 : 5) {
+            // 全状态落盘（编码最多 1000 首队列）后台不再周期
+            // 执行：后台只保留 10 秒级的位置文件落盘（上方
+            // persistPosition），全状态靠曲目变化、暂停与进
+            // 后台瞬间的即时保存兜底。
+            if isPlaying, !isInBackground,
+               Date().timeIntervalSince(lastProgressPersistAt) >= 5 {
                 savePlaybackProgress()
             }
         }
@@ -3036,6 +3101,7 @@ final class PlayerService: ObservableObject {
     /// batch forthcoming): settle state, lock screen and the
     /// handoff background task together.
     private func stopAtQueueEnd() {
+        cancelCrossfade()
         isPlaying = false
         handoffAwaitingFirstAudio = false
         // 队列自然播完：把进度归零再持久化，下次启动不会又停在
@@ -3185,6 +3251,12 @@ final class PlayerService: ObservableObject {
     }
 
     private func handleItemEnded() {
+        // 单曲循环过渡已重启同一条目：旧 playthrough 的
+        // 曲末事件在 seek 落地前到达时忽略，避免二次重启。
+        if crossfadeTailActivated, repeatMode == .one, !isFMMode {
+            crossfadeLog("忽略旧曲末事件", detail: "单曲循环过渡重启中，旧 playthrough 曲末事件作废")
+            return
+        }
         endHandledGeneration = resolveGeneration
         lastTrackEndedAt = Date()
         endWatchdogTask?.cancel()
@@ -3237,6 +3309,19 @@ final class PlayerService: ObservableObject {
     /// resolveGeneration whose crossfade already began, so the
     /// per-tick trigger fires once per track.
     private var crossfadeBeganGeneration = -1
+    /// resolveGeneration whose tail player is pre-loaded
+    /// (muted, paused) ahead of the trigger.
+    private var crossfadeTailPreparedGeneration = -1
+    /// True once the tail is audibly carrying the outgoing
+    /// song (handoff done); false while merely pre-loaded.
+    private var crossfadeTailActivated = false
+    /// Main-chain gain owned by the ramp while an overlap is
+    /// active; item-attach paths must honour it instead of
+    /// resetting volume to unity mid-ramp.
+    private var crossfadeMainGain: Float = 1
+    /// Outgoing track duration captured at handoff, for tail
+    /// remaining-time computation.
+    private var crossfadeOutgoingDuration: TimeInterval = 0
     /// The crossfade trigger consumed the sleep timer's
     /// end-of-track stop; the natural end must honour it.
     private var sleepStopAtTrackEnd = false
@@ -3248,34 +3333,86 @@ final class PlayerService: ObservableObject {
         crossfadeOutgoingPlayer != nil || crossfadeOutgoingEngine != nil
     }
 
+    /// Actual overlap for the current track: the configured
+    /// duration clamped to half the track, so short tracks
+    /// are not swallowed by a longer fade.
+    private var effectiveCrossfadeDuration: TimeInterval {
+        guard duration > 0 else { return crossfadeDuration }
+        return min(crossfadeDuration, duration / 2)
+    }
+
+    private func crossfadeLog(_ message: String, detail: String, failed: Bool = false) {
+        DiagnosticLogStore.shared.append(
+            level: failed ? .error : .info, category: "自动过渡",
+            message: message, detail: detail)
+    }
+
+    /// Pre-loads the outgoing tail player (muted, paused) at
+    /// the prepare window so the handoff seek is fast and the
+    /// tail timeline can start exactly at the trigger.
+    private func preCaptureCrossfadeTail() {
+        guard crossfadeEnabled, isPlaying, backendHasItem, currentTrack != nil,
+              crossfadeTailPreparedGeneration != resolveGeneration,
+              crossfadeBeganGeneration != resolveGeneration,
+              !crossfadeActive, !isFMMode,
+              peekNextTrack() != nil,
+              let url = currentResolvedURL else { return }
+        crossfadeTailPreparedGeneration = resolveGeneration
+        let position = livePlaybackTime
+        let rate = playbackRate
+#if os(iOS)
+        if activeBackend == .engine {
+            let tail = EngineAudioPlayer()
+            // The tail meters nothing: its tap feed would replace
+            // the spectrum store and freeze the bars after the fade.
+            tail.feedsSpectrum = false
+            tail.onEvent = nil
+            tail.setGain(0)
+            crossfadeOutgoingEngine = tail
+            Task { await tail.load(url: url, logLabel: "crossfade-tail", startAt: position, rate: rate, autoplay: false) }
+            crossfadeLog("尾巴预备", detail: String(format: "engine 链预载尾巴，位置 %.1f 秒", position))
+            return
+        }
+#endif
+        let item = AVPlayerItem(asset: AVURLAsset(url: url))
+        let tail = AVPlayer(playerItem: item)
+        tail.volume = 0
+        crossfadeOutgoingPlayer = tail
+        tail.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                  toleranceBefore: .zero, toleranceAfter: .zero)
+        crossfadeLog("尾巴预备", detail: String(format: "AVPlayer 链预载尾巴，位置 %.1f 秒", position))
+    }
+
     /// Begins the overlap when the remaining time enters the
-    /// crossfade window: the outgoing tail moves to a
-    /// secondary player (AVPlayer chain: second AVPlayer on
-    /// the same asset; engine chain: second EngineAudioPlayer
-    /// on the same URL) and ramps down while the incoming
-    /// track starts on the main chain and ramps up. The
-    /// current track switches at overlap start, so lyrics,
-    /// Now Playing and the scrubber follow the incoming song.
+    /// crossfade window: the pre-loaded tail seeks to the
+    /// live position and starts carrying the outgoing song at
+    /// full gain while the main chain advances; the gain ramp
+    /// is anchored to the incoming track's first audio and to
+    /// the tail's own remaining time, so neither side's
+    /// envelope assumes a start that has not happened yet.
+    /// The current track switches at handoff, so lyrics, Now
+    /// Playing and the scrubber follow the incoming song.
     private func beginCrossfadeIfNeeded() {
         guard crossfadeEnabled, crossfadeDuration > 0, isPlaying,
               backendHasItem, currentTrack != nil,
               crossfadeBeganGeneration != resolveGeneration,
-              !crossfadeActive, !isFMMode else { return }
-        // A natural target must exist (repeat-one replays,
-        // repeat-all wraps, AutoPlay batches are prefetched
-        // into the queue before this point).
+              !crossfadeTailActivated, !isFMMode else { return }
         guard peekNextTrack() != nil else { return }
-        // The sleep timer's end-of-track stop wins over the
-        // transition: consume it here and let the natural end
-        // honour it instead of crossfading past it.
         if sleepTimer.consumeEndOfCurrentTrack() {
             sleepStopAtTrackEnd = true
             crossfadeBeganGeneration = resolveGeneration
             return
         }
-        guard captureCrossfadeTail() else { return }
+        let remaining = max(duration - livePlaybackTime, 0)
+        let overlap = min(effectiveCrossfadeDuration, remaining)
+        guard overlap > 0.2 else { return }
+        guard activateCrossfadeTail() else { return }
         crossfadeBeganGeneration = resolveGeneration
-        let overlap = crossfadeDuration
+        crossfadeOutgoingDuration = duration
+        crossfadeTailActivated = true
+        crossfadeLog("过渡开始", detail: String(
+            format: "剩余 %.1f 秒，目标重叠 %.1f 秒，下一首《%@》",
+            remaining, overlap, peekNextTrack()?.name ?? "-"))
         crossfadeStartInFlight = true
         if repeatMode == .one {
             resetListeningSession()
@@ -3288,20 +3425,29 @@ final class PlayerService: ObservableObject {
             advanceToNext(userInitiated: false)
         }
         crossfadeStartInFlight = false
-        rampCrossfade(duration: overlap)
+        rampCrossfade(maxDuration: overlap)
     }
 
-    /// Moves the outgoing tail onto a secondary player at the
-    /// current position. Returns false when no tail can be
-    /// captured (no resolved URL / no item), in which case
+    /// Starts the outgoing tail at the live position: the
+    /// pre-loaded tail seeks (zero tolerance) and plays; a
+    /// fresh capture does the same after loading. Returns
+    /// false when no tail can be captured, in which case
     /// the natural end performs the ordinary handoff.
-    private func captureCrossfadeTail() -> Bool {
+    private func activateCrossfadeTail() -> Bool {
         let position = livePlaybackTime
         let rate = playbackRate
 #if os(iOS)
         if activeBackend == .engine {
+            if let tail = crossfadeOutgoingEngine {
+                tail.setGain(1)
+                tail.seek(to: position, autoplay: true) {}
+                return true
+            }
             guard let url = currentResolvedURL else { return false }
             let tail = EngineAudioPlayer()
+            // The tail meters nothing: its tap feed would replace
+            // the spectrum store and freeze the bars after the fade.
+            tail.feedsSpectrum = false
             tail.onEvent = nil
             crossfadeOutgoingEngine = tail
             tail.setGain(1)
@@ -3309,38 +3455,84 @@ final class PlayerService: ObservableObject {
             return true
         }
 #endif
+        if let tail = crossfadeOutgoingPlayer {
+            tail.volume = 1
+            tail.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                      toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                Task { @MainActor in tail.playImmediately(atRate: rate) }
+            }
+            return true
+        }
         guard let url = currentResolvedURL else { return false }
-        let asset = AVURLAsset(url: url)
-        let item = AVPlayerItem(asset: asset)
+        let item = AVPlayerItem(asset: AVURLAsset(url: url))
         let tail = AVPlayer(playerItem: item)
         tail.volume = 1
         crossfadeOutgoingPlayer = tail
         tail.seek(to: CMTime(seconds: position, preferredTimescale: 600),
-                  toleranceBefore: CMTime(seconds: 0.25, preferredTimescale: 600),
-                  toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600)) { _ in
+                  toleranceBefore: .zero, toleranceAfter: .zero) { _ in
             Task { @MainActor in tail.playImmediately(atRate: rate) }
         }
         return true
     }
 
-    /// Equal-power-ish ramp: outgoing 1→0 while the main
-    /// chain's gain goes 0→1 across the overlap. The main
-    /// chain gain is driven through backendGain so both
-    /// chains (AVPlayer volume / engine mixer gain) follow.
-    private func rampCrossfade(duration: Double) {
+    /// Seconds of outgoing audio the tail still has to play,
+    /// from the tail's own clock (0 when no tail / ended).
+    private func crossfadeTailRemaining() -> TimeInterval {
+        guard crossfadeOutgoingDuration > 0 else { return 0 }
+#if os(iOS)
+        if let tail = crossfadeOutgoingEngine {
+            return max(crossfadeOutgoingDuration - tail.currentTime, 0)
+        }
+#endif
+        if let tail = crossfadeOutgoingPlayer {
+            let t = tail.currentTime().seconds
+            guard t.isFinite else { return 0 }
+            return max(crossfadeOutgoingDuration - t, 0)
+        }
+        return 0
+    }
+
+    /// Ramp anchored to reality: the tail holds full gain
+    /// until the incoming track is actually rendering audio
+    /// (or the tail runs out), then both gains cross over
+    /// the tail's remaining time, clamped to the configured
+    /// overlap. Ends exactly at main 1 / tail 0.
+    private func rampCrossfade(maxDuration: Double) {
         crossfadeRampTask?.cancel()
+        crossfadeMainGain = 0
         backendGain = 0
         crossfadeRampTask = Task { @MainActor [weak self] in
+            let waitStarted = Date()
+            var waited: TimeInterval = 0
+            while let self, !Task.isCancelled {
+                // 单曲循环：主链 seek 落地（位置回到前半段）
+                // 后才算入场，避免与尾巴同段叠音。
+                let incomingAudible = self.backendIsRenderingAudio
+                    && (self.repeatMode != .one
+                        || self.backendPosition < self.crossfadeOutgoingDuration / 2)
+                if incomingAudible { break }
+                if self.crossfadeTailRemaining() <= 0.05 { break }
+                if Date().timeIntervalSince(waitStarted) > maxDuration + 3 { break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard let self, !Task.isCancelled else { return }
+            waited = Date().timeIntervalSince(waitStarted)
+            let tailLeft = self.crossfadeTailRemaining()
+            let rampDuration = min(max(tailLeft, 0.3), maxDuration)
+            self.crossfadeLog("斜坡开始", detail: String(
+                format: "等待下一首出声 %.2f 秒，尾巴剩余 %.1f 秒，斜坡 %.1f 秒",
+                waited, tailLeft, rampDuration))
             let steps = 24
             for step in 1...steps {
-                try? await Task.sleep(nanoseconds: UInt64(duration / Double(steps) * 1_000_000_000))
-                guard let self, !Task.isCancelled else { return }
+                try? await Task.sleep(nanoseconds: UInt64(rampDuration / Double(steps) * 1_000_000_000))
+                guard !Task.isCancelled else { return }
                 let fraction = Float(step) / Float(steps)
+                self.crossfadeMainGain = fraction
                 self.backendGain = fraction
                 self.crossfadeOutgoingPlayer?.volume = 1 - fraction
                 self.crossfadeOutgoingEngine?.setGain(1 - fraction)
             }
-            self?.finishCrossfade()
+            self.finishCrossfade()
         }
     }
 
@@ -3352,15 +3544,25 @@ final class PlayerService: ObservableObject {
         crossfadeOutgoingPlayer = nil
         crossfadeOutgoingEngine?.stop()
         crossfadeOutgoingEngine = nil
+        crossfadeTailActivated = false
+        crossfadeTailPreparedGeneration = -1
+        crossfadeMainGain = 1
         if isPlaying { backendGain = 1 }
+        crossfadeLog("过渡结束", detail: String(
+            format: "主链增益 %.2f，尾巴已停", backendGain))
     }
 
-    /// Cancels any in-flight overlap and settles on the main
-    /// chain: outgoing tail stops, gain returns to unity (or
-    /// the pause fade owns it). Called on pause, seek, manual
-    /// skips and when crossfade is switched off.
+    /// Cancels any in-flight overlap (or pre-loaded tail)
+    /// and settles on the main chain: tail stops, gain
+    /// returns to unity. Called on pause, seek, manual
+    /// skips and when crossfade is switched off. Pause
+    /// during an overlap therefore lands on the incoming
+    /// track at its current position.
     private func cancelCrossfade() {
         guard crossfadeActive || crossfadeRampTask != nil else { return }
+        crossfadeLog("过渡取消", detail: String(
+            format: "尾巴剩余 %.1f 秒，主链增益 %.2f，落到主链全音量",
+            crossfadeTailRemaining(), crossfadeMainGain))
         finishCrossfade()
     }
 
@@ -3480,12 +3682,13 @@ final class PlayerService: ObservableObject {
         let prepareWindow = crossfadeEnabled ? max(20, crossfadeDuration + 8) : 20
         if remaining <= prepareWindow {
             schedulePreResolveIfNeeded(remaining: remaining)
+            if crossfadeEnabled { preCaptureCrossfadeTail() }
         }
         if remaining <= 3 {
             armEndWatchdog(remaining: remaining)
         }
         prefetchAutoPlayIfNeeded()
-        if crossfadeEnabled, remaining <= crossfadeDuration {
+        if crossfadeEnabled, remaining <= effectiveCrossfadeDuration {
             beginCrossfadeIfNeeded()
         }
     }
@@ -4072,7 +4275,7 @@ final class PlayerService: ObservableObject {
         }
         // A pause fade still running from the previous track must not leave the gain low.
         fadeTask?.cancel()
-        engine.volume = 1
+        engine.volume = crossfadeTailActivated ? crossfadeMainGain : 1
         engine.replaceCurrentItem(with: item)
         let seekPosition = pendingSeek
         pendingSeek = nil

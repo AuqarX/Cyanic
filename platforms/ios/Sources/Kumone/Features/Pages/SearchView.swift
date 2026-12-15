@@ -1346,12 +1346,10 @@ struct SearchView: View {
     // MARK: - Menu actions
 
     private func isArtistFollowed(_ artist: SearchViewModel.ArtistResult) -> Bool {
-        guard let followID = artist.followID else {
-            return favorites.contains(kind: .artist, source: artist.source.rawValue,
-                                      providerID: "name:\(artist.name)")
-        }
-        return favorites.contains(kind: .artist, source: artist.source.rawValue,
-                                  providerID: followID)
+        OfficialCollectionsService.entityDisplayCollected(
+            kind: .artist, platform: artist.source,
+            providerID: artist.followID ?? "name:\(artist.name)",
+            officialState: nil)
     }
 
     private func toggleArtistFollow(_ artist: SearchViewModel.ArtistResult) {
@@ -1361,33 +1359,13 @@ struct SearchView: View {
             return
         }
         let target = !isArtistFollowed(artist)
-        guard let followID = artist.followID,
-              OfficialCollectionsService.hasOfficialAccount(artist.source) else {
-            // 无平台歌手 ID：走本地关注存储。
-            favorites.setCollected(kind: .artist, source: artist.source.rawValue,
-                                   providerID: "name:\(artist.name)", name: artist.name,
-                                   coverURL: artist.avatarURL,
-                                   subtitle: artist.source.displayName,
-                                   collected: target)
-            ToastCenter.shared.show(target ? "已关注歌手" : "已取消关注")
-            return
-        }
-        guard OfficialCollectionsService.isLoggedIn(artist.source) else {
-            ToastCenter.shared.show("登录后可关注歌手")
-            return
-        }
-        collectBusyKeys.insert(key)
-        Task {
-            defer { collectBusyKeys.remove(key) }
-            do {
-                try await OfficialCollectionsService.setArtistFollowed(
-                    platform: artist.source, artistID: followID, name: artist.name,
-                    avatarURL: artist.avatarURL, followed: target)
-                ToastCenter.shared.show(target ? "已关注歌手" : "已取消关注")
-            } catch {
-                ToastCenter.shared.show(error.localizedDescription)
-            }
-        }
+        // 本地优先：本地意图立即生效，官方同步失败进待同步
+        // 队列（无平台歌手 ID 时只做本地 name 键关注）。
+        OfficialCollectionsService.setEntityCollected(
+            kind: .artist, platform: artist.source,
+            providerID: artist.followID ?? "name:\(artist.name)",
+            name: artist.name, coverURL: artist.avatarURL,
+            subtitle: artist.source.displayName, collected: target)
     }
 
     private func playArtistHotSongs(_ artist: SearchViewModel.ArtistResult, shuffled: Bool) {
@@ -1427,8 +1405,9 @@ struct SearchView: View {
 
     private func isAlbumCollected(_ album: SearchViewModel.AlbumResult) -> Bool {
         guard let collectID = album.collectID else { return false }
-        return favorites.contains(kind: .album, source: album.source.rawValue,
-                                  providerID: collectID)
+        return OfficialCollectionsService.entityDisplayCollected(
+            kind: .album, platform: album.source, providerID: collectID,
+            officialState: nil)
     }
 
     private func toggleAlbumCollect(_ album: SearchViewModel.AlbumResult) {
@@ -1442,30 +1421,12 @@ struct SearchView: View {
             return
         }
         let target = !isAlbumCollected(album)
-        // 官方收藏专辑接口只有网易云/QQ（与详情页同口径）；
-        // 其余平台与未登录走本地收藏存储。
-        guard album.source == .wy || album.source == .tx,
-              OfficialCollectionsService.isLoggedIn(album.source) else {
-            let added = favorites.toggle(kind: .album, source: album.source.rawValue,
-                                         providerID: collectID, name: album.name,
-                                         coverURL: album.coverURL,
-                                         subtitle: album.artistName)
-            ToastCenter.shared.show(added ? "已收藏专辑" : "已取消收藏")
-            return
-        }
-        collectBusyKeys.insert(key)
-        Task {
-            defer { collectBusyKeys.remove(key) }
-            do {
-                try await OfficialCollectionsService.setAlbumCollected(
-                    platform: album.source, albumID: collectID, name: album.name,
-                    coverURL: album.coverURL, artistName: album.artistName,
-                    collected: target)
-                ToastCenter.shared.show(target ? "已收藏专辑" : "已取消收藏")
-            } catch {
-                ToastCenter.shared.show(error.localizedDescription)
-            }
-        }
+        // 本地优先：本地意图立即生效；官方专辑接口只有
+        // 网易云/QQ，其余平台只做本地收藏。
+        OfficialCollectionsService.setEntityCollected(
+            kind: .album, platform: album.source, providerID: collectID,
+            name: album.name, coverURL: album.coverURL,
+            subtitle: album.artistName, collected: target)
     }
 
     private func fetchAlbumTracks(_ album: SearchViewModel.AlbumResult) async -> [Track] {
@@ -1502,8 +1463,9 @@ struct SearchView: View {
     }
 
     private func isPlaylistCollected(_ playlist: LXPlaylistSummary) -> Bool {
-        favorites.contains(kind: .playlist, source: playlist.source.rawValue,
-                           providerID: playlist.id)
+        OfficialCollectionsService.entityDisplayCollected(
+            kind: .playlist, platform: playlist.source, providerID: playlist.id,
+            officialState: nil)
     }
 
     private func togglePlaylistCollect(_ playlist: LXPlaylistSummary) {
@@ -1513,28 +1475,11 @@ struct SearchView: View {
             return
         }
         let target = !isPlaylistCollected(playlist)
-        guard OfficialCollectionsService.hasOfficialAccount(playlist.source),
-              OfficialCollectionsService.isLoggedIn(playlist.source) else {
-            let added = favorites.toggle(kind: .playlist, source: playlist.source.rawValue,
-                                         providerID: playlist.id, name: playlist.name,
-                                         coverURL: playlist.coverURL,
-                                         subtitle: playlist.author)
-            ToastCenter.shared.show(added ? "已收藏歌单" : "已取消收藏")
-            return
-        }
-        collectBusyKeys.insert(key)
-        Task {
-            defer { collectBusyKeys.remove(key) }
-            do {
-                try await OfficialCollectionsService.setPlaylistCollected(
-                    platform: playlist.source, playlistID: playlist.id,
-                    name: playlist.name, coverURL: playlist.coverURL,
-                    collected: target)
-                ToastCenter.shared.show(target ? "已收藏歌单" : "已取消收藏")
-            } catch {
-                ToastCenter.shared.show(error.localizedDescription)
-            }
-        }
+        // 本地优先：本地意图立即生效，官方同步失败进待同步队列。
+        OfficialCollectionsService.setEntityCollected(
+            kind: .playlist, platform: playlist.source, providerID: playlist.id,
+            name: playlist.name, coverURL: playlist.coverURL,
+            subtitle: playlist.author, collected: target)
     }
 
     private func fetchPlaylistTracks(_ playlist: LXPlaylistSummary) async -> [Track] {

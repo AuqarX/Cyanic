@@ -125,10 +125,11 @@ struct SidebarView: View {
                 }
             } else {
                 Button("取消收藏") {
-                    Task {
-                        try? await NeteaseAPI.subscribePlaylist(id: playlist.id, subscribe: false)
-                        await account.refreshLibrary()
-                    }
+                    OfficialCollectionsService.setEntityCollected(
+                        kind: .playlist, platform: .wy, providerID: String(playlist.id),
+                        name: playlist.name, coverURL: playlist.coverImgUrl,
+                        subtitle: nil, collected: false)
+                    Task { await account.refreshLibrary() }
                 }
             }
         }

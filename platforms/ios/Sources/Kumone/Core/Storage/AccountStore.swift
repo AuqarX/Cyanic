@@ -12,6 +12,10 @@ final class AccountStore: ObservableObject {
 
     @Published var profile: UserProfile?
     @Published var likedTrackIDs: Set<Int> = []
+    /// True once the official liked-IDs fetch has succeeded at
+    /// least once this session; distinguishes "likes nothing"
+    /// from "not loaded yet" for index reconciliation.
+    private(set) var likedIDsLoaded = false
     @Published var userPlaylists: [PlaylistSummary] = []
     @Published var likedAlbums: [AlbumSummary] = []
     @Published var likedArtists: [ArtistSummary] = []
@@ -149,6 +153,7 @@ final class AccountStore: ObservableObject {
         }
         if let fetchedLiked = await liked {
             likedTrackIDs = Set(fetchedLiked)
+            likedIDsLoaded = true
         }
 
         // Do not show a successful sync timestamp when the playlist request
@@ -308,6 +313,7 @@ final class AccountStore: ObservableObject {
         await NeteaseAPI.logout()
         profile = nil
         likedTrackIDs = []
+        likedIDsLoaded = false
         userPlaylists = []
         likedAlbums = []
         likedArtists = []

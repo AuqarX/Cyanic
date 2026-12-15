@@ -24,6 +24,24 @@ final class NowPlayingManager {
 
     private var favoritesObservation: AnyCancellable?
     private var artworkGeneration = UUID()
+    /// Dynamic-cover generation deferred by a background cache
+    /// miss; completed on the foreground return.
+    private var pendingDynamicArtwork: (track: Track, image: UIImage, generation: UUID)?
+
+    /// Foreground return: generate the dynamic cover a background
+    /// handoff had to defer. No-op when nothing is pending, the
+    /// track moved on, or a newer artwork generation superseded it.
+    func resumePendingDynamicArtwork() {
+        guard let pending = pendingDynamicArtwork else { return }
+        pendingDynamicArtwork = nil
+        guard pending.generation == artworkGeneration,
+              currentTrack?.playbackKey == pending.track.playbackKey else { return }
+        Task { [weak self] in
+            await self?.applyAnimatedArtwork(
+                image: pending.image, track: pending.track,
+                generation: pending.generation)
+        }
+    }
     /// Signature of the artwork delivery currently live in `info`
     /// (track + cover switches). A same-track metadata rewrite
     /// whose signature still matches keeps the delivered cover
@@ -47,10 +65,10 @@ final class NowPlayingManager {
             }
     }
 
-    /// 当前歌曲的收藏态：官方索引可判定用官方，否则本地镜像。
+    /// 当前歌曲的收藏态：与星星/行内红心共用统一判定
+    /// （本地意图优先，其次官方镜像/本地收藏）。
     private func likedState(for track: Track) -> Bool {
-        OfficialCollectionsService.trackLikedState(track)
-            ?? FavoritesStore.shared.contains(track)
+        TrackFavoriteAction.isLiked(track)
     }
 
     func attach(to player: PlayerService) {
@@ -99,24 +117,10 @@ final class NowPlayingManager {
             // MPFeedbackCommandEvent reports whether this request negates the like.
             let target = !event.isNegative
             guard self.likedState(for: track) != target else { return .success }
-            // 与星星共用官方逻辑：四平台已登录走官方写→回读→
-            // 镜像，未登录/无官方接口走本地。
-            if let platform = OfficialCollectionsService.trackPlatform(track),
-               OfficialCollectionsService.isLoggedIn(platform) {
-                Task { @MainActor [weak self] in
-                    do {
-                        try await OfficialCollectionsService.setTrackLiked(track, liked: target)
-                    } catch {
-                        ToastCenter.shared.show(error.localizedDescription)
-                    }
-                    self?.refreshLikeState()
-                }
-            } else {
-                if FavoritesStore.shared.contains(track) != target {
-                    FavoritesStore.shared.toggle(track)
-                }
-                self.refreshLikeState()
-            }
+            // 与星星共用本地优先链路：本地立即生效，官方
+            // 同步失败进待同步队列。
+            TrackFavoriteAction.setLiked(track, liked: target)
+            refreshLikeState()
             return .success
         }
         refreshLikeState()
@@ -345,17 +349,13 @@ final class NowPlayingManager {
         // One resolver for the whole dynamic cover: real provider
         // variants first, synthetic loops filling any variant the
         // real cover could not produce. Revalidate generation /
-        // track / switches before publishing.
-        var resolved = await DynamicCoverResolver.artworks(
-            for: track,
-            fallbackImage: image,
-            lowResolution: settings.lockScreenAnimatedArtworkLowResolution
-        )
-        let portraitKey = MPNowPlayingInfoProperty3x4AnimatedArtwork
-        let needsRetry = resolved.artworks.isEmpty
-            || (keys.contains(portraitKey) && resolved.artworks[portraitKey] == nil)
-        // 后台不做 1.5 秒后的全量重跑：单次尝试的结果
-        // 先交付（缺变体时静态兜底），下次播放再重试。
+        // track / switches before publishing. In the background
+        // the resolver runs cache-only: a handoff whose variants
+        // the last-30-seconds prefetch already materialized still
+        // delivers instantly, but a miss defers all generation
+        // (queries, downloads, exports, synthetic renders) to the
+        // foreground instead of heating the phone behind the lock
+        // screen.
         let appInForeground: Bool = {
             #if os(iOS)
             UIApplication.shared.applicationState == .active
@@ -363,6 +363,17 @@ final class NowPlayingManager {
             true
             #endif
         }()
+        var resolved = await DynamicCoverResolver.artworks(
+            for: track,
+            fallbackImage: image,
+            lowResolution: settings.lockScreenAnimatedArtworkLowResolution,
+            cacheOnly: !appInForeground
+        )
+        let portraitKey = MPNowPlayingInfoProperty3x4AnimatedArtwork
+        let needsRetry = resolved.artworks.isEmpty
+            || (keys.contains(portraitKey) && resolved.artworks[portraitKey] == nil)
+        // 后台不做 1.5 秒后的全量重跑：单次尝试的结果
+        // 先交付（缺变体时静态兜底），下次播放再重试。
         if needsRetry, appInForeground, !Task.isCancelled, artworkGeneration == generation,
            currentTrack?.playbackKey == track.playbackKey {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -407,6 +418,16 @@ final class NowPlayingManager {
             ].joined(separator: "\n")
         )
         if artworks.isEmpty {
+            // A background cache miss is not a failure: remember
+            // the track so the foreground return generates its
+            // dynamic cover then (resumePendingDynamicArtwork).
+            if !appInForeground {
+                pendingDynamicArtwork = (track: track, image: image, generation: generation)
+                DiagnosticLogStore.shared.append(
+                    level: .info, category: "后台治理",
+                    message: "动态封面后台未命中缓存，已延后到前台生成",
+                    detail: "歌曲：\(track.name)，锁屏先用静态呈现")
+            }
             // Dynamic generation failed outright: keep the
             // immersive presentation via the static immersive
             // cover when its switch is on, rather than dropping
@@ -421,6 +442,12 @@ final class NowPlayingManager {
         }
         deliveredArtworkSignature = artworkSignature(for: track)
         publishNowPlayingInfo()
+        // Partial cache delivery in the background (a variant
+        // missing): the delivered shape shows now, the missing
+        // one is generated on the foreground return.
+        if !appInForeground, needsRetry {
+            pendingDynamicArtwork = (track: track, image: image, generation: generation)
+        }
         scheduleNextTrackPrefetch()
     }
 

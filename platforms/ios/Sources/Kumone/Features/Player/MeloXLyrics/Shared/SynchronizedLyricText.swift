@@ -62,6 +62,7 @@ struct SynchronizedLyricText: View {
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.effectiveLyricsRefreshRate) private var effectiveLyricsRefreshRate
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(PlayerStore.self) private var player
     @Environment(AppSettings.self) private var settings
 
@@ -385,6 +386,7 @@ struct SynchronizedLyricText: View {
                 minimumInterval: effectiveLyricsRefreshRate.timelineMinimumInterval,
                 paused: !presentsTimedRomanization || !player.isPlaying
                     || !isAnimationActive || !displaysRomanization
+                    || scenePhase != .active
             )
         ) { timeline in
             rubyText(
@@ -482,6 +484,7 @@ struct SynchronizedLyricText: View {
                 minimumInterval: effectiveLyricsRefreshRate.timelineMinimumInterval,
                 paused: !presentsTimedLyrics
                     || !player.isPlaying || !isAnimationActive
+                    || scenePhase != .active
             )
         ) { timeline in
             let playbackTime = player.estimatedProgress(at: timeline.date)

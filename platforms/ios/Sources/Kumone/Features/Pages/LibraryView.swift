@@ -767,14 +767,17 @@ struct LibraryView: View {
             }
             if let favorite = entry.favoriteToggle {
                 Button {
-                    _ = favorites.toggle(
-                        kind: .playlist, source: favorite.source,
-                        providerID: favorite.providerID, name: entry.name,
-                        coverURL: entry.coverURL)
+                    if let platform = entry.platform
+                        ?? LXCatalogPlatform(rawValue: favorite.source) {
+                        OfficialCollectionsService.setEntityCollected(
+                            kind: .playlist, platform: platform,
+                            providerID: favorite.providerID, name: entry.name,
+                            coverURL: entry.coverURL, subtitle: nil,
+                            collected: !isPlaylistCollected(entry))
+                    }
                 } label: {
                     Label(
-                        favorites.contains(kind: .playlist, source: favorite.source, providerID: favorite.providerID)
-                            ? "取消收藏" : "收藏",
+                        isPlaylistCollected(entry) ? "取消收藏" : "收藏",
                         systemImage: "bookmark")
                 }
                 OfficialShareLink(content: OfficialShareLinkBuilder.playlistContent(
@@ -797,6 +800,11 @@ struct LibraryView: View {
     }
 
     private func isPlaylistCollected(_ entry: LibraryPlaylistEntry) -> Bool {
+        if let toggle = entry.favoriteToggle,
+           let intent = PendingFavoriteSyncStore.shared.intent(
+            kind: .playlist, source: toggle.source, providerID: toggle.providerID) {
+            return intent
+        }
         switch entry.kind {
         case .official:
             return true
@@ -813,15 +821,11 @@ struct LibraryView: View {
     private func togglePlaylistCollected(_ entry: LibraryPlaylistEntry) async {
         guard let toggle = entry.favoriteToggle, let platform = entry.platform else { return }
         let collected = isPlaylistCollected(entry)
-        do {
-            try await OfficialCollectionsService.setPlaylistCollected(
-                platform: platform, playlistID: toggle.providerID,
-                name: entry.name, coverURL: entry.coverURL, collected: !collected)
-            ToastCenter.shared.show(String(localized: collected ? "已取消收藏" : "已收藏歌单"))
-            await load()
-        } catch {
-            ToastCenter.shared.show(error.localizedDescription)
-        }
+        OfficialCollectionsService.setEntityCollected(
+            kind: .playlist, platform: platform, providerID: toggle.providerID,
+            name: entry.name, coverURL: entry.coverURL, subtitle: nil,
+            collected: !collected)
+        await load()
     }
 
     private func playPlaylistEntry(_ entry: LibraryPlaylistEntry, next: Bool) async {
@@ -968,6 +972,10 @@ struct LibraryView: View {
 
         for platform in Self.accountPlatforms {
             for summary in cloudSummaries[platform] ?? [] {
+                // 待删意图优先：官方列表暂时还在也先隐藏。
+                guard PendingFavoriteSyncStore.shared.intent(
+                    kind: .playlist, source: platform.rawValue, providerID: summary.id) != false
+                else { continue }
                 let key = "\(platform.rawValue)|\(summary.id)"
                 guard seenKeys.insert(key).inserted else { continue }
                 entries.append(LibraryPlaylistEntry(
@@ -985,6 +993,9 @@ struct LibraryView: View {
 
         for platform in Self.accountPlatforms {
             for item in collections[platform]?.playlists ?? [] {
+                guard PendingFavoriteSyncStore.shared.intent(
+                    kind: .playlist, source: platform.rawValue, providerID: item.id) != false
+                else { continue }
                 let key = "\(platform.rawValue)|\(item.id)"
                 // 酷狗官方收藏 id 形态与账号列表不一致时按名称兜底去重。
                 let nameKey = "\(platform.rawValue)|name|\(item.name)"
@@ -1196,15 +1207,11 @@ struct LibraryView: View {
             ToastCenter.shared.show(String(localized: "未能识别该歌手在该平台的账号"))
             return
         }
-        do {
-            try await OfficialCollectionsService.setArtistFollowed(
-                platform: entry.platform, artistID: artistID, name: entry.name,
-                avatarURL: entry.avatarURL, followed: false)
-            ToastCenter.shared.show(String(localized: "已取消关注"))
-            await load()
-        } catch {
-            ToastCenter.shared.show(error.localizedDescription)
-        }
+        OfficialCollectionsService.setEntityCollected(
+            kind: .artist, platform: entry.platform, providerID: artistID,
+            name: entry.name, coverURL: entry.avatarURL,
+            subtitle: entry.platform.displayName, collected: false)
+        await load()
     }
 
     private var artistsErrorText: String? {
@@ -1235,6 +1242,9 @@ struct LibraryView: View {
 
         for platform in Self.accountPlatforms {
             for artist in collections[platform]?.artists ?? [] {
+                guard PendingFavoriteSyncStore.shared.intent(
+                    kind: .artist, source: platform.rawValue, providerID: artist.id) != false
+                else { continue }
                 let key = "\(platform.rawValue)|\(artist.id)"
                 guard seenKeys.insert(key).inserted else { continue }
                 entries.append(LibraryArtistEntry(
@@ -1502,15 +1512,11 @@ struct LibraryView: View {
             ToastCenter.shared.show(String(localized: "未能识别这张专辑"))
             return
         }
-        do {
-            try await OfficialCollectionsService.setAlbumCollected(
-                platform: entry.platform, albumID: albumID, name: entry.name,
-                coverURL: entry.coverURL, artistName: entry.artistName, collected: false)
-            ToastCenter.shared.show(String(localized: "已取消收藏专辑"))
-            await load()
-        } catch {
-            ToastCenter.shared.show(error.localizedDescription)
-        }
+        OfficialCollectionsService.setEntityCollected(
+            kind: .album, platform: entry.platform, providerID: albumID,
+            name: entry.name, coverURL: entry.coverURL,
+            subtitle: entry.artistName, collected: false)
+        await load()
     }
 
     /// 艺人排序：按歌手名 A-Z 分组，组内专辑名升序。
@@ -1554,6 +1560,9 @@ struct LibraryView: View {
 
         for platform in Self.accountPlatforms {
             for album in collections[platform]?.albums ?? [] {
+                guard PendingFavoriteSyncStore.shared.intent(
+                    kind: .album, source: platform.rawValue, providerID: album.id) != false
+                else { continue }
                 let key = "\(platform.rawValue)|\(album.id)"
                 guard seenKeys.insert(key).inserted else { continue }
                 let destination: Destination = album.source == .wy && Int(album.id) != nil
@@ -1814,7 +1823,7 @@ struct LibraryView: View {
                     isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
                     servedQuality: isCurrent ? player.servedQuality : nil,
                     isLocallyFavorite: favorites.contains(record.track),
-                    isCloudFavorite: cloudFavorites.contains(record.track),
+                    isCloudFavorite: cloudFavorites.displayContains(record.track),
                     onDeleteDownload: { downloads.delete(record) },
                     zoomSourceID: zoomRecordIDs.contains(record.id)
                         ? "album|wy|\(record.track.album.id)" : nil,

@@ -145,12 +145,19 @@ enum DynamicCoverResolver {
     /// screen always receives both shapes — a missing 3x4 would
     /// keep it out of the immersive presentation entirely. Empty
     /// only when both paths fail or the work is cancelled.
+    /// - Parameter cacheOnly: background mode. Only variants
+    ///   already materialized on disk are delivered — no provider
+    ///   queries, no downloads, no video exports, no synthetic
+    ///   renders. A miss returns empty and the caller defers
+    ///   generation to the foreground (the last-30-seconds
+    ///   prefetch usually makes the handoff a cache hit anyway).
     static func artworks(for track: Track, fallbackImage: UIImage,
-                         lowResolution: Bool) async -> Resolution {
+                         lowResolution: Bool, cacheOnly: Bool = false) async -> Resolution {
         let started = Date()
         let box = PreviewBox(image: fallbackImage)
         let prepared = await runAtUtilityPriority {
-            await prepare(for: track, fallbackPreview: box.image, lowResolution: lowResolution)
+            await prepare(for: track, fallbackPreview: box.image,
+                          lowResolution: lowResolution, cacheOnly: cacheOnly)
         }
         var merged: [String: MPMediaItemAnimatedArtwork] = [:]
         var realNames: Set<String> = []
@@ -165,7 +172,7 @@ enum DynamicCoverResolver {
         }
         let specs = variantSpecs(lowResolution: lowResolution)
         let missing = specs.filter { merged[$0.infoKey] == nil }
-        if !missing.isEmpty {
+        if !missing.isEmpty, !cacheOnly {
             let synthetic = await syntheticArtworks(for: fallbackImage, key: track.playbackKey,
                                                     specs: missing, lowResolution: lowResolution)
             for (key, artwork) in synthetic { merged[key] = artwork }
@@ -283,7 +290,8 @@ enum DynamicCoverResolver {
     }
 
     private static func prepare(for track: Track, fallbackPreview: UIImage,
-                                lowResolution: Bool) async -> (variants: [PreparedVariant], timingText: String) {
+                                lowResolution: Bool,
+                                cacheOnly: Bool = false) async -> (variants: [PreparedVariant], timingText: String) {
         // Mirror Track.playbackKey's source resolution: a missing source
         // marker means the native NetEase catalogue.
         let sourceKey = track.source?.lowercased()
@@ -303,6 +311,13 @@ enum DynamicCoverResolver {
                                                  fallbackPreview: fallbackPreview) {
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             return (prepared, "解析缓存命中（跳过网络查询），缓存交付 \(ms)ms")
+        }
+        // Background cache-only mode stops here: live resolution
+        // (provider queries + downloads + exports) is deferred to
+        // the foreground instead of heating the phone behind the
+        // lock screen.
+        if cacheOnly {
+            return ([], "后台仅缓存模式未命中，动态封面延后到前台生成")
         }
         let sources: [VariantSource]
         switch sourceKey {

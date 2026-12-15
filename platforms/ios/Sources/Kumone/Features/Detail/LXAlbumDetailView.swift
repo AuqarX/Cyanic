@@ -67,7 +67,9 @@ struct LXAlbumDetailView: View {
     @State private var officialFavorite: Bool?
 
     private var isFavorite: Bool {
-        officialFavorite ?? favorites.contains(kind: .album, source: source.rawValue, providerID: providerID)
+        OfficialCollectionsService.entityDisplayCollected(
+            kind: .album, platform: source, providerID: providerID,
+            officialState: officialFavorite)
     }
 
     private var filteredTracks: [Track] {
@@ -287,36 +289,15 @@ struct LXAlbumDetailView: View {
     }
 
     private func toggleFavorite() {
-        // QQ albums sync through the official AlbumFavWrite endpoint
-        // (write → IsAlbumFan read-back → local mirror). The local
-        // toggle remains for platforms without an official album
-        // collect route wired here, and when the album has no
-        // provider id to write against.
-        if source == .tx, let albumID, !albumID.isEmpty,
-           OfficialCollectionsService.isLoggedIn(.tx) {
-            let target = !isFavorite
-            Task {
-                do {
-                    try await OfficialCollectionsService.setAlbumCollected(
-                        platform: .tx, albumID: albumID, name: albumName,
-                        coverURL: coverURL, artistName: artistName, collected: target)
-                    officialFavorite = target
-                    ToastCenter.shared.show(target ? "已收藏专辑" : "已取消收藏专辑")
-                } catch {
-                    ToastCenter.shared.show(error.localizedDescription)
-                }
-            }
-            return
-        }
-        let added = favorites.toggle(
-            kind: .album,
-            source: source.rawValue,
-            providerID: providerID,
-            name: albumName,
-            coverURL: coverURL,
-            subtitle: artistName.isEmpty ? nil : artistName
-        )
-        ToastCenter.shared.show(added ? "已收藏专辑" : "已取消收藏专辑")
+        // 本地优先：本地意图立即生效，官方同步（QQ
+        // AlbumFavWrite 等）失败进待同步队列；无官方
+        // 专辑接口的平台只做本地收藏。
+        let target = !isFavorite
+        officialFavorite = target
+        OfficialCollectionsService.setEntityCollected(
+            kind: .album, platform: source, providerID: providerID,
+            name: albumName, coverURL: coverURL,
+            subtitle: artistName.isEmpty ? nil : artistName, collected: target)
     }
 
     private func openCover() {

@@ -25,7 +25,22 @@ final class CloudFavoriteStore: ObservableObject {
     }
 
     func contains(_ track: Track) -> Bool {
-        keys.contains(Self.key(for: track))
+        let key = Self.key(for: track)
+        if keys.contains(key) { return true }
+        // QQ 某些读路线只回数字 songId：以数字 ID 兜底匹配。
+        if key.hasPrefix("tx|") {
+            let numeric = track.sourceMetadata["id"] ?? (track.id > 0 ? String(track.id) : "")
+            if !numeric.isEmpty, keys.contains("tx|id:\(numeric)") { return true }
+        }
+        return false
+    }
+
+    /// 显示口径的官方镜像命中：待删意图优先，官方列表
+    /// 暂时还在也不许把红心顶回来。contains 本身保持
+    /// 官方事实口径（写后回读验证用）。
+    func displayContains(_ track: Track) -> Bool {
+        if PendingFavoriteSyncStore.shared.intent(for: track) == false { return false }
+        return contains(track)
     }
 
     /// 该平台的官方喜欢索引是否已回读（本次运行刷新过，
@@ -68,7 +83,10 @@ final class CloudFavoriteStore: ObservableObject {
             guard QQMusicSessionStore.shared.isLoggedIn else {
                 throw OfficialCollectionsService.ServiceError.message("请先登录 QQ 音乐")
             }
-            readSucceeded = await collectQQ(&collected)
+            // 抛错版带回真实 code（如 80105 的凭证提示），
+            // 不吞成通用回读失败。
+            collected = try await collectQQKeys()
+            readSucceeded = true
         case .kg:
             guard KugouSessionStore.shared.isLoggedIn else {
                 throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
@@ -84,6 +102,8 @@ final class CloudFavoriteStore: ObservableObject {
         keys = keys.filter { !$0.hasPrefix(prefix) }.union(collected)
         loadedPlatforms.insert(platform)
         UserDefaults.standard.set(Array(keys), forKey: storageKey)
+        // 回读成功后重试该平台待同步收藏（静默）。
+        Task { await PendingFavoriteSyncStore.shared.retry(platform: platform) }
     }
 
     /// 与 `Track.playbackKey` 同源，只保留「来源 + 平台 ID」，因此同一首歌在
@@ -103,26 +123,40 @@ final class CloudFavoriteStore: ObservableObject {
         guard !isRefreshing else { return }
         if !force, let lastRefreshAt,
            Date().timeIntervalSince(lastRefreshAt) < refreshInterval {
+            // 回前台等轻触发：索引不刷新也重试待同步队列。
+            Task { await PendingFavoriteSyncStore.shared.retryQueued() }
             return
         }
         isRefreshing = true
         defer { isRefreshing = false }
 
         var collected = Set<String>()
+        var succeeded: Set<LXCatalogPlatform> = []
 
         // 这里只收集「我喜欢的音乐」里的歌曲。此前把账号里每个歌单的曲目都
         // 塞进索引，导致「我的」页面里普通歌单的歌曲也全部显示红心。
         await collectNetease(&collected)
-        loadedPlatforms.insert(.wy)
-        if await collectQishui(&collected) { loadedPlatforms.insert(.sd) }
-        if await collectQQ(&collected) { loadedPlatforms.insert(.tx) }
-        if await collectKugou(&collected) { loadedPlatforms.insert(.kg) }
+        // 网易云分片只在官方喜欢 ID 真正回读成功后才替换，
+        // 未加载完成时保留旧分片（星星不误报）。
+        if AccountStore.shared.isLoggedIn, AccountStore.shared.likedIDsLoaded {
+            succeeded.insert(.wy)
+            loadedPlatforms.insert(.wy)
+        }
+        if await collectQishui(&collected) { succeeded.insert(.sd); loadedPlatforms.insert(.sd) }
+        if await collectQQ(&collected) { succeeded.insert(.tx); loadedPlatforms.insert(.tx) }
+        if await collectKugou(&collected) { succeeded.insert(.kg); loadedPlatforms.insert(.kg) }
 
-        // 账号信息还没加载完时先不写缓存，下次进入前台会再试一次。
-        guard !collected.isEmpty else { return }
-        keys = collected
+        // 没有任何平台读成功时保留旧索引（星星保持上次已知
+        // 状态）；读失败的平台分片不清空，只替换读成功的。
+        guard !succeeded.isEmpty else { return }
+        let preserved = keys.filter { key in
+            !succeeded.contains { key.hasPrefix("\($0.rawValue)|") }
+        }
+        keys = preserved.union(collected)
         lastRefreshAt = Date()
-        UserDefaults.standard.set(Array(collected), forKey: storageKey)
+        UserDefaults.standard.set(Array(keys), forKey: storageKey)
+        // 全量回读后对账重试待同步收藏（静默）。
+        Task { await PendingFavoriteSyncStore.shared.retryAll() }
     }
 
     // MARK: - Platforms
@@ -152,18 +186,35 @@ final class CloudFavoriteStore: ObservableObject {
         return true
     }
 
-    /// QQ 音乐：只取账号里的「我喜欢」歌单。
+    /// QQ 音乐：只取账号里的「我喜欢」歌单。走带登录态的
+    /// 专用读路线（此前借公开详情的匿名路线读私有歌单，
+    /// 恒空/失败）。抛错版供写后回读带回真实 code。
+    private func collectQQKeys() async throws -> Set<String> {
+        guard QQMusicSessionStore.shared.isLoggedIn,
+              let cookie = QQMusicSessionStore.shared.cookie else {
+            throw OfficialCollectionsService.ServiceError.message("请先登录 QQ 音乐")
+        }
+        let rows = try await QQMusicAPI.shared.likedSongRows(cookie: cookie)
+        var collected = Set<String>()
+        for row in rows {
+            if let track = LXCatalogService.parseTrack(row, source: .tx) {
+                collected.insert(Self.key(for: track))
+            }
+            // 数字 songId 兜底键（读路线只回 songId 时用）。
+            let numeric = (row["songId"] as? Int) ?? (row["songid"] as? Int)
+                ?? (row["id"] as? Int)
+                ?? Int((row["songId"] as? String) ?? "")
+            if let numeric, numeric > 0 {
+                collected.insert("tx|id:\(numeric)")
+            }
+        }
+        return collected
+    }
+
     @discardableResult
     private func collectQQ(_ collected: inout Set<String>) async -> Bool {
-        guard QQMusicSessionStore.shared.isLoggedIn,
-              let cookie = QQMusicSessionStore.shared.cookie,
-              let lists = try? await QQMusicAPI.shared.userPlaylists(cookie: cookie),
-              let liked = lists.first(where: { $0.name.contains("喜欢") })
-        else { return false }
-        guard let detail = try? await LXCatalogService.playlistDetail(source: .tx, id: liked.id) else { return false }
-        for track in detail.tracks {
-            collected.insert(Self.key(for: track))
-        }
+        guard let qqKeys = try? await collectQQKeys() else { return false }
+        collected.formUnion(qqKeys)
         return true
     }
 

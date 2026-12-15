@@ -44,7 +44,10 @@ struct AlbumDetailView: View {
     }
 
     private var isFavorite: Bool {
-        favorites.contains(kind: .album, source: "wy", providerID: String(albumID))
+        // 本地意图优先，其次本地镜像与官方订阅任一为真。
+        OfficialCollectionsService.entityDisplayCollected(
+            kind: .album, platform: .wy, providerID: String(albumID),
+            officialState: isSubscribed)
     }
 
     var body: some View {
@@ -250,14 +253,10 @@ struct AlbumDetailView: View {
 
         items.append(ArtistMenuItem(
             id: "subscribe",
-            title: isSubscribed ? "取消网易云收藏" : "收藏到网易云",
-            systemImage: isSubscribed ? "checkmark" : "plus"
+            title: isFavorite ? "取消收藏" : "收藏专辑",
+            systemImage: isFavorite ? "checkmark" : "plus"
         ) {
-            if account.isLoggedIn {
-                toggleSubscribe()
-            } else {
-                ToastCenter.shared.show(String(localized: "登录后可收藏专辑"))
-            }
+            if let album { toggleFavorite(album) }
         })
 
         if let artist = album?.artist {
@@ -321,27 +320,13 @@ struct AlbumDetailView: View {
     }
 
     private func toggleFavorite(_ album: AlbumDetail) {
-        let added = favorites.toggle(
-            kind: .album,
-            source: "wy",
-            providerID: String(album.id),
-            name: album.name,
-            coverURL: album.picUrl,
-            subtitle: album.artist?.name
-        )
-        ToastCenter.shared.show(added ? "已收藏专辑" : "已取消收藏专辑")
-    }
-
-    private func toggleSubscribe() {
-        Task {
-            do {
-                try await NeteaseAPI.subscribeAlbum(id: albumID, subscribe: !isSubscribed)
-                isSubscribed.toggle()
-                ToastCenter.shared.show(isSubscribed ? String(localized: "已收藏专辑") : String(localized: "已取消收藏"))
-            } catch {
-                ToastCenter.shared.show(error.localizedDescription)
-            }
-        }
+        // 本地优先：本地意图立即生效，官方同步失败进待同步队列。
+        let target = !isFavorite
+        isSubscribed = target
+        OfficialCollectionsService.setEntityCollected(
+            kind: .album, platform: .wy, providerID: String(album.id),
+            name: album.name, coverURL: album.picUrl,
+            subtitle: album.artist?.name, collected: target)
     }
 
     private func openCover(_ album: AlbumDetail) {

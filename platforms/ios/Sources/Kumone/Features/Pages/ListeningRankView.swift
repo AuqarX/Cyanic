@@ -185,7 +185,7 @@ struct ListeningRankView: View {
                     isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
                     servedQuality: isCurrent ? player.servedQuality : nil,
                     isLocallyFavorite: favorites.contains(track),
-                    isCloudFavorite: cloudFavorites.contains(track),
+                    isCloudFavorite: cloudFavorites.displayContains(track),
                     onPlayNext: { player.addToPlayNext(track) },
                     onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                 ) {

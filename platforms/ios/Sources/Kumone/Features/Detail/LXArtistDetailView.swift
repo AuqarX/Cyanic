@@ -117,8 +117,14 @@ struct LXArtistDetailView: View {
     }
 
     private var isFollowed: Bool {
-        followState ?? favorites.contains(kind: .artist, source: source.rawValue,
-                                          providerID: localFollowKey)
+        // 本地意图优先：待同步意图 > 官方回读/本地镜像。
+        if let intent = PendingFavoriteSyncStore.shared.intent(
+            kind: .artist, source: source.rawValue, providerID: localFollowKey) {
+            return intent
+        }
+        return (followState ?? false)
+            || favorites.contains(kind: .artist, source: source.rawValue,
+                                  providerID: localFollowKey)
     }
 
     private var isCompact: Bool {
@@ -301,8 +307,8 @@ struct LXArtistDetailView: View {
             artistID: effectiveArtistID, tracks: model.tracks)
     }
 
-    /// Reads the official follow state back (official wins) and mirrors it
-    /// into the local收藏歌手 list.
+    /// 回读官方关注状态并对齐本地镜像（有未同步本地
+    /// 意图时镜像不覆盖，显示以意图优先）。
     private func refreshFollowState() async {
         await resolveArtistIDIfNeeded()
         guard hasOfficialFollow, OfficialCollectionsService.isLoggedIn(source),
@@ -325,38 +331,18 @@ struct LXArtistDetailView: View {
 
     private func toggleFollow() {
         guard !followBusy else { return }
-        if hasOfficialFollow && !OfficialCollectionsService.isLoggedIn(source) {
-            ToastCenter.shared.show(String(localized: "登录后可关注歌手"))
-            return
-        }
         let target = !isFollowed
         followBusy = true
         Task {
             defer { followBusy = false }
-            if hasOfficialFollow {
-                await resolveArtistIDIfNeeded()
-                guard let id = effectiveArtistID else {
-                    ToastCenter.shared.show("未能识别该歌手在\(source.displayName)的账号")
-                    return
-                }
-                do {
-                    try await OfficialCollectionsService.setArtistFollowed(
-                        platform: source, artistID: id, name: artistName,
-                        avatarURL: resolvedImageURL?.absoluteString, followed: target)
-                    followState = target
-                    ToastCenter.shared.show(target ? "已关注歌手" : "已取消关注")
-                } catch {
-                    ToastCenter.shared.show(error.localizedDescription)
-                }
-            } else {
-                favorites.setCollected(
-                    kind: .artist, source: source.rawValue, providerID: localFollowKey,
-                    name: artistName, coverURL: resolvedImageURL?.absoluteString,
-                    subtitle: source.displayName, collected: target)
-                followState = target
-                let note = "\(source.displayName)暂无官方同步"
-                ToastCenter.shared.show(target ? "已关注歌手到本地 · \(note)" : "已取消关注")
-            }
+            await resolveArtistIDIfNeeded()
+            // 本地优先：本地意图立即生效，官方同步失败进
+            // 待同步队列（ID 未解析时只做本地 name 键收藏）。
+            OfficialCollectionsService.setEntityCollected(
+                kind: .artist, platform: source, providerID: localFollowKey,
+                name: artistName, coverURL: resolvedImageURL?.absoluteString,
+                subtitle: source.displayName, collected: target)
+            followState = target
         }
     }
 
@@ -470,7 +456,7 @@ struct LXArtistDetailView: View {
                         isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
                         servedQuality: isCurrent ? player.servedQuality : nil,
                         isLocallyFavorite: favorites.contains(track),
-                        isCloudFavorite: cloudFavorites.contains(track),
+                        isCloudFavorite: cloudFavorites.displayContains(track),
                         onPlayNext: { player.addToPlayNext(track) },
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {

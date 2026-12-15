@@ -113,7 +113,9 @@ final class FloatingLyricsController: NSObject {
                 sleepInterval = frameUpdateInterval
             } else if UIApplication.shared.applicationState
                 == .background {
-                sleepInterval = 5
+                // PiP inactive + backgrounded: nothing renders;
+                // only PiP-possibility needs an occasional check.
+                sleepInterval = 30
             } else {
                 sleepInterval = 2
             }

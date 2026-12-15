@@ -3,6 +3,7 @@ import SwiftUI
 struct NowPlayingLyricSynchronizer: View {
     @Environment(PlayerStore.self) private var player
     @Environment(AppSettings.self) private var settings
+    @Environment(\.scenePhase) private var scenePhase
 
     let lyrics: [LyricLine]
     @Binding var highlightedLyricID: LyricLine.ID?
@@ -12,7 +13,15 @@ struct NowPlayingLyricSynchronizer: View {
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
             .onChange(of: player.progress, initial: true) {
+                // In-player highlight only: behind the lock screen
+                // the system surfaces run on PlayerService's own
+                // transition sampler, so this view does no work
+                // in the background at all.
+                guard scenePhase == .active else { return }
                 synchronizeImmediately()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { synchronizeImmediately() }
             }
             .task(id: synchronizationTrigger) {
                 await synchronizeAtLyricTransitions()
@@ -31,6 +40,7 @@ struct NowPlayingLyricSynchronizer: View {
             songID: player.currentSong?.id,
             seekRevision: player.seekRevision,
             isPlaying: player.isPlaying,
+            isSceneActive: scenePhase == .active,
             advanceTime: advanceTime,
             lyricCount: lyrics.count,
             firstLyricID: lyrics.first?.id,
@@ -52,6 +62,11 @@ struct NowPlayingLyricSynchronizer: View {
 
     @MainActor
     private func synchronizeAtLyricTransitions() async {
+        // Background: the loop exits instead of waking at every
+        // line transition for an invisible highlight. The
+        // scenePhase change re-triggers the task (it is part of
+        // the trigger below) and the foreground resyncs at once.
+        guard scenePhase == .active else { return }
         let synchronizedLyrics = lyrics
         let advanceTime = settings.effectiveLyricsAdvanceTime(
             for: synchronizedLyrics
@@ -95,6 +110,7 @@ private struct LyricSynchronizationTrigger: Hashable {
     let songID: Int?
     let seekRevision: Int
     let isPlaying: Bool
+    let isSceneActive: Bool
     let advanceTime: TimeInterval
     let lyricCount: Int
     let firstLyricID: LyricLine.ID?

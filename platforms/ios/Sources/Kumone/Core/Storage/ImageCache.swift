@@ -1,6 +1,9 @@
 ﻿import CryptoKit
 import Foundation
 import SwiftUI
+#if os(iOS)
+import ImageIO
+#endif
 
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
@@ -30,14 +33,14 @@ actor ImageCache {
         // image is decoded here so scrolling never pays for decompression on the main thread.
         let task = Task.detached(priority: .userInitiated) { [diskURL] () -> PlatformImage? in
             let fileURL = diskURL.appendingPathComponent(key)
-            if let data = try? Data(contentsOf: fileURL), let image = PlatformImage(data: data) {
-                return Self.decoded(image)
+            if let data = try? Data(contentsOf: fileURL), let image = Self.decoded(data: data) {
+                return image
             }
             guard let (data, response) = try? await URLSession.shared.data(from: url),
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-                  let image = PlatformImage(data: data) else { return nil }
+                  let image = Self.decoded(data: data) else { return nil }
             try? data.write(to: fileURL, options: .atomic)
-            return Self.decoded(image)
+            return image
         }
         inflight[key] = task
         let result = await task.value
@@ -71,11 +74,32 @@ actor ImageCache {
         try? FileManager.default.createDirectory(at: diskURL, withIntermediateDirectories: true)
     }
 
-    private nonisolated static func decoded(_ image: PlatformImage) -> PlatformImage {
+    /// Decodes image data downsampled to at most 1024 px on the
+    /// long edge (the largest surface any cover is shown at:
+    /// player artwork requests 1024 from the CDN, list rows
+    /// 96–160). Server-side resizing covers most URLs, but hosts
+    /// that ignore the size parameter used to hand back
+    /// multi-megapixel originals whose full decode — and 30+ MB
+    /// bitmap — landed in the memory cache. ImageIO thumbnails
+    /// decode at the target size directly and off the main
+    /// thread, so scrolling never pays for decompression either.
+    private nonisolated static func decoded(data: Data) -> PlatformImage? {
         #if os(iOS)
+        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 1024,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return UIImage(cgImage: thumbnail)
+            }
+        }
+        guard let image = PlatformImage(data: data) else { return nil }
         return image.preparingForDisplay() ?? image
         #else
-        return image
+        return PlatformImage(data: data)
         #endif
     }
 

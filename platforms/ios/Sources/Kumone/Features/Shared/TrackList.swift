@@ -458,6 +458,9 @@ final class SpectrumBarsView: PlatformView {
     var animating = false {
         didSet {
             guard animating != oldValue else { return }
+            // The FFT only runs while at least one bars view is
+            // animating (see AudioSpectrum.noteBarsAnimating).
+            AudioSpectrum.shared.noteBarsAnimating(animating ? 1 : -1)
             animating ? start() : stop()
         }
     }
@@ -493,6 +496,15 @@ final class SpectrumBarsView: PlatformView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     deinit {
+        if animating {
+            // dismantle normally flips `animating` first; this is
+            // the safety net for a view dropped without dismantle.
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { AudioSpectrum.shared.noteBarsAnimating(-1) }
+            } else {
+                Task { @MainActor in AudioSpectrum.shared.noteBarsAnimating(-1) }
+            }
+        }
         timer?.invalidate()
         #if os(iOS)
         for observer in lifecycleObservers {
@@ -733,6 +745,7 @@ struct TrackListView: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
+    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
     #if os(iOS)
     @ObservedObject private var lxStore = LXSourceStore.shared
     #endif
@@ -813,7 +826,7 @@ struct TrackListView: View {
                         isPlayingCurrent: track.playbackKey == currentKey && playingCurrent,
                         servedQuality: track.playbackKey == currentKey ? currentServedQuality : nil,
                         isLocallyFavorite: favorites.contains(track),
-                        isCloudFavorite: cloudFavorites.contains(track),
+                        isCloudFavorite: cloudFavorites.displayContains(track),
                         onRemoved: onRemoved.map { callback in { callback(track) } },
                         zoomSourceID: albumZoomOffsets.contains(index)
                             ? Self.albumZoomID(for: track) : nil,

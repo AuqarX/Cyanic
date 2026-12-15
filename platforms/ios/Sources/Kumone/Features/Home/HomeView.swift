@@ -2206,15 +2206,15 @@ private struct RotatingCover: View {
             .id(index)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
-            .task(id: urls) {
+            // scenePhase 进 task id：进后台直接取消轮换任务
+            // （.task 不随后台取消，此前后台仍每 4 秒切图），
+            // 回前台重启。
+            .task(id: urls.map(\.absoluteString).joined(separator: "|") + "|\(scenePhase == .active)") {
                 index = 0
-                guard urls.count > 1 else { return }
+                guard urls.count > 1, scenePhase == .active else { return }
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 4_000_000_000)
                     guard !Task.isCancelled, urls.count > 1 else { return }
-                    // 后台不轮换：.task 不随后台取消，此前
-                    // 后台仍每 4 秒切图+重载图片。
-                    guard scenePhase == .active else { continue }
                     withAnimation(.easeInOut(duration: 0.45)) {
                         index = (index + 1) % urls.count
                     }

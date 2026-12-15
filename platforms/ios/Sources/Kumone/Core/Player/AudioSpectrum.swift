@@ -31,18 +31,50 @@ final class AudioSpectrum {
     /// fresh store leaves the old tap writing to one nobody reads, which it
     /// keeps alive on its own until it is finalized.
     private var store = SpectrumStore()
-    /// Mirrors the store's analysis switch so a fresh store
-    /// (created per track) inherits the background state.
-    private var analysisEnabled = true
+    /// Posted when the effective analysis state flips (foreground ×
+    /// bars visibility), so the engine chain can install or remove
+    /// its mixer tap to match.
+    static let analysisStateDidChangeNotification =
+        Notification.Name("AudioSpectrum.analysisStateDidChange")
+
+    private var appInForeground = true
+    private var animatingBarsCount = 0
+    /// Effective FFT state; mirrors the store's switch so a fresh
+    /// store (created per track) inherits it.
+    private var analysisEnabled = false
     private init() {}
 
-    /// Background gate for the FFT: the spectrum bars are
-    /// invisible off-screen, so analysis stops entirely
-    /// (the EQ in the same tap keeps processing).
-    func setAnalysisEnabled(_ enabled: Bool) {
-        analysisEnabled = enabled
-        store.setAnalysisEnabled(enabled)
+    /// FFT gate, part one: the app must be in the foreground. The
+    /// bars are invisible on the lock screen, so analysis stops
+    /// entirely in the background (the EQ sharing the AVPlayer tap
+    /// keeps processing; the engine tap is removed outright).
+    func setAppInForeground(_ foreground: Bool) {
+        appInForeground = foreground
+        applyEffectiveAnalysisState()
     }
+
+    /// FFT gate, part two: at least one spectrum-bars view must be
+    /// animating. Bars live in track rows, so a foreground session
+    /// spent on pages without the current row (or with the player
+    /// closed on a page that has none) runs no FFT at all.
+    func noteBarsAnimating(_ delta: Int) {
+        animatingBarsCount = max(0, animatingBarsCount + delta)
+        applyEffectiveAnalysisState()
+    }
+
+    private func applyEffectiveAnalysisState() {
+        let effective = appInForeground && animatingBarsCount > 0
+        guard effective != analysisEnabled else { return }
+        analysisEnabled = effective
+        store.setAnalysisEnabled(effective)
+        NotificationCenter.default.post(
+            name: Self.analysisStateDidChangeNotification, object: self)
+    }
+
+    /// True while the FFT is actually running (foreground + bars
+    /// visible). The engine chain installs its mixer tap only
+    /// while this holds.
+    var isAnalysisEnabled: Bool { analysisEnabled }
 
     /// True while the tap is actually delivering samples for the current track.
     var isLive: Bool { store.isLive }
