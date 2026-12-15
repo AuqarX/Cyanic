@@ -13,9 +13,11 @@ PRODUCT_BUNDLE_IDENTIFIER = com.motrolrea.echomusic.ios
 INFOPLIST_KEY_CFBundleDisplayName = Cyanic
 INFOPLIST_KEY_CFBundleName = Cyanic
 INFOPLIST_KEY_CFBundleDevelopmentRegion = zh-Hans
-// Keep local/Xcode builds on the current public release. CI overrides this
-// with the version from the v* tag and verifies the final app bundle.
-MARKETING_VERSION = 0.9.0
+// The marketing version is the only version shown to the user (plain
+// "1.0.0", no parenthesized build number). CI overrides only
+// CURRENT_PROJECT_VERSION with its run number; that build number stays
+// internal and is never displayed.
+MARKETING_VERSION = 1.0.0
 CURRENT_PROJECT_VERSION = 142
 DEVELOPMENT_TEAM = 
 CODE_SIGN_STYLE = Automatic

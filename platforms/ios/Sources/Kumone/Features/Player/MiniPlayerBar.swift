@@ -29,10 +29,12 @@ import SwiftUI
 // 2026-12-16 instruction: every element sits vertically
 // centered in the capsule at roughly 3/5 of the bar
 // height. Expanded: artwork 34 pt in a ~56 pt bar with a
-// 17 pt leading inset, title 15 pt over artist 13 pt in
-// the same color and weight, 20 pt control glyphs in
-// 34 pt-tall frames. Inline: artwork 32 pt, title 14 pt
-// over artist 12 pt, 20 pt play glyph. Title and artist
+// 17 pt leading inset, title 13.5 pt over artist 12 pt
+// in the same color and weight, 20 pt control glyphs in
+// 34 pt-tall frames. Inline: artwork 32 pt, title 13 pt
+// over artist 11.5 pt, 20 pt play glyph. (#119 shrinks
+// the type one step from #118's 15/13 and 14/12, keeping
+// the expanded/inline gap.) Title and artist
 // form one text-block view unit whose two lines are
 // always laid out together in both forms, so landing
 // never inserts the artist late.
@@ -168,16 +170,17 @@ private struct MiniPlayerBarContent: View, Equatable {
 
     /// Title and artist share one typeface, weight and
     /// color; only the size differs. The two lines plus
-    /// their 1 pt spacing make a block about 3/5 of the
-    /// bar height (expanded 15/13 → ~35 pt of ~56 pt).
+    /// their 1 pt spacing stay vertically centered as
+    /// one block (#119: expanded 13.5/12 → ~32 pt of the
+    /// ~56 pt bar; inline and sidebar 13/11.5).
     private var titleFontSize: CGFloat {
-        if isInline { return 14 }
-        return isSidebarForm ? 14 : 15
+        if isInline { return 13 }
+        return isSidebarForm ? 13 : 13.5
     }
 
     private var artistFontSize: CGFloat {
-        if isInline { return 12 }
-        return isSidebarForm ? 12 : 13
+        if isInline { return 11.5 }
+        return isSidebarForm ? 11.5 : 12
     }
 
     private var titleFont: Font {

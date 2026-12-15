@@ -553,13 +553,14 @@ struct SettingsView: View {
         #endif
     }
 
+    /// Plain marketing version only (e.g. "1.0.0") — the
+    /// build number stays internal and is never appended
+    /// in parentheses.
     private var appVersion: String {
         let info = Bundle.main.infoDictionary ?? [:]
-        let short = (info["CFBundleShortVersionString"] as? String ?? "0")
+        let short = (info["CFBundleShortVersionString"] as? String ?? "1.0.0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let build = (info["CFBundleVersion"] as? String ?? "0")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return build.isEmpty ? short : "\(short) (\(build))"
+        return short.isEmpty ? "1.0.0" : short
     }
 
     // MARK: - 1. 播放器
