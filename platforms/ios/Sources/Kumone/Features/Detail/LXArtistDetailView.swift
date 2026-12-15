@@ -77,9 +77,11 @@ private final class LXArtistDetailViewModel: ObservableObject {
         // 名字搜索路线拿到歌曲后，用歌曲带出的官方 ID
         // 补拉热门与专辑（官方优先，派生兜底）。
         if !tracks.isEmpty {
-            let resolved = artistID
+            var resolved = artistID
                 ?? LXCatalogService.artistID(fromTracks: tracks, name: artistName)
-                ?? await LXCatalogService.resolveArtistID(source: source, name: artistName)
+            if resolved == nil {
+                resolved = await LXCatalogService.resolveArtistID(source: source, name: artistName)
+            }
             if let resolved, resolved != artistID {
                 let hot = await LXCatalogService.artistHotSongs(source: source, artistID: resolved, limit: 100)
                 if !hot.isEmpty { tracks = hot }

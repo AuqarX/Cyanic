@@ -265,7 +265,8 @@ final class SearchViewModel: ObservableObject {
         defer { hotKeywordsLoadingPlatforms.remove(target) }
         var keywords = (try? await LXCatalogService.hotKeywords(platform: target)) ?? []
         if target == .wy, keywords.count < 6 {
-            keywords.append(contentsOf: (try? await NeteaseAPI.hotSongs(limit: 12))?.map(\.name) ?? [])
+            let hotSongs = (try? await NeteaseAPI.hotSongs(limit: 12)) ?? []
+            keywords.append(contentsOf: hotSongs.map { $0.name })
         }
 
         var seen = Set<String>()
@@ -460,9 +461,10 @@ final class SearchViewModel: ObservableObject {
                 if platform == .wy {
                     let result = try await NeteaseAPI.search(trimmed, type: .artists, limit: 100)
                     guard isCurrentRequest() else { return }
-                    artists = (result.artists ?? []).map {
-                        ArtistResult(id: "wy-\($0.id)", name: $0.name,
-                                     neteaseID: $0.id, source: .wy, avatarURL: $0.picUrl)
+                    let artistSummaries: [ArtistSummary] = result.artists ?? []
+                    artists = artistSummaries.map { summary in
+                        ArtistResult(id: "wy-\(summary.id)", name: summary.name,
+                                     neteaseID: summary.id, source: .wy, avatarURL: summary.picUrl)
                     }
                 } else {
                     // 歌手真搜索（#97 全面性）：平台歌手搜索
@@ -489,13 +491,13 @@ final class SearchViewModel: ObservableObject {
                     guard isCurrentRequest() else { return }
                     if let result = try? await NeteaseAPI.search(trimmed, type: .albums, limit: 100),
                        isCurrentRequest() {
-                        searchedAlbums = (result.albums ?? []).map {
-                            AlbumResult(id: "wy-\($0.id)", name: $0.name,
-                                        artistName: $0.artists.first?.name ?? "",
-                                        coverURL: $0.picURL,
-                                        neteaseID: $0.id, source: .wy,
-                                        sourceID: String($0.id),
-                                        artistNeteaseID: $0.artists.first?.id)
+                        let albumSummaries: [AlbumSummary] = result.albums ?? []
+                        searchedAlbums = albumSummaries.map { summary in
+                            AlbumResult(id: "wy-\(summary.id)", name: summary.name,
+                                        artistName: summary.artistName,
+                                        coverURL: summary.picUrl,
+                                        neteaseID: summary.id, source: .wy,
+                                        sourceID: String(summary.id))
                         }
                         rebuildMetadata(from: songs)
                     }
@@ -788,7 +790,7 @@ final class SearchViewModel: ObservableObject {
     /// 首屏封面预取（#97 提速）：结果落地后低优先级预热
     /// 首屏封面，行视图出现时直接命中缓存。
     private func prefetchSongCovers() {
-        let urls = songs.prefix(24).compactMap { $0.coverURL?.resizedImageURL(160) }
+        let urls = songs.prefix(24).compactMap { $0.album.picUrl?.resizedImageURL(160) }
         ImageCache.prefetch(urls: urls)
     }
 
@@ -872,9 +874,24 @@ final class SearchViewModel: ObservableObject {
                 seenNames.insert($0.name.localizedLowercase).inserted
             }
         }
-        var seenAlbumIDs = Set(searchedAlbums.map { $0.id })
-        albums = searchedAlbums + albumResults.filter {
-            seenAlbumIDs.insert($0.id).inserted
+        // 网易云真搜索专辑（AlbumSummary）不带歌手数字 ID，
+        // 从派生专辑按专辑 ID 补回「去歌手」所需的
+        // artistNeteaseID；同一专辑的派生条目不再重复出现。
+        var mergedSearchedAlbums = searchedAlbums
+        for index in mergedSearchedAlbums.indices
+        where mergedSearchedAlbums[index].artistNeteaseID == nil {
+            guard let neteaseID = mergedSearchedAlbums[index].neteaseID,
+                  let match = albumResults.first(where: { $0.neteaseID == neteaseID })
+            else { continue }
+            mergedSearchedAlbums[index].artistNeteaseID = match.artistNeteaseID
+        }
+        let searchedNeteaseIDs = Set(mergedSearchedAlbums.compactMap { $0.neteaseID })
+        var seenAlbumIDs = Set(mergedSearchedAlbums.map { $0.id })
+        albums = mergedSearchedAlbums + albumResults.filter { derived in
+            if let neteaseID = derived.neteaseID, searchedNeteaseIDs.contains(neteaseID) {
+                return false
+            }
+            return seenAlbumIDs.insert(derived.id).inserted
         }
     }
 
