@@ -447,7 +447,10 @@ enum LXCatalogService {
                         "param": ["search_type": 0, "searchid": searchID,
                                   "query": keyword, "page_num": page, "num_per_page": min(limit, 50),
                                   "highlight": 0, "nqc_flag": 0, "multi_zhida": 0,
-                                  "cat": 2, "grp": 1, "sin": 0, "sem": 0]],
+                                  // grp:0 不折叠同录音其他发行
+                                  // （#97 全面性：grp:1 折叠版
+                                  // 歌曲在客户端直接消失）。
+                                  "cat": 2, "grp": 0, "sin": 0, "sem": 0]],
             ]
             do {
                 let body = try JSONSerialization.data(withJSONObject: request)
@@ -496,7 +499,12 @@ enum LXCatalogService {
         // the envelope for a region.
         let songs = dictionaryArray(root, keys: ["item_song", "song", "songlist", "list"])
         return songs.compactMap { item in
-            guard let id = firstInt(item["id"], item["songid"], item["songId"], item["song_id"]), id > 0 else { return nil }
+            // id 守卫放宽（#97 全面性）：只有 mid 无数字 id
+            // 的行不再丢弃，数字 id 用稳定 FNV 派生（与
+            // track(from:.tx) 同口径，播放键走 songmid）。
+            let mid = firstText(item["mid"], item["songmid"], item["song_mid"])
+            let numericID = firstInt(item["id"], item["songid"], item["songId"], item["song_id"])
+            guard let id = numericID ?? mid.map(stableNumericID), id > 0 else { return nil }
             let album = (item["album"] as? [String: Any])
                 ?? (item["album_info"] as? [String: Any])
             let file = (item["file"] as? [String: Any])
@@ -1460,6 +1468,26 @@ enum LXCatalogService {
         case failure(rateLimited: Bool)
     }
 
+    /// 汽水单曲 cursor 分页（#97）：搜索页分页走服务端
+    /// 不透明游标续页，不再用 offset 冒充 cursor。
+    static func searchQishuiSongsPage(_ keyword: String, cursor: String, limit: Int = 50) async throws
+        -> (tracks: [Track], nextCursor: String, hasMore: Bool) {
+        try await QishuiCatalogService.searchPage(keyword, cursor: cursor, limit: limit)
+    }
+
+    /// 汽水歌单 cursor 分页：只返回真歌单（占位兜底仍
+    /// 在 searchQishuiSonglists 首屏路径，不参与续页）。
+    static func searchQishuiPlaylistsPage(_ keyword: String, cursor: String, limit: Int = 50) async throws
+        -> (playlists: [LXPlaylistSummary], nextCursor: String, hasMore: Bool) {
+        let page = try await QishuiCatalogService.searchPlaylistsPage(keyword, cursor: cursor, limit: limit)
+        let mapped = page.playlists.map {
+            LXPlaylistSummary(id: $0.id, name: $0.name, coverURL: $0.coverURL,
+                              playCount: 0, trackCount: $0.trackCount,
+                              description: $0.description, author: $0.author, source: .sd)
+        }
+        return (mapped, page.nextCursor, page.hasMore)
+    }
+
     private static func searchQishuiSonglists(_ keyword: String, page: Int, limit: Int) async throws -> [LXPlaylistSummary] {
         let offset = max(0, page - 1) * limit
         // 汽水搜索里有一个真实的 playlist 组，先按歌单返回；没有歌单时才退回「搜索歌单」占位。
@@ -1574,7 +1602,8 @@ enum LXCatalogService {
     }
 
     private static func searchQQSonglists(_ keyword: String, page: Int, limit: Int) async throws -> [LXPlaylistSummary] {
-        let limit = min(limit, 30)
+        // 去掉 30 封顶（#97 分页）：页大小由上层分页控制。
+        let limit = min(limit, 50)
         let modern = await searchQQSonglistsMusicu(keyword, page: page, limit: limit)
         if !modern.isEmpty { return modern }
         var components = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_music_search_songlist")!
@@ -2417,6 +2446,21 @@ extension LXCatalogService {
         let songCount: Int?
         let artistName: String
         let source: LXCatalogPlatform
+        /// 平台专辑类型文案（如 QQ album_type）；EP/单曲
+        /// 分区优先按文案判，取不到再按曲目数判。
+        var typeText: String? = nil
+
+        var isEPOrSingle: Bool {
+            if let typeText, !typeText.isEmpty {
+                let lowered = typeText.lowercased()
+                if lowered.contains("ep") || lowered.contains("single")
+                    || typeText.contains("单曲") {
+                    return true
+                }
+                return false
+            }
+            return (songCount ?? 2) <= 1
+        }
     }
 
     /// Resolves a singer name to the platform's official artist id
@@ -2594,12 +2638,16 @@ extension LXCatalogService {
                        endpoint: "musicu search_type=1", count: output.count)
             return output
         case .kg:
-            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
-            for urlString in [
-                "https://msearchretry.kugou.com/api/v3/search/singer?keyword=\(encoded)&page=1&pagesize=\(limit)",
-                "http://msearchretry.kugou.com/api/v3/search/singer?keyword=\(encoded)&page=1&pagesize=\(limit)",
-            ] {
-                guard let url = URL(string: urlString),
+            // URLComponents 拼装（.urlQueryAllowed 不编码
+            // &/=，含 & 的歌手名会截断参数）。
+            for host in ["msearchretry.kugou.com", "msearch.kugou.com"] {
+                var components = URLComponents(string: "https://\(host)/api/v3/search/singer")!
+                components.queryItems = [
+                    URLQueryItem(name: "keyword", value: trimmed),
+                    URLQueryItem(name: "page", value: "1"),
+                    URLQueryItem(name: "pagesize", value: String(limit)),
+                ]
+                guard let url = components.url,
                       let root = try? await fetchObject(url) as? [String: Any] else { continue }
                 let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
                 var seen = Set<String>()
@@ -2646,12 +2694,20 @@ extension LXCatalogService {
                        endpoint: "musicu search_type=2", count: output.count)
             return output
         case .kg:
-            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
-            for urlString in [
-                "https://msearchretry.kugou.com/api/v3/search/album?keyword=\(encoded)&page=1&pagesize=\(limit)",
-                "http://msearchretry.kugou.com/api/v3/search/album?keyword=\(encoded)&page=1&pagesize=\(limit)",
-            ] {
-                guard let url = URL(string: urlString),
+            for host in ["msearch.kugou.com", "msearchretry.kugou.com"] {
+                var components = URLComponents(string: "https://\(host)/api/v3/search/album")!
+                components.queryItems = [
+                    URLQueryItem(name: "version", value: "9108"),
+                    URLQueryItem(name: "iscorrection", value: "1"),
+                    URLQueryItem(name: "highlight", value: "em"),
+                    URLQueryItem(name: "plat", value: "0"),
+                    URLQueryItem(name: "keyword", value: trimmed),
+                    URLQueryItem(name: "pagesize", value: String(limit)),
+                    URLQueryItem(name: "page", value: "1"),
+                    URLQueryItem(name: "sver", value: "2"),
+                    URLQueryItem(name: "with_res_tag", value: "1"),
+                ]
+                guard let url = components.url,
                       let root = try? await fetchObject(url) as? [String: Any] else { continue }
                 let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
                 let output = rows.compactMap { kugouAlbum(from: $0) }
@@ -2678,26 +2734,54 @@ extension LXCatalogService {
         guard !id.isEmpty else { return [] }
         switch source {
         case .tx:
-            guard let data = await qqMusicuAnonymous(
+            // 主路线（公开确证口径）：song_list_server
+            // GetSingerSongList（singerMid/order/number/begin）；
+            // 未命中再试 SingerSongInter 变体。
+            var tracks: [Track] = []
+            var endpoint = "song_list_server/GetSingerSongList"
+            if let data = await qqMusicuAnonymous(
+                module: "musichall.song_list_server",
+                method: "GetSingerSongList",
+                param: ["singerMid": id, "order": "hot",
+                        "number": min(limit, 100), "begin": 0]) {
+                var rows = dictionaryArray(data, keys: ["song_list", "songList", "songlist", "list", "song"])
+                rows = rows.map { ($0["songInfo"] as? [String: Any]) ?? ($0["musicData"] as? [String: Any]) ?? $0 }
+                tracks = qqTracks(from: ["list": rows])
+            }
+            if tracks.isEmpty,
+               let data = await qqMusicuAnonymous(
                 module: "music.musichallSinger.SingerSongInter",
                 method: "GetSingerSongList",
                 param: ["singermid": id, "order": 0, "begin": 0,
-                        "num": min(limit, 100), "exstatus": 1]) else { return [] }
-            var rows = dictionaryArray(data, keys: ["songList", "songlist", "list", "song"])
-            rows = rows.map { ($0["songInfo"] as? [String: Any]) ?? ($0["musicData"] as? [String: Any]) ?? $0 }
-            let tracks = qqTracks(from: ["list": rows])
+                        "num": min(limit, 100), "exstatus": 1]) {
+                endpoint = "SingerSongInter/GetSingerSongList"
+                var rows = dictionaryArray(data, keys: ["songList", "songlist", "list", "song"])
+                rows = rows.map { ($0["songInfo"] as? [String: Any]) ?? ($0["musicData"] as? [String: Any]) ?? $0 }
+                tracks = qqTracks(from: ["list": rows])
+            }
             logSection(.tx, page: "歌手页", section: "热门歌曲",
-                       endpoint: "SingerSongInter/GetSingerSongList", count: tracks.count)
+                       endpoint: endpoint, count: tracks.count)
             return tracks
         case .kg:
             guard let numericID = Int(id), numericID > 0 else { return [] }
-            let urlString = "https://mobilecdn.kugou.com/api/v3/singer/song?singerid=\(numericID)&page=1&pagesize=\(min(limit, 100))"
-            guard let url = URL(string: urlString),
+            var components = URLComponents(string: "https://mobilecdnbj.kugou.com/api/v3/singer/song")!
+            components.queryItems = [
+                URLQueryItem(name: "singerid", value: String(numericID)),
+                URLQueryItem(name: "page", value: "1"),
+                URLQueryItem(name: "pagesize", value: String(min(limit, 100))),
+                URLQueryItem(name: "sorttype", value: "2"),
+                URLQueryItem(name: "version", value: "9108"),
+                URLQueryItem(name: "identity", value: "3"),
+                URLQueryItem(name: "plat", value: "0"),
+                URLQueryItem(name: "area_code", value: "1"),
+                URLQueryItem(name: "with_res_tag", value: "1"),
+            ]
+            guard let url = components.url,
                   let root = try? await fetchObject(url) as? [String: Any] else { return [] }
             let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
             let tracks = rows.compactMap { kugouSingerTrack(from: $0, singerID: id) }
             logSection(.kg, page: "歌手页", section: "热门歌曲",
-                       endpoint: "mobilecdn singer/song", count: tracks.count)
+                       endpoint: "mobilecdnbj singer/song", count: tracks.count)
             return tracks
         case .sd:
             return (try? await QishuiCatalogService.artistTracks(id: id, limit: limit)) ?? []
@@ -2715,25 +2799,52 @@ extension LXCatalogService {
         guard !id.isEmpty else { return [] }
         switch source {
         case .tx:
-            guard let data = await qqMusicuAnonymous(
+            // 主路线（公开确证口径）：AlbumListServer
+            // GetAlbumList（singerMid/order/number/begin，
+            // 解析 album_list 的 album_type/total_num）；
+            // 未命中再试 SingerAlbumInter 变体。
+            var output: [LXArtistAlbum] = []
+            var endpoint = "AlbumListServer/GetAlbumList"
+            if let data = await qqMusicuAnonymous(
+                module: "music.musichallAlbum.AlbumListServer",
+                method: "GetAlbumList",
+                param: ["singerMid": id, "order": 0,
+                        "number": min(limit, 100), "begin": 0]) {
+                let rows = dictionaryArray(data, keys: ["album_list", "albumList", "albumlist", "list", "album"])
+                output = rows.compactMap { qqAlbum(from: $0) }
+            }
+            if output.isEmpty,
+               let data = await qqMusicuAnonymous(
                 module: "music.musichallSinger.SingerAlbumInter",
                 method: "GetSingerAlbumList",
                 param: ["singermid": id, "order": 0, "begin": 0,
-                        "num": min(limit, 100), "exstatus": 1]) else { return [] }
-            let rows = dictionaryArray(data, keys: ["albumList", "albumlist", "list", "album"])
-            let output = rows.compactMap { qqAlbum(from: $0) }
+                        "num": min(limit, 100), "exstatus": 1]) {
+                endpoint = "SingerAlbumInter/GetSingerAlbumList"
+                let rows = dictionaryArray(data, keys: ["albumList", "albumlist", "list", "album"])
+                output = rows.compactMap { qqAlbum(from: $0) }
+            }
             logSection(.tx, page: "歌手页", section: "专辑",
-                       endpoint: "SingerAlbumInter/GetSingerAlbumList", count: output.count)
+                       endpoint: endpoint, count: output.count)
             return output
         case .kg:
             guard let numericID = Int(id), numericID > 0 else { return [] }
-            let urlString = "https://mobilecdn.kugou.com/api/v3/singer/album?singerid=\(numericID)&page=1&pagesize=\(min(limit, 100))"
-            guard let url = URL(string: urlString),
+            var components = URLComponents(string: "https://mobilecdnbj.kugou.com/api/v3/singer/album")!
+            components.queryItems = [
+                URLQueryItem(name: "singerid", value: String(numericID)),
+                URLQueryItem(name: "page", value: "1"),
+                URLQueryItem(name: "pagesize", value: String(min(limit, 100))),
+                URLQueryItem(name: "category", value: "1"),
+                URLQueryItem(name: "version", value: "9108"),
+                URLQueryItem(name: "plat", value: "0"),
+                URLQueryItem(name: "area_code", value: "1"),
+                URLQueryItem(name: "show_album_tag", value: "0"),
+            ]
+            guard let url = components.url,
                   let root = try? await fetchObject(url) as? [String: Any] else { return [] }
             let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
             let output = rows.compactMap { kugouAlbum(from: $0) }
             logSection(.kg, page: "歌手页", section: "专辑",
-                       endpoint: "mobilecdn singer/album", count: output.count)
+                       endpoint: "mobilecdnbj singer/album", count: output.count)
             return output
         case .sd:
             return await QishuiCatalogService.artistAlbums(id: id, limit: limit)
@@ -2810,11 +2921,12 @@ extension LXCatalogService {
             id: mid,
             name: firstText(album["albumName"], album["name"], album["title"]) ?? "QQ 专辑",
             coverURL: cover,
-            songCount: firstInt(album["songCount"], album["song_count"], album["count"],
-                                album["songNum"], album["total"]),
+            songCount: firstInt(album["total_num"], album["songCount"], album["song_count"],
+                                album["count"], album["songNum"], album["total"]),
             artistName: singers.first?.name
                 ?? firstText(album["singerName"], album["singername"]) ?? "",
-            source: .tx)
+            source: .tx,
+            typeText: firstText(album["album_type"], album["albumType"], album["type"]))
     }
 
     private static func kugouAlbum(from row: [String: Any]) -> LXArtistAlbum? {

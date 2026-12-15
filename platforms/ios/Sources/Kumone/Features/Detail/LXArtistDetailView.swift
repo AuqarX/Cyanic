@@ -12,11 +12,11 @@ private final class LXArtistDetailViewModel: ObservableObject {
     @Published private(set) var errorMessage: String?
 
     var fullAlbums: [LXCatalogService.LXArtistAlbum] {
-        albums.filter { ($0.songCount ?? 2) > 1 }
+        albums.filter { !$0.isEPOrSingle }
     }
 
     var epsAndSingles: [LXCatalogService.LXArtistAlbum] {
-        albums.filter { ($0.songCount ?? 2) <= 1 }
+        albums.filter { $0.isEPOrSingle }
     }
 
     func load(source: LXCatalogPlatform, artistName: String, artistID: String? = nil) async {

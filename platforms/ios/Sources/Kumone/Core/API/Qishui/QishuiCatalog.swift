@@ -20,6 +20,67 @@ enum QishuiCatalogService {
         return Array(tracks(in: root).prefix(max(1, limit)))
     }
 
+    /// 搜索分页（#97）：cursor 是服务端不透明游标，必须
+    /// 用响应 next_cursor 续页，不能拿 offset 冒充（旧
+    /// offset 口径只对第一页勉强成立）。返回本页歌曲、
+    /// 下一页游标与是否还有更多。
+    static func searchPage(_ keyword: String, cursor: String, limit: Int = 50) async throws
+        -> (tracks: [Track], nextCursor: String, hasMore: Bool) {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ([], cursor, false) }
+        let root = try await QishuiClient.shared.signedGet(
+            path: "/luna/pc/search/track",
+            extras: [
+                "q": trimmed,
+                "cursor": cursor,
+                "count": String(max(1, min(limit, 50))),
+            ],
+            cookie: await currentAccountCookie()
+        )
+        let page = Array(tracks(in: root).prefix(max(1, limit)))
+        let (next, more) = pageCursor(in: root, fallbackCount: page.count, limit: limit)
+        return (page, next, more)
+    }
+
+    /// 歌单搜索分页（同 cursor 口径）。
+    static func searchPlaylistsPage(_ keyword: String, cursor: String, limit: Int = 50) async throws
+        -> (playlists: [PlaylistSummary], nextCursor: String, hasMore: Bool) {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ([], cursor, false) }
+        let root = try await QishuiClient.shared.signedGet(
+            path: "/luna/pc/search/playlist",
+            extras: [
+                "q": trimmed,
+                "cursor": cursor,
+                "count": String(max(1, min(limit, 50))),
+            ],
+            cookie: await currentAccountCookie()
+        )
+        let rows = searchRows(root).compactMap { row -> PlaylistSummary? in
+            let playlist = ((row["entity"] as? [String: Any])?["playlist"] as? [String: Any])
+                ?? (row["playlist"] as? [String: Any])
+                ?? row
+            return playlistSummary(from: playlist, owned: false)
+        }
+        let page = Array(rows.prefix(max(1, limit)))
+        let (next, more) = pageCursor(in: root, fallbackCount: page.count, limit: limit)
+        return (page, next, more)
+    }
+
+    /// 从搜索响应取续页游标：顶层或 data 内 has_more/
+    /// next_cursor 容错；响应没给游标时以「本批是否满页」
+    /// 兜底判定。
+    private static func pageCursor(in root: [String: Any], fallbackCount: Int,
+                                   limit: Int) -> (String, Bool) {
+        let body = (root["data"] as? [String: Any]) ?? root
+        let next = QishuiFields.text(body["next_cursor"] ?? root["next_cursor"]) ?? ""
+        if body["has_more"] != nil || root["has_more"] != nil {
+            let more = QishuiFields.bool(body["has_more"] ?? root["has_more"])
+            return (next, more && !next.isEmpty)
+        }
+        return (next, fallbackCount >= limit)
+    }
+
     /// Full track object, including `player_info` when the PC player payload is present.
     static func trackEntity(id: String,
                             credential: QishuiCredential? = nil) async throws -> [String: Any] {
