@@ -3,14 +3,23 @@ import SwiftUI
 /// 每日推荐详情页：与歌单详情页同一沉浸形态（全幅封面融合
 /// 背景、Hero、玻璃操作行、歌曲列表），区别只有三处：
 /// 操作行左键是随机/循环模式切换键（真实作用于播放队列
-/// 模式）、右键是下载键（下载本页全部曲目）、右上不挂
+/// 模式）、右键是下载键（下载当前段全部曲目）、右上不挂
 /// 液态玻璃胶囊（无搜索/分享/…，返回走系统导航栏）。
-/// 数据口径不变：网易模式走账号每日推荐接口、LX 模式走
-/// 已选平台官方推荐，播放统一归一化到 LX 音源。
+/// Hero 下方有系统液态玻璃分段胶囊（默认推荐 / 风格推荐），
+/// 两段数据均为网易云官方：默认推荐走每日推荐官方接口；
+/// 风格推荐无现成单接口，用既有官方接口组合——官方私人
+/// 雷达族（私人/华语/欧美/日系/韩系，内容按账号听歌风格
+/// 生成）经既有歌单预览接口取曲合并去重，不新写平台请求。
+/// 播放统一归一化到 LX 音源；队列与三功能键作用于当前段。
 struct DailySongsView: View {
-    @State private var tracks: [Track] = []
-    @State private var isLoading = true
-    @State private var errorMessage: String?
+    @State private var segment: DailySegment = .default
+    @State private var defaultTracks: [Track] = []
+    @State private var styleTracks: [Track] = []
+    @State private var isLoadingDefault = true
+    @State private var isLoadingStyle = false
+    @State private var styleLoaded = false
+    @State private var errorDefault: String?
+    @State private var errorStyle: String?
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
     /// 顶栏折叠进度（滚过封面区 0→1）：驱动系统导航栏
@@ -23,8 +32,20 @@ struct DailySongsView: View {
 
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var settings: SettingsManager
     @Environment(\.openLogin) private var openLogin
+
+    /// 当前段曲目：队列、三功能键、下载作用域都以它为准。
+    private var tracks: [Track] {
+        segment == .default ? defaultTracks : styleTracks
+    }
+
+    private var isLoading: Bool {
+        segment == .default ? isLoadingDefault : isLoadingStyle
+    }
+
+    private var errorMessage: String? {
+        segment == .default ? errorDefault : errorStyle
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -73,8 +94,26 @@ struct DailySongsView: View {
         }
         #endif
         .task(id: taskID) {
-            await load()
+            await loadCurrentSegment()
         }
+    }
+
+    private var taskID: String {
+        "daily-\(segment.rawValue)-\(account.isLoggedIn)"
+    }
+
+    /// 系统液态玻璃横胶囊：分段选择器可点选也可滑动切换，
+    /// 与资料库横条同款（iOS 26 分段控件自带玻璃，不另加
+    /// 背景）。切段即切曲目列表，队列与三功能键随当前段。
+    private var segmentBar: some View {
+        Picker("每日推荐分类", selection: $segment) {
+            ForEach(DailySegment.allCases) { item in
+                Text(item.title).tag(item)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal, Theme.Layout.contentInset)
     }
 
     private func collapseBackdrop(safeAreaTop: CGFloat, pageWidth: CGFloat) -> some View {
@@ -99,27 +138,19 @@ struct DailySongsView: View {
 
     @ViewBuilder
     private func content(pageWidth: CGFloat) -> some View {
-        if usesAccountDaily && !account.isLoggedIn {
+        if !account.isLoggedIn {
+            // 两段数据均为网易云账号官方推荐，未登录先引导登录。
             loginState
-                .frame(minHeight: 520)
-        } else if isLoading && tracks.isEmpty {
-            DetailLoadingState(text: "正在载入每日推荐")
-        } else if let errorMessage, tracks.isEmpty {
-            ErrorStateView(message: errorMessage) {
-                Task { await load() }
-            }
-            .frame(minHeight: 520)
-        } else if tracks.isEmpty {
-            EmptyStateView(icon: "calendar.badge.clock", title: "暂无每日推荐",
-                           subtitle: "多听几首歌培养口味，每天 6:00 更新")
                 .frame(minHeight: 520)
         } else {
             DetailCoverHero(
                 coverURL: tracks.first?.album.picUrl?.resizedImageURL(1024),
                 pageWidth: pageWidth,
                 title: "每日推荐",
-                metadataLine: "\(dateString) · \(dailyPlatformName) · \(tracks.count) 首"
+                metadataLine: metadataLine
             )
+
+            segmentBar
 
             DailyActionRow(
                 isShuffleMode: player.shuffleEnabled,
@@ -129,13 +160,50 @@ struct DailySongsView: View {
                 onDownload: { handleDownloadTap() }
             )
 
-            DetailExpandableDescription(
-                text: usesAccountDaily
-                    ? "根据你的网易云音乐账号生成 · 每天 6:00 更新"
-                    : "来自已选音源平台 · 每次打开时刷新"
-            )
-            .frame(maxWidth: .infinity)
+            DetailExpandableDescription(text: segmentDescription)
+                .frame(maxWidth: .infinity)
 
+            segmentContent
+        }
+    }
+
+    private var metadataLine: String {
+        switch segment {
+        case .default:
+            return "\(dateString) · 网易云音乐 · \(tracks.count) 首"
+        case .style:
+            return "按你的听歌风格生成 · \(tracks.count) 首"
+        }
+    }
+
+    private var segmentDescription: String {
+        switch segment {
+        case .default:
+            return "根据你的网易云音乐账号生成 · 每天 6:00 更新"
+        case .style:
+            return "来自网易云官方私人雷达（私人 / 华语 / 欧美 / 日系 / 韩系），按你的听歌风格生成"
+        }
+    }
+
+    @ViewBuilder
+    private var segmentContent: some View {
+        if isLoading && tracks.isEmpty {
+            DetailLoadingState(text: segment == .default ? "正在载入每日推荐" : "正在载入风格推荐")
+        } else if let errorMessage, tracks.isEmpty {
+            ErrorStateView(message: errorMessage) {
+                Task { await loadCurrentSegment(force: true) }
+            }
+            .frame(minHeight: 320)
+        } else if tracks.isEmpty {
+            EmptyStateView(
+                icon: "calendar.badge.clock",
+                title: segment == .default ? "暂无每日推荐" : "暂无风格推荐",
+                subtitle: segment == .default
+                    ? "多听几首歌培养口味，每天 6:00 更新"
+                    : "多听几首歌，官方会按你的听歌风格生成推荐"
+            )
+            .frame(minHeight: 320)
+        } else {
             tracksSection
         }
     }
@@ -242,18 +310,82 @@ struct DailySongsView: View {
         #endif
     }
 
-    // MARK: - Data (unchanged)
+    // MARK: - Data
 
-    private var usesAccountDaily: Bool {
-        settings.homeRecommendationMode == .netease
+    /// 官方私人雷达族中按听歌风格生成的五张（与推荐页雷达
+    /// 分区同一组官方歌单 ID）：私人 / 华语 / 欧美 / 日系 /
+    /// 韩系私人雷达。风格推荐经既有歌单预览接口逐张取曲。
+    private static let styleRadarIDs = [
+        3_136_952_023, // 私人雷达
+        2_829_883_282, // 华语私人雷达
+        2_829_816_518, // 欧美私人雷达
+        2_829_896_389, // 日系私人雷达
+        2_829_920_189  // 韩系私人雷达
+    ]
+
+    private func loadCurrentSegment(force: Bool = false) async {
+        guard account.isLoggedIn else { return }
+        switch segment {
+        case .default:
+            if force || defaultTracks.isEmpty { await loadDefault() }
+        case .style:
+            if force || !styleLoaded { await loadStyle() }
+        }
     }
 
-    private var taskID: String {
-        "daily-\(account.isLoggedIn)-\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)"
+    /// 默认推荐：网易云每日推荐官方接口。播放仍走已导入的
+    /// LX 音源，曲目统一归一化（与改造前同一口径）。
+    private func loadDefault() async {
+        isLoadingDefault = true
+        errorDefault = nil
+        do {
+            let dailyTracks = try await NeteaseAPI.dailyRecommendSongs()
+                .map { $0.normalizedForLXPlayback() }
+            guard !Task.isCancelled else { return }
+            defaultTracks = dailyTracks
+            isLoadingDefault = false
+        } catch {
+            guard !Task.isCancelled else { return }
+            isLoadingDefault = false
+            if defaultTracks.isEmpty {
+                errorDefault = error.localizedDescription
+            }
+        }
     }
 
-    private var dailyPlatformName: String {
-        usesAccountDaily ? "网易云音乐" : settings.homeRecommendationPlatform.displayName
+    /// 风格推荐：无现成单接口，用既有官方接口组合——五张
+    /// 官方私人雷达逐张经歌单预览接口取曲，合并去重后截
+    /// 50 首。单张失败不拖垮整段；全失败/全空如实报错，
+    /// 不编数据。
+    private func loadStyle() async {
+        isLoadingStyle = true
+        errorStyle = nil
+        var merged: [Track] = []
+        var seen = Set<String>()
+        var lastError: Error?
+        for id in Self.styleRadarIDs {
+            if Task.isCancelled { return }
+            do {
+                let preview = try await NeteaseAPI.playlistPreview(id: id, limit: 12)
+                for track in preview {
+                    let normalized = track.normalizedForLXPlayback()
+                    if seen.insert(normalized.playbackKey).inserted {
+                        merged.append(normalized)
+                    }
+                }
+            } catch {
+                lastError = error
+            }
+            if merged.count >= 50 { break }
+        }
+        guard !Task.isCancelled else { return }
+        styleTracks = Array(merged.prefix(50))
+        styleLoaded = true
+        isLoadingStyle = false
+        if styleTracks.isEmpty {
+            errorStyle = lastError?.localizedDescription
+                ?? String(localized: "风格推荐暂时没有数据，请稍后再试。")
+        }
     }
 
     private var loginState: some View {
@@ -282,45 +414,20 @@ struct DailySongsView: View {
         fmt.setLocalizedDateFormatFromTemplate("MMMdEEEE")
         return fmt.string(from: .now)
     }
+}
 
-    private func load() async {
-        if !usesAccountDaily {
-            isLoading = true
-            errorMessage = nil
-            let content = await LXCatalogService.recommendedContent(
-                platform: settings.homeRecommendationPlatform,
-                limit: 50
-            )
-            guard !Task.isCancelled else { return }
-            tracks = content.tracks.map { $0.normalizedForLXPlayback() }
-            isLoading = false
-            if tracks.isEmpty {
-                errorMessage = "当前平台暂时没有可用的每日推荐，请刷新或切换平台。"
-            }
-            return
-        }
+/// 每日推荐分段：默认推荐（每日推荐官方接口）与风格推荐
+/// （官方私人雷达按听歌风格生成）。
+enum DailySegment: String, CaseIterable, Identifiable {
+    case `default`
+    case style
 
-        guard account.isLoggedIn else {
-            isLoading = false
-            errorMessage = String(localized: "登录后才能查看每日推荐")
-            return
-        }
-        isLoading = true
-        errorMessage = nil
-        do {
-            // Daily recommendations come from NetEase's account API, but
-            // playback must still use the selected LX source. Mark every
-            // track with the same normalized source metadata as the home
-            // NetEase feed so the row, quality picker, lyrics fallback and
-            // player all see one consistent Track shape.
-            let dailyTracks = try await NeteaseAPI.dailyRecommendSongs()
-                .map { $0.normalizedForLXPlayback() }
-            guard !Task.isCancelled else { return }
-            tracks = dailyTracks
-            isLoading = false
-        } catch {
-            isLoading = false
-            errorMessage = error.localizedDescription
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .default: return "默认推荐"
+        case .style: return "风格推荐"
         }
     }
 }

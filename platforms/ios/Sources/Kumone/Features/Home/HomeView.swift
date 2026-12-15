@@ -1638,12 +1638,12 @@ struct HomeView: View {
             let sideWidth = max(geo.size.width - dailyWidth - gap, 118)
             HStack(alignment: .top, spacing: gap) {
                 // 与网易模式同一入口：进每日推荐详情页（页内
-                // 播放/下载），不再点卡直接播放。详情页 LX
-                // 分支按已选平台拉官方推荐，数据口径不变。
+                // 播放/下载），不再点卡直接播放。详情页两段
+                // 数据均为网易云官方推荐。
                 NavigationLink(value: Destination.daily) {
                     FeatureCard(
                         title: "每日推荐",
-                        subtitle: "\(model.activePlatform.displayName)官方推荐",
+                        subtitle: "根据你的口味生成",
                         icon: "calendar",
                         coverURL: model.dailyFirstCover?.resizedImageURL(512),
                         showsDate: true,
