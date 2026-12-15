@@ -111,6 +111,17 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// drag ends below the skip threshold, and springs
     /// the incoming track's content in after a skip.
     @State private var dragOffset: CGFloat = 0
+    /// Tap-suppression deadline for the bar's buttons.
+    /// The swipe gesture runs simultaneously with the
+    /// buttons, and a horizontal drag stays inside the
+    /// wide expand button's bounds, so without this the
+    /// button's action still fires on release and a
+    /// swipe-to-skip would also expand Now Playing.
+    /// Horizontal-dominant drags push this deadline
+    /// forward; button actions check it and stay silent
+    /// until it passes. Taps and vertical (up-swipe)
+    /// drags never set it, so they still expand.
+    @State private var suppressTapUntil: Date = .distantPast
     /// Keeps the marquee frozen briefly after dismissal
     /// so the landing frame and the settle right after it
     /// render statically; released on a timer unless a
@@ -273,8 +284,15 @@ private struct MiniPlayerBarContent: View, Equatable {
 
     // MARK: - Elements
 
+    /// Runs a button action unless a horizontal swipe
+    /// is in flight or just ended (see suppressTapUntil).
+    private func guardedTap(_ action: () -> Void) {
+        guard Date() >= suppressTapUntil else { return }
+        action()
+    }
+
     private var expandButton: some View {
-        Button(action: onExpand) {
+        Button { guardedTap(onExpand) } label: {
             HStack(spacing: artworkTextSpacing) {
                 artwork
                 textBlock
@@ -324,7 +342,7 @@ private struct MiniPlayerBarContent: View, Equatable {
                 .frame(width: playButtonWidth, height: controlButtonHeight)
                 .accessibilityLabel(Text(verbatim: L10n.string("ui.common.play")))
         } else {
-            Button(action: onTogglePlayPause) {
+            Button { guardedTap(onTogglePlayPause) } label: {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                     .font(controlGlyphFont)
                     .contentTransition(
@@ -350,7 +368,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     }
 
     private var nextButton: some View {
-        Button(action: onNext) {
+        Button { guardedTap(onNext) } label: {
             Image(systemName: "forward.fill")
                 .font(controlGlyphFont)
                 .frame(width: nextButtonWidth, height: controlButtonHeight)
@@ -372,12 +390,21 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// Vertical-dominant drags are ignored so scrolling
     /// content underneath is never hijacked, and the
     /// 12 pt minimum distance keeps taps on the expand
-    /// button working as taps.
+    /// button working as taps. Horizontal-dominant drags
+    /// suppress the buttons' tap actions while dragging
+    /// and briefly after release (suppressTapUntil), so
+    /// the release that ends a swipe can never also fire
+    /// the expand button; only a clean tap or an
+    /// up-swipe expands Now Playing.
     private var trackSwipeGesture: some Gesture {
         DragGesture(minimumDistance: 12)
             .onChanged { value in
+                let horizontal = abs(value.translation.width) > abs(value.translation.height)
+                if horizontal {
+                    suppressTapUntil = Date().addingTimeInterval(0.45)
+                }
                 guard !reduceMotion else { return }
-                guard abs(value.translation.width) > abs(value.translation.height) else {
+                guard horizontal else {
                     dragOffset = 0
                     return
                 }
@@ -385,6 +412,9 @@ private struct MiniPlayerBarContent: View, Equatable {
             }
             .onEnded { value in
                 let width = value.translation.width
+                if abs(width) > abs(value.translation.height) {
+                    suppressTapUntil = Date().addingTimeInterval(0.45)
+                }
                 guard abs(width) > abs(value.translation.height), abs(width) > 56 else {
                     springBackToRest()
                     return
