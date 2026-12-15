@@ -14,15 +14,6 @@ struct NowPlayingView: View {
     var embedded = false
     /// iPad 双栏里功能栏收起后，右侧播放页占满整窗：半屏与全屏各用一套版式。
     var fillsWindow = false
-    /// 同层级卡片形变进度（#105，见 NowPlayingMorph.swift）：
-    /// 0=迷你栏形态、1=全屏落定。驱动内容分段呈现（布局
-    /// 组/控件簇/顶部 chrome 按阈值淡入）与内部封面显隐
-    /// （形变中封面由形变层独立插值、内部封面落定同帧接
-    /// 管）。嵌入/桌面形态恒 1（无形变）。
-    var morphProgress: CGFloat = 1
-    /// 内部封面帧上报（形变内容坐标空间，#105）：形变层
-    /// 以此帧为封面插值终点。嵌入/桌面形态不上报（nil）。
-    var onArtworkFrameChange: ((CGRect) -> Void)? = nil
 
     private enum ActiveSheet: String, Identifiable {
         case comments
@@ -58,11 +49,9 @@ struct NowPlayingView: View {
     @State private var colors: ArtworkColors = .fallback
     /// 沉浸背景恒不透明（#104 对齐 Apple Music 官方
     /// 模型）：官方卡背景第一帧即不透明模糊渐变，底下
-    /// 页面从不透出。#105 同层级形变下背景仍恒不透明，
-    /// 形变起止帧的玻璃承接由形变层卡底负责（见
-    /// NowPlayingMorph.swift），本页内容按 morphProgress
-    /// 分段呈现（见 morphControlsOpacity 与 body 的布局
-    /// 组不透明度）。
+    /// 页面从不透出。#111 起呈现走 MeloX 的系统 zoom
+    /// （fullScreenCover + navigationTransition(.zoom)），
+    /// 背景仍恒不透明。
     @State private var showLyricsOnMobile = false
     @State private var activeSheet: ActiveSheet?
     /// 歌手页呈现（iPhone 全屏播放页内）：点歌手名时在播放页
@@ -129,15 +118,8 @@ struct NowPlayingView: View {
                     }
                 }
                 // 沉浸背景恒不透明（#104）：呈现第一帧即
-                // 完整封面色，形变中底下页面不透出；嵌入
-                // 常驻同口径。
-
-                // 布局组按形变进度分段呈现（#105）：封面由
-                // 形变层独立插值先行，标题/歌词组随后淡入，
-                // 底部控件簇与顶部 chrome 再错峰（见
-                // morphControlsOpacity 与 chrome 不透明度）。
-                // 背景不在本组内，恒不透明。形变未落定时
-                // 内容不可交互（scrub 手势由形变层接管）。
+                // 完整封面色，zoom 形变中底下页面不透
+                // 出；嵌入常驻同口径。
                 Group {
                 #if os(iOS)
                 // 唱片架按实际容器适配方向，兼容旋转和 iPad 分屏。
@@ -162,8 +144,6 @@ struct NowPlayingView: View {
                 }
                 #endif
                 }
-                .opacity(Double(morphLayoutOpacity))
-                .allowsHitTesting(morphProgress > 0.85)
             }
             // Pin to the screen width so an intrinsically-wide child can never
             // stretch the ZStack and push the corner overlays off-screen.
@@ -180,13 +160,10 @@ struct NowPlayingView: View {
                 TapGesture().onEnded { noteControlsInteraction() }
             )
             #endif
-            // 下滑收回走同层级形变 scrub（#105）：歌词滚动
-            // 与收回的仲裁由形变层 pan 手势的滚动视图判定
-            // 处理（歌词滚到顶继续下拉才收回），本页不自绘
-            // 收回手势；左边缘收回走呈现层的边缘手势触发
-            // 形变反向收回（见 NowPlayingPresentation）。
-            // 顶部 chrome 按形变进度末段淡入、落定前不可
-            // 交互（见 morphChromeOpacity）。
+            // 下滑收回走系统 zoom 呈现的 .resizes 交互
+            // （#111 MeloX 机制），本页不自绘收回手势；左
+            // 边缘收回走呈现层的边缘手势（见
+            // NowPlayingPresentation）。
             .overlay(alignment: .topLeading) {
                 if !embedded, showsCloseChrome(isCompact: isCompact) || settings.nowPlayingMode == .shelf {
                     Button {
@@ -201,8 +178,6 @@ struct NowPlayingView: View {
                     .buttonStyle(.pressable)
                     .padding(.top, chromeTopPadding)
                     .padding(.leading, 20)
-                    .opacity(Double(morphChromeOpacity))
-                    .allowsHitTesting(morphProgress > 0.85)
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -236,8 +211,6 @@ struct NowPlayingView: View {
                 }
                 .padding(.top, chromeTopPadding)
                 .padding(.trailing, 20)
-                .opacity(Double(morphChromeOpacity))
-                .allowsHitTesting(morphProgress > 0.85)
             }
             #if os(iOS)
             .modifier(FloatingLyricsAlertModifier(player: player))
@@ -262,12 +235,6 @@ struct NowPlayingView: View {
         #endif
         // 嵌入 iPad 右栏时不强制整窗深色，否则左侧功能栏会跟着一起变暗。
         .preferredColorScheme(embedded ? nil : .dark)
-        // 形变期间跑马灯冻结（#106）：进度非 0/1 时冻结
-        // 偏移，落位后恢复滚动。
-        .environment(
-            \.nowPlayingMorphFrozen,
-            morphProgress > 0.001 && morphProgress < 0.999
-        )
         .task(id: player.currentTrack?.playbackKey) {
             await loadArtwork()
         }
@@ -441,51 +408,6 @@ struct NowPlayingView: View {
 
 
     // MARK: - Backdrop
-
-    /// 布局组形变不透明度（#105）：标题/歌词组随进度
-    /// 中段淡入（封面由形变层先行）。嵌入/桌面形态
-    /// morphProgress 恒 1，恒全显。
-    private var morphLayoutOpacity: CGFloat {
-        morphSmoothstep(morphProgress, from: 0.15, to: 0.45)
-    }
-
-    /// 底部控件簇形变不透明度（#105）：进度后段错峰
-    /// 淡入（官方「封面先长大、控件后淡入」），收回
-    /// 时随进度反向退场。与布局组不透明度叠乘。
-    private var morphControlsOpacity: Double {
-        guard !embedded else { return 1 }
-        #if os(macOS)
-        // macOS 无形变呈现，控件恒全显。
-        return 1
-        #else
-        return Double(morphSmoothstep(morphProgress, from: 0.4, to: 0.65))
-        #endif
-    }
-
-    /// 顶部 chrome（关闭/星星/菜单）形变不透明度
-    /// （#105）：进度末段淡入。
-    private var morphChromeOpacity: CGFloat {
-        morphSmoothstep(morphProgress, from: 0.45, to: 0.7)
-    }
-
-    /// 内部封面形变显隐（#105）：形变中封面由形变层
-    /// 独立插值呈现，内部封面隐藏；落定帧（进度≈1）
-    /// 同帧接管（与形变层封面同帧同缩放，交换无跳
-    /// 变）。唱片模式末段交叉淡入（方形→圆形唱盘）；
-    /// 唱片架末段交叉淡入（平面→倾斜唱片架封面，
-    /// #108：原落定帧一帧跳入倾斜封面）。形变层侧
-    /// endFade 同区间反向。
-    private var morphArtworkOpacity: CGFloat {
-        #if os(iOS)
-        if settings.nowPlayingMode == .vinyl {
-            return morphSmoothstep(morphProgress, from: 0.9, to: 1)
-        }
-        if settings.nowPlayingMode == .shelf {
-            return morphSmoothstep(morphProgress, from: 0.8, to: 1)
-        }
-        #endif
-        return morphProgress >= 0.999 ? 1 : 0
-    }
 
     private var backdrop: some View {
         ZStack {
@@ -989,10 +911,8 @@ struct NowPlayingView: View {
     ) -> some View {
         if !controlsHidden {
             content()
-                // zoom 形变期间控件后淡入（官方同款时序）；
                 // 与自动收起的 transition 叠乘、互不冲突。
-                .opacity(morphControlsOpacity)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
     }
 
@@ -1622,15 +1542,8 @@ struct NowPlayingView: View {
                         onNextTrack: player.next,
                         onPreviousTrack: player.previous
                     )
-                    // 形变中唱盘隐藏（形变层方形封面插值到
-                    // 唱盘帧、末段交叉淡入，#105）；帧上报
-                    // 形变层作插值终点（上报器挂唱盘本体
-                    // 帧、不挂外层满宽帧）。
-                    .opacity(Double(morphArtworkOpacity))
-                    .modifier(MorphArtworkFrameReporter(
-                        enabled: onArtworkFrameChange != nil,
-                        onChange: onArtworkFrameChange
-                    ))
+                    // 唱盘本体（zoom 形变由系统以迷你栏
+                    // 封面为源缩放本页，唱盘随页呈现）。
                     .frame(maxWidth: .infinity)
                     .scaleEffect(player.isPlaying ? 1 : 0.733)
                     .animation(.spring(response: 0.45, dampingFraction: 0.78), value: player.isPlaying)
@@ -1878,13 +1791,8 @@ struct NowPlayingView: View {
                     immersiveArtworkSurface(isExpanded: showsExpandedArtwork)
                         .frame(width: targetFrame.width, height: targetFrame.height)
                         .position(x: targetCenterX, y: targetFrame.midY)
-                        // 形变中内部封面隐藏、帧上报形变层作
-                        // 插值终点（#105）；落定同帧接管。
-                        .opacity(Double(morphArtworkOpacity))
-                        .modifier(MorphArtworkFrameReporter(
-                            enabled: onArtworkFrameChange != nil,
-                            onChange: onArtworkFrameChange
-                        ))
+                        // 沉浸封面（zoom 形变源为迷你栏
+                        // 封面，系统缩放本页呈现）。
                         .accessibilityIdentifier("immersiveArtwork")
                 }
             }
@@ -2063,13 +1971,6 @@ struct NowPlayingView: View {
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
-        // 形变中内部封面隐藏、帧上报形变层（#105；
-        // 横屏/宽屏版式同口径，嵌入形态不上报）。
-        .opacity(Double(morphArtworkOpacity))
-        .modifier(MorphArtworkFrameReporter(
-            enabled: onArtworkFrameChange != nil,
-            onChange: onArtworkFrameChange
-        ))
         // 与沉浸封面同口径：播放全尺寸、暂停约 0.78 倍。
         .scaleEffect(player.isPlaying ? 1 : 0.78)
         .animation(AppAnimation.bouncy, value: player.isPlaying)
@@ -2138,11 +2039,12 @@ struct NowPlayingView: View {
     /// Beans-style overflow menu for the non-immersive player layouts.  The
     /// heart is intentionally local so every LX track can be saved without a
     /// provider login; provider account likes remain a separate feature.
-    /// 三样式右上星星与 ••• 统一 44pt 圆底（#108：唱片
-    /// 模式与唱片架原裸图标与定版不一致，统一带圆底；
-    /// 命中区不变）。
+    /// 右上星星与 ••• 圆底按样式区分（用户 2026-12-15
+    /// 20:11 基准截图）：Apple Music/AMLL 样式为圆形
+    /// 按钮（44pt 圆底）；唱片模式与唱片架为裸图标
+    /// （无圆底）。命中区三样式恒 44pt。
     private var moreMenuShowsBackground: Bool {
-        true
+        settings.nowPlayingMode == .immersive
     }
 
     private var nowPlayingMoreMenu: some View {
@@ -4337,7 +4239,6 @@ private struct PlayerTitleRow: View {
     var centered = false
 
     @EnvironmentObject private var player: PlayerService
-    @Environment(\.nowPlayingMorphFrozen) private var morphFrozen
 
     private var isVIP: Bool { vipLevel > 0 }
 
@@ -4366,7 +4267,7 @@ private struct PlayerTitleRow: View {
                     font: .system(size: titleSize, weight: .bold),
                     uiFont: .boldSystemFont(ofSize: titleSize),
                     color: .white,
-                    frozen: morphFrozen,
+                    frozen: false,
                     resetToken: player.currentTrack?.playbackKey
                 )
                 .layoutPriority(0)
@@ -4416,7 +4317,6 @@ private struct PlayerArtistToastOverlay: View {
 struct PlayerArtistLink: View {
     @EnvironmentObject private var player: PlayerService
     @Environment(\.openPlayerArtistAction) private var openPlayerArtistAction
-    @Environment(\.nowPlayingMorphFrozen) private var morphFrozen
     let font: Font
     let opacity: Double
     /// 跑马灯量测字体（与 font 同字号）。
@@ -4446,7 +4346,7 @@ struct PlayerArtistLink: View {
                 uiFont: uiFont,
                 color: .white.opacity(opacity),
                 centered: centered,
-                frozen: morphFrozen,
+                frozen: false,
                 resetToken: track.playbackKey
             )
             .contentShape(Rectangle())

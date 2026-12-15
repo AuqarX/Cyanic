@@ -22,40 +22,11 @@ public struct IOSMainWindow: View {
     @ObservedObject private var localPlaylists = LocalPlaylistStore.shared
     /// 当前平台（非网易云）的账号歌单，侧栏随平台切换。
     @State private var padPlatformPlaylists: [PadPlaylistItem] = []
-    /// 同层级卡片形变状态（#105，见 NowPlayingMorph.swift）：
-    /// 阶段机 + 进度 + 栏/封面实测帧。showNowPlaying 为
-    /// 逻辑呈现标志：展开开始置真、收回落位交换时翻假；
-    /// 阶段机观察其变化驱动进度动画（外部直接翻转同样
-    /// 走形变）。
-    @State private var morphPhase: NowPlayingMorphPhase = .hidden
-    @State private var morphProgress: CGFloat = 0
-    /// 形变冻结帧（#108）：展开/收回开始时从实测帧
-    /// 快照，形变全程不随布局回调漂移——卡片起止帧
-    /// 与真实栏逐像素一致，落位交换无位移。
-    @State private var morphBarFrame: CGRect = .zero
-    @State private var morphBarCoverFrame: CGRect = .zero
-    /// 栏实测帧（几何回调持续更新）：冻结快照来源，
-    /// 落位交换时与冻结帧对齐判读（日志记录差值）。
-    @State private var reportedBarFrame: CGRect = .zero
-    @State private var reportedBarCoverFrame: CGRect = .zero
-    @State private var morphPlayerCoverFrame: CGRect = .zero
-    /// 形变动画令牌：新动画启动递增，旧动画完成回调按
-    /// 令牌失效（中途反转不被旧完成误置阶段）。
-    @State private var morphToken = 0
-    /// scrub 起始进度（拖动换算基准）。
-    @State private var morphScrubStartProgress: CGFloat = 1
-    /// 本次形变起点/终点栏是否为收缩态（inline 三件
-    /// 套）：展开开始按栏实测宽判定，卡内栏形态与落
-    /// 位交换按此呈现。
-    @State private var morphStartInline = false
-    /// 形变根是否在层级内（手机/窄分屏）：iPad 双栏与
-    /// legacy 呈现不走形变，状态机据此跳过。
-    @State private var morphRootMounted = false
-    /// 播放页呈现期间（含形变）保持迷你栏挂载：形变卡
-    /// 片的起点 frame 捕获与落位交换目标都依赖栏体在
-    /// 层级内。守卫在展开开始置位、落位交换完成时按
-    /// 结果变化释放（见 releaseMountGuardIfOutcomeChanged）。
-    @State private var keepMiniPlayerMounted = false
+    /// 播放页 zoom 形变命名空间（#111 MeloX 机制）：
+    /// 迷你栏封面为 matchedTransitionSource，播放页以
+    /// fullScreenCover + navigationTransition(.zoom) 呈现。
+    @Namespace private var playerTransitionNamespace
+    private let playerTransitionID = "now-playing"
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -178,34 +149,15 @@ public struct IOSMainWindow: View {
                 player.showNowPlaying = true
                 player.floatingLyricsController.completeRestoration(success: true)
             }
-            // 同层级形变驱动（#105）：showNowPlaying 翻转
-            // 驱动阶段机——置真展开（守卫同步置位保栏挂
-            // 载），翻假收回（落位交换完成时阶段机自行
-            // 释放守卫）。形变中途反向翻转即反转动画。
-            .onChange(of: player.showNowPlaying) { show in
-                if show {
-                    keepMiniPlayerMounted = true
-                    logWindowBarEvent("挂载守卫置位")
-                    startMorphExpand()
-                } else {
-                    startMorphDismiss()
-                }
-            }
-            // 守卫延迟释放：无守卫结果变化时，若释放会改变
-            // 显隐结果则释放（此时翻转与 genuine 显隐变化
-            // 同步发生，系统形变收起栏体，非落位窗口）。
-            .onChange(of: miniPlayerAccessoryActiveWithoutGuard) { _, _ in
-                releaseMountGuardIfOutcomeChanged()
-            }
-            // accessory 显隐翻转留证（#103，与栏体出现/
-            // 消失、守卫事件同类「迷你栏」日志对齐判读）。
+            // accessory 显隐翻转留证（与栏体日志同类
+            // 「迷你栏」日志对齐判读）。
             .onChange(of: miniPlayerAccessoryActive) { _, active in
                 logWindowBarEvent("accessory 显隐翻转", detail: "active=\(active)")
             }
             // 搜索内点播：用户点播令牌递增且当前在搜索 tab
-            // 时武装迷你栏（先挂载捕获形变起点 frame），
-            // 随即展开播放页走同层级形变；收回落位到搜
-            // 索页内的迷你栏。
+            // 时武装迷你栏（先挂载登记 zoom 形变源），随
+            // 即展开播放页走系统 zoom；收回落位到搜索页
+            // 内的迷你栏。
             // 其他 tab 点播清零武装，搜索页不出现迷你栏。
             // 自动切歌不递增令牌，不会重复展开。
             .onChange(of: player.userPlayBeganToken) { _ in
@@ -365,11 +317,7 @@ public struct IOSMainWindow: View {
     /// iPad 竖屏也用这一套，和手机保持一致。
     @ViewBuilder
     private var phoneStyleRoot: some View {
-        if #available(iOS 18.0, *) {
-            morphNowPlayingRoot
-        } else {
-            legacyPresentationRoot
-        }
+        zoomNowPlayingRoot
     }
 
     /// iPad：竖屏同手机；横屏才切到左侧功能栏 + 常驻播放页的双栏版式。
@@ -380,9 +328,8 @@ public struct IOSMainWindow: View {
                 phoneStyleRoot
             } else if geo.size.width < 720 {
                 // Slide Over / 窄分屏放不下两栏，退回单栏并在需要时全屏弹出播放页。
-                // 与手机同走同层级形变（#105）：栏 frame
-                // 捕获自 appContent 内的迷你栏。
-                morphNowPlayingRoot
+                // 与手机同走 zoom 呈现（#111）。
+                zoomNowPlayingRoot
             } else {
                 padSplitRoot
             }
@@ -669,15 +616,15 @@ public struct IOSMainWindow: View {
                 // iPad 分栏没有底部 dock，侧栏这条迷你播放器就是
                 // 迷你条本体：歌单详情链/设置隐藏期间同样收起。
                 if player.hasCurrentTrack && !dockVisibility.dockHidden(for: selectedTab) {
-                    // 侧栏宽 232，用系统原生迷你栏（封面+歌名
-                    // 歌手+播放/下一首）。双栏下播放页常驻右
-                    // 栏，点按即回到唱片架；双栏不走同层级
-                    // 形变，不上报 frame。
-                    MiniPlayerBar(
-                        onExpand: { padShelfActive = true },
-                        // 侧栏容器天然窄，恒展开布局（#100，
-                        // 见 MiniPlayerBar.forceExpandedLayout）。
-                        forceExpandedLayout: true
+                    // 侧栏宽 232，用 MeloX 迷你栏（封面+歌
+                    // 名歌手+播放/下一首；侧栏 placement 为
+                    // nil、恒展开布局）。双栏下播放页常驻
+                    // 右栏，点按即回到唱片架；双栏不走
+                    // zoom 呈现，封面源登记无害。
+                    MiniPlayerView(
+                        artworkTransitionID: playerTransitionID,
+                        artworkTransitionNamespace: playerTransitionNamespace,
+                        onExpand: { padShelfActive = true }
                     )
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
@@ -911,270 +858,28 @@ public struct IOSMainWindow: View {
         .accessibilityLabel(title)
     }
 
-    @available(iOS 18.0, *)
     @ViewBuilder
-    private var morphNowPlayingRoot: some View {
-        // 展开/收回走同层级卡片形变（#105，对齐 Apple
-        // Music 官方模型）：根层 ZStack 覆盖层盖在
-        // TabView 之上，卡片 frame 由迷你栏实测 frame
-        // 插值到全屏（见 NowPlayingMorph.swift），封面
-        // 独立插值、内容分段呈现、背景恒不透明，落位
-        // 帧与真实栏同布局交换。弃系统 zoom 呈现的
-        // 帧证据：系统转场快照交叉淡入造成展开重影，
-        // accessory 容器落位后重排造成栏元素晚出现
-        // （#104 真机量测），均非应用层可修。
-        // 状态栏：形变过半后隐藏（卡片盖过顶部），
-        // 落定真全屏；收回反向恢复。iPad 双栏嵌入
-        // 不经此呈现（常驻唱片架）。
-        ZStack {
-            appContent
-
-            if morphPhase != .hidden {
-                NowPlayingMorphOverlay(
-                    progress: morphProgress,
-                    barFrame: morphBarFrame,
-                    barCoverFrame: morphBarCoverFrame,
-                    playerCoverFrame: morphPlayerCoverFrame,
-                    startInline: morphStartInline,
-                    onScrubChanged: morphScrubChanged,
-                    onScrubEnded: morphScrubEnded,
-                    onGestureLog: { detail in
-                        logWindowBarEvent("形变手势", detail: detail)
-                    }
-                ) {
-                    nowPlayingPresentation(
-                        usesMorphDismissal: true,
-                        dismissAnimation: nil,
-                        onDismissRequest: { requestMorphDismiss() }
+    private var zoomNowPlayingRoot: some View {
+        // 展开/收回走 MeloX 的系统 zoom 呈现（#111）：
+        // 迷你栏封面为 matchedTransitionSource，播放页
+        // fullScreenCover + navigationTransition(.zoom)
+        // 自封面缩放长成全屏，.resizes 提供下滑跟手收
+        // 回；背景透明让 zoom 形变透出下层页面（MeloX
+        // 同款）。iPad 双栏嵌入不经此呈现（常驻唱片
+        // 架）。
+        appContent
+            .fullScreenCover(isPresented: $player.showNowPlaying) {
+                nowPlayingPresentation()
+                    .presentationBackground(.clear)
+                    .presentationContentInteraction(.resizes)
+                    .navigationTransition(
+                        .zoom(
+                            sourceID: playerTransitionID,
+                            in: playerTransitionNamespace
+                        )
                     )
-                }
-                .zIndex(1)
+                    .statusBarHidden(true)
             }
-        }
-        .statusBarHidden(morphPhase != .hidden && morphProgress > 0.55)
-        .onAppear { morphRootMounted = true }
-        .onDisappear { morphRootMounted = false }
-    }
-
-    // MARK: - 同层级形变状态机（#105）
-
-    /// 展开：捕获栏 frame（无实测时用底部栏兜底框并
-    /// 留日志），进度弹簧 0→1；完成置 presented。形
-    /// 变中途反转（dismissing 中重新展开）自当前进度
-    /// 继续。
-    private func startMorphExpand() {
-        guard morphRootMounted else { return }
-        guard morphPhase == .hidden || morphPhase == .dismissing else { return }
-        // 起始帧冻结（#108）：自实测帧快照，形变全程
-        // 不随布局回调漂移；中途反转（dismissing 中重
-        // 新展开）沿用同一冻结帧、不重捕。
-        if morphPhase == .hidden {
-            morphBarFrame = reportedBarFrame
-            morphBarCoverFrame = reportedBarCoverFrame
-        }
-        if morphBarFrame.width <= 0 {
-            morphBarFrame = fallbackBarFrame
-            logWindowBarEvent("形变·栏框兜底", detail: "frame=\(morphBarFrame)")
-        }
-        // 起点形态判定（与栏 isInline 同口径：容器宽
-        // < 屏宽 0.66 为收缩态）。
-        morphStartInline = morphBarFrame.width
-            < UIScreen.main.bounds.width * 0.66
-        if morphBarCoverFrame.width <= 0 {
-            let coverSide: CGFloat = morphStartInline ? 28 : 36
-            morphBarCoverFrame = CGRect(
-                x: morphBarFrame.minX + (morphStartInline ? 12 : 17),
-                y: morphBarFrame.midY - coverSide / 2,
-                width: coverSide, height: coverSide
-            )
-        }
-        morphPhase = .expanding
-        morphToken += 1
-        let token = morphToken
-        logWindowBarEvent(
-            "形变·展开开始",
-            detail: "bar=\(morphBarFrame) cover=\(morphBarCoverFrame) inline=\(morphStartInline) p=\(String(format: "%.2f", morphProgress))"
-        )
-        withAnimation(.spring(response: 0.4, dampingFraction: 0.88)) {
-            morphProgress = 1
-        } completion: {
-            Task { @MainActor in
-                guard token == morphToken, morphPhase == .expanding else { return }
-                morphPhase = .presented
-                logWindowBarEvent("形变·展开落定")
-            }
-        }
-    }
-
-    /// 收回（外部翻转 showNowPlaying=false 触发）：进
-    /// 度弹簧 →0，完成做落位交换。已在收回/隐藏时无
-    /// 动作（落位交换时阶段机自行翻转 showNowPlaying
-    /// 不会重复进入）。
-    private func startMorphDismiss() {
-        guard morphPhase == .presented
-            || morphPhase == .expanding
-            || morphPhase == .scrubbing else { return }
-        // 落位帧复核（#108）：收回开始自实测帧重捕落
-        // 位目标（呈现期间容器布局若变，落位帧与真实
-        // 栏当前帧对齐）；scrub 中途提交收回时阶段为
-        // scrubbing、帧已冻结不重捕（避免跟手跳变）。
-        if morphPhase != .scrubbing, reportedBarFrame.width > 0 {
-            morphBarFrame = reportedBarFrame
-            if reportedBarCoverFrame.width > 0 {
-                morphBarCoverFrame = reportedBarCoverFrame
-            }
-            logWindowBarEvent(
-                "形变·落位帧复核",
-                detail: "bar=\(morphBarFrame) cover=\(morphBarCoverFrame)"
-            )
-        }
-        morphPhase = .dismissing
-        morphToken += 1
-        let token = morphToken
-        logWindowBarEvent(
-            "形变·收回开始",
-            detail: "p=\(String(format: "%.2f", morphProgress))"
-        )
-        withAnimation(.spring(response: 0.38, dampingFraction: 0.9)) {
-            morphProgress = 0
-        } completion: {
-            Task { @MainActor in
-                guard token == morphToken, morphPhase == .dismissing else { return }
-                finishMorphDismiss()
-            }
-        }
-    }
-
-    /// 播放页内收回请求（手柄点按/左边缘/关闭按钮）：
-    /// 形变反向收回；呈现标志在落位交换时翻转。
-    private func requestMorphDismiss() {
-        guard morphPhase == .presented || morphPhase == .expanding else { return }
-        startMorphDismiss()
-    }
-
-    /// 落位交换：隐藏覆盖层、显示真实栏（同一状态翻
-    /// 转内完成，无双显/空白帧），呈现标志翻假，守卫
-    /// 按结果变化释放。
-    private func finishMorphDismiss() {
-        // 交换帧对齐判读（#108）：冻结落位帧与真实栏
-        // 实测帧差值落日志，真机视频跳变时按数值对齐。
-        let dx = morphBarFrame.minX - reportedBarFrame.minX
-        let dy = morphBarFrame.minY - reportedBarFrame.minY
-        let dw = morphBarFrame.width - reportedBarFrame.width
-        let dh = morphBarFrame.height - reportedBarFrame.height
-        logWindowBarEvent(
-            "形变·交换帧对齐",
-            detail: "frozen=\(morphBarFrame) reported=\(reportedBarFrame) d=(\(Int(dx)),\(Int(dy)),\(Int(dw)),\(Int(dh)))"
-        )
-        morphPhase = .hidden
-        morphProgress = 0
-        if player.showNowPlaying {
-            player.showNowPlaying = false
-        }
-        logWindowBarEvent("形变·落位交换完成")
-        releaseMountGuardIfOutcomeChanged()
-        if keepMiniPlayerMounted {
-            logWindowBarEvent("挂载守卫到期保留")
-        }
-    }
-
-    /// scrub 拖动：位移映射进度（卡顶跟手：进度分母
-    /// 为卡顶行程 = 栏框顶边纵坐标）。拖动中阶段置
-    /// scrubbing，动画令牌递增使在飞动画完成回调失
-    /// 效。
-    private func morphScrubChanged(_ translationY: CGFloat, _ velocityY: CGFloat) {
-        if morphPhase == .presented
-            || morphPhase == .expanding
-            || morphPhase == .dismissing {
-            morphPhase = .scrubbing
-            morphScrubStartProgress = morphProgress
-            morphToken += 1
-            logWindowBarEvent(
-                "形变·scrub开始",
-                detail: "p=\(String(format: "%.2f", morphProgress))"
-            )
-        }
-        guard morphPhase == .scrubbing else { return }
-        let travel = max(morphBarFrame.minY, 1)
-        // 禁用动画赋值：取消在飞弹簧、进度跟手（抓取
-        // 中途反转不与弹簧目标打架）。
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            morphProgress = min(
-                1, max(0, morphScrubStartProgress - translationY / travel)
-            )
-        }
-        if morphProgress <= 0 {
-            finishMorphDismiss()
-        }
-    }
-
-    /// scrub 松手：速度向下或进度跌破 0.65 完成收回，
-    /// 否则回弹落定。
-    private func morphScrubEnded(_ translationY: CGFloat, _ velocityY: CGFloat) {
-        guard morphPhase == .scrubbing else { return }
-        if velocityY > 300 || morphProgress < 0.65 {
-            logWindowBarEvent(
-                "形变·scrub提交收回",
-                detail: "p=\(String(format: "%.2f", morphProgress)) v=\(Int(velocityY))"
-            )
-            startMorphDismiss()
-        } else {
-            morphPhase = .expanding
-            morphToken += 1
-            let token = morphToken
-            logWindowBarEvent(
-                "形变·scrub回弹",
-                detail: "p=\(String(format: "%.2f", morphProgress)) v=\(Int(velocityY))"
-            )
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                morphProgress = 1
-            } completion: {
-                Task { @MainActor in
-                    guard token == morphToken, morphPhase == .expanding else { return }
-                    morphPhase = .presented
-                    logWindowBarEvent("形变·展开落定")
-                }
-            }
-        }
-    }
-
-    /// 栏 frame 无实测时的兜底框（底部栏常规位置）：
-    /// 搜索武装等路径栏先挂载、实测恒在先，兜底只
-    /// 覆盖极端时序。
-    private var fallbackBarFrame: CGRect {
-        let screen = UIScreen.main.bounds
-        return CGRect(
-            x: 16,
-            y: screen.height - 150,
-            width: screen.width - 32,
-            height: 60
-        )
-    }
-
-    private var legacyPresentationRoot: some View {
-        ZStack {
-            appContent
-
-            if player.showNowPlaying {
-                // Present full-screen with a bottom slide-up. A previous version
-                // used `matchedGeometryEffect(.frame, isSource: false)` here to
-                // zoom out of the mini player, but that copies the *source*
-                // (mini-bar) frame onto this view — shrinking the whole
-                // now-playing page to bar size, so on iOS 16/17 nothing
-                // full-screen appeared (#28). The slide-up matches the
-                // pull-down-to-dismiss gesture; iOS 18+ uses the
-                // in-hierarchy morph (#105).
-                nowPlayingPresentation(
-                    usesMorphDismissal: false,
-                    dismissAnimation: NowPlayingPresentationMetrics.presentationAnimation
-                )
-                .transition(.move(edge: .bottom))
-                .zIndex(1)
-            }
-        }
-        .animation(NowPlayingPresentationMetrics.presentationAnimation, value: player.showNowPlaying)
     }
 
     @ViewBuilder
@@ -1210,28 +915,16 @@ public struct IOSMainWindow: View {
         }
     }
 
-    private func nowPlayingPresentation(
-        usesMorphDismissal: Bool,
-        dismissAnimation: Animation?,
-        onDismissRequest: (() -> Void)? = nil
-    ) -> some View {
+    private func nowPlayingPresentation() -> some View {
         IOSNowPlayingPresentation(
             isPresented: $player.showNowPlaying,
             mode: settings.nowPlayingMode,
-            usesMorphDismissal: usesMorphDismissal,
-            dismissAnimation: dismissAnimation,
-            onDismissRequest: onDismissRequest,
             onGestureLog: { detail in
-                logWindowBarEvent("形变手势", detail: detail)
+                logWindowBarEvent("播放页手势", detail: detail)
             }
         ) {
             ZStack {
-                NowPlayingView(
-                    morphProgress: usesMorphDismissal ? morphProgress : 1,
-                    onArtworkFrameChange: usesMorphDismissal
-                        ? { frame in morphPlayerCoverFrame = frame }
-                        : nil
-                )
+                NowPlayingView()
                     .environmentObject(player)
                     .environmentObject(account)
                     .environmentObject(settings)
@@ -1286,17 +979,6 @@ public struct IOSMainWindow: View {
     /// 情况搜索页不出现迷你栏，底部恒为搜索条形态。
     /// accessory 只有 TabView 层一份，门控按当前选中 tab 算。
     private var miniPlayerAccessoryActive: Bool {
-        // 形变期间强制保持挂载（#105）：栏 frame 捕获
-        // 与落位交换目标依赖栏体在层级内；此时栏内容
-        // 透明、由形变卡片覆盖，不影响各页隐藏口径。
-        if keepMiniPlayerMounted { return player.hasCurrentTrack }
-        return miniPlayerAccessoryActiveWithoutGuard
-    }
-
-    /// 无挂载守卫时的 accessory 显隐结果（#103 拆出，
-    /// 供守卫释放判定与延迟释放 onChange 共用，口径
-    /// 与拆分前 miniPlayerAccessoryActive 完全一致）。
-    private var miniPlayerAccessoryActiveWithoutGuard: Bool {
         if selectedTab == .search {
             return player.hasCurrentTrack && searchPlaybackArmed
         }
@@ -1304,27 +986,11 @@ public struct IOSMainWindow: View {
             && !dockVisibility.dockHidden(for: selectedTab)
     }
 
-    /// 守卫释放（#103，#105 沿用）：仅当释放会改变显
-    /// 隐结果时才翻 keepMiniPlayerMounted。结果不变
-    /// 时保留守卫（守卫下结果恒为 hasCurrentTrack，
-    /// 与无守卫结果相等即无害）；落位交换完成与结果
-    /// 相关变化时调用本函数释放，翻转与 genuine 显
-    /// 隐变化同步。
-    private func releaseMountGuardIfOutcomeChanged() {
-        guard keepMiniPlayerMounted, !player.showNowPlaying else { return }
-        if miniPlayerAccessoryActiveWithoutGuard != player.hasCurrentTrack {
-            keepMiniPlayerMounted = false
-            logWindowBarEvent("挂载守卫释放")
-        }
-    }
-
-    /// 迷你栏实例/守卫诊断（#103）：类别「迷你栏」，
-    /// 与 MiniPlayerBar 的栏体出现/消失、收回探针同
-    /// 日志流，时间戳对齐判读落位窗口事件序。状态串
-    /// 当前隔离域拼好，落盘只捕获 String（同
-    /// MiniPlayerBar.logBarEvent 口径）。
+    /// 迷你栏/accessory 诊断：类别「迷你栏」，设置-诊断
+    /// 日志可导出。状态串当前隔离域拼好，落盘只捕获
+    /// String。
     private func logWindowBarEvent(_ message: String, detail: String? = nil) {
-        let state = "active=\(miniPlayerAccessoryActive) guard=\(keepMiniPlayerMounted) showing=\(player.showNowPlaying) tab=\(String(describing: selectedTab))"
+        let state = "active=\(miniPlayerAccessoryActive) showing=\(player.showNowPlaying) tab=\(String(describing: selectedTab))"
         let fullDetail = detail.map { "\($0) | \(state)" } ?? state
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
@@ -1335,8 +1001,8 @@ public struct IOSMainWindow: View {
 
     /// 某 tab 的系统底栏是否整组隐藏。搜索栈：pop 保持
     /// 窗口内恒隐藏；武装状态（搜索内点播后）放行底栏，
-    /// 使迷你栏 accessory 能挂载并成为形变起点/收回落
-    /// 位点（底栏在搜索 tab 下以搜索条形态呈现）；
+    /// 使迷你栏 accessory 能挂载并成为 zoom 形变源/收
+    /// 回落位点（底栏在搜索 tab 下以搜索条形态呈现）；
     /// 未武装时搜索栈任意深度隐藏，详情页不露底栏。
     private func dockChromeHidden(for tab: IOSTab) -> Bool {
         if tab == .search {
@@ -1360,11 +1026,10 @@ public struct IOSMainWindow: View {
             .tabBarMinimizeBehavior(tabBarMinimizes ? .onScrollDown : .never)
             .modifier(MiniPlayerAccessoryGate(
                 isActive: miniPlayerAccessoryActive,
-                isMorphHidden: morphPhase != .hidden,
                 colorScheme: resolvedColorScheme,
                 restoreSettled: player.launchRestoreSettled,
-                onBarFrameChange: { frame in reportedBarFrame = frame },
-                onBarCoverFrameChange: { frame in reportedBarCoverFrame = frame }
+                artworkTransitionID: playerTransitionID,
+                artworkTransitionNamespace: playerTransitionNamespace
             ))
             .animation(Animation.spring(response: 0.38, dampingFraction: 0.9),
                        value: miniPlayerAccessoryActive)
@@ -1733,7 +1398,7 @@ private struct SoftScrollEdgeModifier: ViewModifier {
     }
 }
 
-// MARK: - Mini player accessory gate (bar body: Features/Player/MiniPlayerBar)
+// MARK: - Mini player accessory gate (bar body: Features/Player/MiniPlayer)
 
 /// 把迷你播放器挂到 TabView 的 bottom accessory 上。显隐分
 /// 两路：iOS 26.1+ 用 isEnabled 变体（系统负责出现/消失的
@@ -1745,9 +1410,6 @@ private struct SoftScrollEdgeModifier: ViewModifier {
 private struct MiniPlayerAccessoryGate: ViewModifier {
     @EnvironmentObject private var player: PlayerService
     let isActive: Bool
-    /// 同层级形变期间栏内容透明（#105）：栏体保持挂
-    /// 载供 frame 捕获与落位交换，视觉由形变卡片承接。
-    let isMorphHidden: Bool
     let colorScheme: ColorScheme
     /// 冷启动续播恢复落定标记：落定瞬间重建栏体一次，
     /// 强制系统 accessory 重新呈现——首帧以无歌状态
@@ -1755,10 +1417,11 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
     /// 同步快照已让常态首帧即有歌，此重建覆盖首次
     /// 升级无快照的迟到恢复（#90 第 7 项）。
     let restoreSettled: Bool
-    /// 形变 frame 捕获回调（#105）：栏体与封面全局
-    /// frame 上报宿主状态机。
-    let onBarFrameChange: (CGRect) -> Void
-    let onBarCoverFrameChange: (CGRect) -> Void
+    /// zoom 形变源登记（#111 MeloX 机制）：迷你栏封面
+    /// 以此 ID/命名空间登记 matchedTransitionSource，
+    /// 播放页 fullScreenCover 以同 ID zoom 呈现。
+    let artworkTransitionID: String
+    let artworkTransitionNamespace: Namespace.ID
 
     func body(content: Content) -> some View {
         if #available(iOS 26.1, *) {
@@ -1771,26 +1434,21 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
     }
 
     private var bar: some View {
-        // 栏体为系统原生迷你栏（见
-        // Features/Player/MiniPlayerBar.swift）：点按走同
-        // 层级卡片形变展开为全屏播放页（#105），栏体与
-        // 封面 frame 经回调上报形变起点；栏体布局判定只
-        // 依容器宽（见 MiniPlayerBar.isInline）。挂载层走
-        // 本 Gate 的 isEnabled 分流与
-        // miniPlayerAccessoryActive 门控（含形变期间的
-        // 挂载守卫）。宽度对齐：栏体根视图
-        // frame(maxWidth: .infinity) 填满系统给 accessory
-        // 的提议宽度，expanded 态下系统提议宽度即下方底栏
-        // 胶囊宽度，故迷你栏左右端与底栏左右端对齐；
-        // inline 态宽度由系统按内容定，不在此列。
-        MiniPlayerBar(
-            onExpand: { player.showNowPlaying = true },
-            onFrameChange: onBarFrameChange,
-            onCoverFrameChange: onBarCoverFrameChange,
-            morphFrozen: isMorphHidden
+        // 栏体为 MeloX 迷你栏移植（见
+        // Features/Player/MiniPlayer/MiniPlayerView.swift）：
+        // 点按/上滑走系统 zoom 展开为全屏播放页，横滑
+        // 切歌；收缩态由系统 placement 环境判定。挂载层
+        // 走本 Gate 的 isEnabled 分流与
+        // miniPlayerAccessoryActive 门控。宽度对齐：栏体
+        // 根视图 frame(maxWidth: .infinity) 填满系统给
+        // accessory 的提议宽度，expanded 态下系统提议
+        // 宽度即下方底栏胶囊宽度，故迷你栏左右端与底
+        // 栏左右端对齐；inline 态宽度由系统按内容定。
+        MiniPlayerView(
+            artworkTransitionID: artworkTransitionID,
+            artworkTransitionNamespace: artworkTransitionNamespace,
+            onExpand: { player.showNowPlaying = true }
         )
-        .opacity(isMorphHidden ? 0 : 1)
-        .allowsHitTesting(!isMorphHidden)
         .id(restoreSettled)
         .environment(\.colorScheme, colorScheme)
         // accessory 在 TabView 子树内，会吃到 TabView 的
@@ -1798,7 +1456,5 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
         .tint(Theme.accent)
     }
 }
-
-
 
 #endif

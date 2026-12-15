@@ -1,19 +1,5 @@
 import SwiftUI
 
-/// 播放页形变冻结标记：形变进度非 0/1 时为真，跑马灯
-/// 冻结偏移、落位后恢复（#106）。由 NowPlayingView 按
-/// morphProgress 注入；迷你栏侧经参数传入同一口径。
-private struct NowPlayingMorphFrozenKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    var nowPlayingMorphFrozen: Bool {
-        get { self[NowPlayingMorphFrozenKey.self] }
-        set { self[NowPlayingMorphFrozenKey.self] = newValue }
-    }
-}
-
 /// 长文本跑马灯（#106，用户 2026-12-15 视频规格）：
 /// 文本溢出容器时先静止停留约 3 秒（右端渐隐），然后
 /// 匀速向左滚动（约 30pt/s），滚出后留约 40pt 间隔
@@ -21,8 +7,8 @@ extension EnvironmentValues {
 /// 渐隐遮罩。短文本不滚动、静态显示。字号恒定（不缩
 /// 字号、不省略号截断）；Reduce Motion 开启时静态尾部
 /// 截断（无障碍回退）。切歌（resetToken/text 变化）重
-/// 置到静止起点；frozen 时冻结偏移（形变期间），解除
-/// 后自冻结处恢复。
+/// 置到静止起点；frozen 时冻结偏移，解除后自冻结处
+/// 恢复（现调用点恒传 false，保留参数供后续使用）。
 struct LoopMarqueeText: View {
     let text: String
     let font: Font

@@ -14,16 +14,14 @@ enum NowPlayingPresentationMetrics {
     /// 60×5、白色 52%；点按命中区全宽、高 34pt。头部
     /// 起始下移至 8+5+13=26，命中区下沿多出的 8pt 落
     /// 在封面顶部留白带，不延伸进标题/歌手行（歌手名
-    /// 点按不被吞）；下滑收回走形变 scrub，手柄点按
-    /// 以 simultaneous 识别、不挡下滑拖拽起手。
+    /// 点按不被吞）；下滑收回走系统 zoom 呈现的
+    /// .resizes 交互，手柄点按以 simultaneous 识别、
+    /// 不挡下滑拖拽起手。
     static let indicatorTopSpacing: CGFloat = 8
     static let indicatorToHeaderSpacing: CGFloat = 13
     static let indicatorWidth: CGFloat = 60
     static let indicatorHeight: CGFloat = 5
     static let indicatorHitHeight: CGFloat = 34
-    static let controlsRevealHitHeight: CGFloat = 132
-    static let controlsTransitionOffset: CGFloat = 30
-    static let controlsTransitionScale: CGFloat = 0.97
 
     /// A strong ease-out lets the lyrics reclaim space immediately, then
     /// settles gently instead of moving at a constant speed.
@@ -52,8 +50,6 @@ enum NowPlayingPresentationMetrics {
         duration: 0.18
     )
 
-    static let dismissDistance: CGFloat = 110
-    static let dismissPrediction: CGFloat = 190
     static let presentationAnimation = Animation.spring(
         response: 0.52,
         dampingFraction: 0.9,
@@ -66,13 +62,6 @@ enum NowPlayingPresentationMetrics {
 
     static var dynamicIslandToIndicatorSpacing: CGFloat {
         dynamicIslandSafeAreaClearance + indicatorTopSpacing
-    }
-
-    static func shouldDismiss(
-        translation: CGFloat,
-        predictedTranslation: CGFloat
-    ) -> Bool {
-        translation > dismissDistance || predictedTranslation > dismissPrediction
     }
 }
 
@@ -87,78 +76,52 @@ extension EnvironmentValues {
     }
 }
 
-/// Owns only presentation mechanics for Now Playing: the drag indicator and
-/// interactive dismissal offset. Playback layout and safe areas remain in
-/// `NowPlayingView` and SwiftUI's presentation container.
+/// Owns only presentation chrome for Now Playing: the top drag
+/// indicator (tap to dismiss) and the left-edge swipe-to-dismiss
+/// recognizer. The presentation itself is MeloX's mechanism
+/// (#111): fullScreenCover + navigationTransition(.zoom) from
+/// the mini player's artwork source, with
+/// presentationContentInteraction(.resizes) providing the
+/// interactive swipe-down dismissal. Playback layout and safe
+/// areas remain in `NowPlayingView`.
 struct IOSNowPlayingPresentation<Content: View>: View {
     private let mode: NowPlayingMode
-    private let usesMorphDismissal: Bool
-    private let dismissAnimation: Animation?
-    private let onDismissRequest: (() -> Void)?
     /// 手势诊断日志（边缘手势挂载/触发/让行），宿主
     /// 接 DiagnosticLogStore；默认空实现。
     private let onGestureLog: (String) -> Void
     private let content: Content
 
     @Binding private var isPresented: Bool
-    @State private var dragOffset: CGFloat = 0
 
     init(
         isPresented: Binding<Bool>,
         mode: NowPlayingMode,
-        usesMorphDismissal: Bool = false,
-        dismissAnimation: Animation? = NowPlayingPresentationMetrics.presentationAnimation,
-        onDismissRequest: (() -> Void)? = nil,
         onGestureLog: @escaping (String) -> Void = { _ in },
         @ViewBuilder content: () -> Content
     ) {
         _isPresented = isPresented
         self.mode = mode
-        self.usesMorphDismissal = usesMorphDismissal
-        self.dismissAnimation = dismissAnimation
-        self.onDismissRequest = onDismissRequest
         self.onGestureLog = onGestureLog
         self.content = content()
     }
 
     var body: some View {
         GeometryReader { proxy in
-            // 同层级卡片形变（usesMorphDismissal，#105）：
-            // 播放页内容挂在根层形变卡片内（见
-            // NowPlayingMorph.swift），下滑 scrub 由形变层
-            // 的 pan 手势驱动进度，本层只叠顶部拖动条
-            // （点按收回）并安装左边缘收回手势，两者都经
-            // onDismissRequest 触发形变反向收回；歌词滚动
-            // 与收回的仲裁由 scrub 手势的滚动视图判定处
-            // 理。自绘拖拽只留给 pre-iOS 18 的 legacy 呈
-            // 现（部署目标 iOS 26，实际不可达，仅保编译
-            // 与兜底）。
-            let isInteractive = proxy.size.width < 720 && mode != .shelf
-            let usesCustomDrag = isInteractive && !usesMorphDismissal
             // 顶部拖动条只在手机宽度出现（官方竖屏同款）；
-            // 横屏靠 scrub 收回与页内关闭按钮。
-            let showsDismissalHandle = usesMorphDismissal
-                && proxy.size.width < 720
+            // 横屏靠系统下滑收回与页内关闭按钮。下滑收回
+            // 本身由 fullScreenCover 的 .resizes 交互接管
+            // （系统 zoom 反向形变回迷你栏封面）。
+            let showsDismissalHandle = proxy.size.width < 720
 
             ZStack(alignment: .top) {
                 content
                     .environment(\.dismissNowPlayingAction, dismiss)
 
-                if usesCustomDrag {
-                    dragIndicator
-                } else if showsDismissalHandle {
+                if showsDismissalHandle {
                     dismissalHandle
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // 黑底只留给 pre-iOS 18 的自绘拖拽兜底路径；
-            // 形变路径的卡面背景由形变层承接（玻璃底+
-            // 播放页恒不透明沉浸背景）。
-            .background {
-                if usesCustomDrag {
-                    Color.black.ignoresSafeArea()
-                }
-            }
             .background {
                 if showsDismissalHandle {
                     NowPlayingEdgeDismissInstaller(
@@ -167,22 +130,13 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                     )
                 }
             }
-            .offset(y: usesCustomDrag ? dragOffset : 0)
         }
     }
 
-    private var dragIndicator: some View {
-        dragIndicatorSurface
-            .contentShape(Rectangle())
-            .gesture(dismissGesture)
-            .accessibilityLabel("下拉关闭播放页")
-            .accessibilityAction(named: Text("关闭播放页"), dismiss)
-    }
-
-    /// 官方同款顶部拖动条：点按收回播放页（形变反向收
-    /// 缩回迷你栏）；下滑收回本身由形变层 scrub 接管。
-    /// 点按以 simultaneous 识别，手柄区起手的下滑拖拽不被
-    /// 点按识别延迟、直接进入 scrub。
+    /// 官方同款顶部拖动条：点按收回播放页（系统 zoom
+    /// 反向形变回迷你栏）；下滑收回本身由系统 .resizes
+    /// 交互接管。点按以 simultaneous 识别，手柄区起手
+    /// 的下滑拖拽不被点按识别延迟、直接进入系统收回。
     private var dismissalHandle: some View {
         dragIndicatorSurface
             .contentShape(Rectangle())
@@ -214,60 +168,15 @@ struct IOSNowPlayingPresentation<Content: View>: View {
         .accessibilityIdentifier("nowPlayingDismissIndicator")
     }
 
-    private var dismissGesture: some Gesture {
-        // The surface itself moves during the drag. Measuring in global
-        // coordinates keeps the gesture origin fixed and prevents feedback
-        // oscillation between the finger and the moving hit target.
-        DragGesture(minimumDistance: 3, coordinateSpace: .global)
-            .onChanged { value in
-                updateDismissDrag(value.translation.height)
-            }
-            .onEnded { value in
-                finishDismissDrag(
-                    value.translation.height,
-                    value.predictedEndTranslation.height
-                )
-            }
-    }
-
-    private func updateDismissDrag(_ translation: CGFloat) {
-        dragOffset = max(translation, 0)
-    }
-
-    private func finishDismissDrag(_ translation: CGFloat, _ predictedTranslation: CGFloat) {
-        if NowPlayingPresentationMetrics.shouldDismiss(
-            translation: translation,
-            predictedTranslation: predictedTranslation
-        ) {
-            dismiss()
-        } else {
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                dragOffset = 0
-            }
-        }
-    }
-
     private func dismiss() {
-        // 形变路径：收回由宿主状态机驱动进度动画，呈现
-        // 标志在落位交换时才翻转（见 IOSMainWindow）。
-        if usesMorphDismissal, let onDismissRequest {
-            onDismissRequest()
-            return
-        }
-        if let dismissAnimation {
-            withAnimation(dismissAnimation) {
-                isPresented = false
-            }
-        } else {
-            isPresented = false
-        }
+        isPresented = false
     }
 }
 
 /// 左边缘右滑收回：UIScreenEdgePanGestureRecognizer 装在播放页
-/// 宿主视图上，与下滑 scrub 共存。边缘手势以小阈值触发
-/// dismiss()，由形变状态机反向动画把卡片收缩回迷你栏
-/// （与手柄点按同一路径）。
+/// 宿主视图上，与系统下滑收回共存。边缘手势以小阈值触发
+/// dismiss()，系统 zoom 反向形变回迷你栏封面（与手柄
+/// 点按同一路径）。
 ///
 /// 灵敏度与仲裁：起手 8pt 内做方向锁——竖直主导立即失败让
 /// 歌词滚动接管；水平主导后，位移 ≥20pt 或位移 ≥10pt 且
@@ -320,9 +229,9 @@ private struct NowPlayingEdgeDismissInstaller: UIViewRepresentable {
         func attachIfNeeded() {
             // 识别器挂 window（#108）：原挂 anchor.superview
             // （background 分支容器），非内容祖先，边缘
-            // 触摸永不达识别器（侧滑收回失效根因，与
-            // scrub 同因）。window 挂载后以 edges=.left
-            // 与弹窗仲裁限定作用域。
+            // 触摸永不达识别器（侧滑收回失效根因）。
+            // window 挂载后以 edges=.left 与弹窗仲裁
+            // 限定作用域。
             guard let anchor = anchorView,
                   let host = anchor.window,
                   installedOn !== host else { return }
