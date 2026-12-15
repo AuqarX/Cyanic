@@ -36,6 +36,15 @@ import SwiftUI
 // form one text-block view unit whose two lines are
 // always laid out together in both forms, so landing
 // never inserts the artist late.
+//
+// #118 supplement (2026-12-16): long titles/artists use
+// the LoopMarqueeText marquee — both edges fade, the
+// text dwells ~3 s then scrolls left in a loop, short
+// text stays static, Reduce Motion truncates. The
+// marquee freezes while Now Playing is presenting and
+// for a short landing window after dismissal, so the
+// morph and landing frames stay static; changing track
+// resets the scroll.
 
 struct MiniPlayerBar: View {
     @EnvironmentObject private var player: PlayerService
@@ -52,6 +61,8 @@ struct MiniPlayerBar: View {
                 artworkURL: track.album.picUrl?.resizedImageURL(128),
                 isPlaying: player.isPlaying,
                 isBuffering: player.isBuffering,
+                isPresenting: player.showNowPlaying,
+                resetToken: track.playbackKey,
                 artworkTransitionID: artworkTransitionID,
                 artworkTransitionNamespace: artworkTransitionNamespace,
                 onExpand: onExpand,
@@ -70,6 +81,12 @@ private struct MiniPlayerBarContent: View, Equatable {
     let artworkURL: URL?
     let isPlaying: Bool
     let isBuffering: Bool
+    /// Whether Now Playing is presented; drives the
+    /// marquee freeze during the morph.
+    let isPresenting: Bool
+    /// Per-track token; changing track resets the
+    /// marquee scroll to its dwell start.
+    let resetToken: String?
     let artworkTransitionID: String
     let artworkTransitionNamespace: Namespace.ID
     let onExpand: () -> Void
@@ -91,6 +108,12 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// drag ends below the skip threshold, and springs
     /// the incoming track's content in after a skip.
     @State private var dragOffset: CGFloat = 0
+    /// Keeps the marquee frozen briefly after dismissal
+    /// so the landing frame and the settle right after it
+    /// render statically; released on a timer unless a
+    /// new presentation supersedes it.
+    @State private var landingFrozen = false
+    @State private var freezeGeneration = 0
 
     static func == (lhs: MiniPlayerBarContent, rhs: MiniPlayerBarContent) -> Bool {
         lhs.title == rhs.title
@@ -98,7 +121,16 @@ private struct MiniPlayerBarContent: View, Equatable {
             && lhs.artworkURL == rhs.artworkURL
             && lhs.isPlaying == rhs.isPlaying
             && lhs.isBuffering == rhs.isBuffering
+            && lhs.isPresenting == rhs.isPresenting
+            && lhs.resetToken == rhs.resetToken
             && lhs.artworkTransitionID == rhs.artworkTransitionID
+    }
+
+    /// The marquee scrolls only at rest: frozen while
+    /// Now Playing is presenting (the morph window) and
+    /// through the landing window after dismissal.
+    private var marqueeFrozen: Bool {
+        isPresenting || landingFrozen
     }
 
     /// Inline (minimized tab bar) form only when the system
@@ -138,18 +170,32 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// color; only the size differs. The two lines plus
     /// their 1 pt spacing make a block about 3/5 of the
     /// bar height (expanded 15/13 → ~35 pt of ~56 pt).
+    private var titleFontSize: CGFloat {
+        if isInline { return 14 }
+        return isSidebarForm ? 14 : 15
+    }
+
+    private var artistFontSize: CGFloat {
+        if isInline { return 12 }
+        return isSidebarForm ? 12 : 13
+    }
+
     private var titleFont: Font {
-        if isInline {
-            return .system(size: 14, weight: .semibold)
-        }
-        return .system(size: isSidebarForm ? 14 : 15, weight: .semibold)
+        .system(size: titleFontSize, weight: .semibold)
     }
 
     private var artistFont: Font {
-        if isInline {
-            return .system(size: 12, weight: .semibold)
-        }
-        return .system(size: isSidebarForm ? 12 : 13, weight: .semibold)
+        .system(size: artistFontSize, weight: .semibold)
+    }
+
+    /// Measurement fonts for the marquee, matching the
+    /// SwiftUI fonts above in size and weight.
+    private var titleUIFont: UIFont {
+        .systemFont(ofSize: titleFontSize, weight: .semibold)
+    }
+
+    private var artistUIFont: UIFont {
+        .systemFont(ofSize: artistFontSize, weight: .semibold)
     }
 
     /// Control glyphs are sized so neither the glyph nor
@@ -200,6 +246,20 @@ private struct MiniPlayerBarContent: View, Equatable {
             measuredWidth = width
         }
         .simultaneousGesture(trackSwipeGesture)
+        .onChange(of: isPresenting) { _, presenting in
+            if presenting {
+                landingFrozen = false
+            } else {
+                landingFrozen = true
+                freezeGeneration += 1
+                let generation = freezeGeneration
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    if generation == freezeGeneration {
+                        landingFrozen = false
+                    }
+                }
+            }
+        }
         .accessibilityActions {
             Button(L10n.string("ui.player.previous")) { onPrevious() }
             Button(L10n.string("ui.player.next")) { onNext() }
@@ -242,7 +302,11 @@ private struct MiniPlayerBarContent: View, Equatable {
             title: title,
             artist: artist,
             titleFont: titleFont,
-            artistFont: artistFont
+            artistFont: artistFont,
+            titleUIFont: titleUIFont,
+            artistUIFont: artistUIFont,
+            frozen: marqueeFrozen,
+            resetToken: resetToken
         )
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -365,29 +429,44 @@ private struct MiniPlayerBarContent: View, Equatable {
     }
 }
 
-/// Single text display layer for the bar: title over artist,
-/// each truncated to one line. The two lines are built as
-/// one view unit with no conditional rendering, so they are
-/// measured and drawn together on every frame.
+/// Single text display layer for the bar: title over
+/// artist, built as one view unit with no conditional
+/// rendering, so the two lines are measured and drawn
+/// together on every frame. Each line is a marquee:
+/// overflowing text fades at both edges and scrolls
+/// horizontally after a short dwell, short text stays
+/// static, and Reduce Motion truncates statically.
+/// Both lines freeze together during the morph and the
+/// landing window.
 private struct MiniPlayerTextBlock: View {
     let title: String
     let artist: String
     let titleFont: Font
     let artistFont: Font
+    let titleUIFont: UIFont
+    let artistUIFont: UIFont
+    let frozen: Bool
+    let resetToken: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(verbatim: title)
-                .font(titleFont)
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            LoopMarqueeText(
+                text: title,
+                font: titleFont,
+                uiFont: titleUIFont,
+                color: .primary,
+                frozen: frozen,
+                resetToken: resetToken
+            )
 
-            Text(verbatim: artist)
-                .font(artistFont)
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            LoopMarqueeText(
+                text: artist,
+                font: artistFont,
+                uiFont: artistUIFont,
+                color: .primary,
+                frozen: frozen,
+                resetToken: resetToken
+            )
         }
     }
 }
