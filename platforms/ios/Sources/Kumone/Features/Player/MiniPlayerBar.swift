@@ -24,13 +24,18 @@ import SwiftUI
 // value-typed, Equatable subview, so unrelated PlayerService
 // publications cannot re-run the bar's layout mid-morph.
 //
-// #116 sizing follows the user's Apple Music reference
-// images: expanded artwork 44 pt in a 56 pt bar, title
-// 17 pt semibold over artist 15 pt, 26 pt control glyphs;
-// inline artwork 36 pt, title 16 pt over artist 14 pt, and
-// a 24 pt play glyph. Title and artist form one text-block
-// view unit whose two lines are always laid out together
-// in both forms, so landing never inserts the artist late.
+// #116 sizing followed the user's Apple Music reference
+// images; #118 redoes the proportions per the user's
+// 2026-12-16 instruction: every element sits vertically
+// centered in the capsule at roughly 3/5 of the bar
+// height. Expanded: artwork 34 pt in a ~56 pt bar with a
+// 17 pt leading inset, title 15 pt over artist 13 pt in
+// the same color and weight, 20 pt control glyphs in
+// 34 pt-tall frames. Inline: artwork 32 pt, title 14 pt
+// over artist 12 pt, 20 pt play glyph. Title and artist
+// form one text-block view unit whose two lines are
+// always laid out together in both forms, so landing
+// never inserts the artist late.
 
 struct MiniPlayerBar: View {
     @EnvironmentObject private var player: PlayerService
@@ -101,69 +106,84 @@ private struct MiniPlayerBarContent: View, Equatable {
         placement == .inline && measuredWidth > 0 && measuredWidth < 300
     }
 
-    // MARK: - Reference metrics (#116)
+    // MARK: - Element proportions (#118)
 
     /// The iPad sidebar is outside the bottom accessory, so
-    /// placement is nil there. Its 232 pt column cannot fit
-    /// the phone reference controls without crushing the
-    /// text, so it keeps the compact #115 metrics; the phone
-    /// accessory forms use the reference sizes below.
+    /// placement is nil there. Its 232 pt column takes the
+    /// same 3/5 proportions at slightly smaller sizes; the
+    /// phone accessory forms use the sizes below.
     private var isSidebarForm: Bool {
         placement == nil
     }
 
+    /// Artwork height is about 3/5 of the bar height
+    /// (expanded bar ~56 pt → 34 pt; inline ~48 pt → 32 pt,
+    /// close to the expanded size as instructed).
     private var artworkSize: CGFloat {
-        if isInline { return 36 }
-        return isSidebarForm ? 40 : 44
+        if isInline { return 32 }
+        return isSidebarForm ? 32 : 34
     }
 
     private var artworkTextSpacing: CGFloat {
-        isInline || isSidebarForm ? 10 : 12
+        10
     }
 
+    /// Title and artist share one typeface, weight and
+    /// color; only the size differs. The two lines plus
+    /// their 1 pt spacing make a block about 3/5 of the
+    /// bar height (expanded 15/13 → ~35 pt of ~56 pt).
     private var titleFont: Font {
         if isInline {
-            return .system(size: 16, weight: .semibold)
+            return .system(size: 14, weight: .semibold)
         }
-        return .system(size: isSidebarForm ? 15 : 17, weight: .semibold)
+        return .system(size: isSidebarForm ? 14 : 15, weight: .semibold)
     }
 
     private var artistFont: Font {
         if isInline {
-            return .system(size: 14, weight: .regular)
+            return .system(size: 12, weight: .semibold)
         }
-        return .system(size: isSidebarForm ? 12 : 15, weight: .regular)
+        return .system(size: isSidebarForm ? 12 : 13, weight: .semibold)
     }
 
+    /// Control glyphs are sized so neither the glyph nor
+    /// its frame approaches the capsule's top and bottom
+    /// edges: 20 pt glyphs in frames about 3/5 of the bar
+    /// height.
     private var controlGlyphFont: Font {
-        if isInline {
-            return .system(size: 24, weight: .semibold)
-        }
-        return .system(size: isSidebarForm ? 20 : 26, weight: .semibold)
+        .system(size: isSidebarForm ? 18 : 20, weight: .semibold)
     }
 
     private var playButtonWidth: CGFloat {
-        isSidebarForm ? 36 : 40
+        isSidebarForm ? 32 : 34
     }
 
     private var nextButtonWidth: CGFloat {
-        isSidebarForm ? 36 : 48
+        isSidebarForm ? 34 : 38
     }
 
     private var controlButtonHeight: CGFloat {
-        isSidebarForm ? 36 : 44
+        if isInline { return 32 }
+        return isSidebarForm ? 32 : 34
+    }
+
+    /// Leading inset keeps the artwork clear of the
+    /// capsule's left edge.
+    private var leadingInset: CGFloat {
+        if isInline { return 14 }
+        return isSidebarForm ? 12 : 17
     }
 
     var body: some View {
-        HStack(spacing: isInline ? 8 : 10) {
+        HStack(alignment: .center, spacing: isInline ? 8 : 10) {
             expandButton
             playPauseButton
             if !isInline {
                 nextButton
             }
         }
-        .padding(.leading, 12)
-        .padding(.trailing, isInline ? 10 : (isSidebarForm ? 12 : 16))
+        .padding(.leading, leadingInset)
+        .padding(.trailing, isInline ? 10 : (isSidebarForm ? 12 : 14))
         .padding(.vertical, isInline ? 4 : 6)
         .frame(maxWidth: .infinity)
         .contentShape(.rect)
@@ -297,12 +317,13 @@ private struct MiniPlayerTextBlock: View {
         VStack(alignment: .leading, spacing: 1) {
             Text(verbatim: title)
                 .font(titleFont)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
             Text(verbatim: artist)
                 .font(artistFont)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
