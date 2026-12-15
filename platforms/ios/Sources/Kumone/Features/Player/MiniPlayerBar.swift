@@ -401,7 +401,15 @@ private struct MiniPlayerBarContent: View, Equatable {
             .onChanged { value in
                 let horizontal = abs(value.translation.width) > abs(value.translation.height)
                 if horizontal {
-                    suppressTapUntil = Date().addingTimeInterval(0.45)
+                    // Far deadline while the drag is live:
+                    // onChanged stops firing when the finger
+                    // holds still, and the release ending a
+                    // held swipe must stay suppressed even
+                    // if the button's action resolves before
+                    // onEnded. onEnded narrows this to the
+                    // short post-release window; the bound
+                    // self-heals if onEnded is ever missed.
+                    suppressTapUntil = Date().addingTimeInterval(10)
                 }
                 guard !reduceMotion else { return }
                 guard horizontal else {
@@ -414,6 +422,13 @@ private struct MiniPlayerBarContent: View, Equatable {
                 let width = value.translation.width
                 if abs(width) > abs(value.translation.height) {
                     suppressTapUntil = Date().addingTimeInterval(0.45)
+                } else {
+                    // A drag that ends vertical-dominant
+                    // never suppresses: clear any far
+                    // deadline an earlier horizontal phase
+                    // of this same drag may have set, so
+                    // the next genuine tap still expands.
+                    suppressTapUntil = .distantPast
                 }
                 guard abs(width) > abs(value.translation.height), abs(width) > 56 else {
                     springBackToRest()
