@@ -97,13 +97,14 @@ struct ImportedPlaylistCover: View {
     }
 }
 
-/// 我喜欢的音乐: one tab per signed-in platform (网易云 / QQ 音乐 / 酷狗) plus 本地. Every tab
+/// 我喜欢的音乐: one tab per signed-in platform (网易云 / QQ 音乐 / 酷狗 / 汽水) plus 本地. Every tab
 /// re-fetches its platform's liked list when opened, so all platforms stay in sync automatically.
 struct LikedSongsView: View {
     enum Source: String, CaseIterable, Identifiable {
         case netease = "网易云"
         case qq = "QQ 音乐"
         case kugou = "酷狗"
+        case qishui = "汽水"
         case local = "本地"
         var id: String { rawValue }
 
@@ -112,9 +113,14 @@ struct LikedSongsView: View {
             case .netease: return .wy
             case .qq: return .tx
             case .kugou: return .kg
+            case .qishui: return .sd
             case .local: return nil
             }
         }
+    }
+
+    private enum FetchError: Error, Equatable {
+        case notSignedIn
     }
 
     @EnvironmentObject private var account: AccountStore
@@ -124,6 +130,8 @@ struct LikedSongsView: View {
     @Environment(\.openLogin) private var openLogin
 
     @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var qishui = QishuiSessionStore.shared
+    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
     @State private var source: Source?
     @State private var tracksBySource: [Source: [Track]] = [:]
     /// 各平台官方「我喜欢」歌单的分享 ID（加载时捕获，
@@ -131,7 +139,9 @@ struct LikedSongsView: View {
     @State private var likedPlaylistIDs: [Source: String] = [:]
     @State private var query = ""
     @State private var isLoading = false
-    @State private var errorMessage: String?
+    /// 各平台官方拉取失败信息（按分区记）：失败时分区不消失，
+    /// 列表呈现本地合并结果并给出失败提示与重试。
+    @State private var failureMessages: [Source: String] = [:]
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
@@ -143,14 +153,21 @@ struct LikedSongsView: View {
     @State private var showDownloadOptions = false
     #endif
 
+    /// 分区由「持有登录凭证」驱动，而不是等各 store 的资料
+    /// 校验把 `isLoggedIn` 翻转：启动恢复后资料请求慢/挂起
+    /// 时，已登录平台的分区不能缺席。凭证已失效时分区仍
+    /// 呈现，拉取走失败提示与重试，不静默消失。
     private var availableSources: [Source] {
         var result: [Source] = []
-        if account.isLoggedIn { result.append(.netease) }
-        if qqMusic.isLoggedIn { result.append(.qq) }
-        if kugou.isLoggedIn { result.append(.kugou) }
+        if account.isLoggedIn || MeloXNeteaseDirectClient.shared.isLoggedIn { result.append(.netease) }
+        if qqMusic.isLoggedIn || qqMusic.cookie != nil { result.append(.qq) }
+        if kugou.isLoggedIn || kugou.cookie != nil { result.append(.kugou) }
+        if qishui.isLoggedIn || qishui.credential != nil { result.append(.qishui) }
         result.append(.local)
         return result
     }
+
+    private var currentFailureMessage: String? { failureMessages[current] }
 
     private var current: Source { source.flatMap { availableSources.contains($0) ? $0 : nil } ?? availableSources[0] }
 
@@ -217,7 +234,39 @@ struct LikedSongsView: View {
     }
 
     private var tracks: [Track] {
-        current == .local ? favorites.tracks : (tracksBySource[current] ?? [])
+        guard current != .local, let platform = current.lxPlatform else { return favorites.tracks }
+        return Self.mergedLikedTracks(official: tracksBySource[current] ?? [],
+                                      platform: platform,
+                                      local: favorites.tracks,
+                                      pending: pendingSync.entries)
+    }
+
+    /// 本地优先合并：官方列表为序，本地已收藏但官方未含的
+    /// （待同步新增）置顶补入，待删意图盖过官方镜像；
+    /// 按 playbackKey 去重，不重复、不丢本地未同步项。
+    static func mergedLikedTracks(official: [Track], platform: LXCatalogPlatform,
+                                  local: [Track], pending: [PendingFavoriteSyncStore.Entry]) -> [Track] {
+        let pendingDeletes = Set(pending
+            .filter { $0.kind == "track" && $0.source == platform.rawValue && !$0.liked }
+            .map(\.providerID))
+        let officialKeys = Set(official.map(\.playbackKey))
+        var additions: [Track] = []
+        var additionKeys: Set<String> = []
+        for track in local where OfficialCollectionsService.trackPlatform(track) == platform {
+            let key = track.playbackKey
+            guard !officialKeys.contains(key), !pendingDeletes.contains(key),
+                  additionKeys.insert(key).inserted else { continue }
+            additions.append(track)
+        }
+        for entry in pending where entry.kind == "track" && entry.source == platform.rawValue && entry.liked {
+            guard let track = entry.track else { continue }
+            let key = entry.providerID
+            guard !officialKeys.contains(key), !pendingDeletes.contains(key),
+                  additionKeys.insert(key).inserted else { continue }
+            additions.append(track)
+        }
+        let officialKept = official.filter { !pendingDeletes.contains($0.playbackKey) }
+        return additions + officialKept
     }
 
     private var visibleTracks: [Track] {
@@ -293,8 +342,15 @@ struct LikedSongsView: View {
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
-        .task(id: "\(current.rawValue)-\(account.likedTrackIDs.count)-\(qqMusic.sessionRevision)-\(kugou.sessionRevision)") {
+        .task(id: "\(current.rawValue)-\(account.likedTrackIDs.count)-\(qqMusic.sessionRevision)-\(kugou.sessionRevision)-\(qishui.sessionRevision)") {
             await load(force: false)
+        }
+        .task {
+            // 持有凭证但登录态尚未翻转的会话，进页主动刷新
+            // （各 store 内单飞），让分区与数据尽快就位。
+            if qqMusic.cookie != nil, !qqMusic.isLoggedIn { await qqMusic.refreshProfile() }
+            if kugou.cookie != nil, !kugou.isLoggedIn { await kugou.refreshProfile() }
+            if qishui.credential != nil, !qishui.isLoggedIn { await qishui.refreshProfile() }
         }
         // 歌单详情链入口（红心歌曲）：进页隐藏底栏 +
         // 迷你播放器，下级页面靠栈深维持，返回列表恢复。
@@ -375,8 +431,8 @@ struct LikedSongsView: View {
 
             if (isLoading || (current == .local && !favorites.isLoaded)) && tracks.isEmpty {
                 DetailLoadingState(text: "正在读取\(current.rawValue)红心歌曲")
-            } else if let errorMessage, tracks.isEmpty {
-                ErrorStateView(message: errorMessage) { Task { await load(force: true) } }
+            } else if let currentFailureMessage, tracks.isEmpty {
+                ErrorStateView(message: currentFailureMessage) { Task { await load(force: true) } }
                     .frame(minHeight: 280)
             } else if tracks.isEmpty {
                 EmptyStateView(
@@ -396,6 +452,22 @@ struct LikedSongsView: View {
                 EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲", subtitle: "试试搜索歌曲名、歌手或专辑")
                     .frame(minHeight: 220)
             } else {
+                if let currentFailureMessage {
+                    // 官方拉取失败但本地合并结果可呈现：分区不
+                    // 消失，列表上方给失败提示与重试入口。
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(currentFailureMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Button("重试") { Task { await load(force: true) } }
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 4)
+                }
                 TrackListView(
                     tracks: visibleTracks,
                     queueTracks: tracks,
@@ -478,31 +550,42 @@ struct LikedSongsView: View {
     @MainActor
     private func load(force: Bool) async {
         let target = current
-        guard target != .local else { errorMessage = nil; return }
+        guard target != .local else { return }
         if !force, tracksBySource[target] != nil { return }
         isLoading = true
-        errorMessage = nil
+        failureMessages[target] = nil
         defer { isLoading = false }
         do {
             let fetched: [Track]
             switch target {
             case .netease:
-                if force { await account.refreshLibrary() } else { await account.refreshForOpen() }
+                // refreshForOpen 在资料未加载时先 bootstrap，
+                // 资料就绪后同样刷新歌单库；强制刷新不绕过它，
+                // 免得冷启动下拉刷新误报登录失效。
+                await account.refreshForOpen(force: force)
                 fetched = try await neteaseTracks()
             case .qq:
                 fetched = try await qqTracks()
             case .kugou:
                 fetched = try await kugouTracks()
+            case .qishui:
+                fetched = try await qishuiTracks()
             case .local:
                 fetched = []
             }
             tracksBySource[target] = fetched
+            failureMessages[target] = nil
         } catch {
-            errorMessage = "\(target.rawValue)红心歌曲暂时无法读取，请稍后重试"
+            failureMessages[target] = (error as? FetchError) == .notSignedIn
+                ? "\(target.rawValue)登录已失效，请重新登录后重试"
+                : "\(target.rawValue)红心歌曲暂时无法读取，请稍后重试"
         }
     }
 
     private func neteaseTracks() async throws -> [Track] {
+        // 刷新后仍无有效登录（cookie 失效/资料拉不到）走失败
+        // 提示，不把空列表冒充「还没有红心歌曲」。
+        guard account.isLoggedIn else { throw FetchError.notSignedIn }
         let started = Date()
         let ids = account.likedTrackIDs.sorted(by: >)
         let chunks = stride(from: 0, to: ids.count, by: 500)
@@ -536,7 +619,7 @@ struct LikedSongsView: View {
         // `freshCookie` waits for the launch restore, so a
         // still-restoring session is not mistaken for signed-out
         // (and cached as an empty list).
-        guard let cookie = await qqMusic.freshCookie() else { return [] }
+        guard let cookie = await qqMusic.freshCookie() else { throw FetchError.notSignedIn }
         let likedID: String?
         let account = PlaylistAccountFingerprint.cookie(platform: .tx, cookie: cookie)
         if let entry = await MainActor.run(body: {
@@ -559,7 +642,7 @@ struct LikedSongsView: View {
     /// 酷狗's liked songs are the cloud list named 我喜欢.
     private func kugouTracks() async throws -> [Track] {
         #if os(iOS)
-        guard let cookie = await kugou.cookieWithDevice() else { return [] }
+        guard let cookie = await kugou.cookieWithDevice() else { throw FetchError.notSignedIn }
         let likedID: String?
         var shareID = ""
         let account = PlaylistAccountFingerprint.cookie(platform: .kg, cookie: cookie)
@@ -582,6 +665,33 @@ struct LikedSongsView: View {
         likedPlaylistIDs[.kugou] = shareID
         let rows = try await KugouAPI.shared.cloudPlaylistSongs(id: likedID, cookie: cookie)
         return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
+        #else
+        return []
+        #endif
+    }
+
+    /// 汽水's liked songs are the account list flagged `isLiked`
+    /// （我喜欢的音乐）; the liked playlist id resolves from the
+    /// shared list cache when available, mirroring QQ/酷狗.
+    private func qishuiTracks() async throws -> [Track] {
+        #if os(iOS)
+        guard let credential = await qishui.restoredCredential() else { throw FetchError.notSignedIn }
+        let account = PlaylistAccountFingerprint.qishui(userId: credential.userId)
+        let liked: (id: String, ownerId: String)?
+        if let entry = await MainActor.run(body: {
+            PlatformPlaylistListCache.shared.entry(platform: .sd, account: account)
+        }), let summary = entry.summaries.first(where: \.isLiked) {
+            liked = (summary.id, summary.ownerId)
+        } else {
+            let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
+            liked = lists.first(where: \.isLiked).map { ($0.id, $0.ownerId) }
+        }
+        guard let liked else { return [] }
+        likedPlaylistIDs[.qishui] = liked.id
+        return try await QishuiCatalogService.playlistDetail(
+            id: liked.id, ownerId: liked.ownerId, limit: 1000,
+            credential: credential, playlistType: 1
+        ).tracks
         #else
         return []
         #endif
