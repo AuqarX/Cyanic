@@ -913,11 +913,15 @@ enum LXCatalogService {
         }
         let dataKeys = (root["data"] as? [String: Any])?.keys.sorted().joined(separator: ",")
             ?? (root["data"] is [Any] ? "array" : "-")
+        // detail 在隔离域外拼好：Task 只捕获 String，
+        // 不把非 Sendable 的 [String: Any] 带进
+        // @MainActor 闭包（Swift 6 并发检查）。
+        let detail = "interface=\(endpoint) keyword=\(keyword) rootKeys=\(root.keys.sorted().joined(separator: ",")) dataKeys=\(dataKeys)"
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
                 level: .warning, category: category,
                 message: "搜索·真搜索解析落空",
-                detail: "interface=\(endpoint) keyword=\(keyword) rootKeys=\(root.keys.sorted().joined(separator: ",")) dataKeys=\(dataKeys)")
+                detail: detail)
         }
     }
 

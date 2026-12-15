@@ -713,9 +713,14 @@ final class SearchViewModel: ObservableObject {
     /// （真结果排前、单曲派生补齐）。任一路失败
     /// 静默保留派生结果，不报错、不清空已有真结果。
     private func loadTrueArtistsAlbums(trimmed: String) async {
+        // 过期请求守卫：与 loadSongs/loadPlaylistsForAll
+        // 同口径，入口捕获代际、落地时比对，旧请求
+        // 结果不覆盖新查询（load 内的局部
+        // isCurrentRequest 在此作用域不可见）。
+        let generation = requestGeneration
         if platform == .wy {
             if let result = try? await NeteaseAPI.search(trimmed, type: .artists, limit: 100),
-               isCurrentRequest() {
+               generation == requestGeneration {
                 let summaries: [ArtistSummary] = result.artists ?? []
                 if !summaries.isEmpty {
                     searchedArtists = summaries.map { summary in
@@ -726,7 +731,7 @@ final class SearchViewModel: ObservableObject {
                 }
             }
             if let result = try? await NeteaseAPI.search(trimmed, type: .albums, limit: 100),
-               isCurrentRequest() {
+               generation == requestGeneration {
                 let summaries: [AlbumSummary] = result.albums ?? []
                 if !summaries.isEmpty {
                     searchedAlbums = summaries.map { summary in
@@ -740,7 +745,7 @@ final class SearchViewModel: ObservableObject {
             }
         } else {
             let artists = await LXCatalogService.searchArtists(trimmed, platform: platform, limit: 50)
-            guard isCurrentRequest() else { return }
+            guard generation == requestGeneration else { return }
             if !artists.isEmpty {
                 searchedArtists = artists.map {
                     ArtistResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
@@ -749,7 +754,7 @@ final class SearchViewModel: ObservableObject {
                 }
             }
             let albums = await LXCatalogService.searchAlbums(trimmed, platform: platform, limit: 50)
-            guard isCurrentRequest() else { return }
+            guard generation == requestGeneration else { return }
             if !albums.isEmpty {
                 searchedAlbums = albums.map {
                     AlbumResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
@@ -759,7 +764,7 @@ final class SearchViewModel: ObservableObject {
                 }
             }
         }
-        guard isCurrentRequest() else { return }
+        guard generation == requestGeneration else { return }
         rebuildMetadata(from: songs)
     }
 
