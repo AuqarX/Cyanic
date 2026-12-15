@@ -1763,7 +1763,8 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
         MiniPlayerBar(
             onExpand: { player.showNowPlaying = true },
             onFrameChange: onBarFrameChange,
-            onCoverFrameChange: onBarCoverFrameChange
+            onCoverFrameChange: onBarCoverFrameChange,
+            morphFrozen: isMorphHidden
         )
         .opacity(isMorphHidden ? 0 : 1)
         .allowsHitTesting(!isMorphHidden)

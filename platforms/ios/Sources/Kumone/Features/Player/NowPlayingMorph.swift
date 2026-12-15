@@ -104,10 +104,11 @@ struct NowPlayingMorphOverlay<Content: View>: View {
     let barFrame: CGRect
     let barCoverFrame: CGRect
     let playerCoverFrame: CGRect
-    /// 形变起点/终点栏是否为收缩态（inline 三件套）：
-    /// 卡内栏形态按此呈现——收缩起点三件套起步、歌手
-    /// 名/下一首随进度增宽淡入；展开起点全程全貌，
-    /// 落位帧与真实栏逐像素一致（#105 落位防线）。
+    /// 形变起点/终点栏是否为收缩态（inline 两行无下
+    /// 一首键）：卡内栏形态按此呈现——收缩起点无下
+    /// 一首键起步、下一首随进度增宽淡入（歌手名两态
+    /// 恒在）；展开起点全程全貌，落位帧与真实栏逐像
+    /// 素一致（#105 落位防线）。
     let startInline: Bool
     let onScrubChanged: (CGFloat, CGFloat) -> Void
     let onScrubEnded: (CGFloat, CGFloat) -> Void
@@ -214,10 +215,10 @@ struct NowPlayingMorphOverlay<Content: View>: View {
 
     /// 栏形态层：与真实迷你栏共用 MiniPlayerBarContent
     /// 与布局常量。inlineAmount 按起点形态与进度插值：
-    /// 收缩起点 p=0 三件套、随卡片增宽歌手名/下一首
-    /// 淡入（形变内呈现）；展开起点恒全貌，落位帧与
-    /// 真实展开栏同帧同貌（落位防线）。不可交互（形
-    /// 变中点按归手势层）。
+    /// 收缩起点 p=0 无下一首键、随卡片增宽下一首键
+    /// 淡入（形变内呈现，歌手名两态恒在）；展开起点恒
+    /// 全貌，落位帧与真实展开栏同帧同貌（落位防线）。
+    /// 不可交互（形变中点按归手势层）。
     @ViewBuilder
     private func barFormLayer(barHeight: CGFloat) -> some View {
         if let track = player.currentTrack {
@@ -229,7 +230,10 @@ struct NowPlayingMorphOverlay<Content: View>: View {
                 track: track,
                 inlineAmount: inlineAmount,
                 onExpand: {},
-                onCoverFrameChange: nil
+                onCoverFrameChange: nil,
+                // 形变期间跑马灯冻结（#106）：卡内栏形
+                // 态静止呈现，落位后真实栏恢复滚动。
+                morphFrozen: p > 0.001 && p < 0.999
             )
             .frame(height: barHeight)
         }

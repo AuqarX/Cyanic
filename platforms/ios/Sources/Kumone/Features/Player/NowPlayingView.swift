@@ -262,6 +262,12 @@ struct NowPlayingView: View {
         #endif
         // 嵌入 iPad 右栏时不强制整窗深色，否则左侧功能栏会跟着一起变暗。
         .preferredColorScheme(embedded ? nil : .dark)
+        // 形变期间跑马灯冻结（#106）：进度非 0/1 时冻结
+        // 偏移，落位后恢复滚动。
+        .environment(
+            \.nowPlayingMorphFrozen,
+            morphProgress > 0.001 && morphProgress < 0.999
+        )
         .task(id: player.currentTrack?.playbackKey) {
             await loadArtwork()
         }
@@ -1095,7 +1101,9 @@ struct NowPlayingView: View {
                 centered: true
             )
             PlayerArtistLink(font: .system(size: shelfIsPad ? 15 : 13.5),
-                             opacity: 0.65, track: track, centered: true)
+                             opacity: 0.65,
+                             uiFont: .systemFont(ofSize: shelfIsPad ? 15 : 13.5),
+                             track: track, centered: true)
         }
         .frame(maxWidth: .infinity)
     }
@@ -1694,10 +1702,10 @@ struct NowPlayingView: View {
                 name: player.currentTrack?.name ?? "",
                 vipLevel: player.currentTrack?.vipLevel ?? 0,
                 titleSize: 18,
-                centered: false,
-                marquee: false
+                centered: false
             )
-            PlayerArtistLink(font: .system(size: 15), opacity: 0.6, centered: false)
+            PlayerArtistLink(font: .system(size: 15), opacity: 0.6,
+                             uiFont: .systemFont(ofSize: 15), centered: false)
         }
         .contentShape(Rectangle())
     }
@@ -2073,7 +2081,8 @@ struct NowPlayingView: View {
                 titleSize: 21,
                 centered: false
             )
-            PlayerArtistLink(font: .system(size: 13.5), opacity: 0.65, centered: false)
+            PlayerArtistLink(font: .system(size: 13.5), opacity: 0.65,
+                             uiFont: .systemFont(ofSize: 13.5), centered: false)
         }
         .frame(maxWidth: 400, alignment: .leading)
         #if os(iOS)
@@ -2092,7 +2101,8 @@ struct NowPlayingView: View {
                 titleSize: 21,
                 centered: false
             )
-            PlayerArtistLink(font: .system(size: 13.5), opacity: 0.65, centered: false)
+            PlayerArtistLink(font: .system(size: 13.5), opacity: 0.65,
+                             uiFont: .systemFont(ofSize: 13.5), centered: false)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // contentShape 让标题/歌手旁边的空白也算头部区域。
@@ -2113,7 +2123,8 @@ struct NowPlayingView: View {
                 titleSize: 20,
                 centered: false
             )
-            PlayerArtistLink(font: .system(size: 13.5), opacity: 0.65)
+            PlayerArtistLink(font: .system(size: 13.5), opacity: 0.65,
+                             uiFont: .systemFont(ofSize: 13.5))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
@@ -2869,12 +2880,12 @@ private struct CompactTrackHeader: View {
                         name: player.currentTrack?.name ?? "",
                         vipLevel: player.currentTrack?.vipLevel ?? 0,
                         titleSize: showsExpandedArtwork ? 20 : 18,
-                        centered: false,
-                        marquee: showsExpandedArtwork
+                        centered: false
                     )
                     PlayerArtistLink(
                         font: .system(size: showsExpandedArtwork ? 17 : 15),
-                        opacity: 0.6
+                        opacity: 0.6,
+                        uiFont: .systemFont(ofSize: showsExpandedArtwork ? 17 : 15)
                     )
                 }
                 .frame(width: textWidth, alignment: .leading)
@@ -4315,13 +4326,16 @@ struct MiniLyricsView: View {
 
 /// Title plus VIP badge. The badge is pinned after the name and never scrolls.
 /// A VIP song gives the marquee a narrower lane so the badge stays visible.
+/// 长歌名溢出即跑马灯（#106：字号恒定、不缩字号、不截断），
+/// 文本列限宽不变（不压星星与 •••）。
 private struct PlayerTitleRow: View {
     let name: String
     let vipLevel: Int
     let titleSize: CGFloat
     var centered = false
-    /// 队列/歌词头部小歌名不跑马灯（截断）；大封面态长歌名滚动。
-    var marquee = true
+
+    @EnvironmentObject private var player: PlayerService
+    @Environment(\.nowPlayingMorphFrozen) private var morphFrozen
 
     private var isVIP: Bool { vipLevel > 0 }
 
@@ -4329,191 +4343,39 @@ private struct PlayerTitleRow: View {
         // 短歌名只占文字宽度，VIP 跟在字后面。拉成整行会把徽章顶到右侧按钮旁。
         // 长歌名仍占满剩余宽度并滚动，徽章固定在行尾。
         // 居中模式下左侧留一个等宽占位，让文字本身居中，VIP 只跟在文字后面，不参与居中。
-        Group {
-            if !marquee {
-                HStack(spacing: 6) {
-                    Text(name)
-                        .font(.system(size: titleSize, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .truncationMode(.tail)
-                    if isVIP { VIPBadge(level: vipLevel) }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                if centered, isVIP { VIPBadge(level: vipLevel).hidden() }
+                Text(name)
+                    .font(.system(size: titleSize, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                if isVIP { VIPBadge(level: vipLevel) }
+            }
+            HStack(spacing: 6) {
+                if centered, isVIP {
+                    VIPBadge(level: vipLevel)
+                        .hidden()
+                        .layoutPriority(1)
                 }
-            } else if #available(iOS 16.0, *) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        if centered, isVIP { VIPBadge(level: vipLevel).hidden() }
-                        Text(name)
-                            .font(.system(size: titleSize, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                        if isVIP { VIPBadge(level: vipLevel) }
-                    }
-                    HStack(spacing: 6) {
-                        if centered, isVIP {
-                            VIPBadge(level: vipLevel)
-                                .hidden()
-                                .layoutPriority(1)
-                        }
-                        PlayerMarqueeText(
-                            name,
-                            font: .system(size: titleSize, weight: .bold),
-                            color: .white,
-                            centered: false,
-                            uiFont: .boldSystemFont(ofSize: titleSize),
-                            fillsWidth: true
-                        )
-                        .layoutPriority(0)
-                        if isVIP {
-                            VIPBadge(level: vipLevel)
-                                .layoutPriority(1)
-                        }
-                    }
-                }
-            } else {
-                // iOS 15 没有 ViewThatFits：固定用可滚动的歌名行。
-                HStack(spacing: 6) {
-                    if centered, isVIP { VIPBadge(level: vipLevel).hidden() }
-                    PlayerMarqueeText(
-                        name,
-                        font: .system(size: titleSize, weight: .bold),
-                        color: .white,
-                        centered: false,
-                        uiFont: .boldSystemFont(ofSize: titleSize),
-                        fillsWidth: true
-                    )
-                    if isVIP { VIPBadge(level: vipLevel) }
+                LoopMarqueeText(
+                    text: name,
+                    font: .system(size: titleSize, weight: .bold),
+                    uiFont: .boldSystemFont(ofSize: titleSize),
+                    color: .white,
+                    frozen: morphFrozen,
+                    resetToken: player.currentTrack?.playbackKey
+                )
+                .layoutPriority(0)
+                if isVIP {
+                    VIPBadge(level: vipLevel)
+                        .layoutPriority(1)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
         .clipped()
-    }
-}
-
-/// The artist line of the player: one tap opens the artist page (a menu when there are several).
-private struct PlayerMarqueeText: View {
-    let text: String
-    let font: Font
-    let color: Color
-    var centered = false
-    var uiFont: PlatformFont = .boldSystemFont(ofSize: 21)
-    /// Title rows keep the VIP badge beside the name instead of the row edge.
-    var fillsWidth = true
-    @State private var scrollStartedAt = Date()
-    @EnvironmentObject private var player: PlayerService
-    @Environment(\.scenePhase) private var scenePhase
-
-    init(
-        _ text: String,
-        font: Font,
-        color: Color,
-        centered: Bool = false,
-        uiFont: PlatformFont = .boldSystemFont(ofSize: 21),
-        fillsWidth: Bool = true
-    ) {
-        self.text = text
-        self.font = font
-        self.color = color
-        self.centered = centered
-        self.uiFont = uiFont
-        self.fillsWidth = fillsWidth
-    }
-
-    var body: some View {
-        let needed = Self.measuredWidth(text, font: uiFont)
-        // 不占满行时按文字宽度排，避免 GeometryReader 被压窄后把短文本当成溢出。
-        if !fillsWidth {
-            marqueeLabel
-                .frame(width: needed, alignment: .leading)
-                .frame(height: ceil(uiFont.lineHeight))
-        } else {
-            GeometryReader { geo in
-                let width = max(geo.size.width, 1)
-                // 先缩小字号尽量一屏显示全（下限 0.85 倍）；
-                // 缩到下限仍放不下才跑马灯。
-                let fitScale = width / needed
-                if fitScale >= 0.85 {
-                    Text(text)
-                        .font(font)
-                        .foregroundStyle(color)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .frame(width: width, alignment: centered ? .center : .leading)
-                } else {
-                    // 跑马灯只在文本列内往返：起始完整显示开头
-                    // 停顿 1.5 秒 → 左滚到末尾完整可见 → 停顿
-                    // 1.5 秒 → 回到起始。走系统原生帧率，退到
-                    // 后台停表。
-                    let scaledNeeded = needed * 0.85
-                    let distance = max(scaledNeeded - width, 1)
-                    TimelineView(.animation(minimumInterval: nil,
-                                            paused: scenePhase != .active)) { timeline in
-                        let scrollDuration = max(1.2, Double(distance) / 32)
-                        let cycle = 1.5 + scrollDuration + 1.5
-                        let phase = max(0, timeline.date.timeIntervalSince(scrollStartedAt))
-                            .truncatingRemainder(dividingBy: cycle)
-                        let shift: CGFloat = phase < 1.5
-                            ? 0
-                            : phase < 1.5 + scrollDuration
-                                ? CGFloat((phase - 1.5) / scrollDuration) * distance
-                                : distance
-                        let fade = min(12 / width, 0.2)
-                        Text(text)
-                            .font(scaledFont)
-                            .foregroundStyle(color)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .frame(width: width, alignment: .leading)
-                            .offset(x: -shift)
-                            .clipped()
-                            .mask {
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: .clear, location: 0),
-                                        .init(color: .black, location: shift > 1 ? fade : 0),
-                                        .init(color: .black, location: shift < distance - 1 ? 1 - fade : 1),
-                                        .init(color: .clear, location: 1)
-                                    ],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            }
-                    }
-                    .frame(width: width, height: geo.size.height, alignment: .leading)
-                    .clipped()
-                    .onChange(of: width) { _ in scrollStartedAt = Date() }
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: ceil(uiFont.lineHeight))
-            .onAppear { scrollStartedAt = Date() }
-            .onChange(of: text) { _ in scrollStartedAt = Date() }
-        }
-    }
-
-    private static func measuredWidth(_ text: String, font: PlatformFont) -> CGFloat {
-        max(ceil((text as NSString).size(withAttributes: [.font: font]).width), 1)
-    }
-
-    /// 跑马灯用 0.85 倍字号（与静态缩小下限一致）。
-    private var scaledFont: Font {
-        #if os(iOS)
-        let isBold = uiFont.fontDescriptor.symbolicTraits.contains(.traitBold)
-        #else
-        let isBold = uiFont.fontDescriptor.symbolicTraits.contains(.bold)
-        #endif
-        return .system(size: uiFont.pointSize * 0.85, weight: isBold ? .bold : .regular)
-    }
-
-    private var marqueeLabel: some View {
-        Text(text)
-            .font(font)
-            .foregroundStyle(color)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -4552,8 +4414,11 @@ private struct PlayerArtistToastOverlay: View {
 struct PlayerArtistLink: View {
     @EnvironmentObject private var player: PlayerService
     @Environment(\.openPlayerArtistAction) private var openPlayerArtistAction
+    @Environment(\.nowPlayingMorphFrozen) private var morphFrozen
     let font: Font
     let opacity: Double
+    /// 跑马灯量测字体（与 font 同字号）。
+    var uiFont: PlatformFont = .systemFont(ofSize: 15)
     /// 指定歌手行对应的曲目；不传时用当前播放曲目。
     var track: Track? = nil
     var centered = false
@@ -4570,17 +4435,19 @@ struct PlayerArtistLink: View {
         if let track = track ?? player.currentTrack, !track.artists.isEmpty {
             // contentShape 把整行歌手名都算作点按区（跑马灯文
             // 字本身只有字形命中），点按优先于头部下滑收回：
-            // 点按触发按钮、下滑拖动取消点按并走系统收回。
-            // 歌手名不跑马灯：先缩小字号尽量显示全，放不下
-            // 尾部省略号截断，左端永不切字。
-            let label = Text(track.artistNames)
-                .font(font)
-                .foregroundStyle(.white.opacity(opacity))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
-                .contentShape(Rectangle())
+            // 点按触发按钮、下滑拖动取消点按并走形变收回。
+            // 长歌手名溢出跑马灯（#106：字号恒定、不缩字
+            // 号、不省略号截断）。
+            let label = LoopMarqueeText(
+                text: track.artistNames,
+                font: font,
+                uiFont: uiFont,
+                color: .white.opacity(opacity),
+                centered: centered,
+                frozen: morphFrozen,
+                resetToken: track.playbackKey
+            )
+            .contentShape(Rectangle())
             if track.artists.count == 1 {
                 Button { open(track.artists[0], for: track) } label: { label }
                     .buttonStyle(.plain)

@@ -19,11 +19,11 @@ import UIKit
 /// 栏形态与本栏共用 MiniPlayerBarContent 同一布局，交换
 /// 无跳变。点按栏体或上滑展开；横滑切歌与官方迷你栏一致。
 ///
-/// 展开态内容恒定化（#103）：展开全貌元素恒渲染、无
-/// frame 0 折叠通道，落位同帧全貌。收缩态按用户
-/// 2026-12-15 规格只留三件（封面+歌名+播放键），
-/// 歌手名与下一首键不挂载；显隐由尺寸档决定属规格
-/// 本身，形变内由 inlineAmount 插值呈现（见
+/// 内容恒定化（#103）：展开全貌元素恒渲染、无 frame 0
+/// 折叠通道，落位同帧全貌。收缩态按用户 2026-12-15
+/// 18:51 修正规格为封面+歌名+歌手名（两行）+播放键，
+/// 下一首键不挂载；下一首键显隐由尺寸档决定属规格本
+/// 身，形变内由 inlineAmount 插值呈现（见
 /// MiniPlayerBarContent）。
 struct MiniPlayerBar: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
@@ -43,6 +43,9 @@ struct MiniPlayerBar: View {
     /// 封面插值的起点。侧栏实例不上报（双栏不形变）。
     var onFrameChange: ((CGRect) -> Void)? = nil
     var onCoverFrameChange: ((CGRect) -> Void)? = nil
+    /// 形变期间跑马灯冻结（#106）：形变卡片覆盖栏体
+    /// 时由宿主置真，落位交换后恢复滚动。
+    var morphFrozen = false
 
     /// 横滑切歌已接管本次触摸：点按展开须让路，避免滑完
     /// 切歌又误触发展开。拖动结束短暂保留后复位。
@@ -102,7 +105,8 @@ struct MiniPlayerBar: View {
             track: track,
             inlineAmount: isInline ? 1 : 0,
             onExpand: onExpand,
-            onCoverFrameChange: onCoverFrameChange
+            onCoverFrameChange: onCoverFrameChange,
+            morphFrozen: morphFrozen
         )
         .contentShape(.rect)
         .onTapGesture { if !swipeConsumed { onExpand() } }
@@ -200,14 +204,14 @@ struct MiniPlayerBar: View {
 
 /// 迷你栏内容（真实栏与同层级形变卡片栏形态共用，
 /// #105）：布局常量单点定义，落位交换帧两处逐像素
-/// 同布局。inlineAmount 驱动尺寸档与元素构成：0=
-/// 展开全貌（封面 36+歌名/歌手两行+播放+下一首），
-/// 1=收缩三件套（用户 2026-12-15 规格：封面 28+
-/// 歌名+播放键，歌手名与下一首键不挂载）。真实栏
-/// 二值传入（容器宽判定）；形变卡片按进度插值传入，
-/// 歌手名/下一首随卡片增宽在形变内淡入（非落位后
-/// 翻转），amount=1 时两者不挂载、与真实 inline 栏
-/// 逐像素一致。
+/// 同布局。inlineAmount 驱动尺寸档与下一首键构成：
+/// 0=展开全貌（封面 36+歌名/歌手两行+播放+下一首），
+/// 1=收缩态（用户 2026-12-15 18:51 修正规格：封面
+/// 28+歌名+歌手名两行+播放键，下一首键不挂载）。
+/// 歌手名两态恒渲染。真实栏二值传入（容器宽判定）；
+/// 形变卡片按进度插值传入，下一首键随卡片增宽在形
+/// 变内淡入（非落位后翻转），amount=1 时下一首键不
+/// 挂载、与真实 inline 栏逐像素一致。
 struct MiniPlayerBarContent: View {
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @EnvironmentObject private var player: PlayerService
@@ -216,6 +220,8 @@ struct MiniPlayerBarContent: View {
     let inlineAmount: CGFloat
     let onExpand: () -> Void
     var onCoverFrameChange: ((CGRect) -> Void)? = nil
+    /// 跑马灯冻结（#106）：形变期间冻结偏移。
+    var morphFrozen = false
 
     private var amt: CGFloat { min(1, max(0, inlineAmount)) }
 
@@ -234,6 +240,19 @@ struct MiniPlayerBarContent: View {
         15
     }
 
+    /// 跑马灯量测字体（与文本样式同字号同字重，随
+    /// Dynamic Type 取当前字号）。
+    private static func titleUIFont(inline: Bool) -> PlatformFont {
+        let base = PlatformFont.preferredFont(
+            forTextStyle: inline ? .caption1 : .footnote
+        )
+        return PlatformFont.systemFont(ofSize: base.pointSize, weight: .semibold)
+    }
+
+    private static var artistUIFont: PlatformFont {
+        PlatformFont.preferredFont(forTextStyle: .caption2)
+    }
+
     var body: some View {
         HStack(spacing: 10 - 2 * amt) {
             Button(action: onExpand) {
@@ -249,25 +268,34 @@ struct MiniPlayerBarContent: View {
                             onCoverFrameChange?(frame)
                         }
 
-                    VStack(alignment: .leading, spacing: 1 - amt) {
-                        Text(track.name)
-                            .font(amt > 0.5
-                                  ? .caption.weight(.semibold)
-                                  : .footnote.weight(.semibold))
-                            .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        // 歌名溢出跑马灯（#106）：展开与收缩
+                        // 两态均适用，文本列宽按各自布局；
+                        // 字号恒定、不截断。
+                        LoopMarqueeText(
+                            text: track.name,
+                            font: amt > 0.5
+                                ? .caption.weight(.semibold)
+                                : .footnote.weight(.semibold),
+                            uiFont: Self.titleUIFont(inline: amt > 0.5),
+                            frozen: morphFrozen,
+                            resetToken: track.playbackKey
+                        )
 
-                        // 歌手名：展开态恒渲染（帧高 14）；
-                        // 收缩态不挂载（用户规格）；形变
-                        // 中随 amount 降高淡入。
-                        if amt < 1 {
-                            Text(track.artistNames)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .frame(height: 14 * (1 - amt), alignment: .top)
-                                .clipped()
-                                .opacity(Double(1 - amt))
-                        }
+                        // 歌手名两态恒渲染（用户 2026-12-15
+                        // 18:51 修正规格：收缩态为封面+歌
+                        // 名+歌手名两行+播放键），溢出跑
+                        // 马灯；帧高恒 14。
+                        LoopMarqueeText(
+                            text: track.artistNames,
+                            font: .caption2,
+                            uiFont: Self.artistUIFont,
+                            color: .secondary,
+                            frozen: morphFrozen,
+                            resetToken: track.playbackKey
+                        )
+                        .frame(height: 14, alignment: .top)
+                        .clipped()
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -292,8 +320,9 @@ struct MiniPlayerBarContent: View {
     /// 播放/下一首键组：展开态播放字形在命中框内右对齐、
     /// 下一首键占右端；收缩态只有播放键（右内边距常
     /// 规位置、命中区 44、字形居中），下一首键不挂载
-    /// （用户规格）。形变中下一首键随 amount 增宽淡
-    /// 入。缓冲转圈与播放字形同对齐，状态切换不跳位。
+    /// （用户 18:51 规格）。形变中下一首键随 amount
+    /// 增宽淡入/淡出。缓冲转圈与播放字形同对齐，状
+    /// 态切换不跳位。
     private var transportButtons: some View {
         HStack(spacing: 4 * (1 - amt)) {
             if player.isBuffering {
