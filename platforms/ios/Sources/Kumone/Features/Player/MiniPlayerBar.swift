@@ -85,6 +85,12 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// Playing presentation, so on dismissal the bar already
     /// knows it is full-width before the landing frame.
     @State private var measuredWidth: CGFloat = 0
+    /// Live horizontal offset of the bar content while a
+    /// swipe-to-skip drag is in flight. Follows the finger
+    /// with rubber-band damping, springs back when the
+    /// drag ends below the skip threshold, and springs
+    /// the incoming track's content in after a skip.
+    @State private var dragOffset: CGFloat = 0
 
     static func == (lhs: MiniPlayerBarContent, rhs: MiniPlayerBarContent) -> Bool {
         lhs.title == rhs.title
@@ -185,6 +191,7 @@ private struct MiniPlayerBarContent: View, Equatable {
         .padding(.leading, leadingInset)
         .padding(.trailing, isInline ? 10 : (isSidebarForm ? 12 : 14))
         .padding(.vertical, isInline ? 4 : 6)
+        .offset(x: dragOffset)
         .frame(maxWidth: .infinity)
         .contentShape(.rect)
         .onGeometryChange(for: CGFloat.self) { proxy in
@@ -286,20 +293,75 @@ private struct MiniPlayerBarContent: View, Equatable {
 
     // MARK: - Gestures
 
-    /// Horizontal swipe skips tracks, matching the system
-    /// mini player's swipe-to-skip. Vertical-dominant drags
-    /// are ignored so scrolling content underneath is never
-    /// hijacked.
+    /// Horizontal swipe skips tracks in both forms,
+    /// matching the system mini player's swipe-to-skip:
+    /// the content follows the finger with rubber-band
+    /// damping, a drag past the threshold skips and the
+    /// incoming track springs in from the swipe side, and
+    /// a shorter drag springs back to rest. Skipping only
+    /// changes the track; it never expands Now Playing.
+    /// Vertical-dominant drags are ignored so scrolling
+    /// content underneath is never hijacked, and the
+    /// 12 pt minimum distance keeps taps on the expand
+    /// button working as taps.
     private var trackSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 24)
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                guard !reduceMotion else { return }
+                guard abs(value.translation.width) > abs(value.translation.height) else {
+                    dragOffset = 0
+                    return
+                }
+                dragOffset = rubberBanded(value.translation.width)
+            }
             .onEnded { value in
-                guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                if value.translation.width < 0 {
+                let width = value.translation.width
+                guard abs(width) > abs(value.translation.height), abs(width) > 56 else {
+                    springBackToRest()
+                    return
+                }
+                if width < 0 {
                     onNext()
                 } else {
                     onPrevious()
                 }
+                springInFromSwipeSide(width < 0 ? 1 : -1)
             }
+    }
+
+    /// Damps the drag so the content trails the finger
+    /// elastically instead of tracking it one-to-one.
+    private func rubberBanded(_ translation: CGFloat) -> CGFloat {
+        let limit: CGFloat = 72
+        let magnitude = abs(translation)
+        let damped = limit * magnitude / (magnitude + limit)
+        return translation < 0 ? -damped : damped
+    }
+
+    private func springBackToRest() {
+        guard !reduceMotion else {
+            dragOffset = 0
+            return
+        }
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) {
+            dragOffset = 0
+        }
+    }
+
+    /// After a skip, the new track's content starts
+    /// displaced toward the swipe side and springs to
+    /// rest with a slight elastic overshoot.
+    private func springInFromSwipeSide(_ direction: CGFloat) {
+        guard !reduceMotion else {
+            dragOffset = 0
+            return
+        }
+        dragOffset = direction * 28
+        DispatchQueue.main.async {
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.65)) {
+                dragOffset = 0
+            }
+        }
     }
 }
 
