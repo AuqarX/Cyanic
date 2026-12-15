@@ -792,7 +792,7 @@ struct SettingsView: View {
                     try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: options)
                 }
             Toggle("播放暂停淡入淡出", isOn: $fadeEnabled)
-            Picker("歌曲过渡", selection: $player.crossfadeEnabled) {
+            Picker("自动过渡", selection: $player.crossfadeEnabled) {
                 Text("关闭").tag(false)
                 Text("交叉淡入淡出").tag(true)
             }

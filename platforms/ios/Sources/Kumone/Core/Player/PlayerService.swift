@@ -3227,7 +3227,7 @@ final class PlayerService: ObservableObject {
         advanceToNext(userInitiated: false)
     }
 
-    // MARK: - Crossfade （歌曲过渡）
+    // MARK: - Crossfade （自动过渡）
 
     /// Secondary player carrying the outgoing track's tail
     /// while the incoming track starts on the main chain.

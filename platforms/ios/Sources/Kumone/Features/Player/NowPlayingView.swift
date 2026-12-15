@@ -1052,6 +1052,12 @@ struct NowPlayingView: View {
                 .foregroundStyle(showQueueOnMobile ? Color.black.opacity(0.85) : .white.opacity(0.85))
                 .frame(width: 36, height: 36)
                 .background(showQueueOnMobile ? Color.white : Color.white.opacity(0.14), in: Circle())
+                .overlay(alignment: .topTrailing) {
+                    if let badgeSymbol = QueueModeBadge.symbol(player: player) {
+                        QueueModeBadge(symbol: badgeSymbol, showsQueue: showQueueOnMobile)
+                            .offset(x: 13, y: -9)
+                    }
+                }
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
@@ -2106,7 +2112,11 @@ struct NowPlayingView: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
-                .background(.white.opacity(moreMenuShowsBackground ? 0.14 : 0), in: Circle())
+                .background {
+                    Circle()
+                        .fill(.white.opacity(moreMenuShowsBackground ? 0.14 : 0))
+                        .frame(width: 33, height: 33)
+                }
                 .contentShape(Circle())
         }
         .buttonStyle(.pressable)
@@ -2416,21 +2426,20 @@ private struct LyricsTranslationToggleButton: View {
             Button {
                 AppSettings.shared.lyricsTranslationEnabled.toggle()
             } label: {
+                // 容器与 ••• 同直径 33pt（命中区外层补足）。
+                // 开启翻译：实心白字形；关闭：空心白字形。
                 Group {
                     if #available(iOS 26.0, macOS 26.0, *) {
-                        Image(systemName: "translate")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(enabled ? Theme.accent : .white.opacity(0.75))
-                            .frame(width: 40, height: 40)
+                        translateGlyph(enabled: enabled)
+                            .frame(width: 33, height: 33)
                             .glassEffect(.regular.interactive(), in: Circle())
                     } else {
-                        Image(systemName: "translate")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(enabled ? Theme.accent : .white.opacity(0.75))
-                            .frame(width: 40, height: 40)
+                        translateGlyph(enabled: enabled)
+                            .frame(width: 33, height: 33)
                             .artistGlass(interactive: true, in: Circle())
                     }
                 }
+                .frame(width: 44, height: 44)
                 .contentShape(Circle())
             }
             .buttonStyle(.pressable)
@@ -2440,6 +2449,62 @@ private struct LyricsTranslationToggleButton: View {
             .accessibilityAddTraits(enabled ? .isSelected : [])
             .accessibilityIdentifier("lyricsTranslationToggle")
         }
+    }
+
+    @ViewBuilder
+    private func translateGlyph(enabled: Bool) -> some View {
+        if enabled {
+            TranslateFilledGlyph()
+        } else {
+            Image(systemName: "translate")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+    }
+}
+
+/// 翻译实心字形：SF Symbols 的 translate 无 fill 变体，
+/// 自绘双气泡填充 + A/文字形镂空（destinationOut），
+/// 与空心版同一轮廓。开启翻译时显示。
+private struct TranslateFilledGlyph: View {
+    var body: some View {
+        ZStack {
+            TranslateBubbleShape()
+                .fill(.white)
+                .frame(width: 15, height: 12)
+                .offset(x: -4.5, y: -4)
+            TranslateBubbleShape()
+                .fill(.white)
+                .frame(width: 16, height: 13)
+                .offset(x: 4, y: 3.5)
+            Text("A")
+                .font(.system(size: 8, weight: .bold))
+                .offset(x: -4.5, y: -4.5)
+                .blendMode(.destinationOut)
+            Text("文")
+                .font(.system(size: 8, weight: .bold))
+                .offset(x: 4, y: 3)
+                .blendMode(.destinationOut)
+        }
+        .compositingGroup()
+        .frame(width: 24, height: 20)
+    }
+}
+
+/// 带尾巴的气泡轮廓（圆角矩形 + 左下小尾）。
+private struct TranslateBubbleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let body = CGRect(
+            x: rect.minX, y: rect.minY,
+            width: rect.width, height: rect.height * 0.82
+        )
+        path.addRoundedRect(in: body, cornerSize: CGSize(width: 3.5, height: 3.5))
+        path.move(to: CGPoint(x: rect.minX + rect.width * 0.18, y: body.maxY - 1))
+        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.18, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.42, y: body.maxY - 1))
+        path.closeSubpath()
+        return path
     }
 }
 
@@ -2483,9 +2548,6 @@ private enum ImmersiveArtworkTransition {
     static let animation = Animation.spring(response: 0.38, dampingFraction: 0.88)
     static let compactArtworkDimension: CGFloat = 62
     static let compactHeaderSpacing: CGFloat = 13
-    static let expandedMetadataOffset = -(
-        compactArtworkDimension + compactHeaderSpacing
-    )
 }
 
 private enum ImmersiveArtworkFrame: Hashable {
@@ -2618,7 +2680,11 @@ private struct TrackFavoriteStarButton: View {
                         }
                     } else {
                         starGlyph(liked: liked)
-                            .background(.white.opacity(showsBackground ? 0.14 : 0), in: Circle())
+                            .background {
+                                Circle()
+                                    .fill(.white.opacity(showsBackground ? 0.14 : 0))
+                                    .frame(width: 33, height: 33)
+                            }
                     }
                 }
                 .frame(width: 44, height: 44)
@@ -2642,10 +2708,13 @@ private struct TrackFavoriteStarButton: View {
     }
 
     private func starGlyph(liked: Bool) -> some View {
+        // 与 ••• 同直径（官方量测两圆均 99px=33pt），
+        // 星形字形 65×62px≈21.7×20.7pt。已收藏实心白、
+        // 未收藏空心白。
         Image(systemName: liked ? "star.fill" : "star")
-            .font(.system(size: glassStyle ? 17 : 16, weight: .semibold))
-            .foregroundStyle(liked ? Theme.accent : .white)
-            .frame(width: glassStyle ? 36 : 44, height: glassStyle ? 36 : 44)
+            .font(.system(size: 20, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 33, height: 33)
             .contentShape(Circle())
     }
 }
@@ -2686,7 +2755,7 @@ private struct PlayerPlaybackModeMenu: View {
                 player.toggleCrossfade()
             } label: {
                 Label(
-                    player.crossfadeEnabled ? "关闭歌曲过渡" : "歌曲过渡",
+                    player.crossfadeEnabled ? "关闭自动过渡" : "自动过渡",
                     systemImage: "arrow.left.and.right"
                 )
             }
@@ -2751,43 +2820,64 @@ private struct CompactTrackHeader: View {
     var onArtworkTap: (() -> Void)? = nil
 
     var body: some View {
-        HStack(spacing: ImmersiveArtworkTransition.compactHeaderSpacing) {
-            Color.clear
-                .frame(
-                    width: ImmersiveArtworkTransition.compactArtworkDimension,
-                    height: ImmersiveArtworkTransition.compactArtworkDimension
-                )
-                .anchorPreference(
-                    key: ImmersiveArtworkFramePreferenceKey.self,
-                    value: .bounds
-                ) { [.compact: $0] }
-                .contentShape(Rectangle())
-                .onTapGesture { onArtworkTap?() }
-
-            // 歌名/歌手行距按参考图收紧（4→2）；HStack 高
-            // 由 62pt 封面槽决定，右侧 ••• 居中位不变。
-            VStack(alignment: .leading, spacing: 2) {
-                PlayerTitleRow(
-                    name: player.currentTrack?.name ?? "",
-                    vipLevel: player.currentTrack?.vipLevel ?? 0,
-                    titleSize: showsExpandedArtwork ? 20 : 18,
-                    centered: false,
-                    marquee: showsExpandedArtwork
-                )
-                PlayerArtistLink(
-                    font: .system(size: showsExpandedArtwork ? 17 : 15),
-                    opacity: 0.6
-                )
-            }
-            .animation(ImmersiveArtworkTransition.animation, value: showsExpandedArtwork)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .offset(
-                x: showsExpandedArtwork
-                    ? ImmersiveArtworkTransition.expandedMetadataOffset
-                    : 0
+        // 文本列宽精确计算：内容宽 −（星星框 44 + 间距 13 +
+        // ••• 框 44 + 星星-••• 间距 5）−（紧凑态封面槽
+        // 62 + 间距 13）。展开态封面槽宽收为 0 把宽度还给
+        // 文本列（此前靠 offset 视觉左移、布局仍预留槽宽，
+        // 文本道被压窄 75pt 且跑马灯在窄道内滚动）。按钮
+        // 位置两态不变（星星/••• 圆心距 49pt 与官方一致）。
+        GeometryReader { geo in
+            let textWidth = max(
+                geo.size.width - 106
+                    - (showsExpandedArtwork
+                        ? 0
+                        : ImmersiveArtworkTransition.compactArtworkDimension
+                            + ImmersiveArtworkTransition.compactHeaderSpacing),
+                60
             )
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("immersiveTrackMetadata")
+            HStack(spacing: 0) {
+                Color.clear
+                    .frame(
+                        width: showsExpandedArtwork
+                            ? 0
+                            : ImmersiveArtworkTransition.compactArtworkDimension,
+                        height: ImmersiveArtworkTransition.compactArtworkDimension
+                    )
+                    .anchorPreference(
+                        key: ImmersiveArtworkFramePreferenceKey.self,
+                        value: .bounds
+                    ) { [.compact: $0] }
+                    .contentShape(Rectangle())
+                    .onTapGesture { onArtworkTap?() }
+
+                Color.clear.frame(
+                    width: showsExpandedArtwork
+                        ? 0
+                        : ImmersiveArtworkTransition.compactHeaderSpacing,
+                    height: 1
+                )
+
+                // 歌名/歌手行距按参考图收紧（4→2）；文本列
+                // 硬性截断，文字不越出列外、不与按钮重叠。
+                VStack(alignment: .leading, spacing: 2) {
+                    PlayerTitleRow(
+                        name: player.currentTrack?.name ?? "",
+                        vipLevel: player.currentTrack?.vipLevel ?? 0,
+                        titleSize: showsExpandedArtwork ? 20 : 18,
+                        centered: false,
+                        marquee: showsExpandedArtwork
+                    )
+                    PlayerArtistLink(
+                        font: .system(size: showsExpandedArtwork ? 17 : 15),
+                        opacity: 0.6
+                    )
+                }
+                .frame(width: textWidth, alignment: .leading)
+                .clipped()
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("immersiveTrackMetadata")
+
+                Color.clear.frame(width: 13, height: 1)
 
             if let track = player.currentTrack {
                 TrackFavoriteStarButton(
@@ -2795,6 +2885,7 @@ private struct CompactTrackHeader: View {
                     onControlsInteraction: onControlsInteraction,
                     glassStyle: true
                 )
+                Color.clear.frame(width: 5, height: 1)
                 Menu {
                     Group {
                     let liked = TrackFavoriteAction.isLiked(track)
@@ -2894,13 +2985,13 @@ private struct CompactTrackHeader: View {
                             Image(systemName: "ellipsis")
                                 .font(.system(size: 20, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.88))
-                                .frame(width: 36, height: 36)
+                                .frame(width: 33, height: 33)
                                 .glassEffect(.regular.interactive(), in: Circle())
                         } else {
                             Image(systemName: "ellipsis")
                                 .font(.system(size: 20, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.88))
-                                .frame(width: 36, height: 36)
+                                .frame(width: 33, height: 33)
                                 .artistGlass(interactive: true, in: Circle())
                         }
                     }
@@ -2911,7 +3002,10 @@ private struct CompactTrackHeader: View {
                 .accessibilityLabel("更多操作")
                 .accessibilityIdentifier("immersiveMoreMenu")
             }
+            }
+            .animation(ImmersiveArtworkTransition.animation, value: showsExpandedArtwork)
         }
+        .frame(height: ImmersiveArtworkTransition.compactArtworkDimension)
         .modifier(HeaderMorphModifier(namespace: morphNamespace))
         .accessibilityElement(children: .contain)
         .contentShape(Rectangle())
@@ -3196,27 +3290,19 @@ private struct CompactSecondaryControls: View {
                     .foregroundStyle(showsQueue ? Color.black.opacity(0.85) : .white.opacity(0.65))
                     .frame(width: 36, height: 36)
                     .background(showsQueue ? Color.white : Color.clear, in: Circle())
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    // 模式徽标紧贴队列图标右上角（官方同款）：
+                    // 参考图量测徽标直径≈图标宽的 0.80 倍、
+                    // 圆心位于图标右上角外侧（右 0.45 图标宽、
+                    // 上 0.54 图标高）。徽标挂在图标本体上定位；
+                    // 此前挂在整格 maxWidth 容器右上角，导致
+                    // 徽标漂移到格子右缘（图2/图3 残影根因）。
                     .overlay(alignment: .topTrailing) {
-                        HStack(spacing: 1) {
-                            if player.shuffleEnabled {
-                                Image(systemName: "shuffle")
-                            }
-                            if player.repeatMode != .off {
-                                Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
-                            }
-                            if player.autoPlayEnabled {
-                                Image(systemName: "infinity")
-                            }
-                            if player.crossfadeEnabled {
-                                CrossfadeGlyph(color: showsQueue ? Color.black.opacity(0.85) : Theme.accent)
-                                    .frame(width: 13, height: 9)
-                            }
+                        if let badgeSymbol {
+                            queueModeBadge(symbol: badgeSymbol)
+                                .offset(x: 13, y: -9)
                         }
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(showsQueue ? Color.black.opacity(0.85) : Theme.accent)
-                        .offset(x: 2, y: 2)
                     }
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.pressable)
@@ -3242,26 +3328,90 @@ private struct CompactSecondaryControls: View {
         .accessibilityLabel(label)
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
+
+    private var badgeSymbol: String? {
+        QueueModeBadge.symbol(player: player)
+    }
+
+    private func queueModeBadge(symbol: String) -> some View {
+        QueueModeBadge(symbol: symbol, showsQueue: showsQueue)
+    }
+}
+
+/// 队列按钮模式徽标：白色实心圆 + 深色字形，紧贴队列
+/// 图标右上角。字形优先级：随机 > 循环（单曲 repeat.1）
+/// > 自动续播；全关无徽标；自动过渡不进徽标。队列打开
+/// 态按钮本体为白圆时加一圈浅描边区分徽标边缘。
+private struct QueueModeBadge: View {
+    let symbol: String
+    var showsQueue: Bool = false
+
+    static func symbol(player: PlayerService) -> String? {
+        if player.shuffleEnabled { return "shuffle" }
+        switch player.repeatMode {
+        case .one: return "repeat.1"
+        case .all: return "repeat"
+        case .off: break
+        }
+        if player.autoPlayEnabled { return "infinity" }
+        return nil
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(.white)
+            if showsQueue {
+                Circle()
+                    .strokeBorder(.black.opacity(0.14), lineWidth: 0.5)
+            }
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.black.opacity(0.85))
+        }
+        .frame(width: 18, height: 18)
+        .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+        .allowsHitTesting(false)
+    }
+}
+
+/// 播放模式切换后的官方同款说明横幅数据。
+private struct ModeBanner: Equatable {
+    enum Kind: Equatable {
+        case shuffle, repeatAll, repeatOne, autoPlay, transition
+    }
+
+    let kind: Kind
+    let title: String
+    let subtitle: String
 }
 
 private struct CompactQueueContent: View {
     @EnvironmentObject private var player: PlayerService
 
+    @State private var modeBanner: ModeBanner?
+    @State private var bannerDismissTask: Task<Void, Never>?
+
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
-            // Apple Music 四胶囊：随机 / 循环 / 自动续播 / 歌曲过渡。
-            HStack(spacing: 10) {
+            // Apple Music 四胶囊：随机 / 循环 / 自动续播 / 自动过渡。
+            // 量测（图1，3px/pt）：胶囊高 114px=38pt、间距
+            // 40px≈13pt、圆角为半高、图标字形高约 19pt；
+            // 胶囊宽随内容区等分（官方 251px≈84pt、边距
+            // 98px≈32.7pt，Cyanic 头部边距 24pt，故宽等分
+            // 约 88pt、两端与头部封面对齐）。
+            HStack(spacing: 13) {
                 modeButton(
                     label: player.shuffleEnabled ? "关闭随机播放" : "随机播放",
                     isActive: player.shuffleEnabled,
-                    action: player.toggleShuffle
+                    action: toggleShuffleWithBanner
                 ) {
                     Image(systemName: "shuffle")
                 }
                 modeButton(
                     label: repeatLabel,
                     isActive: player.repeatMode != .off,
-                    action: player.cycleRepeatMode
+                    action: cycleRepeatWithBanner
                 ) {
                     Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
                 }
@@ -3269,16 +3419,16 @@ private struct CompactQueueContent: View {
                     label: player.autoPlayEnabled ? "关闭自动续播" : "自动续播",
                     isActive: player.autoPlayEnabled,
                     isEnabled: player.autoPlayAvailable,
-                    action: player.toggleAutoPlay
+                    action: toggleAutoPlayWithBanner
                 ) {
                     Image(systemName: "infinity")
                 }
                 modeButton(
-                    label: player.crossfadeEnabled ? "关闭歌曲过渡" : "歌曲过渡",
+                    label: player.crossfadeEnabled ? "关闭自动过渡" : "自动过渡",
                     isActive: player.crossfadeEnabled,
-                    action: player.toggleCrossfade
+                    action: toggleTransitionWithBanner
                 ) {
-                    CrossfadeGlyph(color: player.crossfadeEnabled ? Color.black.opacity(0.76) : .white.opacity(0.76))
+                    AutoTransitionGlyph(height: 17, onLight: player.crossfadeEnabled)
                 }
             }
 
@@ -3357,6 +3507,20 @@ private struct CompactQueueContent: View {
             }
         }
         .padding(.top, 6)
+        // 模式说明横幅：覆盖在胶囊行下方的列表上方，不挤压
+        // 布局；队列关闭时本视图消失、横幅随之消失。
+        .overlay(alignment: .top) {
+            if let modeBanner {
+                modeBannerView(modeBanner)
+                    .padding(.top, 54)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: modeBanner)
+        .onDisappear {
+            bannerDismissTask?.cancel()
+            bannerDismissTask = nil
+        }
     }
 
     private var repeatLabel: String {
@@ -3376,15 +3540,15 @@ private struct CompactQueueContent: View {
     ) -> some View {
         Button(action: action) {
             glyph()
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(
                     isActive
-                        ? Color.black.opacity(0.76)
-                        : .white.opacity(isEnabled ? 0.76 : 0.30)
+                        ? Color.black.opacity(0.85)
+                        : .white.opacity(isEnabled ? 1 : 0.30)
                 )
-                .frame(maxWidth: .infinity, minHeight: 42)
+                .frame(maxWidth: .infinity, minHeight: 38)
                 .background(
-                    isActive ? AnyShapeStyle(.white.opacity(0.66)) : AnyShapeStyle(.white.opacity(0.1)),
+                    isActive ? AnyShapeStyle(.white.opacity(0.96)) : AnyShapeStyle(.white.opacity(0.14)),
                     in: Capsule()
                 )
         }
@@ -3393,36 +3557,178 @@ private struct CompactQueueContent: View {
         .accessibilityLabel(label)
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
+
+    // MARK: - 模式切换与说明横幅
+
+    private func toggleShuffleWithBanner() {
+        player.toggleShuffle()
+        showModeBanner(player.shuffleEnabled
+            ? ModeBanner(kind: .shuffle, title: "随机播放已打开", subtitle: "歌曲将以随机顺序播放。")
+            : ModeBanner(kind: .shuffle, title: "随机播放已关闭", subtitle: "歌曲将按顺序播放。"))
+    }
+
+    private func cycleRepeatWithBanner() {
+        player.cycleRepeatMode()
+        switch player.repeatMode {
+        case .all:
+            showModeBanner(ModeBanner(kind: .repeatAll, title: "循环播放已打开", subtitle: "播放列表将循环播放。"))
+        case .one:
+            showModeBanner(ModeBanner(kind: .repeatOne, title: "单曲循环已打开", subtitle: "当前歌曲将重复播放。"))
+        case .off:
+            showModeBanner(ModeBanner(kind: .repeatAll, title: "循环播放已关闭", subtitle: "播放列表播完后将停止播放。"))
+        }
+    }
+
+    private func toggleAutoPlayWithBanner() {
+        // 续播不可用时按钮已置灰禁用，不弹横幅。
+        guard player.autoPlayAvailable else { return }
+        player.toggleAutoPlay()
+        showModeBanner(player.autoPlayEnabled
+            ? ModeBanner(kind: .autoPlay, title: "自动续播已打开", subtitle: "播放列表结束后将继续播放相似歌曲。")
+            : ModeBanner(kind: .autoPlay, title: "自动续播已关闭", subtitle: "播放列表结束后将停止播放。"))
+    }
+
+    private func toggleTransitionWithBanner() {
+        player.toggleCrossfade()
+        showModeBanner(player.crossfadeEnabled
+            ? ModeBanner(kind: .transition, title: "自动过渡已打开", subtitle: "歌曲将无缝过渡至下一首。")
+            : ModeBanner(kind: .transition, title: "自动过渡已关闭", subtitle: "歌曲之间将直接切换。"))
+    }
+
+    private func showModeBanner(_ banner: ModeBanner) {
+        bannerDismissTask?.cancel()
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+            modeBanner = banner
+        }
+        bannerDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3.5))
+            guard !Task.isCancelled else { return }
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                modeBanner = nil
+            }
+        }
+    }
+
+    private func dismissModeBanner() {
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+            modeBanner = nil
+        }
+    }
+
+    /// 官方同款横幅（图1量测，3px/pt）：高 226px≈75pt、
+    /// 大圆角约 30pt、深色近黑底；左侧模式图标高约 27pt；
+    /// 标题字形高 56px≈19pt semibold、副标题约 15pt 灰色；
+    /// 右上 × 关闭钮。
+    private func modeBannerView(_ banner: ModeBanner) -> some View {
+        HStack(spacing: 14) {
+            modeBannerIcon(banner.kind)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(banner.title)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text(banner.subtitle)
+                    .font(.system(size: 15))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+
+            Spacer(minLength: 8)
+
+            Button(action: dismissModeBanner) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel("关闭提示")
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 10)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, minHeight: 75, alignment: .leading)
+        .background(
+            Color.black.opacity(0.88),
+            in: RoundedRectangle(cornerRadius: 30, style: .continuous)
+        )
+        .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
+        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private func modeBannerIcon(_ kind: ModeBanner.Kind) -> some View {
+        switch kind {
+        case .shuffle:
+            Image(systemName: "shuffle")
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(.white)
+        case .repeatAll:
+            Image(systemName: "repeat")
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(.white)
+        case .repeatOne:
+            Image(systemName: "repeat.1")
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(.white)
+        case .autoPlay:
+            Image(systemName: "infinity")
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(.white)
+        case .transition:
+            AutoTransitionGlyph(height: 27, onLight: false)
+        }
+    }
 }
 
-/// 歌曲过渡（交叉淡入淡出）字形：两条交叉曲线，与 Apple Music
-/// 队列按钮一致。SF Symbols 无同款符号，用 Path 自绘。
-private struct CrossfadeGlyph: View {
-    var color: Color = .white
+/// 自动过渡字形（Apple Music 官方）：两个横向重叠的圆，
+/// 左圆描边、右圆实心带中心孔。SF Symbols 无同款符号，
+/// 用 Path 自绘；onLight 为白底胶囊上的深色版，onDark
+/// 为深色胶囊/横幅上的白色版。量测（图1，3px/pt）：
+/// 字形 83×49px≈27.7×16.3pt，圆径 16.3pt、圆心距
+/// 11.4pt、描边 2.3pt、中心孔径为圆径的 0.36 倍。
+private struct AutoTransitionGlyph: View {
+    var height: CGFloat = 17
+    var onLight: Bool = false
 
     var body: some View {
         Canvas { context, size in
-            let w = size.width
-            let h = size.height
-            var fadeOut = Path()
-            fadeOut.move(to: CGPoint(x: w * 0.08, y: h * 0.28))
-            fadeOut.addCurve(
-                to: CGPoint(x: w * 0.92, y: h * 0.74),
-                control1: CGPoint(x: w * 0.45, y: h * 0.28),
-                control2: CGPoint(x: w * 0.55, y: h * 0.74)
+            let d = size.height
+            let r = d / 2
+            let centerDistance = d * 0.70
+            let leftCenter = CGPoint(x: r, y: r)
+            let rightCenter = CGPoint(x: r + centerDistance, y: r)
+            let ringColor: Color = onLight ? .black.opacity(0.35) : .white.opacity(0.55)
+            let fillColor: Color = onLight ? .black.opacity(0.82) : .white
+
+            let ringLineWidth = d * 0.14
+            var ring = Path()
+            ring.addEllipse(in: CGRect(
+                x: leftCenter.x - r + ringLineWidth / 2,
+                y: leftCenter.y - r + ringLineWidth / 2,
+                width: d - ringLineWidth, height: d - ringLineWidth
+            ))
+            context.stroke(
+                ring,
+                with: .color(ringColor),
+                style: StrokeStyle(lineWidth: ringLineWidth)
             )
-            var fadeIn = Path()
-            fadeIn.move(to: CGPoint(x: w * 0.08, y: h * 0.74))
-            fadeIn.addCurve(
-                to: CGPoint(x: w * 0.92, y: h * 0.28),
-                control1: CGPoint(x: w * 0.45, y: h * 0.74),
-                control2: CGPoint(x: w * 0.55, y: h * 0.28)
-            )
-            let style = StrokeStyle(lineWidth: 1.8, lineCap: .round)
-            context.stroke(fadeOut, with: .color(color), style: style)
-            context.stroke(fadeIn, with: .color(color), style: style)
+
+            var disc = Path()
+            disc.addEllipse(in: CGRect(
+                x: rightCenter.x - r, y: rightCenter.y - r,
+                width: d, height: d
+            ))
+            let holeR = r * 0.36
+            disc.addEllipse(in: CGRect(
+                x: rightCenter.x - holeR, y: rightCenter.y - holeR,
+                width: holeR * 2, height: holeR * 2
+            ))
+            context.fill(disc, with: .color(fillColor), style: FillStyle(eoFill: true))
         }
-        .frame(width: 22, height: 16)
+        .frame(width: height * 1.70, height: height)
     }
 }
 
@@ -4043,6 +4349,7 @@ private struct PlayerTitleRow: View {
                         .font(.system(size: titleSize, weight: .bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .truncationMode(.tail)
                     if isVIP { VIPBadge(level: vipLevel) }
                 }
@@ -4138,60 +4445,80 @@ private struct PlayerMarqueeText: View {
         } else {
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
-                let overflows = needed > width + 2
-                ZStack(alignment: .leading) {
-                    if overflows {
-                        // 走系统原生帧率（nil = 每 vsync、ProMotion
-                        // 自适应）；暂停播放或退到后台时停表，静态
-                        // 界面不持续提交帧。
-                        TimelineView(.animation(minimumInterval: nil,
-                                                paused: scenePhase != .active)) { timeline in
-                            let gap = max(72, width * 0.5)
-                            let travel = needed + gap
-                            let duration = max(4.0, Double(travel) / 32)
-                            let phase = max(0, timeline.date.timeIntervalSince(scrollStartedAt))
-                                .truncatingRemainder(dividingBy: duration + 1.5)
-                            let shift = CGFloat(max(0, phase - 1.5) / duration) * travel
-                            HStack(spacing: gap) {
-                                marqueeLabel
-                                marqueeLabel
-                            }
+                // 先缩小字号尽量一屏显示全（下限 0.85 倍）；
+                // 缩到下限仍放不下才跑马灯。
+                let fitScale = width / needed
+                if fitScale >= 0.85 {
+                    Text(text)
+                        .font(font)
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(width: width, alignment: centered ? .center : .leading)
+                } else {
+                    // 跑马灯只在文本列内往返：起始完整显示开头
+                    // 停顿 1.5 秒 → 左滚到末尾完整可见 → 停顿
+                    // 1.5 秒 → 回到起始。走系统原生帧率，退到
+                    // 后台停表。
+                    let scaledNeeded = needed * 0.85
+                    let distance = max(scaledNeeded - width, 1)
+                    TimelineView(.animation(minimumInterval: nil,
+                                            paused: scenePhase != .active)) { timeline in
+                        let scrollDuration = max(1.2, Double(distance) / 32)
+                        let cycle = 1.5 + scrollDuration + 1.5
+                        let phase = max(0, timeline.date.timeIntervalSince(scrollStartedAt))
+                            .truncatingRemainder(dividingBy: cycle)
+                        let shift: CGFloat = phase < 1.5
+                            ? 0
+                            : phase < 1.5 + scrollDuration
+                                ? CGFloat((phase - 1.5) / scrollDuration) * distance
+                                : distance
+                        let fade = min(12 / width, 0.2)
+                        Text(text)
+                            .font(scaledFont)
+                            .foregroundStyle(color)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(width: width, alignment: .leading)
                             .offset(x: -shift)
-                        }
-                    } else {
-                        marqueeLabel
-                            .frame(width: width, alignment: centered ? .center : .leading)
+                            .clipped()
+                            .mask {
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: .clear, location: 0),
+                                        .init(color: .black, location: shift > 1 ? fade : 0),
+                                        .init(color: .black, location: shift < distance - 1 ? 1 - fade : 1),
+                                        .init(color: .clear, location: 1)
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            }
                     }
+                    .frame(width: width, height: geo.size.height, alignment: .leading)
+                    .clipped()
+                    .onChange(of: width) { _ in scrollStartedAt = Date() }
                 }
-                .frame(width: width, height: geo.size.height, alignment: .leading)
-                .clipped()
-                .mask {
-                    if overflows {
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0),
-                                .init(color: .black, location: 0.06),
-                                .init(color: .black, location: 0.94),
-                                .init(color: .clear, location: 1)
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    } else {
-                        Color.black
-                    }
-                }
-                .onAppear { scrollStartedAt = Date() }
-                .onChange(of: text) { _ in scrollStartedAt = Date() }
-                .onChange(of: width) { _ in scrollStartedAt = Date() }
             }
             .frame(maxWidth: .infinity)
             .frame(height: ceil(uiFont.lineHeight))
+            .onAppear { scrollStartedAt = Date() }
+            .onChange(of: text) { _ in scrollStartedAt = Date() }
         }
     }
 
     private static func measuredWidth(_ text: String, font: PlatformFont) -> CGFloat {
         max(ceil((text as NSString).size(withAttributes: [.font: font]).width), 1)
+    }
+
+    /// 跑马灯用 0.85 倍字号（与静态缩小下限一致）。
+    private var scaledFont: Font {
+        #if os(iOS)
+        let isBold = uiFont.fontDescriptor.symbolicTraits.contains(.traitBold)
+        #else
+        let isBold = uiFont.fontDescriptor.symbolicTraits.contains(.bold)
+        #endif
+        return .system(size: uiFont.pointSize * 0.85, weight: isBold ? .bold : .regular)
     }
 
     private var marqueeLabel: some View {
@@ -4265,14 +4592,16 @@ struct PlayerArtistLink: View {
             // contentShape 把整行歌手名都算作点按区（跑马灯文
             // 字本身只有字形命中），点按优先于头部下滑收回：
             // 点按触发按钮、下滑拖动取消点按并走系统收回。
-            let label = PlayerMarqueeText(
-                track.artistNames,
-                font: font,
-                color: .white.opacity(opacity),
-                centered: centered,
-                uiFont: centered ? .systemFont(ofSize: 13.5) : .systemFont(ofSize: 15)
-            )
-            .contentShape(Rectangle())
+            // 歌手名不跑马灯：先缩小字号尽量显示全，放不下
+            // 尾部省略号截断，左端永不切字。
+            let label = Text(track.artistNames)
+                .font(font)
+                .foregroundStyle(.white.opacity(opacity))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+                .contentShape(Rectangle())
             if track.artists.count == 1 {
                 Button { open(track.artists[0], for: track) } label: { label }
                     .buttonStyle(.plain)
