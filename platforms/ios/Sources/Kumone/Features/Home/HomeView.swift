@@ -1629,21 +1629,18 @@ struct HomeView: View {
         .padding(.top, 16)
     }
 
-    /// LX 平台的功能卡：每日推荐（播该平台官方推荐歌曲队列）、
-    /// LX 漫游、心动模式（本地红心 + 同歌手相似推荐）。
+    /// LX 平台的功能卡：每日推荐（进详情页播该平台官方
+    /// 推荐）、LX 漫游、心动模式（本地红心 + 同歌手相似推荐）。
     private var lxFeatureCards: some View {
         GeometryReader { geo in
             let gap: CGFloat = 10
             let dailyWidth = max((geo.size.width - gap) * 0.56, 168)
             let sideWidth = max(geo.size.width - dailyWidth - gap, 118)
             HStack(alignment: .top, spacing: gap) {
-                Button {
-                    if model.recommendTracks.isEmpty {
-                        FeedbackCenter.shared.show(String(localized: "暂无推荐歌曲"), kind: .failure)
-                    } else {
-                        player.play(tracks: model.recommendTracks, source: .none, context: nil)
-                    }
-                } label: {
+                // 与网易模式同一入口：进每日推荐详情页（页内
+                // 播放/下载），不再点卡直接播放。详情页 LX
+                // 分支按已选平台拉官方推荐，数据口径不变。
+                NavigationLink(value: Destination.daily) {
                     FeatureCard(
                         title: "每日推荐",
                         subtitle: "\(model.activePlatform.displayName)官方推荐",
@@ -1652,6 +1649,7 @@ struct HomeView: View {
                         showsDate: true,
                         size: CGSize(width: dailyWidth, height: 148)
                     )
+                    .libraryZoomSource(Destination.daily.zoomSourceID)
                 }
                 .buttonStyle(.plain)
 
