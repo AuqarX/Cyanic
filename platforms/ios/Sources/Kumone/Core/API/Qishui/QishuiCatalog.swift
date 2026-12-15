@@ -513,6 +513,110 @@ enum QishuiCatalogService {
         return Array(tracks.prefix(max(1, limit)))
     }
 
+    /// 歌手搜索（`/luna/pc/search/artist`，#97 全面性）：
+    /// 与单曲/歌单搜索同签名通道，容错解析 result_groups
+    /// 与扁平两种信封；解析不到返回空由上层派生兜底。
+    static func searchArtists(_ keyword: String, limit: Int = 50) async -> [LXCatalogService.LXArtistSummary] {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let root = try? await QishuiClient.shared.signedGet(
+                path: "/luna/pc/search/artist",
+                extras: ["q": trimmed, "cursor": "0",
+                         "count": String(max(1, min(limit, 50)))],
+                cookie: await currentAccountCookie()) else { return [] }
+        let rows = groupedRows(root, groupIDs: ["artists", "artist"]) ?? searchRows(root)
+        var output: [LXCatalogService.LXArtistSummary] = []
+        var seen = Set<String>()
+        for row in rows {
+            let artist = ((row["entity"] as? [String: Any])?["artist"] as? [String: Any])
+                ?? (row["artist"] as? [String: Any]) ?? row
+            guard let id = QishuiFields.text(artist["id"] ?? artist["artist_id"]),
+                  !id.isEmpty, seen.insert(id).inserted else { continue }
+            output.append(LXCatalogService.LXArtistSummary(
+                id: id,
+                name: QishuiFields.text(artist["name"] ?? artist["title"]) ?? "汽水歌手",
+                avatarURL: QishuiFields.imageURL(artist["avatar"] ?? artist["cover"] ?? artist["url_avatar"]),
+                source: .sd))
+            if output.count >= limit { break }
+        }
+        collectionLog("歌手搜索解析", detail: "rows=\(rows.count) parsed=\(output.count)")
+        return output
+    }
+
+    /// 专辑搜索（`/luna/pc/search/album`，#97 全面性）。
+    static func searchAlbums(_ keyword: String, limit: Int = 50) async -> [LXCatalogService.LXArtistAlbum] {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let root = try? await QishuiClient.shared.signedGet(
+                path: "/luna/pc/search/album",
+                extras: ["q": trimmed, "cursor": "0",
+                         "count": String(max(1, min(limit, 50)))],
+                cookie: await currentAccountCookie()) else { return [] }
+        let rows = groupedRows(root, groupIDs: ["albums", "album"]) ?? searchRows(root)
+        let albums = rows.compactMap { albumSummary(from: $0) }
+        collectionLog("专辑搜索解析", detail: "rows=\(rows.count) parsed=\(albums.count)")
+        return Array(albums.prefix(limit))
+    }
+
+    /// 歌手专辑（`/luna/pc/artists/<id>/albums`，与歌手
+    /// 歌曲同通道游标分页，#97 歌手页专辑分区）。
+    static func artistAlbums(id: String, limit: Int = 100) async -> [LXCatalogService.LXArtistAlbum] {
+        guard !id.isEmpty, id.allSatisfy(\.isNumber) else { return [] }
+        let cookie = await currentAccountCookie()
+        var albums: [LXCatalogService.LXArtistAlbum] = []
+        var seen = Set<String>()
+        var cursor = ""
+        var seenCursors: Set<String> = []
+        while albums.count < limit, seenCursors.count < 10 {
+            seenCursors.insert(cursor)
+            guard let root = try? await QishuiClient.shared.get(
+                path: "/luna/pc/artists/\(id)/albums",
+                extras: ["cursor": cursor, "count": "50"], cookie: cookie) else { break }
+            let body = (root["data"] as? [String: Any]) ?? root
+            let rows = QishuiFields.objects(body["albums"]) + QishuiFields.objects(body["album_list"])
+            for row in rows {
+                guard let album = albumSummary(from: row), seen.insert(album.id).inserted else { continue }
+                albums.append(album)
+                if albums.count >= limit { break }
+            }
+            guard QishuiFields.bool(body["has_more"]) else { break }
+            let next = QishuiFields.text(body["next_cursor"]) ?? ""
+            guard !next.isEmpty, !seenCursors.contains(next) else { break }
+            cursor = next
+        }
+        collectionLog("歌手专辑解析", detail: "parsed=\(albums.count)")
+        return albums
+    }
+
+    private static func albumSummary(from row: [String: Any]) -> LXCatalogService.LXArtistAlbum? {
+        let album = ((row["entity"] as? [String: Any])?["album"] as? [String: Any])
+            ?? (row["album"] as? [String: Any]) ?? row
+        guard let id = QishuiFields.text(album["id"] ?? album["album_id"]), !id.isEmpty else { return nil }
+        let artists = QishuiFields.objects(album["artists"])
+        let artistName = QishuiFields.text(artists.first?["name"])
+            ?? QishuiFields.text(album["artist_name"] ?? album["singer_name"]) ?? ""
+        return LXCatalogService.LXArtistAlbum(
+            id: id,
+            name: QishuiFields.text(album["name"] ?? album["title"]) ?? "汽水专辑",
+            coverURL: QishuiFields.imageURL(album["cover"] ?? album["url_cover"] ?? album["cover_url"]),
+            songCount: QishuiFields.int(album["track_count"] ?? album["song_count"] ?? album["count_tracks"]),
+            artistName: artistName,
+            source: .sd)
+    }
+
+    private static func groupedRows(_ root: [String: Any], groupIDs: [String]) -> [[String: Any]]? {
+        for group in QishuiFields.objects(root["result_groups"]) {
+            guard let id = QishuiFields.text(group["id"]),
+                  groupIDs.contains(where: { id == $0 || id.hasPrefix($0) }) else { continue }
+            let rows = QishuiFields.objects(group["data"])
+            if !rows.isEmpty { return rows }
+        }
+        if let data = root["data"] as? [String: Any] {
+            return groupedRows(data, groupIDs: groupIDs)
+        }
+        return nil
+    }
+
     static func searchPlaylists(_ keyword: String, limit: Int = 30, offset: Int = 0,
                                 credential: QishuiCredential? = nil) async throws -> [PlaylistSummary] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)

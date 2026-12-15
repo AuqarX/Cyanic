@@ -224,7 +224,6 @@ struct NowPlayingView: View {
 
                     if !(isCompact && settings.nowPlayingMode == .immersive) {
                         TrackFavoriteStarButton(
-                            controlsHidden: controlsHidden,
                             onControlsInteraction: { noteControlsInteraction() },
                             showsBackground: moreMenuShowsBackground
                         )
@@ -2115,16 +2114,13 @@ struct NowPlayingView: View {
                 lastControlsInteraction = Date()
             }
         } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .background {
-                    Circle()
-                        .fill(.white.opacity(moreMenuShowsBackground ? 0.14 : 0))
-                        .frame(width: 33, height: 33)
-                }
-                .contentShape(Circle())
+            // 与星星同组件同直径（44pt 圆）。
+            PlayerCircleGlyph(glass: false,
+                              fillOpacity: moreMenuShowsBackground ? 0.14 : 0) {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
         }
         .buttonStyle(.pressable)
         .accessibilityLabel("更多播放操作")
@@ -2433,21 +2429,18 @@ private struct LyricsTranslationToggleButton: View {
             Button {
                 AppSettings.shared.lyricsTranslationEnabled.toggle()
             } label: {
-                // 容器与 ••• 同直径 33pt（命中区外层补足）。
-                // 开启翻译：实心白字形；关闭：空心白字形。
-                Group {
-                    if #available(iOS 26.0, macOS 26.0, *) {
-                        translateGlyph(enabled: enabled)
-                            .frame(width: 33, height: 33)
-                            .glassEffect(.regular.interactive(), in: Circle())
-                    } else {
-                        translateGlyph(enabled: enabled)
-                            .frame(width: 33, height: 33)
-                            .artistGlass(interactive: true, in: Circle())
-                    }
+                // 与 ••• 同组件同直径（44pt 视觉圆）。字形为
+                // 用户基准图提取的模板图（图5：左气泡描边+A、
+                // 右气泡实心+文镂空；描边版右气泡改描边+文
+                // 描边），字形宽占圆径 0.72（图5 量测），
+                // 画布内占比 0.86，故图框 37pt。
+                PlayerCircleGlyph {
+                    Image(enabled ? "TranslateGlyphFilled" : "TranslateGlyphOutline")
+                        .resizable()
+                        .scaledToFit()
+                        .foregroundStyle(.white)
+                        .frame(width: 37, height: 37)
                 }
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
             }
             .buttonStyle(.pressable)
             // 遮蔽歌词列祖先长按（切换歌词样式），长按按钮不误触发。
@@ -2458,60 +2451,39 @@ private struct LyricsTranslationToggleButton: View {
         }
     }
 
-    @ViewBuilder
-    private func translateGlyph(enabled: Bool) -> some View {
-        if enabled {
-            TranslateFilledGlyph()
-        } else {
-            Image(systemName: "translate")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
-        }
-    }
 }
 
-/// 翻译实心字形：SF Symbols 的 translate 无 fill 变体，
-/// 自绘双气泡填充 + A/文字形镂空（destinationOut），
-/// 与空心版同一轮廓。开启翻译时显示。
-private struct TranslateFilledGlyph: View {
+/// 播放页圆钮共享组件：视觉圆直径恒 44pt（与命中区一致），
+/// 星星 / ••• / 翻译共用同一组件，保证同尺寸同材质
+///（#97 真机量测：旧实现星星圆 33pt、••• 玻璃圆实际
+/// 渲染 44pt，两圆不等大）。
+private struct PlayerCircleGlyph<Content: View>: View {
+    /// true 走液态玻璃圆；false 走白色低透明圆底。
+    var glass: Bool = true
+    var fillOpacity: Double = 0.14
+    @ViewBuilder var content: Content
+
     var body: some View {
         ZStack {
-            TranslateBubbleShape()
-                .fill(.white)
-                .frame(width: 15, height: 12)
-                .offset(x: -4.5, y: -4)
-            TranslateBubbleShape()
-                .fill(.white)
-                .frame(width: 16, height: 13)
-                .offset(x: 4, y: 3.5)
-            Text("A")
-                .font(.system(size: 8, weight: .bold))
-                .offset(x: -4.5, y: -4.5)
-                .blendMode(.destinationOut)
-            Text("文")
-                .font(.system(size: 8, weight: .bold))
-                .offset(x: 4, y: 3)
-                .blendMode(.destinationOut)
+            if glass {
+                if #available(iOS 26.0, macOS 26.0, *) {
+                    Color.clear
+                        .frame(width: 44, height: 44)
+                        .glassEffect(.regular.interactive(), in: Circle())
+                } else {
+                    Color.clear
+                        .frame(width: 44, height: 44)
+                        .artistGlass(interactive: true, in: Circle())
+                }
+            } else {
+                Circle()
+                    .fill(.white.opacity(fillOpacity))
+                    .frame(width: 44, height: 44)
+            }
+            content
         }
-        .compositingGroup()
-        .frame(width: 24, height: 20)
-    }
-}
-
-/// 带尾巴的气泡轮廓（圆角矩形 + 左下小尾）。
-private struct TranslateBubbleShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let body = CGRect(
-            x: rect.minX, y: rect.minY,
-            width: rect.width, height: rect.height * 0.82
-        )
-        path.addRoundedRect(in: body, cornerSize: CGSize(width: 3.5, height: 3.5))
-        path.move(to: CGPoint(x: rect.minX + rect.width * 0.18, y: body.maxY - 1))
-        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.18, y: rect.maxY))
-        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.42, y: body.maxY - 1))
-        path.closeSubpath()
-        return path
+        .frame(width: 44, height: 44)
+        .contentShape(Circle())
     }
 }
 
@@ -2666,20 +2638,18 @@ private struct TrackFavoriteStarButton: View {
     @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
     @State private var isToggling = false
 
-    var controlsHidden: Bool = false
     var onControlsInteraction: (() -> Void)? = nil
     /// 与 ••• 同款玻璃圆（沉浸头部）或暗色圆底（右上悬浮区）。
     var glassStyle: Bool = false
     var showsBackground: Bool = true
 
     var body: some View {
-        if let track = player.currentTrack, !controlsHidden {
+        // 收藏按钮不参与无操作渐隐（#97 用户要求）：控件
+        // 渐隐后星星始终可见可点，点按直接收藏/取消并
+        // 顺带重置渐隐计时。
+        if let track = player.currentTrack {
             let liked = TrackFavoriteAction.isLiked(track)
             Button {
-                if controlsHidden {
-                    onControlsInteraction?()
-                    return
-                }
                 onControlsInteraction?()
                 guard !isToggling else { return }
                 isToggling = true
@@ -2689,32 +2659,15 @@ private struct TrackFavoriteStarButton: View {
                     isToggling = false
                 }
             } label: {
-                Group {
-                    if glassStyle {
-                        if #available(iOS 26.0, macOS 26.0, *) {
-                            starGlyph(liked: liked)
-                                .glassEffect(.regular.interactive(), in: Circle())
-                        } else {
-                            starGlyph(liked: liked)
-                                .artistGlass(interactive: true, in: Circle())
-                        }
-                    } else {
-                        starGlyph(liked: liked)
-                            .background {
-                                Circle()
-                                    .fill(.white.opacity(showsBackground ? 0.14 : 0))
-                                    .frame(width: 33, height: 33)
-                            }
-                    }
+                PlayerCircleGlyph(glass: glassStyle,
+                                  fillOpacity: showsBackground ? 0.14 : 0) {
+                    starGlyph(liked: liked)
                 }
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
             }
             .buttonStyle(.pressable)
             .accessibilityLabel(liked ? "取消收藏" : "收藏歌曲")
             .accessibilityAddTraits(liked ? .isSelected : [])
             .accessibilityIdentifier("trackFavoriteStar")
-            .transition(.opacity)
             // 官方喜欢索引未回读过的平台，切歌时补回读一次，
             // 星星随后按官方状态亮/灭（回读失败保持本地镜像）。
             .task(id: track.playbackKey) {
@@ -2728,14 +2681,11 @@ private struct TrackFavoriteStarButton: View {
     }
 
     private func starGlyph(liked: Bool) -> some View {
-        // 与 ••• 同直径（官方量测两圆均 99px=33pt），
-        // 星形字形 65×62px≈21.7×20.7pt。已收藏实心白、
-        // 未收藏空心白。
+        // 圆由 PlayerCircleGlyph 统一 44pt；星形字形 20pt。
+        // 已收藏实心白、未收藏空心白。
         Image(systemName: liked ? "star.fill" : "star")
             .font(.system(size: 20, weight: .semibold))
             .foregroundStyle(.white)
-            .frame(width: 33, height: 33)
-            .contentShape(Circle())
     }
 }
 
@@ -2901,7 +2851,6 @@ private struct CompactTrackHeader: View {
 
             if let track = player.currentTrack {
                 TrackFavoriteStarButton(
-                    controlsHidden: controlsHidden,
                     onControlsInteraction: onControlsInteraction,
                     glassStyle: true
                 )
@@ -2998,25 +2947,12 @@ private struct CompactTrackHeader: View {
                     .onAppear { menuOpen?.wrappedValue = true }
                     .onDisappear { menuOpen?.wrappedValue = false }
                 } label: {
-                    // 官方同款：••• 在液态玻璃圆内（命中区
-                    // 仍 44pt）。
-                    Group {
-                        if #available(iOS 26.0, macOS 26.0, *) {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 20, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.88))
-                                .frame(width: 33, height: 33)
-                                .glassEffect(.regular.interactive(), in: Circle())
-                        } else {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 20, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.88))
-                                .frame(width: 33, height: 33)
-                                .artistGlass(interactive: true, in: Circle())
-                        }
+                    // 与星星同组件同直径（44pt 液态玻璃圆）。
+                    PlayerCircleGlyph {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.88))
                     }
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
                 .accessibilityLabel("更多操作")

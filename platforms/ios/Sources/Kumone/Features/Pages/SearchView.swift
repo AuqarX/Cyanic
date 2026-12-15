@@ -1,4 +1,20 @@
 import SwiftUI
+
+/// 搜索耗时诊断（#97）：每平台记录「发出→单曲首屏→
+/// 综合全部完成」毫秒数，进 App 日志供真机日志核对
+/// 提速效果（定性验收，不编造数字）。
+enum SearchTimingLog {
+    static func log(platform: LXCatalogPlatform, keyword: String,
+                    phase: String, startedAt: ContinuousClock.Instant) {
+        let elapsed = startedAt.duration(to: ContinuousClock.now)
+        let ms = SearchRequestLog.milliseconds(elapsed)
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "搜索", message: "搜索耗时",
+                detail: "platform=\(platform.rawValue) keyword=\(keyword) phase=\(phase) elapsed=\(ms)ms")
+        }
+    }
+}
 #if os(iOS)
 import UIKit
 #endif
@@ -122,6 +138,33 @@ final class SearchViewModel: ObservableObject {
     /// Song-result depth already fetched for the current query+platform,
     /// so the artist/album tabs can reuse it instead of re-searching.
     private var loadedSongLimit = 0
+    /// Playlist-result depth, same reuse contract as songs (#97:
+    /// 综合页 30 条后切歌单页只补拉，不再全量重拉；深度单调
+    /// 守卫防浅结果覆盖深结果）。
+    private var loadedPlaylistLimit = 0
+    /// 分页状态（#97）：分类页触底加载更多，页大小 50，
+    /// 平台返回不足一页即耗尽。
+    @Published private(set) var isLoadingMoreSongs = false
+    @Published private(set) var songsExhausted = false
+    @Published private(set) var isLoadingMorePlaylists = false
+    @Published private(set) var playlistsExhausted = false
+    private var songPage = 1
+    private var playlistPage = 1
+    /// 上次已防抖的关键词：切分类/切平台而词未变时跳过
+    /// 防抖立即加载（#97 提速，405 治理只约束新关键词）。
+    private var lastDebouncedQuery: String?
+    /// 平台歌手/专辑真搜索结果（#97）：rebuildMetadata
+    /// 重建派生数据时排前保留，分页不冲掉。
+    private var searchedArtists: [ArtistResult] = []
+    private var searchedAlbums: [AlbumResult] = []
+
+    func shouldDebounce(query: String) -> Bool {
+        lastDebouncedQuery != query
+    }
+
+    func markDebounced(query: String) {
+        lastDebouncedQuery = query
+    }
     /// Loads currently in flight, keyed by platform|query|tab, so the
     /// debounced task and an explicit submit cannot double-send.
     private var inFlightKeys: Set<String> = []
@@ -150,6 +193,13 @@ final class SearchViewModel: ObservableObject {
         var playlists: [LXPlaylistSummary]
         var loadedTabs: Set<Tab>
         var loadedSongLimit: Int
+        var loadedPlaylistLimit: Int
+        var songPage: Int
+        var playlistPage: Int
+        var songsExhausted: Bool
+        var playlistsExhausted: Bool
+        var searchedArtists: [ArtistResult]
+        var searchedAlbums: [AlbumResult]
         var storedAt: Date
     }
 
@@ -236,7 +286,14 @@ final class SearchViewModel: ObservableObject {
         resultCache[key] = CachedSearchState(
             songs: songs, artists: artists, albums: albums,
             playlists: playlists, loadedTabs: loadedTabs,
-            loadedSongLimit: loadedSongLimit, storedAt: Date())
+            loadedSongLimit: loadedSongLimit,
+            loadedPlaylistLimit: loadedPlaylistLimit,
+            songPage: songPage, playlistPage: playlistPage,
+            songsExhausted: songsExhausted,
+            playlistsExhausted: playlistsExhausted,
+            searchedArtists: searchedArtists,
+            searchedAlbums: searchedAlbums,
+            storedAt: Date())
         pruneResultCache()
     }
 
@@ -266,6 +323,13 @@ final class SearchViewModel: ObservableObject {
         playlists = snapshot.playlists
         loadedTabs = snapshot.loadedTabs
         loadedSongLimit = snapshot.loadedSongLimit
+        loadedPlaylistLimit = snapshot.loadedPlaylistLimit
+        songPage = snapshot.songPage
+        playlistPage = snapshot.playlistPage
+        songsExhausted = snapshot.songsExhausted
+        playlistsExhausted = snapshot.playlistsExhausted
+        searchedArtists = snapshot.searchedArtists
+        searchedAlbums = snapshot.searchedAlbums
         hasAttemptedSearch = true
     }
 
@@ -287,6 +351,15 @@ final class SearchViewModel: ObservableObject {
         } else {
             loadedTabs.removeAll()
             loadedSongLimit = 0
+            loadedPlaylistLimit = 0
+            songPage = 1
+            playlistPage = 1
+            songsExhausted = false
+            playlistsExhausted = false
+            isLoadingMoreSongs = false
+            isLoadingMorePlaylists = false
+            searchedArtists = []
+            searchedAlbums = []
             songs = []
             artists = []
             albums = []
@@ -346,13 +419,30 @@ final class SearchViewModel: ObservableObject {
             switch tab {
             case .all:
                 // 综合页四分区：单曲（歌手/专辑由单曲元数据
-                // 派生）+ 歌单。歌单独立容错：失败只记分区
-                // 错误，不拖垮整页（见 playlistsError）。
-                try await loadSongs(trimmed: trimmed, limit: 12, force: force)
-                await loadPlaylistsForAll(trimmed: trimmed, force: force)
+                // 派生）+ 歌单，两路并行（#97 提速；网易云
+                // 歌单路延迟 120ms 起跑，两路并发仍在信号量
+                // ≤3 与退避门之内，405 治理不回归）。歌单
+                // 独立容错：失败只记分区错误，不拖垮整页。
+                let allStartedAt = ContinuousClock.now
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask { [weak self] in
+                        guard let self else { return }
+                        try await self.loadSongs(trimmed: trimmed, limit: 20, force: force)
+                    }
+                    group.addTask { [weak self] in
+                        guard let self else { return }
+                        if await self.platform == .wy {
+                            try? await Task.sleep(for: .milliseconds(120))
+                        }
+                        await self.loadPlaylistsForAll(trimmed: trimmed, force: force)
+                    }
+                    try await group.waitForAll()
+                }
+                SearchTimingLog.log(platform: platform, keyword: trimmed,
+                                    phase: "综合全部完成", startedAt: allStartedAt)
                 didLoad = true
             case .songs:
-                try await loadSongs(trimmed: trimmed, limit: 100, force: force)
+                try await loadSongs(trimmed: trimmed, limit: 50, force: force)
                 didLoad = true
             case .artists:
                 if platform == .wy {
@@ -363,17 +453,70 @@ final class SearchViewModel: ObservableObject {
                                      neteaseID: $0.id, source: .wy, avatarURL: $0.picUrl)
                     }
                 } else {
-                    try await loadSongs(trimmed: trimmed, limit: 100, force: force)
+                    // 歌手真搜索（#97 全面性）：平台歌手搜索
+                    // 结果排前，单曲派生补齐覆盖面。
+                    try await loadSongs(trimmed: trimmed, limit: 50, force: force)
+                    guard isCurrentRequest() else { return }
+                    let searched = await LXCatalogService.searchArtists(trimmed, platform: platform, limit: 50)
+                    guard isCurrentRequest() else { return }
+                    if !searched.isEmpty {
+                        searchedArtists = searched.map {
+                            ArtistResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
+                                         neteaseID: nil, source: $0.source,
+                                         avatarURL: $0.avatarURL, providerID: $0.id)
+                        }
+                        rebuildMetadata(from: songs)
+                    }
                 }
                 didLoad = true
             case .albums:
-                try await loadSongs(trimmed: trimmed, limit: 100, force: force)
+                if platform == .wy {
+                    // 网易云专辑真搜索（type 10，#97 全面性）：
+                    // 与单曲派生专辑合并去重，真搜索排前。
+                    try await loadSongs(trimmed: trimmed, limit: 50, force: force)
+                    guard isCurrentRequest() else { return }
+                    if let result = try? await NeteaseAPI.search(trimmed, type: .albums, limit: 100),
+                       isCurrentRequest() {
+                        searchedAlbums = (result.albums ?? []).map {
+                            AlbumResult(id: "wy-\($0.id)", name: $0.name,
+                                        artistName: $0.artists.first?.name ?? "",
+                                        coverURL: $0.picURL,
+                                        neteaseID: $0.id, source: .wy,
+                                        sourceID: String($0.id),
+                                        artistNeteaseID: $0.artists.first?.id)
+                        }
+                        rebuildMetadata(from: songs)
+                    }
+                } else {
+                    // 专辑真搜索（#97 全面性）：平台专辑搜索
+                    // 结果排前，单曲派生补齐。
+                    try await loadSongs(trimmed: trimmed, limit: 50, force: force)
+                    guard isCurrentRequest() else { return }
+                    let searched = await LXCatalogService.searchAlbums(trimmed, platform: platform, limit: 50)
+                    guard isCurrentRequest() else { return }
+                    if !searched.isEmpty {
+                        searchedAlbums = searched.map {
+                            AlbumResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
+                                        artistName: $0.artistName, coverURL: $0.coverURL,
+                                        neteaseID: nil, source: $0.source,
+                                        sourceID: $0.id)
+                        }
+                        rebuildMetadata(from: songs)
+                    }
+                }
                 didLoad = true
             case .playlists:
-                let result = try await LXCatalogService.searchSonglists(trimmed, platform: platform, limit: 100)
+                let result = try await LXCatalogService.searchSonglists(trimmed, platform: platform, limit: 50)
                 guard isCurrentRequest() else { return }
-                playlists = result
+                // 深度单调守卫：浅结果不覆盖已拉深结果。
+                if 50 >= loadedPlaylistLimit || playlists.isEmpty {
+                    playlists = result
+                    loadedPlaylistLimit = 50
+                    playlistPage = 1
+                    playlistsExhausted = result.count < 50
+                }
                 playlistsError = nil
+                prefetchPlaylistCovers()
                 didLoad = true
             }
         } catch is CancellationError {
@@ -414,8 +557,14 @@ final class SearchViewModel: ObservableObject {
         do {
             let result = try await LXCatalogService.searchSonglists(trimmed, platform: platform, limit: 30)
             guard generation == requestGeneration else { return }
-            playlists = result
+            // 深度单调守卫：歌单页已拉 50 时综合页 30 不覆盖。
+            if 30 >= loadedPlaylistLimit || playlists.isEmpty {
+                playlists = result
+                loadedPlaylistLimit = max(loadedPlaylistLimit, 30)
+                playlistsExhausted = result.count < 30
+            }
             playlistsError = nil
+            prefetchPlaylistCovers()
         } catch is CancellationError {
             return
         } catch {
@@ -486,15 +635,100 @@ final class SearchViewModel: ObservableObject {
         }
         // A forced refresh keeps the deepest depth already fetched, so
         // re-submitting on the combined tab cannot shrink the 单曲
-        // tab's 100 results back to 12.
+        // tab's results back to the combined depth.
         let effectiveLimit = max(limit, loadedSongLimit)
         let generation = requestGeneration
+        let startedAt = ContinuousClock.now
         let result = try await LXCatalogService.search(trimmed, platform: platform, limit: effectiveLimit)
         guard generation == requestGeneration else { return }
+        // 深度单调守卫（#97）：并发的浅请求晚落地时不覆盖
+        // 已拉深结果（综合 20 与单曲 50 同代际竞态）。
+        guard effectiveLimit >= loadedSongLimit || songs.isEmpty else { return }
         songs = result
         loadedSongLimit = effectiveLimit
+        songPage = 1
+        songsExhausted = result.count < effectiveLimit
         rebuildMetadata(from: result)
-        if effectiveLimit >= 100 { loadedTabs.insert(.songs) }
+        if effectiveLimit >= 50 { loadedTabs.insert(.songs) }
+        SearchTimingLog.log(platform: platform, keyword: trimmed,
+                            phase: "单曲首屏", startedAt: startedAt)
+        prefetchSongCovers()
+    }
+
+    /// 分类页分页（#97 全面性）：单曲/歌手/专辑页触底拉
+    /// 下一页单曲（歌手/专辑由单曲派生，随之扩充），
+    /// 页大小 50，平台返回不足一页即耗尽；失败保留
+    /// 已加载结果并可重试（哨兵再次出现时重拉）。
+    func loadMoreSongs() async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !songsExhausted, !isLoadingMoreSongs,
+              !songs.isEmpty else { return }
+        isLoadingMoreSongs = true
+        defer { isLoadingMoreSongs = false }
+        let generation = requestGeneration
+        let nextPage = songPage + 1
+        do {
+            let result = try await LXCatalogService.search(
+                trimmed, platform: platform, page: nextPage, limit: 50)
+            guard generation == requestGeneration else { return }
+            var seen = Set(songs.map(\.playbackKey))
+            let fresh = result.filter { seen.insert($0.playbackKey).inserted }
+            songs += fresh
+            songPage = nextPage
+            loadedSongLimit = songs.count
+            songsExhausted = result.count < 50 || fresh.isEmpty
+            rebuildMetadata(from: songs)
+            storeCurrentSnapshot()
+            prefetchSongCovers()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation == requestGeneration else { return }
+            FeedbackCenter.shared.show("加载更多失败：" + error.localizedDescription, kind: .failure)
+        }
+    }
+
+    /// 歌单分类页分页：同单曲口径。
+    func loadMorePlaylists() async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !playlistsExhausted, !isLoadingMorePlaylists,
+              !playlists.isEmpty else { return }
+        isLoadingMorePlaylists = true
+        defer { isLoadingMorePlaylists = false }
+        let generation = requestGeneration
+        let nextPage = playlistPage + 1
+        do {
+            let result = try await LXCatalogService.searchSonglists(
+                trimmed, platform: platform, page: nextPage, limit: 50)
+            guard generation == requestGeneration else { return }
+            var seen = Set(playlists.map { "\($0.source.rawValue)|\($0.id)" })
+            let fresh = result.filter {
+                seen.insert("\($0.source.rawValue)|\($0.id)").inserted
+            }
+            playlists += fresh
+            playlistPage = nextPage
+            loadedPlaylistLimit = playlists.count
+            playlistsExhausted = result.count < 50 || fresh.isEmpty
+            storeCurrentSnapshot()
+            prefetchPlaylistCovers()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard generation == requestGeneration else { return }
+            FeedbackCenter.shared.show("加载更多失败：" + error.localizedDescription, kind: .failure)
+        }
+    }
+
+    /// 首屏封面预取（#97 提速）：结果落地后低优先级预热
+    /// 首屏封面，行视图出现时直接命中缓存。
+    private func prefetchSongCovers() {
+        let urls = songs.prefix(24).compactMap { $0.coverURL?.resizedImageURL(160) }
+        ImageCache.prefetch(urls: urls)
+    }
+
+    private func prefetchPlaylistCovers() {
+        let urls = playlists.prefix(16).compactMap { $0.coverURL?.resizedImageURL(384) }
+        ImageCache.prefetch(urls: urls)
     }
 
     private func isRateLimitError(_ error: Error) -> Bool {
@@ -563,12 +797,19 @@ final class SearchViewModel: ObservableObject {
             ))
         }
 
-        // On NetEase the artists tab holds real artist-search results;
-        // song-derived cards must not overwrite them.
+        // 真搜索结果（#97）排前保留：分页重建派生数据时
+        // 不冲掉平台歌手/专辑真搜索结果。网易云歌手真
+        // 搜索结果直接写 artists（loadedTabs 守卫防覆盖）。
         if !(platform == .wy && loadedTabs.contains(.artists)) {
-            artists = artistResults
+            var seenNames = Set(searchedArtists.map { $0.name.localizedLowercase })
+            artists = searchedArtists + artistResults.filter {
+                seenNames.insert($0.name.localizedLowercase).inserted
+            }
         }
-        albums = albumResults
+        var seenAlbumIDs = Set(searchedAlbums.map { $0.id })
+        albums = searchedAlbums + albumResults.filter {
+            seenAlbumIDs.insert($0.id).inserted
+        }
     }
 
     // Artist cards use the artwork carried by the search payload
@@ -604,6 +845,11 @@ struct SearchView: View {
     /// 长按菜单触发的批量下载（取到曲目后呈现下载页）。
     @State private var downloadSheetTracks: [Track] = []
     @State private var showDownloadSheet = false
+    /// 歌手/专辑/歌单分类页格状/列表切换（#97，全局一份
+    /// 持久化，三类共用；综合页横滑预览恒为卡片）。
+    @AppStorage("cyanic.searchResultLayout") private var resultLayout = "grid"
+
+    private var resultLayoutIsList: Bool { resultLayout == "list" }
     /// 长按菜单触发的歌手简介页。
     @State private var infoArtist: SearchViewModel.ArtistResult?
     /// 收藏/关注切换进行中标记（防连点重复写官方）。
@@ -660,8 +906,15 @@ struct SearchView: View {
                 if trimmedQuery.isEmpty {
                     await model.loadHotKeywords(platform: model.hotPlatform)
                 } else {
-                    try? await Task.sleep(for: .milliseconds(550))
-                    guard !Task.isCancelled else { return }
+                    // 防抖只约束新关键词（#97 提速）：切分类/
+                    // 切平台而词未变时立即加载，不再白等。
+                    // 网易云保留 550ms（405 红线）；其余平台
+                    // 300ms（有在途合并+取消兜底，无 405 风险）。
+                    if model.shouldDebounce(query: trimmedQuery) {
+                        try? await Task.sleep(for: .milliseconds(model.platform == .wy ? 550 : 300))
+                        guard !Task.isCancelled else { return }
+                        model.markDebounced(query: trimmedQuery)
+                    }
                     await model.load(tab: model.tab)
                 }
             }
@@ -965,14 +1218,56 @@ struct SearchView: View {
     /// 拉伸、松手吸附到最近项）。切换只改 model.tab，
     /// 已加载分类数据保留不重发请求。
     private var categoryRow: some View {
-        Picker("搜索分类", selection: $model.tab) {
-            ForEach(SearchViewModel.Tab.allCases) { tab in
-                Text(tab.rawValue).tag(tab)
+        HStack(spacing: 10) {
+            Picker("搜索分类", selection: $model.tab) {
+                ForEach(SearchViewModel.Tab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            // 格状/列表切换钮：仅歌手/专辑/歌单分类页出现。
+            if model.tab == .artists || model.tab == .albums || model.tab == .playlists {
+                Button {
+                    withAnimation(.snappy(duration: 0.3)) {
+                        resultLayout = resultLayoutIsList ? "grid" : "list"
+                    }
+                } label: {
+                    Image(systemName: resultLayoutIsList ? "square.grid.2x2" : "list.bullet")
+                        .font(.system(size: 15, weight: .medium))
+                        .frame(width: 36, height: 36)
+                        .background(.quaternary.opacity(0.4), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(resultLayoutIsList ? "切换为格状" : "切换为列表")
             }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
         .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    /// 分页哨兵：滚到列表底部触发下一页；加载中显示
+    /// 转圈，耗尽后不占位。
+    @ViewBuilder
+    private func loadMoreSentinel(isLoading: Bool, exhausted: Bool,
+                                  load: @escaping () async -> Void) -> some View {
+        if isLoading {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("加载更多…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+        } else if !exhausted {
+            Color.clear
+                .frame(height: 1)
+                .onAppear {
+                    Task { await load() }
+                }
+        }
     }
 
     private func searchErrorState(_ message: String) -> some View {
@@ -1037,6 +1332,21 @@ struct SearchView: View {
                 Shelf(title: "歌单", seeAll: { model.tab = .playlists }) {
                     playlistCards(model.playlists.prefix(8))
                 }
+            } else if model.isLoading, model.playlistsError == nil {
+                // 歌单分区骨架（#97）：单曲先画、歌单在途时
+                // 占位，不再整区弹出跳动。
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionHeader(title: "歌单") { model.tab = .playlists }
+                        .padding(.horizontal, Theme.Layout.contentInset)
+                    HStack(spacing: 12) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(.quaternary.opacity(0.35))
+                                .frame(width: 140, height: 140)
+                        }
+                    }
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                }
             } else if let playlistsError = model.playlistsError {
                 sectionRetryBar(message: playlistsError) {
                     Task { await model.load(tab: .all, force: true) }
@@ -1060,6 +1370,10 @@ struct SearchView: View {
                               registersAlbumZoomSources: true,
                               showsDestinationEntries: true)
                     .padding(.horizontal, Theme.Layout.contentInset - 10)
+                loadMoreSentinel(isLoading: model.isLoadingMoreSongs,
+                                 exhausted: model.songsExhausted) {
+                    await model.loadMoreSongs()
+                }
             }
         case .artists:
             if model.artists.isEmpty, !model.isLoading {
@@ -1067,10 +1381,21 @@ struct SearchView: View {
                                title: "没有找到「\(trimmedQuery)」相关歌手")
                     .frame(minHeight: 300)
             } else {
-                CardGrid(minWidth: 140) {
-                    artistCards(model.artists)
+                if resultLayoutIsList {
+                    artistRows(model.artists)
+                        .padding(.horizontal, Theme.Layout.contentInset)
+                } else {
+                    CardGrid(minWidth: 140) {
+                        artistCards(model.artists)
+                    }
+                    .padding(.horizontal, Theme.Layout.contentInset)
                 }
-                .padding(.horizontal, Theme.Layout.contentInset)
+                if model.platform != .wy {
+                    loadMoreSentinel(isLoading: model.isLoadingMoreSongs,
+                                     exhausted: model.songsExhausted) {
+                        await model.loadMoreSongs()
+                    }
+                }
             }
         case .albums:
             if model.albums.isEmpty, !model.isLoading {
@@ -1078,10 +1403,19 @@ struct SearchView: View {
                                title: "没有找到「\(trimmedQuery)」相关专辑")
                     .frame(minHeight: 300)
             } else {
-                CardGrid {
-                    albumCards(model.albums)
+                if resultLayoutIsList {
+                    albumRows(model.albums)
+                        .padding(.horizontal, Theme.Layout.contentInset)
+                } else {
+                    CardGrid {
+                        albumCards(model.albums)
+                    }
+                    .padding(.horizontal, Theme.Layout.contentInset)
                 }
-                .padding(.horizontal, Theme.Layout.contentInset)
+                loadMoreSentinel(isLoading: model.isLoadingMoreSongs,
+                                 exhausted: model.songsExhausted) {
+                    await model.loadMoreSongs()
+                }
             }
         case .playlists:
             if model.playlists.isEmpty, !model.isLoading {
@@ -1089,10 +1423,19 @@ struct SearchView: View {
                                title: "没有找到「\(trimmedQuery)」相关歌单")
                     .frame(minHeight: 300)
             } else {
-                CardGrid {
-                    playlistCards(model.playlists)
+                if resultLayoutIsList {
+                    playlistRows(model.playlists)
+                        .padding(.horizontal, Theme.Layout.contentInset)
+                } else {
+                    CardGrid {
+                        playlistCards(model.playlists)
+                    }
+                    .padding(.horizontal, Theme.Layout.contentInset)
                 }
-                .padding(.horizontal, Theme.Layout.contentInset)
+                loadMoreSentinel(isLoading: model.isLoadingMorePlaylists,
+                                 exhausted: model.playlistsExhausted) {
+                    await model.loadMorePlaylists()
+                }
             }
         }
     }
@@ -1212,6 +1555,121 @@ struct SearchView: View {
             .buttonStyle(.plain)
             .contextMenu {
                 playlistMenuItems(playlist)
+            }
+        }
+    }
+
+    // MARK: - List rows (格状/列表切换的列表形态)
+
+    private func artistRows(_ items: [SearchViewModel.ArtistResult]) -> some View {
+        LazyVStack(spacing: 0) {
+            ForEach(items) { artist in
+                NavigationLink(value: artistDestination(artist)) {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle().fill(.quaternary.opacity(0.35))
+                            if let url = artist.avatarURL?.resizedImageURL(160) {
+                                CachedAsyncImage(url: url) {
+                                    Image(systemName: "person.crop.circle")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .clipShape(Circle())
+                            } else {
+                                Image(systemName: "person.crop.circle")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(width: 50, height: 50)
+                        .libraryZoomSource(artistDestination(artist).zoomSourceID)
+                        Text(artist.name)
+                            .font(.system(size: 16))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 7)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu { artistMenuItems(artist) }
+                if artist.id != items.last?.id {
+                    Divider().padding(.leading, 62)
+                }
+            }
+        }
+    }
+
+    private func albumRows(_ items: [SearchViewModel.AlbumResult]) -> some View {
+        LazyVStack(spacing: 0) {
+            ForEach(items) { album in
+                NavigationLink(value: albumDestination(album)) {
+                    HStack(spacing: 12) {
+                        CachedAsyncImage(url: album.coverURL?.resizedImageURL(160)) {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(.quaternary.opacity(0.35))
+                        }
+                        .frame(width: 50, height: 50)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .libraryZoomSource(albumDestination(album).zoomSourceID)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(album.name)
+                                .font(.system(size: 16))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(album.artistName)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 7)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu { albumMenuItems(album) }
+                if album.id != items.last?.id {
+                    Divider().padding(.leading, 62)
+                }
+            }
+        }
+    }
+
+    private func playlistRows(_ items: [LXPlaylistSummary]) -> some View {
+        LazyVStack(spacing: 0) {
+            ForEach(items) { playlist in
+                let destination = Destination.lxPlaylist(source: playlist.source, id: playlist.id)
+                NavigationLink(value: destination) {
+                    HStack(spacing: 12) {
+                        CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(160)) {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(.quaternary.opacity(0.35))
+                        }
+                        .frame(width: 50, height: 50)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .libraryZoomSource(destination.zoomSourceID)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(playlist.name)
+                                .font(.system(size: 16))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text([playlist.author,
+                                  playlist.playCount > 0 ? "\(playlist.playCount) 次播放" : nil]
+                                .compactMap { $0 }.joined(separator: " · "))
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 7)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu { playlistMenuItems(playlist) }
+                if playlist.id != items.last?.id {
+                    Divider().padding(.leading, 62)
+                }
             }
         }
     }
@@ -1520,6 +1978,7 @@ struct SearchView: View {
         searchFieldFocused = false
         history.add(query)
         model.setQuery(query)
+        model.markDebounced(query: query)
         // Submitting the query+tab already on screen must not resend
         // it: the non-forced load serves the loaded/cached results.
         Task { await model.load(tab: model.tab) }

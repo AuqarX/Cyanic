@@ -170,6 +170,8 @@ enum LXCatalogService {
                 logSearchAttempt(platform: platform, keyword: keyword, type: "songs",
                                  startedAt: attemptStartedAt, outcome: "200", attempt: attempt)
                 if !result.isEmpty || attempt == attempts - 1 { return result }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 logSearchAttempt(platform: platform, keyword: keyword, type: "songs",
                                  startedAt: attemptStartedAt,
@@ -351,6 +353,8 @@ enum LXCatalogService {
         ]
 
         for variant in variants {
+            // 取消穿透（#97）：已取消不再试下一变体。
+            if Task.isCancelled { throw CancellationError() }
             var components = URLComponents(string: "\(variant.scheme)://songsearch.kugou.com/song_search_v2")!
             var queryItems = [
                 URLQueryItem(name: "keyword", value: keyword),
@@ -470,6 +474,10 @@ enum LXCatalogService {
                 lastRoot = root
                 let songs = qqTracks(from: root)
                 if !songs.isEmpty || attempt == 2 { return songs }
+            } catch is CancellationError {
+                // 取消穿透（#97）：快速改词时旧查询立即停，
+                // 不再继续重试发送。
+                throw CancellationError()
             } catch {
                 lastError = error
             }
@@ -1536,7 +1544,8 @@ enum LXCatalogService {
         ]
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return [] }
         var request = URLRequest(url: URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!)
-        // 这里走 URLSession.shared（带磁盘缓存），刷新时不能吃旧响应。
+        // 与 QQ 单曲共用同一会话连接池（#97 提速，省一次
+        // TLS 建连）；ephemeral 无磁盘缓存，不吃旧响应。
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpMethod = "POST"
         request.httpBody = body
@@ -1544,7 +1553,7 @@ enum LXCatalogService {
         request.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
         request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = try? await URLSession.shared.data(for: request),
+        guard let (data, _) = try? await session.data(for: request),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let req = root["req"] as? [String: Any],
               let payloadData = req["data"] as? [String: Any],
@@ -2398,6 +2407,18 @@ extension LXCatalogService {
         let source: LXCatalogPlatform
     }
 
+    /// 歌手专辑条目（#97 歌手页专辑/EP 与单曲分区、搜索
+    /// 专辑真搜索共用）。songCount 为平台返回的曲目数，
+    /// 取不到为 nil（分区归类时按专辑处理，不编数）。
+    struct LXArtistAlbum: Identifiable, Hashable, Sendable {
+        let id: String
+        let name: String
+        let coverURL: String?
+        let songCount: Int?
+        let artistName: String
+        let source: LXCatalogPlatform
+    }
+
     /// Resolves a singer name to the platform's official artist id
     /// (QQ singermid / Kugou singerid / NetEase numeric id / Qishui
     /// artist id). Routes, in order: the platform's official singer
@@ -2532,6 +2553,316 @@ extension LXCatalogService {
             if let id = pickArtistCandidate(candidates, target: name) { return id }
         }
         return nil
+    }
+
+    // MARK: - 歌手/专辑真搜索与歌手详情官方数据（#97）
+
+    /// 歌手真搜索（搜索歌手分类页）：QQ search_type=1、
+    /// 酷狗 search/singer、汽水 search/artist；网易云由
+    /// SearchView 走 NeteaseAPI type=100。返回空表示平台
+    /// 未命中或解析失败，上层以单曲派生兜底。
+    static func searchArtists(_ keyword: String, platform: LXCatalogPlatform,
+                              limit: Int = 50) async -> [LXArtistSummary] {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        switch platform {
+        case .tx:
+            guard let body = await qqDesktopSearchBody(keyword: trimmed, searchType: 1,
+                                                       limit: limit) else { return [] }
+            let singer = body["singer"] as? [String: Any] ?? [:]
+            var rows: [[String: Any]] = []
+            rows += singer["list"] as? [[String: Any]] ?? []
+            rows += singer["item_singer"] as? [[String: Any]] ?? []
+            rows += body["item_singer"] as? [[String: Any]] ?? []
+            if let zhidaSinger = (body["zhida"] as? [String: Any])?["singer"] as? [String: Any] {
+                rows.append(zhidaSinger)
+            }
+            var seen = Set<String>()
+            let output: [LXArtistSummary] = rows.compactMap { row in
+                guard let mid = firstText(row["mid"], row["singerMID"], row["singer_mid"],
+                                          row["singermid"], row["singerMid"]),
+                      !mid.isEmpty, seen.insert(mid).inserted else { return nil }
+                let pic = firstText(row["pic"], row["singerPic"], row["avatar"], row["picUrl"])
+                    ?? "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(mid).jpg"
+                return LXArtistSummary(
+                    id: mid,
+                    name: firstText(row["name"], row["singerName"], row["singer_name"],
+                                    row["singername"]) ?? "QQ 歌手",
+                    avatarURL: pic, source: .tx)
+            }
+            logSection(.tx, page: "搜索", section: "歌手真搜索",
+                       endpoint: "musicu search_type=1", count: output.count)
+            return output
+        case .kg:
+            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+            for urlString in [
+                "https://msearchretry.kugou.com/api/v3/search/singer?keyword=\(encoded)&page=1&pagesize=\(limit)",
+                "http://msearchretry.kugou.com/api/v3/search/singer?keyword=\(encoded)&page=1&pagesize=\(limit)",
+            ] {
+                guard let url = URL(string: urlString),
+                      let root = try? await fetchObject(url) as? [String: Any] else { continue }
+                let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+                var seen = Set<String>()
+                let output: [LXArtistSummary] = rows.compactMap { row in
+                    guard let id = firstText(row["singerid"], row["singer_id"], row["id"]),
+                          !id.isEmpty, id != "0", seen.insert(id).inserted else { return nil }
+                    return LXArtistSummary(
+                        id: id,
+                        name: firstText(row["singername"], row["name"], row["singer_name"]) ?? "酷狗歌手",
+                        avatarURL: kugouImageURL(row), source: .kg)
+                }
+                if !output.isEmpty {
+                    logSection(.kg, page: "搜索", section: "歌手真搜索",
+                               endpoint: "msearchretry search/singer", count: output.count)
+                    return output
+                }
+            }
+            return []
+        case .sd:
+            return await QishuiCatalogService.searchArtists(trimmed, limit: limit)
+        case .wy, .aggregate:
+            return []
+        }
+    }
+
+    /// 专辑真搜索（搜索专辑分类页）：QQ search_type=2、
+    /// 酷狗 search/album、汽水 search/album；网易云由
+    /// SearchView 走 NeteaseAPI type=10。
+    static func searchAlbums(_ keyword: String, platform: LXCatalogPlatform,
+                             limit: Int = 50) async -> [LXArtistAlbum] {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        switch platform {
+        case .tx:
+            guard let body = await qqDesktopSearchBody(keyword: trimmed, searchType: 2,
+                                                       limit: limit) else { return [] }
+            let album = body["album"] as? [String: Any] ?? [:]
+            var rows: [[String: Any]] = []
+            rows += album["list"] as? [[String: Any]] ?? []
+            rows += album["item_album"] as? [[String: Any]] ?? []
+            rows += body["item_album"] as? [[String: Any]] ?? []
+            let output = rows.compactMap { qqAlbum(from: $0) }
+            logSection(.tx, page: "搜索", section: "专辑真搜索",
+                       endpoint: "musicu search_type=2", count: output.count)
+            return output
+        case .kg:
+            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+            for urlString in [
+                "https://msearchretry.kugou.com/api/v3/search/album?keyword=\(encoded)&page=1&pagesize=\(limit)",
+                "http://msearchretry.kugou.com/api/v3/search/album?keyword=\(encoded)&page=1&pagesize=\(limit)",
+            ] {
+                guard let url = URL(string: urlString),
+                      let root = try? await fetchObject(url) as? [String: Any] else { continue }
+                let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+                let output = rows.compactMap { kugouAlbum(from: $0) }
+                if !output.isEmpty {
+                    logSection(.kg, page: "搜索", section: "专辑真搜索",
+                               endpoint: "msearchretry search/album", count: output.count)
+                    return output
+                }
+            }
+            return []
+        case .sd:
+            return await QishuiCatalogService.searchAlbums(trimmed, limit: limit)
+        case .wy, .aggregate:
+            return []
+        }
+    }
+
+    /// 歌手热门歌曲（歌手详情页）：QQ SingerSongInter、
+    /// 酷狗 singer/song、汽水 artists/<id> 热门+全量。
+    /// 返回空表示官方路线未命中，上层回退按名字搜索。
+    static func artistHotSongs(source: LXCatalogPlatform, artistID: String,
+                               limit: Int = 100) async -> [Track] {
+        let id = artistID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return [] }
+        switch source {
+        case .tx:
+            guard let data = await qqMusicuAnonymous(
+                module: "music.musichallSinger.SingerSongInter",
+                method: "GetSingerSongList",
+                param: ["singermid": id, "order": 0, "begin": 0,
+                        "num": min(limit, 100), "exstatus": 1]) else { return [] }
+            var rows = dictionaryArray(data, keys: ["songList", "songlist", "list", "song"])
+            rows = rows.map { ($0["songInfo"] as? [String: Any]) ?? ($0["musicData"] as? [String: Any]) ?? $0 }
+            let tracks = qqTracks(from: ["list": rows])
+            logSection(.tx, page: "歌手页", section: "热门歌曲",
+                       endpoint: "SingerSongInter/GetSingerSongList", count: tracks.count)
+            return tracks
+        case .kg:
+            guard let numericID = Int(id), numericID > 0 else { return [] }
+            let urlString = "https://mobilecdn.kugou.com/api/v3/singer/song?singerid=\(numericID)&page=1&pagesize=\(min(limit, 100))"
+            guard let url = URL(string: urlString),
+                  let root = try? await fetchObject(url) as? [String: Any] else { return [] }
+            let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+            let tracks = rows.compactMap { kugouSingerTrack(from: $0, singerID: id) }
+            logSection(.kg, page: "歌手页", section: "热门歌曲",
+                       endpoint: "mobilecdn singer/song", count: tracks.count)
+            return tracks
+        case .sd:
+            return (try? await QishuiCatalogService.artistTracks(id: id, limit: limit)) ?? []
+        case .wy, .aggregate:
+            return []
+        }
+    }
+
+    /// 歌手专辑列表（歌手详情页专辑/EP 与单曲分区）：
+    /// QQ SingerAlbumInter、酷狗 singer/album、汽水
+    /// artists/<id>/albums。返回空由上层以歌曲派生兜底。
+    static func artistAlbums(source: LXCatalogPlatform, artistID: String,
+                             limit: Int = 100) async -> [LXArtistAlbum] {
+        let id = artistID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return [] }
+        switch source {
+        case .tx:
+            guard let data = await qqMusicuAnonymous(
+                module: "music.musichallSinger.SingerAlbumInter",
+                method: "GetSingerAlbumList",
+                param: ["singermid": id, "order": 0, "begin": 0,
+                        "num": min(limit, 100), "exstatus": 1]) else { return [] }
+            let rows = dictionaryArray(data, keys: ["albumList", "albumlist", "list", "album"])
+            let output = rows.compactMap { qqAlbum(from: $0) }
+            logSection(.tx, page: "歌手页", section: "专辑",
+                       endpoint: "SingerAlbumInter/GetSingerAlbumList", count: output.count)
+            return output
+        case .kg:
+            guard let numericID = Int(id), numericID > 0 else { return [] }
+            let urlString = "https://mobilecdn.kugou.com/api/v3/singer/album?singerid=\(numericID)&page=1&pagesize=\(min(limit, 100))"
+            guard let url = URL(string: urlString),
+                  let root = try? await fetchObject(url) as? [String: Any] else { return [] }
+            let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+            let output = rows.compactMap { kugouAlbum(from: $0) }
+            logSection(.kg, page: "歌手页", section: "专辑",
+                       endpoint: "mobilecdn singer/album", count: output.count)
+            return output
+        case .sd:
+            return await QishuiCatalogService.artistAlbums(id: id, limit: limit)
+        case .wy, .aggregate:
+            return []
+        }
+    }
+
+    /// QQ musicu 匿名调用（与歌单搜索同一 comm 口径），
+    /// 返回 req.data；code 非 0 或解析失败返回 nil 并记日志。
+    private static func qqMusicuAnonymous(module: String, method: String,
+                                          param: [String: Any]) async -> [String: Any]? {
+        let payload: [String: Any] = [
+            "comm": ["ct": 19, "cv": 1859, "uin": "0"],
+            "req": ["module": module, "method": method, "param": param],
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload),
+              let root = try? await fetchObject(
+                URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
+                method: "POST", body: body,
+                headers: ["Content-Type": "application/json",
+                          "Origin": "https://y.qq.com",
+                          "Referer": "https://y.qq.com/"]) as? [String: Any] else {
+            logSection(.tx, page: "歌手页", section: method,
+                       endpoint: "musicu 请求失败", count: 0)
+            return nil
+        }
+        let req = root["req"] as? [String: Any] ?? [:]
+        let code = int(req["code"]) ?? -1
+        guard code == 0, let data = req["data"] as? [String: Any] else {
+            logSection(.tx, page: "歌手页", section: method,
+                       endpoint: "musicu code=\(code) dataKeys=\(req.keys.sorted().joined(separator: ","))",
+                       count: 0)
+            return nil
+        }
+        return data
+    }
+
+    /// QQ 桌面搜索 body（search_type 1=歌手 2=专辑 3=歌单）。
+    private static func qqDesktopSearchBody(keyword: String, searchType: Int,
+                                            limit: Int) async -> [String: Any]? {
+        let payload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0],
+            "req": ["module": "music.search.SearchCgiService",
+                    "method": "DoSearchForQQMusicDesktop",
+                    "param": ["query": keyword, "search_type": searchType,
+                              "num_per_page": min(limit, 100), "page_num": 1] as [String: Any]],
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload),
+              let root = try? await fetchObject(
+                URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
+                method: "POST", body: body,
+                headers: ["Content-Type": "application/json",
+                          "Referer": "https://y.qq.com/"]) as? [String: Any] else { return nil }
+        let req = root["req"] as? [String: Any] ?? [:]
+        guard int(req["code"]) == 0 || req["code"] == nil else { return nil }
+        let data = req["data"] as? [String: Any] ?? [:]
+        return data["body"] as? [String: Any] ?? [:]
+    }
+
+    private static func qqAlbum(from row: [String: Any]) -> LXArtistAlbum? {
+        let album = (row["album"] as? [String: Any]) ?? row
+        guard let mid = firstText(album["albumMID"], album["album_mid"], album["mid"],
+                                  album["albummid"]),
+              !mid.isEmpty else { return nil }
+        var cover = firstText(album["albumPic"], album["pic"], album["cover"], album["picUrl"])
+        if let value = cover, !value.hasPrefix("http") {
+            cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(mid).jpg"
+        } else if cover == nil {
+            cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(mid).jpg"
+        }
+        let singers = qqArtists(album["singer"] ?? album["singers"] ?? album["singerList"])
+        return LXArtistAlbum(
+            id: mid,
+            name: firstText(album["albumName"], album["name"], album["title"]) ?? "QQ 专辑",
+            coverURL: cover,
+            songCount: firstInt(album["songCount"], album["song_count"], album["count"],
+                                album["songNum"], album["total"]),
+            artistName: singers.first?.name
+                ?? firstText(album["singerName"], album["singername"]) ?? "",
+            source: .tx)
+    }
+
+    private static func kugouAlbum(from row: [String: Any]) -> LXArtistAlbum? {
+        guard let id = firstText(row["albumid"], row["album_id"], row["id"]),
+              !id.isEmpty, id != "0" else { return nil }
+        return LXArtistAlbum(
+            id: id,
+            name: firstText(row["albumname"], row["album_name"], row["name"]) ?? "酷狗专辑",
+            coverURL: kugouImageURL(row),
+            songCount: firstInt(row["songcount"], row["song_count"], row["count"], row["songnum"]),
+            artistName: firstText(row["singername"], row["singer_name"]) ?? "",
+            source: .kg)
+    }
+
+    /// 酷狗歌手歌曲行映射（singer/song 小写键口径，
+    /// 与 song_search_v2 映射同字段集）。
+    private static func kugouSingerTrack(from item: [String: Any], singerID: String) -> Track? {
+        guard let id = firstInt(item["audio_id"], item["Audioid"], item["audioid"],
+                                item["songid"]), id > 0 else { return nil }
+        let hash = firstText(item["hash"], item["FileHash"], item["filehash"]) ?? ""
+        let image = kugouImageURL(item)
+        let albumID = firstText(item["album_id"], item["AlbumID"], item["albumid"]) ?? ""
+        var metadata = ["songmid": String(id), "hash": hash, "albumId": albumID]
+        if let albumAudioID = firstText(item["album_audio_id"], item["albumAudioID"]) {
+            metadata["albumAudioID"] = albumAudioID
+        }
+        addQualityMetadata(&metadata, from: item, source: .kg)
+        if let image { metadata["coverURL"] = image }
+        metadata["singerId"] = singerID
+        var trackArtists = artists(from: firstText(item["singername"], item["Singers"], item["artist"]))
+        if !trackArtists.isEmpty {
+            trackArtists[0].providerID = singerID
+            if trackArtists[0].id <= 0, let numeric = Int(singerID) {
+                trackArtists[0] = ArtistRef(id: numeric, name: trackArtists[0].name,
+                                            picUrl: trackArtists[0].picUrl,
+                                            providerID: singerID)
+            }
+        }
+        return Track(id: id,
+                     name: firstText(item["songname"], item["SongName"], item["filename"]) ?? "",
+                     artists: trackArtists,
+                     album: AlbumRef(id: Int(albumID) ?? 0,
+                                     name: firstText(item["album_name"], item["AlbumName"],
+                                                     item["albumname"]) ?? "",
+                                     picUrl: image),
+                     durationMS: seconds(item["timelength"] ?? item["Duration"] ?? item["duration"]) * 1000,
+                     source: "kg",
+                     sourceMetadata: metadata)
     }
 
     /// NetEase official artist search (cloudsearch type=100 through

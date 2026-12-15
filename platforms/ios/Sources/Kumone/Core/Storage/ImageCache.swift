@@ -54,6 +54,25 @@ actor ImageCache {
         return result
     }
 
+    /// Fire-and-forget warm-up for a batch of URLs (search first
+    /// screen, #97): reuses the same in-flight merging and caches
+    /// as `image(for:)`, capped concurrency so prefetch never
+    /// floods the connection pool.
+    nonisolated static func prefetch(urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            await withTaskGroup(of: Void.self) { group in
+                var iterator = urls.makeIterator()
+                func enqueueNext() {
+                    guard let url = iterator.next() else { return }
+                    group.addTask { _ = await shared.image(for: url) }
+                }
+                for _ in 0..<min(4, urls.count) { enqueueNext() }
+                for await _ in group { enqueueNext() }
+            }
+        }
+    }
+
     /// Synchronous in-memory lookup — safe off the actor (`NSCache` is
     /// thread-safe). Returns nil unless the image is resident in memory; use
     /// `image(for:)` for disk/network loads.

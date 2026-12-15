@@ -73,12 +73,18 @@ struct MiniPlayerBar: View {
                                   : .footnote.weight(.semibold))
                             .lineLimit(1)
 
-                        if !isInline {
-                            Text(track.artistNames)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
+                        // 歌手名常驻挂载（#97 落位同步修复）：
+                        // inline 态只折叠高度+透明，不移除视图。
+                        // 旧实现 `if !isInline` 条件插入，系统
+                        // placement 在收回落位后翻转时歌手名才
+                        // 新建布局，真机实测晚约 0.6–1.0 秒冒出。
+                        Text(track.artistNames)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .frame(height: isInline ? 0 : 14, alignment: .top)
+                            .opacity(isInline ? 0 : 1)
+                            .clipped()
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -109,6 +115,10 @@ struct MiniPlayerBar: View {
         // zoom 源登记在整栏容器上（最外层修饰符）：点按时整条
         // 胶囊形变为全屏播放页，下滑收回时页面收缩回整栏。
         .matchedTransitionSource(id: transitionID, in: transitionNamespace)
+        // placement 翻转（收回落位 inline→expanded）时全部
+        // 尺寸/折叠变化走同一动画，与系统 accessory 形变
+        // 同步，不再落位后逐个冒出（#97）。
+        .animation(accessibilityReduceMotion ? nil : .snappy(duration: 0.3), value: isInline)
     }
 
     /// 播放/下一首键组：展开态播放字形在命中框内右对齐；
@@ -128,9 +138,18 @@ struct MiniPlayerBar: View {
                 playPauseButton
             }
 
-            if !isInline {
-                nextButton
-            }
+            // 下一首键常驻挂载（同歌手名口径）：inline 态
+            // 折叠宽度+透明+禁用，不移除视图，落位翻转
+            // 时与整栏同帧在位。
+            nextButton
+                .frame(width: isInline ? 0 : buttonHitSize)
+                // 折叠时抵消 HStack 的 8pt 间距，inline 态
+                // 播放键位置与折叠前完全一致（#95 键位口径）。
+                .padding(.leading, isInline ? -8 : 0)
+                .opacity(isInline ? 0 : 1)
+                .clipped()
+                .disabled(isInline)
+                .accessibilityHidden(isInline)
         }
     }
 

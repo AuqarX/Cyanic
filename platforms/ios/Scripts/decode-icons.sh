@@ -43,5 +43,11 @@ decode "PlatformGlyphTx" "$ASSETS/PlatformGlyphTx.imageset/PlatformGlyphTx.png" 
 decode "PlatformGlyphKg" "$ASSETS/PlatformGlyphKg.imageset/PlatformGlyphKg.png" "1f28c66c9c358e8eeac0ed44f3d9e5743843f767cc9e0c915d90110aaf5cf0ce"
 decode "PlatformGlyphSd" "$ASSETS/PlatformGlyphSd.imageset/PlatformGlyphSd.png" "7a0603a0f91eb2831f20af2295effa420fcca5f065c5db17511dbe0b71e51a32"
 
+# Lyrics translation toggle glyphs (512 white-on-transparent template
+# images extracted from the user's reference screenshot; filled =
+# translation on, outline = off).
+decode "TranslateGlyphFilled" "$ASSETS/TranslateGlyphFilled.imageset/TranslateGlyphFilled.png" "2358b104b3caf2d8c5992ce37063aff6991378ac3034f67da91fa5cc1c2bed13"
+decode "TranslateGlyphOutline" "$ASSETS/TranslateGlyphOutline.imageset/TranslateGlyphOutline.png" "adcbb6f658a17330711d728bdbbfbcdded3679a4fb0beb2c70550c3806ea64fa"
+
 # macOS Icon Composer bundle layer (build-app.sh).
 decode "AppIcon" "$ICON_COMPOSER/AppIcon.png" "ee9f029b1b224ae73494422587ddfcb5648f33b9b394e87354ffa229431fe64d"

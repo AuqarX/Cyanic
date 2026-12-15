@@ -3,9 +3,21 @@ import SwiftUI
 @MainActor
 private final class LXArtistDetailViewModel: ObservableObject {
     @Published private(set) var tracks: [Track] = []
+    /// 官方专辑列表（#97）：专辑/EP 与单曲两分区按曲目数
+    /// 分（>1 专辑、≤1 EP 与单曲，曲目数未知归专辑）。
+    @Published private(set) var albums: [LXCatalogService.LXArtistAlbum] = []
+    @Published private(set) var albumsLoaded = false
     @Published private(set) var isLoading = false
     @Published private(set) var hasLoaded = false
     @Published private(set) var errorMessage: String?
+
+    var fullAlbums: [LXCatalogService.LXArtistAlbum] {
+        albums.filter { ($0.songCount ?? 2) > 1 }
+    }
+
+    var epsAndSingles: [LXCatalogService.LXArtistAlbum] {
+        albums.filter { ($0.songCount ?? 2) <= 1 }
+    }
 
     func load(source: LXCatalogPlatform, artistName: String, artistID: String? = nil) async {
         guard !isLoading else { return }
@@ -22,7 +34,18 @@ private final class LXArtistDetailViewModel: ObservableObject {
            let native = try? await QishuiCatalogService.artistTracks(id: artistID, limit: 100),
            !native.isEmpty {
             tracks = native
+            await loadAlbums(source: source, artistName: artistName, artistID: artistID)
             return
+        }
+        // 带官方 ID 进入（搜索真结果/收藏）：先走平台歌手
+        // 热门歌曲官方接口，未命中再回退按名字搜索。
+        if let artistID, !artistID.isEmpty {
+            let hot = await LXCatalogService.artistHotSongs(source: source, artistID: artistID, limit: 100)
+            if !hot.isEmpty {
+                tracks = hot
+                await loadAlbums(source: source, artistName: artistName, artistID: artistID)
+                return
+            }
         }
         do {
             let results = try await LXCatalogService.search(artistName, platform: source, limit: 100)
@@ -51,6 +74,66 @@ private final class LXArtistDetailViewModel: ObservableObject {
             tracks = []
             errorMessage = "暂时无法读取该音源的歌手歌曲"
         }
+        // 名字搜索路线拿到歌曲后，用歌曲带出的官方 ID
+        // 补拉热门与专辑（官方优先，派生兜底）。
+        if !tracks.isEmpty {
+            let resolved = artistID
+                ?? LXCatalogService.artistID(fromTracks: tracks, name: artistName)
+                ?? await LXCatalogService.resolveArtistID(source: source, name: artistName)
+            if let resolved, resolved != artistID {
+                let hot = await LXCatalogService.artistHotSongs(source: source, artistID: resolved, limit: 100)
+                if !hot.isEmpty { tracks = hot }
+            }
+            await loadAlbums(source: source, artistName: artistName, artistID: resolved)
+        }
+    }
+
+    /// 专辑分区数据：官方专辑列表优先；官方未返回时从
+    /// 已加载歌曲按专辑聚合派生（曲目数为已加载下限，
+    /// 仅作兜底呈现，不冒充官方全量）。
+    private func loadAlbums(source: LXCatalogPlatform, artistName: String,
+                            artistID: String?) async {
+        albumsLoaded = false
+        var official: [LXCatalogService.LXArtistAlbum] = []
+        if let artistID, !artistID.isEmpty {
+            official = await LXCatalogService.artistAlbums(source: source, artistID: artistID, limit: 100)
+        }
+        if !official.isEmpty {
+            albums = official
+        } else {
+            albums = Self.derivedAlbums(from: tracks, source: source, artistName: artistName)
+        }
+        albumsLoaded = true
+    }
+
+    private static func derivedAlbums(from tracks: [Track], source: LXCatalogPlatform,
+                                      artistName: String) -> [LXCatalogService.LXArtistAlbum] {
+        var order: [String] = []
+        var grouped: [String: (name: String, cover: String?, count: Int, id: String)] = [:]
+        for track in tracks {
+            let albumName = track.album.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !albumName.isEmpty else { continue }
+            let albumID = track.sourceMetadata["albumId"]
+                ?? track.sourceMetadata["albumMid"]
+                ?? (track.album.id > 0 ? String(track.album.id) : albumName)
+            let key = "\(albumID)|\(albumName)"
+            if grouped[key] == nil {
+                order.append(key)
+                grouped[key] = (albumName, track.album.picUrl, 0, albumID)
+            }
+            grouped[key]?.count += 1
+            if grouped[key]?.cover == nil { grouped[key]?.cover = track.album.picUrl }
+        }
+        return order.compactMap { key in
+            guard let value = grouped[key] else { return nil }
+            // 派生计数只是已加载下限：≥2 可断定是专辑；
+            // 只加载到 1 首时曲目数未知（nil 归专辑分区），
+            // 不冒充 EP/单曲判定。
+            return LXCatalogService.LXArtistAlbum(
+                id: value.id, name: value.name, coverURL: value.cover,
+                songCount: value.count >= 2 ? value.count : nil,
+                artistName: artistName, source: source)
+        }
     }
 
     private static func normalized(_ value: String) -> String {
@@ -66,8 +149,10 @@ private final class LXArtistDetailViewModel: ObservableObject {
 /// preview list). Follow syncs through the platform's official endpoint
 /// where one exists （网易云/QQ/酷狗/汽水） and mirrors into the local
 ///收藏歌手 list; sources without an official follow endpoint stay
-/// local-only with honest copy. Sections without LX data behind them
-/// (latest-release/albums/similar) are dropped rather than faked.
+/// local-only with honest copy. Album / EP sections load the
+/// platform's official singer-album endpoints (#97), falling back
+/// to albums derived from the loaded tracks; similar artists stay
+/// dropped rather than faked.
 struct LXArtistDetailView: View {
     let source: LXCatalogPlatform
     let artistName: String
@@ -200,6 +285,7 @@ struct LXArtistDetailView: View {
                                 .frame(minHeight: 260)
                         } else {
                             songsSection
+                            albumSections
                         }
 
                         PlayerClearanceSpacer()
@@ -419,7 +505,9 @@ struct LXArtistDetailView: View {
             width: isCompact ? pageWidth : min(920, max(0, pageWidth - Theme.Layout.contentInset * 2)),
             name: artistName,
             subtitle: source.displayName,
-            detailLine: model.tracks.isEmpty ? nil : "\(model.tracks.count) 首歌曲",
+            detailLine: model.tracks.isEmpty ? nil : (model.albums.isEmpty
+                ? "\(model.tracks.count) 首歌曲"
+                : "\(model.tracks.count) 首歌曲 · \(model.albums.count) 张专辑"),
             // 三圆钮居中：简介（i）、播放、收藏（星）。
             // 随机播放圆钮已删，随机播放保留在右上「…」菜单。
             buttons: [
@@ -441,6 +529,75 @@ struct LXArtistDetailView: View {
         .padding(.horizontal, isCompact ? 0 : Theme.Layout.contentInset)
         .padding(.top, isCompact ? 0 : 16)
         .frame(maxWidth: .infinity)
+    }
+
+    /// 专辑 / EP 与单曲分区（#97，与网易云歌手页同结构）：
+    /// 横滑封面卡，点卡进专辑详情；页内搜索时按专辑名
+    /// 过滤。官方与派生均为空且已加载完时给诚实空态。
+    @ViewBuilder
+    private var albumSections: some View {
+        let albums = filteredAlbums(model.fullAlbums)
+        let eps = filteredAlbums(model.epsAndSingles)
+        if !albums.isEmpty {
+            albumShelf(title: "专辑", albums: albums)
+        }
+        if !eps.isEmpty {
+            albumShelf(title: "EP 与单曲", albums: eps)
+        }
+        if albums.isEmpty, eps.isEmpty, model.albumsLoaded, !isSearching {
+            VStack(alignment: .leading, spacing: 6) {
+                ArtistSectionTitle(title: "专辑")
+                    .padding(.horizontal, 16)
+                Text("该平台暂无此歌手的专辑数据")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private func filteredAlbums(_ albums: [LXCatalogService.LXArtistAlbum]) -> [LXCatalogService.LXArtistAlbum] {
+        guard isSearching else { return albums }
+        return albums.filter { $0.name.localizedCaseInsensitiveContains(trimmedQuery) }
+    }
+
+    private func albumShelf(title: String, albums: [LXCatalogService.LXArtistAlbum]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ArtistSectionTitle(title: title)
+                .padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(albums) { album in
+                        NavigationLink(value: Destination.lxAlbum(
+                            source: source, id: album.id, name: album.name,
+                            artistName: album.artistName.isEmpty ? artistName : album.artistName,
+                            coverURL: album.coverURL)) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                CachedAsyncImage(url: album.coverURL?.resizedImageURL(384)) {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(.quaternary.opacity(0.35))
+                                }
+                                .frame(width: 140, height: 140)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                Text(album.name)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                                if let count = album.songCount {
+                                    Text("\(count) 首")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(width: 140)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
     }
 
     private var songsSection: some View {

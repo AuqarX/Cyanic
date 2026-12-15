@@ -742,11 +742,14 @@ actor QQMusicAPI {
             var rows: [[String: Any]] = []
             var begin = 0
             for _ in 0..<10 {
-                let data = try await musicuCollection(
+                // 设备通道（真机 #97：简 comm 此接口 code=40000，
+                // 同族写接口设备通道 code=0）。
+                let cred = try singerCredential(cookie: cookie)
+                let data = try await deviceCollectionCall(
                     module: "music.musicasset.PlaylistDetailRead", method: "GetPlaylistDetail",
                     param: ["dirId": 201, "tid": tid ?? 0, "bFmtUtf8": true,
-                            "song_begin": begin, "song_num": 1000],
-                    cookie: cookie, auth: auth, section: "我喜欢歌曲")
+                            "song_begin": begin, "song_num": 1000, "onlysonglist": 0],
+                    cred: cred)
                 let page = Self.collectionRows(in: data, keys: ["v_songlist", "songlist", "songList", "v_list", "list"])
                 rows += page
                 Self.collectionLog("QQ 我喜欢读取 A", detail: "interface=music.musicasset.PlaylistDetailRead/GetPlaylistDetail tid=\(tid ?? 0) begin=\(begin) page=\(page.count) total=\(rows.count) dataKeys=\(data.keys.sorted().joined(separator: ","))")
@@ -2463,29 +2466,41 @@ actor QQMusicAPI {
         default: writeType = 1
         }
         let method = liked ? "AddSonglist" : "DelSonglist"
-        // tid 传 0 在部分账号返回 80105（真机 #96）：先解析
-        // 「我喜欢」真实 tid 写入，app comm 不通再换 web comm，
-        // 最后以 tid 0 + web comm 兜底；每条尝试都记日志。
+        // 真机 #96/#97 证据：简 comm（ct20/24）三尝试全 80105，
+        // 同一会话 AlbumFavWrite 走安卓设备通道（QIMEI+GetSession
+        // 全 comm）写入 code=0。登录方式为 App 扫码（tmeLoginType=2、
+        // 无 p_skey/skey），PlaylistDetailWrite 与 FavAlbum 同属
+        // musicasset 写接口，主路线改走设备通道；简 comm 仅作最后
+        // 兜底。每条尝试都记日志。
         let resolvedTID = await likedPlaylistTID(cookie: cookie, auth: auth)
-        var attempts: [(tid: Int, webComm: Bool)] = []
+        var attempts: [(tid: Int, channel: String)] = []
         if let resolvedTID {
-            attempts.append((resolvedTID, false))
-            attempts.append((resolvedTID, true))
+            attempts.append((resolvedTID, "device"))
         }
-        attempts.append((0, true))
+        attempts.append((0, "device"))
+        attempts.append((resolvedTID ?? 0, "app"))
         var lastError: Error?
         for attempt in attempts {
             do {
-                let data = try await musicuCollection(
-                    module: "music.musicasset.PlaylistDetailWrite", method: method,
-                    param: ["dirId": 201, "tid": attempt.tid, "bFmtUtf8": true,
-                            "v_songInfo": [["songId": songID, "songType": writeType]]],
-                    cookie: cookie, auth: auth,
-                    section: liked ? "收藏歌曲" : "取消收藏歌曲",
-                    webComm: attempt.webComm)
+                let param: [String: Any] = ["dirId": 201, "tid": attempt.tid, "bFmtUtf8": true,
+                            "v_songInfo": [["songId": songID, "songType": writeType]]]
+                let data: [String: Any]
+                if attempt.channel == "device" {
+                    let cred = try singerCredential(cookie: cookie)
+                    data = try await deviceCollectionCall(
+                        module: "music.musicasset.PlaylistDetailWrite", method: method,
+                        param: param, cred: cred)
+                } else {
+                    data = try await musicuCollection(
+                        module: "music.musicasset.PlaylistDetailWrite", method: method,
+                        param: param,
+                        cookie: cookie, auth: auth,
+                        section: liked ? "收藏歌曲" : "取消收藏歌曲",
+                        webComm: false)
+                }
                 let retCode = Self.integer(in: data, keys: ["retCode", "ret", "result"]) ?? 0
                 Self.collectionLog(liked ? "QQ 收藏歌曲(musicu)" : "QQ 取消收藏歌曲(musicu)",
-                                   detail: "interface=music.musicasset.PlaylistDetailWrite/\(method) songId=\(songID) songType=\(writeType) tid=\(attempt.tid) comm=\(attempt.webComm ? "web" : "app") retCode=\(retCode) dataKeys=\(data.keys.sorted().joined(separator: ","))",
+                                   detail: "interface=music.musicasset.PlaylistDetailWrite/\(method) songId=\(songID) songType=\(writeType) tid=\(attempt.tid) channel=\(attempt.channel) retCode=\(retCode) dataKeys=\(data.keys.sorted().joined(separator: ","))",
                                    failed: retCode != 0 && retCode != 80092)
                 // 80092 是「已存在/不存在」类状态码，成败由服务层
                 // 回读「我喜欢」列表定夺，这里不直接判失败。
@@ -2497,7 +2512,7 @@ actor QQMusicAPI {
                 if Self.isCancellation(error) { throw CancellationError() }
                 lastError = error
                 Self.collectionLog(liked ? "QQ 收藏歌曲写入尝试失败" : "QQ 取消收藏歌曲写入尝试失败",
-                                   detail: "tid=\(attempt.tid) comm=\(attempt.webComm ? "web" : "app") \(error.localizedDescription)",
+                                   detail: "tid=\(attempt.tid) channel=\(attempt.channel) songId=\(songID) songType=\(writeType) \(error.localizedDescription)",
                                    failed: true)
             }
         }
