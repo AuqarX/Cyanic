@@ -116,24 +116,6 @@ enum PlaylistLoadConcurrency {
     }
 }
 
-/// Warms the shared image cache for playlist covers so cards and the
-/// detail hero paint without a download round-trip. Fire-and-forget:
-/// a failed prefetch is indistinguishable from not prefetching.
-@MainActor
-enum PlaylistCoverPrefetcher {
-    static func prefetch(_ urls: [URL], limit: Int = 16) {
-        var seen = Set<URL>()
-        let unique = urls.filter { seen.insert($0).inserted }.prefix(limit)
-        guard !unique.isEmpty else { return }
-        let targets = Array(unique)
-        Task {
-            await PlaylistLoadConcurrency.map(targets, maxConcurrent: 4) { url in
-                _ = await ImageCache.shared.image(for: url)
-            }
-        }
-    }
-}
-
 // MARK: - Platform playlist list cache (「我的」 sections)
 
 /// One account playlist as the 「我的」 sections need it, platform

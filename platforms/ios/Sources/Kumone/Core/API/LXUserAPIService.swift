@@ -439,12 +439,6 @@ final class LXUserAPIService: ObservableObject {
     /// the preferred one back.
     func refreshAllSourceSupport() {
         supportRefreshTask?.cancel()
-        if SettingsManager.shared.lightweightPowerSavingMode {
-            // Lightweight power-saving mode: no background script
-            // evaluation. Engines are created on first real use.
-            recomputeCombinedSupport()
-            return
-        }
         supportRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             // Warm every enabled source's resident engine once so
@@ -1174,13 +1168,6 @@ final class LXUserAPIService: ObservableObject {
     /// track changes; pre-resolves for tracks that left the
     /// upcoming window are cancelled.
     func preResolve(entries: [(track: Track, quality: String)]) {
-        // Lightweight power-saving mode skips next-track
-        // pre-resolution entirely; the foreground resolve at the
-        // track change pays the full parse instead.
-        guard !SettingsManager.shared.lightweightPowerSavingMode else {
-            cancelAllPreResolves()
-            return
-        }
         guard !LXSourceStore.shared.playbackSources.isEmpty else {
             cancelAllPreResolves()
             return

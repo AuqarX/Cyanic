@@ -854,10 +854,6 @@ final class PlayerService: ObservableObject {
     /// processing would audibly change the samples, AVPlayer otherwise
     /// (including per-track compat fallback after an engine failure).
     private func desiredBackend(for track: Track) -> PlaybackBackend {
-        // Lightweight power-saving mode never runs the engine
-        // DSP chain; processing switches keep their state but
-        // do not take effect until the mode is turned off.
-        if SettingsManager.shared.lightweightPowerSavingMode { return .avPlayer }
         guard MoumusicEqualizer.shared.isAudiblyProcessing else { return .avPlayer }
         if engineFallbackTrackKeys.contains(track.playbackKey) { return .avPlayer }
         return .engine
@@ -1883,7 +1879,6 @@ final class PlayerService: ObservableObject {
     }
 #endif
     private var runtimeStarted = false
-    private var lightweightModeCancellable: AnyCancellable?
 
     private init() {
         // 冷启动打点的 t0 锚点：本单例在场景搭建期最早被触达
@@ -1914,30 +1909,6 @@ final class PlayerService: ObservableObject {
         if let storedCrossfade = UserDefaults.standard.object(forKey: "player.crossfadeDuration") as? Double {
             crossfadeDuration = min(max(storedCrossfade, 1), 12)
         }
-        // Lightweight power-saving mode toggles take effect at
-        // once: turning it on drops next-track preparations
-        // and moves playback to the AVPlayer chain; turning it
-        // off lets the processing chain reconcile back.
-        lightweightModeCancellable = SettingsManager.shared.$lightweightPowerSavingMode
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] enabled in
-                Task { @MainActor [weak self] in
-                guard let self else { return }
-                if enabled {
-                    self.preResolveTask?.cancel()
-                    self.preResolveTask = nil
-                    self.preResolveTargetKey = nil
-                    self.dropPreparedNext()
-#if os(iOS)
-                    LXUserAPIService.shared.cancelAllPreResolves()
-#endif
-                }
-#if os(iOS)
-                self.reconcileProcessingBackend()
-#endif
-                }
-            }
         // #91 冷启动迷你栏首帧在场：单曲快照的纯状态应用在
         // init 内同步完成（只读本地文件+解码一首歌，不触碰
         // 音频会话/远程命令中心）。此前快照应用在首帧后的
@@ -3626,13 +3597,6 @@ final class PlayerService: ObservableObject {
     /// Runs on playback start and on every queue mutation; the
     /// service cancels pre-resolves that left the window.
     private func refreshLXPreResolves() {
-        // Lightweight power-saving mode skips next-track
-        // pre-resolution; the track change resolves in the
-        // foreground instead.
-        guard !SettingsManager.shared.lightweightPowerSavingMode else {
-            LXUserAPIService.shared.cancelAllPreResolves()
-            return
-        }
         let mode = SettingsManager.shared.playbackSourceMode
         guard mode != .official
             || UserDefaults.standard.bool(forKey: "moumusic.vipThirdPartyFallback") else {
@@ -3694,9 +3658,6 @@ final class PlayerService: ObservableObject {
     }
 
     private func schedulePreResolveIfNeeded(remaining: TimeInterval) {
-        // Lightweight power-saving mode skips next-track
-        // preparation entirely.
-        guard !SettingsManager.shared.lightweightPowerSavingMode else { return }
         // Repeat-one restarts the same item in place; there is no
         // next track to prepare.
         guard repeatMode != .one else { return }
@@ -4059,10 +4020,6 @@ final class PlayerService: ObservableObject {
     private func resolveRequest(for track: Track, selectionTier: AudioQuality)
         -> (requested: AudioQuality, cappedForProcessing: Bool) {
 #if os(iOS)
-        // 轻量省电模式强制 AVPlayer 链且处理不生效：按所选档请求，不封顶。
-        if SettingsManager.shared.lightweightPowerSavingMode {
-            return (selectionTier, false)
-        }
         // 处理开启时走引擎链自解码，任何档位都按所选请求，不再封顶。
         // 只有引擎链已为本曲失败、回退兼容模式（AVPlayer + tap）时，
         // 才按旧逻辑把请求封顶到可挂 tap 的 320k，保证处理仍生效；

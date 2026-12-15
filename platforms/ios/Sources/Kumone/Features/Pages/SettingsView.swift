@@ -563,7 +563,12 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        ReleaseChecker.currentDisplayVersion
+        let info = Bundle.main.infoDictionary ?? [:]
+        let short = (info["CFBundleShortVersionString"] as? String ?? "0")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let build = (info["CFBundleVersion"] as? String ?? "0")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return build.isEmpty ? short : "\(short) (\(build))"
     }
 
     // MARK: - 1. 播放器
@@ -1008,7 +1013,7 @@ struct SettingsView: View {
         settingsGroupCard("音乐插件源") {
 #if os(iOS)
             sourceManagerRow
-            Text("自定义音源是独立页面：可导入脚本、按优先级排序、订阅 GitHub 音源仓库并更新，还可管理省电模式与运行日志。")
+            Text("自定义音源是独立页面：可导入脚本、按优先级排序、订阅 GitHub 音源仓库并更新。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 #endif
@@ -1241,22 +1246,14 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 #endif
-            // 性能、省电与诊断（原自定义音源页板块整段移入）：
-            // 设置键与生效逻辑不变。
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Label("轻量省电模式（降发热 / 降耗电）", systemImage: "leaf")
-                    Text("开启后自动关闭 3 大耗电项：① 锁屏动态封面的下载与生成（改静态封面）② 播放前的下一首预解析 ③ 引擎实时音效 DSP（切系统直通）。逐字歌词动画与屏幕常亮保持原样。关闭后恢复原配置，动态封面从下一首起生效。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                Toggle("", isOn: $settings.lightweightPowerSavingMode)
-                    .labelsHidden()
-                    .tint(Theme.accent)
-                    .accessibilityLabel("轻量省电模式")
-            }
+        }
+    }
+
+    // MARK: - 5. 关于与开发
+
+    private var aboutGroup: some View {
+        settingsGroupCard("关于 Cyanic") {
+            LabeledContent("版本", value: appVersion)
 #if os(iOS)
             NavigationLink {
                 DiagnosticLogView()
@@ -1270,16 +1267,6 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-#endif
-        }
-    }
-
-    // MARK: - 5. 关于与开发
-
-    private var aboutGroup: some View {
-        settingsGroupCard("关于 Cyanic") {
-            LabeledContent("版本", value: appVersion)
-#if os(iOS)
             Button {
                 showFeedback = true
             } label: {
@@ -1321,7 +1308,6 @@ struct SettingsView: View {
         AppSettings.shared.resetLyrics()
 #endif
         settings.enableUnblock = false
-        settings.autoCheckUpdates = true
         settings.homeRecommendationMode = .lx
         settings.homeRecommendationPlatform = .wy
         settings.enableSourcePlatformFallback = true
@@ -1421,8 +1407,8 @@ struct SettingsView: View {
         "存储管理": "缓存 清理 下载 空间",
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
         "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能",
-        "通用": "主题 深色 浅色 外观 强调色 颜色 语言 字体 省电 性能 诊断 日志 发热 耗电 轻量 电池",
-        "关于 Cyanic": "Cyanic Echo Music 版本 崩溃 卡死 反馈 工单 开发者工具 免责声明 运行环境"
+        "通用": "主题 深色 浅色 外观 强调色 颜色 语言 字体 性能 发热 耗电 电池",
+        "关于 Cyanic": "Cyanic Echo Music 版本 崩溃 卡死 反馈 工单 开发者工具 免责声明 运行环境 诊断 日志"
     ]
 
     // MARK: - 分区与页面模型

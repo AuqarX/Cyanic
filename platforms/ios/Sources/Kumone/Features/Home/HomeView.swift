@@ -2373,26 +2373,6 @@ struct FeatureCard: View {
     }
 }
 
-#if os(iOS)
-struct HomePlatformBadge: View {
-    let platform: LXCatalogPlatform
-    /// 按钮本体占位边长（工具栏 44pt 高度内）；图标裸显示，
-    /// 不自绘圆底/描边圈，系统玻璃形态由工具栏项负责。
-    var size: CGFloat = 42
-
-    var body: some View {
-        // 按钮本体显示当前平台的线条图标，切平台后随之更新；
-        // .primary 渲染，深色下白、浅色下黑，随 App 内
-        // 手动深浅切换同步变化。
-        PlatformGlyph(platform: platform, size: size * 0.62)
-            .foregroundStyle(.primary)
-            .frame(width: size, height: size)
-            .contentShape(Rectangle())
-            .fixedSize()
-    }
-}
-#endif
-
 /// Card body without its own Button wrapper (for use inside NavigationLink).
 struct CoverCardBody: View {
     let coverURL: URL?

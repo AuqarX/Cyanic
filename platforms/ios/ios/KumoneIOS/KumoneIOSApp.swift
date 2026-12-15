@@ -18,8 +18,8 @@ struct MoumusicIOSApp: App {
 /// time; the coordinator still enforces the 12-hour limit and performs the
 /// same check when the app returns to the foreground.
 final class MoumusicAppDelegate: NSObject, UIApplicationDelegate {
-    static let providerRefreshIdentifier = "com.jiajia2222.moumusic.provider-refresh"
-    static let sourceUpdateIdentifier = "com.jiajia2222.moumusic.source-update"
+    static let providerRefreshIdentifier = "com.motrolrea.echomusic.provider-refresh"
+    static let sourceUpdateIdentifier = "com.motrolrea.echomusic.source-update"
 
     func application(
         _ application: UIApplication,

@@ -40,8 +40,8 @@
     </array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
-        <string>com.jiajia2222.moumusic.provider-refresh</string>
-        <string>com.jiajia2222.moumusic.source-update</string>
+        <string>com.motrolrea.echomusic.provider-refresh</string>
+        <string>com.motrolrea.echomusic.source-update</string>
     </array>
     <key>MOUMUSIC_SERVER_URL</key>
     <string>$(MOUMUSIC_SERVER_URL)</string>

@@ -53,7 +53,7 @@ final class NowPlayingManager {
 
     private func artworkSignature(for track: Track) -> String {
         let settings = SettingsManager.shared
-        return "\(track.playbackKey)|dyn:\(settings.lockScreenAnimatedArtworkAutoPlay)|lo:\(settings.lockScreenAnimatedArtworkLowResolution)|imm:\(settings.lockScreenImmersiveArtwork)|lp:\(settings.lightweightPowerSavingMode)"
+        return "\(track.playbackKey)|dyn:\(settings.lockScreenAnimatedArtworkAutoPlay)|lo:\(settings.lockScreenAnimatedArtworkLowResolution)|imm:\(settings.lockScreenImmersiveArtwork)"
     }
 
     private init() {
@@ -334,10 +334,8 @@ final class NowPlayingManager {
         let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
         let settings = SettingsManager.shared
         // 动态封面只由动态开关控制：单独开启即可生成与挂载，
-        // 不再要求沉浸式（静态）开关同时开启。轻量省电模式
-        // 开启时跳过动态封面的下载与生成，走静态沉浸口径。
-        guard settings.lockScreenAnimatedArtworkAutoPlay,
-              !settings.lightweightPowerSavingMode else {
+        // 不再要求沉浸式（静态）开关同时开启。
+        guard settings.lockScreenAnimatedArtworkAutoPlay else {
             // 动态关：清掉动态键，沉浸（静态）开关单独决定静态
             // 沉浸封面，与动态封面管线完全独立（见
             // StaticImmersiveArtwork）。
@@ -379,8 +377,7 @@ final class NowPlayingManager {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             if !Task.isCancelled, artworkGeneration == generation,
                currentTrack?.playbackKey == track.playbackKey,
-               settings.lockScreenAnimatedArtworkAutoPlay,
-               !settings.lightweightPowerSavingMode {
+               settings.lockScreenAnimatedArtworkAutoPlay {
                 resolved = await DynamicCoverResolver.artworks(
                     for: track,
                     fallbackImage: image,
@@ -390,8 +387,7 @@ final class NowPlayingManager {
         }
         guard !Task.isCancelled, artworkGeneration == generation,
               currentTrack?.playbackKey == track.playbackKey,
-              settings.lockScreenAnimatedArtworkAutoPlay,
-              !settings.lightweightPowerSavingMode else { return }
+              settings.lockScreenAnimatedArtworkAutoPlay else { return }
         let artworks = resolved.artworks
         // Atomic swap: write the new keys and drop any supported
         // key the resolution did not produce, in the same publish.

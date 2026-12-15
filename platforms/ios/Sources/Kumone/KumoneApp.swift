@@ -31,10 +31,6 @@ public struct KumoneApp: App {
                      height: Theme.Layout.defaultWindowHeight)
         .windowResizability(.contentMinSize)
         .commands {
-            CommandGroup(after: .appInfo) {
-                CheckForUpdatesButton()
-            }
-
             CommandMenu("播放") {
                 Button(player.isPlaying ? String(localized: "暂停") : String(localized: "播放")) {
                     player.togglePlayPause()

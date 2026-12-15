@@ -384,7 +384,6 @@ final class SettingsManager: ObservableObject {
         static let volume = "settings.volume"
         static let fmMode = "settings.fmMode"
         static let unblock = "settings.enableUnblock"
-        static let autoCheckUpdates = "settings.autoCheckUpdates"
         static let desktopLyrics = "settings.showDesktopLyrics"
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let homeRecommendationMode = "settings.homeRecommendationMode"
@@ -393,7 +392,6 @@ final class SettingsManager: ObservableObject {
         static let autoPauseOnRouteChange = "settings.autoPauseOnRouteChange"
         static let resumePlaybackPosition = "settings.resumePlaybackPosition"
         static let vocalSeparation = "settings.vocalSeparation"
-        static let lightweightPowerSavingMode = "cyanic.lightweightPowerSavingMode"
     }
 
     /// Legacy single-tier preference. Kept as a mirror of the Wi-Fi
@@ -518,17 +516,6 @@ final class SettingsManager: ObservableObject {
 
     #endif
 
-    /// Check for updates on launch. When off, no update sheet appears
-    /// automatically; the user can still check manually (#42).
-    @Published var autoCheckUpdates: Bool {
-        didSet {
-            UserDefaults.standard.set(autoCheckUpdates, forKey: Keys.autoCheckUpdates)
-            #if os(macOS)
-            UpdaterManager.shared.setAutomaticChecks(autoCheckUpdates)
-            #endif
-        }
-    }
-
     /// Resolve gray tracks from third-party sources (UnblockNeteaseMusic-style).
     @Published var enableUnblock: Bool {
         didSet { UserDefaults.standard.set(enableUnblock, forKey: Keys.unblock) }
@@ -572,12 +559,6 @@ final class SettingsManager: ObservableObject {
     /// 划掉后台再进来时，从上次进度继续还是从头播放。
     @Published var resumePlaybackPosition: Bool {
         didSet { UserDefaults.standard.set(resumePlaybackPosition, forKey: Keys.resumePlaybackPosition) }
-    }
-
-    /// 轻量省电模式：开启后跳过锁屏动态封面的下载与生成、播放前
-    /// 预解析与引擎 DSP 处理（播放侧门控读同一设置），降低发热与耗电。
-    @Published var lightweightPowerSavingMode: Bool {
-        didSet { UserDefaults.standard.set(lightweightPowerSavingMode, forKey: Keys.lightweightPowerSavingMode) }
     }
 
     /// 人声分离：打开后播放器右侧出现人声 / 原声 / 伴奏推子。
@@ -625,7 +606,6 @@ final class SettingsManager: ObservableObject {
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false
         #endif
         enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? false
-        autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         homeRecommendationMode = defaults.string(forKey: Keys.homeRecommendationMode)
@@ -643,7 +623,6 @@ final class SettingsManager: ObservableObject {
         // 关闭状态下把音频侧的分量也归零，避免残留上次的分离程度。
         // 只清持久化值/已存在的实例，不为此在启动路径上实例化均衡器。
         if !storedVocalSeparation { MoumusicEqualizer.clearVocalSteps() }
-        lightweightPowerSavingMode = defaults.object(forKey: Keys.lightweightPowerSavingMode) as? Bool ?? false
         // Start path monitoring only after every stored property is
         // initialized: the handler captures self, which is illegal
         // mid-initialization. Defer the monitor start itself past
@@ -692,7 +671,6 @@ final class SettingsManager: ObservableObject {
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false
 #endif
         enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? false
-        autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         homeRecommendationMode = defaults.string(forKey: Keys.homeRecommendationMode)
@@ -709,7 +687,6 @@ final class SettingsManager: ObservableObject {
         vocalSeparationEnabled = storedVocalSeparation
         // 关闭状态下把音频侧的分量也归零，避免残留上次的分离程度。
         if !storedVocalSeparation { MoumusicEqualizer.clearVocalSteps() }
-        lightweightPowerSavingMode = defaults.object(forKey: Keys.lightweightPowerSavingMode) as? Bool ?? false
     }
 }
 
