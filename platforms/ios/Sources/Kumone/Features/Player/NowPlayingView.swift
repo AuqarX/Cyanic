@@ -471,12 +471,17 @@ struct NowPlayingView: View {
     /// 内部封面形变显隐（#105）：形变中封面由形变层
     /// 独立插值呈现，内部封面隐藏；落定帧（进度≈1）
     /// 同帧接管（与形变层封面同帧同缩放，交换无跳
-    /// 变）。唱片模式在末段与形变层方形封面交叉淡入
-    /// （方形→圆形唱盘）。
+    /// 变）。唱片模式末段交叉淡入（方形→圆形唱盘）；
+    /// 唱片架末段交叉淡入（平面→倾斜唱片架封面，
+    /// #108：原落定帧一帧跳入倾斜封面）。形变层侧
+    /// endFade 同区间反向。
     private var morphArtworkOpacity: CGFloat {
         #if os(iOS)
         if settings.nowPlayingMode == .vinyl {
             return morphSmoothstep(morphProgress, from: 0.9, to: 1)
+        }
+        if settings.nowPlayingMode == .shelf {
+            return morphSmoothstep(morphProgress, from: 0.8, to: 1)
         }
         #endif
         return morphProgress >= 0.999 ? 1 : 0
@@ -2133,14 +2138,11 @@ struct NowPlayingView: View {
     /// Beans-style overflow menu for the non-immersive player layouts.  The
     /// heart is intentionally local so every LX track can be saved without a
     /// provider login; provider account likes remain a separate feature.
-    /// 唱片模式与唱片架的右上 ••• 只显示三个点、不带背景
-    /// 圆底；其余情形保留圆底保证可读性。命中区不变。
+    /// 三样式右上星星与 ••• 统一 44pt 圆底（#108：唱片
+    /// 模式与唱片架原裸图标与定版不一致，统一带圆底；
+    /// 命中区不变）。
     private var moreMenuShowsBackground: Bool {
-        #if os(iOS)
-        return settings.nowPlayingMode != .vinyl && settings.nowPlayingMode != .shelf
-        #else
-        return true
-        #endif
+        true
     }
 
     private var nowPlayingMoreMenu: some View {

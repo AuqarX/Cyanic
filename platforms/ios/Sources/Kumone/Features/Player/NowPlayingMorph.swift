@@ -112,6 +112,9 @@ struct NowPlayingMorphOverlay<Content: View>: View {
     let startInline: Bool
     let onScrubChanged: (CGFloat, CGFloat) -> Void
     let onScrubEnded: (CGFloat, CGFloat) -> Void
+    /// 手势诊断日志（挂载/激活/仲裁让行），宿主接
+    /// DiagnosticLogStore；默认空实现保其他调用点不变。
+    var onGestureLog: (String) -> Void = { _ in }
     @ViewBuilder let content: () -> Content
 
     @EnvironmentObject private var player: PlayerService
@@ -121,15 +124,57 @@ struct NowPlayingMorphOverlay<Content: View>: View {
     var body: some View {
         GeometryReader { proxy in
             let screen = CGRect(origin: .zero, size: proxy.size)
+            // 安全区矩形（#108）：播放页内容原按
+            // fullScreenCover 的安全区尺寸排版（布局以
+            // geo.size 计算、chrome 顶部内边距相对安全区
+            // 顶、底部控件锚安全区底）。覆盖层若给全帧
+            // 尺寸，内容纵向拉伸、顶部钻灵动岛、底部贴
+            // home 指示条。内容恒按安全区矩形排版（背景
+            // 由内容内 ignoresSafeArea 全幅出血），形变只
+            // 动卡片 frame 与内容位置，内容坐标系与终态
+            // 一致、不缩放。
+            let insets = proxy.safeAreaInsets
+            let safeRect = CGRect(
+                x: insets.leading,
+                y: insets.top,
+                width: max(0, screen.width - insets.leading - insets.trailing),
+                height: max(0, screen.height - insets.top - insets.bottom)
+            )
             let p = min(1, max(0, progress))
-            let cardFrame = morphLerpRect(barFrame, screen, p)
+            // 卡片几何底锚定（#108）：顶边与横向随进度
+            // 线性生长，底边前半程锚在栏底（卡片向上
+            // 长、不提前盖住底栏成团块），后半程再降到
+            // 屏底。起止帧与栏实测帧逐像素一致（冻结
+            // 捕获见 IOSMainWindow）。
+            let cardTop = morphLerp(barFrame.minY, screen.minY, p)
+            let cardBottom = morphLerp(
+                barFrame.maxY, screen.maxY,
+                morphSmoothstep(p, from: 0.5, to: 1)
+            )
+            let cardFrame = CGRect(
+                x: morphLerp(barFrame.minX, screen.minX, p),
+                y: cardTop,
+                width: morphLerp(barFrame.width, screen.width, p),
+                height: max(0, cardBottom - cardTop)
+            )
             let barRadius = barFrame.height / 2
             let cardRadius = min(
                 morphLerp(barRadius, 0, p),
                 cardFrame.height / 2
             )
-            let backdropRamp = morphSmoothstep(p, from: 0.04, to: 0.22)
-            let barFormOpacity = 1 - morphSmoothstep(p, from: 0.06, to: 0.22)
+            // 背景与栏形态不透明度分段（#108）：低进度
+            // 段卡面=纯玻璃+全不透明栏形态（与真实栏同
+            // 貌，落位无双影无亮度阶跃）；内容背景随后
+            // 平滑拉满，玻璃层反向淡出，总亮度连续。
+            let backdropRamp = morphSmoothstep(p, from: 0.12, to: 0.34)
+            let barFormOpacity = 1 - morphSmoothstep(p, from: 0.12, to: 0.3)
+            let glassOpacity = 1 - morphSmoothstep(p, from: 0.2, to: 0.45)
+            // 封面进度按卡高比例（封面随卡缩放、与卡片
+            // 同步，收回不滞留大尺寸）。
+            let coverProgress: CGFloat = screen.height > barFrame.height
+                ? min(1, max(0, (cardFrame.height - barFrame.height)
+                    / (screen.height - barFrame.height)))
+                : p
 
             ZStack(alignment: .topLeading) {
                 // 触摸阻断层：形变期间页面不可交互（卡片
@@ -146,13 +191,20 @@ struct NowPlayingMorphOverlay<Content: View>: View {
                 ZStack(alignment: .topLeading) {
                     barGlassLayer(radius: cardRadius)
                         .frame(width: cardFrame.width, height: cardFrame.height)
+                        .opacity(Double(glassOpacity))
 
                     content()
-                        .frame(width: screen.width, height: screen.height)
+                        .frame(width: safeRect.width, height: safeRect.height)
                         .coordinateSpace(name: NowPlayingMorphSpace.content)
                         .position(
-                            x: cardFrame.width / 2,
-                            y: cardFrame.height - screen.height / 2
+                            // 内容底锚定：底边贴卡底上移底部
+                            // 安全区内边距（p=1 时内容恰落
+                            // 安全区矩形，与 fullScreenCover
+                            // 时代逐像素同布局）；横向与安全
+                            // 区矩形对齐（卡片横移不拖偏内容）。
+                            x: safeRect.midX - cardFrame.minX,
+                            y: cardFrame.height - insets.bottom
+                                - safeRect.height / 2
                         )
                         .opacity(Double(backdropRamp))
                         .allowsHitTesting(p > 0.85)
@@ -182,14 +234,19 @@ struct NowPlayingMorphOverlay<Content: View>: View {
                 // 恒在卡内）。落位帧（p=1）与播放页内部封面
                 // 同帧同缩放，内部封面同帧接管、本层退场。
                 if p < 0.999 {
-                    morphCoverLayer(progress: p)
+                    morphCoverLayer(
+                        progress: coverProgress,
+                        morphProgress: p,
+                        safeOrigin: safeRect.origin
+                    )
                 }
             }
             .frame(width: screen.width, height: screen.height)
             .background {
                 NowPlayingScrubPanInstaller(
                     onChanged: onScrubChanged,
-                    onEnded: onScrubEnded
+                    onEnded: onScrubEnded,
+                    onLog: onGestureLog
                 )
             }
         }
@@ -246,22 +303,42 @@ struct NowPlayingMorphOverlay<Content: View>: View {
     /// 到圆形并在终点前与唱盘交叉淡入（内部唱盘在
     /// p∈[0.9,1] 淡入，见 NowPlayingView）。
     @ViewBuilder
-    private func morphCoverLayer(progress p: CGFloat) -> some View {
+    private func morphCoverLayer(
+        progress p: CGFloat,
+        morphProgress: CGFloat,
+        safeOrigin: CGPoint
+    ) -> some View {
         if let track = player.currentTrack,
            barCoverFrame.width > 0,
            playerCoverFrame.width > 0 {
-            let frame = morphLerpRect(barCoverFrame, playerCoverFrame, p)
+            // playerCoverFrame 在内容坐标空间（原点为安
+            // 全区矩形左上）上报；本层在屏幕坐标定位，
+            // 终点帧加安全区原点偏移（#108）。
+            let targetFrame = playerCoverFrame.offsetBy(
+                dx: safeOrigin.x, dy: safeOrigin.y
+            )
+            let frame = morphLerpRect(barCoverFrame, targetFrame, p)
             let isVinyl = settings.nowPlayingMode == .vinyl
             let endRadius: CGFloat = isVinyl ? frame.width / 2 : 12
             let radius = morphLerp(6, endRadius, p)
             let pausedScale: CGFloat = player.isPlaying ? 1 : 0.733
-            let vinylFade = isVinyl
-                ? 1 - morphSmoothstep(p, from: 0.9, to: 1)
-                : 1
-            // 起止帧与栏形态封面交叉淡入：p=0 栏封面
-            // （已缓存小图）承接，本层高清图随进度接管，
-            // 落位反向同理，避免高清图未就绪时占位闪烁。
-            let coverFade = morphSmoothstep(p, from: 0, to: 0.08)
+            // 末段交叉淡入：唱片方形→圆形唱盘、唱片架
+            // 平面→倾斜唱片架封面，均在末段与内部封面
+            // 交叉淡入（内部侧 morphArtworkOpacity 同
+            // 区间反向），无一帧跳变（#108）。
+            let endFade: CGFloat
+            if isVinyl {
+                endFade = 1 - morphSmoothstep(morphProgress, from: 0.9, to: 1)
+            } else if settings.nowPlayingMode == .shelf {
+                endFade = 1 - morphSmoothstep(morphProgress, from: 0.8, to: 1)
+            } else {
+                endFade = 1
+            }
+            // 封面全程不透明单调插值（#108）：p=0 帧与
+            // 栏形态封面同帧同位精确覆盖，无半透明虚影
+            // 段；高清图未就绪时由栏形态已缓存小图在
+            // 同帧承接（本层占位透明见 CachedAsyncImage
+            // 占位口径）。
             // 阴影与播放页内部封面同口径（沉浸样式按播
             // 放状态分档），落位交换无跳变。
             let shadowOpacity: Double = settings.nowPlayingMode == .immersive
@@ -275,9 +352,14 @@ struct NowPlayingMorphOverlay<Content: View>: View {
                 if let entry = customCovers.entry(for: track) {
                     CustomCoverMedia(entry: entry)
                 } else {
+                    // 透明占位（#108）：高清图未就绪时由
+                    // 栏形态已缓存小图在同帧承接，就绪后
+                    // 同图高清版淡入覆盖，无占位闪烁。
                     CachedAsyncImage(
                         url: track.album.picUrl?.resizedImageURL(512)
-                    )
+                    ) {
+                        Color.clear
+                    }
                 }
             }
             .frame(width: frame.width, height: frame.height)
@@ -288,7 +370,7 @@ struct NowPlayingMorphOverlay<Content: View>: View {
                 y: shadowY * p
             )
             .scaleEffect(morphLerp(1, pausedScale, p))
-            .opacity(Double(vinylFade * coverFade))
+            .opacity(Double(endFade))
             .position(x: frame.midX, y: frame.midY)
             .allowsHitTesting(false)
         }
@@ -305,9 +387,10 @@ struct NowPlayingMorphOverlay<Content: View>: View {
 struct NowPlayingScrubPanInstaller: UIViewRepresentable {
     let onChanged: (CGFloat, CGFloat) -> Void
     let onEnded: (CGFloat, CGFloat) -> Void
+    var onLog: (String) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onChanged: onChanged, onEnded: onEnded)
+        Coordinator(onChanged: onChanged, onEnded: onEnded, onLog: onLog)
     }
 
     func makeUIView(context: Context) -> UIView {
@@ -321,6 +404,7 @@ struct NowPlayingScrubPanInstaller: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.onChanged = onChanged
         context.coordinator.onEnded = onEnded
+        context.coordinator.onLog = onLog
         context.coordinator.attachIfNeeded()
     }
 
@@ -331,6 +415,7 @@ struct NowPlayingScrubPanInstaller: UIViewRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var onChanged: (CGFloat, CGFloat) -> Void
         var onEnded: (CGFloat, CGFloat) -> Void
+        var onLog: (String) -> Void
         weak var anchorView: UIView?
 
         private weak var installedOn: UIView?
@@ -340,15 +425,23 @@ struct NowPlayingScrubPanInstaller: UIViewRepresentable {
 
         init(
             onChanged: @escaping (CGFloat, CGFloat) -> Void,
-            onEnded: @escaping (CGFloat, CGFloat) -> Void
+            onEnded: @escaping (CGFloat, CGFloat) -> Void,
+            onLog: @escaping (String) -> Void = { _ in }
         ) {
             self.onChanged = onChanged
             self.onEnded = onEnded
+            self.onLog = onLog
         }
 
         func attachIfNeeded() {
+            // 识别器挂 window（#108）：原挂 anchor.superview
+            // （background 分支容器），该容器不是内容视图
+            // 的祖先，触摸命中内容时识别器永远收不到事件
+            // （三样式下滑收回全失效的根因）。window 是
+            // 全部视图的祖先，识别器恒可达；仲裁在
+            // shouldBegin 内完成（方向/滚动位置/弹窗）。
             guard let anchor = anchorView,
-                  let host = anchor.superview,
+                  let host = anchor.window,
                   installedOn !== host else { return }
             detach()
             let pan = UIPanGestureRecognizer(
@@ -361,6 +454,7 @@ struct NowPlayingScrubPanInstaller: UIViewRepresentable {
             host.addGestureRecognizer(pan)
             recognizer = pan
             installedOn = host
+            onLog("scrub识别器挂载 host=window")
         }
 
         func detach() {
@@ -389,6 +483,7 @@ struct NowPlayingScrubPanInstaller: UIViewRepresentable {
                 if !scrubbing {
                     guard translation.y > 6 else { return }
                     scrubbing = true
+                    onLog("scrub激活 y=\(Int(translation.y))")
                     // 锁定触点下滚动视图：scrub 期间歌词/
                     // 队列不再滚动回弹，松手恢复。
                     let point = recognizer.location(in: view)
@@ -412,6 +507,13 @@ struct NowPlayingScrubPanInstaller: UIViewRepresentable {
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let view = pan.view else { return false }
+            // 播放页上盖着 sheet/弹窗时手势归上层呈现，
+            // 不收回播放页（window 挂载后须显式仲裁，
+            // #108）。
+            if hasPresentedViewController(in: view) {
+                onLog("scrub让行 reason=有弹窗")
+                return false
+            }
             // 下滑主导才接管；上滑/横滑归内容（歌词滚动、
             // 进度拖动等）。方向判定以位移为主（shouldBegin
             // 时刻速度可能尚未建立），速度为辅。
@@ -421,7 +523,10 @@ struct NowPlayingScrubPanInstaller: UIViewRepresentable {
                 && abs(translation.y) > abs(translation.x) * 1.2
             let downwardByVelocity = velocity.y > 0
                 && abs(velocity.y) > abs(velocity.x) * 1.2
-            guard downwardByTranslation || downwardByVelocity else { return false }
+            guard downwardByTranslation || downwardByVelocity else {
+                onLog("scrub让行 reason=非下滑主导")
+                return false
+            }
             let point = pan.location(in: view)
             // 顶部区（手柄+封面/标题带）起手恒可收回，
             // 与歌词滚动位置无关（官方同款）。
@@ -431,8 +536,17 @@ struct NowPlayingScrubPanInstaller: UIViewRepresentable {
             guard let scrollView = scrollView(at: point, in: view) else {
                 return true
             }
-            return scrollView.contentOffset.y
+            let atTop = scrollView.contentOffset.y
                 <= -scrollView.adjustedContentInset.top + 2
+            if !atTop {
+                onLog("scrub让行 reason=滚动未到顶")
+            }
+            return atTop
+        }
+
+        /// window 根控制器呈现链上是否有 sheet/弹窗。
+        private func hasPresentedViewController(in view: UIView) -> Bool {
+            view.window?.rootViewController?.presentedViewController != nil
         }
 
         func gestureRecognizer(

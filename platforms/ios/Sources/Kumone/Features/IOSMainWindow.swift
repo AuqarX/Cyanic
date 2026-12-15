@@ -30,8 +30,15 @@ public struct IOSMainWindow: View {
     /// 走形变）。
     @State private var morphPhase: NowPlayingMorphPhase = .hidden
     @State private var morphProgress: CGFloat = 0
+    /// 形变冻结帧（#108）：展开/收回开始时从实测帧
+    /// 快照，形变全程不随布局回调漂移——卡片起止帧
+    /// 与真实栏逐像素一致，落位交换无位移。
     @State private var morphBarFrame: CGRect = .zero
     @State private var morphBarCoverFrame: CGRect = .zero
+    /// 栏实测帧（几何回调持续更新）：冻结快照来源，
+    /// 落位交换时与冻结帧对齐判读（日志记录差值）。
+    @State private var reportedBarFrame: CGRect = .zero
+    @State private var reportedBarCoverFrame: CGRect = .zero
     @State private var morphPlayerCoverFrame: CGRect = .zero
     /// 形变动画令牌：新动画启动递增，旧动画完成回调按
     /// 令牌失效（中途反转不被旧完成误置阶段）。
@@ -951,7 +958,10 @@ public struct IOSMainWindow: View {
                     playerCoverFrame: morphPlayerCoverFrame,
                     startInline: morphStartInline,
                     onScrubChanged: morphScrubChanged,
-                    onScrubEnded: morphScrubEnded
+                    onScrubEnded: morphScrubEnded,
+                    onGestureLog: { detail in
+                        logWindowBarEvent("形变手势", detail: detail)
+                    }
                 ) {
                     nowPlayingPresentation(
                         usesMorphDismissal: true,
@@ -976,6 +986,13 @@ public struct IOSMainWindow: View {
     private func startMorphExpand() {
         guard morphRootMounted else { return }
         guard morphPhase == .hidden || morphPhase == .dismissing else { return }
+        // 起始帧冻结（#108）：自实测帧快照，形变全程
+        // 不随布局回调漂移；中途反转（dismissing 中重
+        // 新展开）沿用同一冻结帧、不重捕。
+        if morphPhase == .hidden {
+            morphBarFrame = reportedBarFrame
+            morphBarCoverFrame = reportedBarCoverFrame
+        }
         if morphBarFrame.width <= 0 {
             morphBarFrame = fallbackBarFrame
             logWindowBarEvent("形变·栏框兜底", detail: "frame=\(morphBarFrame)")
@@ -1018,6 +1035,20 @@ public struct IOSMainWindow: View {
         guard morphPhase == .presented
             || morphPhase == .expanding
             || morphPhase == .scrubbing else { return }
+        // 落位帧复核（#108）：收回开始自实测帧重捕落
+        // 位目标（呈现期间容器布局若变，落位帧与真实
+        // 栏当前帧对齐）；scrub 中途提交收回时阶段为
+        // scrubbing、帧已冻结不重捕（避免跟手跳变）。
+        if morphPhase != .scrubbing, reportedBarFrame.width > 0 {
+            morphBarFrame = reportedBarFrame
+            if reportedBarCoverFrame.width > 0 {
+                morphBarCoverFrame = reportedBarCoverFrame
+            }
+            logWindowBarEvent(
+                "形变·落位帧复核",
+                detail: "bar=\(morphBarFrame) cover=\(morphBarCoverFrame)"
+            )
+        }
         morphPhase = .dismissing
         morphToken += 1
         let token = morphToken
@@ -1046,6 +1077,16 @@ public struct IOSMainWindow: View {
     /// 转内完成，无双显/空白帧），呈现标志翻假，守卫
     /// 按结果变化释放。
     private func finishMorphDismiss() {
+        // 交换帧对齐判读（#108）：冻结落位帧与真实栏
+        // 实测帧差值落日志，真机视频跳变时按数值对齐。
+        let dx = morphBarFrame.minX - reportedBarFrame.minX
+        let dy = morphBarFrame.minY - reportedBarFrame.minY
+        let dw = morphBarFrame.width - reportedBarFrame.width
+        let dh = morphBarFrame.height - reportedBarFrame.height
+        logWindowBarEvent(
+            "形变·交换帧对齐",
+            detail: "frozen=\(morphBarFrame) reported=\(reportedBarFrame) d=(\(Int(dx)),\(Int(dy)),\(Int(dw)),\(Int(dh)))"
+        )
         morphPhase = .hidden
         morphProgress = 0
         if player.showNowPlaying {
@@ -1200,7 +1241,10 @@ public struct IOSMainWindow: View {
             mode: settings.nowPlayingMode,
             usesMorphDismissal: usesMorphDismissal,
             dismissAnimation: dismissAnimation,
-            onDismissRequest: onDismissRequest
+            onDismissRequest: onDismissRequest,
+            onGestureLog: { detail in
+                logWindowBarEvent("形变手势", detail: detail)
+            }
         ) {
             ZStack {
                 NowPlayingView(
@@ -1340,8 +1384,8 @@ public struct IOSMainWindow: View {
                 isMorphHidden: morphPhase != .hidden,
                 colorScheme: resolvedColorScheme,
                 restoreSettled: player.launchRestoreSettled,
-                onBarFrameChange: { frame in morphBarFrame = frame },
-                onBarCoverFrameChange: { frame in morphBarCoverFrame = frame }
+                onBarFrameChange: { frame in reportedBarFrame = frame },
+                onBarCoverFrameChange: { frame in reportedBarCoverFrame = frame }
             ))
             .animation(Animation.spring(response: 0.38, dampingFraction: 0.9),
                        value: miniPlayerAccessoryActive)

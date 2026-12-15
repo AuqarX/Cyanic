@@ -95,6 +95,9 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     private let usesMorphDismissal: Bool
     private let dismissAnimation: Animation?
     private let onDismissRequest: (() -> Void)?
+    /// 手势诊断日志（边缘手势挂载/触发/让行），宿主
+    /// 接 DiagnosticLogStore；默认空实现。
+    private let onGestureLog: (String) -> Void
     private let content: Content
 
     @Binding private var isPresented: Bool
@@ -106,6 +109,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
         usesMorphDismissal: Bool = false,
         dismissAnimation: Animation? = NowPlayingPresentationMetrics.presentationAnimation,
         onDismissRequest: (() -> Void)? = nil,
+        onGestureLog: @escaping (String) -> Void = { _ in },
         @ViewBuilder content: () -> Content
     ) {
         _isPresented = isPresented
@@ -113,6 +117,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
         self.usesMorphDismissal = usesMorphDismissal
         self.dismissAnimation = dismissAnimation
         self.onDismissRequest = onDismissRequest
+        self.onGestureLog = onGestureLog
         self.content = content()
     }
 
@@ -156,7 +161,10 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             }
             .background {
                 if showsDismissalHandle {
-                    NowPlayingEdgeDismissInstaller(onTrigger: { dismiss() })
+                    NowPlayingEdgeDismissInstaller(
+                        onTrigger: { dismiss() },
+                        onLog: onGestureLog
+                    )
                 }
             }
             .offset(y: usesCustomDrag ? dragOffset : 0)
@@ -267,9 +275,10 @@ struct IOSNowPlayingPresentation<Content: View>: View {
 /// （presentedViewController 非空），避免误收播放页。
 private struct NowPlayingEdgeDismissInstaller: UIViewRepresentable {
     let onTrigger: () -> Void
+    var onLog: (String) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onTrigger: onTrigger)
+        Coordinator(onTrigger: onTrigger, onLog: onLog)
     }
 
     func makeUIView(context: Context) -> UIView {
@@ -282,6 +291,7 @@ private struct NowPlayingEdgeDismissInstaller: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.onTrigger = onTrigger
+        context.coordinator.onLog = onLog
         context.coordinator.attachIfNeeded()
     }
 
@@ -291,6 +301,7 @@ private struct NowPlayingEdgeDismissInstaller: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var onTrigger: () -> Void
+        var onLog: (String) -> Void
         weak var anchorView: UIView?
 
         private weak var installedOn: UIView?
@@ -298,13 +309,22 @@ private struct NowPlayingEdgeDismissInstaller: UIViewRepresentable {
         private var triggered = false
         private var directionLocked = false
 
-        init(onTrigger: @escaping () -> Void) {
+        init(
+            onTrigger: @escaping () -> Void,
+            onLog: @escaping (String) -> Void = { _ in }
+        ) {
             self.onTrigger = onTrigger
+            self.onLog = onLog
         }
 
         func attachIfNeeded() {
+            // 识别器挂 window（#108）：原挂 anchor.superview
+            // （background 分支容器），非内容祖先，边缘
+            // 触摸永不达识别器（侧滑收回失效根因，与
+            // scrub 同因）。window 挂载后以 edges=.left
+            // 与弹窗仲裁限定作用域。
             guard let anchor = anchorView,
-                  let host = anchor.superview,
+                  let host = anchor.window,
                   installedOn !== host else { return }
             detach()
             let edgePan = UIScreenEdgePanGestureRecognizer(
@@ -317,6 +337,7 @@ private struct NowPlayingEdgeDismissInstaller: UIViewRepresentable {
             host.addGestureRecognizer(edgePan)
             recognizer = edgePan
             installedOn = host
+            onLog("边缘识别器挂载 host=window")
         }
 
         func detach() {
@@ -353,6 +374,7 @@ private struct NowPlayingEdgeDismissInstaller: UIViewRepresentable {
                    translation.x >= 20
                     || (translation.x >= 10 && velocity.x >= 450) {
                     triggered = true
+                    onLog("边缘收回触发 x=\(Int(translation.x))")
                     onTrigger()
                 }
             default:
@@ -361,13 +383,15 @@ private struct NowPlayingEdgeDismissInstaller: UIViewRepresentable {
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let host = installedOn,
-                  let owner = host.owningViewController else {
-                return true
+            // 播放页上盖着 sheet/弹窗时，边缘手势归上层
+            // 呈现，不收回播放页（window 挂载后以根控制
+            // 器呈现链判定，#108）。
+            let hasPresented = installedOn?.window?
+                .rootViewController?.presentedViewController != nil
+            if hasPresented {
+                onLog("边缘让行 reason=有弹窗")
             }
-            // 播放页上盖着 sheet/弹窗时，边缘手势归上层呈现，
-            // 不收回播放页。
-            return owner.presentedViewController == nil
+            return !hasPresented
         }
 
         func gestureRecognizer(
@@ -376,19 +400,6 @@ private struct NowPlayingEdgeDismissInstaller: UIViewRepresentable {
         ) -> Bool {
             true
         }
-    }
-}
-
-private extension UIView {
-    var owningViewController: UIViewController? {
-        var responder: UIResponder? = self
-        while let current = responder {
-            if let viewController = current as? UIViewController {
-                return viewController
-            }
-            responder = current.next
-        }
-        return nil
     }
 }
 
