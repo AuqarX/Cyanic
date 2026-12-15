@@ -78,12 +78,13 @@ extension EnvironmentValues {
 
 /// Owns only presentation chrome for Now Playing: the top drag
 /// indicator (tap to dismiss) and the left-edge swipe-to-dismiss
-/// recognizer. The presentation itself is MeloX's mechanism
-/// (#111): fullScreenCover + navigationTransition(.zoom) from
-/// the mini player's artwork source, with
+/// recognizer. The presentation itself is the system zoom
+/// (fullScreenCover + navigationTransition(.zoom) from the
+/// mini player's artwork source, with
 /// presentationContentInteraction(.resizes) providing the
-/// interactive swipe-down dismissal. Playback layout and safe
-/// areas remain in `NowPlayingView`.
+/// interactive swipe-down dismissal), wired in
+/// `IOSMainWindow`. Playback layout and safe areas remain in
+/// `NowPlayingView`.
 struct IOSNowPlayingPresentation<Content: View>: View {
     private let mode: NowPlayingMode
     /// 手势诊断日志（边缘手势挂载/触发/让行），宿主

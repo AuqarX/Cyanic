@@ -829,8 +829,6 @@ struct LocalPlaylistDetailView: View {
     @StateObject private var store = LocalPlaylistStore.shared
     @EnvironmentObject private var player: PlayerService
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.setTabViewBottomAccessorySuppressed)
-    private var setTabViewBottomAccessorySuppressed
     @State private var showRename = false
     @State private var renameText = ""
     @State private var showAddTracks = false
@@ -905,14 +903,6 @@ struct LocalPlaylistDetailView: View {
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
-        // MeloX 同款：多选态期间抑制迷你栏 accessory，
-        // 退出多选或页面消失时恢复（#114）。
-        .onChange(of: isSelectingTracks) { _, isSelecting in
-            setTabViewBottomAccessorySuppressed(isSelecting)
-        }
-        .onDisappear {
-            setTabViewBottomAccessorySuppressed(false)
-        }
         .alert("重命名歌单", isPresented: $showRename) {
             TextField("歌单名称", text: $renameText)
             Button("保存") {
