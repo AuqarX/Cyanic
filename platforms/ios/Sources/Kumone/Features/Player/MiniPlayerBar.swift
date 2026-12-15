@@ -12,13 +12,19 @@ import UIKit
 /// 填满系统给 accessory 的提议宽度，expanded 态下该宽度即下方
 /// 底栏胶囊宽度，左右端与底栏左右边缘对齐。
 ///
-/// 展开走系统 zoom 封面源形变（#101，MeloX 同款）：
-/// matchedTransitionSource 只登记在封面视图上，播放页
-/// 以 navigationTransition(.zoom) 承接（见
-/// IOSMainWindow.zoomNowPlayingRoot）。栏体其余内容
-/// （歌名/歌手名/键组/玻璃）不进转场快照、全程活
-/// 渲染，落位同帧全对比度。点按栏体或上滑展开；
-/// 横滑切歌与官方迷你栏一致。
+/// 展开走系统 zoom 整栏源形变（#104 对齐 Apple
+/// Music 官方模型）：matchedTransitionSource 登记在
+/// 栏体根视图最外层，播放页以 navigationTransition
+/// (.zoom) 承接（见 IOSMainWindow.zoomNowPlayingRoot），
+/// 系统以整栏帧为源框缩放播放卡——封面在卡内等比例
+/// 连续缩放（栏小封面↔大封面同一轨迹）、收回时卡
+/// 缩回栏框、栏内容被揭开即全在，与官方逐帧对照
+/// 一致。整栏源此前失败的两个通道已分别关闭：
+/// 快照状态不一致（#103 内容恒定化：元素恒渲染、
+/// 无折叠重估；#100 容器宽判定保留）、backdrop 霜
+/// 层洗淡（#102 收回方向恒不透明、#104 展开方向
+/// 亦恒不透明）。点按栏体或上滑展开；横滑切歌与
+/// 官方迷你栏一致。
 ///
 /// 落位晚出现收尾（#101–#103）：#101 改封面源后
 /// 残余淡入仍在，#102 定论为播放页玻璃形变层
@@ -86,8 +92,8 @@ struct MiniPlayerBar: View {
         return measuredWidth < UIScreen.main.bounds.width * 0.66
     }
 
-    /// 迷你栏落位诊断（#99 起，#101 补封面源登记）：
-    /// 只记状态翻转（封面形变源就绪/呈现/收回/
+    /// 迷你栏落位诊断（#99 起，#104 整栏源登记）：
+    /// 只记状态翻转（整栏形变源就绪/呈现/收回/
     /// placement/容器宽度跨档/inline 判定），每条带
     /// 当时 placement+容器宽+判定+呈现四元组。判定
     /// 只依容器宽（见 isInline），placement 仅作
@@ -134,25 +140,10 @@ struct MiniPlayerBar: View {
                     CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128))
                         .frame(width: artworkSize, height: artworkSize)
                         .clipShape(.rect(cornerRadius: 6))
-                        // zoom 形变源只登记封面（#101，MeloX
-                        // MiniPlayerView 同款接法）：系统以此
-                        // 封面帧为形变原点展开/收回播放页，
-                        // 栏体其余内容不进转场快照、全程活
-                        // 渲染，落位同帧全对比度。形变期间
-                        // 系统接管源封面（源视图由系统隐藏、
-                        // 快照在飞），栏内封面位不双显；
-                        // inline 28 / expanded 36 两档源帧
-                        // 系统均按当前帧形变。命名空间与
-                        // ID 由 IOSMainWindow 注入，与播放页
-                        // 目标 navigationTransition(.zoom)
-                        // 共用同一实例（见 zoomNowPlayingRoot）。
-                        .matchedTransitionSource(
-                            id: transitionID,
-                            in: transitionNamespace
-                        )
-                        .onAppear {
-                            logBarEvent("封面形变源就绪", detail: "artwork=\(Int(artworkSize))")
-                        }
+                    // zoom 形变源登记在栏体根视图最外层
+                    // （#104 整栏源，见 barContent 末尾）：
+                    // 封面只是栏内容的一部分，随整栏源框
+                    // 等比例形变，不再单独登记源。
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text(track.name)
@@ -256,13 +247,28 @@ struct MiniPlayerBar: View {
         // 实例重建/容器切换。
         .onAppear {
             logBarEvent("栏体出现")
+            logBarEvent("整栏形变源就绪", detail: "artwork=\(Int(artworkSize))")
         }
         .onDisappear {
             logBarEvent("栏体消失")
         }
-        // zoom 形变源已改登记在封面视图上（#101，见上方
-        // 封面处）：栏体容器不再作转场源，栏体内容全程
-        // 活渲染、不进快照，落位同帧全对比度。
+        // zoom 形变源登记在栏体根视图最外层（#104
+        // 整栏源，对齐 Apple Music 官方卡片缩放模型）：
+        // 系统以整栏帧为源框缩放播放卡，封面在卡内等
+        // 比例连续缩放，收回落位栏内容被揭开即全在。
+        // 命名空间与 ID 由 IOSMainWindow 注入，与播放页
+        // 目标 navigationTransition(.zoom) 共用同一实例
+        // （见 zoomNowPlayingRoot）。源登记恒在根视图
+        // 最外层、不经条件修饰符，expanded/inline 两
+        // 形态同 ID 恒在场，冷启动首帧即登记（栏体由
+        // 同步单曲快照首帧渲染）。形变期间系统接管源
+        // 栏（源视图由系统隐藏、快照在飞），栏位不
+        // 双显；快照内容与活视图恒定一致（#103 内容
+        // 恒定化：无折叠、无状态依赖显隐）。
+        .matchedTransitionSource(
+            id: transitionID,
+            in: transitionNamespace
+        )
     }
 
     /// 播放/下一首键组：展开态播放字形在命中框内右对齐；

@@ -939,28 +939,31 @@ public struct IOSMainWindow: View {
     @available(iOS 18.0, *)
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        // 展开/收回走系统 zoom 封面源形变（#101 改封面
-        // 源，MeloX 同款；#91 改回真全屏）：fullScreenCover
-        // + navigationTransition(.zoom)，matchedTransitionSource
-        // 只登记在迷你栏封面视图上（MiniPlayerBar 封面处），
-        // 栏体其余内容不进转场快照、全程活渲染——整栏源
-        // 快照的液态玻璃采不到背景、落位后低对比元素淡入
-        // 约 0.25 秒（#100 量测），封面源整体绕开。命名空间
-        // nowPlayingTransition 在本 View 层声明、源与目标
-        // 共用同一实例与 ID（NowPlayingTransitionID.surface，
-        // 全软件唯一）；目标转场挂呈现根，系统以封面帧为
-        // 形变原点展开/收回整页，三样式封面随页面同帧
-        // 形变（队列内封面形变是播放页内部锚点机制，
-        // 与本转场无关）。#90 的 sheet 顶部留黑边且状态栏
-        // 可见，不是真全屏；改回 fullScreenCover 后玻璃
-        // 形变面由播放页内容自带：presentationBackground
-        // 透明，内容底层是随形变淡出的玻璃材质层、沉浸
-        // 背景随形变淡入（见 NowPlayingView backdrop 形变
-        // 不透明度），形变中背景页透出、落定后真全屏且
-        // 状态栏隐藏。下滑收回走系统交互式 zoom（跟手
-        // 拖拽驱动同一转场进度、页面收缩回封面、松手按
-        // 速度/位置完成或回弹），顶部拖动条点按与左边缘
-        // 手势经 dismiss() 走 zoom 反向收回。
+        // 展开/收回走系统 zoom 整栏源形变（#104 对齐
+        // Apple Music 官方卡片缩放模型；#91 改回真全屏）：
+        // fullScreenCover + navigationTransition(.zoom)，
+        // matchedTransitionSource 登记在迷你栏根视图最外
+        // 层（MiniPlayerBar 栏体末尾），系统以整栏帧为源
+        // 框缩放播放卡——封面在卡内等比例连续缩放、收回
+        // 时卡缩回栏框、栏内容被揭开即全在（官方逐帧对
+        // 照）。#101 封面源已撤销：封面独立长大、收回时
+        // 封面悬停大尺寸再 snap，与官方轨迹不符。整栏源
+        // 此前失败的两个通道已关闭：快照状态不一致（#103
+        // 内容恒定化）、backdrop 霜层洗淡（#102/#104 背景
+        // 双向恒不透明）。命名空间 nowPlayingTransition 在
+        // 本 View 层声明、源与目标共用同一实例与 ID
+        // （NowPlayingTransitionID.surface，全软件唯一）；
+        // 目标转场挂呈现根，三样式封面随卡同帧形变（队
+        // 列内封面形变是播放页内部锚点机制，与本转场无
+        // 关）。#90 的 sheet 顶部留黑边且状态栏可见，不是
+        // 真全屏；fullScreenCover 下 presentationBackground
+        // 透明，播放页背景自带恒不透明沉浸背景（#104：
+        // 无玻璃承接层、无淡入重影期，底下页面与底栏在
+        // 形变中不透出），落定后真全屏且状态栏隐藏。下
+        // 滑收回走系统交互式 zoom（跟手拖拽驱动同一转场
+        // 进度、卡片收缩回栏框、松手按速度/位置完成或回
+        // 弹），顶部拖动条点按与左边缘手势经 dismiss()
+        // 走 zoom 反向收回。
         // presentationContentInteraction(.scrolls)：内容区
         // 竖滑优先滚内容（队列/歌词），收回靠手柄、左边缘
         // 与顶边过滚，拖拽
