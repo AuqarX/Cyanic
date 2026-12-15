@@ -15,6 +15,38 @@ struct NowPlayingView: View {
     /// iPad 双栏里功能栏收起后，右侧播放页占满整窗：半屏与全屏各用一套版式。
     var fillsWindow = false
 
+    @MainActor
+    init(embedded: Bool = false, fillsWindow: Bool = false) {
+        self.embedded = embedded
+        self.fillsWindow = fillsWindow
+        // 封面同步种子（#112）：zoom 呈现首帧即带真封面
+        // 与取色。旧路径首帧为占位矩形+渐变背景，768
+        // 变体异步到达后封面在形变中途跳入（实测团块
+        // 帧 3-5 帧、封面于终值 71-89% 处单帧跳入）。
+        // 种子优先 768 内存缓存、其次迷你栏已缓存的
+        // 128 变体（点按展开时必然在内存）；随后
+        // loadArtwork 异步升级 768 裁方版。
+        let seed = Self.seedArtwork()
+        _artworkImage = State(initialValue: seed?.image)
+        _artworkPlaybackKey = State(initialValue: seed?.key)
+        _colors = State(initialValue: seed?.colors ?? .fallback)
+    }
+
+    /// 当前曲目的同步封面种子：内存缓存命中才返回，
+    /// 不触发磁盘/网络。取色走 ArtworkPalette 缓存
+    /// （cacheKey 与 loadArtwork 同口径：原始 picUrl）。
+    @MainActor
+    private static func seedArtwork() -> (image: PlatformImage, key: String, colors: ArtworkColors)? {
+        guard let track = PlayerService.shared.currentTrack,
+              let picUrl = track.album.picUrl else {
+            return nil
+        }
+        let image = picUrl.resizedImageURL(768).flatMap { ImageCache.shared.cachedImage(for: $0) }
+            ?? picUrl.resizedImageURL(128).flatMap { ImageCache.shared.cachedImage(for: $0) }
+        guard let image else { return nil }
+        return (image, track.playbackKey, ArtworkPalette.extract(from: image, cacheKey: picUrl))
+    }
+
     private enum ActiveSheet: String, Identifiable {
         case comments
         case lyricsOptions
@@ -42,6 +74,7 @@ struct NowPlayingView: View {
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
+    @Environment(\.displayScale) private var displayScale
     #endif
 
     @State private var artworkImage: PlatformImage?
@@ -104,9 +137,9 @@ struct NowPlayingView: View {
                     if embedded {
                         #if os(iOS)
                         if settings.nowPlayingMode == .shelf {
-                            shelfBackdrop
+                            shelfBackdrop(size: geo.size)
                         } else if settings.nowPlayingMode == .immersive {
-                            appleMusicBackdrop
+                            appleMusicBackdrop(size: geo.size)
                         } else {
                             artworkBackdrop
                         }
@@ -410,33 +443,85 @@ struct NowPlayingView: View {
     // MARK: - Backdrop
 
     private var backdrop: some View {
-        ZStack {
-            Color.black
-#if os(iOS)
-            if dynamicWallpaper.isEnabled, dynamicWallpaper.syncToPlayer {
-                MoumusicDynamicWallpaperView(
-                    kind: dynamicWallpaper.kind,
-                    speed: dynamicWallpaper.speed,
-                    intensity: dynamicWallpaper.intensity
-                )
-                .overlay(Color.black.opacity(0.18).ignoresSafeArea())
-            } else if backgroundStore.syncToPlayer, let image = backgroundStore.image(for: colorScheme) {
-                MoumusicWallpaperView(
-                    image: image,
-                    blurRadius: backgroundStore.blurRadius,
-                    dimAmount: 0.32
-                )
-            } else if settings.nowPlayingMode == .immersive {
-                appleMusicBackdrop
-            } else {
+        // GeometryReader 取全屏尺寸供模糊背景降采样
+        // 栅格化（#112，MeloX 同法）：先在小尺寸上模糊
+        // 再放大，避免全屏 blur 在 zoom 形变中逐帧重滤。
+        GeometryReader { proxy in
+            ZStack {
+                Color.black
+    #if os(iOS)
+                if dynamicWallpaper.isEnabled, dynamicWallpaper.syncToPlayer {
+                    MoumusicDynamicWallpaperView(
+                        kind: dynamicWallpaper.kind,
+                        speed: dynamicWallpaper.speed,
+                        intensity: dynamicWallpaper.intensity
+                    )
+                    .overlay(Color.black.opacity(0.18).ignoresSafeArea())
+                } else if backgroundStore.syncToPlayer, let image = backgroundStore.image(for: colorScheme) {
+                    MoumusicWallpaperView(
+                        image: image,
+                        blurRadius: backgroundStore.blurRadius,
+                        dimAmount: 0.32
+                    )
+                } else if settings.nowPlayingMode == .immersive {
+                    appleMusicBackdrop(size: proxy.size)
+                } else {
+                    artworkBackdrop
+                }
+    #else
                 artworkBackdrop
+    #endif
             }
-#else
-            artworkBackdrop
-#endif
         }
         .ignoresSafeArea()
         .animation(.easeInOut(duration: 0.8), value: colors)
+    }
+
+    /// 封面模糊层（#112 降采样，MeloX
+    /// NowPlayingBackground 同法）：在最长边 360px 的
+    /// 小尺寸上做 blur 并 drawingGroup 栅格化，再放大
+    /// 到目标尺寸。模糊结果视觉等价，栅格成本降至约
+    /// 1/20，zoom 形变中不再逐帧重滤全屏图层。
+    @ViewBuilder
+    private func blurredArtworkLayer(
+        image: PlatformImage,
+        size: CGSize,
+        blurRadius: CGFloat,
+        saturation: CGFloat,
+        scale: CGFloat
+    ) -> some View {
+        #if os(iOS)
+        let pixelScale = max(displayScale, 1)
+        #else
+        let pixelScale: CGFloat = 2
+        #endif
+        let longestPixelEdge = max(size.width * pixelScale, size.height * pixelScale, 1)
+        let downscale = min(360 / longestPixelEdge, 1)
+        let renderWidth = max((size.width * downscale).rounded(.up), 1)
+        let renderHeight = max((size.height * downscale).rounded(.up), 1)
+
+        let layer = Image(platformImage: image)
+            .resizable()
+            .aspectRatio(contentMode: .fill)
+            .frame(width: renderWidth, height: renderHeight)
+            .clipped()
+            .scaleEffect(scale)
+            .saturation(saturation)
+            .blur(radius: blurRadius * downscale, opaque: true)
+            .frame(width: renderWidth, height: renderHeight)
+            .clipped()
+
+        if downscale < 0.999 {
+            layer
+                .drawingGroup(opaque: true)
+                .scaleEffect(
+                    x: size.width / renderWidth,
+                    y: size.height / renderHeight
+                )
+                .frame(width: size.width, height: size.height)
+        } else {
+            layer
+        }
     }
 
     private var artworkBackdrop: some View {
@@ -465,7 +550,7 @@ struct NowPlayingView: View {
     /// Apple Music/AMLL 背景：封面大幅模糊延展铺满整页
     /// （官方同款氛围），再压纵向暗渐变保证文字可读；
     /// 无封面时回退到取色渐变。
-    private var appleMusicBackdrop: some View {
+    private func appleMusicBackdrop(size: CGSize) -> some View {
         #if os(iOS)
         let isLight = colorScheme == .light
         #else
@@ -474,14 +559,14 @@ struct NowPlayingView: View {
         return ZStack {
             isLight ? Color(white: 0.30) : Color.black
             if let artworkImage {
-                Image(platformImage: artworkImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .scaleEffect(1.25)
-                    .saturation(1.25)
-                    .blur(radius: 60, opaque: true)
-                    .drawingGroup()
-                    .opacity(isLight ? 0.55 : 0.95)
+                blurredArtworkLayer(
+                    image: artworkImage,
+                    size: size,
+                    blurRadius: 60,
+                    saturation: 1.25,
+                    scale: 1.25
+                )
+                .opacity(isLight ? 0.55 : 0.95)
             } else {
                 LinearGradient(
                     colors: [colors.primary, colors.secondary],
@@ -499,7 +584,7 @@ struct NowPlayingView: View {
 
     /// 唱片架背景：像网页预览一样，用当前封面做大幅模糊底图，
     /// 再压暗四周，让立着的唱片成为画面主体。
-    private var shelfBackdrop: some View {
+    private func shelfBackdrop(size: CGSize) -> some View {
         // 浅色模式（iPad 常驻播放器）把底色抬到中灰，避免整块近黑与左侧
         // 浅色功能栏形成生硬的明暗断层；深色模式保持原来的沉浸黑。
         #if os(iOS)
@@ -510,16 +595,17 @@ struct NowPlayingView: View {
         return ZStack {
             isLight ? Color(white: 0.34) : Color.black
             if let artworkImage {
-                Image(platformImage: artworkImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .scaleEffect(1.18)
-                    .blur(radius: 64, opaque: true)
-                    // Rasterize the static blur once per artwork
-                    // instead of re-filtering the full-screen layer
-                    // on every compositing pass.
-                    .drawingGroup()
-                    .opacity(isLight ? 0.5 : 0.9)
+                // 降采样栅格化（#112）：静态模糊只栅格化
+                // 一次且在小尺寸上完成，不再逐帧重滤全屏
+                // 图层。
+                blurredArtworkLayer(
+                    image: artworkImage,
+                    size: size,
+                    blurRadius: 64,
+                    saturation: 1,
+                    scale: 1.18
+                )
+                .opacity(isLight ? 0.5 : 0.9)
             }
             RadialGradient(
                 colors: isLight
@@ -539,13 +625,26 @@ struct NowPlayingView: View {
     }
 
     private func loadArtwork() async {
-        artworkImage = nil
-        artworkPlaybackKey = nil
-        colors = .fallback
         guard let track = player.currentTrack else {
             return
         }
         let playbackKey = track.playbackKey
+        // 切歌先同步种子（#112）：新曲封面先以内存缓存
+        // （768 或迷你栏 128 变体）立即上图，不再先置空
+        // 等异步到达，避免呈现/切歌瞬间占位跳变；无种子
+        // 时才置空回退占位。下方异步加载 768 裁方版
+        // 到达后替换。
+        if artworkPlaybackKey != playbackKey {
+            if let seed = Self.seedArtwork() {
+                artworkImage = seed.image
+                artworkPlaybackKey = seed.key
+                colors = seed.colors
+            } else {
+                artworkImage = nil
+                artworkPlaybackKey = nil
+                colors = .fallback
+            }
+        }
         var urlString = track.album.picUrl
         if urlString == nil {
             let query = [track.name, track.artistNames].filter { !$0.isEmpty }.joined(separator: " ")

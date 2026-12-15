@@ -162,7 +162,14 @@ public struct IOSMainWindow: View {
             // 自动切歌不递增令牌，不会重复展开。
             .onChange(of: player.userPlayBeganToken) { _ in
                 if selectedTab == .search {
-                    searchPlaybackArmed = true
+                    // 武装插入不带动画（#112）：accessory
+                    // 插入弹簧与随后的 zoom 呈现并发会让
+                    // zoom 源帧在插入途中被取样，形变起点
+                    // 跳变。无动画插入使栏体一帧落定，
+                    // 60ms 后 zoom 自静止帧出发。
+                    withTransaction(Transaction(animation: nil)) {
+                        searchPlaybackArmed = true
+                    }
                     searchOpenToken += 1
                     let token = searchOpenToken
                     Task { @MainActor in
@@ -1409,6 +1416,11 @@ private struct SoftScrollEdgeModifier: ViewModifier {
 @available(iOS 26.0, *)
 private struct MiniPlayerAccessoryGate: ViewModifier {
     @EnvironmentObject private var player: PlayerService
+    /// TabView（屏）宽：迷你栏以「栏宽 < 屏宽 0.66」
+    /// 与 placement 环境双信号判定收缩态（#112：
+    /// placement 环境在收回落位后滞后约 767ms 才翻
+    /// expanded，单信号会让歌手名/下一首键晚插入）。
+    @State private var screenWidth: CGFloat = 0
     let isActive: Bool
     let colorScheme: ColorScheme
     /// 冷启动续播恢复落定标记：落定瞬间重建栏体一次，
@@ -1424,12 +1436,19 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
     let artworkTransitionNamespace: Namespace.ID
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.1, *) {
-            content.tabViewBottomAccessory(isEnabled: isActive) { bar }
-        } else {
-            content.tabViewBottomAccessory {
-                if isActive { bar }
+        Group {
+            if #available(iOS 26.1, *) {
+                content.tabViewBottomAccessory(isEnabled: isActive) { bar }
+            } else {
+                content.tabViewBottomAccessory {
+                    if isActive { bar }
+                }
             }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            screenWidth = width
         }
     }
 
@@ -1447,6 +1466,7 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
         MiniPlayerView(
             artworkTransitionID: artworkTransitionID,
             artworkTransitionNamespace: artworkTransitionNamespace,
+            screenWidth: screenWidth,
             onExpand: { player.showNowPlaying = true }
         )
         .id(restoreSettled)

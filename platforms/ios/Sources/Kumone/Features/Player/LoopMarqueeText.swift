@@ -1,4 +1,25 @@
+import Foundation
 import SwiftUI
+
+/// 线程安全的跑马灯量测缓存（量测在主线程调用，锁
+/// 仅为满足并发检查的廉价保险）。
+private final class MarqueeMeasureCache: @unchecked Sendable {
+    private var storage: [String: CGFloat] = [:]
+    private let lock = NSLock()
+
+    func value(forKey key: String) -> CGFloat? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[key]
+    }
+
+    func store(_ value: CGFloat, forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if storage.count > 512 { storage.removeAll() }
+        storage[key] = value
+    }
+}
 
 /// 长文本跑马灯（#106，用户 2026-12-15 视频规格）：
 /// 文本溢出容器时先静止停留约 3 秒（右端渐隐），然后
@@ -137,7 +158,19 @@ struct LoopMarqueeText: View {
             .frame(width: needed, alignment: .leading)
     }
 
+    /// 量测缓存（#112）：容器宽度动画期间 body 每帧
+    /// 重跑，NSString 量测按（文本+字体）缓存，避免
+    /// 逐帧重复量测；文本与字体组合数有限，缓存不
+    /// 设上限清理（超限整体清空）。
+    private static let measureCache = MarqueeMeasureCache()
+
     private static func measuredWidth(_ text: String, font: PlatformFont) -> CGFloat {
-        max(ceil((text as NSString).size(withAttributes: [.font: font]).width), 1)
+        let key = "\(text)|\(font.fontName)|\(font.pointSize)"
+        if let cached = measureCache.value(forKey: key) {
+            return cached
+        }
+        let width = max(ceil((text as NSString).size(withAttributes: [.font: font]).width), 1)
+        measureCache.store(width, forKey: key)
+        return width
     }
 }
