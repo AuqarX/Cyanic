@@ -35,11 +35,6 @@ struct SettingsSheetView: View {
         .presentationDetents([.large])
         .presentationCornerRadius(32)
         .presentationDragIndicator(.hidden)
-        .onDisappear {
-            // sheet 关闭后恢复底栏（sheet 期间底栏在 sheet 之下，
-            // SettingsView.onAppear 置位隐藏，关闭时在这里复位）。
-            BottomDockVisibilityStore.shared.setSettingsActive(false)
-        }
     }
 }
 #endif
@@ -1552,10 +1547,6 @@ struct SettingsView: View {
         .onAppear {
 #if os(iOS)
             CrashCatcher.mark("设置页面 onAppear")
-            // 进设置整组底栏隐藏（含设置的子页面，子页面不复位）；
-            // sheet 关闭时由 SettingsSheetView 复位，push 形态
-            // 回到「我的」时由 MyProfileView 复位。
-            BottomDockVisibilityStore.shared.setSettingsActive(true)
 #endif
         }
         .onDisappear {

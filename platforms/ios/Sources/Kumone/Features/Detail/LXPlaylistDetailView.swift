@@ -273,9 +273,6 @@ struct LXPlaylistDetailView: View {
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
-        // 歌单详情链入口：进页隐藏底栏 + 迷你播放器，
-        // 下级页面靠栈深维持，返回列表恢复。
-        .playlistChainEntry()
         .task {
             // Detail, liked-playlist resolution and the official
             // collect read-back are independent requests; run them

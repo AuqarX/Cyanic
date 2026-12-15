@@ -51,10 +51,6 @@ struct MyProfileView: View {
             profileHeaderCapsule
         }
         .scrollIndicators(.hidden)
-        .onAppear {
-            // 回到「我的」根部（从设置页退出也走这里）：恢复底栏。
-            BottomDockVisibilityStore.shared.setSettingsActive(false)
-        }
         .fullScreenCover(item: $previewImage) { image in
             ImagePreviewViewer(image: image)
         }

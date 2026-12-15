@@ -334,9 +334,6 @@ struct PlaylistDetailView: View {
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
-        // 歌单详情链入口（含 toplist 变体）：进页隐藏底栏 +
-        // 迷你播放器，下级页面靠栈深维持，返回列表恢复。
-        .playlistChainEntry()
         .task(id: playlistID) {
             await model.load()
             syncCollectMirror()

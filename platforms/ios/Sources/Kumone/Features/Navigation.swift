@@ -8,14 +8,6 @@ private struct OpenProfileKey: EnvironmentKey {
     static let defaultValue: () -> Void = {}
 }
 
-/// 当前页面所在 tab 的底栏 + 迷你播放器是否整组隐藏（设置页 /
-/// 歌单详情链）。由 IOSMainWindow 的 tabStack 按 tab 注入，
-/// PlayerClearanceSpacer 据此回收尾部留白。不在 tab 栈内的
-/// 页面（如根部呈现的 sheet）取默认值 false，保持原留白。
-private struct EchoDockHiddenKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
 /// 封面 zoom 转场命名空间：由 AppDestinationsView 声明并
 /// 注入导航栈，各列表页封面以 matchedTransitionSource 登记
 /// 为源，详情页以 navigationTransition(.zoom) 承接。栈外
@@ -39,11 +31,6 @@ extension EnvironmentValues {
     var openProfile: () -> Void {
         get { self[OpenProfileKey.self] }
         set { self[OpenProfileKey.self] = newValue }
-    }
-
-    var echoDockHidden: Bool {
-        get { self[EchoDockHiddenKey.self] }
-        set { self[EchoDockHiddenKey.self] = newValue }
     }
 }
 
@@ -494,7 +481,6 @@ struct NeteaseSocialUserView: View {
 /// 可选值在修饰符里中转挂载，真机形变未触发，本轮两处
 /// 都改回规范式。
 struct AppDestinationsView<Content: View>: View {
-    @Environment(\.echoDockHidden) private var dockHidden
     /// 封面 zoom 转场命名空间：源在栈内各列表页登记，
     /// 详情页在此承接；每条导航栈各一份，互不串扰。
     @Namespace private var libraryZoomNamespace
@@ -507,10 +493,6 @@ struct AppDestinationsView<Content: View>: View {
             .navigationDestination(for: Destination.self) { destination in
             destinationView(destination)
             .playerContentInset()
-            // push 的下级页接力隐藏系统底栏：歌单详情链/设置
-            // 期间整条链都不露底栏，退出链后 echoDockHidden
-            // 复位、底栏自动回来。
-            .toolbar(dockHidden ? .hidden : .automatic, for: .tabBar)
         }
     }
 
@@ -543,10 +525,8 @@ struct AppDestinationsView<Content: View>: View {
                                artistID: artistID)
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
         case .daily:
-            // 每日推荐同属歌单详情链入口：入口标记挂在
-            // destination 上；zoom 源是首页每日推荐卡。
+            // zoom 源是首页每日推荐卡。
             DailySongsView()
-                .playlistChainEntry()
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
         case .accountSync:
             AccountSyncView()
@@ -594,33 +574,6 @@ extension View {
 
     func appDestinations() -> some View {
         AppDestinationsView { self }
-    }
-}
-
-/// 歌单详情链入口标记：挂在歌单详情页（含 toplist、LX、
-/// 本地、红心、每日推荐）上。出现时请求主窗口隐藏底栏 +
-/// 迷你播放器，消失时上报（主窗口结合栈深判断是被下级页
-/// 盖住还是退出链）。下级页面不带此标记，靠栈深维持隐藏；
-/// 返回歌单列表后由主窗口清除链、恢复底栏。
-struct PlaylistChainEntryModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .onAppear {
-                #if os(iOS)
-                BottomDockVisibilityStore.shared.requestPlaylistChainEntry()
-                #endif
-            }
-            .onDisappear {
-                #if os(iOS)
-                BottomDockVisibilityStore.shared.reportPlaylistEntryDisappeared()
-                #endif
-            }
-    }
-}
-
-extension View {
-    func playlistChainEntry() -> some View {
-        modifier(PlaylistChainEntryModifier())
     }
 }
 

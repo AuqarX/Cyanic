@@ -352,9 +352,6 @@ struct LikedSongsView: View {
             if kugou.cookie != nil, !kugou.isLoggedIn { await kugou.refreshProfile() }
             if qishui.credential != nil, !qishui.isLoggedIn { await qishui.refreshProfile() }
         }
-        // 歌单详情链入口（红心歌曲）：进页隐藏底栏 +
-        // 迷你播放器，下级页面靠栈深维持，返回列表恢复。
-        .playlistChainEntry()
         #if os(iOS)
         .fullScreenCover(item: $previewImage) { image in
             ImagePreviewViewer(image: image)
@@ -932,9 +929,6 @@ struct LocalPlaylistDetailView: View {
             }
         }
         #endif
-        // 歌单详情链入口（本地歌单）：进页隐藏底栏 +
-        // 迷你播放器，下级页面靠栈深维持，返回列表恢复。
-        .playlistChainEntry()
     }
 
     // MARK: - Content

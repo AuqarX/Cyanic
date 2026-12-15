@@ -12,7 +12,6 @@ public struct IOSMainWindow: View {
     @StateObject private var kugou = KugouSessionStore.shared
     @StateObject private var qishui = QishuiSessionStore.shared
     @StateObject private var feedback = FeedbackCenter.shared
-    @StateObject private var dockVisibility = BottomDockVisibilityStore.shared
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
@@ -48,13 +47,11 @@ public struct IOSMainWindow: View {
     @State private var homePath = NavigationPath()
     @State private var explorePath = NavigationPath()
     @State private var searchPath = NavigationPath()
-    /// 搜索栈 pop 回根后的底栏保持隐藏窗口：pop 开始时
-    /// 栈深立即归零，若同步放行底栏，系统会先呈现普通
-    /// 底栏、待搜索呈现就绪后再形变为搜索条（#93 真机
-    /// 底栏闪现数秒）；保持隐藏到搜索呈现就绪后再放行，
-    /// 底栏直接以搜索条形态出现。
-    @State private var searchTabBarHold = false
-    @State private var searchHoldToken = 0
+    /// 搜索内点播武装：搜索 tab 内（含结果页与其详情页）
+    /// 用户主动点播后置真，迷你栏才在搜索页出现；未武装
+    /// 时搜索页底部只有系统搜索条。离开搜索 tab 即解除，
+    /// 下次进搜索重新等点播武装（#117 搜索条口径）。
+    @State private var searchPlaybackArmed = false
     @State private var playlistsPath = NavigationPath()
     @State private var profilePath = NavigationPath()
     @State private var settingsPath = NavigationPath()
@@ -95,15 +92,11 @@ public struct IOSMainWindow: View {
                 selectedTab = .profile
                 profilePath = NavigationPath()
                 profilePath.append(Destination.accountSync)
-                // 整栈替换：原详情链已不存在（legacy 链接的进入
-                // 深度可能为 0，栈深观察清不掉，直接清）。
-                dockVisibility.clearPlaylistChain(for: .profile)
             })
             .environment(\.openProfile, {
                 padShelfActive = false
                 selectedTab = .profile
                 profilePath = NavigationPath()
-                dockVisibility.clearPlaylistChain(for: .profile)
             })
             .task {
                 AppFontStore.shared
@@ -124,6 +117,19 @@ public struct IOSMainWindow: View {
             .onChange(of: selectedTab) { newTab in
                 Haptics.tap()
                 CrashCatcher.mark("选中 tab \(String(describing: selectedTab))")
+                // 离开搜索 tab 解除点播武装：下次进搜索页
+                // 底部先只有搜索条，点播后再出现迷你栏。
+                if newTab != .search {
+                    searchPlaybackArmed = false
+                }
+            }
+            // 搜索内点播武装：用户主动点播（自动切歌不递增
+            // token）且当前在搜索 tab 时武装，迷你栏随即在
+            // 搜索页出现；其余 tab 不受武装影响、恒显示。
+            .onChange(of: player.userPlayBeganToken) { _ in
+                if selectedTab == .search {
+                    searchPlaybackArmed = true
+                }
             }
             .task(id: padPlaylistKey) {
                 await loadPadPlatformPlaylists()
@@ -143,60 +149,6 @@ public struct IOSMainWindow: View {
             .onChange(of: player.floatingLyricsController.restorationRequestID) { _ in
                 player.showNowPlaying = true
                 player.floatingLyricsController.completeRestoration(success: true)
-            }
-            // 搜索栈深变化：push 后保持底栏隐藏；pop 回根后
-            // 继续保持隐藏一小段时间，等系统搜索呈现就绪
-            // 再放行，避免普通底栏先闪现再形变为搜索条。
-            .onChange(of: searchPath.count) { count in
-                searchHoldToken += 1
-                if count > 0 {
-                    searchTabBarHold = true
-                } else {
-                    let token = searchHoldToken
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(700))
-                        if token == searchHoldToken {
-                            searchTabBarHold = false
-                        }
-                    }
-                }
-            }
-            // 歌单详情链：详情页 onAppear 递增 token 时捕获当前
-            // tab 与栈深（此时 path 已包含详情页；legacy 链接
-            // 不改 path，捕获到的就是它所在的层级深度）。
-            .onChange(of: dockVisibility.playlistEntryToken) { _ in
-                dockVisibility.activatePlaylistChain(
-                    tab: selectedTab,
-                    depth: pathCount(for: selectedTab)
-                )
-            }
-            // 详情页消失：栈深仍高于进入深度说明被 value 下级页
-            // 盖住，保持隐藏；栈深不高于进入深度说明已退出链
-            // （legacy 链接 pop 不改 path，靠这里清除）。延迟到
-            // 转场结束后判定：取消侧滑返回时详情页会重新出现
-            // （entry token 变化），那时不清除，避免底栏闪一下。
-            // value pop 已由下面的栈深观察即时清除，不受延迟影响。
-            .onChange(of: dockVisibility.playlistExitToken) { _ in
-                let tabAtExit = selectedTab
-                let entryTokenAtExit = dockVisibility.playlistEntryToken
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    guard dockVisibility.playlistEntryToken == entryTokenAtExit else { return }
-                    if let entryDepth = dockVisibility.playlistChainDepth(for: tabAtExit),
-                       pathCount(for: tabAtExit) <= entryDepth {
-                        dockVisibility.clearPlaylistChain(for: tabAtExit)
-                    }
-                }
-            }
-            // 任一 tab 栈深退到进入深度以下即退出该 tab 的详情
-            // 链（popToRoot 把 path 置空也走这里）；逐 tab 判断，
-            // 后台 tab 的栈变化不影响当前 tab。
-            .onChange(of: pathCounts) { counts in
-                for (tab, count) in zip(Self.allTabs, counts) {
-                    if let entryDepth = dockVisibility.playlistChainDepth(for: tab),
-                       count < entryDepth {
-                        dockVisibility.clearPlaylistChain(for: tab)
-                    }
-                }
             }
             .onChange(of: player.pendingDestination) { destination in
                 guard let destination else { return }
@@ -570,7 +522,6 @@ public struct IOSMainWindow: View {
                             selectedTab = .profile
                             profilePath = NavigationPath()
                             profilePath.append(Destination.recents)
-                            dockVisibility.clearPlaylistChain(for: .profile)
                         }
                     }
                 }
@@ -582,8 +533,8 @@ public struct IOSMainWindow: View {
                     showSettingsSheet = true
                 }
                 // iPad 分栏没有底部 dock，侧栏这条迷你播放器就是
-                // 迷你条本体：歌单详情链/设置隐藏期间同样收起。
-                if player.hasCurrentTrack && !dockVisibility.dockHidden(for: selectedTab) {
+                // 迷你条本体：有当前歌曲时常驻显示。
+                if player.hasCurrentTrack {
                     // 侧栏宽 232，用系统原生迷你栏（封面+歌
                     // 名歌手+播放/下一首；侧栏不在 accessory
                     // 内、placement 为 nil，恒展开布局）。
@@ -600,7 +551,7 @@ public struct IOSMainWindow: View {
             }
             .padding(.bottom, 12)
             .animation(.spring(response: 0.38, dampingFraction: 0.9),
-                       value: dockVisibility.dockHidden(for: selectedTab))
+                       value: player.hasCurrentTrack)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(PadSidebarPalette.panel,
@@ -954,30 +905,23 @@ public struct IOSMainWindow: View {
         }
     }
 
-    /// 某 tab 的系统底栏是否整组隐藏。搜索栈：任意深度
-    /// 隐藏、pop 回根后保持隐藏到搜索呈现就绪（搜索
-    /// chrome 口径，与迷你栏无关）；底栏隐藏期间迷你
-    /// 栏 accessory 同步以 isEnabled=false 收起（见
-    /// tabViewWithMiniPlayer），不悬空漂浮。
-    private func dockChromeHidden(for tab: IOSTab) -> Bool {
-        if tab == .search {
-            if searchTabBarHold { return true }
-            return dockVisibility.dockHidden(for: tab) || !searchPath.isEmpty
-        }
-        return dockVisibility.dockHidden(for: tab)
-    }
-
     /// 系统底栏 + 滚动收缩（设置里的「滚动时收起底栏」
     /// 开关控制）。迷你播放器挂 TabView 层的系统
     /// tabViewBottomAccessory：有当前歌曲才挂 accessory
-    /// 修饰符，详情链/搜索栈期间底栏整组隐藏
-    /// （dockChromeHidden）时 accessory 同步收起、不悬
-    /// 空漂浮（iOS 26.1+ 用 isEnabled 变体；26.0 用基
-    /// 础版 + 条件内容）。容器上不挂任何显隐动画，落
-    /// 位帧由系统容器几何直接决定。
+    /// 修饰符。底栏与迷你栏在全部 tab 的任意深度页面
+    /// 常驻显示（#117），唯一例外是搜索 tab：未在搜索
+    /// 内点播武装前 accessory 不启用，搜索页底部只有
+    /// 系统搜索条；武装后迷你栏出现。容器上不挂任何
+    /// 显隐动画，落位帧由系统容器几何直接决定。
     @available(iOS 26.0, *)
     private var iOS26TabInterface: some View {
         tabViewWithMiniPlayer
+    }
+
+    /// 迷你栏 accessory 当前是否启用：非搜索 tab 恒启用；
+    /// 搜索 tab 仅点播武装后启用。
+    private var miniPlayerAccessoryEnabled: Bool {
+        selectedTab != .search || searchPlaybackArmed
     }
 
     @available(iOS 26.0, *)
@@ -987,14 +931,14 @@ public struct IOSMainWindow: View {
             if #available(iOS 26.1, *) {
                 tabs
                     .tabViewBottomAccessory(
-                        isEnabled: !dockChromeHidden(for: selectedTab)
+                        isEnabled: miniPlayerAccessoryEnabled
                     ) {
                         miniPlayerBar
                     }
             } else {
                 tabs
                     .tabViewBottomAccessory {
-                        if !dockChromeHidden(for: selectedTab) {
+                        if miniPlayerAccessoryEnabled {
                             miniPlayerBar
                         }
                     }
@@ -1165,28 +1109,6 @@ public struct IOSMainWindow: View {
         }
     }
 
-    /// 全部 tab（顺序与 `pathCounts` 一一对应）。
-    private static let allTabs: [IOSTab] = [
-        .home, .explore, .search, .playlists, .profile, .settings,
-    ]
-
-    private func pathCount(for tab: IOSTab) -> Int {
-        switch tab {
-        case .home: return homePath.count
-        case .explore: return explorePath.count
-        case .search: return searchPath.count
-        case .playlists: return playlistsPath.count
-        case .profile: return profilePath.count
-        case .settings: return settingsPath.count
-        }
-    }
-
-    /// 六个 tab 当前栈深快照，供 onChange 观察退栈（NavigationPath
-    /// 内容不可读，只能看 count）。
-    private var pathCounts: [Int] {
-        Self.allTabs.map { pathCount(for: $0) }
-    }
-
     private func popToRoot(_ tab: IOSTab) {
         switch tab {
         case .home: homePath = NavigationPath()
@@ -1196,9 +1118,6 @@ public struct IOSMainWindow: View {
         case .profile: profilePath = NavigationPath()
         case .settings: settingsPath = NavigationPath()
         }
-        // 回根即退出该 tab 的歌单详情链（legacy 链接的进入深度
-        // 可能为 0，单靠栈深观察清不掉，这里直接清）。
-        dockVisibility.clearPlaylistChain(for: tab)
     }
 
     @ViewBuilder
@@ -1235,21 +1154,10 @@ public struct IOSMainWindow: View {
         // 导航栏背景走系统默认：顶部透明、滚动时系统毛玻璃，
         // 大标题折叠后的小标题由系统放在导航栏行，天然避开灵动岛。
         .modifier(SoftScrollEdgeModifier())
-        // 设置页 / 歌单详情链期间整组隐藏系统底栏（accessory
-        // 迷你播放器随底栏一起收起，tabViewWithMiniPlayer 的
-        // isEnabled 同步 dockChromeHidden）；push 的下级页由
-        // appDestinations 里的同名修饰符接力，保证整条链
-        // 都不露底栏。
-        .toolbar(dockChromeHidden(for: tab) ? .hidden : .automatic,
-                 for: .tabBar)
+        // 底栏与迷你播放器在全部 tab 的任意深度页面常驻
+        // 显示（#117）：不在栈根或 push 页上做任何 tabBar
+        // 隐藏，系统底栏与 accessory 由 TabView 层统一呈现。
         .background(Color.clear)
-        // 把该 tab 的底栏隐藏状态注入栈内页面（含 push 的详情页）：
-        // appDestinations 据此给下级页接力隐藏系统底栏。主窗口
-        // 观察 dockVisibility，状态变化时这里重算、环境随之更新。
-        // 搜索栈口径见 dockChromeHidden：任意深度隐藏且
-        // pop 后保持隐藏到搜索呈现就绪，底栏直接以搜索条
-        // 形态回来，不先闪现普通底栏。
-        .environment(\.echoDockHidden, dockChromeHidden(for: tab))
     }
 
     private func binding(for tab: IOSTab) -> Binding<NavigationPath> {
@@ -1303,79 +1211,9 @@ extension IOSMainWindow {
     }
 }
 
-/// 设置页是否在前台：进设置页整组底栏隐藏，退出恢复。设置页是
-/// 从「我的」push 进去的（selectedTab 不变），所以由设置页出现/
-/// 我的页回到根部来置位复位；设置的子页面不复位，整个设置栈
-/// 都隐藏。主窗口再按 selectedTab 把关，程序化切 tab 不会把
-/// 隐藏状态带到别的页面。
 extension Notification.Name {
     /// 底栏搜索横条 → 请求主窗口打开全站搜索。
     static let echoOpenSearch = Notification.Name("echo.openSearch")
-}
-
-final class BottomDockVisibilityStore: ObservableObject {
-    static let shared = BottomDockVisibilityStore()
-
-    @Published private(set) var settingsActive = false
-
-    /// 歌单详情链：tab -> 进入深度（进入时该 tab 导航栈的
-    /// path.count）。详情页出现时主窗口捕获当前 tab 与深度激活，
-    /// 该 tab 栈深退到进入深度以下（或详情页退出且未被下级页
-    /// 盖住）时清除。按 tab 分开记：程序化切 tab 后在别的 tab
-    /// 进详情页也能各自隐藏，切回原 tab 仍在链内继续隐藏。
-    @Published private(set) var playlistChainDepths: [IOSTab: Int] = [:]
-    /// 详情页出现请求计数：详情页 onAppear 只递增，主窗口收到后
-    /// 捕获 selectedTab 与该 tab 当前栈深激活链。
-    @Published private(set) var playlistEntryToken = 0
-    /// 详情页消失计数：详情页 onDisappear 递增。消失既可能是被
-    /// 下级页盖住（栈深高于进入深度，保持隐藏），也可能是退出
-    /// 链（legacy NavigationLink 不改 path，靠主窗口结合栈深
-    /// 判断后清除）。
-    @Published private(set) var playlistExitToken = 0
-
-    func setSettingsActive(_ active: Bool) {
-        if settingsActive != active { settingsActive = active }
-    }
-
-    func requestPlaylistChainEntry() {
-        playlistEntryToken += 1
-    }
-
-    func reportPlaylistEntryDisappeared() {
-        playlistExitToken += 1
-    }
-
-    func activatePlaylistChain(tab: IOSTab, depth: Int) {
-        if let existing = playlistChainDepths[tab] {
-            // 同 tab 已在链内不重复激活；只允许把进入深度下修：
-            // 连推多级后退回详情页时，详情页再次出现捕获到的
-            // 深度可能比首次捕获浅，下修后退回该详情页不会
-            // 误清链。
-            if depth < existing { playlistChainDepths[tab] = depth }
-            return
-        }
-        playlistChainDepths[tab] = depth
-    }
-
-    func clearPlaylistChain(for tab: IOSTab) {
-        if playlistChainDepths[tab] != nil { playlistChainDepths[tab] = nil }
-    }
-
-    func clearPlaylistChain() {
-        if !playlistChainDepths.isEmpty { playlistChainDepths = [:] }
-    }
-
-    func playlistChainDepth(for tab: IOSTab) -> Int? {
-        playlistChainDepths[tab]
-    }
-
-    /// 某 tab 当前是否整组隐藏底栏 + 迷你播放器：设置规则
-    /// （settingsActive 且 tab 为「我的」/设置）与歌单详情链
-    /// 规则（该 tab 在链内）任一成立即隐藏。
-    func dockHidden(for tab: IOSTab) -> Bool {
-        if settingsActive && (tab == .profile || tab == .settings) { return true }
-        return playlistChainDepths[tab] != nil
-    }
 }
 
 /// Replaces the hard scroll-edge line with a soft blur that fades out.

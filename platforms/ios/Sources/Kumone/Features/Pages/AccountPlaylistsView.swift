@@ -429,7 +429,6 @@ struct AccountPlaylistTracksView: View {
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
-        .playlistChainEntry()
         .fullScreenCover(item: $previewImage) { image in
             ImagePreviewViewer(image: image)
         }
