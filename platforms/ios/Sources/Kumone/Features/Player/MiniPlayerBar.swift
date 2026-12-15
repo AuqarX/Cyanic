@@ -23,6 +23,14 @@ import SwiftUI
 // is already correct on the landing frame. Content is a
 // value-typed, Equatable subview, so unrelated PlayerService
 // publications cannot re-run the bar's layout mid-morph.
+//
+// #116 sizing follows the user's Apple Music reference
+// images: expanded artwork 44 pt in a 56 pt bar, title
+// 17 pt semibold over artist 15 pt, 26 pt control glyphs;
+// inline artwork 36 pt, title 16 pt over artist 14 pt, and
+// a 24 pt play glyph. Title and artist form one text-block
+// view unit whose two lines are always laid out together
+// in both forms, so landing never inserts the artist late.
 
 struct MiniPlayerBar: View {
     @EnvironmentObject private var player: PlayerService
@@ -93,6 +101,59 @@ private struct MiniPlayerBarContent: View, Equatable {
         placement == .inline && measuredWidth > 0 && measuredWidth < 300
     }
 
+    // MARK: - Reference metrics (#116)
+
+    /// The iPad sidebar is outside the bottom accessory, so
+    /// placement is nil there. Its 232 pt column cannot fit
+    /// the phone reference controls without crushing the
+    /// text, so it keeps the compact #115 metrics; the phone
+    /// accessory forms use the reference sizes below.
+    private var isSidebarForm: Bool {
+        placement == nil
+    }
+
+    private var artworkSize: CGFloat {
+        if isInline { return 36 }
+        return isSidebarForm ? 40 : 44
+    }
+
+    private var artworkTextSpacing: CGFloat {
+        isInline || isSidebarForm ? 10 : 12
+    }
+
+    private var titleFont: Font {
+        if isInline {
+            return .system(size: 16, weight: .semibold)
+        }
+        return .system(size: isSidebarForm ? 15 : 17, weight: .semibold)
+    }
+
+    private var artistFont: Font {
+        if isInline {
+            return .system(size: 14, weight: .regular)
+        }
+        return .system(size: isSidebarForm ? 12 : 15, weight: .regular)
+    }
+
+    private var controlGlyphFont: Font {
+        if isInline {
+            return .system(size: 24, weight: .semibold)
+        }
+        return .system(size: isSidebarForm ? 20 : 26, weight: .semibold)
+    }
+
+    private var playButtonWidth: CGFloat {
+        isSidebarForm ? 36 : 40
+    }
+
+    private var nextButtonWidth: CGFloat {
+        isSidebarForm ? 36 : 48
+    }
+
+    private var controlButtonHeight: CGFloat {
+        isSidebarForm ? 36 : 44
+    }
+
     var body: some View {
         HStack(spacing: isInline ? 8 : 10) {
             expandButton
@@ -101,7 +162,8 @@ private struct MiniPlayerBarContent: View, Equatable {
                 nextButton
             }
         }
-        .padding(.horizontal, isInline ? 8 : 12)
+        .padding(.leading, 12)
+        .padding(.trailing, isInline ? 10 : (isSidebarForm ? 12 : 16))
         .padding(.vertical, isInline ? 4 : 6)
         .frame(maxWidth: .infinity)
         .contentShape(.rect)
@@ -121,9 +183,9 @@ private struct MiniPlayerBarContent: View, Equatable {
 
     private var expandButton: some View {
         Button(action: onExpand) {
-            HStack(spacing: isInline ? 8 : 10) {
+            HStack(spacing: artworkTextSpacing) {
                 artwork
-                textColumn
+                textBlock
             }
             .contentShape(.rect)
         }
@@ -133,11 +195,10 @@ private struct MiniPlayerBarContent: View, Equatable {
     }
 
     private var artwork: some View {
-        let size: CGFloat = isInline ? 30 : 40
-        return CachedAsyncImage(url: artworkURL, animated: false)
+        CachedAsyncImage(url: artworkURL, animated: false)
             .aspectRatio(1, contentMode: .fit)
-            .frame(width: size, height: size)
-            .clipShape(.rect(cornerRadius: 6))
+            .frame(width: artworkSize, height: artworkSize)
+            .clipShape(.rect(cornerRadius: isSidebarForm ? 6 : 7))
             .matchedTransitionSource(
                 id: artworkTransitionID,
                 in: artworkTransitionNamespace
@@ -145,21 +206,17 @@ private struct MiniPlayerBarContent: View, Equatable {
             .accessibilityHidden(true)
     }
 
-    private var textColumn: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(verbatim: title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            if !isInline {
-                Text(verbatim: artist)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-        }
+    /// Title and artist are one display unit: both lines are
+    /// always present and laid out in the same pass in the
+    /// expanded and inline forms, with no conditional split
+    /// that could let the artist appear a frame later.
+    private var textBlock: some View {
+        MiniPlayerTextBlock(
+            title: title,
+            artist: artist,
+            titleFont: titleFont,
+            artistFont: artistFont
+        )
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -168,12 +225,12 @@ private struct MiniPlayerBarContent: View, Equatable {
         if isBuffering {
             ProgressView()
                 .controlSize(.small)
-                .frame(width: 36, height: 36)
+                .frame(width: playButtonWidth, height: controlButtonHeight)
                 .accessibilityLabel(Text(verbatim: L10n.string("ui.common.play")))
         } else {
             Button(action: onTogglePlayPause) {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                    .font(.title3.weight(.semibold))
+                    .font(controlGlyphFont)
                     .contentTransition(
                         reduceMotion
                             ? .identity
@@ -182,7 +239,7 @@ private struct MiniPlayerBarContent: View, Equatable {
                                 options: .speed(1.6)
                             )
                     )
-                    .frame(width: 36, height: 36)
+                    .frame(width: playButtonWidth, height: controlButtonHeight)
                     .contentShape(.circle)
             }
             .buttonStyle(.plain)
@@ -199,8 +256,8 @@ private struct MiniPlayerBarContent: View, Equatable {
     private var nextButton: some View {
         Button(action: onNext) {
             Image(systemName: "forward.fill")
-                .font(.title3.weight(.semibold))
-                .frame(width: 36, height: 36)
+                .font(controlGlyphFont)
+                .frame(width: nextButtonWidth, height: controlButtonHeight)
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
@@ -223,6 +280,32 @@ private struct MiniPlayerBarContent: View, Equatable {
                     onPrevious()
                 }
             }
+    }
+}
+
+/// Single text display layer for the bar: title over artist,
+/// each truncated to one line. The two lines are built as
+/// one view unit with no conditional rendering, so they are
+/// measured and drawn together on every frame.
+private struct MiniPlayerTextBlock: View {
+    let title: String
+    let artist: String
+    let titleFont: Font
+    let artistFont: Font
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(verbatim: title)
+                .font(titleFont)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Text(verbatim: artist)
+                .font(artistFont)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
     }
 }
 
