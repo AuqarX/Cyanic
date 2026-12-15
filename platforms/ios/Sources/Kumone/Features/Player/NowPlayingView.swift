@@ -14,6 +14,15 @@ struct NowPlayingView: View {
     var embedded = false
     /// iPad 双栏里功能栏收起后，右侧播放页占满整窗：半屏与全屏各用一套版式。
     var fillsWindow = false
+    /// 同层级卡片形变进度（#105，见 NowPlayingMorph.swift）：
+    /// 0=迷你栏形态、1=全屏落定。驱动内容分段呈现（布局
+    /// 组/控件簇/顶部 chrome 按阈值淡入）与内部封面显隐
+    /// （形变中封面由形变层独立插值、内部封面落定同帧接
+    /// 管）。嵌入/桌面形态恒 1（无形变）。
+    var morphProgress: CGFloat = 1
+    /// 内部封面帧上报（形变内容坐标空间，#105）：形变层
+    /// 以此帧为封面插值终点。嵌入/桌面形态不上报（nil）。
+    var onArtworkFrameChange: ((CGRect) -> Void)? = nil
 
     private enum ActiveSheet: String, Identifiable {
         case comments
@@ -49,36 +58,11 @@ struct NowPlayingView: View {
     @State private var colors: ArtworkColors = .fallback
     /// 沉浸背景恒不透明（#104 对齐 Apple Music 官方
     /// 模型）：官方卡背景第一帧即不透明模糊渐变，底下
-    /// 页面从不透出。旧口径展开时背景随形变淡入、底
-    /// 层先以玻璃材质承接（morphBackdropFade 时间淡入
-    /// × 几何因子），展开前几帧底下页面文字透出播放
-    /// 页（#102 视频逐帧对照的重影期），收回时玻璃层
-    /// 涨满成半透明霜卡洗淡迷你栏低对比元素（#102
-    /// 已修收回方向）。#104 双向恒不透明：玻璃形变层
-    /// 与背景淡入机制整体删除，背景呈现第一帧即完整
-    /// 封面色，播放卡以不透明卡片缩放，迷你栏由卡片
-    /// 边缘揭示、同帧全对比度。控件错峰淡入改走
-    /// morphControlsFade 时间动画（见下），与背景无关。
-    /// 收回方向标记（#102）：交互式下滑 scrub 中几何比
-    /// 例跌破 0.98、或收回提交（showNowPlaying 变
-    /// false）时置位；回到全高（scrub 取消回弹）时清
-    /// 除。置位期间底部控件簇按几何比例退场（见
-    /// morphControlsOpacity）；背景双向恒不透明后本
-    /// 标记不再影响背景。展开方向不置位（展开时几何
-    /// 比例恒 1，见 morphHeightRatio 的 max 单调口径）。
-    @State private var morphDismissing = false
-    /// 底部控件簇展开错峰淡入进度（#104）：呈现时
-    /// 0→1 时间动画（与官方「封面先长大、控件后淡
-    /// 入」一致）；几何比例在展开方向恒 1（max 单调
-    /// 口径），展开错峰只能走时间动画。收回方向不用
-    /// 本值，改按几何比例退场（见 morphControlsOpacity）。
-    @State private var morphControlsFade: Double = 0
-    /// 呈现内容全局高度占全高比例（形变几何因子）：zoom
-    /// 形变以变换缩放呈现内容时全局框高随之变化，据此
-    /// 驱动收回方向判定与控件退场进度；几何不反映变
-    /// 换时恒为 1，收回提交走 onChange 置位。
-    @State private var morphHeightRatio: CGFloat = 1
-    @State private var morphFullHeight: CGFloat = 0
+    /// 页面从不透出。#105 同层级形变下背景仍恒不透明，
+    /// 形变起止帧的玻璃承接由形变层卡底负责（见
+    /// NowPlayingMorph.swift），本页内容按 morphProgress
+    /// 分段呈现（见 morphControlsOpacity 与 body 的布局
+    /// 组不透明度）。
     @State private var showLyricsOnMobile = false
     @State private var activeSheet: ActiveSheet?
     /// 歌手页呈现（iPhone 全屏播放页内）：点歌手名时在播放页
@@ -148,6 +132,13 @@ struct NowPlayingView: View {
                 // 完整封面色，形变中底下页面不透出；嵌入
                 // 常驻同口径。
 
+                // 布局组按形变进度分段呈现（#105）：封面由
+                // 形变层独立插值先行，标题/歌词组随后淡入，
+                // 底部控件簇与顶部 chrome 再错峰（见
+                // morphControlsOpacity 与 chrome 不透明度）。
+                // 背景不在本组内，恒不透明。形变未落定时
+                // 内容不可交互（scrub 手势由形变层接管）。
+                Group {
                 #if os(iOS)
                 // 唱片架按实际容器适配方向，兼容旋转和 iPad 分屏。
                 if settings.nowPlayingMode == .shelf {
@@ -170,31 +161,13 @@ struct NowPlayingView: View {
                     regularLayout(size: geo.size)
                 }
                 #endif
+                }
+                .opacity(Double(morphLayoutOpacity))
+                .allowsHitTesting(morphProgress > 0.85)
             }
             // Pin to the screen width so an intrinsically-wide child can never
             // stretch the ZStack and push the corner overlays off-screen.
             .frame(width: geo.size.width, height: geo.size.height)
-            // 形变几何因子：呈现内容全局框高随 zoom 变换缩放
-            // 时据此驱动收回判定与控件退场；几何不反映变换
-            // 时比例恒 1、收回提交走 onChange 置位。
-            .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).height }) { newHeight in
-                guard newHeight > 0 else { return }
-                morphFullHeight = max(morphFullHeight, newHeight)
-                morphHeightRatio = morphFullHeight > 0 ? newHeight / morphFullHeight : 1
-                // 收回方向判定（#102）：全高单调取 max，
-                // 展开时比例恒 1；比例跌破 0.98 只发生在
-                // 收回 scrub/收回动画中，跌破即置位收回；
-                // 回弹到全高清除。几何不反映变换时比例
-                // 恒 1，此判定不触发，收回提交走 onChange
-                // 置位（见下）。
-                if morphHeightRatio < 0.98, !morphDismissing {
-                    morphDismissing = true
-                    logMorphEvent("形变·收回判定", detail: "ratio=\(String(format: "%.3f", morphHeightRatio))")
-                } else if morphHeightRatio > 0.995, morphDismissing, player.showNowPlaying {
-                    morphDismissing = false
-                    logMorphEvent("形变·收回判定清除", detail: "ratio=\(String(format: "%.3f", morphHeightRatio))")
-                }
-            }
             #if os(iOS)
             // 控件自动收起的交互感知：点按恢复控件并重置计时，
             // simultaneous 与按钮共存不抢手势；拖动类交互由各
@@ -207,11 +180,13 @@ struct NowPlayingView: View {
                 TapGesture().onEnded { noteControlsInteraction() }
             )
             #endif
-            // 下滑收回走系统 zoom 交互收回：歌词滚动与收回的
-            // 仲裁由 presentationContentInteraction(.resizes)
-            // 协调（歌词滚到顶继续下拉才收回），本页不自绘
+            // 下滑收回走同层级形变 scrub（#105）：歌词滚动
+            // 与收回的仲裁由形变层 pan 手势的滚动视图判定
+            // 处理（歌词滚到顶继续下拉才收回），本页不自绘
             // 收回手势；左边缘收回走呈现层的边缘手势触发
-            // 系统 zoom 反向收回（见 NowPlayingPresentation）。
+            // 形变反向收回（见 NowPlayingPresentation）。
+            // 顶部 chrome 按形变进度末段淡入、落定前不可
+            // 交互（见 morphChromeOpacity）。
             .overlay(alignment: .topLeading) {
                 if !embedded, showsCloseChrome(isCompact: isCompact) || settings.nowPlayingMode == .shelf {
                     Button {
@@ -226,6 +201,8 @@ struct NowPlayingView: View {
                     .buttonStyle(.pressable)
                     .padding(.top, chromeTopPadding)
                     .padding(.leading, 20)
+                    .opacity(Double(morphChromeOpacity))
+                    .allowsHitTesting(morphProgress > 0.85)
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -259,6 +236,8 @@ struct NowPlayingView: View {
                 }
                 .padding(.top, chromeTopPadding)
                 .padding(.trailing, 20)
+                .opacity(Double(morphChromeOpacity))
+                .allowsHitTesting(morphProgress > 0.85)
             }
             #if os(iOS)
             .modifier(FloatingLyricsAlertModifier(player: player))
@@ -292,23 +271,6 @@ struct NowPlayingView: View {
             updateShelfOrientation()
             lastControlsInteraction = Date()
             startControlsAutoHideLoop()
-            morphDismissing = false
-            // 底部控件簇错峰淡入（#104）：背景恒不透明，
-            // 只有控件走时间淡入（官方同款错峰）；时长与
-            // 系统形变同量级，封面先长大、控件后到位。
-            withAnimation(.easeOut(duration: 0.4)) {
-                morphControlsFade = 1
-            }
-        }
-        .onChange(of: player.showNowPlaying) { _, show in
-            // 收回提交（点按/边缘/程序化/交互收回落定）：
-            // 置位收回方向、背景保持不透明（#102，见
-            // morphDismissing）；不再把背景动画退回玻璃
-            // ——旧口径的霜卡正是迷你栏落位淡入的来源。
-            if !show {
-                morphDismissing = true
-                logMorphEvent("形变·收回提交", detail: "ratio=\(String(format: "%.3f", morphHeightRatio))")
-            }
         }
         .onChange(of: settings.nowPlayingMode) { _ in
             syncModePresentation()
@@ -474,38 +436,44 @@ struct NowPlayingView: View {
 
     // MARK: - Backdrop
 
-    /// 底部控件簇形变不透明度（#104）：展开方向走时间
-    /// 错峰淡入（morphControlsFade，呈现时 0→1），与
-    /// 官方「封面先长大、控件后淡入」一致；背景恒不
-    /// 透明后不再借背景进度。收回方向按几何比例退场
-    /// （#102）：控件随卡片收缩在比例 0.6→0.2 间淡出；
-    /// 几何不反映变换时比例恒 1、控件随卡片缩放自然
-    /// 消失，不额外淡出。
+    /// 布局组形变不透明度（#105）：标题/歌词组随进度
+    /// 中段淡入（封面由形变层先行）。嵌入/桌面形态
+    /// morphProgress 恒 1，恒全显。
+    private var morphLayoutOpacity: CGFloat {
+        morphSmoothstep(morphProgress, from: 0.15, to: 0.45)
+    }
+
+    /// 底部控件簇形变不透明度（#105）：进度后段错峰
+    /// 淡入（官方「封面先长大、控件后淡入」），收回
+    /// 时随进度反向退场。与布局组不透明度叠乘。
     private var morphControlsOpacity: Double {
         guard !embedded else { return 1 }
         #if os(macOS)
-        // macOS 无 zoom 形变呈现，控件恒全显（淡入置位
-        // 在 iOS onAppear 内，macOS 不走该路径）。
+        // macOS 无形变呈现，控件恒全显。
         return 1
         #else
-        if morphDismissing {
-            return min(1, max(0, (Double(morphHeightRatio) - 0.2) / 0.4))
-        }
-        return morphControlsFade
+        return Double(morphSmoothstep(morphProgress, from: 0.4, to: 0.65))
         #endif
     }
 
-    /// 形变诊断日志（#102）：与迷你栏同类别「迷你栏」，
-    /// 便于与栏体探针同一时间线对照；只记收回判定
-    /// 翻转与收回提交，每条带几何比例与方向标记。
-    private func logMorphEvent(_ message: String, detail: String? = nil) {
-        let state = "ratio=\(String(format: "%.3f", morphHeightRatio)) dismissing=\(morphDismissing) controlsFade=\(String(format: "%.2f", morphControlsFade))"
-        let fullDetail = detail.map { "\($0) | \(state)" } ?? state
-        Task { @MainActor in
-            DiagnosticLogStore.shared.append(
-                level: .info, category: "迷你栏",
-                message: message, detail: fullDetail)
+    /// 顶部 chrome（关闭/星星/菜单）形变不透明度
+    /// （#105）：进度末段淡入。
+    private var morphChromeOpacity: CGFloat {
+        morphSmoothstep(morphProgress, from: 0.45, to: 0.7)
+    }
+
+    /// 内部封面形变显隐（#105）：形变中封面由形变层
+    /// 独立插值呈现，内部封面隐藏；落定帧（进度≈1）
+    /// 同帧接管（与形变层封面同帧同缩放，交换无跳
+    /// 变）。唱片模式在末段与形变层方形封面交叉淡入
+    /// （方形→圆形唱盘）。
+    private var morphArtworkOpacity: CGFloat {
+        #if os(iOS)
+        if settings.nowPlayingMode == .vinyl {
+            return morphSmoothstep(morphProgress, from: 0.9, to: 1)
         }
+        #endif
+        return morphProgress >= 0.999 ? 1 : 0
     }
 
     private var backdrop: some View {
@@ -1641,6 +1609,15 @@ struct NowPlayingView: View {
                         onNextTrack: player.next,
                         onPreviousTrack: player.previous
                     )
+                    // 形变中唱盘隐藏（形变层方形封面插值到
+                    // 唱盘帧、末段交叉淡入，#105）；帧上报
+                    // 形变层作插值终点（上报器挂唱盘本体
+                    // 帧、不挂外层满宽帧）。
+                    .opacity(Double(morphArtworkOpacity))
+                    .modifier(MorphArtworkFrameReporter(
+                        enabled: onArtworkFrameChange != nil,
+                        onChange: onArtworkFrameChange
+                    ))
                     .frame(maxWidth: .infinity)
                     .scaleEffect(player.isPlaying ? 1 : 0.733)
                     .animation(.spring(response: 0.45, dampingFraction: 0.78), value: player.isPlaying)
@@ -1888,6 +1865,13 @@ struct NowPlayingView: View {
                     immersiveArtworkSurface(isExpanded: showsExpandedArtwork)
                         .frame(width: targetFrame.width, height: targetFrame.height)
                         .position(x: targetCenterX, y: targetFrame.midY)
+                        // 形变中内部封面隐藏、帧上报形变层作
+                        // 插值终点（#105）；落定同帧接管。
+                        .opacity(Double(morphArtworkOpacity))
+                        .modifier(MorphArtworkFrameReporter(
+                            enabled: onArtworkFrameChange != nil,
+                            onChange: onArtworkFrameChange
+                        ))
                         .accessibilityIdentifier("immersiveArtwork")
                 }
             }
@@ -2066,6 +2050,13 @@ struct NowPlayingView: View {
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
+        // 形变中内部封面隐藏、帧上报形变层（#105；
+        // 横屏/宽屏版式同口径，嵌入形态不上报）。
+        .opacity(Double(morphArtworkOpacity))
+        .modifier(MorphArtworkFrameReporter(
+            enabled: onArtworkFrameChange != nil,
+            onChange: onArtworkFrameChange
+        ))
         // 与沉浸封面同口径：播放全尺寸、暂停约 0.78 倍。
         .scaleEffect(player.isPlaying ? 1 : 0.78)
         .animation(AppAnimation.bouncy, value: player.isPlaying)

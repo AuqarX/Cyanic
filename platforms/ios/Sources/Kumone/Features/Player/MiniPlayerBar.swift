@@ -12,38 +12,23 @@ import UIKit
 /// 填满系统给 accessory 的提议宽度，expanded 态下该宽度即下方
 /// 底栏胶囊宽度，左右端与底栏左右边缘对齐。
 ///
-/// 展开走系统 zoom 整栏源形变（#104 对齐 Apple
-/// Music 官方模型）：matchedTransitionSource 登记在
-/// 栏体根视图最外层，播放页以 navigationTransition
-/// (.zoom) 承接（见 IOSMainWindow.zoomNowPlayingRoot），
-/// 系统以整栏帧为源框缩放播放卡——封面在卡内等比例
-/// 连续缩放（栏小封面↔大封面同一轨迹）、收回时卡
-/// 缩回栏框、栏内容被揭开即全在，与官方逐帧对照
-/// 一致。整栏源此前失败的两个通道已分别关闭：
-/// 快照状态不一致（#103 内容恒定化：元素恒渲染、
-/// 无折叠重估；#100 容器宽判定保留）、backdrop 霜
-/// 层洗淡（#102 收回方向恒不透明、#104 展开方向
-/// 亦恒不透明）。点按栏体或上滑展开；横滑切歌与
-/// 官方迷你栏一致。
+/// 展开走同层级卡片形变（#105，见 NowPlayingMorph.swift）：
+/// 栏体实测 frame 与封面 frame 经回调上报宿主，形变卡片
+/// 自栏框长成全屏、封面独立插值；形变期间栏体内容透明
+/// 但保持挂载（frame 捕获与落位交换目标），落位帧卡内
+/// 栏形态与本栏共用 MiniPlayerBarContent 同一布局，交换
+/// 无跳变。点按栏体或上滑展开；横滑切歌与官方迷你栏一致。
 ///
-/// 落位晚出现收尾（#101–#103）：#101 改封面源后
-/// 残余淡入仍在，#102 定论为播放页玻璃形变层
-/// 收回时涨满成半透明霜卡洗淡低对比元素，修
-/// backdrop 后歌手名落位同帧全对比度（#102
-/// 真机量测）；下一首键仍落位半亮、+0.9s 单步
-/// 跳满。#103 按 Beans 路子做内容恒定化：歌手名
-/// 与下一首键取消 frame 0 折叠（折叠修饰链是
-/// 下一首键唯一与歌手名不同的通道），两态恒
-/// 渲染、窄态靠截断挤压；容器宽判定只剩尺寸
-/// 档用途。挂载守卫到期不再无条件翻状态（见
-/// IOSMainWindow），收回全程同一实例同一容器。
+/// 展开态内容恒定化（#103）：展开全貌元素恒渲染、无
+/// frame 0 折叠通道，落位同帧全貌。收缩态按用户
+/// 2026-12-15 规格只留三件（封面+歌名+播放键），
+/// 歌手名与下一首键不挂载；显隐由尺寸档决定属规格
+/// 本身，形变内由 inlineAmount 插值呈现（见
+/// MiniPlayerBarContent）。
 struct MiniPlayerBar: View {
-    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
     @EnvironmentObject private var player: PlayerService
 
-    let transitionID: String
-    let transitionNamespace: Namespace.ID
     let onExpand: () -> Void
     /// 宿主强制展开布局（#100，#103 后只管尺寸档）：
     /// iPad 侧栏实例容器天然窄（侧栏宽 232），纯
@@ -53,6 +38,11 @@ struct MiniPlayerBar: View {
     /// 恒 false。内容恒定化后两态元素都在场，本
     /// 标记只影响尺寸档、不影响显隐。
     var forceExpandedLayout: Bool = false
+    /// 同层级形变 frame 捕获（#105）：栏体全局 frame 与
+    /// 封面全局 frame 变化时上报宿主，作为形变卡片与
+    /// 封面插值的起点。侧栏实例不上报（双栏不形变）。
+    var onFrameChange: ((CGRect) -> Void)? = nil
+    var onCoverFrameChange: ((CGRect) -> Void)? = nil
 
     /// 横滑切歌已接管本次触摸：点按展开须让路，避免滑完
     /// 切歌又误触发展开。拖动结束短暂保留后复位。
@@ -77,13 +67,9 @@ struct MiniPlayerBar: View {
     /// inline 判定只看容器宽度（#100 定版）：容器宽
     /// 确为并排窄宽时走窄态尺寸档。判定不读
     /// placement 环境、不读任何呈现状态：宽度是布局
-    /// 遍内测得的容器提议宽，与环境值翻转时序无关
-    /// （#99 日志：placement 落位后约 0.7 秒才翻
-    /// expanded）。#103 内容恒定化后，本判定只管
-    /// 尺寸档（封面 28/36、字形与命中框大小、标题
-    /// 字号、内边距与间距），不再折叠任何元素：
-    /// 歌手名与下一首键两态恒渲染，窄态靠文本
-    /// 截断挤压。首帧未测得时按展开档渲染，几何
+    /// 遍内测得的容器提议宽，与环境值翻转时序无关。
+    /// #103 内容恒定化后，本判定只管尺寸档，不再
+    /// 折叠任何元素。首帧未测得时按展开档渲染，几何
     /// 回调在首个布局遍即给出真值（冷启动与搜索
     /// 武装挂载均为全宽场景，无可见闪烁面）。
     private var isInline: Bool {
@@ -92,14 +78,12 @@ struct MiniPlayerBar: View {
         return measuredWidth < UIScreen.main.bounds.width * 0.66
     }
 
-    /// 迷你栏落位诊断（#99 起，#104 整栏源登记）：
-    /// 只记状态翻转（整栏形变源就绪/呈现/收回/
-    /// placement/容器宽度跨档/inline 判定），每条带
-    /// 当时 placement+容器宽+判定+呈现四元组。判定
-    /// 只依容器宽（见 isInline），placement 仅作
-    /// 对照记录。若真机仍有残余晚出现，日志能区分
-    /// 是源登记缺失、容器宽信号异常还是转场本身。
-    /// 类别「迷你栏」，设置-诊断日志可导出。
+    /// 迷你栏落位诊断（#99 起，#105 同层级形变）：
+    /// 只记状态翻转（栏体出现/消失、呈现/收回、
+    /// placement/容器宽度跨档/inline 判定、形变
+    /// frame 捕获），每条带当时 placement+容器宽+
+    /// 判定+呈现四元组。类别「迷你栏」，设置-诊断
+    /// 日志可导出。
     private func logBarEvent(_ message: String, detail: String? = nil) {
         // 状态串在当前隔离域内拼好，落盘走 MainActor
         // 任务只捕获 String（同 #98 logSearchParseMiss
@@ -113,77 +97,13 @@ struct MiniPlayerBar: View {
         }
     }
 
-    /// #90 调小：展开态封面 36（原 40，配合竖向内边距 8 不再
-    /// 顶到胶囊上下边缘）；inline 态封面 28。
-    private var artworkSize: CGFloat {
-        isInline ? 28 : 36
-    }
-
-    private var buttonHitSize: CGFloat {
-        isInline ? 36 : 44
-    }
-
-    /// 播放/暂停字形尺寸：恒大于下一首字形（层级差），
-    /// inline 态整体再小一号。#91 再缩小一档（20/16）。
-    private var playGlyphSize: CGFloat {
-        isInline ? 16 : 20
-    }
-
-    private var nextGlyphSize: CGFloat {
-        15
-    }
-
     private func barContent(_ track: Track) -> some View {
-        HStack(spacing: isInline ? 8 : 10) {
-            Button(action: onExpand) {
-                HStack(spacing: isInline ? 8 : 10) {
-                    CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128))
-                        .frame(width: artworkSize, height: artworkSize)
-                        .clipShape(.rect(cornerRadius: 6))
-                    // zoom 形变源登记在栏体根视图最外层
-                    // （#104 整栏源，见 barContent 末尾）：
-                    // 封面只是栏内容的一部分，随整栏源框
-                    // 等比例形变，不再单独登记源。
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(track.name)
-                            .font(isInline
-                                  ? .caption.weight(.semibold)
-                                  : .footnote.weight(.semibold))
-                            .lineLimit(1)
-
-                        // 歌手名恒渲染（#103 内容恒定化，
-                        // Beans 同款）：inline 窄态不折叠
-                        // 高度，靠 lineLimit 截断挤压，
-                        // 帧高恒 14。折叠通道（frame 0+
-                        // clipped）是落位晚出现的使能条件
-                        // ——任何容器/实例时滞只显形在被
-                        // 折叠元素上（#97–#102 五轮证据），
-                        // 恒定化后无折叠可滞后。
-                        Text(track.artistNames)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .frame(height: 14, alignment: .top)
-                            .clipped()
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text(verbatim: track.name))
-            .accessibilityValue(Text(verbatim: track.artistNames))
-            .accessibilityHint("打开播放页")
-
-            transportButtons
-        }
-        // #91 左组（封面+歌名/歌手）整体右移：左内边距加大，
-        // 右端按钮内边距与安全区口径不变。
-        .padding(.leading, isInline ? 12 : 17)
-        .padding(.trailing, isInline ? 12 : 12)
-        .padding(.vertical, isInline ? 4 : 8)
-        .frame(maxWidth: .infinity)
+        MiniPlayerBarContent(
+            track: track,
+            inlineAmount: isInline ? 1 : 0,
+            onExpand: onExpand,
+            onCoverFrameChange: onCoverFrameChange
+        )
         .contentShape(.rect)
         .onTapGesture { if !swipeConsumed { onExpand() } }
         .highPriorityGesture(barSwipeGesture)
@@ -196,35 +116,28 @@ struct MiniPlayerBar: View {
         // 容器宽驱动 inline 判定（#100 单信号，见
         // isInline）：栏体填满 accessory 提议宽度，
         // 此回调测得的即容器提议宽，布局遍内更新。
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            measuredWidth = width
-            if abs(width - lastLoggedWidth) > 40 {
-                lastLoggedWidth = width
-                logBarEvent("栏宽变化", detail: "width=\(Int(width))")
+        // 栏体全局 frame 同步上报宿主（#105 形变起点
+        // 捕获：形变开始前实测值恒为最新布局帧）。
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .global)
+        } action: { frame in
+            measuredWidth = frame.width
+            onFrameChange?(frame)
+            if abs(frame.width - lastLoggedWidth) > 40 {
+                lastLoggedWidth = frame.width
+                logBarEvent("栏宽变化", detail: "width=\(Int(frame.width))")
             }
         }
         // inline↔expanded 内容切换不走隐式动画（#98）：
-        // #97 的 snappy 动画让 placement 翻转后的展开
-        // 变成可见的逐个冒出；系统 accessory 自身的
-        // 形变动画已足够，内容必须同帧到位。
+        // 系统 accessory 自身的形变动画已足够，内容
+        // 必须同帧到位。
         .animation(nil, value: isInline)
-        // 呈现/收回事件仅记日志（#100）：判定只依容器
-        // 宽（见 isInline），呈现周期不设任何锁定状态
-        // ——#99 的呈现锁定在快照渲染里不继承（快照
-        // @State 为初值），锁定救不了快照，整体删除。
-        // 收回后加四时点探针（#102）：+0.1/+0.3/+0.6/
-        // +1.0 秒各记一条 width/placement/isInline/
-        // showing（状态串自带），覆盖落位淡入窗口，
-        // 区分容器细粒度变化与转场本身；中途再次呈现
-        // 则探针状态串 showing=true 自明，不中断记录。
+        // 呈现/收回事件仅记日志（#105）：收回后四时点
+        // 探针覆盖落位交换窗口（交换帧栏体全貌与否
+        // 以日志时间戳与真机视频对齐判读）。
         .onChange(of: player.showNowPlaying) { _, show in
             logBarEvent(show ? "播放页呈现" : "播放页收回")
             if !show {
-                // 与 barSwipeGesture 相同的 asyncAfter 写法
-                // （主队列、捕获视图值读活状态），不新增
-                // Task 捕获面。
                 for (delay, label) in [(0.1, "+0.1s"), (0.3, "+0.3s"), (0.6, "+0.6s"), (1.0, "+1.0s")] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                         logBarEvent("收回探针", detail: label)
@@ -232,9 +145,7 @@ struct MiniPlayerBar: View {
                 }
             }
         }
-        // placement 仅作对照记录，不参与判定（#100）：
-        // 快照环境里的 placement 与活视图可能不一致，
-        // 判定若读它，快照即算出折叠态（病灶）。
+        // placement 仅作对照记录，不参与判定（#100）。
         .onChange(of: placement) { _, newPlacement in
             logBarEvent("placement 变化", detail: "placement=\(String(describing: newPlacement))")
         }
@@ -247,102 +158,10 @@ struct MiniPlayerBar: View {
         // 实例重建/容器切换。
         .onAppear {
             logBarEvent("栏体出现")
-            logBarEvent("整栏形变源就绪", detail: "artwork=\(Int(artworkSize))")
         }
         .onDisappear {
             logBarEvent("栏体消失")
         }
-        // zoom 形变源登记在栏体根视图最外层（#104
-        // 整栏源，对齐 Apple Music 官方卡片缩放模型）：
-        // 系统以整栏帧为源框缩放播放卡，封面在卡内等
-        // 比例连续缩放，收回落位栏内容被揭开即全在。
-        // 命名空间与 ID 由 IOSMainWindow 注入，与播放页
-        // 目标 navigationTransition(.zoom) 共用同一实例
-        // （见 zoomNowPlayingRoot）。源登记恒在根视图
-        // 最外层、不经条件修饰符，expanded/inline 两
-        // 形态同 ID 恒在场，冷启动首帧即登记（栏体由
-        // 同步单曲快照首帧渲染）。形变期间系统接管源
-        // 栏（源视图由系统隐藏、快照在飞），栏位不
-        // 双显；快照内容与活视图恒定一致（#103 内容
-        // 恒定化：无折叠、无状态依赖显隐）。
-        .matchedTransitionSource(
-            id: transitionID,
-            in: transitionNamespace
-        )
-    }
-
-    /// 播放/下一首键组：展开态播放字形在命中框内右对齐；
-    /// inline 态（与底栏并排）字形居中、命中框 36，
-    /// 下一首键恒在场占右端（#103 恒定化），播放键
-    /// 不贴右边缘（#95 键位意图由下一首键在场自然
-    /// 达成）。组内间距收紧，视觉间距约 18pt（#94 前
-    /// 居中字形间距约 36pt 显得空）；命中框 44
-    /// （inline 36），播放字形恒大于下一首。缓冲转圈
-    /// 与播放字形同右对齐，状态切换不跳位。
-    private var transportButtons: some View {
-        HStack(spacing: 4) {
-            if player.isBuffering {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(width: buttonHitSize, height: buttonHitSize, alignment: isInline ? .center : .trailing)
-            } else {
-                playPauseButton
-            }
-
-            // 下一首键恒渲染（#103 内容恒定化，同歌手名
-            // 口径）：inline 窄态不折叠宽度、不禁用，
-            // 与 Apple Music 并排态含下一首键一致。
-            // #102 量测：下一首键落位亮度仅平台值一半、
-            // +0.9s 单步跳满——折叠修饰链（frame 0+
-            // clipped+disabled）是其唯一与歌手名不同
-            // 的通道，恒定化整体摘除。
-            nextButton
-        }
-    }
-
-    private var playPauseButton: some View {
-        Button {
-            player.togglePlayPause()
-        } label: {
-            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                .font(.system(size: playGlyphSize, weight: .semibold))
-                .contentTransition(
-                    accessibilityReduceMotion
-                        ? .identity
-                        : .symbolEffect(
-                            .replace.downUp.wholeSymbol,
-                            options: .speed(1.6)
-                        )
-                )
-                .animation(
-                    accessibilityReduceMotion
-                        ? nil
-                        : .snappy(duration: 0.2, extraBounce: 0),
-                    value: player.isPlaying
-                )
-                .frame(width: buttonHitSize, height: buttonHitSize, alignment: isInline ? .center : .trailing)
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(
-            player.isPlaying
-                ? L10n.string("ui.player.pause")
-                : L10n.string("ui.common.play")
-        )
-    }
-
-    private var nextButton: some View {
-        Button {
-            player.next()
-        } label: {
-            Image(systemName: "forward.fill")
-                .font(.system(size: nextGlyphSize, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: buttonHitSize, height: buttonHitSize)
-                .contentShape(.circle)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(L10n.string("ui.player.next"))
     }
 
     /// 上滑展开、横滑切歌（左滑下一首、右滑上一首）。
@@ -376,6 +195,167 @@ struct MiniPlayerBar: View {
                     swipeConsumed = false
                 }
             }
+    }
+}
+
+/// 迷你栏内容（真实栏与同层级形变卡片栏形态共用，
+/// #105）：布局常量单点定义，落位交换帧两处逐像素
+/// 同布局。inlineAmount 驱动尺寸档与元素构成：0=
+/// 展开全貌（封面 36+歌名/歌手两行+播放+下一首），
+/// 1=收缩三件套（用户 2026-12-15 规格：封面 28+
+/// 歌名+播放键，歌手名与下一首键不挂载）。真实栏
+/// 二值传入（容器宽判定）；形变卡片按进度插值传入，
+/// 歌手名/下一首随卡片增宽在形变内淡入（非落位后
+/// 翻转），amount=1 时两者不挂载、与真实 inline 栏
+/// 逐像素一致。
+struct MiniPlayerBarContent: View {
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @EnvironmentObject private var player: PlayerService
+
+    let track: Track
+    let inlineAmount: CGFloat
+    let onExpand: () -> Void
+    var onCoverFrameChange: ((CGRect) -> Void)? = nil
+
+    private var amt: CGFloat { min(1, max(0, inlineAmount)) }
+
+    /// 封面尺寸随 amount 插值：展开 36、收缩 28。
+    private var artworkSize: CGFloat {
+        36 - 8 * amt
+    }
+
+    /// 命中区两态恒 44（收缩态播放键命中区规格 44）。
+    private var buttonHitSize: CGFloat { 44 }
+
+    /// 播放/暂停字形尺寸：恒大于下一首字形（层级差）。
+    private var playGlyphSize: CGFloat { 20 }
+
+    private var nextGlyphSize: CGFloat {
+        15
+    }
+
+    var body: some View {
+        HStack(spacing: 10 - 2 * amt) {
+            Button(action: onExpand) {
+                HStack(spacing: 10 - 2 * amt) {
+                    CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128))
+                        .frame(width: artworkSize, height: artworkSize)
+                        .clipShape(.rect(cornerRadius: 6))
+                        // 封面全局 frame 上报（#105 形变封面
+                        // 插值起点；形变卡片侧不上报）。
+                        .onGeometryChange(for: CGRect.self) { proxy in
+                            proxy.frame(in: .global)
+                        } action: { frame in
+                            onCoverFrameChange?(frame)
+                        }
+
+                    VStack(alignment: .leading, spacing: 1 - amt) {
+                        Text(track.name)
+                            .font(amt > 0.5
+                                  ? .caption.weight(.semibold)
+                                  : .footnote.weight(.semibold))
+                            .lineLimit(1)
+
+                        // 歌手名：展开态恒渲染（帧高 14）；
+                        // 收缩态不挂载（用户规格）；形变
+                        // 中随 amount 降高淡入。
+                        if amt < 1 {
+                            Text(track.artistNames)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .frame(height: 14 * (1 - amt), alignment: .top)
+                                .clipped()
+                                .opacity(Double(1 - amt))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: track.name))
+            .accessibilityValue(Text(verbatim: track.artistNames))
+            .accessibilityHint("打开播放页")
+
+            transportButtons
+        }
+        // #91 左组（封面+歌名/歌手）整体右移：左内边距加大，
+        // 右端按钮内边距与安全区口径不变。内边距随
+        // amount 插值（展开 17/8、收缩 12/4）。
+        .padding(.leading, 17 - 5 * amt)
+        .padding(.trailing, 12)
+        .padding(.vertical, 8 - 4 * amt)
+        .frame(maxWidth: .infinity)
+    }
+
+    /// 播放/下一首键组：展开态播放字形在命中框内右对齐、
+    /// 下一首键占右端；收缩态只有播放键（右内边距常
+    /// 规位置、命中区 44、字形居中），下一首键不挂载
+    /// （用户规格）。形变中下一首键随 amount 增宽淡
+    /// 入。缓冲转圈与播放字形同对齐，状态切换不跳位。
+    private var transportButtons: some View {
+        HStack(spacing: 4 * (1 - amt)) {
+            if player.isBuffering {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: buttonHitSize, height: buttonHitSize, alignment: amt > 0.5 ? .center : .trailing)
+            } else {
+                playPauseButton
+            }
+
+            if amt < 1 {
+                nextButton
+                    .frame(width: buttonHitSize * (1 - amt))
+                    .clipped()
+                    .opacity(Double(1 - amt))
+            }
+        }
+    }
+
+    private var playPauseButton: some View {
+        Button {
+            player.togglePlayPause()
+        } label: {
+            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                .font(.system(size: playGlyphSize, weight: .semibold))
+                .contentTransition(
+                    accessibilityReduceMotion
+                        ? .identity
+                        : .symbolEffect(
+                            .replace.downUp.wholeSymbol,
+                            options: .speed(1.6)
+                        )
+                )
+                .animation(
+                    accessibilityReduceMotion
+                        ? nil
+                        : .snappy(duration: 0.2, extraBounce: 0),
+                    value: player.isPlaying
+                )
+                .frame(width: buttonHitSize, height: buttonHitSize, alignment: amt > 0.5 ? .center : .trailing)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            player.isPlaying
+                ? L10n.string("ui.player.pause")
+                : L10n.string("ui.common.play")
+        )
+    }
+
+    private var nextButton: some View {
+        Button {
+            player.next()
+        } label: {
+            Image(systemName: "forward.fill")
+                .font(.system(size: nextGlyphSize, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: buttonHitSize, height: buttonHitSize)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.string("ui.player.next"))
     }
 }
 
