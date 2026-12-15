@@ -131,6 +131,16 @@ final class PlayerStore {
         service.togglePlayPause()
     }
 
+    /// MeloX PlayerStore transport surface, forwarded to
+    /// PlayerService (the mini player calls these).
+    func next() async {
+        service.next()
+    }
+
+    func previous() async {
+        service.previous()
+    }
+
     // MARK: - System-lyrics preference application
     //
     // MeloX's PlayerStore forwards each settings change to its

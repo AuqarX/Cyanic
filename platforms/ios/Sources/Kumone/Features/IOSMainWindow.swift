@@ -48,10 +48,13 @@ public struct IOSMainWindow: View {
     @State private var homePath = NavigationPath()
     @State private var explorePath = NavigationPath()
     @State private var searchPath = NavigationPath()
-    /// 搜索内点播武装：本次播放由搜索结果页或搜索内详情页
-    /// 点播开始时置真，搜索页才出现迷你播放器且点播后
-    /// 直接展开播放页；其他 tab 点播即清零（#94）。
-    @State private var searchPlaybackArmed = false
+    /// MeloX 的 accessory 抑制开关（#114 照搬
+    /// ContentView.isTabViewBottomAccessorySuppressed）：
+    /// 多选下载等选择态期间经环境动作置真，迷你栏
+    /// accessory 以 isEnabled=false 收起；其余时间恒
+    /// 为假，有当前歌曲即显示迷你栏（搜索 tab 同样
+    /// 显示，MeloX 无搜索武装口径）。
+    @State private var isTabViewBottomAccessorySuppressed = false
     /// 搜索栈 pop 回根后的底栏保持隐藏窗口：pop 开始时
     /// 栈深立即归零，若同步放行底栏，系统会先呈现普通
     /// 底栏、待搜索呈现就绪后再形变为搜索条（#93 真机
@@ -59,7 +62,6 @@ public struct IOSMainWindow: View {
     /// 底栏直接以搜索条形态出现。
     @State private var searchTabBarHold = false
     @State private var searchHoldToken = 0
-    @State private var searchOpenToken = 0
     @State private var playlistsPath = NavigationPath()
     @State private var profilePath = NavigationPath()
     @State private var settingsPath = NavigationPath()
@@ -84,6 +86,12 @@ public struct IOSMainWindow: View {
             // 呈现点逐个补注入——漏一处就是 SwiftUI 环境缺失闪退。
             .environment(AppSettings.shared)
             .environment(player.meloPlayerStore)
+            .environment(
+                \.setTabViewBottomAccessorySuppressed,
+                SetTabViewBottomAccessorySuppressedAction {
+                    isTabViewBottomAccessorySuppressed = $0
+                }
+            )
             .environment(player.lyricsNotificationController)
             .environment(player.floatingLyricsController)
             .tint(Theme.accent)
@@ -149,39 +157,13 @@ public struct IOSMainWindow: View {
                 player.showNowPlaying = true
                 player.floatingLyricsController.completeRestoration(success: true)
             }
-            // accessory 显隐翻转留证（与栏体日志同类
-            // 「迷你栏」日志对齐判读）。
-            .onChange(of: miniPlayerAccessoryActive) { _, active in
-                logWindowBarEvent("accessory 显隐翻转", detail: "active=\(active)")
-            }
-            // 搜索内点播：用户点播令牌递增且当前在搜索 tab
-            // 时武装迷你栏（先挂载登记 zoom 形变源），随
-            // 即展开播放页走系统 zoom；收回落位到搜索页
-            // 内的迷你栏。
-            // 其他 tab 点播清零武装，搜索页不出现迷你栏。
-            // 自动切歌不递增令牌，不会重复展开。
-            .onChange(of: player.userPlayBeganToken) { _ in
-                if selectedTab == .search {
-                    // 武装插入不带动画（#112）：accessory
-                    // 插入弹簧与随后的 zoom 呈现并发会让
-                    // zoom 源帧在插入途中被取样，形变起点
-                    // 跳变。无动画插入使栏体一帧落定，
-                    // 60ms 后 zoom 自静止帧出发。
-                    withTransaction(Transaction(animation: nil)) {
-                        searchPlaybackArmed = true
-                    }
-                    searchOpenToken += 1
-                    let token = searchOpenToken
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(60))
-                        guard token == searchOpenToken,
-                              searchPlaybackArmed,
-                              selectedTab == .search else { return }
-                        player.showNowPlaying = true
-                    }
-                } else {
-                    searchPlaybackArmed = false
-                }
+            // accessory 抑制翻转留证（与栏体日志同类
+            // 「迷你栏」日志对齐判读）。搜索内点播与
+            // MeloX 一致：只播放、不自动展开播放页，
+            // 迷你栏常驻 accessory，点栏展开（#114
+            // 撤销搜索武装与 60ms 延迟展开）。
+            .onChange(of: isTabViewBottomAccessorySuppressed) { _, suppressed in
+                logWindowBarEvent("accessory 抑制翻转", detail: "suppressed=\(suppressed)")
             }
             // 搜索栈深变化：push 后保持底栏隐藏；pop 回根后
             // 继续保持隐藏一小段时间，等系统搜索呈现就绪
@@ -867,12 +849,18 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        // 展开/收回走 MeloX 的系统 zoom 呈现（#111）：
+        // 展开/收回走 MeloX 的系统 zoom 呈现（#114
+        // 照搬 ContentView 的 fullScreenCover 接线）：
         // 迷你栏封面为 matchedTransitionSource，播放页
         // fullScreenCover + navigationTransition(.zoom)
         // 自封面缩放长成全屏，.resizes 提供下滑跟手收
-        // 回；背景透明让 zoom 形变透出下层页面（MeloX
-        // 同款）。iPad 双栏嵌入不经此呈现（常驻唱片
+        // 回；背景透明让 zoom 形变透出下层页面。
+        // MeloX 不隐藏状态栏，Cyanic 原 .statusBarHidden
+        // 一并撤销（状态栏隐藏会让呈现首帧多一轮安全区
+        // 布局，#112 残余风险项）。MeloX 以 item 呈现，
+        // Cyanic 的呈现状态是 PlayerService 的 Bool，
+        // 以 isPresented 接线（接线适配，呈现行为
+        // 一致）。iPad 双栏嵌入不经此呈现（常驻唱片
         // 架）。
         appContent
             .fullScreenCover(isPresented: $player.showNowPlaying) {
@@ -885,7 +873,6 @@ public struct IOSMainWindow: View {
                             in: playerTransitionNamespace
                         )
                     )
-                    .statusBarHidden(true)
             }
     }
 
@@ -979,25 +966,11 @@ public struct IOSMainWindow: View {
         )
     }
 
-    /// 迷你播放器 accessory 是否显示：无当前歌曲、
-    /// 设置/歌单详情链隐藏期间不出现。搜索 tab 内仅当
-    /// 本次播放由搜索内点播开始（searchPlaybackArmed）
-    /// 时出现——点播后展开播放页、收回落位到它；其余
-    /// 情况搜索页不出现迷你栏，底部恒为搜索条形态。
-    /// accessory 只有 TabView 层一份，门控按当前选中 tab 算。
-    private var miniPlayerAccessoryActive: Bool {
-        if selectedTab == .search {
-            return player.hasCurrentTrack && searchPlaybackArmed
-        }
-        return player.hasCurrentTrack
-            && !dockVisibility.dockHidden(for: selectedTab)
-    }
-
     /// 迷你栏/accessory 诊断：类别「迷你栏」，设置-诊断
     /// 日志可导出。状态串当前隔离域拼好，落盘只捕获
     /// String。
     private func logWindowBarEvent(_ message: String, detail: String? = nil) {
-        let state = "active=\(miniPlayerAccessoryActive) showing=\(player.showNowPlaying) tab=\(String(describing: selectedTab))"
+        let state = "suppressed=\(isTabViewBottomAccessorySuppressed) showing=\(player.showNowPlaying) tab=\(String(describing: selectedTab))"
         let fullDetail = detail.map { "\($0) | \(state)" } ?? state
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
@@ -1006,41 +979,84 @@ public struct IOSMainWindow: View {
         }
     }
 
-    /// 某 tab 的系统底栏是否整组隐藏。搜索栈：pop 保持
-    /// 窗口内恒隐藏；武装状态（搜索内点播后）放行底栏，
-    /// 使迷你栏 accessory 能挂载并成为 zoom 形变源/收
-    /// 回落位点（底栏在搜索 tab 下以搜索条形态呈现）；
-    /// 未武装时搜索栈任意深度隐藏，详情页不露底栏。
+    /// 某 tab 的系统底栏是否整组隐藏。搜索栈：任意深度
+    /// 隐藏、pop 回根后保持隐藏到搜索呈现就绪（搜索
+    /// chrome 口径，与迷你栏无关，#114 保留）；底栏
+    /// 隐藏期间迷你栏 accessory 同步以 isEnabled=false
+    /// 收起（见 playerAwareTabView），不悬空漂浮。
     private func dockChromeHidden(for tab: IOSTab) -> Bool {
         if tab == .search {
-            // 武装且在详情深度：放行底栏供迷你栏挂载；
-            // pop 回根的保持窗口优先于武装放行。
-            if searchPlaybackArmed && !searchPath.isEmpty { return false }
             if searchTabBarHold { return true }
-            if searchPlaybackArmed { return false }
             return dockVisibility.dockHidden(for: tab) || !searchPath.isEmpty
         }
         return dockVisibility.dockHidden(for: tab)
     }
 
-    /// 系统底栏 + 滚动收缩（设置里的「滚动时收起底栏」开关控制）。
-    /// 迷你播放器挂 TabView 层的 tabViewBottomAccessory：官方
-    /// 文档的挂法就是链在 TabView 本身上，挂进各 tab 内容里
-    /// 系统不认、真机完全不显示（#52 实测）。
+    /// 系统底栏 + 滚动收缩（设置里的「滚动时收起底栏」
+    /// 开关控制，MeloX 手机版恒 .onScrollDown）。
+    /// 迷你播放器挂 TabView 层的 tabViewBottomAccessory，
+    /// 接线照搬 MeloX 的 playerAwareTabView（#114）：
+    /// 有当前歌曲才挂 accessory 修饰符，isEnabled 由
+    /// 抑制开关控制（iOS 26.1+ 变体；26.0 用基础版 +
+    /// 条件内容）。Cyanic 详情链/搜索栈期间底栏整组
+    /// 隐藏（dockChromeHidden），accessory 同步收起，
+    /// 不悬空漂浮——MeloX 详情页不隐藏底栏、无此
+    /// 情形，这是接线适配。容器上不挂任何显隐动画
+    /// （MeloX 同样没有；#112 量测的落位滞后与容器
+    /// 动画并发相关，本轮一并去掉）。
     @available(iOS 26.0, *)
     private var iOS26TabInterface: some View {
+        playerAwareTabView
+    }
+
+    @available(iOS 26.0, *)
+    @ViewBuilder
+    private var playerAwareTabView: some View {
+        if player.hasCurrentTrack {
+            if #available(iOS 26.1, *) {
+                tabs
+                    .tabViewBottomAccessory(
+                        isEnabled: !isTabViewBottomAccessorySuppressed
+                            && !dockChromeHidden(for: selectedTab)
+                    ) {
+                        miniPlayer
+                    }
+            } else {
+                tabs
+                    .tabViewBottomAccessory {
+                        if !isTabViewBottomAccessorySuppressed
+                            && !dockChromeHidden(for: selectedTab) {
+                            miniPlayer
+                        }
+                    }
+            }
+        } else {
+            tabs
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private var tabs: some View {
         iOS26TabView
             .tabBarMinimizeBehavior(tabBarMinimizes ? .onScrollDown : .never)
-            .modifier(MiniPlayerAccessoryGate(
-                isActive: miniPlayerAccessoryActive,
-                colorScheme: resolvedColorScheme,
-                restoreSettled: player.launchRestoreSettled,
-                artworkTransitionID: playerTransitionID,
-                artworkTransitionNamespace: playerTransitionNamespace
-            ))
-            .animation(Animation.spring(response: 0.38, dampingFraction: 0.9),
-                       value: miniPlayerAccessoryActive)
-            .animation(AppAnimation.standard, value: player.hasCurrentTrack)
+    }
+
+    @ViewBuilder
+    private var miniPlayer: some View {
+        // 栏体为 MeloX 迷你栏逐行照搬（见
+        // Features/Player/MiniPlayer/MiniPlayerView.swift）。
+        // accessory 在 TabView 子树内，会吃到 TabView 的
+        // 底栏蓝 tint 与系统外观；迷你栏恢复品牌强调色
+        // 与 App 内外观（MeloX 的栏继承其 App accent 与
+        // 外观，接线等效）。
+        MiniPlayerView(
+            artworkTransitionID: playerTransitionID,
+            artworkTransitionNamespace: playerTransitionNamespace
+        ) {
+            player.showNowPlaying = true
+        }
+        .environment(\.colorScheme, resolvedColorScheme)
+        .tint(Theme.accent)
     }
 
     @available(iOS 26.0, *)
@@ -1082,8 +1098,7 @@ public struct IOSMainWindow: View {
         }
         // 底栏选中色对齐 Apple Music 蓝；只作用于底栏，
         // 页面内 tint 在 tabStack 里恢复 Theme.accent，
-        // 迷你播放器 accessory 在 MiniPlayerAccessoryGate
-        // 里同样恢复。
+        // 迷你播放器 accessory 在 miniPlayer 里同样恢复。
         .tint(.blue)
     }
 
@@ -1253,18 +1268,19 @@ public struct IOSMainWindow: View {
         // 大标题折叠后的小标题由系统放在导航栏行，天然避开灵动岛。
         .modifier(SoftScrollEdgeModifier())
         // 设置页 / 歌单详情链期间整组隐藏系统底栏（accessory
-        // 迷你播放器随底栏一起隐藏，且 accessory 内容另有
-        // isActive 门控兜底）；push 的下级页由 appDestinations
-        // 里的同名修饰符接力，保证整条链都不露底栏。
+        // 迷你播放器随底栏一起收起，playerAwareTabView 的
+        // isEnabled 同步 dockChromeHidden）；push 的下级页由
+        // appDestinations 里的同名修饰符接力，保证整条链
+        // 都不露底栏。
         .toolbar(dockChromeHidden(for: tab) ? .hidden : .automatic,
                  for: .tabBar)
         .background(Color.clear)
         // 把该 tab 的底栏隐藏状态注入栈内页面（含 push 的详情页）：
         // appDestinations 据此给下级页接力隐藏系统底栏。主窗口
         // 观察 dockVisibility，状态变化时这里重算、环境随之更新。
-        // 搜索栈口径见 dockChromeHidden：未武装时任意深度
-        // 隐藏且 pop 后保持隐藏到搜索呈现就绪，底栏直接以
-        // 搜索条形态回来，不先闪现普通底栏。
+        // 搜索栈口径见 dockChromeHidden：任意深度隐藏且
+        // pop 后保持隐藏到搜索呈现就绪，底栏直接以搜索条
+        // 形态回来，不先闪现普通底栏。
         .environment(\.echoDockHidden, dockChromeHidden(for: tab))
     }
 
@@ -1405,75 +1421,40 @@ private struct SoftScrollEdgeModifier: ViewModifier {
     }
 }
 
-// MARK: - Mini player accessory gate (bar body: Features/Player/MiniPlayer)
+// MARK: - Mini player accessory suppression (MeloX AppNavigation port)
 
-/// 把迷你播放器挂到 TabView 的 bottom accessory 上。显隐分
-/// 两路：iOS 26.1+ 用 isEnabled 变体（系统负责出现/消失的
-/// 形变，且空内容不会留一个空玻璃胶囊）；iOS 26.0 没有该
-/// 变体，用基础版 + 条件内容（26.0 上空内容会整体塌陷）。
-/// 部署目标 26.0，所以必须按可用性分流，不能直接用
-/// isEnabled。
-@available(iOS 26.0, *)
-private struct MiniPlayerAccessoryGate: ViewModifier {
-    @EnvironmentObject private var player: PlayerService
-    /// TabView（屏）宽：迷你栏以「栏宽 < 屏宽 0.66」
-    /// 与 placement 环境双信号判定收缩态（#112：
-    /// placement 环境在收回落位后滞后约 767ms 才翻
-    /// expanded，单信号会让歌手名/下一首键晚插入）。
-    @State private var screenWidth: CGFloat = 0
-    let isActive: Bool
-    let colorScheme: ColorScheme
-    /// 冷启动续播恢复落定标记：落定瞬间重建栏体一次，
-    /// 强制系统 accessory 重新呈现——首帧以无歌状态
-    /// 挂载（isEnabled=false）后迟到翻转偶发不出现，
-    /// 同步快照已让常态首帧即有歌，此重建覆盖首次
-    /// 升级无快照的迟到恢复（#90 第 7 项）。
-    let restoreSettled: Bool
-    /// zoom 形变源登记（#111 MeloX 机制）：迷你栏封面
-    /// 以此 ID/命名空间登记 matchedTransitionSource，
-    /// 播放页 fullScreenCover 以同 ID zoom 呈现。
-    let artworkTransitionID: String
-    let artworkTransitionNamespace: Namespace.ID
+/// MeloX 的 accessory 抑制环境动作（AppNavigation.swift
+/// 照搬）：详情页多选下载等选择态期间调用
+/// setTabViewBottomAccessorySuppressed(true) 收起迷你
+/// 栏 accessory，退出选择态或页面消失时恢复 false。
+struct SetTabViewBottomAccessorySuppressedAction {
+    private let action: (Bool) -> Void
 
-    func body(content: Content) -> some View {
-        Group {
-            if #available(iOS 26.1, *) {
-                content.tabViewBottomAccessory(isEnabled: isActive) { bar }
-            } else {
-                content.tabViewBottomAccessory {
-                    if isActive { bar }
-                }
-            }
-        }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            screenWidth = width
-        }
+    init(action: @escaping (Bool) -> Void = { _ in }) {
+        self.action = action
     }
 
-    private var bar: some View {
-        // 栏体为 MeloX 迷你栏移植（见
-        // Features/Player/MiniPlayer/MiniPlayerView.swift）：
-        // 点按/上滑走系统 zoom 展开为全屏播放页，横滑
-        // 切歌；收缩态由系统 placement 环境判定。挂载层
-        // 走本 Gate 的 isEnabled 分流与
-        // miniPlayerAccessoryActive 门控。宽度对齐：栏体
-        // 根视图 frame(maxWidth: .infinity) 填满系统给
-        // accessory 的提议宽度，expanded 态下系统提议
-        // 宽度即下方底栏胶囊宽度，故迷你栏左右端与底
-        // 栏左右端对齐；inline 态宽度由系统按内容定。
-        MiniPlayerView(
-            artworkTransitionID: artworkTransitionID,
-            artworkTransitionNamespace: artworkTransitionNamespace,
-            screenWidth: screenWidth,
-            onExpand: { player.showNowPlaying = true }
-        )
-        .id(restoreSettled)
-        .environment(\.colorScheme, colorScheme)
-        // accessory 在 TabView 子树内，会吃到 TabView 的
-        // 底栏蓝 tint；迷你播放器恢复品牌强调色保持原样。
-        .tint(Theme.accent)
+    func callAsFunction(_ isSuppressed: Bool) {
+        action(isSuppressed)
+    }
+}
+
+private struct SetTabViewBottomAccessorySuppressedActionKey:
+    EnvironmentKey {
+    static let defaultValue =
+        SetTabViewBottomAccessorySuppressedAction()
+}
+
+extension EnvironmentValues {
+    var setTabViewBottomAccessorySuppressed:
+        SetTabViewBottomAccessorySuppressedAction {
+        get {
+            self[SetTabViewBottomAccessorySuppressedActionKey.self]
+        }
+        set {
+            self[SetTabViewBottomAccessorySuppressedActionKey.self] =
+                newValue
+        }
     }
 }
 
