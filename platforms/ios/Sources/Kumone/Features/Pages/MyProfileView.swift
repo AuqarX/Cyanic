@@ -15,8 +15,6 @@ struct MyProfileView: View {
     @ObservedObject private var qishui = QishuiSessionStore.shared
     @StateObject private var moumusicServer = MoumusicServerStore.shared
     @State private var showSettings = false
-    @State private var moreRoute: ProfileMoreRoute?
-    @State private var showMoreExpanded = false
     @State private var showMoumusicAdminLogin = false
     @State private var showMoumusicAdminUsers = false
     @State private var showQQMusicLogin = false
@@ -35,10 +33,6 @@ struct MyProfileView: View {
     @State private var headerPlaylistCounts: [LXCatalogPlatform: Int] = [:]
     @State private var headerLikedCounts: [LXCatalogPlatform: Int] = [:]
     private enum SignedInTarget: String, Identifiable { case qq, kugou; var id: String { rawValue } }
-    private enum ProfileMoreRoute: String, Identifiable, Hashable {
-        case rank, report
-        var id: String { rawValue }
-    }
 
 
     var body: some View {
@@ -115,19 +109,12 @@ struct MyProfileView: View {
 
 
 
-    /// 右上角玻璃胶囊：账号与平台、深浅切换、设置同处一个
-    /// 液态玻璃胶囊（原系统工具栏三件套的自绘等价物），在
-    /// 大标题行与折叠小标题栏各一份、交叉淡入。账号入口
-    /// 目的地与设置页账号卡一致（Destination.accountSync）。
+    /// 右上角玻璃胶囊：深浅切换与设置同处一个液态玻璃
+    /// 胶囊（原系统工具栏自绘等价物），在大标题行与折叠
+    /// 小标题栏各一份、交叉淡入。账号与平台入口已删，
+    /// 从设置顶部账号卡进入（Destination.accountSync）。
     private var profileHeaderCapsule: some View {
         HStack(spacing: 4) {
-            NavigationLink(value: Destination.accountSync) {
-                Image(systemName: "person.2.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 40, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("账号与平台")
             ThemeRevealButton()
                 .font(.system(size: 16, weight: .semibold))
                 .frame(width: 40, height: 44)
@@ -257,7 +244,7 @@ struct MyProfileView: View {
                             NavigationLink(value: Destination.neteaseSocial(uid: account.profile?.userId ?? 0, kind: .fans)) {
                                 profileCount("粉丝", account.profile?.followeds ?? 0)
                             }.buttonStyle(.plain)
-                            NavigationLink { ListeningRankView() } label: {
+                            NavigationLink { ListeningRankView(platform: .wy) } label: {
                                 profileCount("听歌", account.profile?.listenSongs ?? 0)
                             }.buttonStyle(.plain)
                         }
@@ -731,30 +718,20 @@ struct MyProfileView: View {
     }
 
     /// 功能入口：三个原生液态玻璃小球，居中排在账号信息下方。
-    /// 顺序：红心歌曲、最近播放、更多（其余功能收进「更多」展开）。
+    /// 顺序：红心歌曲、最近播放、听歌排行（原「更多」展开球
+    /// 直接改为听歌排行，点按直达排行页；其唯一入口本就是
+    /// 听歌排行，无其他功能随菜单丢失）。
     /// 收藏数据已迁资料库 tab，本页不再留收藏入口。
     private var quickLinks: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 0) {
-                profileBall("红心歌曲", icon: "heart.fill", tint: .pink, destination: .likedSongs)
-                Spacer(minLength: 0)
-                profileBall("最近播放", icon: "clock.fill", tint: .orange, destination: .recents)
-                Spacer(minLength: 0)
-                moreBall
-            }
-            .frame(maxWidth: 360)
-            .frame(maxWidth: .infinity)
-
-            if showMoreExpanded {
-                moreExpandedCard
-            }
+        HStack(spacing: 0) {
+            profileBall("红心歌曲", icon: "heart.fill", tint: .pink, destination: .likedSongs)
+            Spacer(minLength: 0)
+            profileBall("最近播放", icon: "clock.fill", tint: .orange, destination: .recents)
+            Spacer(minLength: 0)
+            rankBall
         }
-        .navigationDestination(item: $moreRoute) { route in
-            switch route {
-            case .rank: ListeningRankView()
-            case .report: ListeningReportView()
-            }
-        }
+        .frame(maxWidth: 360)
+        .frame(maxWidth: .infinity)
     }
 
     /// 听歌报告分区：原分区歌单位置改放听歌报告，内容直接
@@ -818,65 +795,18 @@ struct MyProfileView: View {
         .contentShape(Rectangle())
     }
 
-    /// 第四个小球「更多」：iOS 26 上用原生 Menu 从小球液态形变展开
-    /// （与详情页 … 菜单同款）；旧系统点按展开下方玻璃卡。
-    @ViewBuilder
-    private var moreBall: some View {
-        if #available(iOS 26.0, *) {
-            Menu {
-                Button { moreRoute = .rank } label: { Label("听歌排行", systemImage: "chart.bar.fill") }
-            } label: {
-                profileBallLabel("更多", tint: .gray) {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(.primary)
-                }
+    /// 第三个小球「听歌排行」：与红心/最近播放同尺寸同玻璃
+    /// 样式，点按直接进入当前平台的听歌排行页。
+    private var rankBall: some View {
+        NavigationLink {
+            ListeningRankView(platform: activeProfilePlatform)
+        } label: {
+            profileBallLabel("听歌排行", tint: .purple) {
+                Image(systemName: "chart.bar.fill")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(.purple)
+                    .frame(width: 68, height: 68)
             }
-        } else {
-            Button {
-                withAnimation(.easeInOut(duration: 0.22)) { showMoreExpanded.toggle() }
-            } label: {
-                profileBallLabel("更多", tint: .gray) {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(.primary)
-                }
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    private var moreExpandedCard: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
-            moreItem("听歌排行", icon: "chart.bar.fill", tint: .purple) { moreRoute = .rank }
-        }
-        .padding(14)
-        .artistGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-
-    private func moreItem(_ title: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
-        moreItem(title, tint: tint, action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(tint)
-        }
-    }
-
-    private func moreItem<Icon: View>(_ title: String, tint: Color, action: @escaping () -> Void,
-                                      @ViewBuilder icon: () -> Icon) -> some View {
-        Button(action: action) {
-            VStack(spacing: 6) {
-                icon()
-                    .frame(width: 40, height: 40)
-                    .background(tint.opacity(0.14), in: Circle())
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -1136,21 +1066,8 @@ private struct ListeningRibbon: View {
 
 private enum ListeningBlockSpan { case threeDays, week, month, custom }
 
-private struct ListeningReportView: View {
-    var body: some View {
-        ScrollView {
-            ListeningReportContent(horizontalPadding: 16)
-        }
-        .navigationTitle("听歌报告")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-    }
-}
-
 /// 听歌报告内容（累计时长、播放/连续/今日/日均/近 7 天/
-/// 最久一天瓷砖、聆听分布色带）：完整报告页与「我的」页
-/// 内嵌分区共用同一份内容与数据口径。
+/// 最久一天瓷砖、聆听分布色带）：「我的」页内嵌分区呈现。
 private struct ListeningReportContent: View {
     var horizontalPadding: CGFloat = 16
 

@@ -729,6 +729,13 @@ struct LibraryView: View {
             } label: {
                 Label("导入为本地歌单", systemImage: "square.and.arrow.down")
             }
+            OfficialShareLink(content: OfficialShareLinkBuilder.playlistContent(
+                platform: entry.platform ?? LXCatalogPlatform(rawValue: item.source.lowercased()) ?? .aggregate,
+                id: item.providerID, title: entry.name,
+                coverURL: entry.coverURL?.resizedImageURL(512)
+            )) {
+                Label("分享", systemImage: "square.and.arrow.up")
+            }
             Button("取消收藏", role: .destructive) {
                 favorites.remove(item)
             }
@@ -769,6 +776,13 @@ struct LibraryView: View {
                         favorites.contains(kind: .playlist, source: favorite.source, providerID: favorite.providerID)
                             ? "取消本地收藏" : "收藏到本地",
                         systemImage: "bookmark")
+                }
+                OfficialShareLink(content: OfficialShareLinkBuilder.playlistContent(
+                    platform: entry.platform ?? .aggregate,
+                    id: favorite.providerID, title: entry.name,
+                    coverURL: entry.coverURL?.resizedImageURL(512)
+                )) {
+                    Label("分享", systemImage: "square.and.arrow.up")
                 }
             }
         }
@@ -1115,6 +1129,12 @@ struct LibraryView: View {
             Label("播放热门歌曲", systemImage: "play.fill")
         }
         Divider()
+        OfficialShareLink(content: OfficialShareLinkBuilder.artistContent(
+            platform: entry.platform, id: entry.artistID ?? "",
+            name: entry.name, coverURL: entry.avatarURL?.resizedImageURL(512)
+        )) {
+            Label("分享", systemImage: "square.and.arrow.up")
+        }
         if entry.isOfficial {
             Button("取消关注", role: .destructive) {
                 Task { await unfollowArtist(entry) }
@@ -1422,6 +1442,13 @@ struct LibraryView: View {
             Task { await importAlbumEntry(entry) }
         } label: {
             Label("加入本地歌单", systemImage: "square.and.arrow.down")
+        }
+        OfficialShareLink(content: OfficialShareLinkBuilder.albumContent(
+            platform: entry.platform, id: entry.albumID ?? "",
+            title: entry.name, coverURL: entry.coverURL?.resizedImageURL(512),
+            artistName: entry.artistName.isEmpty ? nil : entry.artistName
+        )) {
+            Label("分享", systemImage: "square.and.arrow.up")
         }
         if entry.isOfficial {
             // 汽水暂无官方取消收藏专辑接口，菜单不放假动作。

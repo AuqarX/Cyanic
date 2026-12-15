@@ -117,7 +117,8 @@ struct NowPlayingLyricsPage: View {
                     melismaSharePresentation = LyricSharePresentation(
                         song: song,
                         lyrics: lyrics,
-                        initialLyricID: line.id
+                        initialLyricID: line.id,
+                        officialURL: player.currentTrack.flatMap(OfficialShareLinkBuilder.trackURL)
                     )
                 }
             )

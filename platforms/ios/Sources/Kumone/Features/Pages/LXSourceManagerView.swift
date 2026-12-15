@@ -3,9 +3,10 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// 设置 → 音乐插件源 → 自定义音源. Imported LX scripts are tried
-/// top to bottom in list order; the page manages the list, GitHub
-/// repository subscriptions, power-saving and diagnostics, and the
-/// equalizer entry, mirroring the Coda custom-source page.
+/// top to bottom in list order; the page manages the list and
+/// GitHub repository subscriptions, mirroring the Coda
+/// custom-source page. （性能/省电/诊断已移到设置「通用」，
+/// 均衡器入口在设置「播放与音频」。）
 struct LXSourceManagerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -13,9 +14,6 @@ struct LXSourceManagerView: View {
     @StateObject private var lxAPI = LXUserAPIService.shared
     @StateObject private var subscriptions = LXGitHubSubscriptionStore.shared
     @StateObject private var performance = LXSourcePerformanceStore.shared
-    @StateObject private var settings = SettingsManager.shared
-    @StateObject private var equalizer = MoumusicEqualizer.shared
-    @StateObject private var logStore = DiagnosticLogStore.shared
 
     @State private var editMode: EditMode = .inactive
     @State private var isSourceListExpanded = true
@@ -29,7 +27,6 @@ struct LXSourceManagerView: View {
     @State private var sourceToDelete: LXSourceStore.Source?
     @State private var subscriptionToDelete: LXGitHubSubscriptionStore.Subscription?
     @State private var latencyFailureDetail: String?
-    @State private var showsEqualizer = false
 
     @State private var capabilitiesBySource: [String: [String: [String]]] = [:]
     @State private var loadFailures: [String: String] = [:]
@@ -48,8 +45,6 @@ struct LXSourceManagerView: View {
         List {
             sourceListSection
             gitHubSection
-            performanceSection
-            equalizerSection
         }
         .listStyle(.insetGrouped)
         .environment(\.editMode, $editMode)
@@ -78,9 +73,6 @@ struct LXSourceManagerView: View {
             LXSourceDocumentPicker { urls in
                 importFiles(urls)
             }
-        }
-        .sheet(isPresented: $showsEqualizer) {
-            EqualizerView()
         }
         .alert("从链接导入", isPresented: $showsLinkPrompt) {
             TextField("https://", text: $linkText)
@@ -478,75 +470,6 @@ struct LXSourceManagerView: View {
                  ? "当前为自动模式：App 启动或回到前台时，若距上次检查超过 24 小时会自动同步一次，系统也可能在后台唤醒 App 检查（约每天一次）。新脚本会自动应用并写入运行日志。"
                  : "当前为手动模式，不会定时后台检查以节省电量与流量；点击「立即更新音源」即可实时同步仓库最新脚本。")
         }
-    }
-
-    // MARK: - 性能、省电与诊断
-
-    private var performanceSection: some View {
-        Section {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Label("轻量省电模式（降发热 / 降耗电）", systemImage: "leaf")
-                    Text("开启后自动关闭 3 大耗电项：① 锁屏动态封面的下载与生成（改静态封面）② 播放前的下一首预解析 ③ 引擎实时音效 DSP（切系统直通）。逐字歌词动画与屏幕常亮保持原样。关闭后恢复原配置，动态封面从下一首起生效。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                Toggle("", isOn: $settings.lightweightPowerSavingMode)
-                    .labelsHidden()
-                    .tint(Theme.accent)
-                    .accessibilityLabel("轻量省电模式")
-            }
-
-            NavigationLink {
-                DiagnosticLogView()
-            } label: {
-                HStack {
-                    Label("运行日志与性能诊断（查看 / 导出）", systemImage: "doc.text.magnifyingglass")
-                        .foregroundStyle(Theme.accent)
-                    Spacer()
-                    Text("\(logStore.entries.count) 条")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        } header: {
-            Text("性能、省电与诊断")
-        }
-    }
-
-    // MARK: - 专业音效、AI 分轨与 K 歌
-
-    private var equalizerSection: some View {
-        Section {
-            Button {
-                showsEqualizer = true
-            } label: {
-                HStack {
-                    Label("音效均衡器与专业调节", systemImage: "slider.horizontal.3")
-                        .foregroundStyle(Theme.accent)
-                    Spacer()
-                    Text(equalizerModeText)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        } header: {
-            Text("专业音效、AI 分轨与 K 歌")
-        }
-    }
-
-    private var equalizerModeText: String {
-        // Lightweight power-saving mode bypasses the DSP chain,
-        // so the effective mode is passthrough while it is on.
-        guard equalizer.isEnabled, !settings.lightweightPowerSavingMode else { return "原声直通" }
-        return equalizer.selectedCustomPresetName ?? equalizer.selectedPreset.displayName
     }
 
     // MARK: - Capabilities & latency

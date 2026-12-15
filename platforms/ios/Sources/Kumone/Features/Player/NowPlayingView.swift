@@ -2227,14 +2227,7 @@ struct NowPlayingView: View {
         Button { player.queueSimilarSongs() } label: { Label("播放相似歌曲", systemImage: "wand.and.stars") }
         SleepTimerMenu(player: player)
         Divider()
-        Button {
-            Platform.copyToPasteboard(
-                string: "https://music.163.com/#/song?id=\(track.id)"
-            )
-            ToastCenter.shared.show(String(localized: "链接已复制"))
-        } label: {
-            Label("复制链接", systemImage: "link")
-        }
+        TrackShareMenuItems(track: track)
     }
 
     private func leftColumn(artworkSize: CGFloat) -> some View {
@@ -2560,13 +2553,17 @@ enum TrackFavoriteAction {
     }
 
     static func toggle(_ track: Track) {
-        if OfficialCollectionsService.hasOfficialTrackLike(track),
-           AccountStore.shared.isLoggedIn {
+        // 四平台官方同步：按歌曲自身平台的登录态判定，
+        // 官方写→回读→镜像；未登录/无官方接口走本地并明示。
+        if let platform = OfficialCollectionsService.trackPlatform(track),
+           OfficialCollectionsService.isLoggedIn(platform) {
             let target = !isLiked(track)
             Task { @MainActor in
                 do {
                     try await OfficialCollectionsService.setTrackLiked(track, liked: target)
-                    ToastCenter.shared.show(target ? "已收藏到网易云「我喜欢」" : "已取消网易云收藏")
+                    ToastCenter.shared.show(target
+                        ? "已收藏到\(platform.displayName)「我喜欢」"
+                        : "已取消\(platform.displayName)收藏")
                 } catch {
                     ToastCenter.shared.show(error.localizedDescription)
                 }
@@ -2584,6 +2581,7 @@ private struct TrackFavoriteStarButton: View {
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var account = AccountStore.shared
+    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
     @State private var isToggling = false
 
     var controlsHidden: Bool = false
@@ -2631,6 +2629,15 @@ private struct TrackFavoriteStarButton: View {
             .accessibilityAddTraits(liked ? .isSelected : [])
             .accessibilityIdentifier("trackFavoriteStar")
             .transition(.opacity)
+            // 官方喜欢索引未回读过的平台，切歌时补回读一次，
+            // 星星随后按官方状态亮/灭（回读失败保持本地镜像）。
+            .task(id: track.playbackKey) {
+                guard let platform = OfficialCollectionsService.trackPlatform(track),
+                      platform != .wy,
+                      OfficialCollectionsService.isLoggedIn(platform),
+                      !CloudFavoriteStore.shared.hasLoaded(platform) else { return }
+                try? await CloudFavoriteStore.shared.refreshPlatform(platform)
+            }
         }
     }
 
@@ -2875,14 +2882,7 @@ private struct CompactTrackHeader: View {
 
                     Divider()
 
-                    Button {
-                        Platform.copyToPasteboard(
-                            string: "https://music.163.com/#/song?id=\(track.id)"
-                        )
-                        ToastCenter.shared.show(String(localized: "链接已复制"))
-                    } label: {
-                        Label("复制链接", systemImage: "link")
-                    }
+                    TrackShareMenuItems(track: track)
                     }
                     .onAppear { menuOpen?.wrappedValue = true }
                     .onDisappear { menuOpen?.wrappedValue = false }

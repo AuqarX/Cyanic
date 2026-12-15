@@ -533,6 +533,17 @@ actor KugouAPI {
         let name: String
         let count: Int
         let coverURL: String?
+        /// 歌单的 special id（list_create_listid），官方分享链接用；
+        /// 账号列表的 id 本身是 gid/listid，不能直接拼链接。
+        var createListID: String = ""
+
+        /// 可拼官方分享链接的 special id：优先 createListID，
+        /// 其次 LX 形态的 `id_<specialid>` 与纯数字 id。
+        var shareSpecialID: String {
+            if !createListID.isEmpty { return createListID }
+            if id.hasPrefix("id_") { return String(id.dropFirst(3)) }
+            return id.allSatisfy(\.isNumber) ? id : ""
+        }
     }
 
     /// Signs and sends a request to the Android gateway (`gateway.kugou.com`).
@@ -613,7 +624,8 @@ actor KugouAPI {
                 .replacingOccurrences(of: "{size}", with: "400")
             return CloudPlaylist(id: id, name: name,
                                  count: Self.integer(in: item, keys: ["count", "song_count"]) ?? 0,
-                                 coverURL: cover)
+                                 coverURL: cover,
+                                 createListID: Self.text(in: item, keys: ["list_create_listid", "create_listid"]) ?? "")
         }
     }
 
@@ -659,6 +671,72 @@ actor KugouAPI {
         }
         return accumulated
     }
+    /// 收藏 / 取消收藏歌曲到「我喜欢」：定位账号的默认
+    /// 歌单（is_default=1 或名为「我喜欢」），写入走云歌单
+    /// 网关 add_song / delete_songs。服务层随后回读列表确认。
+    func setTrackLiked(hash: String, name: String, albumID: String,
+                       mixSongID: String, durationMS: Int,
+                       liked: Bool, cookie: String) async throws {
+        let trimmedHash = hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmedHash.isEmpty else { throw APIError.invalidResponse }
+        let auth = try accountAuth(cookie: cookie)
+        let rows = try await accountListRows(cookie: cookie)
+        guard let likedList = rows.first(where: { $0.isDefault && $0.isOwn })
+            ?? rows.first(where: { $0.isOwn && $0.name.contains("我喜欢") })
+            ?? rows.first(where: { $0.name.contains("我喜欢") }) else {
+            throw APIError.serverMessage("未找到酷狗「我喜欢」歌单")
+        }
+        let listID = likedList.createListID.isEmpty ? likedList.listID : likedList.createListID
+        guard let listIDNumber = Int(listID), listIDNumber > 0 else {
+            throw APIError.serverMessage("酷狗「我喜欢」歌单 ID 无法识别")
+        }
+        let userID = Int(auth.userID) ?? 0
+        if liked {
+            let body = "{\"userid\":\(userID),\"token\":\"\(Self.jsonEscaped(auth.token))\",\"listid\":\(listIDNumber),\"list_ver\":0,\"type\":0,\"slow_upload\":1,\"scene\":\"false;null\",\"data\":[{\"number\":1,\"name\":\"\(Self.jsonEscaped(name))\",\"hash\":\"\(trimmedHash)\",\"size\":0,\"sort\":0,\"timelen\":\(max(0, durationMS)),\"bitrate\":0,\"album_id\":\(Int(albumID) ?? 0),\"mixsongid\":\(Int(mixSongID) ?? 0)}]}"
+            let root = try await androidRequest(
+                path: "/v6/add_song", method: "POST",
+                query: ["last_time": String(Int(Date().timeIntervalSince1970)),
+                        "last_area": "gztx", "userid": auth.userID, "token": auth.token],
+                body: body, router: "cloudlist.service.kugou.com", fields: auth.fields)
+            let status = Self.integer(root["status"]) ?? -1
+            let errorCode = Self.integer(root["error_code"]) ?? 0
+            Self.logKugouTrackLike(liked: true, detail: "status=\(status) error_code=\(errorCode) listid=\(listIDNumber)", failed: status != 1)
+            guard status == 1 else {
+                throw APIError.serverMessage("酷狗收藏歌曲失败（error_code \(errorCode)）")
+            }
+        } else {
+            // delete_songs 按条目 fileid 删除，先在喜欢列表里
+            // 按 hash 找到该条目。
+            let songs = try await cloudPlaylistSongs(id: likedList.id, cookie: cookie)
+            let entry = songs.first {
+                (Self.text(in: $0, keys: ["hash", "FileHash", "filehash"]) ?? "").lowercased() == trimmedHash
+            }
+            guard let entry, let fileID = Self.text(in: entry, keys: ["fileid", "file_id"]), !fileID.isEmpty else {
+                throw APIError.serverMessage("未能在酷狗「我喜欢」中找到这首歌的条目")
+            }
+            let body = "{\"listid\":\(listIDNumber),\"userid\":\(userID),\"token\":\"\(Self.jsonEscaped(auth.token))\",\"type\":0,\"list_ver\":0,\"data\":[{\"fileid\":\(Int(fileID) ?? 0)}]}"
+            let root = try await androidRequest(
+                path: "/v4/delete_songs", method: "POST",
+                query: ["userid": auth.userID, "token": auth.token],
+                body: body, router: "cloudlist.service.kugou.com", fields: auth.fields)
+            let status = Self.integer(root["status"]) ?? -1
+            let errorCode = Self.integer(root["error_code"]) ?? 0
+            Self.logKugouTrackLike(liked: false, detail: "status=\(status) error_code=\(errorCode) listid=\(listIDNumber)", failed: status != 1)
+            guard status == 1 else {
+                throw APIError.serverMessage("酷狗取消收藏歌曲失败（error_code \(errorCode)）")
+            }
+        }
+    }
+
+    private static func logKugouTrackLike(liked: Bool, detail: String, failed: Bool) {
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(
+                level: failed ? .warning : .info, category: "Kugou",
+                message: liked ? "收藏歌曲(add_song)" : "取消收藏歌曲(delete_songs)",
+                detail: detail)
+        }
+    }
+
     // MARK: - 官方收藏 / 关注
 
     struct SingerSummary: Identifiable, Hashable, Sendable {
@@ -678,6 +756,9 @@ actor KugouAPI {
         let count: Int
         let coverURL: String?
         let isOwn: Bool
+        /// 官方默认歌单标记（「我喜欢」is_default=1），定位
+        /// 收藏歌曲写入目标时优先于按名字匹配。
+        var isDefault: Bool = false
         var id: String { gid.isEmpty ? listID : gid }
     }
 
@@ -719,7 +800,8 @@ actor KugouAPI {
                 name: name,
                 count: Self.integer(in: item, keys: ["count", "song_count"]) ?? 0,
                 coverURL: cover,
-                isOwn: createUserID.isEmpty || createUserID == auth.userID || createUserID == "0")
+                isOwn: createUserID.isEmpty || createUserID == auth.userID || createUserID == "0",
+                isDefault: (Self.integer(in: item, keys: ["is_default", "isDefault"]) ?? 0) == 1)
         }
     }
 

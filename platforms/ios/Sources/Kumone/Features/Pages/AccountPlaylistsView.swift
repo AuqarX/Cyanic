@@ -64,6 +64,11 @@ struct AccountPlaylistsView: View {
                                 title: list.name,
                                 coverURL: list.coverURL?.resizedImageURL(1024),
                                 platformName: "酷狗音乐",
+                                shareContent: OfficialShareLinkBuilder.playlistContent(
+                                    platform: .kg, id: list.shareSpecialID,
+                                    title: list.name,
+                                    coverURL: list.coverURL?.resizedImageURL(512)
+                                ),
                                 isLikedList: list.name.contains("我喜欢"),
                                 cacheKey: "kg|\(PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie))|\(list.id)",
                                 progressiveLoad: { publish in
@@ -107,6 +112,11 @@ struct AccountPlaylistsView: View {
                                 title: list.name,
                                 coverURL: list.coverURL?.resizedImageURL(1024),
                                 platformName: "QQ 音乐",
+                                shareContent: OfficialShareLinkBuilder.playlistContent(
+                                    platform: .tx, id: list.id,
+                                    title: list.name,
+                                    coverURL: list.coverURL?.resizedImageURL(512)
+                                ),
                                 isLikedList: list.name.contains("我喜欢"),
                                 cacheKey: "tx|\(PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie))|\(list.id)"
                             ) {
@@ -278,6 +288,8 @@ struct AccountPlaylistTracksView: View {
     let title: String
     var coverURL: URL? = nil
     var platformName: String? = nil
+    /// 官方分享内容（平台歌单链接）；为空时分享回退文本。
+    var shareContent: OfficialShareContent? = nil
     /// 官方「我喜欢」歌单：背景与 Hero 改用第一首歌曲封面
     /// （无封面回退红心渐变），不使用歌单自带封面。
     var isLikedList = false
@@ -396,7 +408,10 @@ struct AccountPlaylistTracksView: View {
                     title: title,
                     collapseProgress: topBarCollapse,
                     showsActions: true,
-                    shareText: platformName.map { "\(title) - \($0)" } ?? title,
+                    shareContent: shareContent ?? OfficialShareContent(
+                        url: nil, title: title, coverURL: coverURL,
+                        fallbackText: platformName.map { "\(title) - \($0)" } ?? title
+                    ),
                     menuItems: menuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "在歌单中搜索",
@@ -827,6 +842,11 @@ struct PlatformAccountPlaylists: View {
                 title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(1024),
                 platformName: "汽水音乐",
+                shareContent: OfficialShareLinkBuilder.playlistContent(
+                    platform: .sd, id: list.id,
+                    title: list.name,
+                    coverURL: list.coverURL?.resizedImageURL(512)
+                ),
                 isLikedList: list.isLiked,
                 cacheKey: "sd|\(PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId))|\(list.id)",
                 progressiveLoad: { publish in
@@ -862,6 +882,11 @@ struct PlatformAccountPlaylists: View {
                 title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(1024),
                 platformName: "酷狗音乐",
+                shareContent: OfficialShareLinkBuilder.playlistContent(
+                    platform: .kg, id: list.shareSpecialID,
+                    title: list.name,
+                    coverURL: list.coverURL?.resizedImageURL(512)
+                ),
                 isLikedList: list.name.contains("我喜欢"),
                 cacheKey: "kg|\(PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie))|\(list.id)",
                 progressiveLoad: { publish in
@@ -895,6 +920,11 @@ struct PlatformAccountPlaylists: View {
                 title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(1024),
                 platformName: "QQ 音乐",
+                shareContent: OfficialShareLinkBuilder.playlistContent(
+                    platform: .tx, id: list.id,
+                    title: list.name,
+                    coverURL: list.coverURL?.resizedImageURL(512)
+                ),
                 isLikedList: list.name.contains("我喜欢"),
                 cacheKey: "tx|\(PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie))|\(list.id)"
             ) {

@@ -39,13 +39,18 @@ final class NowPlayingManager {
     }
 
     private init() {
-        favoritesObservation = FavoritesStore.shared.$tracks.sink { [weak self] tracks in
-            guard let self else { return }
-            let command = MPRemoteCommandCenter.shared().likeCommand
-            command.isActive = self.currentTrack.map { track in
-                tracks.contains { $0.playbackKey == track.playbackKey }
-            } ?? false
-        }
+        // 锁屏红心与星星同口径：官方喜欢索引优先，本地镜像兜底。
+        favoritesObservation = FavoritesStore.shared.$tracks
+            .combineLatest(CloudFavoriteStore.shared.$keys)
+            .sink { [weak self] _, _ in
+                self?.refreshLikeState()
+            }
+    }
+
+    /// 当前歌曲的收藏态：官方索引可判定用官方，否则本地镜像。
+    private func likedState(for track: Track) -> Bool {
+        OfficialCollectionsService.trackLikedState(track)
+            ?? FavoritesStore.shared.contains(track)
     }
 
     func attach(to player: PlayerService) {
@@ -87,16 +92,31 @@ final class NowPlayingManager {
             return .success
         }
 
-        center.likeCommand.localizedTitle = "本地收藏"
+        center.likeCommand.localizedTitle = "收藏"
         center.likeCommand.addTarget { [weak self] event in
             guard let self, let track = self.currentTrack,
                   let event = event as? MPFeedbackCommandEvent else { return .noActionableNowPlayingItem }
             // MPFeedbackCommandEvent reports whether this request negates the like.
             let target = !event.isNegative
-            if FavoritesStore.shared.contains(track) != target {
-                FavoritesStore.shared.toggle(track)
+            guard self.likedState(for: track) != target else { return .success }
+            // 与星星共用官方逻辑：四平台已登录走官方写→回读→
+            // 镜像，未登录/无官方接口走本地。
+            if let platform = OfficialCollectionsService.trackPlatform(track),
+               OfficialCollectionsService.isLoggedIn(platform) {
+                Task { @MainActor [weak self] in
+                    do {
+                        try await OfficialCollectionsService.setTrackLiked(track, liked: target)
+                    } catch {
+                        ToastCenter.shared.show(error.localizedDescription)
+                    }
+                    self?.refreshLikeState()
+                }
+            } else {
+                if FavoritesStore.shared.contains(track) != target {
+                    FavoritesStore.shared.toggle(track)
+                }
+                self.refreshLikeState()
             }
-            self.refreshLikeState()
             return .success
         }
         refreshLikeState()
@@ -106,7 +126,7 @@ final class NowPlayingManager {
     func refreshLikeState() {
         let command = MPRemoteCommandCenter.shared().likeCommand
         command.isEnabled = currentTrack != nil
-        command.isActive = currentTrack.map { FavoritesStore.shared.contains($0) } ?? false
+        command.isActive = currentTrack.map { likedState(for: $0) } ?? false
     }
 
     func updateMetadata(for track: Track, duration: TimeInterval) {

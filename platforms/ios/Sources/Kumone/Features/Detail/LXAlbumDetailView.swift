@@ -111,7 +111,13 @@ struct LXAlbumDetailView: View {
                     title: albumName,
                     collapseProgress: topBarCollapse,
                     showsActions: true,
-                    shareText: "\(albumName) - \(artistName.isEmpty ? source.displayName : artistName)",
+                    shareContent: OfficialShareLinkBuilder.albumContent(
+                        platform: source,
+                        id: albumID ?? "",
+                        title: albumName,
+                        coverURL: backgroundURL,
+                        artistName: artistName.isEmpty ? nil : artistName
+                    ),
                     menuItems: menuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "在专辑中搜索",

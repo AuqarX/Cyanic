@@ -84,7 +84,13 @@ struct AlbumDetailView: View {
                     title: album?.name ?? "",
                     collapseProgress: topBarCollapse,
                     showsActions: album != nil,
-                    shareText: album.map { "\($0.name) - \($0.artist?.name ?? "网易云音乐")" } ?? "网易云音乐",
+                    shareContent: OfficialShareLinkBuilder.albumContent(
+                        platform: .wy,
+                        id: String(albumID),
+                        title: album?.name ?? "网易云音乐",
+                        coverURL: album?.picUrl?.resizedImageURL(512),
+                        artistName: album?.artist?.name
+                    ),
                     menuItems: menuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "在专辑中搜索",

@@ -26,6 +26,10 @@ final class PlayerStore {
     @ObservationIgnored
     private let service: PlayerService
 
+    /// Echo seam: 当前 Track 本体（歌词海报分享按歌曲平台
+    /// 生成官方链接时用；Song 不带平台信息）。
+    var currentTrack: Track? { service.currentTrack }
+
     @ObservationIgnored
     private var cancellables: Set<AnyCancellable> = []
 

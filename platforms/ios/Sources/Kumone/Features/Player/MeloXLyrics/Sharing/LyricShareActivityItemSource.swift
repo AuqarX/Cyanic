@@ -53,7 +53,7 @@ final class LyricShareURLActivityItemSource: NSObject,
     func activityViewControllerPlaceholderItem(
         _ activityViewController: UIActivityViewController
     ) -> Any {
-        payload.songURL as NSURL
+        (payload.songURL ?? URL(string: "https://music.163.com")!) as NSURL
     }
 
     func activityViewController(
@@ -64,7 +64,7 @@ final class LyricShareURLActivityItemSource: NSObject,
            let messageURL = payload.messagesLyricsURL {
             return messageURL as NSURL
         }
-        return payload.songURL as NSURL
+        return payload.songURL as NSURL?
     }
 
     func activityViewController(
@@ -86,7 +86,7 @@ final class LyricShareURLActivityItemSource: NSObject,
 
 private extension LyricSharePayload {
     var messagesLyricsURL: URL? {
-        guard var components = URLComponents(
+        guard let songURL, var components = URLComponents(
             url: songURL,
             resolvingAgainstBaseURL: false
         ), components.scheme?.lowercased() == "https",

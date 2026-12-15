@@ -26,10 +26,11 @@ enum TrackRowStyle: Equatable {
 
 /// Shared favorite toggle for track rows: rows receive favorite
 /// snapshots and report the tap upward instead of observing the store.
+/// 与播放页星星/菜单共用 TrackFavoriteAction：四平台已登录
+/// 走官方写→回读→镜像，未登录/无官方接口走本地并明示。
 @MainActor
 func toggleTrackFavoriteWithToast(_ track: Track) {
-    let isLiked = FavoritesStore.shared.toggle(track)
-    ToastCenter.shared.show(isLiked ? "已加入本地收藏" : "已取消本地收藏")
+    TrackFavoriteAction.toggle(track)
 }
 
 struct TrackRow: View, Equatable {
@@ -347,8 +348,8 @@ struct TrackRow: View, Equatable {
             onToggleFavorite()
         } label: {
             Label(
-                isLocallyFavorite ? "取消本地收藏" : "收藏歌曲",
-                systemImage: isLocallyFavorite ? "heart.fill" : "heart"
+                (isLocallyFavorite || isCloudFavorite) ? "取消收藏" : "收藏歌曲",
+                systemImage: (isLocallyFavorite || isCloudFavorite) ? "heart.fill" : "heart"
             )
         }
 #if os(iOS)
@@ -384,7 +385,7 @@ struct TrackRow: View, Equatable {
                 }
             }
             if #available(iOS 16.0, macOS 13.0, *) {
-                ShareLink(item: "\(track.name) - \(track.artistNames)") {
+                OfficialShareLink(content: OfficialShareLinkBuilder.trackContent(track)) {
                     Label("分享", systemImage: "square.and.arrow.up")
                 }
             }

@@ -126,6 +126,9 @@ struct LikedSongsView: View {
     @ObservedObject private var favorites = FavoritesStore.shared
     @State private var source: Source?
     @State private var tracksBySource: [Source: [Track]] = [:]
+    /// 各平台官方「我喜欢」歌单的分享 ID（加载时捕获，
+    /// 分享按钮拼官方链接用；网易云直接读账号歌单）。
+    @State private var likedPlaylistIDs: [Source: String] = [:]
     @State private var query = ""
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -150,6 +153,27 @@ struct LikedSongsView: View {
     }
 
     private var current: Source { source.flatMap { availableSources.contains($0) ? $0 : nil } ?? availableSources[0] }
+
+    /// 分享内容：当前平台官方「我喜欢」歌单链接（ID 已捕获时），
+    /// 否则文本回退；本地页无官方链接。
+    private var likedShareContent: OfficialShareContent {
+        let cover = tracksBySource[current]?.first?.album.picUrl?.resizedImageURL(512)
+        guard let platform = current.lxPlatform else {
+            return OfficialShareContent(url: nil, title: "我喜欢的音乐",
+                                        coverURL: cover, fallbackText: "我喜欢的音乐 · 本地")
+        }
+        let playlistID: String
+        if current == .netease {
+            playlistID = account.userPlaylists.first(where: \.isLikedSongsList)
+                .map { String($0.id) } ?? ""
+        } else {
+            playlistID = likedPlaylistIDs[current] ?? ""
+        }
+        return OfficialShareLinkBuilder.playlistContent(
+            platform: platform, id: playlistID,
+            title: "我喜欢的音乐", coverURL: cover
+        )
+    }
 
     /// 平台切换胶囊：线条图标 + 平台名，选中态图标随文字变白；
     /// 本地入口保持系统图标。沉浸背景已强制 colorScheme，
@@ -251,7 +275,7 @@ struct LikedSongsView: View {
                     title: "我喜欢的音乐",
                     collapseProgress: topBarCollapse,
                     showsActions: true,
-                    shareText: "我喜欢的音乐 · \(current.rawValue)",
+                    shareContent: likedShareContent,
                     menuItems: menuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "搜索红心歌曲",
@@ -525,6 +549,7 @@ struct LikedSongsView: View {
             likedID = lists.first(where: { $0.name.contains("我喜欢") })?.id ?? lists.first?.id
         }
         guard let likedID else { return [] }
+        likedPlaylistIDs[.qq] = likedID
         return try await LXCatalogService.playlistDetail(source: .tx, id: likedID).tracks
         #else
         return []
@@ -536,17 +561,25 @@ struct LikedSongsView: View {
         #if os(iOS)
         guard let cookie = await kugou.cookieWithDevice() else { return [] }
         let likedID: String?
+        var shareID = ""
         let account = PlaylistAccountFingerprint.cookie(platform: .kg, cookie: cookie)
         if let entry = await MainActor.run(body: {
             PlatformPlaylistListCache.shared.entry(platform: .kg, account: account)
         }) {
             likedID = entry.summaries.first(where: { $0.name.contains("我喜欢") })?.id
                 ?? entry.summaries.first?.id
+            // LX 摘要 ID 是 `id_<specialid>` 形态，剥前缀即分享 ID。
+            if let likedID {
+                shareID = likedID.hasPrefix("id_") ? String(likedID.dropFirst(3)) : likedID
+            }
         } else {
             let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
-            likedID = lists.first(where: { $0.name.contains("我喜欢") })?.id ?? lists.first?.id
+            let liked = lists.first(where: { $0.name.contains("我喜欢") }) ?? lists.first
+            likedID = liked?.id
+            shareID = liked?.shareSpecialID ?? ""
         }
         guard let likedID else { return [] }
+        likedPlaylistIDs[.kugou] = shareID
         let rows = try await KugouAPI.shared.cloudPlaylistSongs(id: likedID, cookie: cookie)
         return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
         #else
@@ -739,7 +772,10 @@ struct LocalPlaylistDetailView: View {
                     title: playlist?.name ?? "",
                     collapseProgress: topBarCollapse,
                     showsActions: playlist != nil,
-                    shareText: playlist.map { store.exportText($0) } ?? "",
+                    shareContent: OfficialShareContent(
+                        url: nil, title: playlist?.name ?? "歌单", coverURL: nil,
+                        fallbackText: playlist.map { store.exportText($0) } ?? ""
+                    ),
                     menuItems: menuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "搜索此歌单",
@@ -813,7 +849,10 @@ struct LocalPlaylistDetailView: View {
             favoriteSystemImage: "square.and.arrow.up",
             favoriteFilledSystemImage: "square.and.arrow.up",
             favoriteLabel: "导出歌单",
-            shareText: store.exportText(playlist),
+            shareContent: OfficialShareContent(
+                url: nil, title: playlist.name, coverURL: nil,
+                fallbackText: store.exportText(playlist)
+            ),
             shareLabel: "导出歌单",
             onShuffle: { player.play(tracks: playlist.tracks, source: .none, startAtIndex: nil, shuffleOrder: true) },
             onPlay: { player.play(tracks: playlist.tracks, source: .none) },

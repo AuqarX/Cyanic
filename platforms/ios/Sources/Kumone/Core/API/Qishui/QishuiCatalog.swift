@@ -313,6 +313,35 @@ enum QishuiCatalogService {
         }
     }
 
+    /// 收藏 / 取消收藏歌曲到「喜欢」（`/luna/pc/me/collection/track`，
+    /// 与歌手/歌单同款 PC 路径；旧 `/luna/me/collection/track`
+    /// 带 collect_action 的形态作兜底）。写后回读喜欢列表确认。
+    static func setTrackCollected(id: String, collected: Bool,
+                                  credential: QishuiCredential?) async throws {
+        guard let credential else { throw QishuiError(.authRequired, "请先登录汽水音乐") }
+        guard !id.isEmpty else { throw QishuiError(.invalidResponse, "未能识别这首汽水歌曲") }
+        let pcPath = collected ? "/luna/pc/me/collection/track" : "/luna/pc/me/collection/track/delete"
+        do {
+            _ = try await QishuiClient.shared.signedPost(
+                path: pcPath, body: ["track_ids": [id]], cookie: credential.cookie)
+        } catch {
+            if error is CancellationError { throw error }
+            let legacyPath = collected ? "/luna/me/collection/track" : "/luna/me/collection/track/delete"
+            _ = try await QishuiClient.shared.signedPost(
+                path: legacyPath,
+                body: ["track_ids": [id], "collect_action": 1, "scene_name": "player"],
+                cookie: credential.cookie)
+        }
+        let liked = try await likedTracks(limit: 1000, credential: credential)
+        let present = liked.contains {
+            $0.sourceMetadata["songmid"] == id || String($0.id) == id
+        }
+        guard present == collected else {
+            throw QishuiError(.invalidResponse,
+                              collected ? "汽水收藏歌曲未生效，请稍后重试" : "汽水取消收藏歌曲未生效，请稍后重试")
+        }
+    }
+
     /// 收藏 / 取消收藏歌单（`/luna/pc/me/collection/playlist`），同样回读确认。
     static func setPlaylistCollected(id: String, collected: Bool,
                                      credential: QishuiCredential?) async throws {

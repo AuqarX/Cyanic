@@ -117,7 +117,12 @@ struct ArtistDetailView: View {
                     title: artist?.name ?? "",
                     collapseProgress: topBarCollapse,
                     showsActions: artist != nil,
-                    shareText: artist.map { "\($0.name) - 网易云音乐" } ?? "网易云音乐",
+                    shareContent: OfficialShareLinkBuilder.artistContent(
+                        platform: .wy,
+                        id: String(artistID),
+                        name: artist?.name ?? "网易云音乐",
+                        coverURL: artist?.picUrl?.resizedImageURL(512)
+                    ),
                     menuItems: menuItems,
                     onBack: { dismiss() }
                 )

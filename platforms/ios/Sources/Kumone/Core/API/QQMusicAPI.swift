@@ -2303,6 +2303,39 @@ actor QQMusicAPI {
         return playlists
     }
 
+    /// 收藏 / 取消收藏歌曲到「我喜欢」：musicu
+    /// `music.musicasset.PlaylistDetailWrite` 的 AddSonglist /
+    /// DelSonglist，dirId 201 是「我喜欢」的固定目录。songType
+    /// 按 QQMusicApi 的写入映射（读 type 0/1→0，5/111/112/113
+    /// 原样，其余→1）。服务层随后用「我喜欢」列表回读确认，
+    /// 这里只保证写入请求本身被官方接受。
+    func setTrackLiked(songID: Int, songType: Int, liked: Bool, cookie: String) async throws {
+        guard songID > 0 else { throw APIError.invalidResponse }
+        let auth = try collectionAuth(cookie: cookie)
+        let writeType: Int
+        switch songType {
+        case 0, 1: writeType = 0
+        case 5, 111, 112, 113: writeType = songType
+        default: writeType = 1
+        }
+        let method = liked ? "AddSonglist" : "DelSonglist"
+        let data = try await musicuCollection(
+            module: "music.musicasset.PlaylistDetailWrite", method: method,
+            param: ["dirId": 201, "tid": 0, "bFmtUtf8": true,
+                    "v_songInfo": [["songId": songID, "songType": writeType]]],
+            cookie: cookie, auth: auth,
+            section: liked ? "收藏歌曲" : "取消收藏歌曲")
+        let retCode = Self.integer(in: data, keys: ["retCode", "ret", "result"]) ?? 0
+        Self.collectionLog(liked ? "QQ 收藏歌曲(musicu)" : "QQ 取消收藏歌曲(musicu)",
+                           detail: "interface=music.musicasset.PlaylistDetailWrite/\(method) songId=\(songID) songType=\(writeType) retCode=\(retCode) dataKeys=\(data.keys.sorted().joined(separator: ","))",
+                           failed: retCode != 0 && retCode != 80092)
+        // 80092 是「已存在/不存在」类状态码，成败由服务层
+        // 回读「我喜欢」列表定夺，这里不直接判失败。
+        guard retCode == 0 || retCode == 80092 else {
+            throw APIError.serverMessage(liked ? "QQ 收藏歌曲失败（retCode \(retCode)）" : "QQ 取消收藏歌曲失败（retCode \(retCode)）")
+        }
+    }
+
     /// 收藏 / 取消收藏歌单：musicu `music.musicasset.PlaylistFavWrite`
     /// （FavPlaylist / CancelFavPlaylist）为主，老 cgi `fcg_qm_order_diss` 兜底；
     /// 服务层随后用收藏歌单列表回读确认。

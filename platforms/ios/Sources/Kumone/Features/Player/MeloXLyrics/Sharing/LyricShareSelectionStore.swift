@@ -43,7 +43,8 @@ final class LyricShareSelectionStore {
         guard canShare else { return nil }
         return LyricSharePayload(
             song: presentation.song,
-            lyrics: selectedLyrics
+            lyrics: selectedLyrics,
+            officialURL: presentation.officialURL
         )
     }
 

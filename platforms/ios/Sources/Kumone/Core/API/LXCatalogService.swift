@@ -502,6 +502,10 @@ enum LXCatalogService {
                             "media_mid": mediaMid,
                             "albumMid": albumMid,
                             "albumId": albumMid]
+            // 官方收藏歌曲写入需要歌曲 type，随歌曲带走。
+            if let songType = firstInt(item["type"]) {
+                metadata["songType"] = String(songType)
+            }
             addQualityMetadata(&metadata, from: item, source: .tx)
             let trackArtists = qqArtists(item["singer"] ?? item["singers"] ?? item["artist"])
             if let singerMid = trackArtists.compactMap(\.providerID).first,
@@ -2190,6 +2194,8 @@ enum LXCatalogService {
                 : normalizedImageURL("https://y.gtimg.cn/music/photo_new/T002R500x500M000\(albumMid).jpg")
             if let rawID { metadata["songmid"] = rawID }
             if let id = text(item["id"]) { metadata["id"] = id }
+            // 官方收藏歌曲写入需要歌曲 type，随歌曲带走。
+            if let songType = int(item["type"]) { metadata["songType"] = String(songType) }
             metadata["strMediaMid"] = text(nestedFile?["media_mid"]) ?? ""
             if metadata["strMediaMid"]?.isEmpty == true {
                 metadata["strMediaMid"] = text(item["media_mid"]) ?? ""

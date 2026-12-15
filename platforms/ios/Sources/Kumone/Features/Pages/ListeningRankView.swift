@@ -1,88 +1,207 @@
 #if os(iOS)
 import SwiftUI
 
-/// 听歌排行: the NetEase account's own play counts (`/v1/play/record`, as in NeteaseCloudMusicApi's
-/// user_record). Both ranges come from the server, so "所有时间" is real account data.
+/// 听歌排行：按播放次数排名的歌曲列表。
+///
+/// 数据来源逐平台核实（2026-12-15）：
+/// - 网易云：官方 `/api/v1/play/record`（type=1 最近一周 /
+///   type=0 全部），真实账号播放次数。
+/// - QQ / 酷狗 / 汽水：现有代码与公开接口证据中没有可核实的
+///   逐曲播放次数排行接口，显示诚实空态，不用本地记录冒充
+///   官方排行。
+///
+/// 平台跟随「我的」页平台球（进入时传入），页内也可切换。
 struct ListeningRankView: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
     @Environment(\.openLogin) private var openLogin
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
 
+    @State private var platform: LXCatalogPlatform
     @State private var week = true
     @State private var records: [PlayRecordItem] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
+    @State private var loadGeneration = 0
+
+    init(platform: LXCatalogPlatform = .wy) {
+        _platform = State(initialValue: platform == .aggregate ? .wy : platform)
+    }
+
+    private var tracks: [Track] {
+        records.map { $0.song.normalizedForLXPlayback() }
+    }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if !account.isLoggedIn {
-                    EmptyStateView(icon: "chart.bar", title: "登录网易云查看听歌排行", subtitle: "排行来自网易云账号的真实播放记录")
-                        .frame(maxWidth: .infinity, minHeight: 260)
-                    Button("登录网易云") { openLogin() }
-                        .buttonStyle(.borderedProminent)
-                        .frame(maxWidth: .infinity)
-                } else if isLoading && records.isEmpty {
-                    ProgressView().frame(maxWidth: .infinity, minHeight: 260)
-                } else if let errorMessage, records.isEmpty {
-                    ErrorStateView(message: errorMessage) { Task { await load() } }
-                        .frame(minHeight: 260)
-                } else if records.isEmpty {
-                    EmptyStateView(icon: "chart.bar", title: "暂无排行", subtitle: "多听几首歌再来看看")
-                        .frame(maxWidth: .infinity, minHeight: 260)
-                } else {
-                    LazyVStack(spacing: 4) {
-                        ForEach(Array(records.enumerated()), id: \.offset) { index, item in
-                            Button {
-                                player.play(tracks: records.map { $0.song.normalizedForLXPlayback() }, source: .none,
-                                            startAt: item.song.normalizedForLXPlayback())
-                            } label: {
-                                row(index: index, item: item)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, Theme.Layout.contentInset)
-                }
+            VStack(alignment: .leading, spacing: 16) {
+                header
+                content
                 PlayerClearanceSpacer()
             }
             .padding(.top, 12)
         }
+        .detailSoftTopScrollEdge()
         .navigationTitle("听歌排行")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: "\(week)-\(account.isLoggedIn)") { await load() }
+        .task(id: "\(platform.rawValue)-\(week)-\(account.isLoggedIn)-\(loadGeneration)") {
+            await load()
+        }
         .refreshable { await load() }
     }
 
-    private func row(index: Int, item: PlayRecordItem) -> some View {
-        let maxScore = max(records.first?.score ?? 1, 1)
-        return HStack(spacing: 12) {
-            Text("\(index + 1)")
-                .font(.system(size: 15, weight: .bold, design: .rounded).monospacedDigit())
-                .foregroundStyle(index < 3 ? Theme.accent : .secondary)
-                .frame(width: 30)
-            CachedAsyncImage(url: item.song.album.picUrl?.resizedImageURL(120), animated: false)
-                .frame(width: 46, height: 46)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.song.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text(item.song.artistNames).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                GeometryReader { proxy in
-                    Capsule().fill(Theme.accent.opacity(0.25))
-                        .frame(width: proxy.size.width * CGFloat(item.score) / CGFloat(maxScore), height: 3)
+    // MARK: - Header
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Menu {
+                    ForEach(LXCatalogPlatform.switcherCases) { candidate in
+                        Button {
+                            platform = candidate
+                        } label: {
+                            if platform == candidate {
+                                Label {
+                                    Text(candidate.displayName).fontWeight(.semibold)
+                                } icon: {
+                                    PlatformGlyph(platform: candidate, size: 18)
+                                }
+                            } else {
+                                Label {
+                                    Text(candidate.displayName)
+                                } icon: {
+                                    PlatformGlyph(platform: candidate, size: 18)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        PlatformGlyph(platform: platform, size: 20)
+                            .foregroundStyle(.primary)
+                        Text(platform.displayName)
+                            .font(.system(size: 17, weight: .bold))
+                            .foregroundStyle(.primary)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .frame(height: 3)
+                .accessibilityLabel("切换排行平台，当前\(platform.displayName)")
+
+                Spacer(minLength: 8)
+
+                if platform == .wy, !records.isEmpty {
+                    Button {
+                        player.play(tracks: tracks, source: .none, startAtIndex: nil)
+                    } label: {
+                        Label("播放全部", systemImage: "play.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Theme.accentGradient, in: Capsule())
+                    }
+                    .buttonStyle(.pressable)
+
+                    Button {
+                        player.play(tracks: tracks, source: .none, startAtIndex: nil, shuffleOrder: true)
+                    } label: {
+                        Label("随机播放", systemImage: "shuffle")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                    }
+                    .buttonStyle(.pressable)
+                }
             }
-            Spacer(minLength: 0)
-            if item.playCount > 0 {
-                Text("\(item.playCount) 次").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+
+            if platform == .wy {
+                Picker("排行范围", selection: $week) {
+                    Text("最近一周").tag(true)
+                    Text("全部").tag(false)
+                }
+                .pickerStyle(.segmented)
             }
         }
-        .padding(.vertical, 6)
-        .contentShape(Rectangle())
+        .padding(.horizontal, Theme.Layout.contentInset)
     }
 
+    // MARK: - Content
+
+    @ViewBuilder
+    private var content: some View {
+        if !OfficialCollectionsService.isLoggedIn(platform) {
+            VStack(spacing: 16) {
+                EmptyStateView(icon: "chart.bar",
+                               title: "登录\(platform.displayName)查看听歌排行",
+                               subtitle: "排行来自\(platform.displayName)账号的真实播放记录")
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                Button("登录\(platform.displayName)") { openLogin() }
+                    .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+        } else if platform != .wy {
+            VStack(spacing: 16) {
+                EmptyStateView(icon: "chart.bar",
+                               title: "该平台暂无听歌排行数据",
+                               subtitle: "\(platform.displayName)暂未开放逐曲播放次数的排行接口，有数据后这里会直接展示")
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                Button("重试") { loadGeneration += 1 }
+                    .buttonStyle(.bordered)
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+        } else if isLoading && records.isEmpty {
+            ProgressView().frame(maxWidth: .infinity, minHeight: 260)
+        } else if let errorMessage, records.isEmpty {
+            ErrorStateView(message: errorMessage) { Task { await load() } }
+                .frame(minHeight: 260)
+                .padding(.horizontal, Theme.Layout.contentInset)
+        } else if records.isEmpty {
+            EmptyStateView(icon: "chart.bar", title: "暂无排行", subtitle: "多听几首歌再来看看")
+                .frame(maxWidth: .infinity, minHeight: 260)
+                .padding(.horizontal, Theme.Layout.contentInset)
+        } else {
+            rankList
+                .padding(.horizontal, Theme.Layout.contentInset - 10)
+        }
+    }
+
+    private var rankList: some View {
+        LazyVStack(spacing: 1) {
+            ForEach(Array(records.enumerated()), id: \.offset) { index, item in
+                let track = item.song.normalizedForLXPlayback()
+                let isCurrent = track.playbackKey == player.currentTrack?.playbackKey
+                TrackRow(
+                    track: track,
+                    index: index + 1,
+                    style: .compact,
+                    trailingText: item.playCount > 0 ? "\(item.playCount) 次" : nil,
+                    isCurrent: isCurrent,
+                    isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
+                    servedQuality: isCurrent ? player.servedQuality : nil,
+                    isLocallyFavorite: favorites.contains(track),
+                    isCloudFavorite: cloudFavorites.contains(track),
+                    onPlayNext: { player.addToPlayNext(track) },
+                    onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
+                ) {
+                    // 队列=排行完整曲目，位置落在被点行（重复歌
+                    // 按行号落位，与详情内搜索点播同口径）。
+                    player.play(tracks: tracks, source: .none, startAtIndex: index)
+                }
+                .equatable()
+            }
+        }
+    }
+
+    // MARK: - Load
+
     @MainActor private func load() async {
+        guard platform == .wy else { records = []; errorMessage = nil; return }
         guard account.isLoggedIn, let uid = account.profile?.userId else { records = []; return }
         isLoading = true
         errorMessage = nil
@@ -90,6 +209,7 @@ struct ListeningRankView: View {
         do {
             records = try await NeteaseAPI.playRecords(uid: uid, week: week)
         } catch {
+            if error is CancellationError { return }
             errorMessage = "排行暂时无法读取，请稍后重试"
         }
     }

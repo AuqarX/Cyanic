@@ -478,47 +478,116 @@ enum OfficialCollectionsService {
 
     // MARK: - Track like state
 
+    /// 歌曲所属平台（归一化后）；本地/未知来源返回 nil。
+    static func trackPlatform(_ track: Track) -> LXCatalogPlatform? {
+        switch track.normalizedForLXPlayback().source?.lowercased() {
+        case "wy": return .wy
+        case "tx": return .tx
+        case "kg": return .kg
+        case "sd": return .sd
+        default: return nil
+        }
+    }
+
     /// Whether this track's platform has an official track-like
-    /// endpoint wired in this app. Only NetEase exposes one
-    /// (`/api/radio/like` + liked-id readback); QQ/Kugou/Qishui
-    /// track likes fall back to the local favorite口径.
+    /// endpoint wired in this app: NetEase `/api/radio/like`,
+    /// QQ PlaylistDetailWrite（dirId 201）, Kugou cloudlist
+    /// add_song/delete_songs, Qishui collection/track — each
+    /// verified by reading the official liked list back.
     static func hasOfficialTrackLike(_ track: Track) -> Bool {
-        let source = (track.source ?? track.sourceMetadata["source"] ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return source.isEmpty
-            || ["wy", "163", "netease", "neteasecloudmusic", "cloudmusic"].contains(source)
+        trackPlatform(track) != nil
     }
 
     /// Official liked state for a track, or nil when it cannot
-    /// be determined (no official endpoint, not logged in).
-    /// Reads the official liked-id set refreshed from the
-    /// account library, never the local mirror.
+    /// be determined (no official endpoint, not logged in, or
+    /// the platform's liked index has not been read back yet).
+    /// Reads the official liked index, never the local mirror.
     static func trackLikedState(_ track: Track) -> Bool? {
-        guard hasOfficialTrackLike(track), AccountStore.shared.isLoggedIn,
-              track.id > 0 else { return nil }
-        return AccountStore.shared.isLiked(track.id)
+        guard let platform = trackPlatform(track), isLoggedIn(platform) else { return nil }
+        switch platform {
+        case .wy:
+            guard track.id > 0 else { return nil }
+            return AccountStore.shared.isLiked(track.id)
+        case .tx, .kg, .sd:
+            guard CloudFavoriteStore.shared.hasLoaded(platform) else { return nil }
+            return CloudFavoriteStore.shared.contains(track)
+        case .aggregate:
+            return nil
+        }
     }
 
-    /// Likes/unlikes a track through the official NetEase
-    /// endpoint, verifies by reading the official liked set
+    /// Likes/unlikes a track through the platform's official
+    /// endpoint, verifies by reading the official liked list
     /// back, then mirrors locally. Throws on failure without
     /// touching the local mirror.
     static func setTrackLiked(_ track: Track, liked: Bool) async throws {
-        guard hasOfficialTrackLike(track) else {
-            throw ServiceError.message("该平台暂无官方收藏歌曲接口")
+        guard let platform = trackPlatform(track) else {
+            throw ServiceError.message("该歌曲暂无官方收藏接口")
         }
-        guard AccountStore.shared.isLoggedIn else {
-            throw ServiceError.message("请先登录网易云音乐")
+        guard isLoggedIn(platform) else {
+            throw ServiceError.message("请先登录\(platform.displayName)")
         }
-        guard track.id > 0 else {
-            throw ServiceError.message("未能识别这首网易云歌曲")
-        }
-        try await NeteaseAPI.likeTrack(id: track.id, like: liked)
-        await AccountStore.shared.refreshLibrary()
-        guard AccountStore.shared.isLiked(track.id) == liked else {
-            throw ServiceError.message(liked ? "网易云收藏歌曲未生效，请稍后重试" : "网易云取消收藏未生效，请稍后重试")
+        let normalized = track.normalizedForLXPlayback()
+        switch platform {
+        case .wy:
+            guard track.id > 0 else {
+                throw ServiceError.message("未能识别这首网易云歌曲")
+            }
+            try await NeteaseAPI.likeTrack(id: track.id, like: liked)
+            await AccountStore.shared.refreshLibrary()
+            guard AccountStore.shared.isLiked(track.id) == liked else {
+                throw ServiceError.message(liked ? "网易云收藏歌曲未生效，请稍后重试" : "网易云取消收藏未生效，请稍后重试")
+            }
+        case .tx:
+            guard let cookie = await QQMusicSessionStore.shared.freshCookie() else {
+                throw ServiceError.message("请先登录 QQ 音乐")
+            }
+            let songID = Int(normalized.sourceMetadata["id"] ?? "") ?? track.id
+            guard songID > 0 else {
+                throw ServiceError.message("未能识别这首 QQ 歌曲")
+            }
+            let songType = Int(normalized.sourceMetadata["songType"] ?? "") ?? 1
+            try await QQMusicAPI.shared.setTrackLiked(
+                songID: songID, songType: songType, liked: liked, cookie: cookie)
+            try await CloudFavoriteStore.shared.refreshPlatform(.tx)
+            guard CloudFavoriteStore.shared.contains(track) == liked else {
+                throw ServiceError.message(liked ? "QQ 收藏歌曲未生效，请稍后重试" : "QQ 取消收藏歌曲未生效，请稍后重试")
+            }
+        case .kg:
+            guard let cookie = await kugouCookie() else {
+                throw ServiceError.message("请先登录酷狗音乐")
+            }
+            let hash = normalized.sourceMetadata["hash"] ?? ""
+            guard !hash.isEmpty else {
+                throw ServiceError.message("未能识别这首酷狗歌曲")
+            }
+            try await KugouAPI.shared.setTrackLiked(
+                hash: hash,
+                name: "\(track.artistNames) - \(track.name)",
+                albumID: normalized.sourceMetadata["albumId"] ?? "",
+                mixSongID: normalized.sourceMetadata["albumAudioID"] ?? "",
+                durationMS: track.durationMS,
+                liked: liked, cookie: cookie)
+            try await CloudFavoriteStore.shared.refreshPlatform(.kg)
+            guard CloudFavoriteStore.shared.contains(track) == liked else {
+                throw ServiceError.message(liked ? "酷狗收藏歌曲未生效，请稍后重试" : "酷狗取消收藏歌曲未生效，请稍后重试")
+            }
+        case .sd:
+            guard let credential = QishuiSessionStore.shared.credential else {
+                throw ServiceError.message("请先登录汽水音乐")
+            }
+            let trackID = normalized.sourceMetadata["songmid"] ?? String(track.id)
+            try await QishuiCatalogService.setTrackCollected(
+                id: trackID, collected: liked, credential: credential)
+            try await CloudFavoriteStore.shared.refreshPlatform(.sd)
+            guard CloudFavoriteStore.shared.contains(track) == liked else {
+                throw ServiceError.message(liked ? "汽水收藏歌曲未生效，请稍后重试" : "汽水取消收藏歌曲未生效，请稍后重试")
+            }
+        case .aggregate:
+            throw ServiceError.message("该歌曲暂无官方收藏接口")
         }
         FavoritesStore.shared.setTrack(track, liked: liked)
+        CloudFavoriteStore.shared.applyTrack(track, liked: liked)
     }
 
     // MARK: - Helpers

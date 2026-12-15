@@ -214,7 +214,12 @@ struct LXArtistDetailView: View {
                     pageWidth: geometry.size.width,
                     title: artistName,
                     collapseProgress: topBarCollapse,
-                    shareText: "\(artistName) - \(source.displayName)",
+                    shareContent: OfficialShareLinkBuilder.artistContent(
+                        platform: source,
+                        id: effectiveArtistID ?? "",
+                        name: artistName,
+                        coverURL: avatarURL?.resizedImageURL(512)
+                    ),
                     menuItems: menuItems,
                     onBack: { dismiss() }
                 )

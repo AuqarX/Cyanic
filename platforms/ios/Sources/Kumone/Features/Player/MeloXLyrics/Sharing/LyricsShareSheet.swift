@@ -17,13 +17,18 @@ struct LyricsShareSheet: View {
     }
 
     private var activityItems: [Any] {
-        [
-            LyricShareURLActivityItemSource(
-                payload: payload,
-                artwork: artwork
-            ),
-            LyricShareTextActivityItemSource(payload: payload),
-        ]
+        // 有官方链接时海报分享带链接项；没有则只分享歌词文本。
+        var items: [Any] = []
+        if payload.songURL != nil {
+            items.append(
+                LyricShareURLActivityItemSource(
+                    payload: payload,
+                    artwork: artwork
+                )
+            )
+        }
+        items.append(LyricShareTextActivityItemSource(payload: payload))
+        return items
     }
 }
 

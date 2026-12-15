@@ -238,7 +238,13 @@ struct LXPlaylistDetailView: View {
                     title: model.detail?.name ?? "",
                     collapseProgress: topBarCollapse,
                     showsActions: model.detail != nil,
-                    shareText: model.detail.map { "\($0.name) - \($0.source.displayName)" } ?? source.displayName,
+                    shareContent: OfficialShareLinkBuilder.playlistContent(
+                        platform: source,
+                        id: model.detail?.id ?? "",
+                        title: model.detail?.name ?? source.displayName,
+                        coverURL: model.detail?.coverURL?.resizedImageURL(512),
+                        author: model.detail?.author
+                    ),
                     menuItems: menuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "在歌单中搜索",

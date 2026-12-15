@@ -301,7 +301,12 @@ struct PlaylistDetailView: View {
                     title: model.detail?.name ?? "",
                     collapseProgress: topBarCollapse,
                     showsActions: model.detail != nil,
-                    shareText: model.detail.map { "\($0.name) - 网易云音乐" } ?? "网易云音乐",
+                    shareContent: OfficialShareLinkBuilder.playlistContent(
+                        platform: .wy,
+                        id: model.detail.map { String($0.id) } ?? "",
+                        title: model.detail?.name ?? "网易云音乐",
+                        coverURL: model.detail?.coverImgUrl?.resizedImageURL(512)
+                    ),
                     menuItems: menuItems,
                     onBack: { dismiss() },
                     searchPlaceholder: "在歌单中搜索",

@@ -249,8 +249,9 @@ struct DetailActionRow: View {
     var favoriteFilledSystemImage: String = "star.fill"
     var favoriteLabel: String = "收藏"
     /// 非空时第三钮换成分享（导出歌单等场景）：同一玻璃圆钮
-    /// 形态，点开系统分享面板，收藏钮不出现。
-    var shareText: String? = nil
+    /// 形态，点开系统分享面板，收藏钮不出现。音乐实体带
+    /// 官方链接，导出类场景只带回退文本。
+    var shareContent: OfficialShareContent? = nil
     var shareLabel: String = "分享"
     let onShuffle: () -> Void
     let onPlay: () -> Void
@@ -304,8 +305,8 @@ struct DetailActionRow: View {
             .opacity(isPlayEnabled ? 1 : 0.45)
             .accessibilityLabel("播放全部")
 
-            if let shareText {
-                ShareLink(item: shareText) {
+            if let shareContent {
+                OfficialShareLink(content: shareContent) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(ink)
@@ -364,8 +365,8 @@ struct DetailActionRow: View {
             .opacity(isPlayEnabled ? 1 : 0.45)
             .accessibilityLabel("播放全部")
 
-            if let shareText {
-                ShareLink(item: shareText) {
+            if let shareContent {
+                OfficialShareLink(content: shareContent) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundColor(ink)

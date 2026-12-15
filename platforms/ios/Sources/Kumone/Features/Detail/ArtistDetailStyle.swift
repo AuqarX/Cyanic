@@ -808,7 +808,8 @@ struct ArtistTopBar: View {
     /// 背景层与折叠标题的渐入，由页面滚动上报。
     var collapseProgress: CGFloat = 0
     var showsActions: Bool = true
-    let shareText: String
+    /// 分享内容：官方链接 + 富预览标题/封面，无链接时文本回退。
+    let shareContent: OfficialShareContent
     let menuItems: [ArtistMenuItem]
     let onBack: () -> Void
     /// 搜索框占位文字与无障碍标签（歌单/专辑页复用同一顶栏时替换）。
@@ -1027,7 +1028,7 @@ struct ArtistTopBar: View {
 
     @available(iOS 26.0, macOS 26.0, *)
     private var nativeShareButton: some View {
-        ShareLink(item: shareText) {
+        OfficialShareLink(content: shareContent) {
             Image(systemName: "square.and.arrow.up")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(ink)
@@ -1210,7 +1211,7 @@ struct ArtistTopBar: View {
     @ViewBuilder
     private var shareButton: some View {
         if #available(iOS 16.0, macOS 13.0, *) {
-            ShareLink(item: shareText) {
+            OfficialShareLink(content: shareContent) {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(ink)
@@ -1221,8 +1222,8 @@ struct ArtistTopBar: View {
             .accessibilityLabel(shareAccessibilityLabel)
         } else {
             Button {
-                Platform.copyToPasteboard(string: shareText)
-                ToastCenter.shared.show(shareCopiedToast)
+                Platform.copyToPasteboard(string: shareContent.copyText)
+                ToastCenter.shared.show(shareContent.hasOfficialLink ? "链接已复制" : shareCopiedToast)
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 16, weight: .semibold))

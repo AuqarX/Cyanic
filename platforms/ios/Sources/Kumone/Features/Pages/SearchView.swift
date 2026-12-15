@@ -781,16 +781,21 @@ struct SearchView: View {
 
     @ViewBuilder
     private var rootContent: some View {
-        if !history.entries.isEmpty {
-            historySection
+        // 两区域整体下移：与上方大标题/搜索条的间距由滚动
+        // 容器的 8pt 增至 22pt（8 + 14），区域间距 22→24。
+        VStack(alignment: .leading, spacing: 24) {
+            if !history.entries.isEmpty {
+                historySection
+            }
+            if !model.hotKeywords.isEmpty {
+                hotSection
+            }
+            if history.entries.isEmpty, model.hotKeywords.isEmpty {
+                EmptyStateView(icon: "magnifyingglass", title: "搜索歌曲、歌手、专辑或歌单")
+                    .frame(minHeight: 300)
+            }
         }
-        if !model.hotKeywords.isEmpty {
-            hotSection
-        }
-        if history.entries.isEmpty, model.hotKeywords.isEmpty {
-            EmptyStateView(icon: "magnifyingglass", title: "搜索歌曲、歌手、专辑或歌单")
-                .frame(minHeight: 300)
-        }
+        .padding(.top, 14)
     }
 
     private var historySection: some View {
@@ -812,10 +817,10 @@ struct SearchView: View {
                         performSearch(item)
                     } label: {
                         Text(item)
-                            .font(.system(size: 14))
+                            .font(.system(size: 16))
                             .lineLimit(1)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 36)
+                            .padding(.horizontal, 15)
+                            .frame(minHeight: 38)
                             .background(Color.primary.opacity(0.08), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -857,7 +862,7 @@ struct SearchView: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        PlatformGlyph(platform: model.hotPlatform, size: 20)
+                        PlatformGlyph(platform: model.hotPlatform, size: 21)
                             .foregroundStyle(.primary)
                         Text("热搜词")
                             .font(.title3.weight(.semibold))
@@ -882,14 +887,14 @@ struct SearchView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Text("\(index + 1)")
-                                .font(.system(size: 12, weight: .bold).monospacedDigit())
+                                .font(.system(size: 13, weight: .bold).monospacedDigit())
                                 .foregroundStyle(index < 3 ? Theme.accent : .secondary)
                             Text(keyword)
-                                .font(.system(size: 14))
+                                .font(.system(size: 16))
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 36)
+                        .padding(.horizontal, 15)
+                        .frame(minHeight: 38)
                         .background(Color.primary.opacity(0.08), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -1238,7 +1243,10 @@ struct SearchView: View {
             Label("随机播放", systemImage: "shuffle")
         }
         Divider()
-        ShareLink(item: artist.name) {
+        OfficialShareLink(content: OfficialShareLinkBuilder.artistContent(
+            platform: artist.source, id: artist.followID ?? "",
+            name: artist.name, coverURL: artist.avatarURL?.resizedImageURL(512)
+        )) {
             Label("分享", systemImage: "square.and.arrow.up")
         }
         Button {
@@ -1280,7 +1288,11 @@ struct SearchView: View {
         }
         #endif
         Divider()
-        ShareLink(item: "\(album.name) - \(album.artistName)") {
+        OfficialShareLink(content: OfficialShareLinkBuilder.albumContent(
+            platform: album.source, id: album.collectID ?? "",
+            title: album.name, coverURL: album.coverURL?.resizedImageURL(512),
+            artistName: album.artistName
+        )) {
             Label("分享", systemImage: "square.and.arrow.up")
         }
         Button {
@@ -1317,7 +1329,11 @@ struct SearchView: View {
         }
         #endif
         Divider()
-        ShareLink(item: playlist.name) {
+        OfficialShareLink(content: OfficialShareLinkBuilder.playlistContent(
+            platform: playlist.source, id: playlist.id,
+            title: playlist.name, coverURL: playlist.coverURL?.resizedImageURL(512),
+            author: playlist.author
+        )) {
             Label("分享", systemImage: "square.and.arrow.up")
         }
         Button {
