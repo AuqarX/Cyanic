@@ -9,7 +9,7 @@ struct MainWindow: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
-    @EnvironmentObject private var toasts: ToastCenter
+    @EnvironmentObject private var feedback: FeedbackCenter
 
     @State private var selection: SidebarItem = .home
     @State private var path = NavigationPath()
@@ -89,14 +89,10 @@ struct MainWindow: View {
             }
         }
         .overlay(alignment: .top) {
-            if let toast = toasts.current {
-                ToastView(toast: toast)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .padding(.top, 12)
-            }
+            FeedbackBannerOverlay()
         }
         .animation(AppAnimation.smooth, value: player.showNowPlaying)
-        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: toasts.current)
+        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: feedback.current)
     }
 
     private var detailStack: some View {
@@ -191,20 +187,3 @@ struct SearchFieldView: View {
 }
 
 #endif
-
-// MARK: - Toast
-
-struct ToastView: View {
-    let toast: Toast
-
-    var body: some View {
-        Text(toast.message)
-            .font(.system(size: 12.5, weight: .medium))
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .frame(maxWidth: 280)
-            .fixedSize(horizontal: false, vertical: true)
-            .compatGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
-    }
-}

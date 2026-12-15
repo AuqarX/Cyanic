@@ -2343,7 +2343,7 @@ struct NowPlayingView: View {
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                     AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
                 }
-                ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
+                FeedbackCenter.shared.show(AppSettings.shared.lyricsStyle.title, kind: .info)
             }
             .overlay(alignment: .bottomLeading) {
                 LyricsTranslationToggleButton()
@@ -2537,7 +2537,7 @@ private struct IOSImmersiveLyricsColumn: View {
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                     AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
                 }
-                ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
+                FeedbackCenter.shared.show(AppSettings.shared.lyricsStyle.title, kind: .info)
             }
             .accessibilityIdentifier("syncedLyricsScroll")
             .overlay(alignment: .bottomLeading) {
@@ -2634,23 +2634,23 @@ enum TrackFavoriteAction {
         // 本地意图立即落盘，星星/红心立刻跟随，不等官方。
         FavoritesStore.shared.setTrack(track, liked: target)
         guard let platform = OfficialCollectionsService.trackPlatform(track) else {
-            ToastCenter.shared.show(target ? "已收藏" : "已取消收藏")
+            FeedbackCenter.shared.show(target ? "已收藏" : "已取消收藏", kind: .success)
             return
         }
         PendingFavoriteSyncStore.shared.record(track, liked: target, platform: platform)
         guard OfficialCollectionsService.isLoggedIn(platform) else {
-            ToastCenter.shared.show(target ? "已收藏" : "已取消收藏")
+            FeedbackCenter.shared.show(target ? "已收藏" : "已取消收藏", kind: .success)
             return
         }
         Task { @MainActor in
             let (ok, reason) = await PendingFavoriteSyncStore.shared.syncNow(
                 kind: "track", source: platform.rawValue, providerID: track.playbackKey)
             if ok {
-                ToastCenter.shared.show(target ? "已收藏" : "已取消收藏")
+                FeedbackCenter.shared.show(target ? "已收藏" : "已取消收藏", kind: .success)
             } else {
-                ToastCenter.shared.show(target
+                FeedbackCenter.shared.show(target
                     ? "已收藏，官方同步失败（\(reason ?? "请稍后重试")）"
-                    : "已取消收藏，官方同步失败（\(reason ?? "请稍后重试")）")
+                    : "已取消收藏，官方同步失败（\(reason ?? "请稍后重试")）", kind: .failure)
             }
         }
     }
@@ -3033,7 +3033,7 @@ private struct CompactTrackHeader: View {
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                 AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
             }
-            ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
+            FeedbackCenter.shared.show(AppSettings.shared.lyricsStyle.title, kind: .info)
         }
         .accessibilityHint(String(localized: "长按歌曲信息切换歌词样式"))
         .onChange(of: activeSheet) { _, sheet in
@@ -4295,7 +4295,7 @@ struct MiniLyricsView: View {
                     withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                         AppSettings.shared.lyricsStyle = AppSettings.shared.lyricsStyle.next
                     }
-                    ToastCenter.shared.show(AppSettings.shared.lyricsStyle.title)
+                    FeedbackCenter.shared.show(AppSettings.shared.lyricsStyle.title, kind: .info)
                 }
                 .animation(.spring(response: 0.4, dampingFraction: 0.85), value: current?.id)
             } else {
@@ -4572,16 +4572,8 @@ private struct PlayerArtistPresentation: Identifiable {
 /// 下层看不见；这一层把 toast 带到歌手页之上（与主窗口同
 /// 款样式），关注歌手等动作的反馈不丢。
 private struct PlayerArtistToastOverlay: View {
-    @ObservedObject private var toasts = ToastCenter.shared
-
     var body: some View {
-        if let toast = toasts.current {
-            ToastView(toast: toast)
-                .padding(.top, 8)
-                .padding(.horizontal, 56)
-                .allowsHitTesting(false)
-                .transition(.move(edge: .top).combined(with: .opacity))
-        }
+        FeedbackBannerOverlay()
     }
 }
 #endif

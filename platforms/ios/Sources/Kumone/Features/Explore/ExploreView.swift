@@ -257,7 +257,7 @@ final class DiscoverViewModel: ObservableObject {
                         rotationByKey[key] = nextRotation
                     }
                     phase = .loaded
-                    ToastCenter.shared.show("刷新未取到新内容，已保留当前内容")
+                    FeedbackCenter.shared.show("刷新未取到新内容，已保留当前内容", kind: .info)
                     return
                 }
                 // 尽量别和上一轮重复：没出现过的排前面（精选位
@@ -341,9 +341,9 @@ final class DiscoverViewModel: ObservableObject {
                 if rotating, requested == "排行榜" {
                     // 榜单本身稳定：以更新时间作为刷新反馈，
                     // 榜单歌曲在详情页实时取最新。
-                    ToastCenter.shared.show("榜单已更新 · \(Formatters.clockTime(Date()))")
+                    FeedbackCenter.shared.show("榜单已更新 · \(Formatters.clockTime(Date()))", kind: .success)
                 } else if rotating, hadContent, identical {
-                    ToastCenter.shared.show("已是最新内容")
+                    FeedbackCenter.shared.show("已是最新内容", kind: .success)
                 }
                 return
             } catch {
@@ -367,7 +367,7 @@ final class DiscoverViewModel: ObservableObject {
         } else {
             phase = .loaded
             if rotating {
-                ToastCenter.shared.show("刷新失败，已保留当前内容")
+                FeedbackCenter.shared.show("刷新失败，已保留当前内容", kind: .failure)
             }
         }
     }

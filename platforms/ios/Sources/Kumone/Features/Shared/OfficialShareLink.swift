@@ -234,9 +234,9 @@ struct TrackShareMenuItems: View {
         }
         Button {
             Platform.copyToPasteboard(string: content.copyText)
-            ToastCenter.shared.show(content.hasOfficialLink
+            FeedbackCenter.shared.show(content.hasOfficialLink
                 ? String(localized: "链接已复制")
-                : String(localized: "歌曲信息已复制"))
+                : String(localized: "歌曲信息已复制"), kind: .success)
         } label: {
             Label(content.hasOfficialLink ? "复制链接" : "复制歌曲信息", systemImage: "link")
         }

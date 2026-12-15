@@ -529,9 +529,9 @@ struct LXSourceManagerView: View {
         let ids = lxStore.sources.map(\.id)
         let tracked = performance.trackedCount(among: ids)
         lxStore.reorder(ids: performance.sortedIDs(ids))
-        ToastCenter.shared.show(tracked > 0
+        FeedbackCenter.shared.show(tracked > 0
             ? "已按成功率与速度排序（依据 \(tracked) 个音源的播放统计）"
-            : "暂无播放统计数据，已保持当前顺序")
+            : "暂无播放统计数据，已保持当前顺序", kind: .failure)
     }
 
     // MARK: - Import / export
@@ -552,7 +552,7 @@ struct LXSourceManagerView: View {
                 }
             }
             if failures.isEmpty {
-                ToastCenter.shared.show("已导入 \(imported) 个音源")
+                FeedbackCenter.shared.show("已导入 \(imported) 个音源", kind: .success)
             } else {
                 lxError = "已导入 \(imported) 个音源，\(failures.count) 个失败：\n" + failures.joined(separator: "\n")
             }
@@ -571,7 +571,7 @@ struct LXSourceManagerView: View {
                     matchingCanonicalURL: GitHubFetchService.canonicalURLString(address),
                     name: ""
                 )?.name ?? "音源"
-                ToastCenter.shared.show("已导入「\(importedName)」")
+                FeedbackCenter.shared.show("已导入「\(importedName)」", kind: .success)
                 await loadAllCapabilities()
             } catch {
                 lxError = error.localizedDescription
@@ -582,7 +582,7 @@ struct LXSourceManagerView: View {
     private func exportToClipboard() {
         do {
             UIPasteboard.general.string = try lxStore.exportData()
-            ToastCenter.shared.show("已复制 \(lxStore.sources.count) 个音源到剪贴板")
+            FeedbackCenter.shared.show("已复制 \(lxStore.sources.count) 个音源到剪贴板", kind: .success)
         } catch {
             lxError = error.localizedDescription
         }
@@ -599,7 +599,7 @@ struct LXSourceManagerView: View {
             defer { isImporting = false }
             do {
                 let count = try await lxStore.importData(text)
-                ToastCenter.shared.show("已从剪贴板导入 \(count) 个音源")
+                FeedbackCenter.shared.show("已从剪贴板导入 \(count) 个音源", kind: .success)
                 await loadAllCapabilities()
             } catch {
                 lxError = error.localizedDescription
@@ -611,7 +611,7 @@ struct LXSourceManagerView: View {
         Task { @MainActor in
             do {
                 try await lxStore.redownload(source)
-                ToastCenter.shared.show("已重新下载「\(source.name)」")
+                FeedbackCenter.shared.show("已重新下载「\(source.name)」", kind: .success)
                 await loadCapabilities(for: source)
             } catch {
                 lxError = error.localizedDescription
@@ -623,7 +623,7 @@ struct LXSourceManagerView: View {
         Task { @MainActor in
             do {
                 try await subscriptions.updateSingleSource(sourceID: source.id)
-                ToastCenter.shared.show("已更新「\(source.name)」")
+                FeedbackCenter.shared.show("已更新「\(source.name)」", kind: .success)
                 await loadCapabilities(for: source)
             } catch {
                 lxError = error.localizedDescription
@@ -704,19 +704,19 @@ struct LXSourceManagerView: View {
         if let error = subscriptions.addSubscription(fromInput: input) {
             lxError = error
         } else {
-            ToastCenter.shared.show("已添加订阅，点「立即更新音源」同步脚本")
+            FeedbackCenter.shared.show("已添加订阅，点「立即更新音源」同步脚本", kind: .success)
         }
     }
 
     private func syncSubscriptions() {
         guard subscriptions.subscriptions.contains(where: \.isEnabled) else {
-            ToastCenter.shared.show("没有已启用的订阅仓库")
+            FeedbackCenter.shared.show("没有已启用的订阅仓库", kind: .failure)
             return
         }
         Task { @MainActor in
             let summary = await subscriptions.syncNow()
             if summary.failures.isEmpty {
-                ToastCenter.shared.show(summary.toastText)
+                FeedbackCenter.shared.show(summary.toastText, kind: .info)
             } else {
                 lxError = summary.toastText + "\n" + summary.failures.joined(separator: "\n")
             }

@@ -7,7 +7,7 @@ public struct KumoneApp: App {
     @StateObject private var player = PlayerService.shared
     @StateObject private var account = AccountStore.shared
     @StateObject private var settings = SettingsManager.shared
-    @StateObject private var toasts = ToastCenter.shared
+    @StateObject private var feedback = FeedbackCenter.shared
     @StateObject private var favorites = FavoritesStore.shared
 
     public init() {}
@@ -18,7 +18,7 @@ public struct KumoneApp: App {
                 .environmentObject(player)
                 .environmentObject(account)
                 .environmentObject(settings)
-                .environmentObject(toasts)
+                .environmentObject(feedback)
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearance.colorScheme)
                 .frame(minWidth: player.showNowPlaying
@@ -58,7 +58,7 @@ public struct KumoneApp: App {
                 Button(player.currentTrack.map { favorites.contains($0) ? String(localized: "取消喜欢") : String(localized: "喜欢") } ?? String(localized: "喜欢")) {
                     if let track = player.currentTrack {
                         let isLiked = favorites.toggle(track)
-                        ToastCenter.shared.show(isLiked ? "已加入本地收藏" : "已取消本地收藏")
+                        FeedbackCenter.shared.show(isLiked ? "已收藏" : "已取消收藏", kind: .success)
                     }
                 }
                 .keyboardShortcut("l", modifiers: [.command, .shift])

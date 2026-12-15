@@ -144,7 +144,7 @@ struct KugouQRCodeLoginSheet: View {
                             return
                         case .success(let cookie):
                             try await kugou.signInFromQR(cookie: cookie)
-                            ToastCenter.shared.show("酷狗音乐账号登录成功")
+                            FeedbackCenter.shared.show("酷狗音乐账号登录成功", kind: .success)
                             pollTask = nil
                             dismiss()
                             return

@@ -91,6 +91,7 @@ struct DownloadsView: View {
                         }
                         .onDelete { offsets in
                             for index in offsets { downloads.delete(downloads.records[index]) }
+                            FeedbackCenter.shared.show("已删除下载", kind: .success)
                         }
                     }
                 }

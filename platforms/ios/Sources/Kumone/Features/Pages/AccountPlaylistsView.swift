@@ -485,7 +485,7 @@ struct AccountPlaylistTracksView: View {
 
     private func playAll(shuffled: Bool) {
         guard !tracks.isEmpty else {
-            ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+            FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
             return
         }
         player.play(tracks: tracks, source: .none,
@@ -494,7 +494,7 @@ struct AccountPlaylistTracksView: View {
 
     private func batchDownload() {
         if filteredTracks.isEmpty {
-            ToastCenter.shared.show(String(localized: "暂无可下载歌曲"))
+            FeedbackCenter.shared.show(String(localized: "暂无可下载歌曲"), kind: .failure)
         } else {
             showBatchDownload = true
         }

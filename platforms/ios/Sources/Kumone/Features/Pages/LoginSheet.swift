@@ -228,7 +228,7 @@ struct LoginSheet: View {
                     case 803:
                         phase = .success
                         await account.bootstrap()
-                        ToastCenter.shared.show(String(localized: "欢迎回来，\(account.profile?.nickname ?? "")"))
+                        FeedbackCenter.shared.show(String(localized: "欢迎回来，\(account.profile?.nickname ?? "")"), kind: .info)
                         dismiss()
                         return
                     default:
@@ -366,7 +366,7 @@ struct LoginSheet: View {
                 try await NeteaseAPI.loginCellphone(phone: phone, captcha: code)
                 pollTask?.cancel()
                 await account.bootstrap()
-                ToastCenter.shared.show(String(localized: "欢迎回来，\(account.profile?.nickname ?? "")"))
+                FeedbackCenter.shared.show(String(localized: "欢迎回来，\(account.profile?.nickname ?? "")"), kind: .info)
                 dismiss()
             } catch {
                 smsMessage = error.localizedDescription

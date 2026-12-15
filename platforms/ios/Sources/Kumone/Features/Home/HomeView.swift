@@ -1430,7 +1430,7 @@ struct HomeView: View {
             HStack(alignment: .top, spacing: gap) {
                 Button {
                     if model.recommendTracks.isEmpty {
-                        ToastCenter.shared.show(String(localized: "暂无推荐歌曲"))
+                        FeedbackCenter.shared.show(String(localized: "暂无推荐歌曲"), kind: .failure)
                     } else {
                         player.play(tracks: model.recommendTracks, source: .none, context: nil)
                     }
@@ -1492,11 +1492,11 @@ struct HomeView: View {
         }
         let queue = (seeds + model.lxLikedSimilarTracks).shuffled()
         guard !queue.isEmpty else {
-            ToastCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"))
+            FeedbackCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"), kind: .info)
             return
         }
         player.play(tracks: queue, source: .none, context: .heartbeat)
-        ToastCenter.shared.show(String(localized: "已开启心动模式"))
+        FeedbackCenter.shared.show(String(localized: "已开启心动模式"), kind: .success)
     }
 
 #if os(macOS)
@@ -1912,7 +1912,7 @@ struct HomeView: View {
 
     private func startHeartbeatMode() {
         guard account.isLoggedIn else {
-            ToastCenter.shared.show(String(localized: "登录网易云后即可使用心动模式"))
+            FeedbackCenter.shared.show(String(localized: "登录网易云后即可使用心动模式"), kind: .failure)
             return
         }
         Task {
@@ -1922,24 +1922,24 @@ struct HomeView: View {
                 await account.refreshLibrary()
             }
             guard let likedList = account.likedSongsPlaylist else {
-                ToastCenter.shared.show(String(localized: "心动模式暂时不可用，请稍后重试"))
+                FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用，请稍后重试"), kind: .failure)
                 return
             }
             guard let seed = account.likedTrackIDs.randomElement() else {
-                ToastCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"))
+                FeedbackCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"), kind: .info)
                 return
             }
             do {
                 let tracks = try await NeteaseAPI.intelligenceList(songID: seed, playlistID: likedList.id)
                 guard !tracks.isEmpty else {
-                    ToastCenter.shared.show(String(localized: "心动模式暂时不可用"))
+                    FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用"), kind: .failure)
                     return
                 }
                 player.play(tracks: tracks, source: .playlist(likedList.id),
                             context: .heartbeat)
-                ToastCenter.shared.show(String(localized: "已开启心动模式"))
+                FeedbackCenter.shared.show(String(localized: "已开启心动模式"), kind: .success)
             } catch {
-                ToastCenter.shared.show(error.localizedDescription)
+                FeedbackCenter.shared.show(error.localizedDescription, kind: .failure)
             }
         }
     }

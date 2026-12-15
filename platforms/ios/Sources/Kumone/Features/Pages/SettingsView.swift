@@ -1178,7 +1178,7 @@ struct SettingsView: View {
                 } else {
                     UserDefaults.standard.set([value], forKey: "AppleLanguages")
                 }
-                ToastCenter.shared.show("语言将在重新打开 App 后生效")
+                FeedbackCenter.shared.show("语言将在重新打开 App 后生效", kind: .info)
             }
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
@@ -1227,9 +1227,9 @@ struct SettingsView: View {
                         showFontImporter = false
                         if let name = AppFontStore.shared.install(url) {
                             customFontName = name
-                            ToastCenter.shared.show("已使用 \(name)")
+                            FeedbackCenter.shared.show("已使用 \(name)", kind: .success)
                         } else {
-                            ToastCenter.shared.show("这个字体无法安装")
+                            FeedbackCenter.shared.show("这个字体无法安装", kind: .failure)
                         }
                     } onCancel: {
                         showFontImporter = false
@@ -1366,7 +1366,7 @@ struct SettingsView: View {
         backgroundStore.blurRadius = 8
 
 #endif
-        ToastCenter.shared.show("已恢复默认设置")
+        FeedbackCenter.shared.show("已恢复默认设置", kind: .success)
     }
 
     // MARK: - 搜索过滤
@@ -1567,14 +1567,14 @@ struct SettingsView: View {
             do {
                 let imageData = try Data(contentsOf: url)
                 guard backgroundStore.save(data: imageData, dark: backgroundFileTarget == .dark) else {
-                    ToastCenter.shared.show("背景图片导入失败")
+                    FeedbackCenter.shared.show("背景图片导入失败", kind: .failure)
                     return
                 }
                 backgroundStore.syncToApp = true
                 backgroundStore.syncToPlayer = true
-                ToastCenter.shared.show("背景图片已导入")
+                FeedbackCenter.shared.show("背景图片已导入", kind: .success)
             } catch {
-                ToastCenter.shared.show("背景图片导入失败")
+                FeedbackCenter.shared.show("背景图片导入失败", kind: .failure)
             }
         }
 #endif
@@ -1651,7 +1651,7 @@ struct SettingsView: View {
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self) {
                     dynamicWallpaper.setWaterImage(data)
-                    ToastCenter.shared.show("水面壁纸已更新")
+                    FeedbackCenter.shared.show("水面壁纸已更新", kind: .success)
                 }
                 waterPhoto = nil
             }
@@ -1810,7 +1810,7 @@ struct SettingsView: View {
             isClearingCache = false
             cacheClearMessage = category.map { "已清理 \($0.displayName) · \(result.fileCount) 个文件" }
                 ?? "已清理全部缓存 · \(result.fileCount) 个文件"
-            ToastCenter.shared.show("缓存已清除")
+            FeedbackCenter.shared.show("缓存已清除", kind: .success)
         }
     }
 }

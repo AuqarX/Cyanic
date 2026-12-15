@@ -413,7 +413,7 @@ struct LikedSongsView: View {
 
     private func playAll(shuffled: Bool) {
         guard !tracks.isEmpty else {
-            ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+            FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
             return
         }
         player.play(tracks: tracks, source: .none,
@@ -440,7 +440,7 @@ struct LikedSongsView: View {
     private func thirdButtonAction() {
         #if os(iOS)
         if visibleTracks.isEmpty {
-            ToastCenter.shared.show(String(localized: "暂无可下载歌曲"))
+            FeedbackCenter.shared.show(String(localized: "暂无可下载歌曲"), kind: .failure)
         } else {
             showDownloadOptions = true
         }
@@ -795,7 +795,10 @@ struct LocalPlaylistDetailView: View {
         .artistNavigationChromeHidden()
         .alert("重命名歌单", isPresented: $showRename) {
             TextField("歌单名称", text: $renameText)
-            Button("保存") { store.rename(id: playlistID, name: renameText) }
+            Button("保存") {
+                store.rename(id: playlistID, name: renameText)
+                FeedbackCenter.shared.show("歌单已重命名", kind: .success)
+            }
             Button("取消", role: .cancel) {}
         }
         .sheet(isPresented: $showAddTracks) {
@@ -1014,14 +1017,14 @@ struct LocalPlaylistDetailView: View {
         var items: [ArtistMenuItem] = [
             ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
                 if playlist.tracks.isEmpty {
-                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
                 } else {
                     player.play(tracks: playlist.tracks, source: .none)
                 }
             },
             ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
                 if playlist.tracks.isEmpty {
-                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
                 } else {
                     player.play(tracks: playlist.tracks, source: .none, startAtIndex: nil, shuffleOrder: true)
                 }
@@ -1059,6 +1062,7 @@ struct LocalPlaylistDetailView: View {
             isDestructive: true
         ) {
             store.delete(id: playlistID)
+            FeedbackCenter.shared.show("已删除歌单", kind: .success)
         })
         return items
     }

@@ -246,7 +246,7 @@ final class AccountStore: ObservableObject {
             }
             return ids.count
         } catch {
-            ToastCenter.shared.show("本地已保存，网易云官方歌单同步失败")
+            FeedbackCenter.shared.show("本地已保存，网易云官方歌单同步失败", kind: .failure)
             return 0
         }
     }
@@ -254,7 +254,7 @@ final class AccountStore: ObservableObject {
     /// Full sync exposed from a playlist's long-press menu.
     func syncLocalPlaylistToOfficialPlaylist(localPlaylistID: UUID) async {
         guard isLoggedIn else {
-            ToastCenter.shared.show("登录网易云后才能同步官方歌单")
+            FeedbackCenter.shared.show("登录网易云后才能同步官方歌单", kind: .failure)
             return
         }
         guard let localPlaylist = LocalPlaylistStore.shared.playlist(id: localPlaylistID) else {
@@ -266,13 +266,13 @@ final class AccountStore: ObservableObject {
             playlistID = officialPlaylistID(for: localPlaylist)
         }
         guard let playlistID else {
-            ToastCenter.shared.show("网易云官方歌单暂时无法获取")
+            FeedbackCenter.shared.show("网易云官方歌单暂时无法获取", kind: .failure)
             return
         }
 
         let ids = localPlaylist.tracks.compactMap(neteaseTrackID(for:))
         guard !ids.isEmpty else {
-            ToastCenter.shared.show("当前歌单没有可同步的网易云歌曲")
+            FeedbackCenter.shared.show("当前歌单没有可同步的网易云歌曲", kind: .failure)
             return
         }
 
@@ -285,9 +285,9 @@ final class AccountStore: ObservableObject {
                     trackIDs: chunk
                 )
             }
-            ToastCenter.shared.show("已同步 \(ids.count) 首歌曲到网易云官方歌单")
+            FeedbackCenter.shared.show("已同步 \(ids.count) 首歌曲到网易云官方歌单", kind: .success)
         } catch {
-            ToastCenter.shared.show("官方歌单同步失败，歌曲仍保存在本地")
+            FeedbackCenter.shared.show("官方歌单同步失败，歌曲仍保存在本地", kind: .failure)
         }
     }
 
@@ -595,29 +595,3 @@ final class ListeningSyncStore: ObservableObject {
     }
 }
 
-// MARK: - Toasts
-
-struct Toast: Identifiable, Equatable {
-    let id = UUID()
-    let message: String
-}
-
-@MainActor
-final class ToastCenter: ObservableObject {
-    static let shared = ToastCenter()
-
-    @Published var current: Toast?
-    private var dismissTask: Task<Void, Never>?
-
-    private init() {}
-
-    func show(_ message: String) {
-        current = Toast(message: message)
-        dismissTask?.cancel()
-        dismissTask = Task {
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled else { return }
-            current = nil
-        }
-    }
-}

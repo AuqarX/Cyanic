@@ -369,7 +369,7 @@ struct LXArtistDetailView: View {
                 showsDividerBefore: true
             ) {
                 if model.tracks.isEmpty {
-                    ToastCenter.shared.show(String(localized: "暂无热门歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无热门歌曲"), kind: .failure)
                 } else {
                     player.play(tracks: model.tracks, source: .none)
                 }
@@ -380,7 +380,7 @@ struct LXArtistDetailView: View {
                 systemImage: "shuffle"
             ) {
                 if model.tracks.isEmpty {
-                    ToastCenter.shared.show(String(localized: "暂无热门歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无热门歌曲"), kind: .failure)
                 } else {
                     player.play(tracks: model.tracks, source: .none,
                                 startAtIndex: nil, shuffleOrder: true)
@@ -393,13 +393,18 @@ struct LXArtistDetailView: View {
                 showsDividerBefore: true
             ) {
                 if model.isLoading {
-                    ToastCenter.shared.show(String(localized: "正在刷新"))
+                    FeedbackCenter.shared.show(String(localized: "正在刷新"), kind: .info)
                 } else {
                     Task {
                         artistBrief = nil
                         await model.load(source: source, artistName: artistName, artistID: artistID)
                         await refreshFollowState()
                         await loadBrief()
+                        if model.errorMessage != nil {
+                            FeedbackCenter.shared.show("刷新失败，已保留当前内容", kind: .failure)
+                        } else {
+                            FeedbackCenter.shared.show("已刷新", kind: .success)
+                        }
                     }
                 }
             }

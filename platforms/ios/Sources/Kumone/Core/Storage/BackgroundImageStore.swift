@@ -106,7 +106,7 @@ final class BackgroundImageStore: ObservableObject {
         do {
             guard let data = try await loadImageData(from: selection),
                   save(data: data, dark: dark) else {
-                ToastCenter.shared.show("无法读取图片，请重新选择")
+                FeedbackCenter.shared.show("无法读取图片，请重新选择", kind: .failure)
                 return
             }
 
@@ -114,9 +114,9 @@ final class BackgroundImageStore: ObservableObject {
             // can still turn either destination off from Settings afterwards.
             syncToApp = true
             syncToPlayer = true
-            ToastCenter.shared.show("背景图片已更新")
+            FeedbackCenter.shared.show("背景图片已更新", kind: .success)
         } catch {
-            ToastCenter.shared.show("背景图片读取失败，请检查照片权限")
+            FeedbackCenter.shared.show("背景图片读取失败，请检查照片权限", kind: .failure)
         }
     }
 

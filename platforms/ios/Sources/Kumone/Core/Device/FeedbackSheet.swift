@@ -203,7 +203,7 @@ struct FeedbackSheet: View {
             _ = try await MoumusicBackendAPI.submitFeedback(content: content, contact: contact, attachments: files)
             DeviceReporter.shared.markDownloadUnlocked()
             for a in attachments { try? FileManager.default.removeItem(at: a.url) }
-            ToastCenter.shared.show("反馈已提交，下载功能已解锁")
+            FeedbackCenter.shared.show("反馈已提交，下载功能已解锁", kind: .info)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             dismiss()
         } catch {
@@ -302,9 +302,9 @@ struct FeedbackHistoryView: View {
         do {
             try await MoumusicBackendAPI.deleteFeedback(id: record.id)
             records.removeAll { $0.id == record.id }
-            ToastCenter.shared.show("反馈工单已删除")
+            FeedbackCenter.shared.show("反馈工单已删除", kind: .success)
         } catch {
-            ToastCenter.shared.show("删除反馈失败")
+            FeedbackCenter.shared.show("删除反馈失败", kind: .failure)
         }
     }
 }

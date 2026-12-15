@@ -399,7 +399,7 @@ final class SearchViewModel: ObservableObject {
         if isRateLimitError(lastError) {
             handleRateLimitFailure(tab: tab, generation: generation, error: lastError)
         } else if hasAnyResults {
-            ToastCenter.shared.show("搜索失败：" + lastError.localizedDescription)
+            FeedbackCenter.shared.show("搜索失败：" + lastError.localizedDescription, kind: .failure)
         } else {
             errorMessage = "搜索失败：" + lastError.localizedDescription
         }
@@ -463,7 +463,7 @@ final class SearchViewModel: ObservableObject {
         rateLimitRetryCount = 0
         rateLimitRetryTab = nil
         if hasAnyResults {
-            ToastCenter.shared.show("搜索繁忙，已保留当前结果，稍候重试")
+            FeedbackCenter.shared.show("搜索繁忙，已保留当前结果，稍候重试", kind: .info)
         } else {
             // Keep the server's own wording (操作频繁，请稍候再试).
             var message = "搜索失败：" + error.localizedDescription
@@ -1355,7 +1355,7 @@ struct SearchView: View {
     private func toggleArtistFollow(_ artist: SearchViewModel.ArtistResult) {
         let key = "artist|\(artist.id)"
         guard !collectBusyKeys.contains(key) else {
-            ToastCenter.shared.show("正在更新关注状态")
+            FeedbackCenter.shared.show("正在更新关注状态", kind: .info)
             return
         }
         let target = !isArtistFollowed(artist)
@@ -1372,7 +1372,7 @@ struct SearchView: View {
         Task {
             let tracks = await fetchArtistHotSongs(artist)
             guard !tracks.isEmpty else {
-                ToastCenter.shared.show("暂无热门歌曲")
+                FeedbackCenter.shared.show("暂无热门歌曲", kind: .failure)
                 return
             }
             player.play(tracks: shuffled ? tracks.shuffled() : tracks, source: .none)
@@ -1412,12 +1412,12 @@ struct SearchView: View {
 
     private func toggleAlbumCollect(_ album: SearchViewModel.AlbumResult) {
         guard let collectID = album.collectID else {
-            ToastCenter.shared.show("未能识别该专辑，无法收藏")
+            FeedbackCenter.shared.show("未能识别该专辑，无法收藏", kind: .failure)
             return
         }
         let key = "album|\(album.id)"
         guard !collectBusyKeys.contains(key) else {
-            ToastCenter.shared.show("正在更新收藏状态")
+            FeedbackCenter.shared.show("正在更新收藏状态", kind: .info)
             return
         }
         let target = !isAlbumCollected(album)
@@ -1442,7 +1442,7 @@ struct SearchView: View {
         Task {
             let tracks = await fetchAlbumTracks(album)
             guard !tracks.isEmpty else {
-                ToastCenter.shared.show("暂无可播放歌曲")
+                FeedbackCenter.shared.show("暂无可播放歌曲", kind: .failure)
                 return
             }
             player.play(tracks: shuffled ? tracks.shuffled() : tracks,
@@ -1454,7 +1454,7 @@ struct SearchView: View {
         Task {
             let tracks = await fetchAlbumTracks(album)
             guard !tracks.isEmpty else {
-                ToastCenter.shared.show("暂无可下载歌曲")
+                FeedbackCenter.shared.show("暂无可下载歌曲", kind: .failure)
                 return
             }
             downloadSheetTracks = tracks
@@ -1471,7 +1471,7 @@ struct SearchView: View {
     private func togglePlaylistCollect(_ playlist: LXPlaylistSummary) {
         let key = "playlist|\(playlist.id)"
         guard !collectBusyKeys.contains(key) else {
-            ToastCenter.shared.show("正在更新收藏状态")
+            FeedbackCenter.shared.show("正在更新收藏状态", kind: .info)
             return
         }
         let target = !isPlaylistCollected(playlist)
@@ -1490,7 +1490,7 @@ struct SearchView: View {
         Task {
             let tracks = await fetchPlaylistTracks(playlist)
             guard !tracks.isEmpty else {
-                ToastCenter.shared.show("暂无可播放歌曲")
+                FeedbackCenter.shared.show("暂无可播放歌曲", kind: .failure)
                 return
             }
             player.play(tracks: shuffled ? tracks.shuffled() : tracks,
@@ -1502,7 +1502,7 @@ struct SearchView: View {
         Task {
             let tracks = await fetchPlaylistTracks(playlist)
             guard !tracks.isEmpty else {
-                ToastCenter.shared.show("暂无可下载歌曲")
+                FeedbackCenter.shared.show("暂无可下载歌曲", kind: .failure)
                 return
             }
             downloadSheetTracks = tracks

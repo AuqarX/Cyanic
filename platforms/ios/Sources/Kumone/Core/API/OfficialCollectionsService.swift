@@ -553,18 +553,18 @@ enum OfficialCollectionsService {
                 name: name, coverURL: coverURL, subtitle: subtitle, liked: target)
         }
         guard syncable, isLoggedIn(platform) else {
-            ToastCenter.shared.show(target ? "已\(verb)" : "已取消\(verb)")
+            FeedbackCenter.shared.show(target ? "已\(verb)" : "已取消\(verb)", kind: .success)
             return
         }
         Task { @MainActor in
             let (ok, reason) = await PendingFavoriteSyncStore.shared.syncNow(
                 kind: kind.rawValue, source: platform.rawValue, providerID: providerID)
             if ok {
-                ToastCenter.shared.show(target ? "已\(verb)" : "已取消\(verb)")
+                FeedbackCenter.shared.show(target ? "已\(verb)" : "已取消\(verb)", kind: .success)
             } else {
-                ToastCenter.shared.show(target
+                FeedbackCenter.shared.show(target
                     ? "已\(verb)，官方同步失败（\(reason ?? "请稍后重试")）"
-                    : "已取消\(verb)，官方同步失败（\(reason ?? "请稍后重试")）")
+                    : "已取消\(verb)，官方同步失败（\(reason ?? "请稍后重试")）", kind: .failure)
             }
         }
     }

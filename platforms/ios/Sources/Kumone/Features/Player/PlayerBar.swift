@@ -256,7 +256,7 @@ struct LikeButton: View {
         ) {
             guard let track else { return }
             let isLiked = favorites.toggle(track)
-            ToastCenter.shared.show(isLiked ? "已加入本地收藏" : "已取消本地收藏")
+            FeedbackCenter.shared.show(isLiked ? "已收藏" : "已取消收藏", kind: .success)
         }
         .disabled(track == nil)
         .help(liked ? String(localized: "取消喜欢") : String(localized: "喜欢"))

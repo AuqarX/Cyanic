@@ -64,11 +64,11 @@ struct DeveloperToolsView: View {
                 title("当前设备")
                 row("用户 ID", reporter.displayID.isEmpty ? "未分配" : reporter.displayID) {
                     UIPasteboard.general.string = reporter.displayID
-                    ToastCenter.shared.show("用户 ID 已复制")
+                    FeedbackCenter.shared.show("用户 ID 已复制", kind: .success)
                 }
                 row("设备码", StableDeviceID.value) {
                     UIPasteboard.general.string = StableDeviceID.value
-                    ToastCenter.shared.show("原始用户 ID 已复制")
+                    FeedbackCenter.shared.show("原始用户 ID 已复制", kind: .success)
                 }
             }
         }
@@ -118,7 +118,7 @@ struct DeveloperToolsView: View {
                     .onChange(of: fpsOverlay) { on in DeveloperFPSOverlay.shared.setVisible(on) }
                 actionButton("记录状态快照", icon: "camera.metering.center.weighted") {
                     DiagnosticLogStore.shared.append(level: .info, category: "developer", message: "开发者快照：fps=\(DeveloperFPSOverlay.shared.currentFPS)")
-                    ToastCenter.shared.show("诊断快照已写入日志")
+                    FeedbackCenter.shared.show("诊断快照已写入日志", kind: .info)
                 }
             }
         }
@@ -256,9 +256,9 @@ struct DeveloperToolsView: View {
         do {
             try await MoumusicBackendAPI.saveAnnouncement(enabled: announcementEnabled, text: announcementText)
             await RemoteControlStore.shared.refreshIfNeeded(force: true)
-            ToastCenter.shared.show("公告已保存")
+            FeedbackCenter.shared.show("公告已保存", kind: .success)
         } catch {
-            ToastCenter.shared.show((error as? BackendError)?.errorDescription ?? "保存公告失败")
+            FeedbackCenter.shared.show((error as? BackendError)?.errorDescription ?? "保存公告失败", kind: .failure)
         }
     }
 
@@ -268,38 +268,38 @@ struct DeveloperToolsView: View {
         do {
             try await MoumusicBackendAPI.setGlobalDownload(value)
             globalDownload = value
-            ToastCenter.shared.show(value ? "已临时开放所有用户下载" : "已恢复永久授权下载")
+            FeedbackCenter.shared.show(value ? "已临时开放所有用户下载" : "已恢复永久授权下载", kind: .success)
         } catch {
-            ToastCenter.shared.show("保存全局下载状态失败")
+            FeedbackCenter.shared.show("保存全局下载状态失败", kind: .failure)
         }
     }
 
     @MainActor private func loadDownloadRecords() async {
         do { downloadRecords = try await MoumusicBackendAPI.downloadRecords() }
-        catch { ToastCenter.shared.show("下载权限记录刷新失败") }
+        catch { FeedbackCenter.shared.show("下载权限记录刷新失败", kind: .failure) }
     }
 
     @MainActor private func loadExclusiveRecords() async {
         do { exclusiveRecords = try await MoumusicBackendAPI.exclusiveRecords() }
-        catch { ToastCenter.shared.show("专属 ID 记录刷新失败") }
+        catch { FeedbackCenter.shared.show("专属 ID 记录刷新失败", kind: .failure) }
     }
 
     @MainActor private func grantDownload(_ enabled: Bool) async {
         let target = downloadTarget.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !target.isEmpty else { ToastCenter.shared.show("设备码格式不正确"); return }
+        guard !target.isEmpty else { FeedbackCenter.shared.show("设备码格式不正确", kind: .info); return }
         do {
             try await MoumusicBackendAPI.grantDownload(to: target, enabled: enabled)
-            ToastCenter.shared.show(enabled ? "已开放该设备的下载功能" : "已关闭该设备的下载功能")
+            FeedbackCenter.shared.show(enabled ? "已开放该设备的下载功能" : "已关闭该设备的下载功能", kind: .info)
             await loadDownloadRecords()
         } catch {
-            ToastCenter.shared.show((error as? BackendError)?.errorDescription ?? "下载权限操作失败")
+            FeedbackCenter.shared.show((error as? BackendError)?.errorDescription ?? "下载权限操作失败", kind: .failure)
         }
     }
 
     @MainActor private func grantExclusive() async {
         let target = exclusiveTarget.trimmingCharacters(in: .whitespacesAndNewlines)
         let assigned = assignedID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !target.isEmpty else { ToastCenter.shared.show("设备码格式不正确"); return }
+        guard !target.isEmpty else { FeedbackCenter.shared.show("设备码格式不正确", kind: .info); return }
         if exclusiveEnabled, assigned.isEmpty, !target.isEmpty {
             // 留空 = 保留当前 ID（以当前公开 ID 作为专属 ID）。
         }
@@ -308,11 +308,11 @@ struct DeveloperToolsView: View {
         do {
             let value = assigned.isEmpty ? target : assigned
             try await MoumusicBackendAPI.grantExclusiveID(to: target, assigned: exclusiveEnabled ? (assigned.isEmpty ? currentPublicID(of: target) : value) : "", enabled: exclusiveEnabled, badgeStyle: badgeStyle.rawValue)
-            ToastCenter.shared.show(exclusiveEnabled ? "已授权专属 ID" : "已取消专属 ID")
+            FeedbackCenter.shared.show(exclusiveEnabled ? "已授权专属 ID" : "已取消专属 ID", kind: .success)
             await loadExclusiveRecords()
             await DeviceReporter.shared.reportHeartbeat()
         } catch {
-            ToastCenter.shared.show((error as? BackendError)?.errorDescription ?? "专属 ID 操作失败")
+            FeedbackCenter.shared.show((error as? BackendError)?.errorDescription ?? "专属 ID 操作失败", kind: .failure)
         }
     }
 

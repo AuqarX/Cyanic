@@ -307,9 +307,9 @@ struct PlatformCloudPlaylistPicker: View {
                                                                 items: items, selected: selected)
             isImporting = false
             if report.failed.isEmpty {
-                ToastCenter.shared.show("已添加 \(report.changed) 个歌单，后续会自动同步更新")
+                FeedbackCenter.shared.show("已添加 \(report.changed) 个歌单，后续会自动同步更新", kind: .success)
             } else {
-                ToastCenter.shared.show("已完成部分同步，\(report.failed.count) 个歌单稍后重试")
+                FeedbackCenter.shared.show("已完成部分同步，\(report.failed.count) 个歌单稍后重试", kind: .info)
             }
             dismiss()
         }

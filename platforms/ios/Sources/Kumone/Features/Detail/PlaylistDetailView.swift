@@ -11,6 +11,9 @@ final class PlaylistDetailViewModel: ObservableObject {
     @Published var isLoading = true
     @Published var isLoadingMore = false
     @Published var errorMessage: String?
+    /// 最近一次加载/刷新的失败原因（有缓存兜底时 errorMessage 不置位，
+    /// 刷新反馈靠这个判定成败）。
+    @Published private(set) var lastLoadError: String?
     @Published var filter = ""
 
     /// Lowercased (name, artists, album) per track, rebuilt only when the
@@ -76,6 +79,7 @@ final class PlaylistDetailViewModel: ObservableObject {
             isLoading = tracks.isEmpty
         }
         errorMessage = nil
+        lastLoadError = nil
         do {
             let networkStarted = Date()
             let response = try await NeteaseAPI.playlistDetail(id: playlistID)
@@ -95,6 +99,7 @@ final class PlaylistDetailViewModel: ObservableObject {
         } catch {
             guard generation == loadGeneration, !Task.isCancelled else { return }
             isLoading = false
+            lastLoadError = error.localizedDescription
             if tracks.isEmpty {
                 errorMessage = error.localizedDescription
             } else {
@@ -441,14 +446,14 @@ struct PlaylistDetailView: View {
         var items: [ArtistMenuItem] = [
             ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
                 if playable.isEmpty {
-                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
                 } else {
                     playAll(shuffled: false)
                 }
             },
             ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
                 if playable.isEmpty {
-                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
                 } else {
                     playAll(shuffled: true)
                 }
@@ -472,7 +477,7 @@ struct PlaylistDetailView: View {
         #if os(iOS)
         items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle") {
             if model.filteredTracks.isEmpty {
-                ToastCenter.shared.show(String(localized: "暂无可下载歌曲"))
+                FeedbackCenter.shared.show(String(localized: "暂无可下载歌曲"), kind: .failure)
             } else {
                 showBatchDownload = true
             }
@@ -488,6 +493,11 @@ struct PlaylistDetailView: View {
             Task {
                 await model.load(force: true)
                 syncCollectMirror()
+                if model.lastLoadError != nil {
+                    FeedbackCenter.shared.show("刷新失败，已保留当前内容", kind: .failure)
+                } else {
+                    FeedbackCenter.shared.show("已刷新", kind: .success)
+                }
             }
         })
 
@@ -518,7 +528,7 @@ struct PlaylistDetailView: View {
     /// 失败进待同步队列。自己/我喜欢歌单只做本地收藏。
     private func toggleFavorite(_ detail: PlaylistDetail) {
         guard !isUpdatingSubscription else {
-            ToastCenter.shared.show(String(localized: "正在更新收藏状态"))
+            FeedbackCenter.shared.show(String(localized: "正在更新收藏状态"), kind: .info)
             return
         }
         let target = !isFavorite
@@ -533,7 +543,7 @@ struct PlaylistDetailView: View {
                 kind: .playlist, source: "wy", providerID: String(detail.id),
                 name: detail.name, coverURL: detail.coverImgUrl,
                 subtitle: detail.creator?.nickname, collected: target)
-            ToastCenter.shared.show(target ? "已收藏歌单" : "已取消收藏")
+            FeedbackCenter.shared.show(target ? "已收藏歌单" : "已取消收藏", kind: .success)
         }
     }
 
@@ -553,19 +563,19 @@ struct PlaylistDetailView: View {
     private func startHeartbeat() {
         Task {
             guard let seed = playable.randomElement() else {
-                ToastCenter.shared.show(String(localized: "心动模式暂时不可用"))
+                FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用"), kind: .failure)
                 return
             }
             do {
                 let tracks = try await NeteaseAPI.intelligenceList(songID: seed.id, playlistID: playlistID)
                 guard !tracks.isEmpty else {
-                    ToastCenter.shared.show(String(localized: "心动模式暂时不可用"))
+                    FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用"), kind: .failure)
                     return
                 }
                 player.play(tracks: tracks, source: .playlist(playlistID), context: .heartbeat)
-                ToastCenter.shared.show(String(localized: "已开启心动模式"))
+                FeedbackCenter.shared.show(String(localized: "已开启心动模式"), kind: .success)
             } catch {
-                ToastCenter.shared.show(error.localizedDescription)
+                FeedbackCenter.shared.show(error.localizedDescription, kind: .failure)
             }
         }
     }

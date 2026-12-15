@@ -359,7 +359,7 @@ struct TrackRow: View, Equatable {
         if onRemoved != nil {
             Button("从本地歌单中删除", role: .destructive) {
                 onRemoved?()
-                ToastCenter.shared.show(String(localized: "已从歌单中删除"))
+                FeedbackCenter.shared.show(String(localized: "已从歌单中删除"), kind: .success)
             }
         }
         if onDeleteDownload != nil {
@@ -388,7 +388,7 @@ struct TrackRow: View, Equatable {
         Divider()
         Button("复制歌曲信息") {
             Platform.copyToPasteboard(string: "\(track.name) - \(track.artistNames)")
-            ToastCenter.shared.show(String(localized: "歌曲信息已复制"))
+            FeedbackCenter.shared.show(String(localized: "歌曲信息已复制"), kind: .success)
         }
     }
 }
@@ -1028,7 +1028,7 @@ struct AddToPlaylistSheet: View {
                     localPlaylistID: playlist.id
                 )
             }
-            ToastCenter.shared.show("已添加 \(added) 首歌曲")
+            FeedbackCenter.shared.show("已添加 \(added) 首歌曲", kind: .success)
         }
         dismiss()
     }
@@ -1045,7 +1045,7 @@ struct AddToPlaylistSheet: View {
                 )
             }
         }
-        ToastCenter.shared.show("已收藏到「\(name)」")
+        FeedbackCenter.shared.show("已收藏到「\(name)」", kind: .success)
         dismiss()
     }
 

@@ -229,14 +229,14 @@ struct AlbumDetailView: View {
         var items: [ArtistMenuItem] = [
             ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
                 guard let album, !tracks.isEmpty else {
-                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
                     return
                 }
                 playAll(album, shuffled: false)
             },
             ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
                 guard let album, !tracks.isEmpty else {
-                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
                     return
                 }
                 playAll(album, shuffled: true)
@@ -268,7 +268,7 @@ struct AlbumDetailView: View {
         #if os(iOS)
         items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle") {
             if filteredTracks.isEmpty {
-                ToastCenter.shared.show(String(localized: "暂无可下载歌曲"))
+                FeedbackCenter.shared.show(String(localized: "暂无可下载歌曲"), kind: .failure)
             } else {
                 showBatchDownload = true
             }
@@ -281,7 +281,14 @@ struct AlbumDetailView: View {
             systemImage: "arrow.clockwise",
             showsDividerBefore: true
         ) {
-            Task { await load() }
+            Task {
+                await load()
+                if errorMessage != nil {
+                    FeedbackCenter.shared.show("刷新失败，已保留当前内容", kind: .failure)
+                } else {
+                    FeedbackCenter.shared.show("已刷新", kind: .success)
+                }
+            }
         })
 
         return items

@@ -60,7 +60,7 @@ final class CustomSongCoverStore: ObservableObject {
         let isGIF = ext == "gif"
         let isImage = type?.conforms(to: .image) == true
         guard isVideo || isImage else {
-            ToastCenter.shared.show("请选择有效的图片、GIF 或视频")
+            FeedbackCenter.shared.show("请选择有效的图片、GIF 或视频", kind: .info)
             return false
         }
         let name = "\(UUID().uuidString).\(ext.isEmpty ? (isVideo ? "mp4" : "jpg") : ext)"
@@ -68,7 +68,7 @@ final class CustomSongCoverStore: ObservableObject {
         do {
             try FileManager.default.copyItem(at: url, to: dest)
         } catch {
-            ToastCenter.shared.show("自定义封面保存失败")
+            FeedbackCenter.shared.show("自定义封面保存失败", kind: .failure)
             return false
         }
         if let old = entries[track.playbackKey] {
@@ -76,7 +76,7 @@ final class CustomSongCoverStore: ObservableObject {
         }
         entries[track.playbackKey] = Entry(file: name, isVideo: isVideo, isGIF: isGIF)
         persist()
-        ToastCenter.shared.show("自定义封面已保存")
+        FeedbackCenter.shared.show("自定义封面已保存", kind: .success)
         return true
     }
 
@@ -85,7 +85,7 @@ final class CustomSongCoverStore: ObservableObject {
         try? FileManager.default.removeItem(at: fileURL(old))
         entries[track.playbackKey] = nil
         persist()
-        ToastCenter.shared.show("已恢复默认封面")
+        FeedbackCenter.shared.show("已恢复默认封面", kind: .success)
     }
 
     private func persist() {
@@ -266,14 +266,14 @@ struct CustomCoverPickerSheet: View {
         let type = item.supportedContentTypes.first
         let ext = type?.preferredFilenameExtension ?? "jpg"
         guard let data = try? await item.loadTransferable(type: Data.self) else {
-            ToastCenter.shared.show("自定义封面保存失败")
+            FeedbackCenter.shared.show("自定义封面保存失败", kind: .failure)
             return
         }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("cover-\(UUID().uuidString).\(ext)")
         do {
             try data.write(to: temp)
         } catch {
-            ToastCenter.shared.show("自定义封面保存失败")
+            FeedbackCenter.shared.show("自定义封面保存失败", kind: .failure)
             return
         }
         defer { try? FileManager.default.removeItem(at: temp) }

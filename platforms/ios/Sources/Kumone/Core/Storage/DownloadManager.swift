@@ -107,7 +107,7 @@ final class DownloadManager: NSObject, ObservableObject {
         let normalized = track.normalizedForLXPlayback()
         let key = normalized.playbackKey
         guard record(for: normalized) == nil else {
-            ToastCenter.shared.show("歌曲已经下载")
+            FeedbackCenter.shared.show("歌曲已经下载", kind: .info)
             return
         }
         guard tasks[key] == nil else { return }
@@ -116,7 +116,7 @@ final class DownloadManager: NSObject, ObservableObject {
         activeDownloads[key] = ActiveDownload(id: key, track: normalized,
                                               requestedQuality: requestedQuality,
                                               fraction: nil)
-        ToastCenter.shared.show("正在解析并下载 \(normalized.name)")
+        FeedbackCenter.shared.show("正在解析并下载 \(normalized.name)", kind: .info)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -145,11 +145,11 @@ final class DownloadManager: NSObject, ObservableObject {
                                   fileName: fileName, createdAt: Date())
                 records.insert(item, at: 0)
                 save()
-                ToastCenter.shared.show("已下载 \(normalized.name)")
+                FeedbackCenter.shared.show("已下载 \(normalized.name)", kind: .success)
             } catch is CancellationError {
                 // A cancelled task is silent; the user can start it again.
             } catch {
-                ToastCenter.shared.show("下载失败：\(error.localizedDescription)")
+                FeedbackCenter.shared.show("下载失败：\(error.localizedDescription)", kind: .failure)
             }
         }
         tasks[key] = task

@@ -272,7 +272,7 @@ struct ProviderWebLoginSheet: View {
             try await onSignIn(cookie)
             isReadingCookies = false
             statusMessage = "\(provider.title)登录成功"
-            ToastCenter.shared.show("\(provider.title)登录成功")
+            FeedbackCenter.shared.show("\(provider.title)登录成功", kind: .success)
             dismiss()
         } catch {
             isReadingCookies = false

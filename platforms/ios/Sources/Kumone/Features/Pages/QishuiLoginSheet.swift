@@ -275,7 +275,7 @@ struct QishuiLoginSheet: View {
                             do {
                                 _ = try await QishuiAuthService.shared.signIn(cookie: cookie)
                                 guard generation == loginGeneration else { return }
-                                ToastCenter.shared.show("汽水音乐登录成功")
+                                FeedbackCenter.shared.show("汽水音乐登录成功", kind: .success)
                                 pollTask = nil
                                 dismiss()
                                 return

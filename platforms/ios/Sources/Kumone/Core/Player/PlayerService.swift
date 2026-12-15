@@ -430,7 +430,7 @@ final class PlayerService: ObservableObject {
         default:
             let key = ["qq", "qqmusic", "qq-music"].contains(source) ? "tx" : (source == "kugou" ? "kg" : source)
             guard let platform = LXCatalogPlatform(rawValue: key) else {
-                ToastCenter.shared.show("暂不支持打开该平台的歌手页")
+                FeedbackCenter.shared.show("暂不支持打开该平台的歌手页", kind: .failure)
                 return nil
             }
             // Tracks carry the platform-native singer id (QQ mid /
@@ -1102,7 +1102,7 @@ final class PlayerService: ObservableObject {
             level: .warning, category: "播放链",
             message: "引擎链失败，已回退兼容模式：《\(track.name)》",
             detail: "原因：\(reason)\n回退后按兼容模式（AVPlayer + 处理 tap）重新解析，本曲封顶 320k 以保证处理生效；其他歌曲不受影响。")
-        ToastCenter.shared.show("引擎链失败，已回退兼容模式")
+        FeedbackCenter.shared.show("引擎链失败，已回退兼容模式", kind: .failure)
         let resumeAt = progress > 3 ? progress : nil
         startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
                      preserveTrackQualityOverride: true,
@@ -2453,7 +2453,7 @@ final class PlayerService: ObservableObject {
         if playNow {
             advanceToNext(userInitiated: true)
         } else {
-            ToastCenter.shared.show(String(localized: "已添加到下一首播放"))
+            FeedbackCenter.shared.show(String(localized: "已添加到下一首播放"), kind: .success)
             publishWidgetSnapshot()
 #if os(iOS)
             refreshLXPreResolves()
@@ -2513,13 +2513,13 @@ final class PlayerService: ObservableObject {
             var seedID: Int? = (source.isEmpty || ["wy", "163", "netease"].contains(source)) ? track.id : nil
             if seedID == nil { seedID = try? await NeteaseAPI.matchingSong(for: track, requireDuration: false)?.id }
             guard let seedID, let songs = try? await NeteaseAPI.similarSongs(id: seedID, limit: 20), !songs.isEmpty else {
-                ToastCenter.shared.show("没有找到相似歌曲")
+                FeedbackCenter.shared.show("没有找到相似歌曲", kind: .failure)
                 return
             }
             let existing = Set(activeQueue.map(\.playbackKey))
             let fresh = songs.map { $0.normalizedForLXPlayback() }.filter { !existing.contains($0.playbackKey) }
             insertPlayNextEntries(fresh)
-            ToastCenter.shared.show("已添加 \(fresh.count) 首相似歌曲到下一首播放")
+            FeedbackCenter.shared.show("已添加 \(fresh.count) 首相似歌曲到下一首播放", kind: .success)
 #if os(iOS)
             refreshLXPreResolves()
 #endif
@@ -2943,7 +2943,7 @@ final class PlayerService: ObservableObject {
 #if os(iOS)
         if SettingsManager.shared.homeRecommendationMode == .lx,
            LXSourceStore.shared.selectedSource == nil {
-            ToastCenter.shared.show("请先在设置 → 自定义音源中启用一个音源")
+            FeedbackCenter.shared.show("请先在设置 → 自定义音源中启用一个音源", kind: .failure)
             return
         }
 #endif
@@ -2980,7 +2980,7 @@ final class PlayerService: ObservableObject {
 #if os(iOS)
         if SettingsManager.shared.homeRecommendationMode == .lx {
             guard LXSourceStore.shared.selectedSource != nil else {
-                ToastCenter.shared.show("请先在设置 → 自定义音源中启用一个音源")
+                FeedbackCenter.shared.show("请先在设置 → 自定义音源中启用一个音源", kind: .failure)
                 endHandoffBackgroundTask(reason: "漫游取歌失败")
                 return
             }
@@ -2998,7 +2998,7 @@ final class PlayerService: ObservableObject {
                 }
             }
             guard !fmUpcoming.isEmpty else {
-                ToastCenter.shared.show("LX 漫游暂时没有歌曲，请检查网络或更换推荐平台")
+                FeedbackCenter.shared.show("LX 漫游暂时没有歌曲，请检查网络或更换推荐平台", kind: .failure)
                 endHandoffBackgroundTask(reason: "漫游取歌失败")
                 return
             }
@@ -3014,7 +3014,7 @@ final class PlayerService: ObservableObject {
                     break
                 }
                 if attempt == 2 {
-                    ToastCenter.shared.show(String(localized: "获取私人漫游数据失败"))
+                    FeedbackCenter.shared.show(String(localized: "获取私人漫游数据失败"), kind: .failure)
                     endHandoffBackgroundTask(reason: "漫游取歌失败")
                     return
                 }
@@ -3062,7 +3062,7 @@ final class PlayerService: ObservableObject {
         switch repeatMode {
         case .off:
             if userInitiated {
-                ToastCenter.shared.show(String(localized: "已经是最后一首了"))
+                FeedbackCenter.shared.show(String(localized: "已经是最后一首了"), kind: .info)
             } else if autoPlayEnabled, autoPlayAvailable {
                 // AutoPlay: fetch the next similar batch and keep
                 // playing; a failed fetch stops with the real
@@ -3185,9 +3185,9 @@ final class PlayerService: ObservableObject {
         let batch = Array(fresh.prefix(15))
         guard !batch.isEmpty else {
             if let failureReason {
-                ToastCenter.shared.show("自动续播取歌失败：\(failureReason)")
+                FeedbackCenter.shared.show("自动续播取歌失败：\(failureReason)", kind: .failure)
             } else {
-                ToastCenter.shared.show("自动续播没有找到新的相似歌曲")
+                FeedbackCenter.shared.show("自动续播没有找到新的相似歌曲", kind: .failure)
             }
             return 0
         }
@@ -3904,7 +3904,7 @@ final class PlayerService: ObservableObject {
                 level: .error, category: "后台衔接",
                 message: "连续衔接失败，已停下队列",
                 detail: "《\(track.name)》：\(reason)\n连续失败 \(consecutiveFailures) 首，不再自动跳过。")
-            ToastCenter.shared.show("连续多首播放失败，已停止播放")
+            FeedbackCenter.shared.show("连续多首播放失败，已停止播放", kind: .failure)
             stopAfterPlaybackFailure()
             return
         }
@@ -4031,7 +4031,7 @@ final class PlayerService: ObservableObject {
                     level: .error, category: "播放换源",
                     message: "《\(track.name)》换源四轮仍失败，已停止播放",
                     detail: reason)
-                ToastCenter.shared.show("《\(track.name)》音源不可用，已停止播放")
+                FeedbackCenter.shared.show("《\(track.name)》音源不可用，已停止播放", kind: .failure)
                 stopAfterPlaybackFailure()
             }
             return
@@ -4043,7 +4043,7 @@ final class PlayerService: ObservableObject {
             detail: "\(reason)\n地址主机：\(url.host ?? "-")"
         )
         let shortReason = reason.count > 40 ? String(reason.prefix(40)) + "…" : reason
-        ToastCenter.shared.show("音源地址无法播放（\(shortReason)），正在换源重试")
+        FeedbackCenter.shared.show("音源地址无法播放（\(shortReason)），正在换源重试", kind: .failure)
         let resumeAt = progress > 3 ? progress : nil
         startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
                      preserveTrackQualityOverride: true,
@@ -4413,7 +4413,7 @@ final class PlayerService: ObservableObject {
         guard !Task.isCancelled, isStillValid() else { return .superseded }
         var notices: [String] = []
         func notice(_ text: String) {
-            if announce { ToastCenter.shared.show(text) } else { notices.append(text) }
+            if announce { FeedbackCenter.shared.show(text, kind: .info) } else { notices.append(text) }
         }
         // 同一首歌 30 秒内被反复解析时强制停下：试听/解密每次都是新地址，URL 去重会失效。
         let burstKey = track.playbackKey
@@ -4705,7 +4705,7 @@ final class PlayerService: ObservableObject {
         let stream: ResolvedStream
         if let consumed {
             stream = consumed.stream
-            for notice in stream.notices { ToastCenter.shared.show(notice) }
+            for notice in stream.notices { FeedbackCenter.shared.show(notice, kind: .info) }
         } else {
             let resolution = await resolveStream(
                 for: track, requestedQuality: requestedQuality, announce: true
@@ -4725,7 +4725,7 @@ final class PlayerService: ObservableObject {
                         message: "《\(track.name)》30 秒内反复解析 \(count) 次，已停止自动换源",
                         detail: "试听/解密地址每次都不同，URL 去重失效；请检查音源或稍后手动重播。"
                     )
-                    ToastCenter.shared.show("音源反复返回试听片段，已停止自动换源")
+                    FeedbackCenter.shared.show("音源反复返回试听片段，已停止自动换源", kind: .failure)
                     stopAfterPlaybackFailure()
                 }
                 return
@@ -4733,7 +4733,7 @@ final class PlayerService: ObservableObject {
                 if currentStartWasAutoAdvance {
                     skipAfterHandoffFailure(track: track, reason: "没有可用的播放音源")
                 } else {
-                    ToastCenter.shared.show("请先登录账号或在设置 → LX 音源中选择播放音源")
+                    FeedbackCenter.shared.show("请先登录账号或在设置 → LX 音源中选择播放音源", kind: .failure)
                     stopAfterPlaybackFailure()
                 }
                 return
@@ -4758,13 +4758,13 @@ final class PlayerService: ObservableObject {
                     DiagnosticLogStore.shared.append(
                         level: .error, category: "Playback",
                         message: "播放失败", detail: error.localizedDescription)
-                    ToastCenter.shared.show("《\(track.name)》播放失败：\(error.localizedDescription)")
+                    FeedbackCenter.shared.show("《\(track.name)》播放失败：\(error.localizedDescription)", kind: .failure)
                     stopAfterPlaybackFailure()
                 }
                 return
             case .noURL(let detail):
                 consecutiveFailures += 1
-                ToastCenter.shared.show(String(localized: "《\(track.name)》无法播放\(detail.map { "：\($0)" } ?? "")"))
+                FeedbackCenter.shared.show(String(localized: "《\(track.name)》无法播放\(detail.map { "：\($0)" } ?? "")"), kind: .failure)
                 if consecutiveFailures < 5 {
                     if currentStartWasAutoAdvance {
                         DiagnosticLogStore.shared.append(
@@ -4808,7 +4808,7 @@ final class PlayerService: ObservableObject {
                              for: track)
         if stream.trialInfo {
             isTrial = true
-            ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
+            FeedbackCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"), kind: .info)
         }
 #endif
 
@@ -5017,7 +5017,7 @@ final class PlayerService: ObservableObject {
                         "地址：\(urlHost) · .\(urlExtension)",
                     ].joined(separator: "\n")
                 )
-                ToastCenter.shared.show("音源返回的是试听片段，正在换源重试")
+                FeedbackCenter.shared.show("音源返回的是试听片段，正在换源重试", kind: .info)
                 self.startPlaying(track, indexUnchanged: true, resumeAt: nil, preserveTrackQualityOverride: true,
                                   autoAdvance: self.currentStartWasAutoAdvance)
                 return
@@ -5071,7 +5071,7 @@ final class PlayerService: ObservableObject {
             // it here without a second toast.
             let qualityNoticeEnabled = UserDefaults.standard.object(forKey: "moumusic.qualityDowngradeNotice") as? Bool ?? true
             if wasDowngraded, qualityNoticeEnabled {
-                ToastCenter.shared.show("这首歌没有「\(requestedQuality.displayName)」音源（需歌曲本身提供且账号有对应会员），已按 \(usedLabel) 播放")
+                FeedbackCenter.shared.show("这首歌没有「\(requestedQuality.displayName)」音源（需歌曲本身提供且账号有对应会员），已按 \(usedLabel) 播放", kind: .info)
             }
 #endif
             // The spectrum tap also carries compat-mode processing:
@@ -5758,7 +5758,7 @@ final class PlayerService: ObservableObject {
                 }
             } else {
                 ListeningSyncStore.shared.recordFailure()
-                ToastCenter.shared.show("网易云听歌时长上报未确认，本次不自动重试")
+                FeedbackCenter.shared.show("网易云听歌时长上报未确认，本次不自动重试", kind: .failure)
             }
         }
     }
@@ -5838,7 +5838,7 @@ final class PlayerService: ObservableObject {
                 guard let resolved = try await resolve(context) else { return }
                 play(tracks: resolved.tracks, source: resolved.source, context: context)
             } catch {
-                ToastCenter.shared.show(error.localizedDescription)
+                FeedbackCenter.shared.show(error.localizedDescription, kind: .failure)
             }
         }
     }

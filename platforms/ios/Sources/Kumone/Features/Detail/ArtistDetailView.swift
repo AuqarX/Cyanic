@@ -194,11 +194,11 @@ struct ArtistDetailView: View {
                 systemImage: isFollowed ? "star.fill" : "star"
             ) {
                 if isUpdatingFollow {
-                    ToastCenter.shared.show(String(localized: "正在更新关注状态"))
+                    FeedbackCenter.shared.show(String(localized: "正在更新关注状态"), kind: .info)
                 } else if account.isLoggedIn {
                     toggleFollow()
                 } else {
-                    ToastCenter.shared.show(String(localized: "登录后可关注歌手"))
+                    FeedbackCenter.shared.show(String(localized: "登录后可关注歌手"), kind: .failure)
                 }
             },
             ArtistMenuItem(
@@ -208,7 +208,7 @@ struct ArtistDetailView: View {
                 showsDividerBefore: true
             ) {
                 if hotSongs.isEmpty {
-                    ToastCenter.shared.show(String(localized: "暂无热门歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无热门歌曲"), kind: .failure)
                 } else {
                     playHot(shuffled: false)
                 }
@@ -219,7 +219,7 @@ struct ArtistDetailView: View {
                 systemImage: "shuffle"
             ) {
                 if hotSongs.isEmpty {
-                    ToastCenter.shared.show(String(localized: "暂无热门歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无热门歌曲"), kind: .failure)
                 } else {
                     playHot(shuffled: true)
                 }
@@ -230,7 +230,14 @@ struct ArtistDetailView: View {
                 systemImage: "arrow.clockwise",
                 showsDividerBefore: true
             ) {
-                Task { await load() }
+                Task {
+                    await load()
+                    if errorMessage != nil {
+                        FeedbackCenter.shared.show("刷新失败，已保留当前内容", kind: .failure)
+                    } else {
+                        FeedbackCenter.shared.show("已刷新", kind: .success)
+                    }
+                }
             }
         ]
     }
@@ -310,7 +317,7 @@ struct ArtistDetailView: View {
                     if account.isLoggedIn {
                         toggleFollow()
                     } else {
-                        ToastCenter.shared.show(String(localized: "登录后可关注歌手"))
+                        FeedbackCenter.shared.show(String(localized: "登录后可关注歌手"), kind: .failure)
                     }
                 }
             ],

@@ -37,7 +37,7 @@ struct EqualizerView: View {
             TextField("预设名称", text: $presetName)
             Button("保存") {
                 guard equalizer.saveCustomPreset(name: presetName) else {
-                    ToastCenter.shared.show("请输入预设名称")
+                    FeedbackCenter.shared.show("请输入预设名称", kind: .failure)
                     return
                 }
                 presetName = ""

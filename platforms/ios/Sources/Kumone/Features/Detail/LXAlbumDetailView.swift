@@ -231,14 +231,14 @@ struct LXAlbumDetailView: View {
         var items: [ArtistMenuItem] = [
             ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
                 if model.tracks.isEmpty {
-                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
                 } else {
                     playAll(shuffled: false)
                 }
             },
             ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
                 if model.tracks.isEmpty {
-                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
                 } else {
                     playAll(shuffled: true)
                 }
@@ -256,7 +256,7 @@ struct LXAlbumDetailView: View {
         #if os(iOS)
         items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle") {
             if filteredTracks.isEmpty {
-                ToastCenter.shared.show(String(localized: "暂无可下载歌曲"))
+                FeedbackCenter.shared.show(String(localized: "暂无可下载歌曲"), kind: .failure)
             } else {
                 showBatchDownload = true
             }
@@ -273,6 +273,11 @@ struct LXAlbumDetailView: View {
                 await model.load(source: source, albumID: albumID,
                                  albumName: albumName, artistName: artistName,
                                  force: true)
+                if model.errorMessage != nil {
+                    FeedbackCenter.shared.show("刷新失败，已保留当前内容", kind: .failure)
+                } else {
+                    FeedbackCenter.shared.show("已刷新", kind: .success)
+                }
             }
         })
 

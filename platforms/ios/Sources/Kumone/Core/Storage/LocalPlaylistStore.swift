@@ -243,12 +243,12 @@ final class LocalPlaylistStore: ObservableObject {
         guard let index = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         let key = trackKey(track)
         guard !playlists[index].tracks.contains(where: { trackKey($0) == key }) else {
-            ToastCenter.shared.show("歌曲已经在这个歌单中")
+            FeedbackCenter.shared.show("歌曲已经在这个歌单中", kind: .info)
             return
         }
         playlists[index].tracks.append(track)
         persist()
-        ToastCenter.shared.show("已添加到「\(playlists[index].name)」")
+        FeedbackCenter.shared.show("已添加到「\(playlists[index].name)」", kind: .success)
     }
 
     /// Adds a group of tracks while preserving the order supplied by the caller.

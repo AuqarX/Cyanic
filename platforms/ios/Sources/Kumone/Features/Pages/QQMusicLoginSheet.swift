@@ -95,7 +95,7 @@ struct QQMusicLoginSheet: View {
                 try await qqMusic.signIn(cookie: cookie)
                 cookie = ""
                 isSigningIn = false
-                ToastCenter.shared.show("QQ 音乐账号登录成功")
+                FeedbackCenter.shared.show("QQ 音乐账号登录成功", kind: .success)
                 dismiss()
             } catch {
                 isSigningIn = false

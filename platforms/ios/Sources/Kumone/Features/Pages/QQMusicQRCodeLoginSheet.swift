@@ -216,7 +216,7 @@ struct QQMusicQRCodeLoginSheet: View {
                         case .success(let cookie):
                             try await qqMusic.signInFromQR(cookie: cookie)
                             guard generation == loginGeneration else { return }
-                            ToastCenter.shared.show("QQ 音乐账号同步成功")
+                            FeedbackCenter.shared.show("QQ 音乐账号同步成功", kind: .info)
                             pollTask = nil
                             dismiss()
                             return

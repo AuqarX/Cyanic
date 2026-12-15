@@ -25,8 +25,8 @@ struct SongCommentsSheet: View {
     @State private var draft = ""
     @State private var canPost = false
     @State private var isPosting = false
-    @State private var postStatus: String?
     @State private var postStatusIsError = false
+    @State private var backdropImage: PlatformImage?
     @State private var showWebComment = false
     @State private var needsWebComment = false
 
@@ -51,23 +51,14 @@ struct SongCommentsSheet: View {
                     emptyState(title: "暂无评论", detail: nil, icon: "text.bubble")
                 } else {
                     VStack(spacing: 0) {
+                        // 系统液态玻璃分段滑块（与资料库/搜索分类同款）：
+                        // 可点选可拖动、松手吸附，两段等宽。
                         Picker("评论排序", selection: $sort) {
                             ForEach(Sort.allCases) { item in
                                 Text(item.title).tag(item)
                             }
                         }
                         .pickerStyle(.segmented)
-                        .tint(Theme.accent)
-                        .mouMaterialBackground(.ultraThinMaterial, in: Capsule(style: .continuous))
-                        .overlay {
-                            Capsule(style: .continuous)
-                                .stroke(.white.opacity(0.18), lineWidth: 1)
-                        }
-                        // Keep the selection binding, but replace the stock
-                        // segmented chrome with a liquid-glass control.
-                        .opacity(0)
-                        .allowsHitTesting(false)
-                        .overlay { sortPickerGlass }
                         .padding(.horizontal)
                         .padding(.vertical, 10)
 
@@ -98,20 +89,16 @@ struct SongCommentsSheet: View {
                                     .font(.body)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            .padding(.vertical, 4)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 12)
-                            .mouMaterialBackground(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .stroke(.white.opacity(0.14), lineWidth: 1)
-                            }
+                            .liquidGlassSurface(cornerRadius: 18)
                             .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
                             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                             .listRowBackground(Color.clear)
                         }
                         .listStyle(.plain)
                         .scrollContentBackground(.hidden)
+                        .animation(.easeInOut(duration: 0.2), value: sort)
                     }
                 }
             }
@@ -123,58 +110,40 @@ struct SongCommentsSheet: View {
                 }
             }
         }
-        .task(id: "\(track.playbackKey)-\(retryToken)-\(sort.rawValue)") { await loadComments() }
-        .refreshable { await loadComments() }
+        .task(id: "\(track.playbackKey)-\(retryToken)") { await loadComments() }
+        .refreshable { await refreshComments() }
+        .presentationBackground { commentsBackdrop }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             commentComposer
         }
         .presentationDetents([.medium, .large])
     }
 
-    private var sortPickerGlass: some View {
-        HStack(spacing: 4) {
-            ForEach(Sort.allCases) { item in
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        sort = item
-                    }
-                } label: {
-                    Text(item.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(sort == item ? .primary : .secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background {
-                            if sort == item {
-                                Capsule(style: .continuous)
-                                    .fill(.thinMaterial)
-                                    .overlay {
-                                        Capsule(style: .continuous)
-                                            .fill(Theme.accent.opacity(0.16))
-                                    }
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
+    /// 沉浸模糊封面背景（与播放页同源封面，静态模糊一次）。
+    private var commentsBackdrop: some View {
+        Group {
+            if let backdropImage {
+                Image(platformImage: backdropImage)
+                    .resizable()
+                    .scaledToFill()
+                    .blur(radius: 60)
+                    .scaleEffect(1.2)
+                    .overlay(Color.black.opacity(0.22))
+            } else {
+                Color.clear.background(.regularMaterial)
             }
         }
-        .padding(4)
-        .mouMaterialBackground(.ultraThinMaterial, in: Capsule(style: .continuous))
-        .overlay {
-            Capsule(style: .continuous)
-                .stroke(.white.opacity(0.18), lineWidth: 1)
+        .ignoresSafeArea()
+        .task(id: track.playbackKey) {
+            guard let url = URL(string: track.album.picUrl) else { return }
+            backdropImage = await ImageCache.shared.image(for: url)
         }
-        .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
     }
 
     private var commentComposer: some View {
         VStack(spacing: 6) {
-            if let postStatus {
-                Text(postStatus)
-                    .font(.caption)
-                    .foregroundStyle(postStatusIsError ? .red : .secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if postStatusIsError, needsWebComment, let songID = neteaseSongID {
+            if postStatusIsError {
+                if needsWebComment, let songID = neteaseSongID {
                     Button {
                         showWebComment = true
                     } label: {
@@ -198,11 +167,7 @@ struct SongCommentsSheet: View {
                         .textFieldStyle(.plain)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .stroke(.white.opacity(0.14), lineWidth: 1)
-                        }
+                        .liquidGlassSurface(cornerRadius: 22)
 
                     Button {
                         Task { await postComment() }
@@ -230,22 +195,23 @@ struct SongCommentsSheet: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .foregroundStyle(.primary)
-                .mouMaterialBackground(.thinMaterial, in: Capsule(style: .continuous))
-                .overlay {
-                    Capsule(style: .continuous)
-                        .stroke(.white.opacity(0.16), lineWidth: 1)
-                }
+                .liquidGlassSurface(cornerRadius: 22)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .mouMaterialBackground(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(.white.opacity(0.16), lineWidth: 1)
-        }
+        .liquidGlassSurface(cornerRadius: 24)
         .padding(.horizontal, 8)
         .padding(.bottom, 8)
+    }
+
+    private func refreshComments() async {
+        await loadComments()
+        if error != nil {
+            FeedbackCenter.shared.show("评论刷新失败", kind: .failure)
+        } else {
+            FeedbackCenter.shared.show("已刷新", kind: .success)
+        }
     }
 
     private func loadComments() async {
@@ -254,7 +220,7 @@ struct SongCommentsSheet: View {
         hotComments = []
         latestComments = []
         metadataNotice = nil
-        postStatus = nil
+        postStatusIsError = false
         needsWebComment = false
         canPost = MeloXNeteaseDirectClient.shared.isLoggedIn
 
@@ -264,9 +230,10 @@ struct SongCommentsSheet: View {
             let neteaseID = try await resolveNeteaseSongID(sourceIsNetease: sourceIsNetease)
             neteaseSongID = neteaseID
 
+            // 一次拉取同时带热门与最新两组，切换分段只换展示不重拉。
             let response = try await NeteaseAPI.comments(
                 for: neteaseID,
-                order: sort == .hot ? .hot : .latest
+                order: .hot
             )
             hotComments = uniqueComments((response.topComments + response.hotComments).map(DisplayComment.init))
             latestComments = uniqueComments(response.comments.map(DisplayComment.init))
@@ -297,32 +264,32 @@ struct SongCommentsSheet: View {
         let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty else { return }
         guard let neteaseSongID else {
-            postStatus = "当前歌曲未匹配到网易云，暂时无法发表评论。"
             postStatusIsError = true
+            FeedbackCenter.shared.show("当前歌曲未匹配到网易云，暂时无法发表评论", kind: .failure)
             return
         }
 
         isPosting = true
-        postStatus = nil
+        postStatusIsError = false
         defer { isPosting = false }
 
         do {
             try await NeteaseAPI.addComment(songID: neteaseSongID, content: content)
             draft = ""
             await loadComments()
-            postStatus = "评论已发送到网易云。"
             postStatusIsError = false
             needsWebComment = false
+            FeedbackCenter.shared.show("评论已发送", kind: .success)
         } catch is CancellationError {
             return
         } catch {
             let message = error.localizedDescription
             let rejected = message.contains("更换设备") || message.contains("安全验证")
             needsWebComment = rejected
-            postStatus = rejected
-                ? "网易云拦截了第三方客户端直接发表评论，需要先完成一次设备安全验证。点下面用网页版发表即可。"
-                : message
             postStatusIsError = true
+            FeedbackCenter.shared.show(
+                rejected ? "网易云拦截了第三方发表评论，请用下方网页版发表" : "发表失败：\(message)",
+                kind: .failure)
             canPost = MeloXNeteaseDirectClient.shared.isLoggedIn
         }
     }

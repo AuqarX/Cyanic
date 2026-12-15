@@ -11,7 +11,7 @@ public struct IOSMainWindow: View {
     @StateObject private var qqMusic = QQMusicSessionStore.shared
     @StateObject private var kugou = KugouSessionStore.shared
     @StateObject private var qishui = QishuiSessionStore.shared
-    @StateObject private var toasts = ToastCenter.shared
+    @StateObject private var feedback = FeedbackCenter.shared
     @ObservedObject private var deviceReporter = DeviceReporter.shared
     @StateObject private var dockVisibility = BottomDockVisibilityStore.shared
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
@@ -79,7 +79,7 @@ public struct IOSMainWindow: View {
             .environmentObject(settings)
             .environmentObject(qqMusic)
             .environmentObject(kugou)
-            .environmentObject(toasts)
+            .environmentObject(feedback)
             // MeloX 歌词体系的 @Observable 环境在 App 根注入一份（镜像
             // MeloX 在 App 根注入 AppSettings 的做法）：任何 sheet、
             // fullScreenCover、push 出的二级页都能读到，不再依赖各
@@ -284,7 +284,7 @@ public struct IOSMainWindow: View {
             // The duration-based spring overload is iOS 17+. Use the
             // response/damping form so the iOS 16 deployment can compile and
             // retain the same toast motion.
-            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: toasts.current)
+            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: feedback.current)
     }
 
     /// 冷启动预热：主界面首帧出现后在根视图的 task 里异步执行，
@@ -461,18 +461,12 @@ public struct IOSMainWindow: View {
         .overlay(alignment: .top) {
             toastOverlay
         }
-        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: toasts.current)
+        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: feedback.current)
     }
 
     @ViewBuilder
     private var toastOverlay: some View {
-        if let toast = toasts.current {
-            ToastView(toast: toast)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .padding(.top, 8)
-                .padding(.horizontal, 56)
-                .allowsHitTesting(false)
-        }
+        FeedbackBannerOverlay()
     }
 
     private var padLayoutAnimation: Animation {
@@ -1040,17 +1034,14 @@ public struct IOSMainWindow: View {
                 // Playback failures used to be visible only from the main
                 // window. Keep them visible above the song, lyrics, and
                 // immersive now-playing pages as well.
-                if let toast = toasts.current {
-                    PlaybackToastOverlay(toast: toast)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
+                if feedback.current != nil {
+                    FeedbackBannerOverlay()
+                        .padding(.top, 4)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .zIndex(1000)
-                        .allowsHitTesting(false)
-                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: toasts.current)
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: feedback.current)
         }
     }
 
@@ -1559,35 +1550,6 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
     }
 }
 
-private struct PlaybackToastOverlay: View {
-    let toast: Toast
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.body.weight(.semibold))
-                .foregroundStyle(Theme.accent)
-
-            Text(toast.message)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.leading)
-                .lineLimit(4)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-        .frame(maxWidth: 440, alignment: .leading)
-        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(.white.opacity(0.18), lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(Text(toast.message))
-    }
-}
 
 
 #endif

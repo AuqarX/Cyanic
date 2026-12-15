@@ -711,6 +711,7 @@ struct LibraryView: View {
             }
             Button("删除歌单", role: .destructive) {
                 store.delete(id: playlist.id)
+                FeedbackCenter.shared.show("已删除歌单", kind: .success)
             }
         case .favorite(let item):
             Button {
@@ -831,7 +832,7 @@ struct LibraryView: View {
     private func playPlaylistEntry(_ entry: LibraryPlaylistEntry, next: Bool) async {
         let tracks = await fetchPlaylistTracks(entry)
         guard !tracks.isEmpty else {
-            ToastCenter.shared.show(String(localized: "暂时无法读取这张歌单的歌曲"))
+            FeedbackCenter.shared.show(String(localized: "暂时无法读取这张歌单的歌曲"), kind: .failure)
             return
         }
         if next {
@@ -844,12 +845,12 @@ struct LibraryView: View {
     private func importPlaylistEntry(_ entry: LibraryPlaylistEntry) async {
         let tracks = await fetchPlaylistTracks(entry)
         guard !tracks.isEmpty else {
-            ToastCenter.shared.show(String(localized: "暂时无法读取这张歌单的歌曲"))
+            FeedbackCenter.shared.show(String(localized: "暂时无法读取这张歌单的歌曲"), kind: .failure)
             return
         }
         _ = store.create(name: entry.name, tracks: tracks,
                          coverURL: entry.coverURL, sourceName: entry.platform?.displayName)
-        ToastCenter.shared.show(String(localized: "已导入为本地歌单"))
+        FeedbackCenter.shared.show(String(localized: "已导入为本地歌单"), kind: .success)
     }
 
     /// Track fetch for long-press play/import, using the same
@@ -1160,7 +1161,7 @@ struct LibraryView: View {
     private func playArtistEntry(_ entry: LibraryArtistEntry) async {
         let tracks = await fetchArtistTracks(entry)
         guard !tracks.isEmpty else {
-            ToastCenter.shared.show(String(localized: "暂时无法读取该歌手的歌曲"))
+            FeedbackCenter.shared.show(String(localized: "暂时无法读取该歌手的歌曲"), kind: .failure)
             return
         }
         player.play(tracks: tracks, source: .none)
@@ -1204,7 +1205,7 @@ struct LibraryView: View {
 
     private func unfollowArtist(_ entry: LibraryArtistEntry) async {
         guard let artistID = entry.artistID, !artistID.isEmpty else {
-            ToastCenter.shared.show(String(localized: "未能识别该歌手在该平台的账号"))
+            FeedbackCenter.shared.show(String(localized: "未能识别该歌手在该平台的账号"), kind: .failure)
             return
         }
         OfficialCollectionsService.setEntityCollected(
@@ -1477,7 +1478,7 @@ struct LibraryView: View {
     private func playAlbumEntry(_ entry: LibraryAlbumEntry, next: Bool) async {
         let tracks = await fetchAlbumTracks(entry)
         guard !tracks.isEmpty else {
-            ToastCenter.shared.show(String(localized: "暂时无法读取这张专辑的歌曲"))
+            FeedbackCenter.shared.show(String(localized: "暂时无法读取这张专辑的歌曲"), kind: .failure)
             return
         }
         if next {
@@ -1490,12 +1491,12 @@ struct LibraryView: View {
     private func importAlbumEntry(_ entry: LibraryAlbumEntry) async {
         let tracks = await fetchAlbumTracks(entry)
         guard !tracks.isEmpty else {
-            ToastCenter.shared.show(String(localized: "暂时无法读取这张专辑的歌曲"))
+            FeedbackCenter.shared.show(String(localized: "暂时无法读取这张专辑的歌曲"), kind: .failure)
             return
         }
         _ = store.create(name: entry.name, tracks: tracks,
                          coverURL: entry.coverURL, sourceName: entry.platform.displayName)
-        ToastCenter.shared.show(String(localized: "已加入本地歌单"))
+        FeedbackCenter.shared.show(String(localized: "已加入本地歌单"), kind: .success)
     }
 
     private func fetchAlbumTracks(_ entry: LibraryAlbumEntry) async -> [Track] {
@@ -1509,7 +1510,7 @@ struct LibraryView: View {
 
     private func uncollectAlbum(_ entry: LibraryAlbumEntry) async {
         guard let albumID = entry.albumID, !albumID.isEmpty else {
-            ToastCenter.shared.show(String(localized: "未能识别这张专辑"))
+            FeedbackCenter.shared.show(String(localized: "未能识别这张专辑"), kind: .failure)
             return
         }
         OfficialCollectionsService.setEntityCollected(
@@ -1824,7 +1825,10 @@ struct LibraryView: View {
                     servedQuality: isCurrent ? player.servedQuality : nil,
                     isLocallyFavorite: favorites.contains(record.track),
                     isCloudFavorite: cloudFavorites.displayContains(record.track),
-                    onDeleteDownload: { downloads.delete(record) },
+                    onDeleteDownload: {
+                        downloads.delete(record)
+                        FeedbackCenter.shared.show("已删除下载", kind: .success)
+                    },
                     zoomSourceID: zoomRecordIDs.contains(record.id)
                         ? "album|wy|\(record.track.album.id)" : nil,
                     onPlayNext: { player.addToPlayNext(record.track) },

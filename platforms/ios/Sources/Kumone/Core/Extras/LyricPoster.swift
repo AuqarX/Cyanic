@@ -50,7 +50,7 @@ struct LyricPosterSheet: View {
                                 } else if selected.count < 6 {
                                     selected.insert(item.index)
                                 } else {
-                                    ToastCenter.shared.show("最多选择 6 句")
+                                    FeedbackCenter.shared.show("最多选择 6 句", kind: .info)
                                 }
                             } label: {
                                 HStack(spacing: 10) {

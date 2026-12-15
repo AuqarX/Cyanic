@@ -218,7 +218,14 @@ struct LXPlaylistDetailView: View {
                             DetailLoadingState(text: "正在载入歌单")
                         } else if let errorMessage = model.errorMessage {
                             ErrorStateView(message: errorMessage) {
-                                Task { await model.load(source: source, playlistID: playlistID, account: accountFingerprint, force: true) }
+                                Task {
+                await model.load(source: source, playlistID: playlistID, account: accountFingerprint, force: true)
+                if model.errorMessage != nil {
+                    FeedbackCenter.shared.show("刷新失败，已保留当前内容", kind: .failure)
+                } else {
+                    FeedbackCenter.shared.show("已刷新", kind: .success)
+                }
+            }
                             }
                             .frame(minHeight: 520)
                         }
@@ -359,14 +366,14 @@ struct LXPlaylistDetailView: View {
         var items: [ArtistMenuItem] = [
             ArtistMenuItem(id: "playAll", title: "播放全部", systemImage: "play.fill") {
                 guard let detail = model.detail, !detail.tracks.isEmpty else {
-                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
                     return
                 }
                 playAll(detail, shuffled: false)
             },
             ArtistMenuItem(id: "shuffle", title: "随机播放", systemImage: "shuffle") {
                 guard let detail = model.detail, !detail.tracks.isEmpty else {
-                    ToastCenter.shared.show(String(localized: "暂无可播放歌曲"))
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
                     return
                 }
                 playAll(detail, shuffled: true)
@@ -385,7 +392,7 @@ struct LXPlaylistDetailView: View {
         #if os(iOS)
         items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle") {
             if filteredTracks.isEmpty {
-                ToastCenter.shared.show(String(localized: "暂无可下载歌曲"))
+                FeedbackCenter.shared.show(String(localized: "暂无可下载歌曲"), kind: .failure)
             } else {
                 showBatchDownload = true
             }
@@ -398,7 +405,14 @@ struct LXPlaylistDetailView: View {
             systemImage: "arrow.clockwise",
             showsDividerBefore: true
         ) {
-            Task { await model.load(source: source, playlistID: playlistID, account: accountFingerprint, force: true) }
+            Task {
+                await model.load(source: source, playlistID: playlistID, account: accountFingerprint, force: true)
+                if model.errorMessage != nil {
+                    FeedbackCenter.shared.show("刷新失败，已保留当前内容", kind: .failure)
+                } else {
+                    FeedbackCenter.shared.show("已刷新", kind: .success)
+                }
+            }
         })
 
         return items
@@ -438,7 +452,7 @@ struct LXPlaylistDetailView: View {
     /// 本地收藏（官方订阅无意义）。
     private func toggleFavorite(_ detail: LXPlaylistDetail) {
         guard !collectBusy else {
-            ToastCenter.shared.show(String(localized: "正在更新收藏状态"))
+            FeedbackCenter.shared.show(String(localized: "正在更新收藏状态"), kind: .info)
             return
         }
         let target = !isFavorite
@@ -448,7 +462,7 @@ struct LXPlaylistDetailView: View {
                 kind: .playlist, source: source.rawValue, providerID: detail.id,
                 name: detail.name, coverURL: detail.coverURL,
                 subtitle: detail.author, collected: target)
-            ToastCenter.shared.show(target ? "已收藏歌单" : "已取消收藏")
+            FeedbackCenter.shared.show(target ? "已收藏歌单" : "已取消收藏", kind: .success)
             return
         }
         OfficialCollectionsService.setEntityCollected(

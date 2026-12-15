@@ -157,7 +157,7 @@ struct DeveloperFeedbackView: View {
                 Button { replyText = ""; replyTarget = item } label: { Label("回复", systemImage: "arrowshape.turn.up.left") }
                 Button {
                     UIPasteboard.general.string = item.userID
-                    ToastCenter.shared.show("设备码已复制")
+                    FeedbackCenter.shared.show("设备码已复制", kind: .success)
                 } label: { Label("设备码", systemImage: "doc.on.doc") }
                 Spacer()
                 Button(role: .destructive) { deleteTarget = item } label: { Label("删除", systemImage: "trash") }
@@ -177,7 +177,7 @@ struct DeveloperFeedbackView: View {
             items = result.items
             total = result.total
         } catch {
-            ToastCenter.shared.show((error as? BackendError)?.errorDescription ?? "反馈加载失败")
+            FeedbackCenter.shared.show((error as? BackendError)?.errorDescription ?? "反馈加载失败", kind: .failure)
         }
     }
 
@@ -195,10 +195,10 @@ struct DeveloperFeedbackView: View {
         do {
             try await MoumusicBackendAPI.devReplyFeedback(id: target.id, content: replyText.trimmingCharacters(in: .whitespacesAndNewlines))
             replyTarget = nil
-            ToastCenter.shared.show("已回复")
+            FeedbackCenter.shared.show("已回复", kind: .info)
             await reload()
         } catch {
-            ToastCenter.shared.show((error as? BackendError)?.errorDescription ?? "回复失败")
+            FeedbackCenter.shared.show((error as? BackendError)?.errorDescription ?? "回复失败", kind: .failure)
         }
     }
 
@@ -207,9 +207,9 @@ struct DeveloperFeedbackView: View {
             try await MoumusicBackendAPI.devDeleteFeedback(id: target.id)
             items.removeAll { $0.id == target.id }
             total = max(0, total - 1)
-            ToastCenter.shared.show("已删除")
+            FeedbackCenter.shared.show("已删除", kind: .success)
         } catch {
-            ToastCenter.shared.show((error as? BackendError)?.errorDescription ?? "删除失败")
+            FeedbackCenter.shared.show((error as? BackendError)?.errorDescription ?? "删除失败", kind: .failure)
         }
     }
 }
@@ -328,7 +328,7 @@ struct DeveloperDevicesView: View {
                 LabeledContent("播放歌曲", value: "\(d.playCount) 首")
                 Button("复制设备码") {
                     UIPasteboard.general.string = d.userID
-                    ToastCenter.shared.show("设备码已复制")
+                    FeedbackCenter.shared.show("设备码已复制", kind: .success)
                 }
             }
             Section("管理") {
@@ -369,11 +369,11 @@ struct DeveloperDevicesView: View {
     @MainActor private func run(_ name: String, _ d: MoumusicBackendAPI.DevDevice, _ action: () async throws -> Void) async {
         do {
             try await action()
-            ToastCenter.shared.show("操作成功")
+            FeedbackCenter.shared.show("操作成功", kind: .info)
             selected = nil
             await reload()
         } catch {
-            ToastCenter.shared.show((error as? BackendError)?.errorDescription ?? "操作失败")
+            FeedbackCenter.shared.show((error as? BackendError)?.errorDescription ?? "操作失败", kind: .failure)
         }
     }
 
@@ -385,7 +385,7 @@ struct DeveloperDevicesView: View {
             items = result.items
             total = result.total
         } catch {
-            ToastCenter.shared.show((error as? BackendError)?.errorDescription ?? "用户列表加载失败")
+            FeedbackCenter.shared.show((error as? BackendError)?.errorDescription ?? "用户列表加载失败", kind: .failure)
         }
     }
 

@@ -95,7 +95,7 @@ struct KugouLoginSheet: View {
                 try await kugou.signIn(cookie: cookie)
                 cookie = ""
                 isSigningIn = false
-                ToastCenter.shared.show("酷狗音乐账号登录成功")
+                FeedbackCenter.shared.show("酷狗音乐账号登录成功", kind: .success)
                 dismiss()
             } catch {
                 isSigningIn = false

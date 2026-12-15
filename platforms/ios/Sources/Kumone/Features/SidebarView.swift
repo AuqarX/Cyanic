@@ -84,9 +84,9 @@ struct SidebarView: View {
                     do {
                         try await NeteaseAPI.createPlaylist(name: name, isPrivate: false)
                         await account.refreshLibrary()
-                        ToastCenter.shared.show(String(localized: "歌单已创建"))
+                        FeedbackCenter.shared.show(String(localized: "歌单已创建"), kind: .success)
                     } catch {
-                        ToastCenter.shared.show(error.localizedDescription)
+                        FeedbackCenter.shared.show(error.localizedDescription, kind: .failure)
                     }
                 }
             }
@@ -119,8 +119,13 @@ struct SidebarView: View {
             if playlist.creator?.userId == account.profile?.userId {
                 Button("删除歌单", role: .destructive) {
                     Task {
-                        try? await NeteaseAPI.deletePlaylist(id: playlist.id)
-                        await account.refreshLibrary()
+                        do {
+                            try await NeteaseAPI.deletePlaylist(id: playlist.id)
+                            await account.refreshLibrary()
+                            FeedbackCenter.shared.show("已删除歌单", kind: .success)
+                        } catch {
+                            FeedbackCenter.shared.show("删除歌单失败：\(error.localizedDescription)", kind: .failure)
+                        }
                     }
                 }
             } else {

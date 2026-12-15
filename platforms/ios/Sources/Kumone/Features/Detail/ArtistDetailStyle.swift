@@ -1223,7 +1223,7 @@ struct ArtistTopBar: View {
         } else {
             Button {
                 Platform.copyToPasteboard(string: shareContent.copyText)
-                ToastCenter.shared.show(shareContent.hasOfficialLink ? "链接已复制" : shareCopiedToast)
+                FeedbackCenter.shared.show(shareContent.hasOfficialLink ? "链接已复制" : shareCopiedToast, kind: .success)
             } label: {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 16, weight: .semibold))
