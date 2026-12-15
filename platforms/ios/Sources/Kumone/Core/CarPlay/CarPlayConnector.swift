@@ -210,7 +210,7 @@ public final class CarPlayConnector: NSObject {
         let like = CPNowPlayingAddToLibraryButton(handler: { _ in
             guard let track = PlayerService.shared.currentTrack else { return }
             let isLiked = FavoritesStore.shared.toggle(track)
-            ToastCenter.shared.show(isLiked ? "已加入本地收藏" : "已取消本地收藏")
+            FeedbackCenter.shared.show(isLiked ? "已收藏" : "已取消收藏", kind: .success)
         })
         like.isEnabled = true
         like.isSelected = PlayerService.shared.currentTrack
@@ -465,18 +465,18 @@ public final class CarPlayConnector: NSObject {
     private func startHeartbeatMode() {
         let account = AccountStore.shared
         guard let likedList = account.likedSongsPlaylist else {
-            ToastCenter.shared.show(String(localized: "未找到我喜欢的音乐"))
+            FeedbackCenter.shared.show(String(localized: "未找到我喜欢的音乐"), kind: .failure)
             return
         }
         Task {
             guard let seed = account.likedTrackIDs.randomElement() else {
-                ToastCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"))
+                FeedbackCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"), kind: .info)
                 return
             }
             do {
                 let tracks = try await NeteaseAPI.intelligenceList(songID: seed, playlistID: likedList.id)
                 guard !tracks.isEmpty else {
-                    ToastCenter.shared.show(String(localized: "心动模式暂时不可用"))
+                    FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用"), kind: .failure)
                     return
                 }
                 PlayerService.shared.play(
@@ -484,9 +484,9 @@ public final class CarPlayConnector: NSObject {
                     source: .playlist(likedList.id),
                     context: .heartbeat
                 )
-                ToastCenter.shared.show(String(localized: "已开启心动模式"))
+                FeedbackCenter.shared.show(String(localized: "已开启心动模式"), kind: .success)
             } catch {
-                ToastCenter.shared.show(error.localizedDescription)
+                FeedbackCenter.shared.show(error.localizedDescription, kind: .failure)
             }
         }
     }

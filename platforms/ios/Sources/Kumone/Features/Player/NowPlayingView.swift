@@ -2612,7 +2612,7 @@ private struct PlayerHeightMeasureModifier: ViewModifier {
 /// 曲目收藏的共享状态与切换逻辑：星星按钮与各处 ••• 菜单
 /// 共用。本地优先：点按先更新本地收藏并即时显示，随后
 /// 异步官方同步（写→回读验证）；同步失败保留本地意图并
-/// 进待同步队列，Toast 说明真实原因。显示状态 = 本地
+/// 进待同步队列，反馈条说明真实原因。显示状态 = 本地
 /// 明确意图优先，其次官方镜像。
 @MainActor
 enum TrackFavoriteAction {

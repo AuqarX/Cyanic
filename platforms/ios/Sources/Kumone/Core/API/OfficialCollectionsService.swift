@@ -533,7 +533,7 @@ enum OfficialCollectionsService {
 
     /// 关注/收藏动作（本地优先）：本地意图立即落盘，
     /// 随后异步官方同步；失败保留本地并进待同步队列，
-    /// Toast 说明真实原因。歌手用「关注」措辞，其余「收藏」。
+    /// 反馈条说明真实原因。歌手用「关注」措辞，其余「收藏」。
     @MainActor
     static func setEntityCollected(kind: FavoriteCollectionKind, platform: LXCatalogPlatform,
                                    providerID: String, name: String, coverURL: String?,

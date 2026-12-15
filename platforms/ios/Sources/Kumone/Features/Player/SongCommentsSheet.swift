@@ -135,7 +135,7 @@ struct SongCommentsSheet: View {
         }
         .ignoresSafeArea()
         .task(id: track.playbackKey) {
-            guard let url = URL(string: track.album.picUrl) else { return }
+            guard let url = track.album.picUrl?.resizedImageURL(1024) else { return }
             backdropImage = await ImageCache.shared.image(for: url)
         }
     }
