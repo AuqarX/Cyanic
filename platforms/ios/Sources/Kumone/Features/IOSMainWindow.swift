@@ -155,17 +155,39 @@ public struct IOSMainWindow: View {
             }
             // zoom 源存活守卫：呈现与收回动画期间迷你栏必须留在
             // 层级里（见 keepMiniPlayerMounted 注释）。
+            // #103：守卫到期不再无条件翻状态——到期只在
+            // 「释放会改变 accessory 显隐结果」时才释放，
+            // 否则保留（结果相同、守卫无害），等结果相关
+            // 变化（tab/武装/底栏隐藏/曲目）时由下方
+            // onChange 释放。避免落位窗口内多一次状态
+            // 翻转引发容器重估（#102 下一首键 +0.9s 单步
+            // 翻转嫌疑：守卫 700ms 到期与翻转时刻对齐）。
             .onChange(of: player.showNowPlaying) { show in
                 if show {
                     keepMiniPlayerMounted = true
+                    logWindowBarEvent("挂载守卫置位")
                 } else {
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(700))
                         if !player.showNowPlaying {
-                            keepMiniPlayerMounted = false
+                            releaseMountGuardIfOutcomeChanged()
+                            if keepMiniPlayerMounted {
+                                logWindowBarEvent("挂载守卫到期保留")
+                            }
                         }
                     }
                 }
+            }
+            // 守卫延迟释放：无守卫结果变化时，若释放会改变
+            // 显隐结果则释放（此时翻转与 genuine 显隐变化
+            // 同步发生，系统形变收起栏体，非落位窗口）。
+            .onChange(of: miniPlayerAccessoryActiveWithoutGuard) { _, _ in
+                releaseMountGuardIfOutcomeChanged()
+            }
+            // accessory 显隐翻转留证（#103，与栏体出现/
+            // 消失、守卫事件同类「迷你栏」日志对齐判读）。
+            .onChange(of: miniPlayerAccessoryActive) { _, active in
+                logWindowBarEvent("accessory 显隐翻转", detail: "active=\(active)")
             }
             // 搜索内点播：用户点播令牌递增且当前在搜索 tab
             // 时武装迷你栏（先挂载登记封面 zoom 源），随即
@@ -1094,11 +1116,47 @@ public struct IOSMainWindow: View {
         // 播放页呈现/收回动画期间强制保持挂载，保住 zoom 源；
         // 此时栏在播放页之下不可见，不影响各页隐藏口径。
         if keepMiniPlayerMounted { return player.hasCurrentTrack }
+        return miniPlayerAccessoryActiveWithoutGuard
+    }
+
+    /// 无挂载守卫时的 accessory 显隐结果（#103 拆出，
+    /// 供守卫释放判定与延迟释放 onChange 共用，口径
+    /// 与拆分前 miniPlayerAccessoryActive 完全一致）。
+    private var miniPlayerAccessoryActiveWithoutGuard: Bool {
         if selectedTab == .search {
             return player.hasCurrentTrack && searchPlaybackArmed
         }
         return player.hasCurrentTrack
             && !dockVisibility.dockHidden(for: selectedTab)
+    }
+
+    /// 守卫释放（#103）：仅当释放会改变显隐结果时才
+    /// 翻 keepMiniPlayerMounted。结果不变时保留守卫
+    /// （守卫下结果恒为 hasCurrentTrack，与无守卫结果
+    /// 相等即无害），落位窗口内零状态翻转、同一实例
+    /// 同一容器；结果相关变化发生时由 onChange 调用
+    /// 本函数释放，翻转与 genuine 显隐变化同步。
+    private func releaseMountGuardIfOutcomeChanged() {
+        guard keepMiniPlayerMounted, !player.showNowPlaying else { return }
+        if miniPlayerAccessoryActiveWithoutGuard != player.hasCurrentTrack {
+            keepMiniPlayerMounted = false
+            logWindowBarEvent("挂载守卫释放")
+        }
+    }
+
+    /// 迷你栏实例/守卫诊断（#103）：类别「迷你栏」，
+    /// 与 MiniPlayerBar 的栏体出现/消失、收回探针同
+    /// 日志流，时间戳对齐判读落位窗口事件序。状态串
+    /// 当前隔离域拼好，落盘只捕获 String（同
+    /// MiniPlayerBar.logBarEvent 口径）。
+    private func logWindowBarEvent(_ message: String, detail: String? = nil) {
+        let state = "active=\(miniPlayerAccessoryActive) guard=\(keepMiniPlayerMounted) showing=\(player.showNowPlaying) tab=\(String(describing: selectedTab))"
+        let fullDetail = detail.map { "\($0) | \(state)" } ?? state
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "迷你栏",
+                message: message, detail: fullDetail)
+        }
     }
 
     /// 某 tab 的系统底栏是否整组隐藏。搜索栈：pop 保持

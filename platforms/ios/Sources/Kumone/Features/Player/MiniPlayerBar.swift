@@ -20,18 +20,17 @@ import UIKit
 /// 渲染，落位同帧全对比度。点按栏体或上滑展开；
 /// 横滑切歌与官方迷你栏一致。
 ///
-/// 落位晚出现收尾（#101）：#100 改判定只依容器宽后，
-/// 落位瞬间歌手名/下一首键已在场，但对比度仅约
-/// 一半、约 0.25 秒渐强到正常（#100 视频量测）。
-/// 残余淡入来自整栏 zoom 源快照的液态玻璃渲染：
-/// 快照采不到背景、玻璃发白，低对比元素（歌手名
-/// 小号灰字、下一首灰色字形）最明显，快照与活
-/// 视图交叉淡化完才恢复。快照渲染我们控制不了，
-/// 故按 MeloX 路子把形变源从整栏改到封面：源
-/// 快照只剩封面图本身（无玻璃、无文字），栏体
-/// 内容全程活渲染，淡入通道整体消失。容器宽
-/// 判定（#100）保留，只管 inline/expanded 布局
-/// 切换，与转场渲染无关。
+/// 落位晚出现收尾（#101–#103）：#101 改封面源后
+/// 残余淡入仍在，#102 定论为播放页玻璃形变层
+/// 收回时涨满成半透明霜卡洗淡低对比元素，修
+/// backdrop 后歌手名落位同帧全对比度（#102
+/// 真机量测）；下一首键仍落位半亮、+0.9s 单步
+/// 跳满。#103 按 Beans 路子做内容恒定化：歌手名
+/// 与下一首键取消 frame 0 折叠（折叠修饰链是
+/// 下一首键唯一与歌手名不同的通道），两态恒
+/// 渲染、窄态靠截断挤压；容器宽判定只剩尺寸
+/// 档用途。挂载守卫到期不再无条件翻状态（见
+/// IOSMainWindow），收回全程同一实例同一容器。
 struct MiniPlayerBar: View {
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
@@ -40,11 +39,13 @@ struct MiniPlayerBar: View {
     let transitionID: String
     let transitionNamespace: Namespace.ID
     let onExpand: () -> Void
-    /// 宿主强制展开布局（#100）：iPad 侧栏实例容器
-    /// 天然窄（侧栏宽 232），纯宽度判定会误折叠；
-    /// 侧栏口径恒展开（旧 placement 口径下侧栏
+    /// 宿主强制展开布局（#100，#103 后只管尺寸档）：
+    /// iPad 侧栏实例容器天然窄（侧栏宽 232），纯
+    /// 宽度判定会误入窄态尺寸档（封面 28、小字形）；
+    /// 侧栏口径恒展开档（旧 placement 口径下侧栏
     /// placement 为 nil、恒展开）。accessory 实例
-    /// 恒 false。
+    /// 恒 false。内容恒定化后两态元素都在场，本
+    /// 标记只影响尺寸档、不影响显隐。
     var forceExpandedLayout: Bool = false
 
     /// 横滑切歌已接管本次触摸：点按展开须让路，避免滑完
@@ -67,18 +68,18 @@ struct MiniPlayerBar: View {
         }
     }
 
-    /// inline 判定只看容器宽度（#100 定版，#101
-    /// 保留）：容器宽确为并排窄宽时才折叠内容。
-    /// 判定不读 placement 环境、不读任何呈现状态：
-    /// 宽度是布局遍内测得的容器提议宽，与环境值
-    /// 翻转时序无关（#99 日志：placement 落位后
-    /// 约 0.7 秒才翻 expanded）。活视图真 inline
-    /// （底栏收缩并排）容器宽 260 一档，折叠口径
-    /// 与 #95 键位不变；首帧未测得时按展开渲染，
-    /// 几何回调在首个布局遍即给出真值（冷启动与
-    /// 搜索武装挂载均为全宽场景，无可见闪烁面）。
-    /// #101 起栏体不作转场源，本判定只管布局
-    /// 切换、不再与转场渲染耦合。
+    /// inline 判定只看容器宽度（#100 定版）：容器宽
+    /// 确为并排窄宽时走窄态尺寸档。判定不读
+    /// placement 环境、不读任何呈现状态：宽度是布局
+    /// 遍内测得的容器提议宽，与环境值翻转时序无关
+    /// （#99 日志：placement 落位后约 0.7 秒才翻
+    /// expanded）。#103 内容恒定化后，本判定只管
+    /// 尺寸档（封面 28/36、字形与命中框大小、标题
+    /// 字号、内边距与间距），不再折叠任何元素：
+    /// 歌手名与下一首键两态恒渲染，窄态靠文本
+    /// 截断挤压。首帧未测得时按展开档渲染，几何
+    /// 回调在首个布局遍即给出真值（冷启动与搜索
+    /// 武装挂载均为全宽场景，无可见闪烁面）。
     private var isInline: Bool {
         if forceExpandedLayout { return false }
         guard measuredWidth > 0 else { return false }
@@ -160,17 +161,19 @@ struct MiniPlayerBar: View {
                                   : .footnote.weight(.semibold))
                             .lineLimit(1)
 
-                        // 歌手名常驻挂载（#97 起）：inline 态
-                        // 只折叠高度并裁剪，不移除视图；
-                        // 折叠不用 opacity（#99 起）。展开/
-                        // 折叠只由容器宽判定（#100，见
-                        // isInline）：快照提议全宽时帧高
-                        // 14 同帧可见，不依赖任何状态。
+                        // 歌手名恒渲染（#103 内容恒定化，
+                        // Beans 同款）：inline 窄态不折叠
+                        // 高度，靠 lineLimit 截断挤压，
+                        // 帧高恒 14。折叠通道（frame 0+
+                        // clipped）是落位晚出现的使能条件
+                        // ——任何容器/实例时滞只显形在被
+                        // 折叠元素上（#97–#102 五轮证据），
+                        // 恒定化后无折叠可滞后。
                         Text(track.artistNames)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                            .frame(height: isInline ? 0 : 14, alignment: .top)
+                            .frame(height: 14, alignment: .top)
                             .clipped()
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -247,18 +250,29 @@ struct MiniPlayerBar: View {
         .onChange(of: isInline) { _, inline in
             logBarEvent("inline 判定翻转", detail: "isInline=\(inline) width=\(Int(measuredWidth))")
         }
+        // 实例身份事件（#103）：栏体出现/消失带时间戳
+        // 落日志，与收回探针、守卫事件（IOSMainWindow
+        // 侧同类日志）对齐，判读落位窗口内是否有
+        // 实例重建/容器切换。
+        .onAppear {
+            logBarEvent("栏体出现")
+        }
+        .onDisappear {
+            logBarEvent("栏体消失")
+        }
         // zoom 形变源已改登记在封面视图上（#101，见上方
         // 封面处）：栏体容器不再作转场源，栏体内容全程
         // 活渲染、不进快照，落位同帧全对比度。
     }
 
     /// 播放/下一首键组：展开态播放字形在命中框内右对齐；
-    /// inline 态（与底栏并排）字形居中、右内边距 12，字形
-    /// 合计左移约 15pt 不再贴右边缘，命中框仍 36。组内
-    /// 间距收紧，视觉间距约 18pt（#94 前居中字形间距
-    /// 约 36pt 显得空）；命中框仍 44（inline 36），播放
-    /// 字形恒大于下一首。缓冲转圈与播放字形同右对齐，
-    /// 状态切换不跳位。
+    /// inline 态（与底栏并排）字形居中、命中框 36，
+    /// 下一首键恒在场占右端（#103 恒定化），播放键
+    /// 不贴右边缘（#95 键位意图由下一首键在场自然
+    /// 达成）。组内间距收紧，视觉间距约 18pt（#94 前
+    /// 居中字形间距约 36pt 显得空）；命中框 44
+    /// （inline 36），播放字形恒大于下一首。缓冲转圈
+    /// 与播放字形同右对齐，状态切换不跳位。
     private var transportButtons: some View {
         HStack(spacing: 4) {
             if player.isBuffering {
@@ -269,18 +283,14 @@ struct MiniPlayerBar: View {
                 playPauseButton
             }
 
-            // 下一首键常驻挂载（同歌手名口径）：inline 态
-            // 折叠宽度+裁剪+禁用，不移除视图；不用
-            // opacity（#99，理由同歌手名：不给 zoom
-            // 转场留下可捕获的透明度状态）。
+            // 下一首键恒渲染（#103 内容恒定化，同歌手名
+            // 口径）：inline 窄态不折叠宽度、不禁用，
+            // 与 Apple Music 并排态含下一首键一致。
+            // #102 量测：下一首键落位亮度仅平台值一半、
+            // +0.9s 单步跳满——折叠修饰链（frame 0+
+            // clipped+disabled）是其唯一与歌手名不同
+            // 的通道，恒定化整体摘除。
             nextButton
-                .frame(width: isInline ? 0 : buttonHitSize)
-                // 折叠时抵消 HStack 的 8pt 间距，inline 态
-                // 播放键位置与折叠前完全一致（#95 键位口径）。
-                .padding(.leading, isInline ? -8 : 0)
-                .clipped()
-                .disabled(isInline)
-                .accessibilityHidden(isInline)
         }
     }
 
