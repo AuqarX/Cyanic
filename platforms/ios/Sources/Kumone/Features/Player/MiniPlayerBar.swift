@@ -12,23 +12,26 @@ import UIKit
 /// 填满系统给 accessory 的提议宽度，expanded 态下该宽度即下方
 /// 底栏胶囊宽度，左右端与底栏左右边缘对齐。
 ///
-/// 展开走系统 zoom 整栏形变：matchedTransitionSource 登记在
-/// 栏体容器（整栏）上，播放页以 navigationTransition(.zoom)
-/// 承接（见 IOSMainWindow.zoomNowPlayingRoot）。点按栏体或上滑
-/// 展开；横滑切歌与官方迷你栏一致。
+/// 展开走系统 zoom 封面源形变（#101，MeloX 同款）：
+/// matchedTransitionSource 只登记在封面视图上，播放页
+/// 以 navigationTransition(.zoom) 承接（见
+/// IOSMainWindow.zoomNowPlayingRoot）。栏体其余内容
+/// （歌名/歌手名/键组/玻璃）不进转场快照、全程活
+/// 渲染，落位同帧全对比度。点按栏体或上滑展开；
+/// 横滑切歌与官方迷你栏一致。
 ///
-/// 落位晚出现根治（#100）：#98 帧证据示落位后布局已
-/// 展开、仅歌手名/下一首键不可见、0.80 秒后单帧跳回；
-/// #99 去 opacity+呈现锁定后真机日志证明活视图状态层
-/// 全程 expanded/isInline=false，仍晚，且翻转恒在形变
-/// 结束+0.8~0.9 秒（非锁定 1.5 秒超时）。定论：zoom
-/// 转场对源视图的快照渲染不继承活视图的 @State 与
-/// 环境实测值——快照里锁定标记为初值、实测宽度为 0，
-/// 旧双信号判定在快照里算出折叠态，快照持续绘制到
-/// 转场+系统安定结束才换回活视图。故内容判定改为只
-/// 依赖容器宽度信号（见 isInline）：快照提议=源帧
-/// 全宽→展开，未测得时亦回退展开，快照与活视图
-/// 渲染结果恒一致。
+/// 落位晚出现收尾（#101）：#100 改判定只依容器宽后，
+/// 落位瞬间歌手名/下一首键已在场，但对比度仅约
+/// 一半、约 0.25 秒渐强到正常（#100 视频量测）。
+/// 残余淡入来自整栏 zoom 源快照的液态玻璃渲染：
+/// 快照采不到背景、玻璃发白，低对比元素（歌手名
+/// 小号灰字、下一首灰色字形）最明显，快照与活
+/// 视图交叉淡化完才恢复。快照渲染我们控制不了，
+/// 故按 MeloX 路子把形变源从整栏改到封面：源
+/// 快照只剩封面图本身（无玻璃、无文字），栏体
+/// 内容全程活渲染，淡入通道整体消失。容器宽
+/// 判定（#100）保留，只管 inline/expanded 布局
+/// 切换，与转场渲染无关。
 struct MiniPlayerBar: View {
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
@@ -40,9 +43,8 @@ struct MiniPlayerBar: View {
     /// 宿主强制展开布局（#100）：iPad 侧栏实例容器
     /// 天然窄（侧栏宽 232），纯宽度判定会误折叠；
     /// 侧栏口径恒展开（旧 placement 口径下侧栏
-    /// placement 为 nil、恒展开）。参数是视图输入、
-    /// 快照重估时随构造继承，不属 @State 通道，
-    /// 不破坏快照无关化。accessory 实例恒 false。
+    /// placement 为 nil、恒展开）。accessory 实例
+    /// 恒 false。
     var forceExpandedLayout: Bool = false
 
     /// 横滑切歌已接管本次触摸：点按展开须让路，避免滑完
@@ -65,35 +67,32 @@ struct MiniPlayerBar: View {
         }
     }
 
-    /// inline 判定只看容器宽度（#100，根治落位晚
-    /// 出现）：容器宽确为并排窄宽时才折叠内容。
-    /// 判定不读 placement 环境、不读任何呈现状态——
-    /// zoom 转场快照渲染不继承活视图的 @State 与
-    /// 环境实测值（#99 日志：活视图全程 expanded
-    /// 仍晚，翻转恒在形变结束+0.8~0.9 秒）。快照
-    /// 提议=源帧全宽，宽度信号在快照里测得全宽
-    /// →展开；快照里几何回调未跑、宽度为 0 时亦
-    /// 回退展开（旧口径回退 placement 单信号，
-    /// 快照环境报 inline 即算出折叠，正是病灶）。
-    /// 活视图真 inline（底栏收缩并排）容器宽
-    /// 260 一档，折叠口径与 #95 键位不变；首帧
-    /// 未测得时按展开渲染，几何回调在首个布局遍
-    /// 即给出真值（冷启动与搜索武装挂载均为全宽
-    /// 场景，无可见闪烁面）。
+    /// inline 判定只看容器宽度（#100 定版，#101
+    /// 保留）：容器宽确为并排窄宽时才折叠内容。
+    /// 判定不读 placement 环境、不读任何呈现状态：
+    /// 宽度是布局遍内测得的容器提议宽，与环境值
+    /// 翻转时序无关（#99 日志：placement 落位后
+    /// 约 0.7 秒才翻 expanded）。活视图真 inline
+    /// （底栏收缩并排）容器宽 260 一档，折叠口径
+    /// 与 #95 键位不变；首帧未测得时按展开渲染，
+    /// 几何回调在首个布局遍即给出真值（冷启动与
+    /// 搜索武装挂载均为全宽场景，无可见闪烁面）。
+    /// #101 起栏体不作转场源，本判定只管布局
+    /// 切换、不再与转场渲染耦合。
     private var isInline: Bool {
         if forceExpandedLayout { return false }
         guard measuredWidth > 0 else { return false }
         return measuredWidth < UIScreen.main.bounds.width * 0.66
     }
 
-    /// 迷你栏落位诊断（#99 起，#100 改记容器宽度
-    /// 判定）：只记状态翻转（呈现/收回/placement/
-    /// 容器宽度跨档/inline 判定），每条带当时
-    /// placement+容器宽+判定+呈现四元组。判定只依
-    /// 容器宽（见 isInline），placement 仅作对照
-    /// 记录。若真机仍有残余晚出现，日志能区分是
-    /// 容器宽信号异常还是快照提议异常。类别
-    /// 「迷你栏」，设置-诊断日志可导出。
+    /// 迷你栏落位诊断（#99 起，#101 补封面源登记）：
+    /// 只记状态翻转（封面形变源就绪/呈现/收回/
+    /// placement/容器宽度跨档/inline 判定），每条带
+    /// 当时 placement+容器宽+判定+呈现四元组。判定
+    /// 只依容器宽（见 isInline），placement 仅作
+    /// 对照记录。若真机仍有残余晚出现，日志能区分
+    /// 是源登记缺失、容器宽信号异常还是转场本身。
+    /// 类别「迷你栏」，设置-诊断日志可导出。
     private func logBarEvent(_ message: String, detail: String? = nil) {
         // 状态串在当前隔离域内拼好，落盘走 MainActor
         // 任务只捕获 String（同 #98 logSearchParseMiss
@@ -134,6 +133,25 @@ struct MiniPlayerBar: View {
                     CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128))
                         .frame(width: artworkSize, height: artworkSize)
                         .clipShape(.rect(cornerRadius: 6))
+                        // zoom 形变源只登记封面（#101，MeloX
+                        // MiniPlayerView 同款接法）：系统以此
+                        // 封面帧为形变原点展开/收回播放页，
+                        // 栏体其余内容不进转场快照、全程活
+                        // 渲染，落位同帧全对比度。形变期间
+                        // 系统接管源封面（源视图由系统隐藏、
+                        // 快照在飞），栏内封面位不双显；
+                        // inline 28 / expanded 36 两档源帧
+                        // 系统均按当前帧形变。命名空间与
+                        // ID 由 IOSMainWindow 注入，与播放页
+                        // 目标 navigationTransition(.zoom)
+                        // 共用同一实例（见 zoomNowPlayingRoot）。
+                        .matchedTransitionSource(
+                            id: transitionID,
+                            in: transitionNamespace
+                        )
+                        .onAppear {
+                            logBarEvent("封面形变源就绪", detail: "artwork=\(Int(artworkSize))")
+                        }
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text(track.name)
@@ -214,11 +232,9 @@ struct MiniPlayerBar: View {
         .onChange(of: isInline) { _, inline in
             logBarEvent("inline 判定翻转", detail: "isInline=\(inline) width=\(Int(measuredWidth))")
         }
-        // zoom 源登记在整栏容器上（最外层修饰符）：点按时整条
-        // 胶囊形变为全屏播放页，下滑收回时页面收缩回整栏。
-        // 快照渲染的判定只依容器宽（源帧全宽→展开），
-        // 与活视图恒一致（#100，见 isInline）。
-        .matchedTransitionSource(id: transitionID, in: transitionNamespace)
+        // zoom 形变源已改登记在封面视图上（#101，见上方
+        // 封面处）：栏体容器不再作转场源，栏体内容全程
+        // 活渲染、不进快照，落位同帧全对比度。
     }
 
     /// 播放/下一首键组：展开态播放字形在命中框内右对齐；

@@ -115,10 +115,10 @@ struct IOSNowPlayingPresentation<Content: View>: View {
 
     var body: some View {
         GeometryReader { proxy in
-            // 系统 zoom 整栏形变（usesSystemInteractiveDismissal）：
+            // 系统 zoom 封面源形变（usesSystemInteractiveDismissal，#101）：
             // fullScreenCover + navigationTransition(.zoom)，
             // 下滑收回走系统交互式 zoom（跟手拖拽驱动同一
-            // 转场进度、页面收缩回整栏），本层只垫全屏底色、
+            // 转场进度、页面收缩回封面），本层只垫全屏底色、
             // 叠顶部拖动条（点按收回）并安装左边缘收回手
             // 势（触发系统 zoom 反向收回）；歌词滚动与收回
             // 的仲裁由系统 zoom 收回 +
@@ -172,7 +172,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
     }
 
     /// 官方同款顶部拖动条：点按收回播放页（zoom 反向收缩
-    /// 回整栏）；下滑收回本身由系统交互式 zoom 收回接管。
+    /// 回封面）；下滑收回本身由系统交互式 zoom 收回接管。
     /// 点按以 simultaneous 识别，手柄区起手的下滑拖拽不被
     /// 点按识别延迟、直接进入系统收回。
     private var dismissalHandle: some View {
@@ -254,7 +254,7 @@ struct IOSNowPlayingPresentation<Content: View>: View {
 /// 宿主视图上，与系统下滑收回共存。系统 zoom 的交互进度只由
 /// 系统自身的下滑拖拽驱动，边缘手势无法 scrub 同一进度，故
 /// 边缘手势以小阈值触发 dismiss()，由系统 zoom 反向动画把
-/// 页面收缩回整栏（与手柄点按同一路径）。
+/// 页面收缩回封面（与手柄点按同一路径）。
 ///
 /// 灵敏度与仲裁：起手 8pt 内做方向锁——竖直主导立即失败让
 /// 歌词滚动接管；水平主导后，位移 ≥20pt 或位移 ≥10pt 且

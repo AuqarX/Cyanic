@@ -25,9 +25,9 @@ public struct IOSMainWindow: View {
     @State private var padPlatformPlaylists: [PadPlaylistItem] = []
     @Namespace private var nowPlayingTransition
     /// 播放页呈现期间（含收回动画）保持迷你栏挂载：zoom 源
-    /// 登记在栏体上，收回动画中途源被卸载会让整栏形变失效
-    /// 回退默认转场。showNowPlaying 变 false 后延迟 0.7 秒
-    /// 再释放，覆盖收回动画时长。
+    /// 登记在栏内封面上（#101），收回动画中途源被卸载
+    /// 会让封面形变失效回退默认转场。showNowPlaying 变
+    /// false 后延迟 0.7 秒再释放，覆盖收回动画时长。
     @State private var keepMiniPlayerMounted = false
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -168,8 +168,9 @@ public struct IOSMainWindow: View {
                 }
             }
             // 搜索内点播：用户点播令牌递增且当前在搜索 tab
-            // 时武装迷你栏（先挂载登记 zoom 源），随即展开
-            // 播放页走整栏形变；收回落位到搜索页内的迷你栏。
+            // 时武装迷你栏（先挂载登记封面 zoom 源），随即
+            // 展开播放页走封面源形变；收回落位到搜索页内
+            // 的迷你栏。
             // 其他 tab 点播清零武装，搜索页不出现迷你栏。
             // 自动切歌不递增令牌，不会重复展开。
             .onChange(of: player.userPlayBeganToken) { _ in
@@ -916,22 +917,26 @@ public struct IOSMainWindow: View {
     @available(iOS 18.0, *)
     @ViewBuilder
     private var zoomNowPlayingRoot: some View {
-        // 展开/收回走系统 zoom 整栏形变（#91 改回真全屏）：
-        // fullScreenCover + navigationTransition(.zoom)，
-        // matchedTransitionSource 登记在迷你栏容器（整栏）
-        // 上（MiniPlayerBar 根视图最外层；快照渲染的
-        // 展开/折叠判定只依容器宽、与活视图恒一致，
-        // #100，见 MiniPlayerBar.isInline），命名空间
+        // 展开/收回走系统 zoom 封面源形变（#101 改封面
+        // 源，MeloX 同款；#91 改回真全屏）：fullScreenCover
+        // + navigationTransition(.zoom)，matchedTransitionSource
+        // 只登记在迷你栏封面视图上（MiniPlayerBar 封面处），
+        // 栏体其余内容不进转场快照、全程活渲染——整栏源
+        // 快照的液态玻璃采不到背景、落位后低对比元素淡入
+        // 约 0.25 秒（#100 量测），封面源整体绕开。命名空间
         // nowPlayingTransition 在本 View 层声明、源与目标
         // 共用同一实例与 ID（NowPlayingTransitionID.surface，
-        // 全软件唯一）。#90 的 sheet 顶部留黑边且状态栏
+        // 全软件唯一）；目标转场挂呈现根，系统以封面帧为
+        // 形变原点展开/收回整页，三样式封面随页面同帧
+        // 形变（队列内封面形变是播放页内部锚点机制，
+        // 与本转场无关）。#90 的 sheet 顶部留黑边且状态栏
         // 可见，不是真全屏；改回 fullScreenCover 后玻璃
         // 形变面由播放页内容自带：presentationBackground
         // 透明，内容底层是随形变淡出的玻璃材质层、沉浸
         // 背景随形变淡入（见 NowPlayingView backdrop 形变
         // 不透明度），形变中背景页透出、落定后真全屏且
         // 状态栏隐藏。下滑收回走系统交互式 zoom（跟手
-        // 拖拽驱动同一转场进度、页面收缩回整栏、松手按
+        // 拖拽驱动同一转场进度、页面收缩回封面、松手按
         // 速度/位置完成或回弹），顶部拖动条点按与左边缘
         // 手势经 dismiss() 走 zoom 反向收回。
         // presentationContentInteraction(.scrolls)：内容区
@@ -1532,10 +1537,10 @@ private struct MiniPlayerAccessoryGate: ViewModifier {
     private var bar: some View {
         // 栏体为系统原生迷你栏（见
         // Features/Player/MiniPlayerBar.swift）：zoom 源登记
-        // 在整栏容器上，点按时整条胶囊形变为全屏播放页、
-        // 下滑收回时页面收缩回整栏；placement 直接读系统
-        // tabViewBottomAccessoryPlacement，expanded/inline
-        // 两态源 ID 一致。挂载层走本 Gate 的 isEnabled 分流
+        // 在栏内封面上（#101），点按时封面形变展开为全屏
+        // 播放页、下滑收回时页面收缩回封面；栏体布局判定
+        // 只依容器宽（见 MiniPlayerBar.isInline），
+        // expanded/inline 两态源 ID 一致。挂载层走本 Gate 的 isEnabled 分流
         // 与 miniPlayerAccessoryActive 门控（含呈现期间的
         // 源存活守卫）。宽度对齐：栏体根视图
         // frame(maxWidth: .infinity) 填满系统给 accessory
