@@ -1,6 +1,7 @@
 import SwiftUI
 
 #if os(iOS)
+import UIKit
 
 /// 系统原生迷你播放器栏（#88 重做，替换 #86 的 MeloX 移植版）。
 ///
@@ -28,14 +29,32 @@ struct MiniPlayerBar: View {
     /// 切歌又误触发展开。拖动结束短暂保留后复位。
     @State private var swipeConsumed = false
 
+    /// 栏体实测宽度（#98 落位同步根治）：播放页收回
+    /// 落位瞬间，系统 tabViewBottomAccessoryPlacement
+    /// 仍报 .inline、约 0.7 秒后才翻 .expanded（真机
+    /// 帧证据：栏已全宽落位但内容按 inline 折叠，
+    /// 歌手名与下一首键晚约 0.6–1.0 秒才出现）。
+    /// 宽度在落位同一布局遍即可测得，不滞后。
+    @State private var measuredWidth: CGFloat = 0
+
     var body: some View {
         if let track = player.currentTrack {
             barContent(track)
         }
     }
 
+    /// inline 判定双信号（#98）：placement 报 inline
+    /// 且实测宽度确为并排窄宽时才折叠内容。落位
+    /// 瞬间 placement 滞后报 inline、但宽度已是
+    /// 全宽 → 按展开态渲染，歌手名与下一首键与
+    /// 歌名/封面/播放键同帧在位；真 inline（与
+    /// 底栏并排）宽度明显窄于全宽，折叠口径与
+    /// #95 键位不变。宽度未测得（首帧）时退回
+    /// placement 单信号。
     private var isInline: Bool {
-        placement == .inline
+        guard placement == .inline else { return false }
+        guard measuredWidth > 0 else { return true }
+        return measuredWidth < UIScreen.main.bounds.width * 0.66
     }
 
     /// #90 调小：展开态封面 36（原 40，配合竖向内边距 8 不再
@@ -73,11 +92,12 @@ struct MiniPlayerBar: View {
                                   : .footnote.weight(.semibold))
                             .lineLimit(1)
 
-                        // 歌手名常驻挂载（#97 落位同步修复）：
-                        // inline 态只折叠高度+透明，不移除视图。
-                        // 旧实现 `if !isInline` 条件插入，系统
-                        // placement 在收回落位后翻转时歌手名才
-                        // 新建布局，真机实测晚约 0.6–1.0 秒冒出。
+                        // 歌手名常驻挂载（#97 起）：inline 态
+                        // 只折叠高度+透明，不移除视图。
+                        // #98 根治落位晚出现：折叠判定改
+                        // placement+实测宽度双信号（见
+                        // isInline），placement 落位后滞后
+                        // 翻转不再让歌手名晚约 0.6–1.0 秒。
                         Text(track.artistNames)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -112,13 +132,22 @@ struct MiniPlayerBar: View {
         .accessibilityAction(named: L10n.string("ui.player.next")) {
             player.next()
         }
+        // 实测栏宽驱动 inline 判定（#98，见 isInline）：
+        // 宽度变化在布局遍内同步更新，落位首帧即按
+        // 真实几何渲染展开态内容。
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            measuredWidth = width
+        }
+        // inline↔expanded 内容切换不走隐式动画（#98）：
+        // #97 的 snappy 动画让 placement 翻转后的展开
+        // 变成可见的逐个冒出；系统 accessory 自身的
+        // 形变动画已足够，内容必须同帧到位。
+        .animation(nil, value: isInline)
         // zoom 源登记在整栏容器上（最外层修饰符）：点按时整条
         // 胶囊形变为全屏播放页，下滑收回时页面收缩回整栏。
         .matchedTransitionSource(id: transitionID, in: transitionNamespace)
-        // placement 翻转（收回落位 inline→expanded）时全部
-        // 尺寸/折叠变化走同一动画，与系统 accessory 形变
-        // 同步，不再落位后逐个冒出（#97）。
-        .animation(accessibilityReduceMotion ? nil : .snappy(duration: 0.3), value: isInline)
     }
 
     /// 播放/下一首键组：展开态播放字形在命中框内右对齐；

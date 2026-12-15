@@ -600,7 +600,7 @@ enum QishuiCatalogService {
                 source: .sd))
             if output.count >= limit { break }
         }
-        collectionLog("歌手搜索解析", detail: "rows=\(rows.count) parsed=\(output.count)")
+        collectionLog("歌手搜索解析", detail: "rows=\(rows.count) parsed=\(output.count) rootKeys=\(root.keys.sorted().joined(separator: ","))", failed: output.isEmpty)
         return output
     }
 
@@ -615,7 +615,7 @@ enum QishuiCatalogService {
                 cookie: await currentAccountCookie()) else { return [] }
         let rows = groupedRows(root, groupIDs: ["albums", "album"]) ?? searchRows(root)
         let albums = rows.compactMap { albumSummary(from: $0) }
-        collectionLog("专辑搜索解析", detail: "rows=\(rows.count) parsed=\(albums.count)")
+        collectionLog("专辑搜索解析", detail: "rows=\(rows.count) parsed=\(albums.count) rootKeys=\(root.keys.sorted().joined(separator: ","))", failed: albums.isEmpty)
         return Array(albums.prefix(limit))
     }
 

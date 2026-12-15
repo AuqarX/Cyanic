@@ -352,6 +352,14 @@ enum LXCatalogService {
             ("https", "11089", "WebFilter"),
         ]
 
+        // 耗尽判定（#98）：任一变体拿到合法信封
+        // （error_code=0 且有 data）或明确的越界码
+        // （149 Out Page Range），空结果即平台耗尽，
+        // 返回空页让上层正常停，不再抛「无法识别」
+        // （#97 歌手页下拉到底弹「加载更多失败」即此）。
+        var sawValidEnvelope = false
+        var sawOutOfRange = false
+
         for variant in variants {
             // 取消穿透（#97）：已取消不再试下一变体。
             if Task.isCancelled { throw CancellationError() }
@@ -370,9 +378,11 @@ enum LXCatalogService {
             ]
             components.queryItems = queryItems
 
-            guard let root = try? await fetchObject(components.url!) as? [String: Any],
-                  int(root["error_code"]) == 0,
+            guard let root = try? await fetchObject(components.url!) as? [String: Any] else { continue }
+            if int(root["error_code"]) == 149 { sawOutOfRange = true }
+            guard int(root["error_code"]) == 0,
                   let data = root["data"] as? [String: Any] else { continue }
+            sawValidEnvelope = true
             let rootItems = dictionaryArray(data, keys: ["lists", "list", "data"])
             let groupedItems = rootItems.flatMap { dictionaryArray($0["Grp"], keys: ["list", "data"]) }
             let items = rootItems + groupedItems
@@ -423,6 +433,12 @@ enum LXCatalogService {
             if !output.isEmpty { return output }
         }
 
+        // 翻页（page>1）拿到合法信封但本页为空 =
+        // 平台已耗尽；越界码同理。首屏全空仍按失败
+        // 抛错走重试（空分片抖动），不冒充无结果。
+        if sawOutOfRange || (sawValidEnvelope && page > 1) {
+            return []
+        }
         throw LXCatalogError.invalidResponse
     }
 
@@ -880,6 +896,77 @@ enum LXCatalogService {
                 message: "\(page)·\(section)",
                 detail: "interface=\(endpoint) count=\(count)")
         }
+    }
+
+    /// 搜索真接口解析落空诊断（#98）：记接口名与响应
+    /// 顶层键名，解析失败静默回退派生结果时能定位是
+    /// 形状变了还是平台真无结果。不弹任何用户提示。
+    static func logSearchParseMiss(platform: LXCatalogPlatform, endpoint: String,
+                                   root: [String: Any], keyword: String) {
+        let category: String
+        switch platform {
+        case .wy: category = "网易云推荐"
+        case .tx: category = "QQ 音乐"
+        case .kg: category = "Kugou"
+        case .sd: category = "汽水"
+        case .aggregate: category = "推荐"
+        }
+        let dataKeys = (root["data"] as? [String: Any])?.keys.sorted().joined(separator: ",")
+            ?? (root["data"] is [Any] ? "array" : "-")
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: category,
+                message: "搜索·真搜索解析落空",
+                detail: "interface=\(endpoint) keyword=\(keyword) rootKeys=\(root.keys.sorted().joined(separator: ",")) dataKeys=\(dataKeys)")
+        }
+    }
+
+    /// 酷狗歌手头像补全（#98）：歌手搜索行只有名字与
+    /// ID，头像走歌手详情接口 imgurl（实测
+    /// mobilecdnbj /api/v3/singer/info）。并发拉取、
+    /// 上限 24 个，失败留空走占位，不阻塞结果返回
+    /// 顺序（按原序回填）。
+    private static func kugouSingerAvatars(_ artists: [LXArtistSummary]) async -> [LXArtistSummary] {
+        let targets = Array(artists.prefix(24).enumerated())
+        guard !targets.isEmpty else { return artists }
+        let avatars = await withTaskGroup(of: (Int, String?).self,
+                                          returning: [Int: String].self) { group in
+            for (index, artist) in targets where artist.avatarURL == nil {
+                group.addTask {
+                    var components = URLComponents(string: "https://mobilecdnbj.kugou.com/api/v3/singer/info")!
+                    components.queryItems = [URLQueryItem(name: "singerid", value: artist.id)]
+                    guard let url = components.url,
+                          let root = try? await fetchObject(url) as? [String: Any],
+                          let data = root["data"] as? [String: Any] else {
+                        return (index, nil)
+                    }
+                    return (index, kugouImageURL(data))
+                }
+            }
+            var collected: [Int: String] = [:]
+            for await (index, avatar) in group {
+                if let avatar { collected[index] = avatar }
+            }
+            return collected
+        }
+        guard !avatars.isEmpty else { return artists }
+        var output = artists
+        for (index, avatar) in avatars {
+            let old = output[index]
+            output[index] = LXArtistSummary(id: old.id, name: old.name,
+                                            avatarURL: avatar, source: old.source)
+        }
+        return output
+    }
+
+    /// 去搜索高亮标签（酷狗 album/special 响应
+    /// highlight=em 会把命中词包 <em>…</em>，实测
+    /// singername 带标签直接进 UI 会露出尖括号）。
+    private static func stripHighlightTags(_ value: String?) -> String? {
+        guard let value else { return nil }
+        return value
+            .replacingOccurrences(of: "<em>", with: "")
+            .replacingOccurrences(of: "</em>", with: "")
     }
 
     /// 官方列表的窗口轮换：从 `start` 起取 `take` 个、尾部回绕。
@@ -2634,12 +2721,21 @@ extension LXCatalogService {
                                     row["singername"]) ?? "QQ 歌手",
                     avatarURL: pic, source: .tx)
             }
+            if output.isEmpty {
+                logSearchParseMiss(platform: .tx, endpoint: "musicu search_type=1",
+                                   root: body, keyword: trimmed)
+            }
             logSection(.tx, page: "搜索", section: "歌手真搜索",
                        endpoint: "musicu search_type=1", count: output.count)
             return output
         case .kg:
             // URLComponents 拼装（.urlQueryAllowed 不编码
             // &/=，含 & 的歌手名会截断参数）。
+            // 实测响应形状（#98 curl 核实）：data 直接是
+            // 数组 [{singername, singerid}]，无 info 层、
+            // 无头像字段；旧解析按 data.info 取恒空，
+            // 真结果进不来只剩派生歌手。头像逐个走歌手
+            // 详情接口 imgurl 补（并发、失败留空）。
             for host in ["msearchretry.kugou.com", "msearch.kugou.com"] {
                 var components = URLComponents(string: "https://\(host)/api/v3/search/singer")!
                 components.queryItems = [
@@ -2649,9 +2745,9 @@ extension LXCatalogService {
                 ]
                 guard let url = components.url,
                       let root = try? await fetchObject(url) as? [String: Any] else { continue }
-                let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+                let rows = dictionaryArray(root["data"], keys: ["info", "list", "data"])
                 var seen = Set<String>()
-                let output: [LXArtistSummary] = rows.compactMap { row in
+                var parsed: [LXArtistSummary] = rows.compactMap { row in
                     guard let id = firstText(row["singerid"], row["singer_id"], row["id"]),
                           !id.isEmpty, id != "0", seen.insert(id).inserted else { return nil }
                     return LXArtistSummary(
@@ -2659,11 +2755,15 @@ extension LXCatalogService {
                         name: firstText(row["singername"], row["name"], row["singer_name"]) ?? "酷狗歌手",
                         avatarURL: kugouImageURL(row), source: .kg)
                 }
-                if !output.isEmpty {
-                    logSection(.kg, page: "搜索", section: "歌手真搜索",
-                               endpoint: "msearchretry search/singer", count: output.count)
-                    return output
+                if parsed.isEmpty {
+                    logSearchParseMiss(platform: .kg, endpoint: "search/singer",
+                                       root: root, keyword: trimmed)
+                    continue
                 }
+                parsed = await kugouSingerAvatars(parsed)
+                logSection(.kg, page: "搜索", section: "歌手真搜索",
+                           endpoint: "msearchretry search/singer", count: parsed.count)
+                return parsed
             }
             return []
         case .sd:
@@ -2690,6 +2790,10 @@ extension LXCatalogService {
             rows += album["item_album"] as? [[String: Any]] ?? []
             rows += body["item_album"] as? [[String: Any]] ?? []
             let output = rows.compactMap { qqAlbum(from: $0) }
+            if output.isEmpty {
+                logSearchParseMiss(platform: .tx, endpoint: "musicu search_type=2",
+                                   root: body, keyword: trimmed)
+            }
             logSection(.tx, page: "搜索", section: "专辑真搜索",
                        endpoint: "musicu search_type=2", count: output.count)
             return output
@@ -2709,13 +2813,15 @@ extension LXCatalogService {
                 ]
                 guard let url = components.url,
                       let root = try? await fetchObject(url) as? [String: Any] else { continue }
-                let rows = ((root["data"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
+                let rows = dictionaryArray(root["data"], keys: ["info", "list", "data"])
                 let output = rows.compactMap { kugouAlbum(from: $0) }
                 if !output.isEmpty {
                     logSection(.kg, page: "搜索", section: "专辑真搜索",
                                endpoint: "msearchretry search/album", count: output.count)
                     return output
                 }
+                logSearchParseMiss(platform: .kg, endpoint: "search/album",
+                                   root: root, keyword: trimmed)
             }
             return []
         case .sd:
@@ -2910,7 +3016,7 @@ extension LXCatalogService {
         guard let mid = firstText(album["albumMID"], album["album_mid"], album["mid"],
                                   album["albummid"]),
               !mid.isEmpty else { return nil }
-        var cover = firstText(album["albumPic"], album["pic"], album["cover"], album["picUrl"])
+        var cover = firstText(album["albumPic"], album["album_pic"], album["pic"], album["cover"], album["picUrl"])
         if let value = cover, !value.hasPrefix("http") {
             cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(mid).jpg"
         } else if cover == nil {
@@ -2919,7 +3025,7 @@ extension LXCatalogService {
         let singers = qqArtists(album["singer"] ?? album["singers"] ?? album["singerList"])
         return LXArtistAlbum(
             id: mid,
-            name: firstText(album["albumName"], album["name"], album["title"]) ?? "QQ 专辑",
+            name: firstText(album["albumName"], album["album_name"], album["name"], album["title"]) ?? "QQ 专辑",
             coverURL: cover,
             songCount: firstInt(album["total_num"], album["songCount"], album["song_count"],
                                 album["count"], album["songNum"], album["total"]),
@@ -2934,10 +3040,10 @@ extension LXCatalogService {
               !id.isEmpty, id != "0" else { return nil }
         return LXArtistAlbum(
             id: id,
-            name: firstText(row["albumname"], row["album_name"], row["name"]) ?? "酷狗专辑",
+            name: stripHighlightTags(firstText(row["albumname"], row["album_name"], row["name"])) ?? "酷狗专辑",
             coverURL: kugouImageURL(row),
             songCount: firstInt(row["songcount"], row["song_count"], row["count"], row["songnum"]),
-            artistName: firstText(row["singername"], row["singer_name"]) ?? "",
+            artistName: stripHighlightTags(firstText(row["singername"], row["singer_name"])) ?? "",
             source: .kg)
     }
 

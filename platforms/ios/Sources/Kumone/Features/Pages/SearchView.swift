@@ -449,6 +449,13 @@ final class SearchViewModel: ObservableObject {
                         }
                         await self.loadPlaylistsForAll(trimmed: trimmed, force: force)
                     }
+                    // 综合页歌手/专辑区走真搜索接口（#98）：
+                    // 与分类页同源，真结果排前、派生补齐；
+                    // 失败静默（派生兜底），不拖垮整页。
+                    group.addTask { [weak self] in
+                        guard let self else { return }
+                        await self.loadTrueArtistsAlbums(trimmed: trimmed)
+                    }
                     try await group.waitForAll()
                 }
                 SearchTimingLog.log(platform: platform, keyword: trimmed,
@@ -699,6 +706,63 @@ final class SearchViewModel: ObservableObject {
         prefetchSongCovers()
     }
 
+    /// 歌手/专辑真搜索（综合页与分类页同源，#98）：
+    /// 网易云走官方 type=100/10，其余平台走
+    /// LXCatalogService 真搜索；结果写入
+    /// searchedArtists/searchedAlbums 后重建合并
+    /// （真结果排前、单曲派生补齐）。任一路失败
+    /// 静默保留派生结果，不报错、不清空已有真结果。
+    private func loadTrueArtistsAlbums(trimmed: String) async {
+        if platform == .wy {
+            if let result = try? await NeteaseAPI.search(trimmed, type: .artists, limit: 100),
+               isCurrentRequest() {
+                let summaries: [ArtistSummary] = result.artists ?? []
+                if !summaries.isEmpty {
+                    searchedArtists = summaries.map { summary in
+                        ArtistResult(id: "wy-\(summary.id)", name: summary.name,
+                                     neteaseID: summary.id, source: .wy,
+                                     avatarURL: summary.picUrl)
+                    }
+                }
+            }
+            if let result = try? await NeteaseAPI.search(trimmed, type: .albums, limit: 100),
+               isCurrentRequest() {
+                let summaries: [AlbumSummary] = result.albums ?? []
+                if !summaries.isEmpty {
+                    searchedAlbums = summaries.map { summary in
+                        AlbumResult(id: "wy-\(summary.id)", name: summary.name,
+                                    artistName: summary.artistName,
+                                    coverURL: summary.picUrl,
+                                    neteaseID: summary.id, source: .wy,
+                                    sourceID: String(summary.id))
+                    }
+                }
+            }
+        } else {
+            let artists = await LXCatalogService.searchArtists(trimmed, platform: platform, limit: 50)
+            guard isCurrentRequest() else { return }
+            if !artists.isEmpty {
+                searchedArtists = artists.map {
+                    ArtistResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
+                                 neteaseID: nil, source: $0.source,
+                                 avatarURL: $0.avatarURL, providerID: $0.id)
+                }
+            }
+            let albums = await LXCatalogService.searchAlbums(trimmed, platform: platform, limit: 50)
+            guard isCurrentRequest() else { return }
+            if !albums.isEmpty {
+                searchedAlbums = albums.map {
+                    AlbumResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
+                                artistName: $0.artistName, coverURL: $0.coverURL,
+                                neteaseID: nil, source: $0.source,
+                                sourceID: $0.id)
+                }
+            }
+        }
+        guard isCurrentRequest() else { return }
+        rebuildMetadata(from: songs)
+    }
+
     /// 分类页分页（#97 全面性）：单曲/歌手/专辑页触底拉
     /// 下一页单曲（歌手/专辑由单曲派生，随之扩充），
     /// 页大小 50，平台返回不足一页即耗尽；失败保留
@@ -740,8 +804,37 @@ final class SearchViewModel: ObservableObject {
             return
         } catch {
             guard generation == requestGeneration else { return }
+            // 解析类失败（平台返回形状对不上/越界）按
+            // 耗尽静默停（#98）：保留已加载结果、记
+            // 诊断日志，不弹「加载更多失败」打扰用户；
+            // 真·网络失败与 405 限流才提示。
+            if Self.isParseExhaustion(error) {
+                songsExhausted = true
+                logLoadMoreExhausted(kind: "单曲", error: error)
+                return
+            }
             FeedbackCenter.shared.show("加载更多失败：" + error.localizedDescription, kind: .failure)
         }
+    }
+
+    /// 加载更多错误分类：平台响应无法识别（解析
+    /// 失败/越界）视为已耗尽；网络错误、限流等
+    /// 真失败返回 false 走提示。
+    private static func isParseExhaustion(_ error: Error) -> Bool {
+        if let catalogError = error as? LXCatalogError {
+            return catalogError == .invalidResponse
+        }
+        if let qishuiError = error as? QishuiError {
+            return qishuiError.kind == .invalidResponse
+        }
+        return false
+    }
+
+    private func logLoadMoreExhausted(kind: String, error: Error) {
+        DiagnosticLogStore.shared.append(
+            level: .warning, category: "搜索",
+            message: "加载更多按耗尽停止",
+            detail: "kind=\(kind) platform=\(platform.rawValue) query=\(query) error=\(error.localizedDescription)")
     }
 
     /// 歌单分类页分页：同单曲口径。
@@ -783,6 +876,11 @@ final class SearchViewModel: ObservableObject {
             return
         } catch {
             guard generation == requestGeneration else { return }
+            if Self.isParseExhaustion(error) {
+                playlistsExhausted = true
+                logLoadMoreExhausted(kind: "歌单", error: error)
+                return
+            }
             FeedbackCenter.shared.show("加载更多失败：" + error.localizedDescription, kind: .failure)
         }
     }
