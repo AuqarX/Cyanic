@@ -159,7 +159,6 @@ final class PlayerService: ObservableObject {
                 settlePausedListeningSession()
             }
 #endif
-            publishWidgetSnapshot()
             updateSystemLyric()
         }
     }
@@ -479,27 +478,6 @@ final class PlayerService: ObservableObject {
         upcomingEntries.map(\.track)
     }
 
-    func publishWidgetSnapshot(elapsed: Double? = nil, duration: Double? = nil) {
-        WidgetPlaybackBridge.publish(
-            title: currentTrack?.name ?? "",
-            artist: currentTrack?.artistNames ?? "",
-            playing: isPlaying,
-            coverURL: currentTrack?.album.picUrl,
-            elapsed: elapsed ?? progress,
-            duration: duration ?? self.duration,
-            queue: widgetQueueItems()
-        )
-        #if os(iOS)
-        // 封面只在曲目变化时下载一次：此前每次快照发布都
-        // 重新下载全尺寸封面写文件，后台射频永不休眠。
-        if let cover = currentTrack?.album.picUrl, cover != lastWidgetCoverURL,
-           let url = URL(string: cover) {
-            lastWidgetCoverURL = cover
-            Task { await WidgetPlaybackBridge.storeCover(from: url) }
-        }
-        #endif
-    }
-
     func playQueueIndex(_ index: Int) {
         guard effectiveOrder.indices.contains(index) else { return }
         if index == currentIndex {
@@ -599,36 +577,6 @@ final class PlayerService: ObservableObject {
         pendingCycleOrder = nil
     }
 
-    private func widgetQueueItems() -> [WidgetQueueItem] {
-        var items: [WidgetQueueItem] = []
-        if let track = currentTrack {
-            items.append(WidgetQueueItem(
-                title: track.name,
-                artist: track.artistNames,
-                index: max(currentIndex, 0),
-                current: true
-            ))
-        }
-        guard currentIndex >= 0, !effectiveOrder.isEmpty else { return items }
-        var positions: [Int] = []
-        if repeatMode != .one {
-            positions.append(contentsOf: (currentIndex + 1)..<effectiveOrder.count)
-            if repeatMode == .all {
-                positions.append(contentsOf: 0..<currentIndex)
-            }
-        }
-        for position in positions.prefix(6) {
-            let track = queue[effectiveOrder[position]]
-            items.append(WidgetQueueItem(
-                title: track.name,
-                artist: track.artistNames,
-                index: position,
-                current: false
-            ))
-        }
-        return Array(items.prefix(7))
-    }
-
     var hasCurrentTrack: Bool { currentTrack != nil }
 
     /// Whether the system can restore something meaningful after the app has
@@ -639,9 +587,6 @@ final class PlayerService: ObservableObject {
 
     private var lastProgressPersistAt = Date.distantPast
     private var lastPositionPersistAt = Date.distantPast
-    /// 小组件封面去重：同一封面 URL 只下载落盘一次。
-    private var lastWidgetCoverURL: String?
-
     func savePlaybackProgress() {
         persistState()
         // The lightweight position file is written synchronously so a
@@ -1935,11 +1880,6 @@ final class PlayerService: ObservableObject {
         } catch {
             print("Failed to activate audio session: \(error)")
         }
-        EchoWidgetCommands.start()
-
-        // Republish on every foreground: a home-screen widget added later (or
-        // one whose extension missed earlier reloads) then picks up the track
-        // that is already loaded instead of staying on the empty placeholder.
         NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -1957,7 +1897,6 @@ final class PlayerService: ObservableObject {
                     message: "回前台：已恢复前台工作集",
                     detail: "位置观察 0.1s、IO buffer 0.01s、频谱分析随条可见性、动态封面补生成、歌词同步恢复")
                 guard self.currentTrack != nil else { return }
-                self.publishWidgetSnapshot()
                 // Reanchor from the engine after background suspension; a
                 // projected clock may span missed engine events.
                 self.sampleLyricClock()
@@ -2425,7 +2364,6 @@ final class PlayerService: ObservableObject {
             advanceToNext(userInitiated: true)
         } else {
             FeedbackCenter.shared.show(String(localized: "已添加到下一首播放"), kind: .success)
-            publishWidgetSnapshot()
 #if os(iOS)
             refreshLXPreResolves()
 #endif
@@ -2470,7 +2408,6 @@ final class PlayerService: ObservableObject {
             playNextIndices = segment.filter { blockSet.contains($0) }
         }
         pendingCycleOrder = nil
-        publishWidgetSnapshot()
 #if os(iOS)
         refreshLXPreResolves()
 #endif
@@ -3184,7 +3121,6 @@ final class PlayerService: ObservableObject {
         effectiveOrder.append(contentsOf: newIndices)
         pendingCycleOrder = nil
         persistState()
-        publishWidgetSnapshot()
 #if os(iOS)
         refreshLXPreResolves()
 #endif

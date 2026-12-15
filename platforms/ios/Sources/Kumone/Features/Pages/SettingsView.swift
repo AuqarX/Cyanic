@@ -73,9 +73,6 @@ struct SettingsView: View {
     @State private var backgroundFileTarget: WallpaperScheme = .light
     private enum WallpaperScheme { case light, dark }
     @State private var waterPhoto: PhotosPickerItem?
-    @State private var showFeedback = false
-    @State private var showDeveloperTools = false
-    @ObservedObject private var deviceReporter = DeviceReporter.shared
     @ObservedObject private var logStore = DiagnosticLogStore.shared
     @ObservedObject private var highRefresh = HighRefreshController.shared
     @AppStorage(AppAppearanceKeys.accent) private var accentRaw = AppAccent.red.rawValue
@@ -91,7 +88,6 @@ struct SettingsView: View {
     @AppStorage("moumusic.qualityDowngradeNotice") private var qualityDowngradeNotice = true
     @AppStorage("moumusic.vipThirdPartyFallback") private var vipThirdPartyFallback = false
     @AppStorage("moumusic.fadeEnabled") private var fadeEnabled = true
-    @AppStorage("moumusic.showDeveloperTools") private var showDeveloperToolsEntry = true
 #endif
     @StateObject private var backupStore = AppDataBackupManager.shared
     @State private var isExportingBackup = false
@@ -1267,21 +1263,6 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Button {
-                showFeedback = true
-            } label: {
-                Label("提交反馈", systemImage: "bubble.left.and.text.bubble.right")
-            }
-            if deviceReporter.isDeveloper {
-                Toggle("显示开发者工具", isOn: $showDeveloperToolsEntry)
-                if showDeveloperToolsEntry {
-                    Button {
-                        showDeveloperTools = true
-                    } label: {
-                        Label("开发者工具", systemImage: "hammer")
-                    }
-                }
-            }
 #endif
         }
     }
@@ -1333,7 +1314,6 @@ struct SettingsView: View {
         qualityDowngradeNotice = true
         vipThirdPartyFallback = false
         fadeEnabled = true
-        showDeveloperToolsEntry = true
 
         highRefresh.isForced = false
         equalizer.setBalance(0)
@@ -1408,7 +1388,7 @@ struct SettingsView: View {
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
         "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能",
         "通用": "主题 深色 浅色 外观 强调色 颜色 语言 字体 性能 发热 耗电 电池",
-        "关于 Cyanic": "Cyanic Echo Music 版本 崩溃 卡死 反馈 工单 开发者工具 免责声明 运行环境 诊断 日志"
+        "关于 Cyanic": "Cyanic Echo Music 版本 崩溃 卡死 免责声明 运行环境 诊断 日志"
     ]
 
     // MARK: - 分区与页面模型
@@ -1482,7 +1462,7 @@ struct SettingsView: View {
             case .storage: return "缓存、下载与数据备份"
             case .pageAndTabBar: return "底栏、液态模式与刷新率"
             case .general: return "主题、强调色、语言与字体"
-            case .about: return "版本、诊断日志与反馈"
+            case .about: return "版本与诊断日志"
             }
         }
 
@@ -1607,12 +1587,6 @@ struct SettingsView: View {
             EqualizerView()
         }
 #if os(iOS)
-        .sheet(isPresented: $showFeedback) {
-            FeedbackSheet()
-        }
-        .sheet(isPresented: $showDeveloperTools) {
-            DeveloperToolsView()
-        }
         .sheet(isPresented: $showSourceManager) {
             NavigationStack {
                 LXSourceManagerView()

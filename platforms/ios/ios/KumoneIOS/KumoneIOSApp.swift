@@ -57,18 +57,6 @@ final class MoumusicAppDelegate: NSObject, UIApplicationDelegate {
         }
     }
 
-    func application(
-        _ app: UIApplication,
-        open url: URL,
-        options: [UIApplication.OpenURLOptionsKey: Any] = [:]
-    ) -> Bool {
-        guard url.scheme?.lowercased() == "moumusic" else { return false }
-        Task { @MainActor in
-            EchoWidgetCommands.handle(url)
-        }
-        return true
-    }
-
     func applicationDidEnterBackground(_ application: UIApplication) {
         scheduleProviderRefresh()
         scheduleSourceUpdate()

@@ -1145,11 +1145,6 @@ struct HomeView: View {
     @EnvironmentObject private var settings: SettingsManager
     @StateObject private var model = HomeViewModel.shared
 #if os(iOS)
-    @ObservedObject private var remoteControl = RemoteControlStore.shared
-    @AppStorage("moumusic.announcement.lastShown") private var lastShownAnnouncement = ""
-    /// The announcement the user closed with the X; a changed announcement text shows the card again.
-    @AppStorage("moumusic.announcement.dismissed") private var dismissedAnnouncement = ""
-    @State private var showAnnouncementPopup = false
 #endif
     @State private var roamCovers: [URL] = []
     @State private var heartbeatCovers: [URL] = []
@@ -1167,8 +1162,6 @@ struct HomeView: View {
         GeometryReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    communityAnnouncement
-
                     standardHomeBody
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1198,30 +1191,7 @@ struct HomeView: View {
         .refreshable {
             await loadCurrentHome(force: true)
         }
-        #if os(iOS)
-        .task {
-            await StartupTiming.waitForFirstFrame()
-            await RemoteControlStore.shared.refreshIfNeeded()
-        }
-        .onChange(of: remoteControl.announcementText) { _ in presentAnnouncementIfNew() }
-        .onChange(of: remoteControl.announcementEnabled) { _ in presentAnnouncementIfNew() }
-        .onAppear { presentAnnouncementIfNew() }
-        .alert("公告", isPresented: $showAnnouncementPopup) {
-            Button("知道了", role: .cancel) {}
-        } message: {
-            Text(remoteControl.announcementText)
-        }
-        #endif
     }
-
-    #if os(iOS)
-    private func presentAnnouncementIfNew() {
-        guard remoteControl.announcementEnabled, !remoteControl.announcementText.isEmpty,
-              lastShownAnnouncement != remoteControl.announcementText else { return }
-        lastShownAnnouncement = remoteControl.announcementText
-        showAnnouncementPopup = true
-    }
-    #endif
 
     private var homeTaskID: String {
         return "music-\(account.isLoggedIn)-\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)"
@@ -1344,48 +1314,6 @@ struct HomeView: View {
         lxChartCovers = [:]
     }
 
-    private var announcementKey: String {
-        #if os(iOS)
-        if remoteControl.announcementEnabled {
-            return remoteControl.announcementText.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        #endif
-        return ""
-    }
-
-    @ViewBuilder
-    private var communityAnnouncement: some View {
-        if !announcementKey.isEmpty, dismissedAnnouncement != announcementKey {
-            ZStack(alignment: .topTrailing) {
-                announcementCard
-                Button {
-                    withAnimation(.easeOut(duration: 0.2)) { dismissedAnnouncement = announcementKey }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                // Sits inside the card's top-right corner (card insets: contentInset horizontally, 8 on top).
-                .padding(.top, 8 + 4)
-                .padding(.trailing, Theme.Layout.contentInset + 4)
-                .accessibilityLabel("关闭公告")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var announcementCard: some View {
-        #if os(iOS)
-        if remoteControl.announcementEnabled, !remoteControl.announcementText.isEmpty {
-            RemoteAnnouncementCard(text: remoteControl.announcementText,
-                                   imageURL: remoteControl.announcementImageURL,
-                                   colorHex: remoteControl.announcementTextColorHex)
-        }
-        #endif
-    }
     private var lxLoadedBody: some View {
         LazyVStack(alignment: .leading, spacing: 10) {
 #if os(macOS)
@@ -2495,51 +2423,6 @@ private func echoCoverURLs(from tracks: [Track], limit: Int = 8) -> [URL] {
     }
     return urls
 }
-
-#if os(iOS)
-/// Remote announcement set from the developer tools; long text wraps instead of overflowing.
-private struct RemoteAnnouncementCard: View {
-    let text: String
-    let imageURL: URL?
-    let colorHex: String
-
-    private var textColor: Color {
-        let hex = colorHex.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
-        guard hex.count == 6, let value = UInt32(hex, radix: 16) else { return .primary }
-        return Color(red: Double((value >> 16) & 0xFF) / 255, green: Double((value >> 8) & 0xFF) / 255, blue: Double(value & 0xFF) / 255)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "megaphone.fill").foregroundStyle(Theme.accent)
-                Text("公告").font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
-            }
-            if let imageURL {
-                AsyncImage(url: imageURL) { image in
-                    image.resizable().scaledToFit()
-                } placeholder: { Color.clear.frame(height: 1) }
-                .frame(maxWidth: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            Text(text)
-                .font(.subheadline)
-                .foregroundStyle(textColor)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Theme.accent.opacity(0.16), lineWidth: 1)
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.top, 8)
-    }
-}
-#endif
 
 /// 汽水推荐页的风格分区：华语精选走官方搜索（刷新时轮换
 /// cursor 取下一批），新歌速递走官方新歌榜（chartName 非空

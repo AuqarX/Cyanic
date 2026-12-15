@@ -29,22 +29,11 @@
     <true/>
     <key>NSSupportsLiveActivitiesFrequentUpdates</key>
     <true/>
-    <key>CFBundleURLTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleURLSchemes</key>
-            <array>
-                <string>moumusic</string>
-            </array>
-        </dict>
-    </array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
         <string>com.motrolrea.echomusic.provider-refresh</string>
         <string>com.motrolrea.echomusic.source-update</string>
     </array>
-    <key>MOUMUSIC_SERVER_URL</key>
-    <string>$(MOUMUSIC_SERVER_URL)</string>
     <key>UIFileSharingEnabled</key>
     <true/>
     <key>LSSupportsOpeningDocumentsInPlace</key>

@@ -13,14 +13,10 @@ struct MyProfileView: View {
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @EnvironmentObject private var kugou: KugouSessionStore
     @ObservedObject private var qishui = QishuiSessionStore.shared
-    @StateObject private var moumusicServer = MoumusicServerStore.shared
     @State private var showSettings = false
-    @State private var showMoumusicAdminLogin = false
-    @State private var showMoumusicAdminUsers = false
     @State private var showQQMusicLogin = false
     @State private var showKugouLogin = false
     @State private var showQishuiLogin = false
-    @State private var showMoumusicProfileEditor = false
     @State private var previewImage: PreviewImage?
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var appearance = ProfileAppearanceStore.shared
@@ -55,10 +51,6 @@ struct MyProfileView: View {
             profileHeaderCapsule
         }
         .scrollIndicators(.hidden)
-        .task {
-            _ = await moumusicServer.start()
-            await DeviceReporter.shared.reportHeartbeat()
-        }
         .onAppear {
             // 回到「我的」根部（从设置页退出也走这里）：恢复底栏。
             BottomDockVisibilityStore.shared.setSettingsActive(false)
@@ -68,14 +60,6 @@ struct MyProfileView: View {
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheetView()
-        }
-        .sheet(isPresented: $showMoumusicAdminLogin) {
-            MoumusicAdminLoginView()
-                .environmentObject(moumusicServer)
-        }
-        .sheet(isPresented: $showMoumusicAdminUsers) {
-            MoumusicAdminUsersView()
-                .environmentObject(moumusicServer)
         }
         .sheet(isPresented: $showQQMusicLogin) {
             QQMusicLoginSheet()
@@ -98,10 +82,6 @@ struct MyProfileView: View {
             case .kugou:
                 PlatformAccountPage(platform: .kg).environmentObject(qqMusic).environmentObject(kugou).environmentObject(player)
             }
-        }
-        .sheet(isPresented: $showMoumusicProfileEditor) {
-            MoumusicProfileEditorView()
-                .environmentObject(moumusicServer)
         }
     }
 
@@ -1230,127 +1210,6 @@ private struct ListeningReportContent: View {
         return "\(total)分钟"
     }
 
-}
-
-private struct MoumusicProfileEditorView: View {
-    private func positionSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        HStack {
-            Text(title).frame(width: 72, alignment: .leading)
-            Slider(value: value, in: range)
-        }
-    }
-
-    @EnvironmentObject private var server: MoumusicServerStore
-    @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var appearance = ProfileAppearanceStore.shared
-    @State private var cardItem: PhotosPickerItem?
-    @State private var nickname = ""
-    @State private var backgroundURL = ""
-    @State private var signature = ""
-    @State private var isSaving = false
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("个人资料") {
-                    TextField("昵称", text: $nickname)
-                    TextField("个性签名", text: $signature, axis: .vertical)
-                        .lineLimit(2...4)
-                }
-
-                Section("个人卡片背景") {
-                    PhotosPicker(selection: $cardItem, matching: .images) {
-                        Label(appearance.cardBackground == nil ? "从相册选择图片" : "更换图片", systemImage: "photo.on.rectangle")
-                    }
-                    if appearance.cardBackground != nil {
-                        VStack(spacing: 8) {
-                            Text(nickname.isEmpty ? "Cyanic 用户" : nickname).font(.headline)
-                            Text("个人 ID：\(server.displayID)").font(.caption).profileCardForeground(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 150)
-                        .editableProfileCardBackground("moumusic", cornerRadius: 16, showsEditor: false)
-                        positionSlider("缩放", value: $appearance.cardZoom, range: 1...3)
-                        positionSlider("水平位置", value: $appearance.cardOffsetX, range: -1...1)
-                        positionSlider("垂直位置", value: $appearance.cardOffsetY, range: -1...1)
-                        Button("还原位置") {
-                            appearance.cardZoom = 1
-                            appearance.cardOffsetX = 0
-                            appearance.cardOffsetY = 0
-                        }
-                        Button("移除相册图片", role: .destructive) { appearance.resetCardBackground() }
-                    }
-                    TextField("或填写图片 URL", text: $backgroundURL)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-
-                    if let url = URL(string: backgroundURL), !backgroundURL.isEmpty {
-                        AsyncImage(url: url) { phase in
-                            if case .success(let image) = phase {
-                                image.resizable().scaledToFill()
-                            } else {
-                                Color.secondary.opacity(0.12)
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 130)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    }
-
-                    Text("保存后会用于 Cyanic 个人 ID 卡片。建议使用稳定的 HTTPS 图片地址。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .navigationTitle("编辑个人卡片")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .background(FullScreenPopGestureInstaller())
-            .onChange(of: cardItem) { item in
-                guard let item else { return }
-                Task {
-                    if let data = try? await item.loadTransferable(type: Data.self) { appearance.setCardBackground(data) }
-                    cardItem = nil
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        isSaving = true
-                        Task {
-                            await server.updateProfile(
-                                nickname: nickname.trimmingCharacters(in: .whitespacesAndNewlines),
-                                signature: signature.trimmingCharacters(in: .whitespacesAndNewlines),
-                                backgroundURL: backgroundURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    ? nil
-                                    : backgroundURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                            )
-                            isSaving = false
-                            dismiss()
-                        }
-                    }
-                    .disabled(isSaving || nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            .overlay {
-                if isSaving {
-                    ProgressView()
-                        .padding(20)
-                        .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-                }
-            }
-            .task {
-                guard let profile = server.profile else { return }
-                nickname = profile.nickname
-                signature = profile.signature ?? ""
-                backgroundURL = profile.backgroundURL ?? ""
-            }
-        }
-    }
 }
 
 /// Light/dark toggle. The change is revealed with a circle that grows from

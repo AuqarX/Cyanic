@@ -197,26 +197,6 @@ final class NowPlayingManager {
         if !coverAlreadyDelivered {
             refreshArtworkMode()
         }
-        if let player {
-            // Duration corrections keep the real position in the
-            // widget snapshot too, not just the system anchor.
-            player.publishWidgetSnapshot(elapsed: player.nowPlayingAnchorElapsed,
-                                         duration: duration)
-        } else {
-            WidgetPlaybackBridge.publish(
-                title: track.name,
-                artist: track.artistNames,
-                playing: false,
-                coverURL: track.album.picUrl,
-                elapsed: 0,
-                duration: duration
-            )
-        }
-        if let pic = track.album.picUrl, let url = pic.resizedImageURL(360) {
-            Task { await WidgetPlaybackBridge.storeCover(from: url) }
-        } else {
-            WidgetPlaybackBridge.publishCover(nil)
-        }
     }
 
     /// Rebuilds the artwork object without resetting playback position or
@@ -742,7 +722,6 @@ final class NowPlayingManager {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
         lastElapsedWrite = (elapsed, rate, Date())
-        publishWidgetProgress(elapsed, rate: rate)
     }
 
     /// Records the animated-key state actually handed to the
@@ -765,9 +744,6 @@ final class NowPlayingManager {
     }
 
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
-        // The widget snapshot has its own 5 s gate; run it even when
-        // the system write below is skipped as redundant.
-        publishWidgetProgress(elapsed, rate: rate)
         if let last = lastElapsedWrite, rate == last.rate {
             let projected = last.elapsed
                 + Date().timeIntervalSince(last.at) * last.rate
@@ -785,30 +761,4 @@ final class NowPlayingManager {
         lastElapsedWrite = (elapsed, rate, Date())
     }
 
-    private var lastWidgetElapsed: TimeInterval = -1
-    private var lastWidgetPlaying = false
-
-    /// The widget reads a snapshot, not the live player. Writing every second
-    /// would reload the timeline constantly, so only state changes and a few
-    /// seconds of progress get through.
-    private func publishWidgetProgress(_ elapsed: TimeInterval, rate: Double) {
-        guard let player, player.currentTrack != nil else { return }
-        let playing = rate > 0
-        // 后台把快照周期拉长到 30 秒：小组件按快照的
-        // updatedAt 自行外推进度，30 秒一刷不影响显示；
-        // 此前 5 秒一刷连带封面下载与双 timeline 重载，
-        // 是后台常驻耗电大头。状态变化仍即时发布。
-        let jumpThreshold: TimeInterval = {
-            #if os(iOS)
-            UIApplication.shared.applicationState == .background ? 30 : 5
-            #else
-            5
-            #endif
-        }()
-        let jumped = lastWidgetElapsed < 0 || abs(elapsed - lastWidgetElapsed) >= jumpThreshold
-        guard playing != lastWidgetPlaying || jumped else { return }
-        lastWidgetElapsed = elapsed
-        lastWidgetPlaying = playing
-        player.publishWidgetSnapshot(elapsed: elapsed, duration: player.duration)
-    }
 }

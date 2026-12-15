@@ -12,7 +12,6 @@ public struct IOSMainWindow: View {
     @StateObject private var kugou = KugouSessionStore.shared
     @StateObject private var qishui = QishuiSessionStore.shared
     @StateObject private var feedback = FeedbackCenter.shared
-    @ObservedObject private var deviceReporter = DeviceReporter.shared
     @StateObject private var dockVisibility = BottomDockVisibilityStore.shared
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
@@ -146,8 +145,6 @@ public struct IOSMainWindow: View {
                 ListeningStatsStore.shared.attach(player)
                 HighRefreshController.shared.apply()
                 MetricKitDiagnostics.shared.start()
-                DeviceReporter.shared.start()
-                await RemoteControlStore.shared.refreshIfNeeded()
                 warmUpAfterFirstFrame()
                 Task { await CloudFavoriteStore.shared.refreshIfNeeded() }
                 #if DEBUG
@@ -298,19 +295,6 @@ public struct IOSMainWindow: View {
                     await CloudFavoriteStore.shared.refreshIfNeeded()
                 }
             }
-            .onOpenURL { url in
-                guard url.scheme?.lowercased() == "moumusic" else { return }
-                let host = url.host?.lowercased() ?? ""
-                EchoWidgetCommands.handle(url)
-                if host != "toggle" {
-                    player.showNowPlaying = true
-                }
-            }
-            .alert("当前设备已被禁止使用 Cyanic。", isPresented: .constant(deviceReporter.isBlocked)) {
-                Button("退出应用", role: .destructive) { exit(0) }
-            } message: {
-                Text("如有疑问请通过反馈联系开发者。")
-            }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsSheetView()
             }
@@ -329,11 +313,10 @@ public struct IOSMainWindow: View {
     /// 冷启动预热：主界面首帧出现后在根视图的 task 里异步执行，
     /// 不再有闪屏门控，冷启动直接渲染主界面。原启动协调器的
     /// 初始化全部保留——播放器运行时（音频会话等）同步启动，
-    /// 服务器连接、账号会话恢复、会话刷新、首页预加载、音源
+    /// 账号会话恢复、会话刷新、首页预加载、音源
     /// 检查与搜索默认词预热各自在独立的后台任务里跑，彼此
     /// 独立、失败互不影响，与原预加载任务一一对应。原协调器
     /// 的在线探活只服务于闪屏文案，随闪屏一并删除；服务器
-    /// 连接本身（MoumusicServerStore.start）保留。
     private func warmUpAfterFirstFrame() {
         guard !didWarmUp else { return }
         didWarmUp = true
@@ -342,10 +325,6 @@ public struct IOSMainWindow: View {
 
         let account = self.account
         let settings = self.settings
-
-        Task { @MainActor in
-            _ = await MoumusicServerStore.shared.start()
-        }
 
         Task { @MainActor in
             await account.bootstrap()
