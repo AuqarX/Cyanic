@@ -220,8 +220,23 @@ struct MiniPlayerBar: View {
         // 宽（见 isInline），呈现周期不设任何锁定状态
         // ——#99 的呈现锁定在快照渲染里不继承（快照
         // @State 为初值），锁定救不了快照，整体删除。
+        // 收回后加四时点探针（#102）：+0.1/+0.3/+0.6/
+        // +1.0 秒各记一条 width/placement/isInline/
+        // showing（状态串自带），覆盖落位淡入窗口，
+        // 区分容器细粒度变化与转场本身；中途再次呈现
+        // 则探针状态串 showing=true 自明，不中断记录。
         .onChange(of: player.showNowPlaying) { _, show in
             logBarEvent(show ? "播放页呈现" : "播放页收回")
+            if !show {
+                // 与 barSwipeGesture 相同的 asyncAfter 写法
+                // （主队列、捕获视图值读活状态），不新增
+                // Task 捕获面。
+                for (delay, label) in [(0.1, "+0.1s"), (0.3, "+0.3s"), (0.6, "+0.6s"), (1.0, "+1.0s")] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                        logBarEvent("收回探针", detail: label)
+                    }
+                }
+            }
         }
         // placement 仅作对照记录，不参与判定（#100）：
         // 快照环境里的 placement 与活视图可能不一致，

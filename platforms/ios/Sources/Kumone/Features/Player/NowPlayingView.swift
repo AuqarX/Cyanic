@@ -48,11 +48,26 @@ struct NowPlayingView: View {
     @State private var artworkPlaybackKey: String?
     @State private var colors: ArtworkColors = .fallback
     /// zoom 形变期间沉浸背景的淡入进度（0=纯系统玻璃、
-    /// 1=完整封面色背景）：出现时动画到 1、收回触发时
-    /// 动画回 0；与几何高度因子相乘（见
-    /// backdropMorphOpacity），交互式下滑收回时背景随
-    /// 卡片收缩同步退回玻璃（#90 第 4 项）。
+    /// 1=完整封面色背景）：出现时动画到 1；与几何高度
+    /// 因子相乘（见 backdropMorphOpacity）。收回时不
+    /// 再动画回 0（#102）：旧口径收回时背景退回玻璃，
+    /// 整页变半透明霜卡盖在迷你栏上，栏内低对比元素
+    /// （歌手名小号灰字、下一首灰色字形）被洗淡、落
+    /// 位后约 0.25 秒才恢复（#100/#101 量测）；MeloX
+    /// 无此玻璃形变层、背景恒不透明，栏体由卡片边缘
+    /// 揭示、同帧全对比度。收回方向改走 morphDismissing
+    /// 恒不透明（见下）。
     @State private var morphBackdropFade: Double = 0
+    /// 收回方向标记（#102）：交互式下滑 scrub 中几何比
+    /// 例跌破 0.98、或收回提交（showNowPlaying 变
+    /// false）时置位；回到全高（scrub 取消回弹）时清
+    /// 除。置位期间 backdropMorphOpacity 恒 1：沉浸
+    /// 背景保持不透明、玻璃形变层退场，播放页以不透
+    /// 明卡片收缩回封面，迷你栏内容由卡片边缘揭示、
+    /// 揭示同帧全对比度，不再被霜层洗淡。展开方向不
+    /// 置位（展开时几何比例恒 1，见 morphHeightRatio
+    /// 的 max 单调口径），展开观感不变。
+    @State private var morphDismissing = false
     /// 呈现内容全局高度占全高比例（形变几何因子）：zoom
     /// 形变以变换缩放呈现内容时全局框高随之变化，据此
     /// 驱动背景/控件的形变进度；几何不反映变换时恒为 1，
@@ -102,10 +117,13 @@ struct NowPlayingView: View {
             let phoneLandscape = isPhoneLandscape(size: geo.size)
             ZStack {
                 // 玻璃形变面（#91 真全屏）：fullScreenCover 无
-                // 系统玻璃，形变面由内容自带——沉浸背景淡入
-                // 前先以玻璃材质承接 zoom 形变（背景页透出），
-                // 背景落定后本层退场。嵌入常驻不呈现形变，
-                // 不挂本层。
+                // 系统玻璃，形变面由内容自带——展开时沉浸背
+                // 景淡入前先以玻璃材质承接 zoom 形变（背景
+                // 页透出），背景落定后本层退场。收回方向本
+                // 层恒退场（#102）：backdropMorphOpacity 收
+                // 回时恒 1，本层 opacity 恒 0 且不挂载，播
+                // 放页以不透明卡片收缩，迷你栏不被霜层洗
+                // 淡。嵌入常驻不呈现形变，不挂本层。
                 if !embedded, backdropMorphOpacity < 0.999 {
                     Rectangle()
                         .fill(.ultraThinMaterial)
@@ -167,6 +185,20 @@ struct NowPlayingView: View {
                 guard newHeight > 0 else { return }
                 morphFullHeight = max(morphFullHeight, newHeight)
                 morphHeightRatio = morphFullHeight > 0 ? newHeight / morphFullHeight : 1
+                // 收回方向判定（#102）：全高单调取 max，
+                // 展开时比例恒 1；比例跌破 0.98 只发生在
+                // 收回 scrub/收回动画中。淡入已完成
+                // （morphBackdropFade>0.99）时跌破即置位
+                // 收回；回弹到全高清除。几何不反映变换
+                // 时比例恒 1，此判定不触发，收回提交走
+                // onChange 置位（见下）。
+                if morphHeightRatio < 0.98, morphBackdropFade > 0.99, !morphDismissing {
+                    morphDismissing = true
+                    logMorphEvent("形变·收回判定", detail: "ratio=\(String(format: "%.3f", morphHeightRatio))")
+                } else if morphHeightRatio > 0.995, morphDismissing, player.showNowPlaying {
+                    morphDismissing = false
+                    logMorphEvent("形变·收回判定清除", detail: "ratio=\(String(format: "%.3f", morphHeightRatio))")
+                }
             }
             #if os(iOS)
             // 控件自动收起的交互感知：点按恢复控件并重置计时，
@@ -265,18 +297,20 @@ struct NowPlayingView: View {
             updateShelfOrientation()
             lastControlsInteraction = Date()
             startControlsAutoHideLoop()
+            morphDismissing = false
             // 沉浸背景随 zoom 形变淡入（与系统形变时长同量级）。
             withAnimation(.easeOut(duration: 0.5)) {
                 morphBackdropFade = 1
             }
         }
         .onChange(of: player.showNowPlaying) { _, show in
-            // 点按/边缘/程序化收回在收回起步即退背景；
-            // 交互式下滑收回由几何因子同步退玻璃。
+            // 收回提交（点按/边缘/程序化/交互收回落定）：
+            // 置位收回方向、背景保持不透明（#102，见
+            // morphDismissing）；不再把背景动画退回玻璃
+            // ——旧口径的霜卡正是迷你栏落位淡入的来源。
             if !show {
-                withAnimation(.easeIn(duration: 0.3)) {
-                    morphBackdropFade = 0
-                }
+                morphDismissing = true
+                logMorphEvent("形变·收回提交", detail: "ratio=\(String(format: "%.3f", morphHeightRatio))")
             }
         }
         .onChange(of: settings.nowPlayingMode) { _ in
@@ -447,8 +481,15 @@ struct NowPlayingView: View {
     /// 因子在框高比例 ≤0.45 时为 0（纯玻璃）、≥0.95 时
     /// 为 1（完整封面色），中间线性过渡；几何不反映
     /// zoom 变换时比例恒 1、因子恒 1，只剩时间淡入。
+    /// 收回方向恒 1（#102）：背景保持不透明、玻璃形变
+    /// 层（opacity=1-本值）随之退场，播放页以不透明
+    /// 卡片收缩回封面，迷你栏由边缘揭示同帧全对比度；
+    /// 旧口径收回时本值→0、玻璃层涨满，半透明霜卡盖
+    /// 在栏体上把低对比元素洗淡约 0.25 秒（#100/#101
+    /// 量测，MeloX 无此层故无此问题）。
     private var backdropMorphOpacity: Double {
         guard !embedded else { return 1 }
+        if morphDismissing { return 1 }
         let ratio = Double(morphHeightRatio)
         let geometryFactor = ratio > 0.985
             ? 1
@@ -457,11 +498,30 @@ struct NowPlayingView: View {
     }
 
     /// 底部控件簇形变不透明度：背景进度过半后才淡入，
-    /// 与官方「封面先长大、控件后淡入」一致；收回时
-    /// 控件先于背景退场。
+    /// 与官方「封面先长大、控件后淡入」一致。收回方向
+    /// 改按几何比例退场（#102）：背景恒不透明后不能
+    /// 再借背景进度，控件随卡片收缩在比例 0.6→0.2
+    /// 间淡出；几何不反映变换时比例恒 1、控件随卡片
+    /// 缩放自然消失，不额外淡出。
     private var morphControlsOpacity: Double {
         guard !embedded else { return 1 }
+        if morphDismissing {
+            return min(1, max(0, (Double(morphHeightRatio) - 0.2) / 0.4))
+        }
         return min(1, max(0, (backdropMorphOpacity - 0.45) / 0.55))
+    }
+
+    /// 形变诊断日志（#102）：与迷你栏同类别「迷你栏」，
+    /// 便于与栏体探针同一时间线对照；只记收回判定
+    /// 翻转与收回提交，每条带几何比例与方向标记。
+    private func logMorphEvent(_ message: String, detail: String? = nil) {
+        let state = "ratio=\(String(format: "%.3f", morphHeightRatio)) dismissing=\(morphDismissing) fade=\(String(format: "%.2f", morphBackdropFade))"
+        let fullDetail = detail.map { "\($0) | \(state)" } ?? state
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "迷你栏",
+                message: message, detail: fullDetail)
+        }
     }
 
     private var backdrop: some View {
