@@ -676,7 +676,10 @@ public struct IOSMainWindow: View {
                     MiniPlayerBar(
                         transitionID: NowPlayingTransitionID.surface,
                         transitionNamespace: nowPlayingTransition,
-                        onExpand: { padShelfActive = true }
+                        onExpand: { padShelfActive = true },
+                        // 侧栏容器天然窄，恒展开布局（#100，
+                        // 见 MiniPlayerBar.forceExpandedLayout）。
+                        forceExpandedLayout: true
                     )
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
@@ -916,7 +919,9 @@ public struct IOSMainWindow: View {
         // 展开/收回走系统 zoom 整栏形变（#91 改回真全屏）：
         // fullScreenCover + navigationTransition(.zoom)，
         // matchedTransitionSource 登记在迷你栏容器（整栏）
-        // 上（MiniPlayerBar 根视图最外层），命名空间
+        // 上（MiniPlayerBar 根视图最外层；快照渲染的
+        // 展开/折叠判定只依容器宽、与活视图恒一致，
+        // #100，见 MiniPlayerBar.isInline），命名空间
         // nowPlayingTransition 在本 View 层声明、源与目标
         // 共用同一实例与 ID（NowPlayingTransitionID.surface，
         // 全软件唯一）。#90 的 sheet 顶部留黑边且状态栏
