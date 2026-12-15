@@ -578,8 +578,8 @@ public struct IOSMainWindow: View {
                         .padding(.horizontal, 18)
                         .padding(.vertical, 12)
 
-                    padSidebarSection("本地收藏") {
-                        padSidebarLink(title: "本地收藏", icon: "heart.text.square",
+                    padSidebarSection("收藏") {
+                        padSidebarLink(title: "我的收藏", icon: "heart.text.square",
                                        active: false) {
                             // 本地收藏并入资料库：切到资料库 tab
                             // 并通知其切到歌单分段，不再单独 push

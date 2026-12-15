@@ -1363,13 +1363,13 @@ struct SearchView: View {
         let target = !isArtistFollowed(artist)
         guard let followID = artist.followID,
               OfficialCollectionsService.hasOfficialAccount(artist.source) else {
-            // 无平台歌手 ID：本地关注并明说。
+            // 无平台歌手 ID：走本地关注存储。
             favorites.setCollected(kind: .artist, source: artist.source.rawValue,
                                    providerID: "name:\(artist.name)", name: artist.name,
                                    coverURL: artist.avatarURL,
                                    subtitle: artist.source.displayName,
                                    collected: target)
-            ToastCenter.shared.show(target ? "已本地关注歌手" : "已取消本地关注")
+            ToastCenter.shared.show(target ? "已关注歌手" : "已取消关注")
             return
         }
         guard OfficialCollectionsService.isLoggedIn(artist.source) else {
@@ -1443,14 +1443,14 @@ struct SearchView: View {
         }
         let target = !isAlbumCollected(album)
         // 官方收藏专辑接口只有网易云/QQ（与详情页同口径）；
-        // 其余平台与未登录走本地收藏并明说。
+        // 其余平台与未登录走本地收藏存储。
         guard album.source == .wy || album.source == .tx,
               OfficialCollectionsService.isLoggedIn(album.source) else {
             let added = favorites.toggle(kind: .album, source: album.source.rawValue,
                                          providerID: collectID, name: album.name,
                                          coverURL: album.coverURL,
                                          subtitle: album.artistName)
-            ToastCenter.shared.show(added ? "已本地收藏专辑" : "已取消本地收藏")
+            ToastCenter.shared.show(added ? "已收藏专辑" : "已取消收藏")
             return
         }
         collectBusyKeys.insert(key)
@@ -1519,7 +1519,7 @@ struct SearchView: View {
                                          providerID: playlist.id, name: playlist.name,
                                          coverURL: playlist.coverURL,
                                          subtitle: playlist.author)
-            ToastCenter.shared.show(added ? "已本地收藏歌单" : "已取消本地收藏")
+            ToastCenter.shared.show(added ? "已收藏歌单" : "已取消收藏")
             return
         }
         collectBusyKeys.insert(key)

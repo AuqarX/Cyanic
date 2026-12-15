@@ -1062,7 +1062,7 @@ struct SettingsView: View {
     private var backupGroup: some View {
         settingsGroupCard("数据备份与恢复") {
             Toggle("自动备份到 iCloud", isOn: $backupStore.automaticICloudBackup)
-            Text("只备份本地收藏、歌单和应用设置；账号 Cookie、Token 和密码不会导出或上传。未启用 iCloud 时仍可使用文件备份。")
+            Text("只备份收藏、歌单和应用设置；账号 Cookie、Token 和密码不会导出或上传。未启用 iCloud 时仍可使用文件备份。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

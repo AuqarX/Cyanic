@@ -2604,7 +2604,7 @@ private struct PlayerHeightMeasureModifier: ViewModifier {
 
 /// 曲目收藏的共享状态与切换逻辑：星星按钮与各处 ••• 菜单
 /// 共用。网易云已登录走官方写→回读→镜像（状态以官方回读
-/// 为准）；未登录/无官方接口走本地收藏并明示。
+/// 为准）；未登录/无官方接口走本地收藏存储。
 @MainActor
 enum TrackFavoriteAction {
     static func isLiked(_ track: Track) -> Bool {
@@ -2616,16 +2616,14 @@ enum TrackFavoriteAction {
 
     static func toggle(_ track: Track) {
         // 四平台官方同步：按歌曲自身平台的登录态判定，
-        // 官方写→回读→镜像；未登录/无官方接口走本地并明示。
+        // 官方写→回读→镜像；未登录/无官方接口走本地存储。
         if let platform = OfficialCollectionsService.trackPlatform(track),
            OfficialCollectionsService.isLoggedIn(platform) {
             let target = !isLiked(track)
             Task { @MainActor in
                 do {
                     try await OfficialCollectionsService.setTrackLiked(track, liked: target)
-                    ToastCenter.shared.show(target
-                        ? "已收藏到\(platform.displayName)「我喜欢」"
-                        : "已取消\(platform.displayName)收藏")
+                    ToastCenter.shared.show(target ? "已收藏" : "已取消收藏")
                 } catch {
                     ToastCenter.shared.show(error.localizedDescription)
                 }
@@ -2633,7 +2631,7 @@ enum TrackFavoriteAction {
             return
         }
         let isLiked = FavoritesStore.shared.toggle(track)
-        ToastCenter.shared.show(isLiked ? "已加入本地收藏" : "已取消本地收藏")
+        ToastCenter.shared.show(isLiked ? "已收藏" : "已取消收藏")
     }
 }
 
@@ -3768,10 +3766,6 @@ private struct CompactQueueRow: View {
 
                 if isCurrent {
                     PlayingIndicator(animating: player.isPlaying)
-                } else {
-                    Text(Formatters.duration(track.duration))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.36))
                 }
             }
             .padding(.vertical, 4)

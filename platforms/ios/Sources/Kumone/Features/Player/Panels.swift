@@ -280,10 +280,6 @@ private struct QueueRow: View, Equatable {
                             .foregroundStyle(.tertiary)
                     }
                     .buttonStyle(.pressable)
-                } else {
-                    Text(Formatters.duration(track.duration))
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(.quaternary)
                 }
             }
             .padding(.horizontal, 8)

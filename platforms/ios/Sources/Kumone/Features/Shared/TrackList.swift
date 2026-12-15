@@ -27,7 +27,7 @@ enum TrackRowStyle: Equatable {
 /// Shared favorite toggle for track rows: rows receive favorite
 /// snapshots and report the tap upward instead of observing the store.
 /// 与播放页星星/菜单共用 TrackFavoriteAction：四平台已登录
-/// 走官方写→回读→镜像，未登录/无官方接口走本地并明示。
+/// 走官方写→回读→镜像，未登录/无官方接口走本地存储。
 @MainActor
 func toggleTrackFavoriteWithToast(_ track: Track) {
     TrackFavoriteAction.toggle(track)
@@ -122,7 +122,16 @@ struct TrackRow: View, Equatable {
 
     var body: some View {
         HStack(spacing: 12) {
-            if !hidesLeadingIndex {
+            if style == .artist {
+                // 歌手详情行无序号：左侧留指示位，正在播放
+                // 时显示声波，其余行留空（封面不压徽标）。
+                ZStack {
+                    if isCurrent {
+                        PlayingIndicator(animating: isPlayingCurrent)
+                    }
+                }
+                .frame(width: 28)
+            } else if !hidesLeadingIndex {
                 leadingIndicator
             }
 
@@ -173,21 +182,26 @@ struct TrackRow: View, Equatable {
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
             }
 
-            if let trailingText {
-                Text(trailingText)
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.tertiary)
-            }
+            // 右侧簇：红心（已收藏才出现）→ 尾随文本（如
+            // 听歌排行「N 次」）→ •••；红心增减只影响
+            // 歌名可用宽，••• 位置恒定。
+            HStack(spacing: 10) {
+                if isLocallyFavorite || isCloudFavorite {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("已收藏")
+                }
 
-            if style == .artist || style == .search {
-                artistMenuButton
-            } else if style == .playlist {
-                // 详情页行保留红心/本地收藏指示与时长（与 .full 行一致），
-                // … 菜单紧随其后，功能与信息都不丢。
-                likeAndDuration
-                artistMenuButton
-            } else {
-                likeAndDuration
+                if let trailingText {
+                    Text(trailingText)
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+
+                if style == .artist || style == .search || style == .playlist {
+                    artistMenuButton
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -250,8 +264,10 @@ struct TrackRow: View, Equatable {
         if style == .artist || style == .playlist || style == .search {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
                 .frame(width: 50, height: 50)
+                // 详情页（歌手/歌单）封面不压正在播放徽标，
+                // 指示只在左侧位置；搜索结果行保持原样。
                 .overlay(alignment: .bottomTrailing) {
-                    if isCurrent {
+                    if style == .search, isCurrent {
                         PlayingIndicator(animating: isPlayingCurrent)
                             .padding(5)
                             .background(
@@ -315,27 +331,6 @@ struct TrackRow: View, Equatable {
             }
         }
         .frame(width: 28)
-    }
-
-    private var likeAndDuration: some View {
-        HStack(spacing: 6) {
-            if isLocallyFavorite {
-                Image(systemName: "bolt.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.yellow)
-                    .accessibilityLabel("本地收藏")
-            }
-            if isCloudFavorite {
-                Image(systemName: "heart.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.red)
-                    .accessibilityLabel("平台歌单已收藏")
-            }
-            Text(Formatters.duration(track.duration))
-                .font(.system(size: 11.5).monospacedDigit())
-                .foregroundStyle(.tertiary)
-                .frame(width: 36, alignment: .trailing)
-        }
     }
 
     @ViewBuilder

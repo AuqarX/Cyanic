@@ -774,7 +774,7 @@ struct LibraryView: View {
                 } label: {
                     Label(
                         favorites.contains(kind: .playlist, source: favorite.source, providerID: favorite.providerID)
-                            ? "取消本地收藏" : "收藏到本地",
+                            ? "取消收藏" : "收藏",
                         systemImage: "bookmark")
                 }
                 OfficialShareLink(content: OfficialShareLinkBuilder.playlistContent(
