@@ -29,13 +29,38 @@ struct MiniPlayerBar: View {
     /// 切歌又误触发展开。拖动结束短暂保留后复位。
     @State private var swipeConsumed = false
 
-    /// 栏体实测宽度（#98 落位同步根治）：播放页收回
-    /// 落位瞬间，系统 tabViewBottomAccessoryPlacement
-    /// 仍报 .inline、约 0.7 秒后才翻 .expanded（真机
-    /// 帧证据：栏已全宽落位但内容按 inline 折叠，
-    /// 歌手名与下一首键晚约 0.6–1.0 秒才出现）。
-    /// 宽度在落位同一布局遍即可测得，不滞后。
+    /// 栏体实测宽度（#98 双信号判定）：placement 报
+    /// inline 且实测宽度确为并排窄宽时才折叠。宽度
+    /// 是系统给 accessory 的提议宽度，与 placement
+    /// 同源（#99 帧证据：落位后布局已展开、宽度
+    /// 信号其实已翻转，滞后的是歌手名/下一首键的
+    /// 不透明度——见 presentationHold）。
     @State private var measuredWidth: CGFloat = 0
+
+    /// 呈现周期展开锁定（#99 根治落位晚出现）：#98
+    /// 真机帧证据（30fps 逐帧量测）显示落位后栏体
+    /// 布局已是展开态（封面/歌名/播放键位置与展开
+    /// 后逐像素一致），但歌手名与下一首键不可见，
+    /// 约 0.80 秒后单帧瞬变出现。布局与不透明度
+    /// 脱钩说明：zoom 转场在收回开始时捕获了源视图
+    /// 的可动画状态（当时 placement=.inline、歌手名/
+    /// 下一首键 opacity=0），转场渲染在落位后仍按
+    /// 捕获的不透明度绘制，直到转场完全结束（底栏/
+    /// accessory 系统动画落定，约 0.8 秒）才换回实时
+    /// 渲染。#97 常驻挂载与 #98 宽度信号都打不中
+    /// 这一层：视图从未卸载、布局也已翻转，滞后的
+    /// 只有被转场捕获的 opacity。
+    /// 修法两路：①歌手名/下一首键的折叠不再用
+    /// opacity（只用 frame 折叠+clipped），转场无
+    /// opacity 可捕获；②呈现开始即锁定展开态渲染
+    /// （本标记），收回后等 placement 真报 expanded
+    /// 再释放（1.5 秒超时兜底），使转场捕获到的
+    /// 源状态本身就是展开态。锁定只覆盖呈现周期，
+    /// 日常滚动的 inline 折叠口径不变。
+    @State private var presentationHold = false
+    @State private var holdReleaseTask: Task<Void, Never>?
+    /// 宽度日志节流：仅宽度变化超过 40pt 时记一条。
+    @State private var lastLoggedWidth: CGFloat = -1
 
     var body: some View {
         if let track = player.currentTrack {
@@ -52,9 +77,33 @@ struct MiniPlayerBar: View {
     /// #95 键位不变。宽度未测得（首帧）时退回
     /// placement 单信号。
     private var isInline: Bool {
+        // 呈现周期内恒展开（#99，见 presentationHold）：
+        // 播放页打开与收回落位期间栏体几何恒为全宽
+        // 展开态，inline 折叠只发生在日常滚动底栏
+        // 收缩时。
+        if presentationHold { return false }
         guard placement == .inline else { return false }
         guard measuredWidth > 0 else { return true }
         return measuredWidth < UIScreen.main.bounds.width * 0.66
+    }
+
+    /// 迷你栏落位诊断（#99）：只记状态翻转（呈现/收回/
+    /// placement/宽度跨档/inline 判定/锁定释放），每条
+    /// 带当时 placement+宽度+锁定+判定四元组。若真机
+    /// 仍有残余晚出现，日志时间戳能直接定位是哪一环
+    /// 滞后（placement 未翻、宽度未更新、还是锁定未
+    /// 释放）。类别「迷你栏」，设置-诊断日志可导出。
+    private func logBarEvent(_ message: String, detail: String? = nil) {
+        // 状态串在当前隔离域内拼好，落盘走 MainActor
+        // 任务只捕获 String（同 #98 logSearchParseMiss
+        // 口径，避免把非 Sendable 值带进隔离闭包）。
+        let state = "placement=\(String(describing: placement)) width=\(Int(measuredWidth)) hold=\(presentationHold) isInline=\(isInline) showing=\(player.showNowPlaying)"
+        let fullDetail = detail.map { "\($0) | \(state)" } ?? state
+        Task { @MainActor in
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "迷你栏",
+                message: message, detail: fullDetail)
+        }
     }
 
     /// #90 调小：展开态封面 36（原 40，配合竖向内边距 8 不再
@@ -93,17 +142,19 @@ struct MiniPlayerBar: View {
                             .lineLimit(1)
 
                         // 歌手名常驻挂载（#97 起）：inline 态
-                        // 只折叠高度+透明，不移除视图。
-                        // #98 根治落位晚出现：折叠判定改
-                        // placement+实测宽度双信号（见
-                        // isInline），placement 落位后滞后
-                        // 翻转不再让歌手名晚约 0.6–1.0 秒。
+                        // 只折叠高度并裁剪，不移除视图。
+                        // #99 起折叠不用 opacity：zoom 转场
+                        // 会捕获源视图的可动画状态，落位后
+                        // 捕获的 opacity=0 能滞后约 0.8 秒
+                        // 才换回实时渲染（帧证据见
+                        // presentationHold）；frame 折叠+
+                        // clipped 没有可被捕获的透明度，
+                        // 展开态帧高 14 即同帧可见。
                         Text(track.artistNames)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .frame(height: isInline ? 0 : 14, alignment: .top)
-                            .opacity(isInline ? 0 : 1)
                             .clipped()
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -132,19 +183,72 @@ struct MiniPlayerBar: View {
         .accessibilityAction(named: L10n.string("ui.player.next")) {
             player.next()
         }
-        // 实测栏宽驱动 inline 判定（#98，见 isInline）：
-        // 宽度变化在布局遍内同步更新，落位首帧即按
-        // 真实几何渲染展开态内容。
+        // 实测栏宽驱动 inline 判定（#98 双信号，见
+        // isInline）：宽度变化在布局遍内同步更新。
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
             measuredWidth = width
+            if abs(width - lastLoggedWidth) > 40 {
+                lastLoggedWidth = width
+                logBarEvent("栏宽变化", detail: "width=\(Int(width))")
+            }
         }
         // inline↔expanded 内容切换不走隐式动画（#98）：
         // #97 的 snappy 动画让 placement 翻转后的展开
         // 变成可见的逐个冒出；系统 accessory 自身的
         // 形变动画已足够，内容必须同帧到位。
         .animation(nil, value: isInline)
+        // 呈现周期展开锁定（#99，见 presentationHold）：
+        // 呈现开始即锁定，使 zoom 转场捕获的源状态为
+        // 展开态；收回后 placement 一更新即释放，
+        // 超时 1.5 秒兜底释放（底栏收缩的 inline
+        // 折叠随即恢复正常判定）。
+        .onChange(of: player.showNowPlaying) { _, show in
+            if show {
+                holdReleaseTask?.cancel()
+                holdReleaseTask = nil
+                presentationHold = true
+                logBarEvent("播放页呈现·锁定展开态")
+            } else {
+                logBarEvent("播放页收回·等待 placement 展开")
+                holdReleaseTask?.cancel()
+                holdReleaseTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    guard !Task.isCancelled, !player.showNowPlaying else { return }
+                    if presentationHold {
+                        presentationHold = false
+                        logBarEvent("展开锁定超时释放")
+                    }
+                }
+            }
+        }
+        .onChange(of: placement) { _, newPlacement in
+            logBarEvent("placement 变化", detail: "placement=\(String(describing: newPlacement))")
+            // 收回后 placement 任一变化都说明系统已重新
+            // 评估 accessory（转场捕获窗口结束）：释放
+            // 锁定，inline 判定恢复双信号。落位常态是
+            // 翻到 expanded；若用户落位后立刻滚动使
+            // placement 翻 inline，同样释放，避免展开
+            // 布局挤在并排窄宽里等超时。
+            if !player.showNowPlaying, presentationHold {
+                presentationHold = false
+                holdReleaseTask?.cancel()
+                holdReleaseTask = nil
+                logBarEvent("placement 已更新·释放锁定")
+            }
+        }
+        .onChange(of: isInline) { _, inline in
+            logBarEvent("inline 判定翻转", detail: "isInline=\(inline)")
+        }
+        // 栏体在播放页已呈现时才挂载（呈现中途开始
+        // 播放）：onChange 不会补发，挂载时同步锁定。
+        .onAppear {
+            if player.showNowPlaying, !presentationHold {
+                presentationHold = true
+                logBarEvent("挂载时播放页已呈现·锁定展开态")
+            }
+        }
         // zoom 源登记在整栏容器上（最外层修饰符）：点按时整条
         // 胶囊形变为全屏播放页，下滑收回时页面收缩回整栏。
         .matchedTransitionSource(id: transitionID, in: transitionNamespace)
@@ -168,14 +272,14 @@ struct MiniPlayerBar: View {
             }
 
             // 下一首键常驻挂载（同歌手名口径）：inline 态
-            // 折叠宽度+透明+禁用，不移除视图，落位翻转
-            // 时与整栏同帧在位。
+            // 折叠宽度+裁剪+禁用，不移除视图；不用
+            // opacity（#99，理由同歌手名：不给 zoom
+            // 转场留下可捕获的透明度状态）。
             nextButton
                 .frame(width: isInline ? 0 : buttonHitSize)
                 // 折叠时抵消 HStack 的 8pt 间距，inline 态
                 // 播放键位置与折叠前完全一致（#95 键位口径）。
                 .padding(.leading, isInline ? -8 : 0)
-                .opacity(isInline ? 0 : 1)
                 .clipped()
                 .disabled(isInline)
                 .accessibilityHidden(isInline)
