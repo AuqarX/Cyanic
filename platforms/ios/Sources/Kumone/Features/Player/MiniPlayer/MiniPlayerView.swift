@@ -107,9 +107,11 @@ struct MiniPlayerView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(
-                        player.isPlaying
-                            ? L10n.string("ui.player.pause")
-                            : L10n.string("ui.common.play")
+                        Text(
+                            verbatim: player.isPlaying
+                                ? L10n.string("ui.player.pause")
+                                : L10n.string("ui.common.play")
+                        )
                     )
                 }
 
@@ -124,7 +126,7 @@ struct MiniPlayerView: View {
                             .contentShape(.circle)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.string("ui.player.next"))
+                    .accessibilityLabel(Text(verbatim: L10n.string("ui.player.next")))
                 }
             }
             .padding(.leading, isInline ? 12 : 17)
@@ -133,11 +135,13 @@ struct MiniPlayerView: View {
             .frame(maxWidth: .infinity)
             .contentShape(.rect)
             .simultaneousGesture(trackSwipeGesture)
-            .accessibilityAction(named: L10n.string("ui.player.previous")) {
-                player.previous()
-            }
-            .accessibilityAction(named: L10n.string("ui.player.next")) {
-                player.next()
+            .accessibilityActions {
+                Button(L10n.string("ui.player.previous")) {
+                    player.previous()
+                }
+                Button(L10n.string("ui.player.next")) {
+                    player.next()
+                }
             }
         }
     }
