@@ -822,7 +822,11 @@ final class HomeViewModel: ObservableObject {
 
     /// 官方四榜排最前（分页区靠它取榜），其余榜单随后补齐到 12 个，
     /// 避免官方榜被接口返回顺序截掉。
-    static func orderedToplists(_ all: [ToplistItem]) -> [ToplistItem] {
+    /// 纯函数（只读 Sendable 常量 officialChartIDs），标
+    /// nonisolated 供 TaskGroup 子任务直接调用（#107 并发
+    /// 拉取在非 MainActor 上下文排序，Swift 6 不允许跨
+    /// 隔离调用 MainActor 静态方法）。
+    nonisolated static func orderedToplists(_ all: [ToplistItem]) -> [ToplistItem] {
         let official = officialChartIDs.compactMap { id in all.first { $0.id == id } }
         let rest = all.filter { !officialChartIDs.contains($0.id) }
         return Array((official + rest).prefix(12))

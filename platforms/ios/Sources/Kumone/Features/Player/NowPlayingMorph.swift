@@ -326,14 +326,14 @@ struct NowPlayingMorphOverlay<Content: View>: View {
             // 平面→倾斜唱片架封面，均在末段与内部封面
             // 交叉淡入（内部侧 morphArtworkOpacity 同
             // 区间反向），无一帧跳变（#108）。
-            let endFade: CGFloat
-            if isVinyl {
-                endFade = 1 - morphSmoothstep(morphProgress, from: 0.9, to: 1)
-            } else if settings.nowPlayingMode == .shelf {
-                endFade = 1 - morphSmoothstep(morphProgress, from: 0.8, to: 1)
-            } else {
-                endFade = 1
-            }
+            // ViewBuilder 内只能写表达式：用三目单表达式
+            // 计算 endFade（语句级 if/else 赋值会被当作
+            // buildExpression 的 () 表达式而报错）。
+            let endFade: CGFloat = isVinyl
+                ? 1 - morphSmoothstep(morphProgress, from: 0.9, to: 1)
+                : settings.nowPlayingMode == .shelf
+                    ? 1 - morphSmoothstep(morphProgress, from: 0.8, to: 1)
+                    : 1
             // 封面全程不透明单调插值（#108）：p=0 帧与
             // 栏形态封面同帧同位精确覆盖，无半透明虚影
             // 段；高清图未就绪时由栏形态已缓存小图在
