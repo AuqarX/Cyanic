@@ -20,7 +20,6 @@ struct ArtistDetailView: View {
     @State private var scrollTopInset: CGFloat = 0
     @Environment(\.detailInk) private var ink
     @State private var showInfo = false
-    @State private var subpage: ArtistSubpage?
 
     @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
@@ -29,18 +28,6 @@ struct ArtistDetailView: View {
     @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-
-    private enum ArtistSubpage: Identifiable, Hashable {
-        case allSongs
-        case albums(title: String, albums: [AlbumSummary])
-
-        var id: String {
-            switch self {
-            case .allSongs: return "songs"
-            case .albums(let title, _): return "albums-\(title)"
-            }
-        }
-    }
 
     private var isCompact: Bool {
         #if os(iOS)
@@ -144,25 +131,6 @@ struct ArtistDetailView: View {
                     alias: artist.alias.isEmpty ? nil : artist.alias.joined(separator: " / "),
                     detailLine: "\(artist.musicSize) 首歌曲 · \(artist.albumSize) 张专辑",
                     brief: artist.briefDesc
-                )
-            }
-        }
-        .navigationDestination(item: $subpage) { page in
-            switch page {
-            case .allSongs:
-                ArtistAllSongsView(
-                    title: "歌曲排行",
-                    tracks: hotSongs,
-                    source: .artist(artistID),
-                    context: artist.map { .artist(id: artistID, name: $0.name) },
-                    backgroundURL: artist?.picUrl?.resizedImageURL(512)
-                )
-            case .albums(let title, let list):
-                ArtistAlbumGridView(
-                    title: title,
-                    albums: list,
-                    backgroundURL: artist?.picUrl?.resizedImageURL(512),
-                    artistDestination: .artist(artistID)
                 )
             }
         }
@@ -324,7 +292,11 @@ struct ArtistDetailView: View {
 
     private func hotSongsSection(_ artist: ArtistSummary, tracks: [Track], showsChevron: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            ArtistSectionTitle(title: "歌曲排行", action: showsChevron ? { subpage = .allSongs } : nil)
+            ArtistSectionTitle(title: "歌曲排行", destination: showsChevron
+                ? .artistAllSongs(artistID: artistID, artistName: artist.name,
+                                  tracks: hotSongs,
+                                  backgroundURL: artist.picUrl?.resizedImageURL(512))
+                : nil)
                 .padding(.horizontal, 16)
 
             LazyVStack(spacing: 0) {
@@ -367,9 +339,9 @@ struct ArtistDetailView: View {
 
     private func albumSection(title: String, albums list: [AlbumSummary]) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            ArtistSectionTitle(title: title) {
-                subpage = .albums(title: title, albums: list)
-            }
+            ArtistSectionTitle(title: title, destination: .artistAlbums(
+                artistID: artistID, title: title, albums: list,
+                backgroundURL: artist?.picUrl?.resizedImageURL(512)))
             .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {

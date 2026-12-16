@@ -38,11 +38,7 @@ struct QishuiAccountLibrary: View {
                             subtitle: "\(recentTracks.count) 首",
                             cover: recentTracks.first?.album.picUrl,
                             systemImage: "clock.fill",
-                            tint: .orange) {
-                    AccountPlaylistTracksView(title: "最近播放", platformName: "汽水音乐") {
-                        () async throws -> [Track] in recentTracks
-                    }
-                }
+                            tint: .orange)
             }
 
             if let errorMessage, !recentTracks.isEmpty {
@@ -54,13 +50,10 @@ struct QishuiAccountLibrary: View {
         .task(id: session.sessionRevision) { await load() }
     }
 
-    private func shortcutRow<Destination: View>(
-        title: String, subtitle: String, cover: String?, systemImage: String, tint: Color,
-        @ViewBuilder destination: @escaping () -> Destination
+    private func shortcutRow(
+        title: String, subtitle: String, cover: String?, systemImage: String, tint: Color
     ) -> some View {
-        NavigationLink {
-            destination()
-        } label: {
+        NavigationLink(value: Destination.qishuiRecents(tracks: recentTracks)) {
             HStack(spacing: 12) {
                 ZStack {
                     if let cover {

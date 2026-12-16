@@ -46,10 +46,6 @@ struct LibraryView: View {
     @ObservedObject private var playback = PlaybackSnapshot.shared
     @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
     private var player: PlayerService { PlayerService.shared }
-    /// zoom 转场命名空间（栈根注入）：视图型链接的目标页
-    /// 以显式命名空间直接挂转场，与 value 型链接同口径。
-    @Environment(\.libraryZoomNamespace) private var zoomNamespace
-
     @State private var showImport = false
     @State private var showCreate = false
     @State private var newName = ""
@@ -629,11 +625,23 @@ struct LibraryView: View {
             NavigationLink(value: Destination.localPlaylist(playlist.id)) { label() }
                 .buttonStyle(.plain)
         case .cloud(let platform, let summary):
-            NavigationLink {
-                PlatformPlaylistLoader.destination(platform: platform, summary: summary)
-                    .libraryZoomDestination(entry.zoomID, in: zoomNamespace)
-            } label: { label() }
-            .buttonStyle(.plain)
+            // 全部走 value 导航：视图型 NavigationLink 在 path
+            // 驱动的栈里是匿名 push，详情内菜单再追加 value
+            // 目标会被插到本页之下（#123 栈序错位）。
+            switch platform {
+            case .wy:
+                NavigationLink(value: Destination.playlist(Int(summary.id) ?? 0)) { label() }
+                    .buttonStyle(.plain)
+            case .tx:
+                NavigationLink(value: Destination.lxPlaylist(source: .tx, id: summary.id)) { label() }
+                    .buttonStyle(.plain)
+            default:
+                NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
+                    platform: platform, id: summary.id, name: summary.name,
+                    coverURL: summary.coverURL, trackCount: summary.trackCount,
+                    ownerId: summary.ownerId, isLiked: summary.isLiked))) { label() }
+                    .buttonStyle(.plain)
+            }
         case .favorite(let item):
             if let destination = favoriteDestination(item) {
                 NavigationLink(value: destination) { label() }
@@ -652,43 +660,13 @@ struct LibraryView: View {
         @ViewBuilder label: () -> Label
     ) -> some View {
         if let gid = playlist.cloudGID {
-            #if os(iOS)
-            NavigationLink {
-                AccountPlaylistTracksView(
-                    title: playlist.name,
-                    coverURL: playlist.coverURL?.resizedImageURL(512),
-                    platformName: "酷狗音乐",
-                    cacheKey: "kg|\(PlaylistAccountFingerprint.cookie(platform: .kg, cookie: KugouSessionStore.shared.cookie))|\(gid)",
-                    progressiveLoad: { publish in
-                        guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
-                                ?? KugouSessionStore.shared.cookie else {
-                            throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
-                        }
-                        let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                            id: gid, cookie: cookie
-                        ) { accumulated in
-                            let batch = accumulated.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                            Task { @MainActor in publish(batch) }
-                        }
-                        return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                    }
-                ) {
-                    guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
-                            ?? KugouSessionStore.shared.cookie else {
-                        throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
-                    }
-                    let rows = try await KugouAPI.shared.cloudPlaylistSongs(id: gid, cookie: cookie)
-                    return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                }
-                .libraryZoomDestination(
-                    "playlist|\(playlist.source.rawValue)|\(playlist.id)",
-                    in: zoomNamespace)
-            } label: { label() }
-            .buttonStyle(.plain)
-            #else
-            NavigationLink(value: Destination.lxPlaylist(source: .kg, id: gid)) { label() }
+            // value 导航（#123 栈序统一）：目标页由
+            // AccountPlaylistDestinationView 按同一构造呈现
+            // （macOS 回落 LX 详情，与原 macOS 分支一致）。
+            NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
+                platform: .kg, id: gid, name: playlist.name,
+                coverURL: playlist.coverURL, trackCount: playlist.trackCount))) { label() }
                 .buttonStyle(.plain)
-            #endif
         } else if playlist.source == .wy, let id = Int(playlist.id) {
             NavigationLink(value: Destination.playlist(id)) { label() }
                 .buttonStyle(.plain)

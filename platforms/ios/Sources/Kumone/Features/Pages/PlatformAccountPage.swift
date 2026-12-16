@@ -70,6 +70,9 @@ struct PlatformAccountPage: View {
                 }
                 .padding(.top, 12)
             }
+            // 货架卡片走 Destination value 导航（#123 栈序
+            // 统一），本 sheet 栈须注册同一套目标承接。
+            .appDestinations()
             .navigationTitle("\(title)账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

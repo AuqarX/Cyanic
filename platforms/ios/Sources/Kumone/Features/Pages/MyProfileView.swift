@@ -21,7 +21,6 @@ struct MyProfileView: View {
     @ObservedObject private var appearance = ProfileAppearanceStore.shared
     @ObservedObject private var stats = ListeningStatsStore.shared
     @State private var signedInTarget: SignedInTarget?
-    @State private var showAccountPlaylists = false
     /// Per-platform header counts loaded with the playlist APIs, so
     /// the header 歌单 number matches the account's real playlists.
     /// Missing = not loaded / failed.
@@ -66,9 +65,6 @@ struct MyProfileView: View {
         }
         .sheet(isPresented: $showQishuiLogin) {
             QishuiLoginSheet()
-        }
-        .navigationDestination(isPresented: $showAccountPlaylists) {
-            AccountPlaylistsView()
         }
         .sheet(item: $signedInTarget) { target in
             switch target {
@@ -194,7 +190,7 @@ struct MyProfileView: View {
                             NavigationLink(value: Destination.neteaseSocial(uid: account.profile?.userId ?? 0, kind: .follows)) {
                                 profileCount("关注", account.profile?.follows ?? 0)
                             }.buttonStyle(.plain)
-                            NavigationLink { NeteaseAccountPlaylistsView() } label: {
+                            NavigationLink(value: Destination.neteaseAccountPlaylists) {
                                 profileCount("歌单", account.userPlaylists.count)
                             }.buttonStyle(.plain)
                         }
@@ -219,7 +215,7 @@ struct MyProfileView: View {
                             NavigationLink(value: Destination.neteaseSocial(uid: account.profile?.userId ?? 0, kind: .fans)) {
                                 profileCount("粉丝", account.profile?.followeds ?? 0)
                             }.buttonStyle(.plain)
-                            NavigationLink { ListeningRankView(platform: .wy) } label: {
+                            NavigationLink(value: Destination.listeningRank(.wy)) {
                                 profileCount("听歌", account.profile?.listenSongs ?? 0)
                             }.buttonStyle(.plain)
                         }
@@ -405,9 +401,7 @@ struct MyProfileView: View {
         }
         .frame(maxWidth: .infinity)
         if let statsLink {
-            NavigationLink {
-                ProviderProfileStatusView(platform: statsLink)
-            } label: {
+            NavigationLink(value: Destination.providerProfile(statsLink)) {
                 column
             }
             .buttonStyle(.plain)
@@ -773,9 +767,7 @@ struct MyProfileView: View {
     /// 第三个小球「听歌排行」：与红心/最近播放同尺寸同玻璃
     /// 样式，点按直接进入当前平台的听歌排行页。
     private var rankBall: some View {
-        NavigationLink {
-            ListeningRankView(platform: activeProfilePlatform)
-        } label: {
+        NavigationLink(value: Destination.listeningRank(activeProfilePlatform)) {
             profileBallLabel("听歌排行", tint: .purple) {
                 Image(systemName: "chart.bar.fill")
                     .font(.system(size: 24, weight: .semibold))

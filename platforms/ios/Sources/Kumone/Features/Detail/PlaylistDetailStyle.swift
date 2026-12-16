@@ -23,7 +23,10 @@ struct ImmersiveCoverHero: View {
     /// 创建者/歌手行（头像 + 名字），歌单页传创建者、专辑页传歌手。
     var creatorName: String?
     var creatorAvatarURL: URL?
-    var onTapCreator: (() -> Void)?
+    /// 创建者行点按目标（歌手页）：走 value 导航进当前栈
+    /// （#123 栈序统一，不再用 item 型呈现）；nil 时行
+    /// 不可点。
+    var creatorDestination: Destination? = nil
     /// 创建者头像的 zoom 转场源 ID（点创建者进歌手页时
     /// 头像形变展开）；nil 时不登记。
     var creatorZoomID: String? = nil
@@ -82,6 +85,17 @@ struct ImmersiveCoverHero: View {
 
     private var coverImage: some View {
         ZStack {
+            // 首帧种子图（#123 zoom 口径）：源卡片已驻留的
+            // 同图位图同帧上屏，形变全程封面不空缺；1024
+            // 档就绪后无动画替换（同图只变清晰）。
+            if let seed = ImageCache.shared.cachedImageVariant(for: coverURL) {
+                Image(platformImage: seed)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: pageWidth, height: coverHeight)
+                    .clipped()
+            }
+
             CachedAsyncImage(url: coverURL, animated: false) {
                 Color.clear
             }
@@ -134,8 +148,8 @@ struct ImmersiveCoverHero: View {
                 .lineLimit(1)
         }
         .libraryZoomSource(creatorZoomID)
-        if let onTapCreator {
-            Button(action: onTapCreator) { row }
+        if let creatorDestination {
+            NavigationLink(value: creatorDestination) { row }
                 .buttonStyle(.plain)
                 .accessibilityLabel("查看 \(name)")
         } else {
@@ -151,7 +165,7 @@ struct DetailCoverHero: View {
     let title: String
     var creatorName: String?
     var creatorAvatarURL: URL?
-    var onTapCreator: (() -> Void)?
+    var creatorDestination: Destination? = nil
     var creatorZoomID: String? = nil
     var metadataLine: String?
     var onTapCover: (() -> Void)?
@@ -163,7 +177,7 @@ struct DetailCoverHero: View {
             title: title,
             creatorName: creatorName,
             creatorAvatarURL: creatorAvatarURL,
-            onTapCreator: onTapCreator,
+            creatorDestination: creatorDestination,
             creatorZoomID: creatorZoomID,
             metadataLine: metadataLine,
             onTapCover: onTapCover

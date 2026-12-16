@@ -176,7 +176,6 @@ struct LXArtistDetailView: View {
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
     @State private var showInfo = false
-    @State private var showAllSongs = false
     /// Official artist id resolved from tracks / catalogue search when the
     /// entry did not carry one.
     @State private var resolvedArtistID: String?
@@ -339,14 +338,6 @@ struct LXArtistDetailView: View {
                 // 不再显示「暂无艺人简介」。
                 brief: artistBrief ?? LXCatalogService.basicArtistInfo(
                     source: source, name: artistName, tracks: model.tracks)
-            )
-        }
-        .navigationDestination(isPresented: $showAllSongs) {
-            ArtistAllSongsView(
-                title: "歌曲排行",
-                tracks: model.tracks,
-                source: .none,
-                backgroundURL: resolvedImageURL
             )
         }
     }
@@ -605,7 +596,10 @@ struct LXArtistDetailView: View {
         return VStack(alignment: .leading, spacing: 6) {
             ArtistSectionTitle(
                 title: "歌曲排行",
-                action: (!isSearching && model.tracks.count > 8) ? { showAllSongs = true } : nil
+                destination: (!isSearching && model.tracks.count > 8)
+                    ? .lxArtistAllSongs(source: source, tracks: model.tracks,
+                                        backgroundURL: resolvedImageURL)
+                    : nil
             )
             .padding(.horizontal, 16)
 

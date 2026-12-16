@@ -2130,7 +2130,7 @@ struct HomeView: View {
     private var recommendPlaylistsSection: some View {
         VStack(alignment: .leading, spacing: 4) {
             HomeSectionHeader(title: "推荐歌单") {
-                NavigationLink(destination: HomePlaylistsAllView()) {
+                NavigationLink(value: Destination.homePlaylistsAll) {
                     Text("查看全部")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -2159,10 +2159,7 @@ struct HomeView: View {
     private var followedArtistsSection: some View {
         VStack(alignment: .leading, spacing: 4) {
             HomeSectionHeader(title: "关注的歌手") {
-                NavigationLink(destination: FollowedArtistsAllView(
-                    entries: $followedEntries,
-                    menuModel: { entry in followedArtistMenuModel(entry) }
-                )) {
+                NavigationLink(value: Destination.followedArtistsAll(model.activePlatform)) {
                     Text("查看全部")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -2191,51 +2188,9 @@ struct HomeView: View {
     /// 关注歌手长按菜单（歌手菜单统一轮）：内容与歌手
     /// 详情 ••• 一致，关注状态现读本地优先快照。
     private func followedArtistMenuModel(_ entry: FollowedArtistEntry) -> ArtistMenuModel {
-        let platform = model.activePlatform
-        let artistID: String?
-        switch entry.destination {
-        case .artist(let id):
-            artistID = String(id)
-        case .lxArtist(_, _, _, let id):
-            artistID = id
-        default:
-            artistID = nil
+        FollowedArtistEntry.menuModel(entry: entry, platform: model.activePlatform) {
+            await loadOfficialFollowedArtists()
         }
-        let providerID = artistID ?? "name:\(entry.name)"
-        return ArtistMenuModel(
-            name: entry.name,
-            avatarURL: entry.avatarURL?.resizedImageURL(256),
-            destination: entry.destination,
-            platform: platform,
-            artistID: artistID,
-            isFollowed: {
-                OfficialCollectionsService.entityDisplayCollected(
-                    kind: .artist, platform: platform, providerID: providerID,
-                    officialState: true)
-            },
-            toggleFollow: {
-                let target = !OfficialCollectionsService.entityDisplayCollected(
-                    kind: .artist, platform: platform, providerID: providerID,
-                    officialState: true)
-                OfficialCollectionsService.setEntityCollected(
-                    kind: .artist, platform: platform, providerID: providerID,
-                    name: entry.name, coverURL: entry.avatarURL,
-                    subtitle: platform.displayName, collected: target)
-                Task { await loadOfficialFollowedArtists() }
-            },
-            fetchHotTracks: {
-                await ArtistHotTracks.fetch(
-                    platform: platform, name: entry.name, artistID: artistID)
-            },
-            shareContent: OfficialShareLinkBuilder.artistContent(
-                platform: platform, id: artistID ?? "", name: entry.name,
-                coverURL: entry.avatarURL?.resizedImageURL(512)),
-            playSource: platform == .wy
-                ? (artistID.flatMap(Int.init).map { PlaySource.artist($0) } ?? .none)
-                : .none,
-            playContext: platform == .wy
-                ? artistID.flatMap(Int.init).map { PlayContext.artist(id: $0, name: entry.name) }
-                : nil)
     }
 
     private func loadOfficialFollowedArtists() async {
@@ -2257,48 +2212,11 @@ struct HomeView: View {
     /// 平台；排序按最近播放的歌手顺序。结果缓存在
     /// followedEntries，输入变化时由 onChange 重算。
     private func refreshFollowedEntries() {
-        let platform = model.activePlatform
-        var entries: [FollowedArtistEntry] = []
-        var seen = Set<String>()
-        for artist in officialFollowedArtists {
-            guard PendingFavoriteSyncStore.shared.intent(
-                kind: .artist, source: platform.rawValue, providerID: artist.id) != false
-            else { continue }
-            let key = "\(platform.rawValue)|\(artist.id)"
-            guard seen.insert(key).inserted else { continue }
-            entries.append(FollowedArtistEntry(
-                id: "official|\(key)",
-                name: artist.name,
-                avatarURL: artist.avatarURL,
-                subtitle: platform.displayName,
-                destination: artist.source == .wy && Int(artist.id) != nil
-                    ? .artist(Int(artist.id) ?? 0)
-                    : .lxArtist(source: artist.source, name: artist.name,
-                                avatarURL: artist.avatarURL, artistID: artist.id)))
-        }
-        for item in favorites.items where item.kind == .artist && item.source == platform.rawValue {
-            let artistID = item.providerID.hasPrefix("name:") ? nil : item.providerID
-            let key = "\(platform.rawValue)|\(artistID ?? "name:\(item.name)")"
-            guard seen.insert(key).inserted else { continue }
-            entries.append(FollowedArtistEntry(
-                id: "favorite|\(item.id)",
-                name: item.name,
-                avatarURL: item.coverURL,
-                subtitle: "本地收藏",
-                destination: platform == .wy && Int(item.providerID) != nil
-                    ? .artist(Int(item.providerID) ?? 0)
-                    : .lxArtist(source: platform, name: item.name,
-                                avatarURL: item.coverURL, artistID: artistID)))
-        }
-        var recentRank: [String: Int] = [:]
-        for (index, name) in playback.recentArtistNames.enumerated() {
-            recentRank[name] = index
-        }
-        followedEntries = entries.enumerated().sorted { lhs, rhs in
-            let lRank = recentRank[lhs.element.name] ?? Int.max
-            let rRank = recentRank[rhs.element.name] ?? Int.max
-            return lRank == rRank ? lhs.offset < rhs.offset : lRank < rRank
-        }.map(\.element)
+        followedEntries = FollowedArtistEntry.merged(
+            platform: model.activePlatform,
+            official: officialFollowedArtists,
+            favoriteItems: favorites.items,
+            recentNames: playback.recentArtistNames)
     }
 
 #if os(macOS)
@@ -2398,6 +2316,109 @@ struct FollowedArtistEntry: Identifiable {
     let avatarURL: String?
     let subtitle: String
     let destination: Destination
+
+    /// 关注歌手合并口径（推荐页板块与全量页共用）：官方在前、
+    /// 本地在后、待删意图不显示、按平台|id 去重；排序按最近
+    /// 播放的歌手顺序。
+    @MainActor
+    static func merged(platform: LXCatalogPlatform,
+                       official: [OfficialCollectionsService.ArtistItem],
+                       favoriteItems: [FavoriteCollection],
+                       recentNames: [String]) -> [FollowedArtistEntry] {
+        var entries: [FollowedArtistEntry] = []
+        var seen = Set<String>()
+        for artist in official {
+            guard PendingFavoriteSyncStore.shared.intent(
+                kind: .artist, source: platform.rawValue, providerID: artist.id) != false
+            else { continue }
+            let key = "\(platform.rawValue)|\(artist.id)"
+            guard seen.insert(key).inserted else { continue }
+            entries.append(FollowedArtistEntry(
+                id: "official|\(key)",
+                name: artist.name,
+                avatarURL: artist.avatarURL,
+                subtitle: platform.displayName,
+                destination: artist.source == .wy && Int(artist.id) != nil
+                    ? .artist(Int(artist.id) ?? 0)
+                    : .lxArtist(source: artist.source, name: artist.name,
+                                avatarURL: artist.avatarURL, artistID: artist.id)))
+        }
+        for item in favoriteItems where item.kind == .artist && item.source == platform.rawValue {
+            let artistID = item.providerID.hasPrefix("name:") ? nil : item.providerID
+            let key = "\(platform.rawValue)|\(artistID ?? "name:\(item.name)")"
+            guard seen.insert(key).inserted else { continue }
+            entries.append(FollowedArtistEntry(
+                id: "favorite|\(item.id)",
+                name: item.name,
+                avatarURL: item.coverURL,
+                subtitle: "本地收藏",
+                destination: platform == .wy && Int(item.providerID) != nil
+                    ? .artist(Int(item.providerID) ?? 0)
+                    : .lxArtist(source: platform, name: item.name,
+                                avatarURL: item.coverURL, artistID: artistID)))
+        }
+        var recentRank: [String: Int] = [:]
+        for (index, name) in recentNames.enumerated() {
+            recentRank[name] = index
+        }
+        return entries.enumerated().sorted { lhs, rhs in
+            let lRank = recentRank[lhs.element.name] ?? Int.max
+            let rRank = recentRank[rhs.element.name] ?? Int.max
+            return lRank == rRank ? lhs.offset < rhs.offset : lRank < rRank
+        }.map(\.element)
+    }
+
+    /// 关注歌手长按菜单模型（推荐页板块与全量页共用）：
+    /// toggle 后回调 reload 刷新官方列表，本地意图由
+    /// FavoritesStore 变化驱动界面重算。
+    @MainActor
+    static func menuModel(entry: FollowedArtistEntry, platform: LXCatalogPlatform,
+                          reload: @escaping () async -> Void) -> ArtistMenuModel {
+        let artistID: String?
+        switch entry.destination {
+        case .artist(let id):
+            artistID = String(id)
+        case .lxArtist(_, _, _, let id):
+            artistID = id
+        default:
+            artistID = nil
+        }
+        let providerID = artistID ?? "name:\(entry.name)"
+        return ArtistMenuModel(
+            name: entry.name,
+            avatarURL: entry.avatarURL?.resizedImageURL(256),
+            destination: entry.destination,
+            platform: platform,
+            artistID: artistID,
+            isFollowed: {
+                OfficialCollectionsService.entityDisplayCollected(
+                    kind: .artist, platform: platform, providerID: providerID,
+                    officialState: true)
+            },
+            toggleFollow: {
+                let target = !OfficialCollectionsService.entityDisplayCollected(
+                    kind: .artist, platform: platform, providerID: providerID,
+                    officialState: true)
+                OfficialCollectionsService.setEntityCollected(
+                    kind: .artist, platform: platform, providerID: providerID,
+                    name: entry.name, coverURL: entry.avatarURL,
+                    subtitle: platform.displayName, collected: target)
+                Task { await reload() }
+            },
+            fetchHotTracks: {
+                await ArtistHotTracks.fetch(
+                    platform: platform, name: entry.name, artistID: artistID)
+            },
+            shareContent: OfficialShareLinkBuilder.artistContent(
+                platform: platform, id: artistID ?? "", name: entry.name,
+                coverURL: entry.avatarURL?.resizedImageURL(512)),
+            playSource: platform == .wy
+                ? (artistID.flatMap(Int.init).map { PlaySource.artist($0) } ?? .none)
+                : .none,
+            playContext: platform == .wy
+                ? artistID.flatMap(Int.init).map { PlayContext.artist(id: $0, name: entry.name) }
+                : nil)
+    }
 }
 
 // MARK: - 三卡片与发现页热议大卡共用的卡面语言（#120）
@@ -2606,7 +2627,7 @@ struct LikedSimilarPagerSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HomeSectionHeader(title: "根据你喜爱的歌曲推荐") {
-                NavigationLink(destination: LikedSimilarAllView()) {
+                NavigationLink(value: Destination.likedSimilarAll) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(.secondary)
@@ -2885,9 +2906,23 @@ struct HomePlaylistsAllView: View {
 /// 数据与推荐页关注歌手板块同源（官方+本地合并、最近
 /// 播放排序，经绑定跟随板块刷新）；行点按进歌手详情
 /// （zoom 形变保留），长按走现行歌手菜单。
+/// 关注的歌手全量页（Destination.followedArtistsAll）：
+/// 自包含加载（官方关注 + 本地收藏合并，口径与推荐页
+/// 板块一致），不再依赖推荐页的 Binding 传入。
 struct FollowedArtistsAllView: View {
-    @Binding var entries: [FollowedArtistEntry]
-    let menuModel: @MainActor (FollowedArtistEntry) -> ArtistMenuModel
+    let platform: LXCatalogPlatform
+
+    @State private var officialFollowedArtists: [OfficialCollectionsService.ArtistItem] = []
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+
+    private var entries: [FollowedArtistEntry] {
+        FollowedArtistEntry.merged(
+            platform: platform,
+            official: officialFollowedArtists,
+            favoriteItems: favorites.items,
+            recentNames: playback.recentArtistNames)
+    }
 
     var body: some View {
         ScrollView {
@@ -2898,8 +2933,12 @@ struct FollowedArtistsAllView: View {
                         .frame(minHeight: 260)
                 } else {
                     ForEach(entries) { entry in
-                        FollowedArtistRow(entry: entry, menuModel: menuModel)
-                            .equatable()
+                        FollowedArtistRow(entry: entry, menuModel: { entry in
+                            FollowedArtistEntry.menuModel(entry: entry, platform: platform) {
+                                await loadOfficial()
+                            }
+                        })
+                        .equatable()
                     }
                 }
                 PlayerClearanceSpacer()
@@ -2909,6 +2948,18 @@ struct FollowedArtistsAllView: View {
         }
         .navigationTitle("关注的歌手")
         .navigationBarTitleDisplayMode(.inline)
+        .task { await loadOfficial() }
+    }
+
+    private func loadOfficial() async {
+        guard OfficialCollectionsService.hasOfficialAccount(platform),
+              OfficialCollectionsService.isLoggedIn(platform) else {
+            if !officialFollowedArtists.isEmpty { officialFollowedArtists = [] }
+            return
+        }
+        let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
+        guard !Task.isCancelled else { return }
+        officialFollowedArtists = loaded?.artists ?? []
     }
 }
 
@@ -3110,6 +3161,10 @@ struct CoverCardBody: View {
                         RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
                             .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
                     )
+                    // zoom 源只登记封面本体（#123 形变口径）：
+                    // 播放量胶囊/播放键是覆盖层，不参与形变，
+                    // 形变开始即被目标页覆盖、返回落地时露出。
+                    .libraryZoomSource(zoomSourceID)
                 if playCount > 0 {
                     PlayCountBadge(count: playCount)
                         .padding(6)
@@ -3120,7 +3175,6 @@ struct CoverCardBody: View {
                         .padding(8)
                 }
             }
-            .libraryZoomSource(zoomSourceID)
 
             // Fixed-height text block: every card is exactly the same height, so cards
             // line up on the shelf no matter how many title lines or whether there is a subtitle.

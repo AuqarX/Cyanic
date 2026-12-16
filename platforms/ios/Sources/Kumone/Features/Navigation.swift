@@ -81,6 +81,23 @@ enum SidebarItem: Hashable {
     case playlist(Int)
 }
 
+/// 账号云歌单路由（酷狗/汽水走账号云歌单页，QQ 走账号
+/// 歌单页的 LX 取数构造）：视图型 NavigationLink 在 path
+/// 驱动的栈里是匿名 push，后续 value 追加会被插到它下面
+/// （#123 栈序错位根因），故账号歌单也收进 Destination
+/// 统一走 value 导航。shareID 为官方分享 special id
+/// （酷狗），为空时分享回退文本。
+struct AccountPlaylistRoute: Hashable {
+    let platform: LXCatalogPlatform
+    let id: String
+    let name: String
+    let coverURL: String?
+    let trackCount: Int
+    var ownerId: String = ""
+    var isLiked: Bool = false
+    var shareID: String = ""
+}
+
 enum Destination: Hashable {
     case playlist(Int)
     case toplist(Int)
@@ -102,6 +119,23 @@ enum Destination: Hashable {
     case likedSongs
     case neteaseSocial(uid: Int, kind: NeteaseAPI.SocialKind)
     case neteaseUser(UserProfile)
+    // #123 栈序统一：原视图型 NavigationLink / item 型
+    // navigationDestination 呈现的页面全部收进 value 路由，
+    // 保证 path 驱动的栈里每一次 push 都在 path 内、顺序
+    // 恒为追加在栈顶。
+    case accountPlaylist(AccountPlaylistRoute)
+    case neteaseAccountPlaylists
+    case accountPlaylists
+    case platformPlaylistsAll(LXCatalogPlatform)
+    case listeningRank(LXCatalogPlatform)
+    case providerProfile(LXCatalogPlatform)
+    case qishuiRecents(tracks: [Track])
+    case homePlaylistsAll
+    case likedSimilarAll
+    case followedArtistsAll(LXCatalogPlatform)
+    case artistAllSongs(artistID: Int, artistName: String, tracks: [Track], backgroundURL: URL?)
+    case artistAlbums(artistID: Int, title: String, albums: [AlbumSummary], backgroundURL: URL?)
+    case lxArtistAllSongs(source: LXCatalogPlatform, tracks: [Track], backgroundURL: URL?)
 
     /// zoom 转场源 ID：与资料库列表登记的封面源同口径。无对应
     /// 封面源的入口（推荐/搜索等）系统自动回退默认转场。
@@ -127,8 +161,15 @@ enum Destination: Hashable {
             return "recents"
         case .daily:
             return "daily"
+        case .accountPlaylist(let route):
+            return "playlist|\(route.platform.rawValue)|\(route.id)"
         case .accountSync, .toplists, .collections, .cloud,
-             .search, .localPlaylists, .neteaseSocial, .neteaseUser:
+             .search, .localPlaylists, .neteaseSocial, .neteaseUser,
+             .neteaseAccountPlaylists, .accountPlaylists,
+             .platformPlaylistsAll, .listeningRank, .providerProfile,
+             .qishuiRecents, .homePlaylistsAll, .likedSimilarAll,
+             .followedArtistsAll, .artistAllSongs, .artistAlbums,
+             .lxArtistAllSongs:
             return nil
         }
     }
@@ -162,18 +203,6 @@ extension View {
         }
     }
 
-    /// 视图型 NavigationLink 的目标页承接 zoom：调用处从
-    /// 栈根环境读出命名空间后显式传入（与 value 型链接的
-    /// 直接挂载同口径）；命名空间缺失（栈外呈现）时不挂、
-    /// 走系统默认转场。
-    @ViewBuilder
-    func libraryZoomDestination(_ id: String?, in namespace: Namespace.ID?) -> some View {
-        if let id, let namespace {
-            navigationTransition(.zoom(sourceID: id, in: namespace))
-        } else {
-            self
-        }
-    }
 }
 
 private struct LibraryZoomSourceModifier: ViewModifier {
@@ -557,6 +586,73 @@ struct AppDestinationsView<Content: View>: View {
             NeteaseSocialListView(uid: uid, kind: kind)
         case .neteaseUser(let profile):
             NeteaseSocialUserView(profile: profile)
+        case .accountPlaylist(let route):
+            AccountPlaylistDestinationView(route: route)
+                .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
+        case .neteaseAccountPlaylists:
+            #if os(iOS)
+            NeteaseAccountPlaylistsView()
+            #else
+            EmptyView()
+            #endif
+        case .accountPlaylists:
+            #if os(iOS)
+            AccountPlaylistsView()
+            #else
+            EmptyView()
+            #endif
+        case .platformPlaylistsAll(let platform):
+            #if os(iOS)
+            PlatformAccountPlaylistsAllView(platform: platform)
+            #else
+            EmptyView()
+            #endif
+        case .listeningRank(let platform):
+            #if os(iOS)
+            ListeningRankView(platform: platform)
+            #else
+            EmptyView()
+            #endif
+        case .providerProfile(let platform):
+            #if os(iOS)
+            ProviderProfileStatusView(platform: platform)
+            #else
+            EmptyView()
+            #endif
+        case .qishuiRecents(let tracks):
+            #if os(iOS)
+            AccountPlaylistTracksView(title: "最近播放", platformName: "汽水音乐", load: { tracks })
+            #else
+            EmptyView()
+            #endif
+        case .homePlaylistsAll:
+            HomePlaylistsAllView()
+        case .likedSimilarAll:
+            LikedSimilarAllView()
+        case .followedArtistsAll(let platform):
+            FollowedArtistsAllView(platform: platform)
+        case .artistAllSongs(let artistID, let artistName, let tracks, let backgroundURL):
+            ArtistAllSongsView(
+                title: "歌曲排行",
+                tracks: tracks,
+                source: .artist(artistID),
+                context: .artist(id: artistID, name: artistName),
+                backgroundURL: backgroundURL
+            )
+        case .artistAlbums(let artistID, let title, let albums, let backgroundURL):
+            ArtistAlbumGridView(
+                title: title,
+                albums: albums,
+                backgroundURL: backgroundURL,
+                artistDestination: .artist(artistID)
+            )
+        case .lxArtistAllSongs(_, let tracks, let backgroundURL):
+            ArtistAllSongsView(
+                title: "歌曲排行",
+                tracks: tracks,
+                source: .none,
+                backgroundURL: backgroundURL
+            )
         }
     }
 }

@@ -136,32 +136,57 @@ enum PlatformPlaylistLoader {
         var errorDescription: String? { "登录凭证缺失" }
     }
 
-    // MARK: - Destination
+}
 
-    /// Playlist detail page for a cached summary, routed per
-    /// platform. The account fingerprint is resolved here so callers
-    /// only hand over the platform and the summary.
-    @ViewBuilder
-    static func destination(platform: LXCatalogPlatform,
-                            summary: CachedPlaylistSummary) -> some View {
-        let account = accountFingerprint(platform)
-        switch platform {
+/// 账号歌单详情页（Destination.accountPlaylist 的目标）：
+/// 按平台路由到与原视图型入口完全相同的页面构造——
+/// 网易云走歌单详情、QQ 走账号歌单页（LX 取数）、酷狗/
+/// 汽水走账号云歌单页（渐进加载）；macOS 无账号歌单页，
+/// 回落 LX 歌单详情（与原视图型路由的 macOS 分支一致）。
+/// 账号指纹在此解析，调用方只传路由。
+struct AccountPlaylistDestinationView: View {
+    let route: AccountPlaylistRoute
+
+    var body: some View {
+        switch route.platform {
         case .wy:
-            PlaylistDetailView(playlistID: Int(summary.id) ?? 0)
+            PlaylistDetailView(playlistID: Int(route.id) ?? 0)
         case .tx:
-            LXPlaylistDetailView(source: .tx, playlistID: summary.id)
+            #if os(iOS)
+            AccountPlaylistTracksView(
+                title: route.name,
+                coverURL: route.coverURL?.resizedImageURL(1024),
+                platformName: "QQ 音乐",
+                shareContent: OfficialShareLinkBuilder.playlistContent(
+                    platform: .tx, id: route.id,
+                    title: route.name,
+                    coverURL: route.coverURL?.resizedImageURL(512)
+                ),
+                isLikedList: route.name.contains("我喜欢"),
+                cacheKey: "tx|\(PlatformPlaylistLoader.accountFingerprint(.tx))|\(route.id)"
+            ) {
+                try await LXCatalogService.playlistDetail(source: .tx, id: route.id).tracks
+            }
+            #else
+            LXPlaylistDetailView(source: .tx, playlistID: route.id)
+            #endif
         case .kg:
             #if os(iOS)
             AccountPlaylistTracksView(
-                title: summary.name,
-                coverURL: summary.coverURL?.resizedImageURL(1024),
+                title: route.name,
+                coverURL: route.coverURL?.resizedImageURL(1024),
                 platformName: "酷狗音乐",
-                isLikedList: summary.name.contains("我喜欢"),
-                cacheKey: "kg|\(account)|\(summary.id)",
+                shareContent: route.shareID.isEmpty ? nil : OfficialShareLinkBuilder.playlistContent(
+                    platform: .kg, id: route.shareID,
+                    title: route.name,
+                    coverURL: route.coverURL?.resizedImageURL(512)
+                ),
+                isLikedList: route.name.contains("我喜欢"),
+                cacheKey: "kg|\(PlatformPlaylistLoader.accountFingerprint(.kg))|\(route.id)",
                 progressiveLoad: { publish in
                     let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
                     let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                        id: summary.id, cookie: cookie
+                        id: route.id, cookie: cookie
                     ) { accumulated in
                         let batch = accumulated.compactMap { AccountPlaylistsView.kugouTrack($0) }
                         Task { @MainActor in publish(batch) }
@@ -171,24 +196,29 @@ enum PlatformPlaylistLoader {
             ) {
                 let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
                 let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                    id: summary.id, cookie: cookie)
+                    id: route.id, cookie: cookie)
                 return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
             }
             #else
-            LXPlaylistDetailView(source: .kg, playlistID: summary.id)
+            LXPlaylistDetailView(source: .kg, playlistID: route.id)
             #endif
         case .sd:
             #if os(iOS)
             AccountPlaylistTracksView(
-                title: summary.name,
-                coverURL: summary.coverURL?.resizedImageURL(1024),
+                title: route.name,
+                coverURL: route.coverURL?.resizedImageURL(1024),
                 platformName: "汽水音乐",
-                isLikedList: summary.isLiked,
-                cacheKey: "sd|\(account)|\(summary.id)",
+                shareContent: OfficialShareLinkBuilder.playlistContent(
+                    platform: .sd, id: route.id,
+                    title: route.name,
+                    coverURL: route.coverURL?.resizedImageURL(512)
+                ),
+                isLikedList: route.isLiked,
+                cacheKey: "sd|\(PlatformPlaylistLoader.accountFingerprint(.sd))|\(route.id)",
                 progressiveLoad: { publish in
                     let credential = await MainActor.run { QishuiSessionStore.shared.credential }
                     return try await QishuiCatalogService.playlistDetail(
-                        id: summary.id, ownerId: summary.ownerId, limit: 1000,
+                        id: route.id, ownerId: route.ownerId, limit: 1000,
                         credential: credential
                     ) { page in
                         let batch = page.tracks
@@ -198,12 +228,12 @@ enum PlatformPlaylistLoader {
             ) {
                 let credential = await MainActor.run { QishuiSessionStore.shared.credential }
                 return try await QishuiCatalogService.playlistDetail(
-                    id: summary.id, ownerId: summary.ownerId, limit: 1000,
+                    id: route.id, ownerId: route.ownerId, limit: 1000,
                     credential: credential
                 ).tracks
             }
             #else
-            LXPlaylistDetailView(source: .sd, playlistID: summary.id)
+            LXPlaylistDetailView(source: .sd, playlistID: route.id)
             #endif
         default:
             EmptyStateView(icon: "music.note.list", title: "暂无歌单")

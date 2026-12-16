@@ -15,14 +15,7 @@ struct AlbumDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    /// zoom 转场命名空间（栈根注入）：歌手页目标承接形变。
-    @Environment(\.libraryZoomNamespace) private var zoomNamespace
     @State private var previewImage: PreviewImage?
-    @State private var artistRoute: ArtistRoute?
-
-    private struct ArtistRoute: Identifiable, Hashable {
-        let id: Int
-    }
     #if os(iOS)
     @State private var showBatchDownload = false
     #endif
@@ -105,10 +98,6 @@ struct AlbumDetailView: View {
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
-        .navigationDestination(item: $artistRoute) { route in
-            ArtistDetailView(artistID: route.id)
-                .libraryZoomDestination(Destination.artist(route.id).zoomSourceID, in: zoomNamespace)
-        }
         .task(id: albumID) {
             await load()
         }
@@ -131,7 +120,7 @@ struct AlbumDetailView: View {
             pageWidth: pageWidth,
             title: album.name,
             creatorName: album.artist?.name,
-            onTapCreator: album.artist.map { artist in { artistRoute = ArtistRoute(id: artist.id) } },
+            creatorDestination: album.artist.map { Destination.artist($0.id) },
             creatorZoomID: album.artist.map { Destination.artist($0.id).zoomSourceID } ?? nil,
             metadataLine: metadataLine(album),
             onTapCover: { openCover(album) }
@@ -252,9 +241,8 @@ struct AlbumDetailView: View {
         })
 
         if let artist = album?.artist {
-            items.append(ArtistMenuItem(id: "artist", title: "去歌手", systemImage: "music.mic") {
-                artistRoute = ArtistRoute(id: artist.id)
-            })
+            items.append(ArtistMenuItem(id: "artist", title: "去歌手", systemImage: "music.mic",
+                                        destination: .artist(artist.id)) {})
         }
 
         #if os(iOS)

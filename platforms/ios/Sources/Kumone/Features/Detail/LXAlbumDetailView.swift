@@ -158,6 +158,11 @@ struct LXAlbumDetailView: View {
             pageWidth: pageWidth,
             title: albumName,
             creatorName: artistName.isEmpty ? nil : artistName,
+            creatorDestination: artistName.isEmpty ? nil
+                : .lxArtist(source: source, name: artistName, avatarURL: nil, artistID: nil),
+            creatorZoomID: artistName.isEmpty ? nil
+                : Destination.lxArtist(source: source, name: artistName,
+                                       avatarURL: nil, artistID: nil).zoomSourceID,
             metadataLine: metadataLine,
             onTapCover: { openCover() }
         )

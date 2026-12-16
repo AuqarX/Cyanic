@@ -94,8 +94,6 @@ extension CollectionMenuModel {
 struct AccountPlaylistsView: View {
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @EnvironmentObject private var kugou: KugouSessionStore
-    /// zoom 转场命名空间（栈根注入）：歌单详情目标承接形变。
-    @Environment(\.libraryZoomNamespace) private var zoomNamespace
 
     @State private var kugouLists: [KugouAPI.CloudPlaylist] = []
     @State private var qqLists: [QQMusicAPI.AccountPlaylist] = []
@@ -115,36 +113,10 @@ struct AccountPlaylistsView: View {
                         Text(kugouError).font(.footnote).foregroundStyle(.secondary)
                     }
                     ForEach(kugouLists) { list in
-                        NavigationLink {
-                            AccountPlaylistTracksView(
-                                title: list.name,
-                                coverURL: list.coverURL?.resizedImageURL(1024),
-                                platformName: "酷狗音乐",
-                                shareContent: OfficialShareLinkBuilder.playlistContent(
-                                    platform: .kg, id: list.shareSpecialID,
-                                    title: list.name,
-                                    coverURL: list.coverURL?.resizedImageURL(512)
-                                ),
-                                isLikedList: list.name.contains("我喜欢"),
-                                cacheKey: "kg|\(PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie))|\(list.id)",
-                                progressiveLoad: { publish in
-                                    let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
-                                    let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                                        id: list.id, cookie: cookie
-                                    ) { accumulated in
-                                        let batch = accumulated.compactMap { Self.kugouTrack($0) }
-                                        Task { @MainActor in publish(batch) }
-                                    }
-                                    return rows.compactMap { Self.kugouTrack($0) }
-                                }
-                            ) {
-                                let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
-                                let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                                    id: list.id, cookie: cookie)
-                                return rows.compactMap { Self.kugouTrack($0) }
-                            }
-                            .libraryZoomDestination("playlist|kg|\(list.id)", in: zoomNamespace)
-                        } label: {
+                        NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
+                            platform: .kg, id: list.id, name: list.name,
+                            coverURL: list.coverURL, trackCount: list.count,
+                            shareID: list.shareSpecialID))) {
                             row(name: list.name, count: list.count, cover: list.coverURL,
                                 zoomSourceID: "playlist|kg|\(list.id)")
                         }
@@ -164,23 +136,9 @@ struct AccountPlaylistsView: View {
                         Text(qqError).font(.footnote).foregroundStyle(.secondary)
                     }
                     ForEach(qqLists) { list in
-                        NavigationLink {
-                            AccountPlaylistTracksView(
-                                title: list.name,
-                                coverURL: list.coverURL?.resizedImageURL(1024),
-                                platformName: "QQ 音乐",
-                                shareContent: OfficialShareLinkBuilder.playlistContent(
-                                    platform: .tx, id: list.id,
-                                    title: list.name,
-                                    coverURL: list.coverURL?.resizedImageURL(512)
-                                ),
-                                isLikedList: list.name.contains("我喜欢"),
-                                cacheKey: "tx|\(PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie))|\(list.id)"
-                            ) {
-                                try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
-                            }
-                            .libraryZoomDestination("playlist|tx|\(list.id)", in: zoomNamespace)
-                        } label: {
+                        NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
+                            platform: .tx, id: list.id, name: list.name,
+                            coverURL: list.coverURL, trackCount: list.count))) {
                             row(name: list.name, count: list.count, cover: list.coverURL,
                                 zoomSourceID: "playlist|tx|\(list.id)")
                         }
@@ -657,15 +615,12 @@ struct AccountPlaylistTracksView: View {
 struct PlatformAccountPlaylists: View {
     let platform: LXCatalogPlatform
 
-    /// zoom 转场命名空间（栈根注入）：歌单详情目标承接形变。
-    @Environment(\.libraryZoomNamespace) private var zoomNamespace
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @EnvironmentObject private var kugou: KugouSessionStore
     @ObservedObject private var qishui = QishuiSessionStore.shared
     @State private var kugouLists: [KugouAPI.CloudPlaylist] = []
     @State private var qqLists: [QQMusicAPI.AccountPlaylist] = []
     @State private var qishuiLists: [QishuiCatalogService.PlaylistSummary] = []
-    @State private var showAll = false
 
     private var isLoggedIn: Bool {
         switch platform {
@@ -730,16 +685,16 @@ struct PlatformAccountPlaylists: View {
         VStack(alignment: .leading, spacing: 22) {
             if isLoggedIn, hasContent {
                 VStack(alignment: .leading, spacing: 6) {
-                    SectionHeader(title: "我的歌单", action: { showAll = true })
+                    SectionHeader(title: "我的歌单", destination: .platformPlaylistsAll(platform))
                         .padding(.horizontal, 14)
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 16) {
                             if platform == .kg {
-                                ForEach(kugouLists) { list in kugouCard(list) }
+                                ForEach(kugouLists) { list in KugouAccountPlaylistCard(list: list) }
                             } else if platform == .sd {
-                                ForEach(qishuiLists) { list in qishuiCard(list) }
+                                ForEach(qishuiLists) { list in QishuiAccountPlaylistCard(list: list) }
                             } else {
-                                ForEach(qqLists) { list in qqCard(list) }
+                                ForEach(qqLists) { list in QQAccountPlaylistCard(list: list) }
                             }
                         }
                         .frame(height: Theme.Layout.coverShelfHeight)
@@ -751,28 +706,6 @@ struct PlatformAccountPlaylists: View {
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
                 .clipShape(RoundedRectangle(cornerRadius: 18))
             }
-        }
-        .navigationDestination(isPresented: $showAll) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    PlatformCloudPlaylistsCard(source: cloudSource.key, sourceName: cloudSource.name, items: cloudItems)
-                        .padding(.top, 8)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 16, alignment: .top)], spacing: 18) {
-                        if platform == .kg {
-                            ForEach(kugouLists) { list in kugouCard(list) }
-                        } else if platform == .sd {
-                            ForEach(qishuiLists) { list in qishuiCard(list) }
-                        } else {
-                            ForEach(qqLists) { list in qqCard(list) }
-                        }
-                    }
-                    .padding(.horizontal, Theme.Layout.contentInset)
-                    .padding(.top, 8)
-                    PlayerClearanceSpacer()
-                }
-            }
-            .navigationTitle("\(platformTitle)歌单")
-            .navigationBarTitleDisplayMode(.inline)
         }
         .task(id: "\(platform.rawValue)-\(kugou.sessionRevision)-\(qqMusic.sessionRevision)-\(qishui.sessionRevision)") {
             await loadShelf()
@@ -889,38 +822,19 @@ struct PlatformAccountPlaylists: View {
         return items.filter { seen.insert($0[keyPath: key]).inserted }
     }
 
-    private func qishuiCard(_ list: QishuiCatalogService.PlaylistSummary) -> some View {
-        NavigationLink {
-            AccountPlaylistTracksView(
-                title: list.name,
-                coverURL: list.coverURL?.resizedImageURL(1024),
-                platformName: "汽水音乐",
-                shareContent: OfficialShareLinkBuilder.playlistContent(
-                    platform: .sd, id: list.id,
-                    title: list.name,
-                    coverURL: list.coverURL?.resizedImageURL(512)
-                ),
-                isLikedList: list.isLiked,
-                cacheKey: "sd|\(PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId))|\(list.id)",
-                progressiveLoad: { publish in
-                    let credential = await MainActor.run { QishuiSessionStore.shared.credential }
-                    return try await QishuiCatalogService.playlistDetail(
-                        id: list.id, ownerId: list.ownerId, limit: 1000,
-                        credential: credential
-                    ) { page in
-                        let batch = page.tracks
-                        Task { @MainActor in publish(batch) }
-                    }.tracks
-                }
-            ) {
-                let credential = await MainActor.run { QishuiSessionStore.shared.credential }
-                return try await QishuiCatalogService.playlistDetail(
-                    id: list.id, ownerId: list.ownerId, limit: 1000,
-                    credential: credential
-                ).tracks
-            }
-            .libraryZoomDestination("playlist|sd|\(list.id)", in: zoomNamespace)
-        } label: {
+}
+
+/// 账号歌单卡片（货架与全量页共用）：value 导航进
+/// Destination.accountPlaylist，目标页构造集中在
+/// AccountPlaylistDestinationView（#123 栈序统一）。
+struct QishuiAccountPlaylistCard: View {
+    let list: QishuiCatalogService.PlaylistSummary
+
+    var body: some View {
+        NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
+            platform: .sd, id: list.id, name: list.name,
+            coverURL: list.coverURL, trackCount: list.trackCount,
+            ownerId: list.ownerId, isLiked: list.isLiked))) {
             CoverCardBody(coverURL: list.coverURL?.resizedImageURL(384),
                           title: list.name,
                           subtitle: nil,
@@ -929,38 +843,16 @@ struct PlatformAccountPlaylists: View {
         .buttonStyle(.plain)
         .collectionContextMenu(.qishuiAccountPlaylist(list))
     }
+}
 
-    private func kugouCard(_ list: KugouAPI.CloudPlaylist) -> some View {
-        NavigationLink {
-            AccountPlaylistTracksView(
-                title: list.name,
-                coverURL: list.coverURL?.resizedImageURL(1024),
-                platformName: "酷狗音乐",
-                shareContent: OfficialShareLinkBuilder.playlistContent(
-                    platform: .kg, id: list.shareSpecialID,
-                    title: list.name,
-                    coverURL: list.coverURL?.resizedImageURL(512)
-                ),
-                isLikedList: list.name.contains("我喜欢"),
-                cacheKey: "kg|\(PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie))|\(list.id)",
-                progressiveLoad: { publish in
-                    let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
-                    let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                        id: list.id, cookie: cookie
-                    ) { accumulated in
-                        let batch = accumulated.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                        Task { @MainActor in publish(batch) }
-                    }
-                    return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                }
-            ) {
-                let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
-                let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                    id: list.id, cookie: cookie)
-                return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
-            }
-            .libraryZoomDestination("playlist|kg|\(list.id)", in: zoomNamespace)
-        } label: {
+struct KugouAccountPlaylistCard: View {
+    let list: KugouAPI.CloudPlaylist
+
+    var body: some View {
+        NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
+            platform: .kg, id: list.id, name: list.name,
+            coverURL: list.coverURL, trackCount: list.count,
+            shareID: list.shareSpecialID))) {
             CoverCardBody(coverURL: list.coverURL?.resizedImageURL(384),
                           title: list.name, subtitle: "\(list.count) 首",
                           zoomSourceID: "playlist|kg|\(list.id)")
@@ -968,25 +860,15 @@ struct PlatformAccountPlaylists: View {
         .buttonStyle(.plain)
         .collectionContextMenu(.kugouAccountPlaylist(list))
     }
+}
 
-    private func qqCard(_ list: QQMusicAPI.AccountPlaylist) -> some View {
-        NavigationLink {
-            AccountPlaylistTracksView(
-                title: list.name,
-                coverURL: list.coverURL?.resizedImageURL(1024),
-                platformName: "QQ 音乐",
-                shareContent: OfficialShareLinkBuilder.playlistContent(
-                    platform: .tx, id: list.id,
-                    title: list.name,
-                    coverURL: list.coverURL?.resizedImageURL(512)
-                ),
-                isLikedList: list.name.contains("我喜欢"),
-                cacheKey: "tx|\(PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie))|\(list.id)"
-            ) {
-                try await LXCatalogService.playlistDetail(source: .tx, id: list.id).tracks
-            }
-            .libraryZoomDestination("playlist|tx|\(list.id)", in: zoomNamespace)
-        } label: {
+struct QQAccountPlaylistCard: View {
+    let list: QQMusicAPI.AccountPlaylist
+
+    var body: some View {
+        NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
+            platform: .tx, id: list.id, name: list.name,
+            coverURL: list.coverURL, trackCount: list.count))) {
             CoverCardBody(coverURL: list.coverURL?.resizedImageURL(384),
                           title: list.name, subtitle: "\(list.count) 首",
                           zoomSourceID: "playlist|tx|\(list.id)")
@@ -994,4 +876,105 @@ struct PlatformAccountPlaylists: View {
         .buttonStyle(.plain)
         .collectionContextMenu(.qqAccountPlaylist(list))
     }
-}#endif
+}
+
+/// 平台账号歌单全量页（Destination.platformPlaylistsAll）：
+/// 与货架同源加载（共享列表缓存），网格呈现全部歌单。
+struct PlatformAccountPlaylistsAllView: View {
+    let platform: LXCatalogPlatform
+
+    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @EnvironmentObject private var kugou: KugouSessionStore
+    @ObservedObject private var qishui = QishuiSessionStore.shared
+    @State private var summaries: [CachedPlaylistSummary] = []
+
+    private var platformTitle: String {
+        switch platform {
+        case .kg: return "酷狗音乐"
+        case .tx: return "QQ 音乐"
+        case .sd: return "汽水音乐"
+        default: return platform.displayName
+        }
+    }
+
+    private var cloudSource: (key: String, name: String) {
+        switch platform {
+        case .kg: return ("kugou", "酷狗音乐")
+        case .tx: return ("qq", "QQ 音乐")
+        case .sd: return ("qishui", "汽水音乐")
+        default: return (platform.rawValue, platform.displayName)
+        }
+    }
+
+    private var cloudItems: [CloudPlaylistItem] {
+        if platform == .kg {
+            let cookie = kugou.cookie ?? ""
+            return summaries.map { summary in
+                CloudPlaylistItem(id: summary.id, name: summary.name, coverURL: summary.coverURL, count: summary.trackCount) {
+                    let rows = try await KugouAPI.shared.cloudPlaylistSongs(id: summary.id, cookie: cookie)
+                    return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                }
+            }
+        }
+        if platform == .sd {
+            return summaries.map { summary in
+                CloudPlaylistItem(id: summary.id, name: summary.name, coverURL: summary.coverURL, count: summary.trackCount) {
+                    let credential = await MainActor.run { QishuiSessionStore.shared.credential }
+                    return try await QishuiCatalogService.playlistDetail(
+                        id: summary.id, ownerId: summary.ownerId, limit: 1000,
+                        credential: credential
+                    ).tracks
+                }
+            }
+        }
+        return summaries.map { summary in
+            CloudPlaylistItem(id: summary.id, name: summary.name, coverURL: summary.coverURL, count: summary.trackCount) {
+                try await LXCatalogService.playlistDetail(source: .tx, id: summary.id).tracks
+            }
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                PlatformCloudPlaylistsCard(source: cloudSource.key, sourceName: cloudSource.name, items: cloudItems)
+                    .padding(.top, 8)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 16, alignment: .top)], spacing: 18) {
+                    if platform == .kg {
+                        ForEach(summaries, id: \.id) { summary in
+                            KugouAccountPlaylistCard(list: KugouAPI.CloudPlaylist(
+                                id: summary.id, name: summary.name, count: summary.trackCount, coverURL: summary.coverURL))
+                        }
+                    } else if platform == .sd {
+                        ForEach(summaries, id: \.id) { summary in
+                            QishuiAccountPlaylistCard(list: QishuiCatalogService.PlaylistSummary(
+                                id: summary.id, ownerId: summary.ownerId, name: summary.name,
+                                coverURL: summary.coverURL, trackCount: summary.trackCount,
+                                author: nil, description: nil, isOwned: false, isLiked: summary.isLiked))
+                        }
+                    } else {
+                        ForEach(summaries, id: \.id) { summary in
+                            QQAccountPlaylistCard(list: QQMusicAPI.AccountPlaylist(
+                                id: summary.id, name: summary.name, count: summary.trackCount, coverURL: summary.coverURL))
+                        }
+                    }
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.top, 8)
+                PlayerClearanceSpacer()
+            }
+        }
+        .navigationTitle("\(platformTitle)歌单")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            if let cached = PlatformPlaylistLoader.cachedSummaries(platform: platform) {
+                summaries = cached
+            }
+            if let loaded = try? await PlatformPlaylistLoader.loadSummaries(platform: platform),
+               !Task.isCancelled {
+                summaries = loaded
+            }
+        }
+    }
+}
+#endif

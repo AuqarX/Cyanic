@@ -96,6 +96,13 @@ private struct DetailFullBleedScrollModifier: ViewModifier {
             .detailFullBleedRoot()
             .detailTopScrollEdgeHidden()
             .detailTopInsetReporter(topInset: $topInset)
+            #if os(iOS)
+            // 滚动区帧忽略底部容器安全区后，内容底部 inset
+            // 一并丢失，末尾分区会被底栏+迷你栏压住（#123
+            // 专辑页「该歌手其他专辑」被遮）：以 scrollContent
+            // 边距补回底栏与 accessory 的占位。
+            .contentMargins(.bottom, 120, for: .scrollContent)
+            #endif
     }
 }
 
@@ -338,6 +345,21 @@ struct ArtistFusedBackground: View {
                 )
 
                 if let imageURL {
+                    // 首帧种子图（#123 zoom 口径）：源卡片已驻留
+                    // 的同图位图先行模糊上屏，形变全程背景不空缺。
+                    if let seed = ImageCache.shared.cachedImageVariant(for: imageURL) {
+                        Image(platformImage: seed)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .clipped()
+                            .blur(radius: 90)
+                            .saturation(1.15)
+                            .opacity(0.62)
+                            .drawingGroup()
+                            .scaleEffect(1.3)
+                    }
+
                     // The backdrop is blurred at radius 90, so a
                     // 1024px source is visually identical to the
                     // full-resolution photo while decoding far less;
@@ -383,8 +405,15 @@ struct ArtistFusedBackground: View {
         .task(id: imageURL) {
             colors = .fallback
             isLight = false
-            guard let imageURL,
-                  let image = await ImageCache.shared.image(for: imageURL),
+            guard let imageURL else { return }
+            // 已驻留变体先行取色：形变首帧背景即封面色调，
+            // 不先灰后彩（#123 zoom 口径）。
+            if let seed = ImageCache.shared.cachedImageVariant(for: imageURL) {
+                let palette = ArtworkPalette.extract(from: seed, cacheKey: imageURL.absoluteString)
+                colors = palette
+                isLight = palette.isLight
+            }
+            guard let image = await ImageCache.shared.image(for: imageURL),
                   !Task.isCancelled else { return }
             let palette = ArtworkPalette.extract(from: image, cacheKey: imageURL.absoluteString)
             withAnimation(.easeInOut(duration: 0.5)) {
@@ -641,22 +670,30 @@ struct ArtistSectionTitle: View {
 
     let title: String
     var action: (() -> Void)?
+    /// value 导航目标（#123 栈序统一）：非空时标题行走
+    /// NavigationLink 进当前栈，不再用 item 型呈现。
+    var destination: Destination? = nil
+
+    private var label: some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.system(size: 22, weight: .bold))
+                .foregroundColor(ink)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(ink.opacity(0.45))
+        }
+        .contentShape(Rectangle())
+    }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
-            if let action {
-                Button(action: action) {
-                    HStack(spacing: 4) {
-                        Text(title)
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundColor(ink)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(ink.opacity(0.45))
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+            if let destination {
+                NavigationLink(value: destination) { label }
+                    .buttonStyle(.plain)
+            } else if let action {
+                Button(action: action) { label }
+                    .buttonStyle(.plain)
             } else {
                 Text(title)
                     .font(.system(size: 22, weight: .bold))
@@ -844,6 +881,9 @@ struct ArtistMenuItem: Identifiable {
     /// 删除类动作：原生 Menu 走 destructive 角色（系统红字），
     /// 回落菜单卡文字变红，与系统删除项一致。
     var isDestructive: Bool = false
+    /// value 导航目标（#123 栈序统一）：非空时菜单项走
+    /// NavigationLink 进当前栈，action 不执行。
+    var destination: Destination? = nil
     let action: () -> Void
 }
 
@@ -1111,19 +1151,31 @@ struct ArtistTopBar: View {
             if item.showsDividerBefore {
                 Divider()
             }
-            Button(role: item.isDestructive ? .destructive : nil) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    item.action()
+            if let destination = item.destination {
+                NavigationLink(value: destination) {
+                    Label {
+                        Text(item.title)
+                    } icon: {
+                        Image(systemName: item.systemImage)
+                            .foregroundStyle(Theme.accent)
+                    }
                 }
-            } label: {
-                Label {
-                    Text(item.title)
-                } icon: {
-                    Image(systemName: item.systemImage)
-                        .foregroundStyle(Theme.accent)
+                .disabled(!item.isEnabled)
+            } else {
+                Button(role: item.isDestructive ? .destructive : nil) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        item.action()
+                    }
+                } label: {
+                    Label {
+                        Text(item.title)
+                    } icon: {
+                        Image(systemName: item.systemImage)
+                            .foregroundStyle(Theme.accent)
+                    }
                 }
+                .disabled(!item.isEnabled)
             }
-            .disabled(!item.isEnabled)
         }
     }
 
@@ -1307,26 +1359,21 @@ struct ArtistTopBar: View {
                         .padding(.horizontal, 22)
                         .padding(.vertical, 6)
                 }
-                Button {
-                    closeMenu()
-                    // 先收菜单再执行，避免简介 Sheet 与菜单同帧抢呈现。
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                        item.action()
+                Group {
+                    if let destination = item.destination {
+                        NavigationLink(value: destination) { menuRowLabel(item) }
+                            .simultaneousGesture(TapGesture().onEnded { closeMenu() })
+                    } else {
+                        Button {
+                            closeMenu()
+                            // 先收菜单再执行，避免简介 Sheet 与菜单同帧抢呈现。
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                                item.action()
+                            }
+                        } label: {
+                            menuRowLabel(item)
+                        }
                     }
-                } label: {
-                    HStack(spacing: 16) {
-                        Image(systemName: item.systemImage)
-                            .font(.system(size: 19, weight: .medium))
-                            .foregroundColor(Theme.accent)
-                            .frame(width: 26)
-                        Text(item.title)
-                            .font(.system(size: 17))
-                            .foregroundColor(item.isDestructive ? .red : ink)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 22)
-                    .frame(height: 54)
-                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!item.isEnabled)
@@ -1345,6 +1392,22 @@ struct ArtistTopBar: View {
                 .strokeBorder(ink.opacity(0.14), lineWidth: 0.8)
         )
         .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
+    }
+
+    private func menuRowLabel(_ item: ArtistMenuItem) -> some View {
+        HStack(spacing: 16) {
+            Image(systemName: item.systemImage)
+                .font(.system(size: 19, weight: .medium))
+                .foregroundColor(Theme.accent)
+                .frame(width: 26)
+            Text(item.title)
+                .font(.system(size: 17))
+                .foregroundColor(item.isDestructive ? .red : ink)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 22)
+        .frame(height: 54)
+        .contentShape(Rectangle())
     }
 
     private func closeMenu() {

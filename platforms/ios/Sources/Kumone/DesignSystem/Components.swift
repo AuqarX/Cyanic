@@ -101,27 +101,38 @@ struct SectionHeader: View {
     let title: LocalizedStringKey
     var subtitle: String?
     var action: (() -> Void)?
+    /// value 导航目标（#123 栈序统一）：非空时标题行走
+    /// NavigationLink 进当前栈，不再用 item 型呈现。
+    var destination: Destination? = nil
 
     @State private var isHovering = false
 
+    private var label: some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(.primary)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .offset(x: isHovering ? 2 : 0)
+        }
+    }
+
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
-            if let action {
-                Button(action: action) {
-                    HStack(spacing: 4) {
-                        Text(title)
-                            .font(.title2.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .offset(x: isHovering ? 2 : 0)
+            if let destination {
+                NavigationLink(value: destination) { label }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        withAnimation(AppAnimation.quick) { isHovering = hovering }
                     }
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    withAnimation(AppAnimation.quick) { isHovering = hovering }
-                }
+            } else if let action {
+                Button(action: action) { label }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        withAnimation(AppAnimation.quick) { isHovering = hovering }
+                    }
             } else {
                 Text(title)
                     .font(.title2.weight(.semibold))

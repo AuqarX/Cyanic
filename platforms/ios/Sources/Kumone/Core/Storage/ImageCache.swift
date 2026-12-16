@@ -134,6 +134,23 @@ actor ImageCache {
         return memory.object(forKey: key as NSString)
     }
 
+    /// 同步变体命中（#123 zoom 首帧）：详情页 Hero 请求
+    /// 1024 档时，源卡片的 384 档位图已在内存——先拿任意
+    /// 已驻留档位同帧上屏，形变全程有图，高清档随后替换。
+    /// 只查内存、不触发加载。
+    nonisolated func cachedImageVariant(for url: URL?) -> PlatformImage? {
+        guard let url else { return nil }
+        if let hit = cachedImage(for: url) { return hit }
+        let base = url.absoluteString
+        for size in [384, 256, 512, 160, 96] {
+            if let variant = base.resizedImageURL(size), variant != url,
+               let hit = cachedImage(for: variant) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     /// Drops the in-memory tier as well as any in-flight image requests. The
     /// disk tier is removed by AppCacheManager so cache clearing has one
     /// progress indicator for images and player/video temporary files.
