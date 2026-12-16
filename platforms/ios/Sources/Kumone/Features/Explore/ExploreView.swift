@@ -725,13 +725,8 @@ struct DiscoverView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                if isNetEaseCharts {
-                    if let chart = heroNetEaseChart {
-                        netEaseHeroSection(chart)
-                    }
-                } else if let chart = heroLXChart {
-                    lxHeroSection(chart)
-                }
+                dynamicsSection
+                    .padding(.top, 6)
 
                 if hasCharts {
                     chartsSection
@@ -766,6 +761,7 @@ struct DiscoverView: View {
                               platform: settings.homeRecommendationPlatform,
                               qishuiSessionRevision: 0)
             await plaza
+            await loadDynamics(force: true)
         }
         .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)") {
             model.followHome(platform: settings.homeRecommendationPlatform,
@@ -778,6 +774,7 @@ struct DiscoverView: View {
             await plaza
             refreshChartCaches()
             refreshFavoriteSnapshots()
+            await loadDynamics()
         }
         .onChange(of: home.toplists) { _, _ in refreshChartCaches() }
         .onChange(of: home.chartPreviews) { _, _ in refreshChartCaches() }
@@ -795,83 +792,264 @@ struct DiscoverView: View {
         }
     }
 
-    // MARK: - 本周热议大卡
+    // MARK: - 官方各平台音乐动态
 
-    private var heroNetEaseChart: ToplistItem? {
-        netEaseCharts.first { $0.id == 3_778_678 } ?? netEaseCharts.first
-    }
+    /// 动态条目：四平台官方新专辑/新歌混合流（#121 定版，
+    /// 取代本周热议大卡）。数据全部来自各平台官方接口，
+    /// 取不到的平台不出现、不编造。
+    private struct MusicDynamicItem: Identifiable {
+        enum Kind {
+            case album
+            case song
 
-    private var heroLXChart: LXPlaylistSummary? {
-        lxCharts.first ?? home.lxToplists.first
-    }
-
-    @MainActor
-    private func netEaseHeroSection(_ chart: ToplistItem) -> some View {
-        ZStack(alignment: .bottomTrailing) {
-            NavigationLink(value: Destination.toplist(chart.id)) {
-                HeroPlayCard(
-                    eyebrow: "本周热议 · 全网热度",
-                    title: chart.name,
-                    subtitle: chart.updateFrequency ?? "官方榜单",
-                    coverURL: (home.chartPreviews[chart.id]?.first?.album.picUrl ?? chart.coverImgUrl)?.resizedImageURL(1024),
-                    fallbackGradient: [Color(red: 0.75, green: 0.16, blue: 0.22),
-                                       Color(red: 0.95, green: 0.35, blue: 0.28)],
-                    platform: home.activePlatform,
-                    height: 170,
-                    showsPlayGlyph: true
-                )
-                .libraryZoomSource(Destination.toplist(chart.id).zoomSourceID)
-            }
-            .buttonStyle(.plain)
-            .collectionContextMenu(.toplist(chart))
-            Button {
-                playNetEaseChartFull(chart: chart)
-            } label: {
-                Color.clear
-                    .frame(width: 56, height: 56)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .padding(.trailing, 2)
-            .accessibilityLabel(Text(verbatim: "播放\(chart.name)"))
+            var label: String { self == .album ? "新专辑" : "新歌" }
         }
-        .frame(height: 170)
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.top, 6)
+
+        enum Menu {
+            case netEaseAlbum(AlbumSummary)
+            case lxAlbum(LXCatalogService.LXAlbumSummary)
+            case track(Track)
+        }
+
+        let id: String
+        let platform: LXCatalogPlatform
+        let kind: Kind
+        let title: String
+        let subtitle: String
+        let coverURL: URL?
+        let timeText: String?
+        let destination: Destination?
+        let track: Track?
+        let menu: Menu
     }
 
-    private func lxHeroSection(_ chart: LXPlaylistSummary) -> some View {
-        ZStack(alignment: .bottomTrailing) {
-            NavigationLink(value: Destination.lxPlaylist(source: chart.source, id: chart.id)) {
-                HeroPlayCard(
-                    eyebrow: "本周热议 · 全网热度",
-                    title: chart.name,
-                    subtitle: chart.description ?? "官方榜单",
-                    coverURL: (home.lxChartPreviews[chart.id]?.first?.album.picUrl ?? chart.coverURL)?.resizedImageURL(1024),
-                    fallbackGradient: [Color(red: 0.75, green: 0.16, blue: 0.22),
-                                       Color(red: 0.95, green: 0.35, blue: 0.28)],
-                    platform: home.activePlatform,
-                    height: 170,
-                    showsPlayGlyph: true
-                )
-                .libraryZoomSource(Destination.lxPlaylist(source: chart.source, id: chart.id).zoomSourceID)
+    @State private var dynamics: [MusicDynamicItem] = []
+    @State private var dynamicsLoaded = false
+
+    private var filteredDynamics: [MusicDynamicItem] {
+        dynamics.filter { item in
+            switch item.menu {
+            case .netEaseAlbum(let album):
+                return !notInterested.isAlbumFiltered(platform: .wy, id: String(album.id))
+            case .lxAlbum(let album):
+                let id = album.id.isEmpty ? "name:\(album.name)" : album.id
+                return !notInterested.isAlbumFiltered(platform: album.source, id: id)
+            case .track(let track):
+                return !notInterested.isTrackFiltered(track)
             }
-            .buttonStyle(.plain)
-            .collectionContextMenu(.lxPlaylist(chart))
-            Button {
-                playLXChartFull(chart: chart)
-            } label: {
-                Color.clear
-                    .frame(width: 56, height: 56)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .padding(.trailing, 2)
-            .accessibilityLabel(Text(verbatim: "播放\(chart.name)"))
         }
-        .frame(height: 170)
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.top, 6)
+    }
+
+    private var dynamicsSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "官方音乐动态")
+            if !dynamicsLoaded {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在获取各平台动态")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(height: 120)
+                .padding(.horizontal, Theme.Layout.contentInset)
+            } else if filteredDynamics.isEmpty {
+                Text("暂时没有获取到各平台的新歌与新专辑动态")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .frame(height: 120)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+            } else {
+                HorizontalShelfRow(rowHeight: 212) {
+                    ForEach(filteredDynamics) { item in
+                        dynamicCard(item)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func dynamicCard(_ item: MusicDynamicItem) -> some View {
+        let body = DynamicCardBody(item: item)
+        Group {
+            if let destination = item.destination {
+                NavigationLink(value: destination) { body }
+                    .buttonStyle(.plain)
+            } else if let track = item.track {
+                Button {
+                    player.play(tracks: filteredDynamics.compactMap(\.track),
+                                source: .none, startAt: track, context: nil)
+                } label: { body }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: "播放 \(item.title)"))
+            }
+        }
+        .modifier(DynamicCardMenu(item: item))
+    }
+
+    private struct DynamicCardMenu: ViewModifier {
+        let item: MusicDynamicItem
+
+        func body(content: Content) -> some View {
+            switch item.menu {
+            case .netEaseAlbum(let album):
+                content.collectionContextMenu(.netEaseAlbum(album))
+            case .lxAlbum(let album):
+                content.collectionContextMenu(.lxAlbum(
+                    source: album.source, id: album.id, name: album.name,
+                    artistName: album.artistName, coverURL: album.coverURL))
+            case .track(let track):
+                content.trackContextMenu(track: track)
+            }
+        }
+    }
+
+    private struct DynamicCardBody: View {
+        let item: MusicDynamicItem
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    CachedAsyncImage(url: item.coverURL?.resizedImageURL(480), maxPixelSize: 480)
+                        .frame(width: 148, height: 148)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                        )
+                        .libraryZoomSource(item.destination?.zoomSourceID)
+                    PlatformGlyph(platform: item.platform, size: 16)
+                        .foregroundStyle(.white)
+                        .padding(5)
+                        .background(.black.opacity(0.35), in: Circle())
+                        .padding(6)
+                }
+                Text(item.title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(item.kind.label)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                    Text(item.subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Text(item.timeText ?? " ")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(width: 148, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+    }
+
+    private func loadDynamics(force: Bool = false) async {
+        if dynamicsLoaded && !force { return }
+        async let netEaseAlbumsTask = (try? await NeteaseAPI.newAlbums(limit: 8)) ?? []
+        async let netEaseSongsTask = (try? await NeteaseAPI.personalizedNewSongs(limit: 8)) ?? []
+        async let qqAlbumsTask = LXCatalogService.newAlbums(platform: .tx, limit: 8)
+        async let qqSongsTask = Self.newChartSongs(platform: .tx)
+        async let kgSongsTask = Self.newChartSongs(platform: .kg)
+        async let sdSongsTask = Self.newChartSongs(platform: .sd)
+        let netEaseAlbums = await netEaseAlbumsTask
+        let netEaseSongs = await netEaseSongsTask
+        let qqAlbums = await qqAlbumsTask
+        let qqSongs = await qqSongsTask
+        let kgSongs = await kgSongsTask
+        let sdSongs = await sdSongsTask
+
+        var wyItems: [MusicDynamicItem] = []
+        for index in 0..<max(netEaseAlbums.count, netEaseSongs.count) {
+            if index < netEaseAlbums.count {
+                let album = netEaseAlbums[index]
+                wyItems.append(MusicDynamicItem(
+                    id: "wy-album-\(album.id)", platform: .wy, kind: .album,
+                    title: album.name, subtitle: album.artistName,
+                    coverURL: album.picUrl, timeText: albumReleaseText(album),
+                    destination: .album(album.id), track: nil,
+                    menu: .netEaseAlbum(album)))
+            }
+            if index < netEaseSongs.count {
+                let track = netEaseSongs[index]
+                wyItems.append(MusicDynamicItem(
+                    id: "wy-song-\(track.playbackKey)", platform: .wy, kind: .song,
+                    title: track.name, subtitle: track.artistNames,
+                    coverURL: track.album.picUrl, timeText: nil,
+                    destination: TrackMenuDestinations.albumDestination(for: track),
+                    track: track, menu: .track(track)))
+            }
+        }
+        var txItems: [MusicDynamicItem] = []
+        for index in 0..<max(qqAlbums.count, qqSongs.count) {
+            if index < qqAlbums.count {
+                let album = qqAlbums[index]
+                txItems.append(MusicDynamicItem(
+                    id: "tx-album-\(album.id)", platform: .tx, kind: .album,
+                    title: album.name, subtitle: album.artistName,
+                    coverURL: album.coverURL, timeText: nil,
+                    destination: .lxAlbum(source: album.source, id: album.id,
+                                          name: album.name, artistName: album.artistName,
+                                          coverURL: album.coverURL),
+                    track: nil, menu: .lxAlbum(album)))
+            }
+            if index < qqSongs.count {
+                let track = qqSongs[index]
+                txItems.append(MusicDynamicItem(
+                    id: "tx-song-\(track.playbackKey)", platform: .tx, kind: .song,
+                    title: track.name, subtitle: track.artistNames,
+                    coverURL: track.album.picUrl, timeText: nil,
+                    destination: TrackMenuDestinations.albumDestination(for: track),
+                    track: track, menu: .track(track)))
+            }
+        }
+        let kgItems = kgSongs.map { track in
+            MusicDynamicItem(
+                id: "kg-song-\(track.playbackKey)", platform: .kg, kind: .song,
+                title: track.name, subtitle: track.artistNames,
+                coverURL: track.album.picUrl, timeText: nil,
+                destination: TrackMenuDestinations.albumDestination(for: track),
+                track: track, menu: .track(track))
+        }
+        let sdItems = sdSongs.map { track in
+            MusicDynamicItem(
+                id: "sd-song-\(track.playbackKey)", platform: .sd, kind: .song,
+                title: track.name, subtitle: track.artistNames,
+                coverURL: track.album.picUrl, timeText: nil,
+                destination: TrackMenuDestinations.albumDestination(for: track),
+                track: track, menu: .track(track))
+        }
+        // 四平台轮转混合：每轮各平台取一条，卡上平台标识
+        // 区分来源。
+        var merged: [MusicDynamicItem] = []
+        var queues = [wyItems, txItems, kgItems, sdItems]
+        while merged.count < 24 {
+            var progressed = false
+            for index in queues.indices where !queues[index].isEmpty {
+                merged.append(queues[index].removeFirst())
+                progressed = true
+                if merged.count >= 24 { break }
+            }
+            if !progressed { break }
+        }
+        dynamics = merged
+        dynamicsLoaded = true
+        ImageCache.prefetch(urls: merged.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) },
+                            maxPixelSize: 480)
+    }
+
+    /// 官方新歌榜前 8 首（QQ/酷狗/汽水的新歌动态来源，
+    /// 与推荐页新歌速递同口径）；无新歌榜的平台返回空。
+    private static func newChartSongs(platform: LXCatalogPlatform) async -> [Track] {
+        let charts = await LXCatalogService.officialToplists(platform: platform)
+        guard let chart = charts.first(where: { $0.name.contains("新歌") }) else { return [] }
+        let bareID = chart.id.hasPrefix("top:") ? String(chart.id.dropFirst(4)) : chart.id
+        let detail = try? await LXCatalogService.toplistDetail(source: platform, id: bareID)
+        return Array((detail?.tracks ?? []).prefix(8))
     }
 
     // MARK: - 排行榜（三卡横滑）
@@ -1013,17 +1191,6 @@ struct DiscoverView: View {
     }
 
     private func prefetchChartCovers() {
-        var heroURLs: [URL] = []
-        if let hero = heroNetEaseChart,
-           let url = (home.chartPreviews[hero.id]?.first?.album.picUrl ?? hero.coverImgUrl)?.resizedImageURL(1024) {
-            heroURLs.append(url)
-        }
-        if let hero = heroLXChart,
-           let url = (home.lxChartPreviews[hero.id]?.first?.album.picUrl ?? hero.coverURL)?.resizedImageURL(1024) {
-            heroURLs.append(url)
-        }
-        ImageCache.prefetch(urls: heroURLs, maxPixelSize: 1024)
-
         var rowURLs: [URL] = []
         rowURLs += home.chartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(256) }
         rowURLs += home.lxChartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(256) }
@@ -1037,15 +1204,6 @@ struct DiscoverView: View {
             let tracks = await netEaseChartTracks(chart: chart)
             guard !tracks.isEmpty else { return }
             player.play(tracks: tracks, source: .playlist(chart.id), startAt: track,
-                        context: .playlist(id: chart.id, name: chart.name))
-        }
-    }
-
-    private func playNetEaseChartFull(chart: ToplistItem) {
-        Task {
-            let tracks = await netEaseChartTracks(chart: chart)
-            guard !tracks.isEmpty else { return }
-            player.play(tracks: tracks, source: .playlist(chart.id),
                         context: .playlist(id: chart.id, name: chart.name))
         }
     }
@@ -1071,14 +1229,6 @@ struct DiscoverView: View {
             let tracks = await lxChartTracks(chart: chart)
             guard !tracks.isEmpty else { return }
             player.play(tracks: tracks, source: .none, startAt: track, context: nil)
-        }
-    }
-
-    private func playLXChartFull(chart: LXPlaylistSummary) {
-        Task {
-            let tracks = await lxChartTracks(chart: chart)
-            guard !tracks.isEmpty else { return }
-            player.play(tracks: tracks, source: .none, context: nil)
         }
     }
 
