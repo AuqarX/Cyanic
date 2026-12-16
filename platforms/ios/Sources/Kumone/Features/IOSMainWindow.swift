@@ -171,6 +171,15 @@ public struct IOSMainWindow: View {
                 SettingsSheetView()
             }
             .task { QualitySupport.normalizeSelection() }
+            // 灵动岛播放进度环（#123）：挂主界面根层、四 tab
+            // 之上；播放页全屏呈现时隐藏（播放页有自己的进度
+            // 条），设置 sheet 与搜索全屏等模态由系统呈现层盖
+            // 住根层 overlay、天然不出现。无当前歌曲或时长未知
+            // （直播类）时整环隐藏，不编进度。overlay 排在
+            // toast 之前：短时反馈条绘制在常驻环之上。
+            .overlay(alignment: .top) {
+                dynamicIslandRingOverlay
+            }
             .overlay(alignment: .top) {
                 if !player.showNowPlaying && !showSearch {
                     toastOverlay
@@ -334,6 +343,44 @@ public struct IOSMainWindow: View {
     @ViewBuilder
     private var toastOverlay: some View {
         FeedbackBannerOverlay()
+    }
+
+    /// 灵动岛播放进度环（#123）：几何按安全区推导（见
+    /// DynamicIslandRingLayout），环不拦截触摸；播放页呈现、
+    /// 无当前歌曲、时长未知时不挂载。环内只观察 PlaybackClock，
+    /// tick 不牵连整页重绘。
+    @ViewBuilder
+    private var dynamicIslandRingOverlay: some View {
+        if player.currentTrack != nil, player.duration > 0, !player.showNowPlaying {
+            // GeometryReader 不加 ignoresSafeArea：加了之后
+            // safeAreaInsets 归零、灵动岛判定失效。改为读
+            // insets 后用安全区相对坐标定位（环中心在安全区
+            // 上方时 y 为负，SwiftUI 不裁剪、照常绘制）。
+            GeometryReader { geo in
+                dynamicIslandRing(geo: geo)
+            }
+            // 播放页 zoom 形变两端环淡入淡出，不硬切。
+            .animation(.easeInOut(duration: 0.25), value: player.showNowPlaying)
+        }
+    }
+
+    @ViewBuilder
+    private func dynamicIslandRing(geo: GeometryProxy) -> some View {
+        if let layout = DynamicIslandRingLayout.resolve(
+            safeAreaTop: geo.safeAreaInsets.top,
+            screenSize: CGSize(
+                width: geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing,
+                height: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom),
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone) {
+            DynamicIslandProgressRing(layout: layout,
+                                      duration: player.duration)
+                // 切歌换 identity：新歌进度从头画，不从上一首
+                // 的进度倒扫回来。
+                .id(player.currentTrack?.playbackKey)
+                .transition(.opacity)
+                .position(x: geo.size.width / 2,
+                          y: layout.centerY - geo.safeAreaInsets.top)
+        }
     }
 
     private var padLayoutAnimation: Animation {
