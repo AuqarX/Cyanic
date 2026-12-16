@@ -659,6 +659,32 @@ extension CollectionMenuModel {
                                 officialSubscribed: Bool?) -> CollectionMenuModel {
         let isOwn = creatorUserID != nil
             && creatorUserID == AccountStore.shared.profile?.userId
+        let isCollected: (@MainActor () -> Bool)?
+        let toggleCollect: (@MainActor () -> Void)?
+        let notInterested: (@MainActor () -> Void)?
+        if isOwn {
+            isCollected = nil
+            toggleCollect = nil
+            notInterested = nil
+        } else {
+            isCollected = {
+                OfficialCollectionsService.entityDisplayCollected(
+                    kind: .playlist, platform: .wy, providerID: String(id),
+                    officialState: officialSubscribed)
+            }
+            toggleCollect = {
+                let target = !OfficialCollectionsService.entityDisplayCollected(
+                    kind: .playlist, platform: .wy, providerID: String(id),
+                    officialState: officialSubscribed)
+                OfficialCollectionsService.setEntityCollected(
+                    kind: .playlist, platform: .wy, providerID: String(id),
+                    name: name, coverURL: coverURL, subtitle: subtitle,
+                    collected: target)
+            }
+            notInterested = {
+                NotInterestedStore.shared.markPlaylist(platform: .wy, id: String(id))
+            }
+        }
         return CollectionMenuModel(
             title: name,
             subtitle: subtitle,
@@ -668,29 +694,15 @@ extension CollectionMenuModel {
             shareContent: OfficialShareLinkBuilder.playlistContent(
                 platform: .wy, id: String(id), title: name,
                 coverURL: coverURL?.resizedImageURL(512), author: creatorName),
-            isCollected: isOwn ? nil : {
-                OfficialCollectionsService.entityDisplayCollected(
-                    kind: .playlist, platform: .wy, providerID: String(id),
-                    officialState: officialSubscribed)
-            },
-            toggleCollect: isOwn ? nil : {
-                let target = !OfficialCollectionsService.entityDisplayCollected(
-                    kind: .playlist, platform: .wy, providerID: String(id),
-                    officialState: officialSubscribed)
-                OfficialCollectionsService.setEntityCollected(
-                    kind: .playlist, platform: .wy, providerID: String(id),
-                    name: name, coverURL: coverURL, subtitle: subtitle,
-                    collected: target)
-            },
+            isCollected: isCollected,
+            toggleCollect: toggleCollect,
             fetchTracks: {
                 (try? await PlayerService.shared.resolve(
                     .playlist(id: id, name: name)))?.tracks ?? []
             },
             playSource: .playlist(id),
             playContext: .playlist(id: id, name: name),
-            notInterested: isOwn ? nil : {
-                NotInterestedStore.shared.markPlaylist(platform: .wy, id: String(id))
-            })
+            notInterested: notInterested)
     }
 
     /// 网易云官方榜单（歌单实体）。

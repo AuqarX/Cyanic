@@ -133,12 +133,14 @@ final class PlaybackSnapshot: ObservableObject {
         }
         .store(in: &cancellables)
         // 音质派生量（当前所选档/菜单提示）的全部输入。
+        // 五路输入的发布者上游类型各异（String?/AudioQuality?/Bool 等），
+        // MergeMany 要求同型发布者，逐路擦除为 AnyPublisher<Void, Never>。
         Publishers.MergeMany([
-            player.$servedQualityTrackKey.map { _ in () },
-            player.$qualitySelectionTier.map { _ in () },
-            player.$requestedQualityTier.map { _ in () },
-            player.$qualityCappedForProcessing.map { _ in () },
-            player.$trackQualityOverride.map { _ in () },
+            player.$servedQualityTrackKey.map { _ in () }.eraseToAnyPublisher(),
+            player.$qualitySelectionTier.map { _ in () }.eraseToAnyPublisher(),
+            player.$requestedQualityTier.map { _ in () }.eraseToAnyPublisher(),
+            player.$qualityCappedForProcessing.map { _ in () }.eraseToAnyPublisher(),
+            player.$trackQualityOverride.map { _ in () }.eraseToAnyPublisher(),
         ])
         .sink { [weak self] _ in
             Task { @MainActor [weak self] in self?.refreshQualityDerived() }
@@ -1904,7 +1906,7 @@ struct HomeView: View {
             // 换种子口径：避开上一颗种子（红心数 > 1 时），
             // 播放中再点心动卡能听出换了种子。
             let seedPool = account.likedTrackIDs.filter { $0 != lastHeartbeatSeed }
-            guard let seed = (seedPool.isEmpty ? Array(account.likedTrackIDs) : seedPool).randomElement() else {
+            guard let seed = (seedPool.isEmpty ? account.likedTrackIDs : seedPool).randomElement() else {
                 FeedbackCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"), kind: .info)
                 return
             }
@@ -2546,13 +2548,10 @@ extension CollectionMenuModel {
 }
 
 struct RadarPlaylistCard: View, Equatable {
-    let radar: RadarPlaylist
+    let radar: HomeViewModel.RadarPlaylist
 
     static func == (lhs: RadarPlaylistCard, rhs: RadarPlaylistCard) -> Bool {
-        lhs.radar.id == rhs.radar.id
-            && lhs.radar.title == rhs.radar.title
-            && lhs.radar.subtitle == rhs.radar.subtitle
-            && lhs.radar.coverURL == rhs.radar.coverURL
+        lhs.radar == rhs.radar
     }
 
     var body: some View {

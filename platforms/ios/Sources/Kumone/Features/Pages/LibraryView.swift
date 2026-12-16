@@ -798,15 +798,21 @@ struct LibraryView: View {
                     coverURL: entry.coverURL?.resizedImageURL(512),
                     fallbackText: entry.name)
             }
-            isCollected = own ? nil : { isPlaylistCollected(entry) }
-            toggleCollect = own ? nil : {
-                Task { await togglePlaylistCollected(entry) }
-            }
-            notInterested = own ? nil : {
-                if let platform = entry.platform,
-                   let toggle = entry.favoriteToggle {
-                    NotInterestedStore.shared.markPlaylist(
-                        platform: platform, id: toggle.providerID)
+            if own {
+                isCollected = nil
+                toggleCollect = nil
+                notInterested = nil
+            } else {
+                isCollected = { isPlaylistCollected(entry) }
+                toggleCollect = {
+                    Task { await togglePlaylistCollected(entry) }
+                }
+                notInterested = {
+                    if let platform = entry.platform,
+                       let toggle = entry.favoriteToggle {
+                        NotInterestedStore.shared.markPlaylist(
+                            platform: platform, id: toggle.providerID)
+                    }
                 }
             }
         }

@@ -361,6 +361,9 @@ struct NowPlayingView: View {
             playerArtistCover(for: presentation.destination)
         }
         #endif
+        // 队列菜单前往专辑/艺人：openDestinationInPlayer 自带
+        // 嵌入回退（tab 栈 push），两平台无条件注入。
+        .environment(\.openPlayerDestinationAction, openDestinationInPlayer)
     }
 
     /// 歌手名点按（播放页内）：按当前曲平台解析歌手页路由
@@ -3418,6 +3421,7 @@ private struct ModeBanner: Equatable {
 
 private struct CompactQueueContent: View {
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.openPlayerDestinationAction) private var openDestinationAction
 
     @State private var modeBanner: ModeBanner?
     @State private var bannerDismissTask: Task<Void, Never>?
@@ -3486,14 +3490,14 @@ private struct CompactQueueContent: View {
                     List {
                         if let current = player.currentTrack {
                             CompactQueueRow(track: current, isCurrent: true,
-                                            onNavigate: openDestinationInPlayer)
+                                            onNavigate: openDestinationAction)
                                 .id("queue-current")
                                 .padding(.vertical, 3)
                                 .modifier(QueueRowChrome())
                         }
                         ForEach(player.upcomingEntries) { entry in
                             CompactQueueRow(track: entry.track, position: entry.position,
-                                            onNavigate: openDestinationInPlayer)
+                                            onNavigate: openDestinationAction)
                                 .id(entry.position)
                                 .modifier(QueueRowChrome())
                                 // 自带拖拽预览是纯黑无边缘的快照，换成圆角描边的浮动卡片。
@@ -4422,10 +4426,22 @@ private struct OpenPlayerArtistActionKey: EnvironmentKey {
     static let defaultValue: ((ArtistRef, Track) -> Void)? = nil
 }
 
+private struct OpenPlayerDestinationActionKey: EnvironmentKey {
+    static let defaultValue: ((Destination) -> Void)? = nil
+}
+
 extension EnvironmentValues {
     var openPlayerArtistAction: ((ArtistRef, Track) -> Void)? {
         get { self[OpenPlayerArtistActionKey.self] }
         set { self[OpenPlayerArtistActionKey.self] = newValue }
+    }
+
+    /// 队列菜单前往专辑/艺人的呈现动作：由 NowPlayingView
+    /// 注入（播放页内盖详情栈 / 嵌入回退 tab 栈），
+    /// CompactQueueContent 等子视图经环境读取。
+    var openPlayerDestinationAction: ((Destination) -> Void)? {
+        get { self[OpenPlayerDestinationActionKey.self] }
+        set { self[OpenPlayerDestinationActionKey.self] = newValue }
     }
 }
 
