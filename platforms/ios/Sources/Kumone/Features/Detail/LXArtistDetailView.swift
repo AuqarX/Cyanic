@@ -129,10 +129,25 @@ private final class LXArtistDetailViewModel: ObservableObject {
         albumsLoaded = false
         var official: [LXCatalogService.LXArtistAlbum] = []
         if let artistID, !artistID.isEmpty {
-            let page = await LXCatalogService.artistAlbumsPage(
-                source: source, artistID: artistID, offset: 0, limit: 100)
-            official = page.albums
-            totalAlbums = page.total
+            // 专辑分页拉全（build127）：原实现只拉首屏
+            // 一页，QQ 页大小参数修复前每页只回 30 张、
+            // 专辑 >30 的歌手被截断。按原始行数推进
+            // offset、专辑 id 去重累积，拉到官方总量
+            // 或不足页/空页为止（上限 20 页防失控）。
+            var offset = 0
+            var seen = Set<String>()
+            for _ in 0..<20 {
+                let page = await LXCatalogService.artistAlbumsPage(
+                    source: source, artistID: artistID, offset: offset, limit: 100)
+                if totalAlbums == nil { totalAlbums = page.total }
+                for album in page.albums where seen.insert(album.id).inserted {
+                    official.append(album)
+                }
+                offset += page.rawCount
+                if page.rawCount == 0 { break }
+                if let total = totalAlbums, offset >= total { break }
+                if totalAlbums == nil, page.rawCount < 100 { break }
+            }
         }
         if !official.isEmpty {
             albums = official

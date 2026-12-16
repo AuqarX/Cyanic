@@ -1595,6 +1595,9 @@ enum NeteaseAPI {
         let tracks: [Track]
         let total: Int?
         let more: Bool?
+        /// 服务端原始行数（build127）：分页偏移按原始
+        /// 行数推进，解析丢弃的行不造成重复拉取。
+        var rawCount: Int = 0
     }
 
     static func artistSongs(id: Int, limit: Int = 50, offset: Int = 0) async throws -> ArtistSongsResponse {
@@ -1611,7 +1614,8 @@ enum NeteaseAPI {
         return ArtistSongsResponse(
             tracks: MeloXNeteaseAdapter.tracks(from: response.songs ?? []),
             total: response.total,
-            more: response.more
+            more: response.more,
+            rawCount: response.songs?.count ?? 0
         )
     }
 

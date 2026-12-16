@@ -1430,9 +1430,12 @@ struct ArtistAllSongsView: View {
     /// 官方总量（build126）：标题下计数与耗尽判定用；
     /// nil 表示平台未给总量，按已加载数呈现。
     var totalCount: Int?
-    /// 分页加载器（build126）：入参为已加载条数（offset），
-    /// 返回下一页与是否耗尽；nil 时为静态全量列表。
-    var pageLoader: ((Int) async -> (tracks: [Track], total: Int?, exhausted: Bool))?
+    /// 分页加载器（build126/127）：入参为已请求偏移
+    /// （offset），返回下一页、官方总量、是否耗尽与
+    /// 服务端原始行数 rawCount（偏移按原始行数推进，
+    /// 解析/去重丢弃不造成跳页或重复页）；nil 时为
+    /// 静态全量列表。
+    var pageLoader: ((Int) async -> (tracks: [Track], total: Int?, exhausted: Bool, rawCount: Int))?
 
     @State private var allTracks: [Track] = []
     @State private var loadedTotal: Int?
@@ -1458,8 +1461,15 @@ struct ArtistAllSongsView: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     HStack {
-                        Text(verbatim: displayTotal.map { "共 \($0) 首歌曲" }
-                             ?? "已加载 \(displayTracks.count) 首歌曲")
+                        // 计数口径（build127）：分页未耗尽显示
+                        // 官方总量；耗尽后显示实际加载数
+                        // （酷狗列表含版本行与官方 songcount
+                        // 口径差时以实际为准，不编数）；无
+                        // 官方总量显示已加载数。
+                        Text(verbatim: exhausted
+                             ? "共 \(displayTracks.count) 首歌曲"
+                             : (displayTotal.map { "共 \($0) 首歌曲" }
+                                ?? "已加载 \(displayTracks.count) 首歌曲"))
                             .font(AppFont.font(.subheadline))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -1556,15 +1566,19 @@ struct ArtistAllSongsView: View {
         isLoadingMore = true
         defer { isLoadingMore = false }
         let page = await pageLoader(nextOffset)
-        nextOffset += page.tracks.count
+        // 偏移按服务端原始行数推进（build127）：QQ
+        // 页大小参数修复前每页只回 30 条、按解析条数
+        // 判耗尽会第二页误停；rawCount==0 但有曲目时
+        // 回退解析条数防死循环。耗尽只认加载器判定
+        // （空页/不足页/more=false），不再以 nextOffset
+        // >= total 强制截断（酷狗列表行数可多于官方
+        // songcount，截断会丢版本行尾部）。
+        nextOffset += page.rawCount > 0 ? page.rawCount : page.tracks.count
         if let total = page.total { loadedTotal = total }
         var seen = Set(allTracks.map(\.playbackKey))
         let fresh = page.tracks.filter { seen.insert($0.playbackKey).inserted }
         allTracks.append(contentsOf: fresh)
         if page.exhausted || page.tracks.isEmpty {
-            exhausted = true
-        }
-        if let total = loadedTotal, nextOffset >= total {
             exhausted = true
         }
     }

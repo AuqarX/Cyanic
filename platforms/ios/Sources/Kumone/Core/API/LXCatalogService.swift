@@ -92,8 +92,18 @@ enum LXCatalogService {
 
     static func search(_ keyword: String, platform: LXCatalogPlatform,
                        page: Int = 1, limit: Int = 30) async throws -> [Track] {
+        try await searchWithTotal(keyword, platform: platform, page: page, limit: limit).tracks
+    }
+
+    /// 单曲搜索 + 官方总量（build127 搜索数量行）：
+    /// total 取各平台官方字段（网易云 songCount、酷狗
+    /// data.total、QQ meta.sum、汽水 total_count 系），
+    /// 取不到为 nil，上层显示已加载数不编总数。
+    static func searchWithTotal(_ keyword: String, platform: LXCatalogPlatform,
+                                page: Int = 1, limit: Int = 30)
+        async throws -> (tracks: [Track], total: Int?) {
         let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !keyword.isEmpty else { return [] }
+        guard !keyword.isEmpty else { return ([], nil) }
 
         if platform == .aggregate {
             let aggregateStartedAt = ContinuousClock.now
@@ -142,7 +152,7 @@ enum LXCatalogService {
             if merged.isEmpty, results.failures > 0 {
                 throw results.rateLimited ? LXCatalogError.rateLimited : LXCatalogError.unavailable
             }
-            return merged
+            return (merged, nil)
         }
 
         // QQ's mobile endpoint rejects large pages and KuGou intermittently
@@ -165,11 +175,11 @@ enum LXCatalogService {
         for attempt in 0..<attempts {
             let attemptStartedAt = ContinuousClock.now
             do {
-                let result = try await searchOnce(keyword, platform: platform,
-                                                  page: page, limit: requestLimit)
+                let result = try await searchOnceWithTotal(keyword, platform: platform,
+                                                           page: page, limit: requestLimit)
                 logSearchAttempt(platform: platform, keyword: keyword, type: "songs",
                                  startedAt: attemptStartedAt, outcome: "200", attempt: attempt)
-                if !result.isEmpty || attempt == attempts - 1 { return result }
+                if !result.tracks.isEmpty || attempt == attempts - 1 { return result }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -185,7 +195,7 @@ enum LXCatalogService {
         }
 
         if let lastError { throw lastError }
-        return []
+        return ([], nil)
     }
 
     /// Per-platform outcome of one aggregate search leg. Carries only
@@ -209,16 +219,21 @@ enum LXCatalogService {
             outcome: outcome, cacheState: "miss", gateWaitMS: 0, attempt: attempt)
     }
 
-    private static func searchOnce(_ keyword: String, platform: LXCatalogPlatform,
-                                   page: Int, limit: Int) async throws -> [Track] {
+    private static func searchOnceWithTotal(_ keyword: String, platform: LXCatalogPlatform,
+                                            page: Int, limit: Int)
+        async throws -> (tracks: [Track], total: Int?) {
         switch platform {
-        case .kg: return try await searchKugou(keyword, page: page, limit: limit)
-        case .tx: return try await searchQQ(keyword, page: page, limit: limit)
-        case .wy: return try await searchNetease(keyword, page: page, limit: limit)
+        case .kg: return try await searchKugouWithTotal(keyword, page: page, limit: limit)
+        case .tx: return try await searchQQWithTotal(keyword, page: page, limit: limit)
+        case .wy:
+            let result = try await NeteaseAPI.search(keyword, type: .songs,
+                                                     limit: limit, offset: max(0, page - 1) * limit)
+            return ((result.songs ?? []).map { $0.withSource("wy") },
+                    (result.songCount ?? 0) > 0 ? result.songCount : nil)
         case .sd:
-            return try await QishuiCatalogService.search(keyword,
-                                                         limit: limit,
-                                                         offset: max(0, (page - 1) * limit))
+            let pageResult = try await QishuiCatalogService.searchPage(
+                keyword, cursor: String(max(0, (page - 1) * limit)), limit: limit)
+            return (pageResult.tracks, pageResult.total)
         case .aggregate: throw LXCatalogError.unsupported
         }
     }
@@ -331,13 +346,8 @@ enum LXCatalogService {
             .filter { $0.isLetter || $0.isNumber }
     }
 
-    private static func searchNetease(_ keyword: String, page: Int, limit: Int) async throws -> [Track] {
-        let result = try await NeteaseAPI.search(keyword, type: .songs,
-                                                 limit: limit, offset: max(0, page - 1) * limit)
-        return (result.songs ?? []).map { $0.withSource("wy") }
-    }
-
-    private static func searchKugou(_ keyword: String, page: Int, limit: Int) async throws -> [Track] {
+    private static func searchKugouWithTotal(_ keyword: String, page: Int, limit: Int)
+        async throws -> (tracks: [Track], total: Int?) {
         // LX Mobile uses this endpoint, but KuGou occasionally routes one
         // request to a shard that answers HTTP 200 with an empty `lists` array.
         // Retrying the identical URL can therefore keep returning no songs.
@@ -430,21 +440,43 @@ enum LXCatalogService {
                                     source: "kg",
                                     sourceMetadata: metadata))
             }
-            if !output.isEmpty { return output }
+            if !output.isEmpty {
+                // 官方总量在 data.total（实测专辑/歌单
+                // 搜索同字段）；空分片回 total=0 不采信。
+                let total = firstInt(data["total"], data["totalCount"], data["total_count"])
+                return (output, (total ?? 0) > 0 ? total : nil)
+            }
         }
 
         // 翻页（page>1）拿到合法信封但本页为空 =
         // 平台已耗尽；越界码同理。首屏全空仍按失败
         // 抛错走重试（空分片抖动），不冒充无结果。
         if sawOutOfRange || (sawValidEnvelope && page > 1) {
-            return []
+            return ([], nil)
         }
         throw LXCatalogError.invalidResponse
     }
 
-    private static func searchQQ(_ keyword: String, page: Int, limit: Int) async throws -> [Track] {
+    private static func searchQQWithTotal(_ keyword: String, page: Int, limit: Int)
+        async throws -> (tracks: [Track], total: Int?) {
         var lastRoot: [String: Any]?
         var lastError: Error?
+
+        // 官方总量：req.data.meta.sum（桌面/移动搜索
+        // 同信封）；body.song.totalnum 系变体兜底。
+        func total(in root: [String: Any]) -> Int? {
+            let data = (root["req"] as? [String: Any])?["data"] as? [String: Any]
+            let meta = data?["meta"] as? [String: Any]
+            if let sum = int(meta?["sum"]), sum > 0 { return sum }
+            let body = data?["body"] as? [String: Any]
+            for key in ["song", "album", "songlist", "singer"] {
+                let section = body?[key] as? [String: Any]
+                if let value = firstInt(section?["totalnum"], section?["totalNum"],
+                                        section?["total"], section?["count"]),
+                   value > 0 { return value }
+            }
+            return nil
+        }
 
         for attempt in 0..<3 {
             let searchID = (0..<16).map { _ in String(Int.random(in: 0...9)) }.joined()
@@ -492,7 +524,7 @@ enum LXCatalogService {
                 }
                 lastRoot = root
                 let songs = qqTracks(from: root)
-                if !songs.isEmpty || attempt == 2 { return songs }
+                if !songs.isEmpty || attempt == 2 { return (songs, total(in: root)) }
             } catch is CancellationError {
                 // 取消穿透（#97）：快速改词时旧查询立即停，
                 // 不再继续重试发送。
@@ -503,9 +535,9 @@ enum LXCatalogService {
             if attempt < 2 { try? await Task.sleep(for: .milliseconds(220 * (attempt + 1))) }
         }
 
-        if let lastRoot { return qqTracks(from: lastRoot) }
+        if let lastRoot { return (qqTracks(from: lastRoot), total(in: lastRoot)) }
         if let lastError { throw lastError }
-        return []
+        return ([], nil)
     }
 
     private static func qqTracks(from root: [String: Any]) -> [Track] {
@@ -1545,6 +1577,15 @@ enum LXCatalogService {
     /// intentionally not delegated to NetEase except for the WY adapter.
     static func searchSonglists(_ keyword: String, platform: LXCatalogPlatform,
                                 page: Int = 1, limit: Int = 30) async throws -> [LXPlaylistSummary] {
+        try await searchSonglistsWithTotal(keyword, platform: platform, page: page, limit: limit).playlists
+    }
+
+    /// 歌单搜索 + 官方总量（build127）：网易云
+    /// playlistCount、酷狗 data.total、QQ meta.sum/
+    /// soso totalnum、汽水 total_count 系；取不到 nil。
+    static func searchSonglistsWithTotal(_ keyword: String, platform: LXCatalogPlatform,
+                                         page: Int = 1, limit: Int = 30)
+        async throws -> (playlists: [LXPlaylistSummary], total: Int?) {
         if platform == .aggregate {
             let aggregateStartedAt = ContinuousClock.now
             let results = await withTaskGroup(of: AggregateSonglistOutcome.self,
@@ -1589,17 +1630,31 @@ enum LXCatalogService {
             if merged.isEmpty, results.failures > 0 {
                 throw results.rateLimited ? LXCatalogError.rateLimited : LXCatalogError.unavailable
             }
-            return merged
+            return (merged, nil)
         }
 
         let startedAt = ContinuousClock.now
         do {
-            let result: [LXPlaylistSummary]
+            let result: (playlists: [LXPlaylistSummary], total: Int?)
             switch platform {
-            case .kg: result = try await searchKugouSonglists(keyword, page: page, limit: limit)
-            case .tx: result = try await searchQQSonglists(keyword, page: page, limit: limit)
-            case .wy: result = try await searchNeteaseSonglists(keyword, page: page, limit: limit)
-            case .sd: result = try await searchQishuiSonglists(keyword, page: page, limit: limit)
+            case .kg: result = try await searchKugouSonglistsWithTotal(keyword, page: page, limit: limit)
+            case .tx: result = try await searchQQSonglistsWithTotal(keyword, page: page, limit: limit)
+            case .wy:
+                let searchResult = try await NeteaseAPI.search(
+                    keyword, type: .playlists, limit: limit, offset: max(0, page - 1) * limit)
+                result = ((searchResult.playlists ?? []).map {
+                    LXPlaylistSummary(id: String($0.id), name: $0.name, coverURL: $0.coverURL,
+                                      playCount: $0.playCount, trackCount: $0.trackCount,
+                                      description: $0.copywriter, author: $0.creator?.nickname, source: .wy)
+                }, (searchResult.playlistCount ?? 0) > 0 ? searchResult.playlistCount : nil)
+            case .sd:
+                let pageResult = try await searchQishuiPlaylistsPage(
+                    keyword, cursor: String(max(0, (page - 1) * limit)), limit: limit)
+                if pageResult.playlists.isEmpty {
+                    result = (try await searchQishuiSonglists(keyword, page: page, limit: limit), nil)
+                } else {
+                    result = (pageResult.playlists, pageResult.total)
+                }
             case .aggregate: throw LXCatalogError.unsupported
             }
             logSearchAttempt(platform: platform, keyword: keyword, type: "playlists",
@@ -1621,21 +1676,21 @@ enum LXCatalogService {
     /// 汽水单曲 cursor 分页（#97）：搜索页分页走服务端
     /// 不透明游标续页，不再用 offset 冒充 cursor。
     static func searchQishuiSongsPage(_ keyword: String, cursor: String, limit: Int = 50) async throws
-        -> (tracks: [Track], nextCursor: String, hasMore: Bool) {
+        -> (tracks: [Track], nextCursor: String, hasMore: Bool, total: Int?) {
         try await QishuiCatalogService.searchPage(keyword, cursor: cursor, limit: limit)
     }
 
     /// 汽水歌单 cursor 分页：只返回真歌单（占位兜底仍
     /// 在 searchQishuiSonglists 首屏路径，不参与续页）。
     static func searchQishuiPlaylistsPage(_ keyword: String, cursor: String, limit: Int = 50) async throws
-        -> (playlists: [LXPlaylistSummary], nextCursor: String, hasMore: Bool) {
+        -> (playlists: [LXPlaylistSummary], nextCursor: String, hasMore: Bool, total: Int?) {
         let page = try await QishuiCatalogService.searchPlaylistsPage(keyword, cursor: cursor, limit: limit)
         let mapped = page.playlists.map {
             LXPlaylistSummary(id: $0.id, name: $0.name, coverURL: $0.coverURL,
                               playCount: 0, trackCount: $0.trackCount,
                               description: $0.description, author: $0.author, source: .sd)
         }
-        return (mapped, page.nextCursor, page.hasMore)
+        return (mapped, page.nextCursor, page.hasMore, page.total)
     }
 
     private static func searchQishuiSonglists(_ keyword: String, page: Int, limit: Int) async throws -> [LXPlaylistSummary] {
@@ -1678,17 +1733,8 @@ enum LXCatalogService {
         return []
     }
 
-    private static func searchNeteaseSonglists(_ keyword: String, page: Int, limit: Int) async throws -> [LXPlaylistSummary] {
-        let result = try await NeteaseAPI.search(keyword, type: .playlists,
-                                                 limit: limit, offset: max(0, page - 1) * limit)
-        return (result.playlists ?? []).map {
-            LXPlaylistSummary(id: String($0.id), name: $0.name, coverURL: $0.coverURL,
-                              playCount: $0.playCount, trackCount: $0.trackCount,
-                              description: $0.copywriter, author: $0.creator?.nickname, source: .wy)
-        }
-    }
-
-    private static func searchKugouSonglists(_ keyword: String, page: Int, limit: Int) async throws -> [LXPlaylistSummary] {
+    private static func searchKugouSonglistsWithTotal(_ keyword: String, page: Int, limit: Int)
+        async throws -> (playlists: [LXPlaylistSummary], total: Int?) {
         var components = URLComponents(string: "http://msearchretry.kugou.com/api/v3/search/special")!
         components.queryItems = [
             URLQueryItem(name: "keyword", value: keyword),
@@ -1701,7 +1747,7 @@ enum LXCatalogService {
         ]
         let root = try await fetchObject(components.url!) as? [String: Any]
         let items = dictionaryArray(root, keys: ["info", "special_list", "list", "data"])
-        return items.compactMap { item in
+        let playlists = items.compactMap { item in
             guard let id = int(item["specialid"]) else { return nil }
             return LXPlaylistSummary(id: "id_\(id)",
                                      name: firstText(item["specialname"], item["name"], item["title"]) ?? "",
@@ -1711,16 +1757,21 @@ enum LXCatalogService {
                                      description: firstText(item["intro"], item["desc"], item["description"]),
                                      author: firstText(item["nickname"], item["creator"]), source: .kg)
         }
+        // 官方总量在 data.total（实测「林俊杰」480）。
+        let data = root?["data"] as? [String: Any]
+        let total = firstInt(data?["total"], root?["total"], data?["totalCount"])
+        return (playlists, (total ?? 0) > 0 ? total : nil)
     }
 
     /// QQ's songlist search through the same gateway the web player uses (search_type 3).
-    private static func searchQQSonglistsMusicu(_ keyword: String, page: Int, limit: Int) async -> [LXPlaylistSummary] {
+    private static func searchQQSonglistsMusicu(_ keyword: String, page: Int, limit: Int)
+        async -> (playlists: [LXPlaylistSummary], total: Int?) {
         let payload: [String: Any] = [
             "comm": ["ct": 19, "cv": 1859, "uin": "0"],
             "req": ["method": "DoSearchForQQMusicDesktop", "module": "music.search.SearchCgiService",
                     "param": ["grp": 1, "num_per_page": limit, "page_num": max(1, page), "query": keyword, "search_type": 3]]
         ]
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return [] }
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return ([], nil) }
         var request = URLRequest(url: URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!)
         // 与 QQ 单曲共用同一会话连接池（#97 提速，省一次
         // TLS 建连）；ephemeral 无磁盘缓存，不吃旧响应。
@@ -1737,8 +1788,11 @@ enum LXCatalogService {
               let payloadData = req["data"] as? [String: Any],
               let bodyObject = payloadData["body"] as? [String: Any],
               let songlist = bodyObject["songlist"] as? [String: Any],
-              let items = songlist["list"] as? [[String: Any]] else { return [] }
-        return items.compactMap { item in
+              let items = songlist["list"] as? [[String: Any]] else { return ([], nil) }
+        // 官方总量在 data.meta.sum。
+        let meta = payloadData["meta"] as? [String: Any]
+        let total = int(meta?["sum"])
+        let playlists = items.compactMap { item in
             guard let id = text(item["dissid"]), !id.isEmpty else { return nil }
             let creator = (item["creator"] as? [String: Any])?["name"]
             return LXPlaylistSummary(id: id,
@@ -1749,13 +1803,15 @@ enum LXCatalogService {
                                      description: firstText(item["introduction"], item["desc"]),
                                      author: firstText(creator, item["nickname"]), source: .tx)
         }
+        return (playlists, (total ?? 0) > 0 ? total : nil)
     }
 
-    private static func searchQQSonglists(_ keyword: String, page: Int, limit: Int) async throws -> [LXPlaylistSummary] {
+    private static func searchQQSonglistsWithTotal(_ keyword: String, page: Int, limit: Int)
+        async throws -> (playlists: [LXPlaylistSummary], total: Int?) {
         // 去掉 30 封顶（#97 分页）：页大小由上层分页控制。
         let limit = min(limit, 50)
         let modern = await searchQQSonglistsMusicu(keyword, page: page, limit: limit)
-        if !modern.isEmpty { return modern }
+        if !modern.playlists.isEmpty { return modern }
         var components = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_music_search_songlist")!
         components.queryItems = [
             URLQueryItem(name: "page_no", value: String(max(0, page - 1))),
@@ -1769,7 +1825,7 @@ enum LXCatalogService {
             "Referer": "https://y.qq.com/portal/search.html",
         ]) as? [String: Any]
         let items = dictionaryArray(root, keys: ["list", "playlist", "songlist", "data"])
-        return items.compactMap { item in
+        let playlists = items.compactMap { item in
             guard let id = text(item["dissid"]) else { return nil }
             return LXPlaylistSummary(id: id,
                                       name: firstText(item["dissname"], item["name"], item["title"]) ?? "",
@@ -1779,6 +1835,11 @@ enum LXCatalogService {
                                      description: firstText(item["introduction"], item["desc"], item["description"]),
                                      author: firstText(item["creator"], item["nickname"]), source: .tx)
         }
+        // soso 回退路官方总量在 data.totalnum。
+        let data = root?["data"] as? [String: Any]
+        let total = firstInt(data?["totalnum"], data?["totalNum"], data?["total"],
+                             root?["totalnum"], root?["total"])
+        return (playlists, (total ?? 0) > 0 ? total : nil)
     }
 
     // MARK: - QQ dynamic cover (lock screen)
@@ -2841,12 +2902,21 @@ extension LXCatalogService {
     /// SearchView 走 NeteaseAPI type=10。
     static func searchAlbums(_ keyword: String, platform: LXCatalogPlatform,
                              limit: Int = 50) async -> [LXArtistAlbum] {
+        await searchAlbumsWithTotal(keyword, platform: platform, limit: limit).albums
+    }
+
+    /// 专辑搜索 + 官方总量（build127）：QQ meta.sum、
+    /// 酷狗 data.total、汽水防御解析；取不到为 nil。
+    static func searchAlbumsWithTotal(_ keyword: String, platform: LXCatalogPlatform,
+                                      limit: Int = 50)
+        async -> (albums: [LXArtistAlbum], total: Int?) {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard !trimmed.isEmpty else { return ([], nil) }
         switch platform {
         case .tx:
-            guard let body = await qqDesktopSearchBody(keyword: trimmed, searchType: 2,
-                                                       limit: limit) else { return [] }
+            guard let result = await qqDesktopSearchBodyWithTotal(keyword: trimmed, searchType: 2,
+                                                                  limit: limit) else { return ([], nil) }
+            let body = result.body
             let album = body["album"] as? [String: Any] ?? [:]
             var rows: [[String: Any]] = []
             rows += album["list"] as? [[String: Any]] ?? []
@@ -2858,8 +2928,8 @@ extension LXCatalogService {
                                    root: body, keyword: trimmed)
             }
             logSection(.tx, page: "搜索", section: "专辑真搜索",
-                       endpoint: "musicu search_type=2", count: output.count)
-            return output
+                       endpoint: "musicu search_type=2 total=\(result.total.map(String.init) ?? "-")", count: output.count)
+            return (output, result.total)
         case .kg:
             for host in ["msearch.kugou.com", "msearchretry.kugou.com"] {
                 var components = URLComponents(string: "https://\(host)/api/v3/search/album")!
@@ -2879,18 +2949,21 @@ extension LXCatalogService {
                 let rows = dictionaryArray(root["data"], keys: ["info", "list", "data"])
                 let output = rows.compactMap { kugouAlbum(from: $0) }
                 if !output.isEmpty {
+                    // 官方总量在 data.total（实测 500）。
+                    let data = root["data"] as? [String: Any]
+                    let total = firstInt(data?["total"], root["total"], data?["totalCount"])
                     logSection(.kg, page: "搜索", section: "专辑真搜索",
-                               endpoint: "msearchretry search/album", count: output.count)
-                    return output
+                               endpoint: "msearchretry search/album total=\(total.map(String.init) ?? "-")", count: output.count)
+                    return (output, (total ?? 0) > 0 ? total : nil)
                 }
                 logSearchParseMiss(platform: .kg, endpoint: "search/album",
                                    root: root, keyword: trimmed)
             }
-            return []
+            return ([], nil)
         case .sd:
-            return await QishuiCatalogService.searchAlbums(trimmed, limit: limit)
+            return await QishuiCatalogService.searchAlbumsWithTotal(trimmed, limit: limit)
         case .wy, .aggregate:
-            return []
+            return ([], nil)
         }
     }
 
@@ -2903,16 +2976,19 @@ extension LXCatalogService {
         guard !id.isEmpty else { return [] }
         switch source {
         case .tx:
-            // 主路线（公开确证口径）：song_list_server
-            // GetSingerSongList（singerMid/order/number/begin）；
-            // 未命中再试 SingerSongInter 变体。
+            // 主路线（2026-12-17 实测确证）：song_list_server
+            // GetSingerSongList，order 须为整数（1=热度序，
+            // 字符串 "hot" 回 code 10006 全量失败，正是
+            // #126 歌手页回退名字搜索、总数不全的根因）；
+            // 页大小参数名为 num（number 被忽略、恒回
+            // 默认 30 条），num 上限 100。
             var tracks: [Track] = []
             var endpoint = "song_list_server/GetSingerSongList"
             if let data = await qqMusicuAnonymous(
                 module: "musichall.song_list_server",
                 method: "GetSingerSongList",
-                param: ["singerMid": id, "order": "hot",
-                        "number": min(limit, 100), "begin": 0]) {
+                param: ["singerMid": id, "order": 1,
+                        "num": min(limit, 100), "begin": 0]) {
                 var rows = dictionaryArray(data, keys: ["song_list", "songList", "songlist", "list", "song"])
                 rows = rows.map { ($0["songInfo"] as? [String: Any]) ?? ($0["musicData"] as? [String: Any]) ?? $0 }
                 tracks = qqTracks(from: ["list": rows])
@@ -2933,7 +3009,7 @@ extension LXCatalogService {
             return tracks
         case .kg:
             guard let numericID = Int(id), numericID > 0 else { return [] }
-            var components = URLComponents(string: "https://mobilecdnbj.kugou.com/api/v3/singer/song")!
+            var components = URLComponents(string: "http://mobilecdnbj.kugou.com/api/v3/singer/song")!
             components.queryItems = [
                 URLQueryItem(name: "singerid", value: String(numericID)),
                 URLQueryItem(name: "page", value: "1"),
@@ -2965,23 +3041,32 @@ extension LXCatalogService {
     /// 响应未带总量，上层如实标注已加载数、不编数。
     static func artistSongsPage(source: LXCatalogPlatform, artistID: String,
                                 offset: Int, limit: Int = 50)
-        async -> (tracks: [Track], total: Int?) {
+        async -> (tracks: [Track], total: Int?, rawCount: Int) {
         let id = artistID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty, offset >= 0, limit > 0 else { return ([], nil) }
+        guard !id.isEmpty, offset >= 0, limit > 0 else { return ([], nil, 0) }
         switch source {
         case .tx:
+            // 实测口径（2026-12-17）：order 整数 1=热度序
+            // （字符串 "hot" 回 10006）；页大小用 num
+            // （number 被忽略恒回 30 条）；总量在
+            // data.totalNum；begin 逐页推进至 totalNum
+            // 原始条数与唯一 songmid 均与总量对齐。
+            // rawCount 为接口原始行数，分页偏移按它推进
+            // （解析丢行不使偏移错位）。
             var tracks: [Track] = []
             var total: Int?
+            var rawCount = 0
             var endpoint = "song_list_server/GetSingerSongList"
             if let data = await qqMusicuAnonymous(
                 module: "musichall.song_list_server",
                 method: "GetSingerSongList",
-                param: ["singerMid": id, "order": "hot",
-                        "number": min(limit, 100), "begin": offset]) {
+                param: ["singerMid": id, "order": 1,
+                        "num": min(limit, 100), "begin": offset]) {
                 var rows = dictionaryArray(data, keys: ["song_list", "songList", "songlist", "list", "song"])
+                rawCount = rows.count
                 rows = rows.map { ($0["songInfo"] as? [String: Any]) ?? ($0["musicData"] as? [String: Any]) ?? $0 }
                 tracks = qqTracks(from: ["list": rows])
-                total = qqSingerTotal(in: data, songs: true, pageCount: tracks.count)
+                total = qqSingerTotal(in: data, songs: true, pageCount: rawCount)
             }
             if tracks.isEmpty,
                let data = await qqMusicuAnonymous(
@@ -2991,18 +3076,22 @@ extension LXCatalogService {
                         "num": min(limit, 100), "exstatus": 1]) {
                 endpoint = "SingerSongInter/GetSingerSongList"
                 var rows = dictionaryArray(data, keys: ["songList", "songlist", "list", "song"])
+                rawCount = rows.count
                 rows = rows.map { ($0["songInfo"] as? [String: Any]) ?? ($0["musicData"] as? [String: Any]) ?? $0 }
                 tracks = qqTracks(from: ["list": rows])
-                total = qqSingerTotal(in: data, songs: true, pageCount: tracks.count) ?? total
+                total = qqSingerTotal(in: data, songs: true, pageCount: rawCount) ?? total
             }
             logSection(.tx, page: "歌手页", section: "全部歌曲",
-                       endpoint: "\(endpoint) begin=\(offset) total=\(total.map(String.init) ?? "-")",
+                       endpoint: "\(endpoint) begin=\(offset) total=\(total.map(String.init) ?? "-") raw=\(rawCount)",
                        count: tracks.count)
-            return (tracks, total)
+            return (tracks, total, rawCount)
         case .kg:
-            guard let numericID = Int(id), numericID > 0 else { return ([], nil) }
+            guard let numericID = Int(id), numericID > 0 else { return ([], nil, 0) }
             let pageSize = min(limit, 100)
-            var components = URLComponents(string: "https://mobilecdnbj.kugou.com/api/v3/singer/song")!
+            // http 口径（2026-12-17 实测）：mobilecdnbj 的
+            // https 从多出口被断开，http 正常返回（与
+            // rank/list 同口径，secureURL 对酷狗保留 http）。
+            var components = URLComponents(string: "http://mobilecdnbj.kugou.com/api/v3/singer/song")!
             components.queryItems = [
                 URLQueryItem(name: "singerid", value: String(numericID)),
                 URLQueryItem(name: "page", value: String(offset / pageSize + 1)),
@@ -3015,16 +3104,30 @@ extension LXCatalogService {
                 URLQueryItem(name: "with_res_tag", value: "1"),
             ]
             guard let url = components.url,
-                  let root = try? await fetchObject(url) as? [String: Any] else { return ([], nil) }
+                  let root = try? await fetchObject(url) as? [String: Any] else { return ([], nil, 0) }
             let data = (root["data"] as? [String: Any]) ?? [:]
             let rows = (data["info"] as? [[String: Any]]) ?? []
             let tracks = rows.compactMap { kugouSingerTrack(from: $0, singerID: id) }
-            let total = firstInt(data["total"], data["totalCount"], data["total_count"],
-                                 root["total"], root["totalCount"])
+            // singer/song 的 total 是 10000 封顶哨兵
+            // （实测林俊杰/队长均回 10000，列表实际
+            // 2000 行封顶），不可作官方总量；总量取
+            // singer/info 的 songcount（林俊杰 1829）。
+            // 列表行数含版本行可多于 songcount，耗尽
+            // 以空页/不足页判定，不以总量截断。
+            var total: Int?
+            if offset == 0 {
+                total = await kugouSingerCounts(numericID: numericID)?.songs
+            }
+            if total == nil, let rawTotal = firstInt(data["total"], data["totalCount"],
+                                                     data["total_count"], root["total"],
+                                                     root["totalCount"]),
+               rawTotal > 0, rawTotal < 10000 {
+                total = rawTotal
+            }
             logSection(.kg, page: "歌手页", section: "全部歌曲",
-                       endpoint: "mobilecdnbj singer/song offset=\(offset) total=\(total.map(String.init) ?? "-")",
+                       endpoint: "mobilecdnbj singer/song offset=\(offset) total=\(total.map(String.init) ?? "-") raw=\(rows.count)",
                        count: tracks.count)
-            return (tracks, total)
+            return (tracks, total, rows.count)
         case .sd:
             // 汽水游标分页无 offset 语义：按 offset+limit
             // 拉取后切片（artistTracks 内部逐游标续拉），
@@ -3036,10 +3139,28 @@ extension LXCatalogService {
             logSection(.sd, page: "歌手页", section: "全部歌曲",
                        endpoint: "artists/tracks offset=\(offset) total=\(total.map(String.init) ?? "-")",
                        count: page.count)
-            return (page, total)
+            return (page, total, page.count)
         case .wy, .aggregate:
-            return ([], nil)
+            return ([], nil, 0)
         }
+    }
+
+    /// 酷狗歌手官方计数（singer/info 的 songcount/
+    /// albumcount，2026-12-17 实测林俊杰 1829/88）：
+    /// singer/song 与 singer/album 的 total 分别为
+    /// 10000 哨兵与真实值，头部总量统一以 singer/info
+    /// 为准绳。取不到返回 nil，上层如实标注已加载。
+    private static func kugouSingerCounts(numericID: Int) async -> (songs: Int?, albums: Int?)? {
+        var components = URLComponents(string: "http://mobilecdnbj.kugou.com/api/v3/singer/info")!
+        components.queryItems = [
+            URLQueryItem(name: "singerid", value: String(numericID)),
+            URLQueryItem(name: "with_res_tag", value: "1"),
+        ]
+        guard let url = components.url,
+              let root = try? await fetchObject(url) as? [String: Any],
+              let data = root["data"] as? [String: Any] else { return nil }
+        return (firstInt(data["songcount"], data["song_count"]),
+                firstInt(data["albumcount"], data["album_count"]))
     }
 
     /// QQ 歌手歌曲/专辑官方总量：musicu 响应在 data 顶层
@@ -3087,26 +3208,30 @@ extension LXCatalogService {
     /// 专辑」取官方 total，取不到时上层如实标注已加载数。
     static func artistAlbumsPage(source: LXCatalogPlatform, artistID: String,
                                  offset: Int, limit: Int = 100)
-        async -> (albums: [LXArtistAlbum], total: Int?) {
+        async -> (albums: [LXArtistAlbum], total: Int?, rawCount: Int) {
         let id = artistID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty, offset >= 0, limit > 0 else { return ([], nil) }
+        guard !id.isEmpty, offset >= 0, limit > 0 else { return ([], nil, 0) }
         switch source {
         case .tx:
-            // 主路线（公开确证口径）：AlbumListServer
-            // GetAlbumList（singerMid/order/number/begin，
-            // 解析 album_list 的 album_type/total_num）；
-            // 未命中再试 SingerAlbumInter 变体。
+            // 主路线（2026-12-17 实测确证）：AlbumListServer
+            // GetAlbumList，页大小参数名为 num（number 被
+            // 忽略恒回 30 条，正是专辑只出 30 张的根因）；
+            // 总量在 data.total（周杰伦 43/林俊杰 76），
+            // 行内 albumType 供 EP/单曲分区、totalNum
+            // 恒 0 不作曲目数。未命中再试 SingerAlbumInter。
             var output: [LXArtistAlbum] = []
             var total: Int?
+            var rawCount = 0
             var endpoint = "AlbumListServer/GetAlbumList"
             if let data = await qqMusicuAnonymous(
                 module: "music.musichallAlbum.AlbumListServer",
                 method: "GetAlbumList",
                 param: ["singerMid": id, "order": 0,
-                        "number": min(limit, 100), "begin": offset]) {
+                        "num": min(limit, 100), "begin": offset]) {
                 let rows = dictionaryArray(data, keys: ["album_list", "albumList", "albumlist", "list", "album"])
+                rawCount = rows.count
                 output = rows.compactMap { qqAlbum(from: $0) }
-                total = qqSingerTotal(in: data, songs: false, pageCount: output.count)
+                total = qqSingerTotal(in: data, songs: false, pageCount: rawCount)
             }
             if output.isEmpty,
                let data = await qqMusicuAnonymous(
@@ -3116,17 +3241,18 @@ extension LXCatalogService {
                         "num": min(limit, 100), "exstatus": 1]) {
                 endpoint = "SingerAlbumInter/GetSingerAlbumList"
                 let rows = dictionaryArray(data, keys: ["albumList", "albumlist", "list", "album"])
+                rawCount = rows.count
                 output = rows.compactMap { qqAlbum(from: $0) }
-                total = qqSingerTotal(in: data, songs: false, pageCount: output.count) ?? total
+                total = qqSingerTotal(in: data, songs: false, pageCount: rawCount) ?? total
             }
             logSection(.tx, page: "歌手页", section: "专辑",
-                       endpoint: "\(endpoint) begin=\(offset) total=\(total.map(String.init) ?? "-")",
+                       endpoint: "\(endpoint) begin=\(offset) total=\(total.map(String.init) ?? "-") raw=\(rawCount)",
                        count: output.count)
-            return (output, total)
+            return (output, total, rawCount)
         case .kg:
-            guard let numericID = Int(id), numericID > 0 else { return ([], nil) }
+            guard let numericID = Int(id), numericID > 0 else { return ([], nil, 0) }
             let pageSize = min(limit, 100)
-            var components = URLComponents(string: "https://mobilecdnbj.kugou.com/api/v3/singer/album")!
+            var components = URLComponents(string: "http://mobilecdnbj.kugou.com/api/v3/singer/album")!
             components.queryItems = [
                 URLQueryItem(name: "singerid", value: String(numericID)),
                 URLQueryItem(name: "page", value: String(offset / pageSize + 1)),
@@ -3138,23 +3264,33 @@ extension LXCatalogService {
                 URLQueryItem(name: "show_album_tag", value: "0"),
             ]
             guard let url = components.url,
-                  let root = try? await fetchObject(url) as? [String: Any] else { return ([], nil) }
+                  let root = try? await fetchObject(url) as? [String: Any] else { return ([], nil, 0) }
             let data = (root["data"] as? [String: Any]) ?? [:]
             let rows = (data["info"] as? [[String: Any]]) ?? []
             let output = rows.compactMap { kugouAlbum(from: $0) }
-            let total = firstInt(data["total"], data["totalCount"], data["total_count"],
+            // 专辑总量以 singer/info albumcount 为准绳
+            // （实测与 singer/album total 一致 88），
+            // 首屏取官方计数、后续页用分页 total 兜底。
+            var total: Int?
+            if offset == 0 {
+                total = await kugouSingerCounts(numericID: numericID)?.albums
+            }
+            if total == nil {
+                total = firstInt(data["total"], data["totalCount"], data["total_count"],
                                  root["total"], root["totalCount"])
+            }
             logSection(.kg, page: "歌手页", section: "专辑",
-                       endpoint: "mobilecdnbj singer/album offset=\(offset) total=\(total.map(String.init) ?? "-")",
+                       endpoint: "mobilecdnbj singer/album offset=\(offset) total=\(total.map(String.init) ?? "-") raw=\(rows.count)",
                        count: output.count)
-            return (output, total)
+            return (output, total, rows.count)
         case .sd:
             let fetched = await QishuiCatalogService.artistAlbums(
                 id: id, limit: offset + limit)
             let total = await QishuiCatalogService.artistDetailInfo(id: id)?.albumCount
-            return (Array(fetched.dropFirst(min(offset, fetched.count))), total)
+            let page = Array(fetched.dropFirst(min(offset, fetched.count)))
+            return (page, total, page.count)
         case .wy, .aggregate:
-            return ([], nil)
+            return ([], nil, 0)
         }
     }
 
@@ -3191,6 +3327,13 @@ extension LXCatalogService {
     /// QQ 桌面搜索 body（search_type 1=歌手 2=专辑 3=歌单）。
     private static func qqDesktopSearchBody(keyword: String, searchType: Int,
                                             limit: Int) async -> [String: Any]? {
+        await qqDesktopSearchBodyWithTotal(keyword: keyword, searchType: searchType, limit: limit)?.body
+    }
+
+    /// 同上并带官方总量 data.meta.sum（build127）。
+    private static func qqDesktopSearchBodyWithTotal(keyword: String, searchType: Int,
+                                                     limit: Int)
+        async -> (body: [String: Any], total: Int?)? {
         let payload: [String: Any] = [
             "comm": ["ct": 24, "cv": 0],
             "req": ["module": "music.search.SearchCgiService",
@@ -3207,7 +3350,9 @@ extension LXCatalogService {
         let req = root["req"] as? [String: Any] ?? [:]
         guard int(req["code"]) == 0 || req["code"] == nil else { return nil }
         let data = req["data"] as? [String: Any] ?? [:]
-        return data["body"] as? [String: Any] ?? [:]
+        let meta = data["meta"] as? [String: Any]
+        let total = int(meta?["sum"])
+        return (data["body"] as? [String: Any] ?? [:], (total ?? 0) > 0 ? total : nil)
     }
 
     private static func qqAlbum(from row: [String: Any]) -> LXArtistAlbum? {
@@ -3222,12 +3367,16 @@ extension LXCatalogService {
             cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000\(mid).jpg"
         }
         let singers = qqArtists(album["singer"] ?? album["singers"] ?? album["singerList"])
+        // AlbumListServer 行内 totalNum 实测恒 0（非曲目
+        // 数），只采信正数，避免专辑卡显示「0 首」；
+        // EP/单曲分区走 albumType 文案判定。
+        let parsedSongCount = firstInt(album["total_num"], album["songCount"], album["song_count"],
+                                       album["count"], album["songNum"], album["totalNum"])
         return LXArtistAlbum(
             id: mid,
             name: firstText(album["albumName"], album["album_name"], album["name"], album["title"]) ?? "QQ 专辑",
             coverURL: cover,
-            songCount: firstInt(album["total_num"], album["songCount"], album["song_count"],
-                                album["count"], album["songNum"], album["total"]),
+            songCount: (parsedSongCount ?? 0) > 0 ? parsedSongCount : nil,
             artistName: singers.first?.name
                 ?? firstText(album["singerName"], album["singername"]) ?? "",
             source: .tx,

@@ -662,9 +662,10 @@ struct AppDestinationsView<Content: View>: View {
                         let page = try await NeteaseAPI.artistSongs(
                             id: artistID, limit: 50, offset: offset)
                         return (page.tracks, page.total,
-                                !(page.more ?? false) || page.tracks.isEmpty)
+                                !(page.more ?? false) || page.tracks.isEmpty,
+                                page.rawCount)
                     } catch {
-                        return ([], nil, true)
+                        return ([], nil, true, 0)
                     }
                 }
             )
@@ -684,11 +685,16 @@ struct AppDestinationsView<Content: View>: View {
                 totalCount: totalCount,
                 pageLoader: artistID.map { id in
                     { offset in
+                        // 耗尽以原始行数判定（build127）：
+                        // 空页或原始行数不足请求页大小；
+                        // 不再以解析条数/总量提前截断
+                        // （QQ 页大小修复前每页只回 30 条
+                        // 会误停，酷狗行数可多于官方计数）。
                         let page = await LXCatalogService.artistSongsPage(
                             source: source, artistID: id, offset: offset, limit: 50)
-                        let reachedTotal = page.total.map { offset + page.tracks.count >= $0 } ?? false
                         return (page.tracks, page.total,
-                                page.tracks.count < 50 || reachedTotal)
+                                page.tracks.isEmpty || page.rawCount < 50,
+                                page.rawCount)
                     }
                 }
             )

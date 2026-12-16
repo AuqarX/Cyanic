@@ -481,9 +481,25 @@ struct ArtistDetailView: View {
             }
             isLoading = false
 
-            if let result = try? await NeteaseAPI.artistAlbums(id: artistID, limit: 60) {
-                albums = result.hotAlbums.filter { $0.size > 1 }
-                epsAndSingles = result.hotAlbums.filter { $0.size <= 1 }
+            // 专辑分页拉全（build127）：原实现只拉一页
+            // 60 张，专辑/EP 合计 >60 的歌手被截断；
+            // 按 more 逐页拉取、专辑 id 去重，拉到
+            // more=false 或空页为止（上限 20 页）。
+            var allAlbums: [AlbumSummary] = []
+            var seenAlbumIDs = Set<Int>()
+            var albumOffset = 0
+            for _ in 0..<20 {
+                guard let result = try? await NeteaseAPI.artistAlbums(
+                    id: artistID, limit: 100, offset: albumOffset) else { break }
+                for album in result.hotAlbums where seenAlbumIDs.insert(album.id).inserted {
+                    allAlbums.append(album)
+                }
+                albumOffset += result.hotAlbums.count
+                if result.hotAlbums.isEmpty || !(result.more ?? false) { break }
+            }
+            if !allAlbums.isEmpty {
+                albums = allAlbums.filter { $0.size > 1 }
+                epsAndSingles = allAlbums.filter { $0.size <= 1 }
             }
             if account.isLoggedIn {
                 similar = (try? await NeteaseAPI.similarArtists(id: artistID)) ?? []

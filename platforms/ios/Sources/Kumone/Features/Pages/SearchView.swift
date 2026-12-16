@@ -162,6 +162,39 @@ final class SearchViewModel: ObservableObject {
     @Published private(set) var songsExhausted = false
     @Published private(set) var isLoadingMorePlaylists = false
     @Published private(set) var playlistsExhausted = false
+    /// 三分区官方搜索总量（build127）：平台接口给的
+    /// total；nil 表示平台未给，计数行显示已加载数
+    /// 不编总数。平台通用写法，取值在服务层。
+    @Published private(set) var songTotal: Int?
+    @Published private(set) var albumTotal: Int?
+    @Published private(set) var playlistTotal: Int?
+
+    /// 计数文案（平台通用）：耗尽显示实际数；有官方
+    /// total 且未加载完显示「已加载 X / 共 N」；无
+    /// total 显示已加载数。
+    func countText(loaded: Int, total: Int?, exhausted: Bool, unit: String) -> String {
+        if exhausted { return "共 \(loaded) \(unit)" }
+        if let total, total > loaded { return "已加载 \(loaded) / 共 \(total) \(unit)" }
+        if let total { return "共 \(total) \(unit)" }
+        return "已加载 \(loaded) \(unit)"
+    }
+
+    var songCountText: String {
+        countText(loaded: songs.count, total: songTotal, exhausted: songsExhausted, unit: "首")
+    }
+
+    var playlistCountText: String {
+        countText(loaded: playlists.count, total: playlistTotal,
+                  exhausted: playlistsExhausted, unit: "个")
+    }
+
+    var albumCountText: String {
+        // 专辑无独立分页：歌曲分页耗尽且专辑已落地
+        // （或已达官方 total）视为耗尽，显示实际数。
+        let exhausted = (songsExhausted && !albums.isEmpty)
+            || (albumTotal.map { albums.count >= $0 } ?? false)
+        return countText(loaded: albums.count, total: albumTotal, exhausted: exhausted, unit: "张")
+    }
     private var songPage = 1
     private var playlistPage = 1
     /// 汽水服务端不透明游标（#97）：sd 分页用 next_cursor
@@ -218,6 +251,9 @@ final class SearchViewModel: ObservableObject {
         var playlistPage: Int
         var songsExhausted: Bool
         var playlistsExhausted: Bool
+        var songTotal: Int?
+        var albumTotal: Int?
+        var playlistTotal: Int?
         var searchedArtists: [ArtistResult]
         var searchedAlbums: [AlbumResult]
         var nextSongCursor: String
@@ -314,6 +350,9 @@ final class SearchViewModel: ObservableObject {
             songPage: songPage, playlistPage: playlistPage,
             songsExhausted: songsExhausted,
             playlistsExhausted: playlistsExhausted,
+            songTotal: songTotal,
+            albumTotal: albumTotal,
+            playlistTotal: playlistTotal,
             searchedArtists: searchedArtists,
             searchedAlbums: searchedAlbums,
             nextSongCursor: nextSongCursor,
@@ -353,6 +392,9 @@ final class SearchViewModel: ObservableObject {
         playlistPage = snapshot.playlistPage
         songsExhausted = snapshot.songsExhausted
         playlistsExhausted = snapshot.playlistsExhausted
+        songTotal = snapshot.songTotal
+        albumTotal = snapshot.albumTotal
+        playlistTotal = snapshot.playlistTotal
         searchedArtists = snapshot.searchedArtists
         searchedAlbums = snapshot.searchedAlbums
         nextSongCursor = snapshot.nextSongCursor
@@ -383,6 +425,9 @@ final class SearchViewModel: ObservableObject {
             playlistPage = 1
             songsExhausted = false
             playlistsExhausted = false
+            songTotal = nil
+            albumTotal = nil
+            playlistTotal = nil
             isLoadingMoreSongs = false
             isLoadingMorePlaylists = false
             searchedArtists = []
@@ -581,6 +626,7 @@ final class SearchViewModel: ObservableObject {
                     guard isCurrentRequest() else { return }
                     if let result = try? await NeteaseAPI.search(trimmed, type: .albums, limit: 100),
                        isCurrentRequest() {
+                        if let total = result.albumCount, total > 0 { albumTotal = total }
                         let albumSummaries: [AlbumSummary] = result.albums ?? []
                         searchedAlbums = albumSummaries.map { summary in
                             AlbumResult(id: "wy-\(summary.id)", name: summary.name,
@@ -596,8 +642,10 @@ final class SearchViewModel: ObservableObject {
                     // 结果排前，单曲派生补齐。
                     try await loadSongs(trimmed: trimmed, limit: 50, force: force)
                     guard isCurrentRequest() else { return }
-                    let searched = await LXCatalogService.searchAlbums(trimmed, platform: platform, limit: 50)
+                    let searchedPage = await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
                     guard isCurrentRequest() else { return }
+                    if let total = searchedPage.total { albumTotal = total }
+                    let searched = searchedPage.albums
                     if !searched.isEmpty {
                         searchedAlbums = searched.map {
                             AlbumResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
@@ -612,6 +660,7 @@ final class SearchViewModel: ObservableObject {
             case .playlists:
                 let result: [LXPlaylistSummary]
                 var sdHasMore: Bool?
+                var fetchedTotal: Int?
                 if platform == .sd {
                     // 汽水歌单首屏走 cursor 接口；真歌单为空
                     // 时回退既有占位路径（不参与续页）。
@@ -623,12 +672,17 @@ final class SearchViewModel: ObservableObject {
                     } else {
                         result = page.playlists
                         sdHasMore = page.hasMore
+                        fetchedTotal = page.total
                         if isCurrentRequest() { nextPlaylistCursor = page.nextCursor }
                     }
                 } else {
-                    result = try await LXCatalogService.searchSonglists(trimmed, platform: platform, limit: 50)
+                    let page = try await LXCatalogService.searchSonglistsWithTotal(
+                        trimmed, platform: platform, limit: 50)
+                    result = page.playlists
+                    fetchedTotal = page.total
                 }
                 guard isCurrentRequest() else { return }
+                if let fetchedTotal { playlistTotal = fetchedTotal }
                 // 深度单调守卫：浅结果不覆盖已拉深结果。
                 if 50 >= loadedPlaylistLimit || playlists.isEmpty {
                     playlists = result
@@ -696,8 +750,11 @@ final class SearchViewModel: ObservableObject {
         if !force, !playlists.isEmpty, playlistsError == nil { return }
         let generation = requestGeneration
         do {
-            let result = try await LXCatalogService.searchSonglists(trimmed, platform: platform, limit: 30)
+            let page = try await LXCatalogService.searchSonglistsWithTotal(
+                trimmed, platform: platform, limit: 30)
+            let result = page.playlists
             guard generation == requestGeneration else { return }
+            if let total = page.total { playlistTotal = total }
             // 深度单调守卫：歌单页已拉 50 时综合页 30 不覆盖。
             if 30 >= loadedPlaylistLimit || playlists.isEmpty {
                 playlists = result
@@ -782,23 +839,29 @@ final class SearchViewModel: ObservableObject {
         let startedAt = ContinuousClock.now
         let result: [Track]
         var sdHasMore: Bool?
+        var fetchedTotal: Int?
         if platform == .sd {
             // 汽水首屏走 cursor 分页接口并记下续页游标。
             let page = try await LXCatalogService.searchQishuiSongsPage(
                 trimmed, cursor: "0", limit: min(effectiveLimit, 50))
             result = page.tracks
             sdHasMore = page.hasMore
+            fetchedTotal = page.total
             if generation == requestGeneration {
                 nextSongCursor = page.nextCursor
             }
         } else {
-            result = try await LXCatalogService.search(trimmed, platform: platform, limit: effectiveLimit)
+            let page = try await LXCatalogService.searchWithTotal(
+                trimmed, platform: platform, limit: effectiveLimit)
+            result = page.tracks
+            fetchedTotal = page.total
         }
         guard generation == requestGeneration else { return }
         // 深度单调守卫（#97）：并发的浅请求晚落地时不覆盖
         // 已拉深结果（综合 20 与单曲 50 同代际竞态）。
         guard effectiveLimit >= loadedSongLimit || songs.isEmpty else { return }
         songs = result
+        if let fetchedTotal { songTotal = fetchedTotal }
         loadedSongLimit = effectiveLimit
         songPage = 1
         songsExhausted = sdHasMore.map { !$0 } ?? (result.count < effectiveLimit)
@@ -835,6 +898,7 @@ final class SearchViewModel: ObservableObject {
             }
             if let result = try? await NeteaseAPI.search(trimmed, type: .albums, limit: 100),
                generation == requestGeneration {
+                if let total = result.albumCount, total > 0 { albumTotal = total }
                 let summaries: [AlbumSummary] = result.albums ?? []
                 if !summaries.isEmpty {
                     searchedAlbums = summaries.map { summary in
@@ -856,8 +920,10 @@ final class SearchViewModel: ObservableObject {
                                  avatarURL: $0.avatarURL, providerID: $0.id)
                 }
             }
-            let albums = await LXCatalogService.searchAlbums(trimmed, platform: platform, limit: 50)
+            let albumsPage = await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
             guard generation == requestGeneration else { return }
+            if let total = albumsPage.total { albumTotal = total }
+            let albums = albumsPage.albums
             if !albums.isEmpty {
                 searchedAlbums = albums.map {
                     AlbumResult(id: "\($0.source.rawValue)-\($0.id)", name: $0.name,
@@ -886,19 +952,24 @@ final class SearchViewModel: ObservableObject {
         do {
             let result: [Track]
             var sdHasMore: Bool?
+            var fetchedTotal: Int?
             if platform == .sd {
                 let page = try await LXCatalogService.searchQishuiSongsPage(
                     trimmed, cursor: nextSongCursor, limit: 50)
                 result = page.tracks
                 sdHasMore = page.hasMore
+                fetchedTotal = page.total
                 if generation == requestGeneration {
                     nextSongCursor = page.nextCursor
                 }
             } else {
-                result = try await LXCatalogService.search(
+                let page = try await LXCatalogService.searchWithTotal(
                     trimmed, platform: platform, page: nextPage, limit: 50)
+                result = page.tracks
+                fetchedTotal = page.total
             }
             guard generation == requestGeneration else { return }
+            if let fetchedTotal { songTotal = fetchedTotal }
             var seen = Set(songs.map(\.playbackKey))
             let fresh = result.filter { seen.insert($0.playbackKey).inserted }
             songs += fresh
@@ -957,19 +1028,24 @@ final class SearchViewModel: ObservableObject {
         do {
             let result: [LXPlaylistSummary]
             var sdHasMore: Bool?
+            var fetchedTotal: Int?
             if platform == .sd {
                 let page = try await LXCatalogService.searchQishuiPlaylistsPage(
                     trimmed, cursor: nextPlaylistCursor, limit: 50)
                 result = page.playlists
                 sdHasMore = page.hasMore
+                fetchedTotal = page.total
                 if generation == requestGeneration {
                     nextPlaylistCursor = page.nextCursor
                 }
             } else {
-                result = try await LXCatalogService.searchSonglists(
+                let page = try await LXCatalogService.searchSonglistsWithTotal(
                     trimmed, platform: platform, page: nextPage, limit: 50)
+                result = page.playlists
+                fetchedTotal = page.total
             }
             guard generation == requestGeneration else { return }
+            if let fetchedTotal { playlistTotal = fetchedTotal }
             var seen = Set(playlists.map { "\($0.source.rawValue)|\($0.id)" })
             let fresh = result.filter {
                 seen.insert("\($0.source.rawValue)|\($0.id)").inserted
@@ -1595,13 +1671,27 @@ struct SearchView: View {
         }
     }
 
+    /// 分类页左上角计数行（build127）：只在结果区
+    /// 呈现（骨架期不显示假数），文案走模型通用
+    /// countText 口径。
+    private func countRow(_ text: String) -> some View {
+        HStack {
+            Text(verbatim: text)
+                .font(AppFont.font(.subheadline))
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.bottom, 8)
+    }
+
     @ViewBuilder
     private var tabContent: some View {
         switch model.tab {
         case .all:
             if !model.songs.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
-                    SectionHeader(title: "单曲") { model.tab = .songs }
+                    SectionHeader(title: "单曲", subtitle: model.songCountText) { model.tab = .songs }
                         .padding(.horizontal, Theme.Layout.contentInset)
                     // 综合页单曲最多 8 首，按平台官方返回顺序。
                     TrackListView(tracks: Array(model.songs.prefix(8)),
@@ -1619,12 +1709,12 @@ struct SearchView: View {
                 }
             }
             if !model.albums.isEmpty {
-                Shelf(title: "专辑", seeAll: { model.tab = .albums }) {
+                Shelf(title: "专辑", subtitle: model.albumCountText, seeAll: { model.tab = .albums }) {
                     albumCards(model.albums.prefix(8))
                 }
             }
             if !model.playlists.isEmpty {
-                Shelf(title: "歌单", seeAll: { model.tab = .playlists }) {
+                Shelf(title: "歌单", subtitle: model.playlistCountText, seeAll: { model.tab = .playlists }) {
                     playlistCards(model.playlists.prefix(8))
                 }
             } else if model.isLoading, model.playlistsError == nil {
@@ -1658,6 +1748,9 @@ struct SearchView: View {
                                title: "没有找到「\(trimmedQuery)」相关歌曲")
                     .frame(minHeight: 300)
             } else {
+                if !model.songs.isEmpty {
+                    countRow(model.songCountText)
+                }
                 TrackListView(tracks: model.songs,
                               style: .search,
                               showsSummary: false,
@@ -1698,6 +1791,9 @@ struct SearchView: View {
                                title: "没有找到「\(trimmedQuery)」相关专辑")
                     .frame(minHeight: 300)
             } else {
+                if !model.albums.isEmpty {
+                    countRow(model.albumCountText)
+                }
                 if resultLayoutIsList {
                     albumRows(model.albums)
                         .padding(.horizontal, Theme.Layout.contentInset)
@@ -1718,6 +1814,9 @@ struct SearchView: View {
                                title: "没有找到「\(trimmedQuery)」相关歌单")
                     .frame(minHeight: 300)
             } else {
+                if !model.playlists.isEmpty {
+                    countRow(model.playlistCountText)
+                }
                 if resultLayoutIsList {
                     playlistRows(model.playlists)
                         .padding(.horizontal, Theme.Layout.contentInset)

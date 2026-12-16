@@ -25,9 +25,9 @@ enum QishuiCatalogService {
     /// offset 口径只对第一页勉强成立）。返回本页歌曲、
     /// 下一页游标与是否还有更多。
     static func searchPage(_ keyword: String, cursor: String, limit: Int = 50) async throws
-        -> (tracks: [Track], nextCursor: String, hasMore: Bool) {
+        -> (tracks: [Track], nextCursor: String, hasMore: Bool, total: Int?) {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return ([], cursor, false) }
+        guard !trimmed.isEmpty else { return ([], cursor, false, nil) }
         let root = try await QishuiClient.shared.signedGet(
             path: "/luna/pc/search/track",
             extras: [
@@ -39,14 +39,14 @@ enum QishuiCatalogService {
         )
         let page = Array(tracks(in: root).prefix(max(1, limit)))
         let (next, more) = pageCursor(in: root, fallbackCount: page.count, limit: limit)
-        return (page, next, more)
+        return (page, next, more, searchTotal(in: root))
     }
 
     /// 歌单搜索分页（同 cursor 口径）。
     static func searchPlaylistsPage(_ keyword: String, cursor: String, limit: Int = 50) async throws
-        -> (playlists: [PlaylistSummary], nextCursor: String, hasMore: Bool) {
+        -> (playlists: [PlaylistSummary], nextCursor: String, hasMore: Bool, total: Int?) {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return ([], cursor, false) }
+        guard !trimmed.isEmpty else { return ([], cursor, false, nil) }
         let root = try await QishuiClient.shared.signedGet(
             path: "/luna/pc/search/playlist",
             extras: [
@@ -64,7 +64,27 @@ enum QishuiCatalogService {
         }
         let page = Array(rows.prefix(max(1, limit)))
         let (next, more) = pageCursor(in: root, fallbackCount: page.count, limit: limit)
-        return (page, next, more)
+        return (page, next, more, searchTotal(in: root))
+    }
+
+    /// 搜索官方总量（build127）：汽水响应无确证 total
+    /// 字段，防御性解析 total_count/total/count 及
+    /// result_groups 分区内的同名字段；取不到返回 nil，
+    /// 上层显示已加载数、不编总数。
+    static func searchTotal(in root: [String: Any]) -> Int? {
+        let body = (root["data"] as? [String: Any]) ?? root
+        if let value = QishuiFields.int(body["total_count"] ?? body["total"] ?? body["count"]
+                                        ?? root["total_count"] ?? root["total"] ?? root["count"]),
+           value > 0 {
+            return value
+        }
+        for group in (body["result_groups"] as? [[String: Any]]) ?? [] {
+            if let value = QishuiFields.int(group["total_count"] ?? group["total"] ?? group["count"]),
+               value > 0 {
+                return value
+            }
+        }
+        return nil
     }
 
     /// 从搜索响应取续页游标：顶层或 data 内 has_more/
@@ -551,7 +571,9 @@ enum QishuiCatalogService {
         }
         var cursor = ""
         var seenCursors: Set<String> = []
-        while tracks.count < limit, seenCursors.count < 20 {
+        // 游标上限 100 页（5000 首）：原 20 页在千首级
+        // 歌手处截断（build127 同病复核）。
+        while tracks.count < limit, seenCursors.count < 100 {
             seenCursors.insert(cursor)
             guard let root = try? await QishuiClient.shared.get(
                 path: "/luna/pc/artists/\(id)/tracks",
@@ -606,17 +628,24 @@ enum QishuiCatalogService {
 
     /// 专辑搜索（`/luna/pc/search/album`，#97 全面性）。
     static func searchAlbums(_ keyword: String, limit: Int = 50) async -> [LXCatalogService.LXArtistAlbum] {
+        await searchAlbumsWithTotal(keyword, limit: limit).albums
+    }
+
+    /// 专辑搜索 + 总量（build127）：总量防御解析，
+    /// 取不到为 nil。
+    static func searchAlbumsWithTotal(_ keyword: String, limit: Int = 50)
+        async -> (albums: [LXCatalogService.LXArtistAlbum], total: Int?) {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let root = try? await QishuiClient.shared.signedGet(
                 path: "/luna/pc/search/album",
                 extras: ["q": trimmed, "cursor": "0",
                          "count": String(max(1, min(limit, 50)))],
-                cookie: await currentAccountCookie()) else { return [] }
+                cookie: await currentAccountCookie()) else { return ([], nil) }
         let rows = groupedRows(root, groupIDs: ["albums", "album"]) ?? searchRows(root)
         let albums = rows.compactMap { albumSummary(from: $0) }
         collectionLog("专辑搜索解析", detail: "rows=\(rows.count) parsed=\(albums.count) rootKeys=\(root.keys.sorted().joined(separator: ","))", failed: albums.isEmpty)
-        return Array(albums.prefix(limit))
+        return (Array(albums.prefix(limit)), searchTotal(in: root))
     }
 
     /// 歌手专辑（`/luna/pc/artists/<id>/albums`，与歌手
@@ -628,7 +657,9 @@ enum QishuiCatalogService {
         var seen = Set<String>()
         var cursor = ""
         var seenCursors: Set<String> = []
-        while albums.count < limit, seenCursors.count < 10 {
+        // 游标上限 40 页（2000 张）：原 10 页在大歌手
+        // 专辑处截断（build127 同病复核）。
+        while albums.count < limit, seenCursors.count < 40 {
             seenCursors.insert(cursor)
             guard let root = try? await QishuiClient.shared.get(
                 path: "/luna/pc/artists/\(id)/albums",

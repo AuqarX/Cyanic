@@ -88,6 +88,9 @@ struct ArtistCard: View {
 /// the resting inset lives inside the HStack (kaset's slide-under trick).
 struct Shelf<Content: View>: View {
     let title: LocalizedStringKey
+    /// 标题旁副文案（build127 搜索数量行）；默认 nil
+    /// 不影响既有调用方。
+    var subtitle: String?
     var seeAll: (() -> Void)?
     var spacing: CGFloat = 16
     /// Height of one row of cards.
@@ -106,7 +109,7 @@ struct Shelf<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title: title, action: seeAll)
+            SectionHeader(title: title, subtitle: subtitle, action: seeAll)
                 .padding(.horizontal, Theme.Layout.contentInset)
             ScrollView(.horizontal, showsIndicators: false) {
                 cards
