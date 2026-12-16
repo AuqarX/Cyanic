@@ -1171,9 +1171,9 @@ final class PlayerService: ObservableObject {
     /// track to retryAfterBadSource — reject the URL, re-resolve,
     /// resume at the frozen position (≤4 rounds, then skip/stop
     /// with the real reason; never a silent freeze).
-    private var stallLastPosition: TimeInterval = -1
-    private var stallFrozenSince: Date?
-    private var stallRecoverySuppressedUntil: Date = .distantPast
+    fileprivate var stallLastPosition: TimeInterval = -1
+    fileprivate var stallFrozenSince: Date?
+    fileprivate var stallRecoverySuppressedUntil: Date = .distantPast
     /// Standby player pre-buffering the handoff-prepared item so
     /// the end-of-track swap starts from buffered audio (#125).
     private var standbyPlayer: AVPlayer?
@@ -3656,7 +3656,7 @@ final class PlayerService: ObservableObject {
     /// re-resolve, resume at the frozen position, ≤4 rounds then
     /// skip/stop with reason). Suppressed for 20 s after each
     /// trigger so the re-resolve gets room to land.
-    private func updateStallRecovery(position: TimeInterval) {
+    fileprivate func updateStallRecovery(position: TimeInterval) {
         guard isPlaying, backendHasItem, let track = currentTrack,
               lyricSeekTarget == nil, !isRestoringSeek, !isScrubbing,
               duration > 0, position < duration - 2 else {

@@ -236,7 +236,7 @@ private struct QueueRow: View, Equatable {
         lhs.track.playbackKey == rhs.track.playbackKey
             && lhs.track.album == rhs.track.album
             && lhs.track.artists == rhs.track.artists
-            && lhs.track.durationMS == rhs.durationMS
+            && lhs.track.durationMS == rhs.track.durationMS
             && lhs.isCurrent == rhs.isCurrent
             && lhs.isPlayingCurrent == rhs.isPlayingCurrent
             && lhs.canRemove == rhs.canRemove
