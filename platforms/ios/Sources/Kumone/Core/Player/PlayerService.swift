@@ -3684,17 +3684,18 @@ final class PlayerService: ObservableObject {
         let stalledURL: URL? = engine.currentItem?.asset is AVURLAsset
             ? (engine.currentItem?.asset as? AVURLAsset)?.url : nil
 #endif
+        var stallDetail: [String] = [
+            String(format: "卡住位置 %.1f / %.1f 秒", position, duration),
+        ]
+#if os(iOS)
+        stallDetail.append("播放链：\(activeBackend == .engine ? "engine" : "player")")
+#endif
+        stallDetail.append("地址主机：\(stalledURL?.host ?? "-")")
+        stallDetail.append("处理：拒绝当前地址、重新解析并从卡住位置续播（上限四轮）")
         DiagnosticLogStore.shared.append(
             level: .warning, category: "播放卡住",
             message: "《\(track.name)》播放卡住，自动换源续播",
-            detail: [
-                String(format: "卡住位置 %.1f / %.1f 秒", position, duration),
-#if os(iOS)
-                "播放链：\(activeBackend == .engine ? "engine" : "player")",
-#endif
-                "地址主机：\(stalledURL?.host ?? "-")",
-                "处理：拒绝当前地址、重新解析并从卡住位置续播（上限四轮）",
-            ].joined(separator: "\n"))
+            detail: stallDetail.joined(separator: "\n"))
         if let url = stalledURL {
             retryAfterBadSource(track: track, url: url,
                                 generation: resolveGeneration,
