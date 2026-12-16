@@ -1,5 +1,8 @@
 import Combine
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Small, local-only diagnostic journal for the support flow.  It deliberately
 /// stores messages supplied by the app rather than request headers, cookies,
@@ -50,6 +53,14 @@ final class DiagnosticLogStore: ObservableObject {
 
     private init() {
         load()
+        #if os(iOS)
+        // 进后台同步刷盘：后台被系统回收时缓冲行不丢。
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushTextLogSync() }
+        }
+        #endif
     }
 
     func append(level: Level, category: String, message: String, detail: String? = nil) {
@@ -71,8 +82,9 @@ final class DiagnosticLogStore: ObservableObject {
     }
 
     /// JSON 落盘合并到 3 秒一次：内存 entries 即时更新
-    /// （导出走内存），文本日志仍逐条追加（用户转发的
-    /// 文件不丢行），目录修剪随合并落盘一起做。
+    /// （导出走内存）；文本日志 1 秒合并批量写，error
+    /// 级别与进后台时同步刷盘（崩溃前关键行不丢），
+    /// 分享取文件前同步刷盘；目录修剪随合并落盘一起做。
     private func schedulePersist() {
         persistTask?.cancel()
         persistTask = Task { @MainActor [weak self] in
@@ -134,6 +146,12 @@ final class DiagnosticLogStore: ObservableObject {
     /// 7 天（修剪随 JSON 合并落盘执行）。
     private func appendTextLog(_ entry: Entry) {
         pendingTextEntries.append(entry)
+        // error 行多在崩溃/故障前出现：立即同步刷盘，
+        // 不等 1 秒合并窗口（进程被杀时缓冲行会丢）。
+        if entry.level == .error {
+            flushTextLogSync()
+            return
+        }
         guard textFlushTask == nil else { return }
         textFlushTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(1))
@@ -204,9 +222,19 @@ final class DiagnosticLogStore: ObservableObject {
         }
     }
 
+    /// 修剪与写文件同走串行队列：避免主线程删文件与
+    /// 后台归档/追加并发操作同一目录。
     private func trimTextLogs() {
+        let directory = logsDirectory
+        textLogQueue.async {
+            Self.trimTextLogs(in: directory)
+        }
+    }
+
+    private nonisolated static func trimTextLogs(in directory: URL) {
+        let fileManager = FileManager.default
         guard let files = try? fileManager.contentsOfDirectory(
-            at: logsDirectory,
+            at: directory,
             includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else { return }

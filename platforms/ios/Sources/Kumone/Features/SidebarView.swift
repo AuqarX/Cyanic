@@ -101,13 +101,26 @@ struct SidebarView: View {
         )
     }
 
+    /// 侧栏歌单菜单模型：收藏切换后刷新账号歌单列表，
+    /// 与统一菜单前的「取消收藏」行为一致（列表即时更新）。
+    private func sidebarPlaylistModel(_ playlist: PlaylistSummary) -> CollectionMenuModel {
+        var model = CollectionMenuModel.netEasePlaylist(playlist)
+        if let toggle = model.toggleCollect {
+            model.toggleCollect = {
+                toggle()
+                Task { await account.refreshLibrary() }
+            }
+        }
+        return model
+    }
+
     private func playlistRow(_ playlist: PlaylistSummary) -> some View {
         SidebarPlaylistRow(
             playlist: playlist,
             isSelected: selection == .playlist(playlist.id),
             action: { selection = .playlist(playlist.id) }
         )
-        .collectionContextMenu(.netEasePlaylist(playlist)) {
+        .collectionContextMenu(sidebarPlaylistModel(playlist)) {
             if playlist.creator?.userId == account.profile?.userId {
                 Divider()
                 Button("删除歌单", role: .destructive) {

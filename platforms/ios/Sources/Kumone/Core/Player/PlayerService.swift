@@ -456,6 +456,16 @@ final class PlayerService: ObservableObject {
         showNowPlaying = false
     }
 
+    /// Opens a destination from a surface without its own
+    /// navigation stack (queue panel overlay): closes the
+    /// panel and player, the main window pushes the
+    /// destination onto the current tab.
+    func openDestination(_ destination: Destination) {
+        activePanel = nil
+        pendingDestination = destination
+        showNowPlaying = false
+    }
+
     /// The list the player is walking through, in effective order.
     var activeQueue: [Track] {
         effectiveOrder.compactMap { queue.indices.contains($0) ? queue[$0] : nil }
@@ -2131,9 +2141,10 @@ final class PlayerService: ObservableObject {
         }
         #endif
 
-        // Position lands on disk every second while playing, so
-        // a force-quit (no willTerminate, possibly no background
-        // save either) restores within a second of the kill
+        // Position is enqueued to disk every second while
+        // playing (background serial queue), so a force-quit
+        // (no willTerminate, possibly no background save
+        // either) restores to about a second of the kill
         // point. Skipped during seek holds, when the chain
         // still reports the pre-seek position. Background
         // playback stretches the interval to 10 s (the
@@ -2374,11 +2385,20 @@ final class PlayerService: ObservableObject {
     /// 播放队列尾部稍后听（随机开启时批内洗牌，与自动
     /// 续播同口径）。无当前播放时整批成为队列并开始
     /// 播放，与 addToPlayNext 的空队列语义一致。操作后
-    /// 反馈条提示已加入播放列表。
-    func addToQueue(_ tracks: [Track]) {
+    /// 反馈条提示已加入播放列表。FM 漫游中排进 FM 即将
+    /// 播放队列尾部（不退出漫游）；空队列时整批成队列
+    /// 播放并透传来源上下文（最近播放记录不丢）。
+    func addToQueue(_ tracks: [Track], source: PlaySource = .none,
+                    context: PlayContext? = nil) {
         guard !tracks.isEmpty else { return }
+        if isFMMode {
+            fmUpcoming.append(contentsOf: tracks)
+            FeedbackCenter.shared.show(
+                String(localized: "已加入播放列表（\(tracks.count) 首）"), kind: .success)
+            return
+        }
         if currentTrack == nil || effectiveOrder.isEmpty {
-            play(tracks: tracks, source: .none)
+            play(tracks: tracks, source: source, context: context)
             FeedbackCenter.shared.show(String(localized: "已加入播放列表"), kind: .success)
             return
         }

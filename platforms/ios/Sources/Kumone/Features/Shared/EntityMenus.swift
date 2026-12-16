@@ -27,9 +27,19 @@ struct EntityPreviewHeader: View {
     var detail: String? = nil
     var destination: Destination? = nil
     var isCircular: Bool = false
+    /// 无导航栈承接面（播放器队列等浮层）传回调走宿主
+    /// 呈现；nil 时用 NavigationLink 交当前栈承接。
+    var onNavigate: ((Destination) -> Void)? = nil
 
     var body: some View {
-        if let destination {
+        if let destination, let onNavigate {
+            Button {
+                onNavigate(destination)
+            } label: {
+                content
+            }
+            .buttonStyle(.plain)
+        } else if let destination {
             NavigationLink(value: destination) { content }
                 .buttonStyle(.plain)
         } else {
@@ -83,10 +93,10 @@ struct EntityPreviewHeader: View {
 
 /// 从一首曲目解析「前往专辑 / 前往艺人」的导航目标与
 /// 所属平台。LX 曲目的专辑 id 存在 sourceMetadata 的
-/// albumMid/albumId（QQ 写 albumMid 与 albumId 同值、
-/// 酷狗/汽水写 albumId，见 LXCatalogService 各曲目构造
-/// 处），取不到时退回 album.id 数字形态；专辑名为空时
-/// 不给目标（不编造）。
+/// albumMid/albumId（QQ 双写同值、酷狗写 albumId、汽水
+/// 两键皆不写只写 songmid，见各曲目构造处），取不到时
+/// 退回 album.id 数字形态；专辑名为空时不给目标
+/// （不编造）。
 enum TrackMenuDestinations {
     static func platform(for track: Track) -> LXCatalogPlatform? {
         if let platform = OfficialCollectionsService.trackPlatform(track) {
@@ -294,14 +304,17 @@ struct TrackCreditsSheet: View {
 struct TrackMenuContent<Extra: View>: View {
     let track: Track
     /// 收藏状态 provider：菜单呈现时现读（O(1) 快照）。
-    var isFavorite: () -> Bool
-    var onToggleFavorite: () -> Void
+    var isFavorite: @MainActor () -> Bool
+    var onToggleFavorite: @MainActor () -> Void
     /// 「加入播放列表」：往后排听——把这首歌排进播放
     /// 队列尾部稍后听（用户 2026-12-16 10:33 修正语义，
     /// 不是选歌单加入）。
-    var onAddToPlaylist: () -> Void
-    var onShowCredits: () -> Void
-    var onDownload: (() -> Void)? = nil
+    var onAddToPlaylist: @MainActor () -> Void
+    var onShowCredits: @MainActor () -> Void
+    var onDownload: (@MainActor () -> Void)? = nil
+    /// 无导航栈承接面（播放器队列等浮层）传回调走宿主
+    /// 呈现；nil 时前往专辑/艺人用 NavigationLink。
+    var onNavigate: ((Destination) -> Void)? = nil
     @ViewBuilder var extraItems: () -> Extra
 
     var body: some View {
@@ -331,18 +344,33 @@ struct TrackMenuContent<Extra: View>: View {
         .disabled(!TrackRadio.canMakeRadio(for: track))
         Divider()
         if let albumDestination = TrackMenuDestinations.albumDestination(for: track) {
-            NavigationLink(value: albumDestination) {
-                Label {
-                    Text("前往专辑")
+            // 标题+副标题按 Apple 文档的兄弟写法：Label 与
+            // 第二个 Text 并列，菜单才镜像为副标题。
+            if let onNavigate {
+                Button {
+                    onNavigate(albumDestination)
+                } label: {
+                    Label("前往专辑", systemImage: "opticaldisc")
                     Text(track.album.name)
-                } icon: {
-                    Image(systemName: "opticaldisc")
+                }
+            } else {
+                NavigationLink(value: albumDestination) {
+                    Label("前往专辑", systemImage: "opticaldisc")
+                    Text(track.album.name)
                 }
             }
         }
         if let artistDestination = TrackMenuDestinations.artistDestination(for: track) {
-            NavigationLink(value: artistDestination) {
-                Label("前往艺人", systemImage: "music.mic")
+            if let onNavigate {
+                Button {
+                    onNavigate(artistDestination)
+                } label: {
+                    Label("前往艺人", systemImage: "music.mic")
+                }
+            } else {
+                NavigationLink(value: artistDestination) {
+                    Label("前往艺人", systemImage: "music.mic")
+                }
             }
         }
         Button {
@@ -381,8 +409,10 @@ struct TrackContextMenuModifier<Extra: View>: ViewModifier {
     /// nil 时用默认动作：状态现读 TrackFavoriteAction 的
     /// O(1) 快照、收藏走本地优先 toggle。TrackRow 传
     /// 页面快照与回调。
-    var isFavorite: (() -> Bool)? = nil
-    var onToggleFavorite: (() -> Void)? = nil
+    var isFavorite: (@MainActor () -> Bool)? = nil
+    var onToggleFavorite: (@MainActor () -> Void)? = nil
+    /// 无导航栈承接面（播放器队列等浮层）传回调走宿主呈现。
+    var onNavigate: ((Destination) -> Void)? = nil
     @ViewBuilder var extraItems: () -> Extra
 
     @State private var showCredits = false
@@ -399,7 +429,8 @@ struct TrackContextMenuModifier<Extra: View>: ViewModifier {
                     onToggleFavorite: onToggleFavorite ?? { TrackFavoriteAction.toggle(track) },
                     onAddToPlaylist: { PlayerService.shared.addToQueue([track]) },
                     onShowCredits: { showCredits = true },
-                    onDownload: downloadAction
+                    onDownload: downloadAction,
+                    onNavigate: onNavigate
                 ) {
                     extraItems()
                 }
@@ -409,7 +440,8 @@ struct TrackContextMenuModifier<Extra: View>: ViewModifier {
                     title: track.name,
                     subtitle: track.artistNames,
                     detail: track.album.name.isEmpty ? nil : track.album.name,
-                    destination: TrackMenuDestinations.previewDestination(for: track))
+                    destination: TrackMenuDestinations.previewDestination(for: track),
+                    onNavigate: onNavigate)
             }
             .sheet(isPresented: $showCredits) {
                 TrackCreditsSheet(track: track)
@@ -421,7 +453,7 @@ struct TrackContextMenuModifier<Extra: View>: ViewModifier {
             #endif
     }
 
-    private var downloadAction: (() -> Void)? {
+    private var downloadAction: (@MainActor () -> Void)? {
         #if os(iOS)
         return { showDownloadOptions = true }
         #else
@@ -431,20 +463,22 @@ struct TrackContextMenuModifier<Extra: View>: ViewModifier {
 }
 
 extension View {
-    /// 单曲统一长按菜单。默认动作：下一首播放走
-    /// PlayerService.addToPlayNext，收藏走本地优先的
-    /// TrackFavoriteAction，状态现读 TrackFavoriteAction
-    /// 的 O(1) 快照。
+    /// 单曲统一长按菜单。默认动作：加入播放列表走
+    /// PlayerService.addToQueue（队列尾部排听），收藏走
+    /// 本地优先的 TrackFavoriteAction，状态现读
+    /// TrackFavoriteAction 的 O(1) 快照。
     func trackContextMenu<Extra: View>(
         track: Track,
-        isFavorite: (() -> Bool)? = nil,
-        onToggleFavorite: (() -> Void)? = nil,
+        isFavorite: (@MainActor () -> Bool)? = nil,
+        onToggleFavorite: (@MainActor () -> Void)? = nil,
+        onNavigate: ((Destination) -> Void)? = nil,
         @ViewBuilder extraItems: @escaping () -> Extra
     ) -> some View {
         modifier(TrackContextMenuModifier(
             track: track,
             isFavorite: isFavorite,
             onToggleFavorite: onToggleFavorite,
+            onNavigate: onNavigate,
             extraItems: extraItems))
     }
 
@@ -468,15 +502,16 @@ struct CollectionMenuModel {
     var destination: Destination? = nil
     var shareContent: OfficialShareContent
     /// nil 表示该实体无收藏语义（本地歌单/自己的歌单），
-    /// 顶部不显示星星键。
-    var isCollected: (() -> Bool)? = nil
-    var toggleCollect: (() -> Void)? = nil
-    var fetchTracks: () async -> [Track]
+    /// 顶部不显示星星键。闭包均在菜单呈现（MainActor）
+    /// 时调用，标 @MainActor 与收藏服务隔离对齐。
+    var isCollected: (@MainActor () -> Bool)? = nil
+    var toggleCollect: (@MainActor () -> Void)? = nil
+    var fetchTracks: @MainActor () async -> [Track]
     var playSource: PlaySource = .none
     var playContext: PlayContext? = nil
     var artistDestination: Destination? = nil
     /// nil 表示不显示「减少建议」（自己的歌单/本地歌单）。
-    var notInterested: (() -> Void)? = nil
+    var notInterested: (@MainActor () -> Void)? = nil
     var emptyTracksMessage: String = String(localized: "暂时无法读取歌曲")
 }
 
@@ -562,7 +597,8 @@ struct CollectionMenuContent<Extra: View>: View {
                 FeedbackCenter.shared.show(model.emptyTracksMessage, kind: .failure)
                 return
             }
-            PlayerService.shared.addToQueue(tracks)
+            PlayerService.shared.addToQueue(
+                tracks, source: model.playSource, context: model.playContext)
         }
     }
 }
@@ -752,8 +788,8 @@ extension CollectionMenuModel {
                         artistName: String, coverURL: String?,
                         artistDestination: Destination? = nil) -> CollectionMenuModel {
         let collectID = id.flatMap { $0.isEmpty ? nil : $0 }
-        var isCollectedProvider: (() -> Bool)? = nil
-        var toggleCollectAction: (() -> Void)? = nil
+        var isCollectedProvider: (@MainActor () -> Bool)? = nil
+        var toggleCollectAction: (@MainActor () -> Void)? = nil
         if let collectID {
             isCollectedProvider = {
                 OfficialCollectionsService.entityDisplayCollected(
@@ -840,9 +876,9 @@ struct ArtistMenuModel {
     var destination: Destination? = nil
     var platform: LXCatalogPlatform
     var artistID: String? = nil
-    var isFollowed: () -> Bool
-    var toggleFollow: () -> Void
-    var fetchHotTracks: () async -> [Track]
+    var isFollowed: @MainActor () -> Bool
+    var toggleFollow: @MainActor () -> Void
+    var fetchHotTracks: @MainActor () async -> [Track]
     var shareContent: OfficialShareContent
     var playSource: PlaySource = .none
     var playContext: PlayContext? = nil
@@ -853,6 +889,8 @@ struct ArtistMenuContent: View {
     var onShowInfo: () -> Void
 
     var body: some View {
+        // 关注状态只读一次：文案与图标同帧一致。
+        let followed = model.isFollowed()
         Button {
             onShowInfo()
         } label: {
@@ -861,8 +899,8 @@ struct ArtistMenuContent: View {
         Button {
             model.toggleFollow()
         } label: {
-            Label(model.isFollowed() ? "取消关注" : "关注歌手",
-                  systemImage: model.isFollowed() ? "star.fill" : "star")
+            Label(followed ? "取消关注" : "关注歌手",
+                  systemImage: followed ? "star.fill" : "star")
         }
         Divider()
         Button {

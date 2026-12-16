@@ -703,6 +703,8 @@ struct DiscoverView: View {
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
     @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
+    /// 「减少建议」标记后发现页各区即时过滤（与推荐页同口径）。
+    @ObservedObject private var notInterested = NotInterestedStore.shared
 
     /// 榜单派生缓存（审计 #4 口径）：数据变化时重算，
     /// body 不现算筛选。
@@ -781,6 +783,7 @@ struct DiscoverView: View {
         .onChange(of: home.chartPreviews) { _, _ in refreshChartCaches() }
         .onChange(of: home.lxToplists) { _, _ in refreshChartCaches() }
         .onChange(of: home.lxChartPreviews) { _, _ in refreshChartCaches() }
+        .onChange(of: notInterested.playlistKeys) { _, _ in refreshChartCaches() }
         .onChange(of: model.contentGeneration) { _, _ in
             refreshFavoriteSnapshots()
             prefetchPlazaCovers()
@@ -1011,18 +1014,21 @@ struct DiscoverView: View {
     }
 
     private func prefetchChartCovers() {
-        var urls: [URL] = []
+        var heroURLs: [URL] = []
         if let hero = heroNetEaseChart,
            let url = (home.chartPreviews[hero.id]?.first?.album.picUrl ?? hero.coverImgUrl)?.resizedImageURL(1024) {
-            urls.append(url)
+            heroURLs.append(url)
         }
         if let hero = heroLXChart,
            let url = (home.lxChartPreviews[hero.id]?.first?.album.picUrl ?? hero.coverURL)?.resizedImageURL(1024) {
-            urls.append(url)
+            heroURLs.append(url)
         }
-        urls += home.chartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(128) }
-        urls += home.lxChartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(128) }
-        ImageCache.prefetch(urls: urls)
+        ImageCache.prefetch(urls: heroURLs, maxPixelSize: 1024)
+
+        var rowURLs: [URL] = []
+        rowURLs += home.chartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(128) }
+        rowURLs += home.lxChartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(128) }
+        ImageCache.prefetch(urls: rowURLs, maxPixelSize: 128)
     }
 
     /// 点榜单行：拉全榜歌曲后从所点歌曲开始播（只播 3 首
@@ -1092,10 +1098,27 @@ struct DiscoverView: View {
 
     // MARK: - 新歌首发
 
+    private var filteredNewAlbums: [AlbumSummary] {
+        home.newAlbums.filter {
+            !notInterested.isAlbumFiltered(platform: .wy, id: String($0.id))
+        }
+    }
+
+    private var filteredLXNewAlbums: [LXCatalogService.LXAlbumSummary] {
+        home.lxNewAlbums.filter { album in
+            let id = album.id.isEmpty ? "name:\(album.name)" : album.id
+            return !notInterested.isAlbumFiltered(platform: album.source, id: id)
+        }
+    }
+
+    private var filteredLXNewSongs: [Track] {
+        notInterested.filterTracks(home.lxNewSongs)
+    }
+
     private var hasNewReleases: Bool {
         isNetEaseCharts
-            ? !home.newAlbums.isEmpty
-            : (!home.lxNewAlbums.isEmpty || !home.lxNewSongs.isEmpty)
+            ? !filteredNewAlbums.isEmpty
+            : (!filteredLXNewAlbums.isEmpty || !filteredLXNewSongs.isEmpty)
     }
 
     private var newReleasesSection: some View {
@@ -1103,15 +1126,15 @@ struct DiscoverView: View {
             HomeSectionHeader(title: "新歌首发")
             HorizontalShelfRow(rowHeight: 196) {
                 if isNetEaseCharts {
-                    ForEach(home.newAlbums) { album in
+                    ForEach(filteredNewAlbums) { album in
                         netEaseAlbumCard(album)
                     }
-                } else if !home.lxNewAlbums.isEmpty {
-                    ForEach(home.lxNewAlbums) { album in
+                } else if !filteredLXNewAlbums.isEmpty {
+                    ForEach(filteredLXNewAlbums) { album in
                         lxAlbumCard(album)
                     }
                 } else {
-                    ForEach(home.lxNewSongs, id: \.playbackKey) { track in
+                    ForEach(filteredLXNewSongs, id: \.playbackKey) { track in
                         lxNewSongCard(track)
                     }
                 }
@@ -1168,7 +1191,7 @@ struct DiscoverView: View {
 
     private func lxNewSongCard(_ track: Track) -> some View {
         Button {
-            player.play(tracks: home.lxNewSongs, source: .none,
+            player.play(tracks: filteredLXNewSongs, source: .none,
                         startAt: track, context: nil)
         } label: {
             CoverCardBody(
@@ -1188,12 +1211,12 @@ struct DiscoverView: View {
     private var plazaSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HomeSectionHeader(title: "歌单广场") {
-                if !model.tracks.isEmpty {
-                    Text("\(model.tracks.count) 首")
+                if !filteredPlazaTracks.isEmpty {
+                    Text("\(filteredPlazaTracks.count) 首")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                } else if !model.items.isEmpty {
-                    Text("\(model.items.count) 个歌单")
+                } else if !filteredPlazaItems.isEmpty {
+                    Text("\(filteredPlazaItems.count) 个歌单")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1242,13 +1265,30 @@ struct DiscoverView: View {
         }
     }
 
+    private var filteredPlazaTracks: [Track] {
+        notInterested.filterTracks(model.tracks)
+    }
+
+    private var filteredPlazaItems: [DiscoverViewModel.Item] {
+        model.items.filter { item in
+            switch item {
+            case .playlist(let playlist):
+                return !notInterested.isPlaylistFiltered(
+                    platform: playlist.source, id: playlist.id)
+            case .toplist(let toplist):
+                return !notInterested.isPlaylistFiltered(
+                    platform: .wy, id: String(toplist.id))
+            }
+        }
+    }
+
     @ViewBuilder
     private var plazaContent: some View {
-        if !model.tracks.isEmpty {
+        if !filteredPlazaTracks.isEmpty {
             // 汽水曲风：没有歌单广场，直接出歌曲列表。
             // contentGeneration 变化时整块淡入，刷新结果可见；
             // 刷新进行中旧内容半透明，转圈与内容状态对应。
-            TrackListView(tracks: model.tracks, showsSummary: false, showsBatchDownload: false,
+            TrackListView(tracks: filteredPlazaTracks, showsSummary: false, showsBatchDownload: false,
                           localFavoriteKeys: localFavoriteKeys,
                           cloudFavoriteKeys: cloudFavoriteKeys)
                 .padding(.horizontal, Theme.Layout.contentInset - 10)
@@ -1257,9 +1297,9 @@ struct DiscoverView: View {
                 .opacity(model.isRefreshing ? 0.55 : 1)
                 .animation(.easeInOut(duration: 0.35), value: model.contentGeneration)
                 .animation(.easeInOut(duration: 0.25), value: model.isRefreshing)
-        } else if !model.items.isEmpty {
+        } else if !filteredPlazaItems.isEmpty {
             CardGrid {
-                ForEach(model.items) { item in
+                ForEach(filteredPlazaItems) { item in
                     NavigationLink(value: item.destination) {
                         CoverCardBody(
                             coverURL: item.coverURL,
@@ -1316,7 +1356,7 @@ struct DiscoverView: View {
     }
 
     private func prefetchPlazaCovers() {
-        ImageCache.prefetch(urls: model.items.prefix(12).compactMap(\.coverURL))
+        ImageCache.prefetch(urls: model.items.prefix(12).compactMap(\.coverURL), maxPixelSize: 512)
     }
 
     // MARK: - 热门歌手

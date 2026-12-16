@@ -105,7 +105,9 @@ final class PlaybackSnapshot: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     let tracks = PlayerService.shared.recentTracks
-                    if tracks.map(\.playbackKey) != self.recentTracks.map(\.playbackKey) {
+                    // 全等比较（非仅 key）：同 key 元数据更新
+                    // （封面/歌手名补全）也要刷新。
+                    if tracks != self.recentTracks {
                         self.recentTracks = tracks
                     }
                     self.refreshRecentArtistNames()
@@ -165,7 +167,7 @@ final class PlaybackSnapshot: ObservableObject {
         let entries = PlayerService.shared.upcomingEntries
         let unchanged = entries.count == upcomingEntries.count
             && zip(entries, upcomingEntries).allSatisfy {
-                $0.position == $1.position && $0.track.playbackKey == $1.track.playbackKey
+                $0.position == $1.position && $0.track == $1.track
             }
         if !unchanged {
             upcomingEntries = entries
@@ -281,8 +283,13 @@ final class HomeViewModel: ObservableObject {
     @Published private(set) var refreshGeneration = 0
 
     /// LX 官方排行榜分页区实际展示的榜：已拉到预览的官方榜（最多 6 个）。
+    /// 「减少建议」标记过的榜不展示（与榜单菜单标记同键）。
     var lxOfficialCharts: [LXPlaylistSummary] {
-        Array(lxToplists.filter { !(lxChartPreviews[$0.id] ?? []).isEmpty }.prefix(6))
+        Array(lxToplists.filter {
+            !(lxChartPreviews[$0.id] ?? []).isEmpty
+                && !NotInterestedStore.shared.isPlaylistFiltered(
+                    platform: $0.source, id: $0.id)
+        }.prefix(6))
     }
 
     /// 官方排行榜分页区实际展示的榜：官方四榜里已拉到预览的，
@@ -290,7 +297,9 @@ final class HomeViewModel: ObservableObject {
     var officialCharts: [ToplistItem] {
         Self.officialChartIDs.compactMap { id in
             guard let item = toplists.first(where: { $0.id == id }),
-                  !(chartPreviews[id] ?? []).isEmpty else { return nil }
+                  !(chartPreviews[id] ?? []).isEmpty,
+                  !NotInterestedStore.shared.isPlaylistFiltered(
+                    platform: .wy, id: String(id)) else { return nil }
             return item
         }
     }
@@ -381,26 +390,38 @@ final class HomeViewModel: ObservableObject {
     /// 大卡全宽用 1024，预取与显示共用同一 resize 路径，
     /// 避免预取了另一档、显示时再解一遍。
     private func prefetchHomeCovers() {
-        var urls: [URL] = []
-        urls += recommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
-        urls += lxRecommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
-        urls += lxHotPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
-        urls += radarPlaylists.prefix(6).compactMap { $0.coverURL?.resizedImageURL(480) }
-        urls += likedSimilarTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(160) }
-        urls += lxLikedSimilarTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(160) }
-        urls += recommendTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(160) }
-        urls += newAlbums.prefix(6).compactMap { $0.picUrl?.resizedImageURL(480) }
-        urls += lxNewAlbums.prefix(6).compactMap { $0.coverURL?.resizedImageURL(480) }
-        urls += topArtists.prefix(6).compactMap { $0.picUrl?.resizedImageURL(256) }
-        urls += lxHotArtists.prefix(6).compactMap { $0.avatarURL?.resizedImageURL(256) }
-        urls += toplists.prefix(4).compactMap { $0.coverImgUrl?.resizedImageURL(480) }
-        urls += lxToplists.prefix(4).compactMap { $0.coverURL?.resizedImageURL(480) }
-        urls += chartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
-        urls += lxChartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
+        // 按显示档分组预热：档位与各卡/行请求一致，非网易云
+        // URL 无尺寸声明时预热不落进 1024 档而请求落空。
+        var cardURLs: [URL] = []
+        cardURLs += recommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
+        cardURLs += lxRecommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
+        cardURLs += lxHotPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
+        cardURLs += radarPlaylists.prefix(6).compactMap { $0.coverURL?.resizedImageURL(480) }
+        cardURLs += newAlbums.prefix(6).compactMap { $0.picUrl?.resizedImageURL(480) }
+        cardURLs += lxNewAlbums.prefix(6).compactMap { $0.coverURL?.resizedImageURL(480) }
+        cardURLs += toplists.prefix(4).compactMap { $0.coverImgUrl?.resizedImageURL(480) }
+        cardURLs += lxToplists.prefix(4).compactMap { $0.coverURL?.resizedImageURL(480) }
+        ImageCache.prefetch(urls: cardURLs, maxPixelSize: 480)
+
+        var trackURLs: [URL] = []
+        trackURLs += likedSimilarTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(160) }
+        trackURLs += lxLikedSimilarTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(160) }
+        trackURLs += recommendTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(160) }
+        ImageCache.prefetch(urls: trackURLs, maxPixelSize: 160)
+
+        var artistURLs: [URL] = []
+        artistURLs += topArtists.prefix(6).compactMap { $0.picUrl?.resizedImageURL(256) }
+        artistURLs += lxHotArtists.prefix(6).compactMap { $0.avatarURL?.resizedImageURL(256) }
+        ImageCache.prefetch(urls: artistURLs, maxPixelSize: 256)
+
+        var chartURLs: [URL] = []
+        chartURLs += chartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
+        chartURLs += lxChartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
+        ImageCache.prefetch(urls: chartURLs, maxPixelSize: 128)
+
         if let dailyFirstCover, let url = dailyFirstCover.resizedImageURL(1024) {
-            urls.append(url)
+            ImageCache.prefetch(urls: [url], maxPixelSize: 1024)
         }
-        ImageCache.prefetch(urls: urls)
     }
 
     private func cacheKey(for request: LoadRequest) -> HomeRecommendationCache.Key {
@@ -656,8 +677,8 @@ final class HomeViewModel: ObservableObject {
                         endpoint: "/api/v6/playlist/detail(热歌榜3778678,offset=\(rotation * 30))",
                         count: tracks.count)
                 }
-                recommendTracks = tracks
-                dailyFirstCover = tracks.first?.album.picUrl
+                recommendTracks = NotInterestedStore.shared.filterTracks(tracks)
+                dailyFirstCover = recommendTracks.first?.album.picUrl
                     ?? contentPlaylists.first?.coverURL
                 markCoreReadyIfNeeded()
             }
@@ -732,8 +753,8 @@ final class HomeViewModel: ObservableObject {
                 guard generation == loadGeneration else { return }
                 logLoadTiming("汽水歌曲流补位", since: start, count: fallback.count)
                 if !fallback.isEmpty {
-                    recommendTracks = fallback
-                    dailyFirstCover = fallback.first?.album.picUrl
+                    recommendTracks = NotInterestedStore.shared.filterTracks(fallback)
+                    dailyFirstCover = recommendTracks.first?.album.picUrl
                         ?? contentPlaylists.first?.coverURL
                 }
                 markCoreReadyIfNeeded()
@@ -852,7 +873,7 @@ final class HomeViewModel: ObservableObject {
                     // Never replace a live recommendation feed with a fixed keyword
                     // search. An empty response is shown as an empty state and can be
                     // retried with pull-to-refresh.
-                    recommendTracks = tracks
+                    recommendTracks = NotInterestedStore.shared.filterTracks(tracks)
                     LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌曲",
                         endpoint: "/api/v6/playlist/detail(热歌榜3778678,offset=\(rotation * 30))",
                         count: recommendTracks.count)
@@ -1799,7 +1820,11 @@ struct HomeView: View {
                 player.play(tracks: tracks, source: .daily, context: .daily)
             }
         } else if !model.recommendTracks.isEmpty {
-            player.play(tracks: model.recommendTracks, source: .none, context: .daily)
+            // 播放时现读过滤：标记「减少建议」后即时生效。
+            let pool = notInterested.filterTracks(model.recommendTracks)
+            if !pool.isEmpty {
+                player.play(tracks: pool, source: .none, context: .daily)
+            }
         }
     }
 

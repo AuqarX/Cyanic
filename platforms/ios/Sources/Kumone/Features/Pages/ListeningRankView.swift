@@ -189,7 +189,6 @@ struct ListeningRankView: View {
                     servedQuality: isCurrent ? playback.servedQuality : nil,
                     isLocallyFavorite: favorites.contains(key: rowKey),
                     isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
-                    onPlayNext: { player.addToPlayNext(track) },
                     onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                 ) {
                     // 队列=排行完整曲目，位置落在被点行（重复歌

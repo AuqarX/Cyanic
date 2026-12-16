@@ -37,7 +37,9 @@ final class NotInterestedStore: ObservableObject {
 
     func markTrack(_ track: Track) {
         var keys = trackKeys
-        keys.insert(track.playbackKey)
+        // 与推荐生成侧同口径：先归一化再取键，source 别名
+        // 曲目（qq/kugou 等）归一化后键一致，不漏网。
+        keys.insert(track.normalizedForLXPlayback().playbackKey)
         trackKeys = keys
         persist()
         showToast()
@@ -52,35 +54,38 @@ final class NotInterestedStore: ObservableObject {
     }
 
     /// 专辑的「减少建议」同时记下歌手：推荐歌曲按歌手
-    /// 过滤时，该歌手的歌一并减少。
+    /// 过滤时，该歌手的歌一并减少。多歌手专辑的拼接名
+    /// （"A / B"）逐个拆开记入，与单歌手名判定对齐。
     func markAlbum(platform: LXCatalogPlatform, id: String, artistName: String) {
         var albums = albumKeys
         albums.insert(Self.entityKey(platform: platform, id: id))
         albumKeys = albums
-        let artist = Self.normalizedArtistName(artistName)
-        if !artist.isEmpty {
-            var artists = artistNames
-            artists.insert(artist)
-            artistNames = artists
-        }
+        insertArtists(from: artistName)
         persist()
         showToast()
     }
 
     func markArtist(name: String) {
-        let artist = Self.normalizedArtistName(name)
-        guard !artist.isEmpty else { return }
-        var artists = artistNames
-        artists.insert(artist)
-        artistNames = artists
+        insertArtists(from: name)
         persist()
         showToast()
+    }
+
+    private func insertArtists(from name: String) {
+        var artists = artistNames
+        for part in name.components(separatedBy: " / ") {
+            let artist = Self.normalizedArtistName(part)
+            if !artist.isEmpty {
+                artists.insert(artist)
+            }
+        }
+        artistNames = artists
     }
 
     // MARK: - 过滤判定
 
     func isTrackFiltered(_ track: Track) -> Bool {
-        if trackKeys.contains(track.playbackKey) { return true }
+        if trackKeys.contains(track.normalizedForLXPlayback().playbackKey) { return true }
         return track.artists.contains {
             artistNames.contains(Self.normalizedArtistName($0.name))
         }

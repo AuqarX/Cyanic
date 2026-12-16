@@ -44,8 +44,8 @@ final class CloudFavoriteStore: ObservableObject {
     }
 
     /// 行已算好 playbackKey 时的 O(1) 显示口径：云端 key
-    /// 由 playbackKey 直接派生（与 key(for:) 同源），不再
-    /// 为每行重复构造 playbackKey 与拆分字符串。
+    /// 由 playbackKey 直接派生（与 key(for:) 同源），省去
+    /// 每行重复构造 playbackKey（拆分仍在派生内做）。
     func displayContains(playbackKey: String, track: Track) -> Bool {
         if PendingFavoriteSyncStore.shared.intent(playbackKey: playbackKey) == false {
             return false

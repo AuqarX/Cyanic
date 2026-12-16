@@ -104,6 +104,8 @@ struct DownloadsView: View {
                     }
                 }
             }
+            // 菜单前往专辑/艺人与预览头链接的导航承接。
+            .appDestinations()
             .navigationTitle("下载管理")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

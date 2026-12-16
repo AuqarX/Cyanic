@@ -372,6 +372,20 @@ struct NowPlayingView: View {
         artistPresentation = PlayerArtistPresentation(destination: destination)
     }
 
+    /// 队列菜单前往专辑/艺人：与歌手名点按同口径——
+    /// iPhone 全屏播放页内在播放页之上呈现详情栈；
+    /// iPad 嵌入/macOS 回退 tab 栈 push。
+    private func openDestinationInPlayer(_ destination: Destination) {
+        #if os(iOS)
+        if !embedded {
+            noteControlsInteraction()
+            artistPresentation = PlayerArtistPresentation(destination: destination)
+            return
+        }
+        #endif
+        player.openDestination(destination)
+    }
+
     #if os(iOS)
     /// 播放页之上盖的歌手页：自带导航栈（专辑/相似歌手等
     /// 下级页在栈内 push，栈根返回即关掉这一层回到播放
@@ -403,6 +417,17 @@ struct NowPlayingView: View {
         case .lxArtist(let source, let name, let avatarURL, let artistID):
             LXArtistDetailView(source: source, artistName: name, avatarURL: avatarURL,
                                artistID: artistID)
+        case .album(let id):
+            AlbumDetailView(albumID: id)
+        case .lxAlbum(let source, let id, let name, let artistName, let coverURL):
+            LXAlbumDetailView(source: source, albumID: id, albumName: name,
+                              artistName: artistName, coverURL: coverURL)
+        case .playlist(let id):
+            PlaylistDetailView(playlistID: id)
+        case .toplist(let id):
+            PlaylistDetailView(playlistID: id, isToplist: true)
+        case .lxPlaylist(let source, let id):
+            LXPlaylistDetailView(source: source, playlistID: id)
         default:
             EmptyView()
         }
@@ -3460,13 +3485,15 @@ private struct CompactQueueContent: View {
                 ScrollViewReader { proxy in
                     List {
                         if let current = player.currentTrack {
-                            CompactQueueRow(track: current, isCurrent: true)
+                            CompactQueueRow(track: current, isCurrent: true,
+                                            onNavigate: openDestinationInPlayer)
                                 .id("queue-current")
                                 .padding(.vertical, 3)
                                 .modifier(QueueRowChrome())
                         }
                         ForEach(player.upcomingEntries) { entry in
-                            CompactQueueRow(track: entry.track, position: entry.position)
+                            CompactQueueRow(track: entry.track, position: entry.position,
+                                            onNavigate: openDestinationInPlayer)
                                 .id(entry.position)
                                 .modifier(QueueRowChrome())
                                 // 自带拖拽预览是纯黑无边缘的快照，换成圆角描边的浮动卡片。
@@ -3736,6 +3763,9 @@ private struct CompactQueueRow: View {
     var isCurrent: Bool = false
     /// 生效序位置（待播行点播用）；当前行无位置。
     var position: Int? = nil
+    /// 菜单前往专辑/艺人：播放页内无导航栈，回调宿主
+    /// 在播放页之上呈现详情（与歌手名点按同口径）。
+    var onNavigate: ((Destination) -> Void)? = nil
 
     @EnvironmentObject private var player: PlayerService
 
@@ -3773,7 +3803,7 @@ private struct CompactQueueRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .trackContextMenu(track: track) {
+        .trackContextMenu(track: track, onNavigate: onNavigate) {
             if let position {
                 Button(role: .destructive) {
                     player.removeUpcoming(atPosition: position)

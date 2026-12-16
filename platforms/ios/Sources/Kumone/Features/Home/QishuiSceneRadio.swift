@@ -28,7 +28,7 @@ final class QishuiSceneCoverStore: ObservableObject {
 struct QishuiSceneRadio: View {
     var title: String = "场景电台"
 
-    @EnvironmentObject private var player: PlayerService
+    private var player: PlayerService { PlayerService.shared }
     @State private var modes: [QishuiCatalogService.FeedMode] = []
     @State private var loading = true
     @State private var busy: String?

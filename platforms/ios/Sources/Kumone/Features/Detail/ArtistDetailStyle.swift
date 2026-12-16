@@ -1372,7 +1372,6 @@ struct ArtistAllSongsView: View {
                             servedQuality: isCurrent ? playback.servedQuality : nil,
                             isLocallyFavorite: favorites.contains(key: rowKey),
                             isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
-                            onPlayNext: { player.addToPlayNext(track) },
                             onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                         ) {
                             player.play(tracks: tracks, source: source, startAt: track, context: context)

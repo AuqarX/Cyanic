@@ -191,7 +191,12 @@ struct CachedAsyncImage<Placeholder: View>: View {
     @ViewBuilder var placeholder: () -> Placeholder
 
     @State private var image: PlatformImage?
-    @State private var loadedURL: URL?
+    /// 已加载的「URL#档」键：同 URL 换档也要重载。
+    @State private var loadedKey: String?
+
+    private var loadKey: String {
+        "\(url?.absoluteString ?? "")#\(maxPixelSize ?? 0)"
+    }
     /// 内存命中不播淡入（审计 #5c）：快速滚动时大量并发
     /// 淡入动画叠加是帧成本；只有网络/磁盘新解码才淡入。
     @State private var revealAnimated = false
@@ -206,7 +211,7 @@ struct CachedAsyncImage<Placeholder: View>: View {
         // iOS 26 tab accessory after a tab switch) shows artwork immediately.
         let seeded = url.flatMap { ImageCache.shared.cachedImage(for: $0, maxPixelSize: maxPixelSize) }
         _image = State(initialValue: seeded)
-        _loadedURL = State(initialValue: seeded == nil ? nil : url)
+        _loadedKey = State(initialValue: seeded == nil ? nil : "\(url?.absoluteString ?? "")#\(maxPixelSize ?? 0)")
     }
 
     var body: some View {
@@ -222,25 +227,25 @@ struct CachedAsyncImage<Placeholder: View>: View {
                 placeholder()
             }
         }
-        .task(id: url) {
+        .task(id: loadKey) {
             guard let url else {
                 image = nil
-                loadedURL = nil
+                loadedKey = nil
                 return
             }
-            guard url != loadedURL else { return }
+            guard loadKey != loadedKey else { return }
             // Synchronous memory hit first — no actor hop, no placeholder frame.
             if let memoryHit = ImageCache.shared.cachedImage(for: url, maxPixelSize: maxPixelSize) {
                 revealAnimated = false
                 image = memoryHit
-                loadedURL = url
+                loadedKey = loadKey
                 return
             }
             if let cached = await ImageCache.shared.image(for: url, maxPixelSize: maxPixelSize) {
                 guard !Task.isCancelled else { return }
                 revealAnimated = true
                 image = cached
-                loadedURL = url
+                loadedKey = loadKey
             }
         }
     }

@@ -68,7 +68,6 @@ struct TrackRow: View, Equatable {
     /// 入口（搜索结果的详情入口），入口走值型
     /// NavigationLink 直达 push。
     var showsDestinationEntries = false
-    var onPlayNext: () -> Void = {}
     var onToggleFavorite: () -> Void = {}
     let onPlay: () -> Void
 
@@ -88,7 +87,6 @@ struct TrackRow: View, Equatable {
          onDeleteDownload: (() -> Void)? = nil,
          zoomSourceID: String? = nil,
          showsDestinationEntries: Bool = false,
-         onPlayNext: @escaping () -> Void = {},
          onToggleFavorite: @escaping () -> Void = {},
          onPlay: @escaping () -> Void) {
         self.track = track
@@ -107,7 +105,6 @@ struct TrackRow: View, Equatable {
         self.onDeleteDownload = onDeleteDownload
         self.zoomSourceID = zoomSourceID
         self.showsDestinationEntries = showsDestinationEntries
-        self.onPlayNext = onPlayNext
         self.onToggleFavorite = onToggleFavorite
         self.onPlay = onPlay
     }
@@ -426,7 +423,7 @@ struct TrackRow: View, Equatable {
         }
     }
 
-    private var downloadAction: (() -> Void)? {
+    private var downloadAction: (@MainActor () -> Void)? {
         #if os(iOS)
         return { showDownloadOptions = true }
         #else
@@ -888,7 +885,6 @@ struct TrackListView: View {
                         zoomSourceID: albumZoomOffsets.contains(index)
                             ? Self.albumZoomID(for: track) : nil,
                         showsDestinationEntries: showsDestinationEntries,
-                        onPlayNext: { player.addToPlayNext(track) },
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
                         player.play(tracks: playableQueueTracks, source: source,
@@ -944,7 +940,9 @@ struct TrackListView: View {
         guard start < tracks.count else { return }
         let end = min(tracks.count, start + count)
         let urls = tracks[start..<end].compactMap { $0.album.picUrl?.resizedImageURL(160) }
-        ImageCache.prefetch(urls: urls)
+        // 档位与行请求一致（160）：非网易云 URL 无尺寸声明时
+        // 预热不再落进 1024 档而行请求落空。
+        ImageCache.prefetch(urls: urls, maxPixelSize: 160)
     }
 
     /// The queue a row tap builds: the full context list (or

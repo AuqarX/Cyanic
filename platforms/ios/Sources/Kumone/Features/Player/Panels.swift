@@ -293,7 +293,10 @@ private struct QueueRow: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(.interactiveRow)
-        .trackContextMenu(track: track) {
+        // 面板是浮层、无导航栈承接：前往专辑/艺人走
+        // openDestination 关面板后 push 到当前 tab 栈。
+        .trackContextMenu(track: track,
+                          onNavigate: { PlayerService.shared.openDestination($0) }) {
             if !isCurrent {
                 Button(role: .destructive) {
                     onRemove()

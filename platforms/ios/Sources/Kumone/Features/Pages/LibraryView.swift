@@ -750,9 +750,9 @@ struct LibraryView: View {
     /// 在 playlistMenuExtras。
     private func playlistMenuModel(_ entry: LibraryPlaylistEntry) -> CollectionMenuModel {
         let shareContent: OfficialShareContent
-        let isCollected: (() -> Bool)?
-        let toggleCollect: (() -> Void)?
-        let notInterested: (() -> Void)?
+        let isCollected: (@MainActor () -> Bool)?
+        let toggleCollect: (@MainActor () -> Void)?
+        let notInterested: (@MainActor () -> Void)?
         switch entry.kind {
         case .local(let playlist):
             shareContent = OfficialShareContent(
@@ -1895,7 +1895,6 @@ struct LibraryView: View {
                     },
                     zoomSourceID: zoomRecordIDs.contains(record.id)
                         ? "album|wy|\(record.track.album.id)" : nil,
-                    onPlayNext: { player.addToPlayNext(record.track) },
                     onToggleFavorite: { toggleTrackFavoriteWithToast(record.track) },
                     onPlay: { playDownload(record) }
                 )

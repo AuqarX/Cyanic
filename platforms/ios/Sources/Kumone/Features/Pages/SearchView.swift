@@ -894,12 +894,12 @@ final class SearchViewModel: ObservableObject {
     /// 首屏封面，行视图出现时直接命中缓存。
     private func prefetchSongCovers() {
         let urls = songs.prefix(24).compactMap { $0.album.picUrl?.resizedImageURL(160) }
-        ImageCache.prefetch(urls: urls)
+        ImageCache.prefetch(urls: urls, maxPixelSize: 160)
     }
 
     private func prefetchPlaylistCovers() {
         let urls = playlists.prefix(16).compactMap { $0.coverURL?.resizedImageURL(384) }
-        ImageCache.prefetch(urls: urls)
+        ImageCache.prefetch(urls: urls, maxPixelSize: 384)
     }
 
     private func isRateLimitError(_ error: Error) -> Bool {
