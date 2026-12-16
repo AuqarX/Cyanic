@@ -162,16 +162,7 @@ struct QueuePanel: View {
                     ScrollView(showsIndicators: false) {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             ForEach(playback.queueEntries) { entry in
-                                let isCurrent = entry.position == playback.currentQueuePosition
-                                QueueRow(
-                                    track: entry.track, isCurrent: isCurrent,
-                                    isPlayingCurrent: isCurrent && playback.isPlaying,
-                                    canRemove: entry.position > playback.currentQueuePosition,
-                                    onJump: { player.jumpToQueuePosition(entry.position) },
-                                    onRemove: { player.removeUpcoming(atPosition: entry.position) }
-                                )
-                                .equatable()
-                                .id(isCurrent ? "queue-panel-current" : "queue-panel-\(entry.position)")
+                                queueRow(entry: entry)
                             }
                         }
                         .padding(10)
@@ -193,6 +184,23 @@ struct QueuePanel: View {
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
                 .strokeBorder(.primary.opacity(0.06), lineWidth: 0.5)
         )
+    }
+
+    /// 队列单行（#125 全量队列）：当前行固定 id 供打开时
+    /// 一次性定位；已播行不可移除。行构建独立成函数，
+    /// 不在 LazyVStack 内容闭包内写局部声明。
+    @ViewBuilder
+    private func queueRow(entry: QueueEntry) -> some View {
+        let isCurrent = entry.position == playback.currentQueuePosition
+        QueueRow(
+            track: entry.track, isCurrent: isCurrent,
+            isPlayingCurrent: isCurrent && playback.isPlaying,
+            canRemove: entry.position > playback.currentQueuePosition,
+            onJump: { player.jumpToQueuePosition(entry.position) },
+            onRemove: { player.removeUpcoming(atPosition: entry.position) }
+        )
+        .equatable()
+        .id(isCurrent ? "queue-panel-current" : "queue-panel-\(entry.position)")
     }
 
     private var header: some View {

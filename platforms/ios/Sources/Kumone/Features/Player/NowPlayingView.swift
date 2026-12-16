@@ -3493,33 +3493,7 @@ private struct CompactQueueContent: View {
                     // 切歌不强制拉回（用户翻看中不打扰）。
                     List {
                         ForEach(player.queueEntries) { entry in
-                            if entry.position == player.currentIndex {
-                                CompactQueueRow(track: entry.track, isCurrent: true,
-                                                onNavigate: openDestinationAction)
-                                    .id("queue-current")
-                                    .padding(.vertical, 3)
-                                    .modifier(QueueRowChrome())
-                            } else {
-                                CompactQueueRow(track: entry.track, position: entry.position,
-                                                onNavigate: openDestinationAction)
-                                    .id(entry.position)
-                                    .modifier(QueueRowChrome())
-                                    // 自带拖拽预览是纯黑无边缘的快照，换成圆角描边的浮动卡片。
-                                    .onDrag {
-                                        NSItemProvider(object: entry.track.playbackKey as NSString)
-                                    } preview: {
-                                        QueueDragPreview(track: entry.track)
-                                    }
-                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                        if entry.position > player.currentIndex {
-                                            Button(role: .destructive) {
-                                                player.removeUpcoming(atPosition: entry.position)
-                                            } label: {
-                                                Label("移除", systemImage: "trash")
-                                            }
-                                        }
-                                    }
-                            }
+                            queueRow(entry: entry)
                         }
                         // 长按拖动调整待播段顺序（已播段不可拖）。
                         .onMove { player.moveQueueEntries(fromOffsets: $0, toOffset: $1) }
@@ -3564,6 +3538,41 @@ private struct CompactQueueContent: View {
         case .off: return "开启列表循环"
         case .all: return "切换为单曲循环"
         case .one: return "关闭循环播放"
+        }
+    }
+
+    /// 队列单行（#125 全量队列）：当前行固定 id 供打开时
+    /// 一次性定位；已播行可点跳、无移除钮；待播行可拖
+    /// 排序与左滑移除。行构建独立成函数，避免 List 内容
+    /// 闭包内条件分支与修饰符链叠加加重类型推断负担。
+    @ViewBuilder
+    private func queueRow(entry: QueueEntry) -> some View {
+        if entry.position == player.currentIndex {
+            CompactQueueRow(track: entry.track, isCurrent: true,
+                            onNavigate: openDestinationAction)
+                .id("queue-current")
+                .padding(.vertical, 3)
+                .modifier(QueueRowChrome())
+        } else {
+            CompactQueueRow(track: entry.track, position: entry.position,
+                            onNavigate: openDestinationAction)
+                .id(entry.position)
+                .modifier(QueueRowChrome())
+                // 自带拖拽预览是纯黑无边缘的快照，换成圆角描边的浮动卡片。
+                .onDrag {
+                    NSItemProvider(object: entry.track.playbackKey as NSString)
+                } preview: {
+                    QueueDragPreview(track: entry.track)
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    if entry.position > player.currentIndex {
+                        Button(role: .destructive) {
+                            player.removeUpcoming(atPosition: entry.position)
+                        } label: {
+                            Label("移除", systemImage: "trash")
+                        }
+                    }
+                }
         }
     }
 

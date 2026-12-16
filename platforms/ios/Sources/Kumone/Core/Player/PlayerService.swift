@@ -1176,10 +1176,10 @@ final class PlayerService: ObservableObject {
     fileprivate var stallRecoverySuppressedUntil: Date = .distantPast
     /// Standby player pre-buffering the handoff-prepared item so
     /// the end-of-track swap starts from buffered audio (#125).
-    private var standbyPlayer: AVPlayer?
+    fileprivate var standbyPlayer: AVPlayer?
     /// Last handoff preparation duration; widens the next prepare
     /// window when resolutions run slow.
-    private var lastPrepareDuration: TimeInterval = 0
+    fileprivate var lastPrepareDuration: TimeInterval = 0
 
     func availableQualitiesForCurrentTrack(forceRefresh: Bool = false) async -> [AudioQuality] {
         guard let track = currentTrack else { return [] }
@@ -3900,7 +3900,7 @@ final class PlayerService: ObservableObject {
         if let item = prepared.avItem, standbyPlayer?.currentItem === item {
             standbyPlayer?.replaceCurrentItem(with: nil)
         }
-        let buffered = prepared.avItem?.loadedTimeRanges.first
+        let buffered: Double = prepared.avItem?.loadedTimeRanges.first
             .map { $0.timeRangeValue.duration.seconds } ?? 0
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
