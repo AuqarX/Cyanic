@@ -869,6 +869,9 @@ struct MyProfileView: View {
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background { profileCardGlass }
+            // 整卡登记为 zoom 源（#125）：点按形变展开到
+            // 完整报告页，与点歌单进详情同口径。
+            .libraryZoomSource(Destination.listeningReport.zoomSourceID)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

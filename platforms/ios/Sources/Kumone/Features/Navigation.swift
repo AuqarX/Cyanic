@@ -164,10 +164,16 @@ enum Destination: Hashable {
             return "daily"
         case .accountPlaylist(let route):
             return "playlist|\(route.platform.rawValue)|\(route.id)"
+        // 我的页听歌排行入口与听歌报告卡同歌单入口走
+        // zoom 形变（#125）：源为入口/卡片本身。
+        case .listeningRank(let platform):
+            return "listeningRank|\(platform.rawValue)"
+        case .listeningReport:
+            return "listeningReport"
         case .accountSync, .toplists, .collections, .cloud,
              .search, .localPlaylists, .neteaseSocial, .neteaseUser,
              .neteaseAccountPlaylists, .accountPlaylists,
-             .platformPlaylistsAll, .listeningRank, .listeningReport, .providerProfile,
+             .platformPlaylistsAll, .providerProfile,
              .qishuiRecents, .homePlaylistsAll, .likedSimilarAll,
              .followedArtistsAll, .artistAllSongs, .artistAlbums,
              .lxArtistAllSongs:
@@ -611,12 +617,14 @@ struct AppDestinationsView<Content: View>: View {
         case .listeningRank(let platform):
             #if os(iOS)
             ListeningRankView(platform: platform)
+                .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
             #else
             EmptyView()
             #endif
         case .listeningReport:
             #if os(iOS)
             ListeningReportPage()
+                .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
             #else
             EmptyView()
             #endif
