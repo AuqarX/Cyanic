@@ -69,7 +69,22 @@ struct TrackRow: View, Equatable {
     let onPlay: () -> Void
 
     static func == (lhs: TrackRow, rhs: TrackRow) -> Bool {
-        lhs.track == rhs.track
+        // 只比行展示真正用到的字段（#120 性能治理，审计 #3）：
+        // 整 Track 深比较含 sourceMetadata 字典与音频可用性，
+        // 每帧每行都跑成本高。playbackKey 已含来源/曲目 id/
+        // 歌名/歌手名；其余展示字段逐个列全，菜单动作依赖的
+        // 歌手/专辑 id、MV、云盘、版权标记都在比较内。
+        lhs.track.playbackKey == rhs.track.playbackKey
+            && lhs.track.album == rhs.track.album
+            && lhs.track.artists == rhs.track.artists
+            && lhs.track.vipLevel == rhs.track.vipLevel
+            && lhs.track.subtitle == rhs.track.subtitle
+            && lhs.track.fee == rhs.track.fee
+            && lhs.track.durationMS == rhs.track.durationMS
+            && lhs.track.mvID == rhs.track.mvID
+            && lhs.track.isCloud == rhs.track.isCloud
+            && lhs.track.noCopyright == rhs.track.noCopyright
+            && lhs.track.audioAvailability == rhs.track.audioAvailability
             && lhs.index == rhs.index
             && lhs.style == rhs.style
             && lhs.playability == rhs.playability
@@ -702,6 +717,12 @@ struct TrackListView: View {
     /// 搜索单曲分区传入：行菜单露出「去歌手/去专辑」
     /// 入口（见 TrackRow.showsDestinationEntries）。
     var showsDestinationEntries: Bool = false
+    /// 推荐/发现两页传入的收藏快照（playbackKey 集合，#120
+    /// 性能治理，审计 #3）：行构造时 O(1) 查找，替代每行
+    /// 线性扫描收藏存储。nil（默认）保持原有逐行查询，
+    /// 其他页面行为不变。
+    var localFavoriteKeys: Set<String>? = nil
+    var cloudFavoriteKeys: Set<String>? = nil
 
     #if os(iOS)
     @State private var showBatchDownload = false
@@ -816,17 +837,21 @@ struct TrackListView: View {
                                             ? "取消选择 \(track.name)" : "选择 \(track.name)")
                     }
 
+                    // playbackKey 每行只算一次（构造含字典查找与
+                    // 字符串分配）；收藏判断优先走两页传入的
+                    // O(1) 快照，未传时保持原逐行查询。
+                    let rowKey = track.playbackKey
                     TrackRow(
                         track: track,
                         index: style == .albumTrack ? (track.trackNo > 0 ? track.trackNo : index + 1) : index + 1,
                         style: style,
                         playability: playability(of: track),
                         removableFromPlaylistID: removableFromPlaylistID,
-                        isCurrent: track.playbackKey == currentKey,
-                        isPlayingCurrent: track.playbackKey == currentKey && playingCurrent,
-                        servedQuality: track.playbackKey == currentKey ? currentServedQuality : nil,
-                        isLocallyFavorite: favorites.contains(track),
-                        isCloudFavorite: cloudFavorites.displayContains(track),
+                        isCurrent: rowKey == currentKey,
+                        isPlayingCurrent: rowKey == currentKey && playingCurrent,
+                        servedQuality: rowKey == currentKey ? currentServedQuality : nil,
+                        isLocallyFavorite: localFavoriteKeys?.contains(rowKey) ?? favorites.contains(track),
+                        isCloudFavorite: cloudFavoriteKeys?.contains(rowKey) ?? cloudFavorites.displayContains(track),
                         onRemoved: onRemoved.map { callback in { callback(track) } },
                         zoomSourceID: albumZoomOffsets.contains(index)
                             ? Self.albumZoomID(for: track) : nil,

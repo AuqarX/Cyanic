@@ -695,33 +695,504 @@ final class DiscoverViewModel: ObservableObject {
 
 struct DiscoverView: View {
     @StateObject private var model = DiscoverViewModel.shared
+    @StateObject private var home = HomeViewModel.shared
     @EnvironmentObject private var settings: SettingsManager
+    @EnvironmentObject private var account: AccountStore
+    /// 播放状态只观察轻量快照（审计 #2）；动作走 shared。
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
+    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
+
+    /// 榜单派生缓存（审计 #4 口径）：数据变化时重算，
+    /// body 不现算筛选。
+    @State private var netEaseCharts: [ToplistItem] = []
+    @State private var lxCharts: [LXPlaylistSummary] = []
+    /// 官方榜全量歌曲缓存（点行播放时拉一次，之后直接用）。
+    @State private var chartFullTracks: [Int: [Track]] = [:]
+    @State private var lxChartFullTracks: [String: [Track]] = [:]
+    /// 广场歌曲行的收藏快照（审计 #3）：行构造 O(1) 查找。
+    @State private var localFavoriteKeys: Set<String> = []
+    @State private var cloudFavoriteKeys: Set<String> = []
+
+    private var player: PlayerService { PlayerService.shared }
+    private var isNetEaseCharts: Bool {
+        home.activeMode == .netease || home.activePlatform == .wy
+    }
 
     var body: some View {
-        GeometryReader { geo in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 26) {
-                    categoryChips
-                    categoryContent(width: geo.size.width)
-                    PlayerClearanceSpacer()
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                if isNetEaseCharts {
+                    if let chart = heroNetEaseChart {
+                        netEaseHeroSection(chart)
+                    }
+                } else if let chart = heroLXChart {
+                    lxHeroSection(chart)
                 }
-                .padding(.horizontal, horizontalPadding(width: geo.size.width))
-                .padding(.bottom, 28)
+
+                if hasCharts {
+                    chartsSection
+                        .padding(.top, 18)
+                }
+
+                if hasNewReleases {
+                    newReleasesSection
+                        .padding(.top, 18)
+                }
+
+                plazaSection
+                    .padding(.top, 18)
+
+                if hasHotArtists {
+                    hotArtistsSection
+                        .padding(.top, 18)
+                }
+
+                PlayerClearanceSpacer()
             }
-            // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
-            // 滚动折叠为居中小标题栏；顶栏不再放切换平台与
-            // 头像入口（平台切换保留在搜索页与「我的」页）。
-            .tabRootHeader(title: "发现")
+            .padding(.bottom, 28)
         }
-        .refreshable { await model.refresh() }
+        // 自绘大标题头：标题贴状态栏下方，滚动折叠为居中小
+        // 标题栏（折叠状态在修饰符子树内，本页 body 不随
+        // 滚动帧重算）。
+        .tabRootHeader(title: "发现")
+        .refreshable {
+            async let plaza: Void = model.refresh()
+            await home.reload(loggedIn: account.isLoggedIn,
+                              mode: settings.homeRecommendationMode,
+                              platform: settings.homeRecommendationPlatform,
+                              qishuiSessionRevision: 0)
+            await plaza
+        }
         .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)") {
             model.followHome(platform: settings.homeRecommendationPlatform,
                              mode: settings.homeRecommendationMode.rawValue)
-            await model.load(category: model.category)
+            async let plaza: Void = model.load(category: model.category)
+            await home.load(loggedIn: account.isLoggedIn,
+                            mode: settings.homeRecommendationMode,
+                            platform: settings.homeRecommendationPlatform,
+                            qishuiSessionRevision: 0)
+            await plaza
+            refreshChartCaches()
+            refreshFavoriteSnapshots()
+        }
+        .onChange(of: home.toplists) { _, _ in refreshChartCaches() }
+        .onChange(of: home.chartPreviews) { _, _ in refreshChartCaches() }
+        .onChange(of: home.lxToplists) { _, _ in refreshChartCaches() }
+        .onChange(of: home.lxChartPreviews) { _, _ in refreshChartCaches() }
+        .onChange(of: model.contentGeneration) { _, _ in
+            refreshFavoriteSnapshots()
+            prefetchPlazaCovers()
+        }
+        .onChange(of: favorites.tracks) { _, _ in refreshFavoriteSnapshots() }
+        .onChange(of: cloudFavorites.keys) { _, _ in refreshFavoriteSnapshots() }
+        .onChange(of: pendingSync.entries.map { "\($0.entityKey)|\($0.liked)" }) { _, _ in
+            refreshFavoriteSnapshots()
         }
     }
 
-    // MARK: - 分类条
+    // MARK: - 本周热议大卡
+
+    private var heroNetEaseChart: ToplistItem? {
+        netEaseCharts.first { $0.id == 3_778_678 } ?? netEaseCharts.first
+    }
+
+    private var heroLXChart: LXPlaylistSummary? {
+        lxCharts.first ?? home.lxToplists.first
+    }
+
+    private func netEaseHeroSection(_ chart: ToplistItem) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            NavigationLink(value: Destination.toplist(chart.id)) {
+                HeroPlayCard(
+                    eyebrow: "本周热议 · 全网热度",
+                    title: chart.name,
+                    subtitle: chart.updateFrequency ?? "官方榜单",
+                    coverURL: (home.chartPreviews[chart.id]?.first?.album.picUrl ?? chart.coverImgUrl)?.resizedImageURL(1024),
+                    fallbackGradient: [Color(red: 0.75, green: 0.16, blue: 0.22),
+                                       Color(red: 0.95, green: 0.35, blue: 0.28)],
+                    platform: home.activePlatform,
+                    showsPlayGlyph: true
+                )
+                .libraryZoomSource(Destination.toplist(chart.id).zoomSourceID)
+            }
+            .buttonStyle(.plain)
+            Button {
+                playNetEaseChartFull(chart: chart)
+            } label: {
+                Color.clear
+                    .frame(width: 56, height: 56)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 2)
+            .accessibilityLabel(Text(verbatim: "播放\(chart.name)"))
+        }
+        .frame(height: 170)
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.top, 6)
+    }
+
+    private func lxHeroSection(_ chart: LXPlaylistSummary) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            NavigationLink(value: Destination.lxPlaylist(source: chart.source, id: chart.id)) {
+                HeroPlayCard(
+                    eyebrow: "本周热议 · 全网热度",
+                    title: chart.name,
+                    subtitle: chart.description ?? "官方榜单",
+                    coverURL: (home.lxChartPreviews[chart.id]?.first?.album.picUrl ?? chart.coverURL)?.resizedImageURL(1024),
+                    fallbackGradient: [Color(red: 0.75, green: 0.16, blue: 0.22),
+                                       Color(red: 0.95, green: 0.35, blue: 0.28)],
+                    platform: home.activePlatform,
+                    showsPlayGlyph: true
+                )
+                .libraryZoomSource(Destination.lxPlaylist(source: chart.source, id: chart.id).zoomSourceID)
+            }
+            .buttonStyle(.plain)
+            Button {
+                playLXChartFull(chart: chart)
+            } label: {
+                Color.clear
+                    .frame(width: 56, height: 56)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 2)
+            .accessibilityLabel(Text(verbatim: "播放\(chart.name)"))
+        }
+        .frame(height: 170)
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.top, 6)
+    }
+
+    // MARK: - 排行榜（三卡横滑）
+
+    private var hasCharts: Bool {
+        isNetEaseCharts ? !netEaseCharts.isEmpty : !lxCharts.isEmpty
+    }
+
+    private var chartsSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "排行榜") {
+                if isNetEaseCharts {
+                    NavigationLink(value: Destination.toplists) {
+                        Text("查看全部")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if #available(iOS 17.0, macOS 14.0, *) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    chartCardStack.scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.viewAligned)
+                .compatScrollClipDisabled()
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    chartCardStack
+                }
+                .compatScrollClipDisabled()
+            }
+        }
+    }
+
+    private var chartCardStack: some View {
+        LazyHStack(alignment: .top, spacing: 12) {
+            Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
+            if isNetEaseCharts {
+                ForEach(netEaseCharts) { chart in
+                    netEaseChartCard(chart)
+                }
+            } else {
+                ForEach(lxCharts) { chart in
+                    lxChartCard(chart)
+                }
+            }
+            Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
+        }
+        .frame(height: 206)
+        .padding(.vertical, 4)
+    }
+
+    private func netEaseChartCard(_ chart: ToplistItem) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            NavigationLink(value: Destination.toplist(chart.id)) {
+                HStack(spacing: 6) {
+                    Text(chart.name)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: 0)
+                    if let frequency = chart.updateFrequency, !frequency.isEmpty {
+                        Text(frequency)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            ForEach(Array((home.chartPreviews[chart.id] ?? []).prefix(3).enumerated()),
+                    id: \.element.playbackKey) { index, track in
+                RankedTrackRow(
+                    track: track, rank: index + 1,
+                    isCurrent: track.playbackKey == playback.currentKey,
+                    isPlayingCurrent: track.playbackKey == playback.currentKey && playback.isPlaying
+                ) {
+                    playNetEaseChartTrack(chart: chart, track: track)
+                }
+                .equatable()
+            }
+        }
+        .padding(12)
+        .frame(width: 232, alignment: .topLeading)
+        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func lxChartCard(_ chart: LXPlaylistSummary) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            NavigationLink(value: Destination.lxPlaylist(source: chart.source, id: chart.id)) {
+                HStack(spacing: 6) {
+                    Text(chart.name)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: 0)
+                    if let frequency = chart.description, !frequency.isEmpty {
+                        Text(frequency)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            ForEach(Array((home.lxChartPreviews[chart.id] ?? []).prefix(3).enumerated()),
+                    id: \.element.playbackKey) { index, track in
+                RankedTrackRow(
+                    track: track, rank: index + 1,
+                    isCurrent: track.playbackKey == playback.currentKey,
+                    isPlayingCurrent: track.playbackKey == playback.currentKey && playback.isPlaying
+                ) {
+                    playLXChartTrack(chart: chart, track: track)
+                }
+                .equatable()
+            }
+        }
+        .padding(12)
+        .frame(width: 232, alignment: .topLeading)
+        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func refreshChartCaches() {
+        let wanted: [Int] = [3_778_678, 19_723_756, 3_779_629]
+        var charts = wanted.compactMap { id in home.officialCharts.first { $0.id == id } }
+        if charts.isEmpty {
+            charts = Array(home.officialCharts.prefix(3))
+        }
+        netEaseCharts = charts
+        lxCharts = Array(home.lxOfficialCharts.prefix(3))
+        prefetchChartCovers()
+    }
+
+    private func prefetchChartCovers() {
+        var urls: [URL] = []
+        if let hero = heroNetEaseChart,
+           let url = (home.chartPreviews[hero.id]?.first?.album.picUrl ?? hero.coverImgUrl)?.resizedImageURL(1024) {
+            urls.append(url)
+        }
+        if let hero = heroLXChart,
+           let url = (home.lxChartPreviews[hero.id]?.first?.album.picUrl ?? hero.coverURL)?.resizedImageURL(1024) {
+            urls.append(url)
+        }
+        urls += home.chartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(128) }
+        urls += home.lxChartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(128) }
+        ImageCache.prefetch(urls: urls)
+    }
+
+    /// 点榜单行：拉全榜歌曲后从所点歌曲开始播（只播 3 首
+    /// 预览队列太短）；拉取失败时退回预览队列。
+    private func playNetEaseChartTrack(chart: ToplistItem, track: Track) {
+        Task {
+            let tracks = await netEaseChartTracks(chart: chart)
+            guard !tracks.isEmpty else { return }
+            player.play(tracks: tracks, source: .playlist(chart.id), startAt: track,
+                        context: .playlist(id: chart.id, name: chart.name))
+        }
+    }
+
+    private func playNetEaseChartFull(chart: ToplistItem) {
+        Task {
+            let tracks = await netEaseChartTracks(chart: chart)
+            guard !tracks.isEmpty else { return }
+            player.play(tracks: tracks, source: .playlist(chart.id),
+                        context: .playlist(id: chart.id, name: chart.name))
+        }
+    }
+
+    private func netEaseChartTracks(chart: ToplistItem) async -> [Track] {
+        if let cached = chartFullTracks[chart.id], !cached.isEmpty { return cached }
+        var tracks: [Track] = []
+        if let detail = try? await NeteaseAPI.playlistDetail(id: chart.id) {
+            tracks = detail.playlist.tracks
+            if tracks.isEmpty {
+                let ids = detail.playlist.trackIds.map(\.id)
+                tracks = (try? await NeteaseAPI.songDetails(ids: Array(ids.prefix(500))))?.songs ?? []
+            }
+        }
+        if !tracks.isEmpty {
+            chartFullTracks[chart.id] = tracks
+        }
+        return tracks.isEmpty ? (home.chartPreviews[chart.id] ?? []) : tracks
+    }
+
+    private func playLXChartTrack(chart: LXPlaylistSummary, track: Track) {
+        Task {
+            let tracks = await lxChartTracks(chart: chart)
+            guard !tracks.isEmpty else { return }
+            player.play(tracks: tracks, source: .none, startAt: track, context: nil)
+        }
+    }
+
+    private func playLXChartFull(chart: LXPlaylistSummary) {
+        Task {
+            let tracks = await lxChartTracks(chart: chart)
+            guard !tracks.isEmpty else { return }
+            player.play(tracks: tracks, source: .none, context: nil)
+        }
+    }
+
+    private func lxChartTracks(chart: LXPlaylistSummary) async -> [Track] {
+        if let cached = lxChartFullTracks[chart.id], !cached.isEmpty { return cached }
+        var tracks: [Track] = []
+        let bareID = chart.id.hasPrefix("top:") ? String(chart.id.dropFirst(4)) : chart.id
+        if let detail = try? await LXCatalogService.toplistDetail(source: chart.source, id: bareID) {
+            tracks = detail.tracks
+        }
+        if !tracks.isEmpty {
+            lxChartFullTracks[chart.id] = tracks
+        }
+        return tracks.isEmpty ? (home.lxChartPreviews[chart.id] ?? []) : tracks
+    }
+
+    // MARK: - 新歌首发
+
+    private var hasNewReleases: Bool {
+        isNetEaseCharts
+            ? !home.newAlbums.isEmpty
+            : (!home.lxNewAlbums.isEmpty || !home.lxNewSongs.isEmpty)
+    }
+
+    private var newReleasesSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "新歌首发")
+            HorizontalShelfRow(rowHeight: 196) {
+                if isNetEaseCharts {
+                    ForEach(home.newAlbums) { album in
+                        netEaseAlbumCard(album)
+                    }
+                } else if !home.lxNewAlbums.isEmpty {
+                    ForEach(home.lxNewAlbums) { album in
+                        lxAlbumCard(album)
+                    }
+                } else {
+                    ForEach(home.lxNewSongs) { track in
+                        lxNewSongCard(track)
+                    }
+                }
+            }
+        }
+    }
+
+    private func albumReleaseText(_ album: AlbumSummary) -> String? {
+        guard album.publishTime > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: TimeInterval(album.publishTime) / 1000)
+        let calendar = Calendar.current
+        return "\(calendar.component(.month, from: date))月\(calendar.component(.day, from: date))日上线"
+    }
+
+    private func netEaseAlbumCard(_ album: AlbumSummary) -> some View {
+        NavigationLink(value: Destination.album(album.id)) {
+            CoverCardBody(
+                coverURL: album.picUrl?.resizedImageURL(480),
+                title: album.name,
+                subtitle: albumReleaseText(album) ?? album.artistName,
+                compactText: true,
+                zoomSourceID: Destination.album(album.id).zoomSourceID
+            ) {
+                Task {
+                    if let detail = try? await NeteaseAPI.album(id: album.id) {
+                        player.play(tracks: detail.songs, source: .album(album.id),
+                                    context: .album(id: album.id, name: album.name))
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func lxAlbumCard(_ album: LXCatalogService.LXAlbumSummary) -> some View {
+        let destination = Destination.lxAlbum(
+            source: album.source, id: album.id, name: album.name,
+            artistName: album.artistName, coverURL: album.coverURL)
+        return NavigationLink(value: destination) {
+            CoverCardBody(
+                coverURL: album.coverURL?.resizedImageURL(480),
+                title: album.name,
+                subtitle: album.artistName,
+                compactText: true,
+                zoomSourceID: destination.zoomSourceID
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func lxNewSongCard(_ track: Track) -> some View {
+        Button {
+            player.play(tracks: home.lxNewSongs, source: .none,
+                        startAt: track, context: nil)
+        } label: {
+            CoverCardBody(
+                coverURL: track.album.picUrl?.resizedImageURL(480),
+                title: track.name,
+                subtitle: track.artistNames,
+                compactText: true
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
+    }
+
+    // MARK: - 歌单广场（分类原地切换）
+
+    private var plazaSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HomeSectionHeader(title: "歌单广场") {
+                if !model.tracks.isEmpty {
+                    Text("\(model.tracks.count) 首")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if !model.items.isEmpty {
+                    Text("\(model.items.count) 个歌单")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            categoryChips
+            plazaContent
+        }
+    }
 
     private var categoryChips: some View {
         ScrollViewReader { proxy in
@@ -751,9 +1222,10 @@ struct DiscoverView: View {
                         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
                     }
                 }
+                .padding(.horizontal, Theme.Layout.contentInset)
                 .padding(.vertical, 2)
             }
-            .onChange(of: model.category) { category in
+            .onChange(of: model.category) { _, category in
                 withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
                     proxy.scrollTo(category, anchor: .center)
                 }
@@ -761,82 +1233,39 @@ struct DiscoverView: View {
         }
     }
 
-    // MARK: - 内容
-
     @ViewBuilder
-    private func categoryContent(width: CGFloat) -> some View {
-        if model.items.isEmpty && model.tracks.isEmpty {
-            switch model.phase {
-            case .loading:
-                ProgressView()
-                    .frame(maxWidth: .infinity, minHeight: 320)
-            case .failed(let message):
-                ErrorStateView(message: message) {
-                    model.retry()
-                }
-                .frame(minHeight: 320)
-            case .loaded:
-                VStack(spacing: 10) {
-                    Image(systemName: "music.note.list")
-                        .font(.system(size: 34))
-                        .foregroundStyle(.secondary)
-                    Text("暂无歌单")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, minHeight: 320)
-            }
-        } else if !model.tracks.isEmpty {
+    private var plazaContent: some View {
+        if !model.tracks.isEmpty {
             // 汽水曲风：没有歌单广场，直接出歌曲列表。
             // contentGeneration 变化时整块淡入，刷新结果可见；
             // 刷新进行中旧内容半透明，转圈与内容状态对应。
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(collectionTitle)
-                        .font(.title2.bold())
-                    Spacer()
-                    Text("\(model.tracks.count) 首")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                TrackListView(tracks: model.tracks, showsSummary: false, showsBatchDownload: false)
-            }
-            .id(model.contentGeneration)
-            .transition(.opacity)
-            .opacity(model.isRefreshing ? 0.55 : 1)
-            .animation(.easeInOut(duration: 0.35), value: model.contentGeneration)
-            .animation(.easeInOut(duration: 0.25), value: model.isRefreshing)
-        } else {
-            Group {
-                featuredShelf(width: width)
-
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(collectionTitle)
-                            .font(.title2.bold())
-                        Spacer()
-                        Text("\(model.items.count) 个歌单")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            TrackListView(tracks: model.tracks, showsSummary: false, showsBatchDownload: false,
+                          localFavoriteKeys: localFavoriteKeys,
+                          cloudFavoriteKeys: cloudFavoriteKeys)
+                .padding(.horizontal, Theme.Layout.contentInset - 10)
+                .id(model.contentGeneration)
+                .transition(.opacity)
+                .opacity(model.isRefreshing ? 0.55 : 1)
+                .animation(.easeInOut(duration: 0.35), value: model.contentGeneration)
+                .animation(.easeInOut(duration: 0.25), value: model.isRefreshing)
+        } else if !model.items.isEmpty {
+            CardGrid {
+                ForEach(model.items) { item in
+                    NavigationLink(value: item.destination) {
+                        CoverCardBody(
+                            coverURL: item.coverURL,
+                            title: item.name,
+                            subtitle: item.subtitle,
+                            playCount: item.playCount,
+                            compactText: true,
+                            zoomSourceID: item.destination.zoomSourceID
+                        )
                     }
-
-                    CardGrid {
-                        ForEach(Array(model.items.dropFirst(featuredCount(width: width)))) { item in
-                            NavigationLink(value: item.destination) {
-                                CoverCardBody(
-                                    coverURL: item.coverURL,
-                                    title: item.name,
-                                    subtitle: item.subtitle,
-                                    playCount: item.playCount,
-                                    zoomSourceID: item.destination.zoomSourceID
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .transition(.opacity.combined(with: .move(edge: .bottom)))
-                        }
-                    }
+                    .buttonStyle(.plain)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
+            .padding(.horizontal, Theme.Layout.contentInset)
             .id(model.contentGeneration)
             .transition(.opacity)
             .opacity(model.isRefreshing ? 0.55 : 1)
@@ -847,139 +1276,82 @@ struct DiscoverView: View {
                 ProgressView()
                     .frame(maxWidth: .infinity)
             }
-        }
-    }
-
-    // MARK: - 精选大卡（MeloX featured shelf）
-
-    private func usesPortraitCards(width: CGFloat) -> Bool {
-        width >= 600
-    }
-
-    private func horizontalPadding(width: CGFloat) -> CGFloat {
-        usesPortraitCards(width: width) ? 24 : 16
-    }
-
-    private func featuredCount(width: CGFloat) -> Int {
-        guard usesPortraitCards(width: width) else { return 1 }
-        return max(4, visibleCardCount(width: width))
-    }
-
-    private func visibleCardCount(width: CGFloat) -> Int {
-        let contentWidth = max(width - horizontalPadding(width: width) * 2, 1)
-        let maxCardWidth = min(280, 360 * 0.75)
-        return max(Int(((contentWidth + 20) / (maxCardWidth + 20)).rounded(.up)), 1)
-    }
-
-    private func featuredCardSize(width: CGFloat) -> CGSize {
-        let contentWidth = max(width - horizontalPadding(width: width) * 2, 1)
-        guard usesPortraitCards(width: width) else {
-            return CGSize(width: contentWidth, height: contentWidth / 1.55)
-        }
-        let count = visibleCardCount(width: width)
-        let fitted = (contentWidth - 20 * CGFloat(count - 1)) / CGFloat(count)
-        let cardWidth = max(min(fitted, 270), 1)
-        return CGSize(width: cardWidth, height: cardWidth / 0.75)
-    }
-
-    private var featuredBadge: String {
-        switch model.category {
-        case "推荐歌单": "今日推荐"
-        case "排行榜": "热门榜单"
-        case "精品歌单": "编辑精选"
-        default: model.category
-        }
-    }
-
-    private var collectionTitle: String {
-        switch model.category {
-        case "推荐歌单": "更多推荐"
-        case "排行榜": "全部榜单"
-        case "精品歌单": "更多精品"
-        case "全部": "热门歌单"
-        default: "「\(model.category)」歌单"
-        }
-    }
-
-    @ViewBuilder
-    private func featuredShelf(width: CGFloat) -> some View {
-        let size = featuredCardSize(width: width)
-        VStack(alignment: .leading, spacing: 14) {
-            if usesPortraitCards(width: width) {
-                Text(model.category == "推荐歌单" ? "精选推荐" : featuredBadge)
-                    .font(.title2.weight(.bold))
-            }
-            if #available(iOS 17.0, macOS 14.0, *) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    featuredRow(width: width, size: size)
-                        .scrollTargetLayout()
+        } else {
+            switch model.phase {
+            case .loading:
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 200)
+            case .failed(let message):
+                ErrorStateView(message: message) {
+                    model.retry()
                 }
-                .scrollTargetBehavior(.viewAligned)
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    featuredRow(width: width, size: size)
+                .frame(minHeight: 200)
+            case .loaded:
+                VStack(spacing: 10) {
+                    Image(systemName: "music.note.list")
+                        .font(.system(size: 34))
+                        .foregroundStyle(.secondary)
+                    Text("暂无歌单")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.secondary)
                 }
+                .frame(maxWidth: .infinity, minHeight: 200)
             }
         }
     }
 
-    private func featuredRow(width: CGFloat, size: CGSize) -> some View {
-        LazyHStack(alignment: .top, spacing: usesPortraitCards(width: width) ? 20 : 16) {
-            ForEach(Array(model.items.prefix(featuredCount(width: width)))) { item in
-                NavigationLink(value: item.destination) {
-                    featuredCard(item, size: size)
-                }
-                .buttonStyle(.plain)
-                .transition(.opacity.combined(with: .scale(scale: 0.97)))
-            }
-        }
+    private func refreshFavoriteSnapshots() {
+        localFavoriteKeys = Set(model.tracks.filter { favorites.contains($0) }.map(\.playbackKey))
+        cloudFavoriteKeys = Set(model.tracks.filter { cloudFavorites.displayContains($0) }.map(\.playbackKey))
     }
 
-    private func featuredCard(_ item: DiscoverViewModel.Item, size: CGSize) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            CachedAsyncImage(url: item.coverURL)
-                .frame(width: size.width, height: size.height)
-                .clipped()
-                .libraryZoomSource(item.destination.zoomSourceID)
+    private func prefetchPlazaCovers() {
+        ImageCache.prefetch(urls: model.items.prefix(12).compactMap(\.coverURL))
+    }
 
-            LinearGradient(
-                colors: [.clear, .black.opacity(0.62)],
-                startPoint: .center, endPoint: .bottom
-            )
+    // MARK: - 热门歌手
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(featuredBadge)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .frame(height: 22)
-                    .background(.white.opacity(0.22), in: Capsule())
+    private var hasHotArtists: Bool {
+        isNetEaseCharts ? !home.topArtists.isEmpty : !home.lxHotArtists.isEmpty
+    }
 
-                Text(item.name)
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-
-                if !item.subtitle.isEmpty {
-                    Text(item.subtitle)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.8))
-                        .lineLimit(1)
+    private var hotArtistsSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "热门歌手")
+            HorizontalShelfRow(rowHeight: 108) {
+                if isNetEaseCharts {
+                    ForEach(home.topArtists) { artist in
+                        NavigationLink(value: Destination.artist(artist.id)) {
+                            ArtistCircleCell(
+                                name: artist.name,
+                                avatarURL: artist.picUrl?.resizedImageURL(256),
+                                subtitle: artist.musicSize > 0 ? "\(artist.musicSize) 首歌曲" : nil,
+                                zoomSourceID: Destination.artist(artist.id).zoomSourceID
+                            )
+                            .equatable()
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    ForEach(home.lxHotArtists) { artist in
+                        let destination = Destination.lxArtist(
+                            source: artist.source, name: artist.name,
+                            avatarURL: artist.avatarURL,
+                            artistID: artist.id.isEmpty || artist.id.hasPrefix("name:") ? nil : artist.id)
+                        NavigationLink(value: destination) {
+                            ArtistCircleCell(
+                                name: artist.name,
+                                avatarURL: artist.avatarURL?.resizedImageURL(256),
+                                subtitle: artist.source.displayName,
+                                zoomSourceID: destination.zoomSourceID
+                            )
+                            .equatable()
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            if item.playCount > 0 {
-                PlayCountBadge(count: item.playCount)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-            }
         }
-        .frame(width: size.width, height: size.height)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
     }
 }
 struct ToplistGrid: View {

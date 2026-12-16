@@ -1,4 +1,63 @@
+import Combine
 import SwiftUI
+
+/// 轻量播放快照（#120 性能治理，审计 #2）：只含推荐/发现
+/// 两页真正需要的播放字段，仅在切歌、播放状态、音质与
+/// 最近播放变化时发布。PlayerService 的 progress（约 2Hz）
+/// 与歌词高亮发布不再触发两页整页重算；两页的播放动作
+/// 直接调 PlayerService.shared，不观察其全量发布。本轮
+/// 只供这两页使用，其他页面观察方式不变。
+@MainActor
+final class PlaybackSnapshot: ObservableObject {
+    static let shared = PlaybackSnapshot()
+
+    @Published private(set) var currentKey: String?
+    @Published private(set) var isPlaying = false
+    @Published private(set) var servedQuality: String?
+    /// 最近播放的歌手名（按最近出现顺序去重）：关注歌手排序用。
+    @Published private(set) var recentArtistNames: [String] = []
+
+    private var cancellables: Set<AnyCancellable> = []
+
+    private init() {
+        let player = PlayerService.shared
+        player.$currentTrack
+            .map { $0?.playbackKey }
+            .removeDuplicates()
+            .sink { [weak self] key in
+                Task { @MainActor [weak self] in self?.currentKey = key }
+            }
+            .store(in: &cancellables)
+        player.$isPlaying
+            .removeDuplicates()
+            .sink { [weak self] playing in
+                Task { @MainActor [weak self] in self?.isPlaying = playing }
+            }
+            .store(in: &cancellables)
+        player.$servedQuality
+            .removeDuplicates()
+            .sink { [weak self] quality in
+                Task { @MainActor [weak self] in self?.servedQuality = quality }
+            }
+            .store(in: &cancellables)
+        player.$recentTracks
+            .map { tracks in
+                var seen = Set<String>()
+                var names: [String] = []
+                for track in tracks {
+                    for artist in track.artists where seen.insert(artist.name).inserted {
+                        names.append(artist.name)
+                    }
+                }
+                return names
+            }
+            .removeDuplicates()
+            .sink { [weak self] names in
+                Task { @MainActor [weak self] in self?.recentArtistNames = names }
+            }
+            .store(in: &cancellables)
+    }
+}
 
 @MainActor
 final class HomeViewModel: ObservableObject {
@@ -43,6 +102,13 @@ final class HomeViewModel: ObservableObject {
     @Published var newAlbums: [AlbumSummary] = []
     @Published var topArtists: [ArtistSummary] = []
     @Published var dailyFirstCover: String?
+    /// Today's daily-recommend tracks (NetEase), kept so the hero
+    /// card can play the full set without a second request.
+    @Published var dailyTracks: [Track] = []
+    /// "Because you liked X" attribution for liked-similar tracks,
+    /// keyed by `Track.playbackKey`. Empty when no seed can be
+    /// attributed truthfully.
+    @Published var likedSimilarSeedNames: [String: String] = [:]
     @Published private(set) var activeMode: HomeRecommendationMode = .netease
     @Published private(set) var activePlatform: LXCatalogPlatform = .wy
     @Published var recommendTracks: [Track] = []
@@ -167,24 +233,29 @@ final class HomeViewModel: ObservableObject {
             detail: "ms=\(ms) count=\(count)")
     }
 
-    /// 首屏封面预取：与各卡片实际请求的尺寸一致
-    /// （歌单/专辑 384、歌手 256、单曲行 128），
-    /// 数据落地即预热图片缓存，滚动时不现等解码。
+    /// 两页封面预取（#120 性能治理，审计 #5）：尺寸与两页
+    /// 显示尺寸对齐——横滑卡 160pt 用 480、52pt 行封面用
+    /// 160、36pt 榜单行用 128、72pt 圆头像用 256、每日
+    /// 大卡全宽用 1024，预取与显示共用同一 resize 路径，
+    /// 避免预取了另一档、显示时再解一遍。
     private func prefetchHomeCovers() {
         var urls: [URL] = []
-        urls += recommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(384) }
-        urls += lxRecommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(384) }
-        urls += recommendTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
-        urls += newAlbums.prefix(6).compactMap { $0.picUrl?.resizedImageURL(384) }
-        urls += lxNewAlbums.prefix(6).compactMap { $0.coverURL?.resizedImageURL(384) }
+        urls += recommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
+        urls += lxRecommendPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
+        urls += lxHotPlaylists.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) }
+        urls += radarPlaylists.prefix(6).compactMap { $0.coverURL?.resizedImageURL(480) }
+        urls += likedSimilarTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(160) }
+        urls += lxLikedSimilarTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(160) }
+        urls += recommendTracks.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(160) }
+        urls += newAlbums.prefix(6).compactMap { $0.picUrl?.resizedImageURL(480) }
+        urls += lxNewAlbums.prefix(6).compactMap { $0.coverURL?.resizedImageURL(480) }
         urls += topArtists.prefix(6).compactMap { $0.picUrl?.resizedImageURL(256) }
         urls += lxHotArtists.prefix(6).compactMap { $0.avatarURL?.resizedImageURL(256) }
-        urls += toplists.prefix(4).compactMap { $0.coverImgUrl?.resizedImageURL(384) }
-        urls += lxToplists.prefix(4).compactMap { $0.coverURL?.resizedImageURL(384) }
-        urls += radarPlaylists.prefix(6).compactMap { $0.coverURL?.resizedImageURL(384) }
+        urls += toplists.prefix(4).compactMap { $0.coverImgUrl?.resizedImageURL(480) }
+        urls += lxToplists.prefix(4).compactMap { $0.coverURL?.resizedImageURL(480) }
         urls += chartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
         urls += lxChartPreviews.values.flatMap { $0 }.prefix(12).compactMap { $0.album.picUrl?.resizedImageURL(128) }
-        if let dailyFirstCover, let url = dailyFirstCover.resizedImageURL(512) {
+        if let dailyFirstCover, let url = dailyFirstCover.resizedImageURL(1024) {
             urls.append(url)
         }
         ImageCache.prefetch(urls: urls)
@@ -206,6 +277,8 @@ final class HomeViewModel: ObservableObject {
         newAlbums = []
         topArtists = []
         dailyFirstCover = nil
+        dailyTracks = []
+        likedSimilarSeedNames = [:]
         recommendTracks = []
         lxRecommendPlaylists = []
         lxToplists = []
@@ -228,6 +301,10 @@ final class HomeViewModel: ObservableObject {
         newAlbums = snapshot.newAlbums
         topArtists = snapshot.topArtists
         dailyFirstCover = snapshot.dailyFirstCover
+        // Snapshots carry no daily track list or seed attribution;
+        // both are refetched by the load that follows.
+        dailyTracks = []
+        likedSimilarSeedNames = [:]
         recommendTracks = snapshot.recommendTracks
         lxRecommendPlaylists = snapshot.lxRecommendPlaylists
         lxToplists = snapshot.lxToplists ?? []
@@ -726,9 +803,23 @@ final class HomeViewModel: ObservableObject {
         guard let daily = try? await NeteaseAPI.dailyRecommendSongs(afresh: variety) else { return }
         guard generation == loadGeneration else { return }
         dailyFirstCover = daily.first?.album.picUrl
+        dailyTracks = daily
         LXCatalogService.logSection(.wy, page: "推荐", section: "每日推荐",
             endpoint: "/api/v3/discovery/recommend/songs(afresh=\(variety ? 1 : 0))",
             count: daily.count)
+    }
+
+    /// Full daily-recommend set for hero-card playback: returns the
+    /// already-loaded tracks, fetching once when the snapshot path
+    /// left them empty.
+    func dailyTracksForPlayback() async -> [Track] {
+        if !dailyTracks.isEmpty { return dailyTracks }
+        let fetched = (try? await NeteaseAPI.dailyRecommendSongs()) ?? []
+        if !fetched.isEmpty {
+            dailyTracks = fetched
+            dailyFirstCover = fetched.first?.album.picUrl
+        }
+        return fetched
     }
 
     private func loadRadarIfLoggedIn(loggedIn: Bool, generation: Int) async {
@@ -878,7 +969,27 @@ final class HomeViewModel: ObservableObject {
         async let radar: Void = loadRadarIfLoggedIn(loggedIn: loggedIn, generation: generation)
         async let liked: Void = loadLikedSimilarIfLoggedIn(loggedIn: loggedIn, rotation: rotation,
                                                            generation: generation)
-        _ = await (previews, radar, liked)
+        // LX 网易分支与网易模式同口径：每日推荐、新碟上架与
+        // 热门歌手一并补齐（发现页三区靠它们供数）。
+        async let daily: Void = loadDailyFirstCover(loggedIn: loggedIn, variety: variety,
+                                                    generation: generation)
+        async let albums: Void = loadNewAlbumsExtra(variety: variety, rotation: rotation,
+                                                    generation: generation)
+        async let artists: Void = loadTopArtistsExtra(variety: variety, rotation: rotation,
+                                                      generation: generation)
+        _ = await (previews, radar, liked, daily, albums, artists)
+    }
+
+    private func loadNewAlbumsExtra(variety: Bool, rotation: Int, generation: Int) async {
+        let albums = await fetchNewAlbums(variety: variety, rotation: rotation)
+        guard generation == loadGeneration else { return }
+        newAlbums = albums
+    }
+
+    private func loadTopArtistsExtra(variety: Bool, rotation: Int, generation: Int) async {
+        let artists = (try? await NeteaseAPI.topArtists(limit: 30)) ?? []
+        guard generation == loadGeneration else { return }
+        topArtists = LXCatalogService.rotatedWindow(artists, start: rotation * 10, take: 15)
     }
 
     /// 非网易 LX 平台的网易式分区数据：官方排行榜前 3 首预览、
@@ -1017,7 +1128,19 @@ final class HomeViewModel: ObservableObject {
             : await LXCatalogService.likedSimilarTracks(
                 platform: platform, seeds: seeds, generation: rotation)
         guard generation == loadGeneration else { return }
+        // 推荐理由只写能如实归属的：与某首本地红心种子同歌手时
+        // 写「因为你红心了《种子》」，归属不了的不写。
+        var reasons: [String: String] = [:]
+        for track in tracks {
+            let names = Set(track.artists.map(\.name))
+            if let seed = seeds.first(where: { seed in
+                seed.artists.contains { names.contains($0.name) }
+            }) {
+                reasons[track.playbackKey] = "因为你红心了《\(seed.name)》"
+            }
+        }
         lxLikedSimilarTracks = tracks
+        likedSimilarSeedNames = reasons
     }
 
     private static func derivedArtists(from tracks: [Track], platform: LXCatalogPlatform) -> [LXCatalogService.LXArtistSummary] {
@@ -1071,37 +1194,50 @@ final class HomeViewModel: ObservableObject {
         let liked = AccountStore.shared.likedTrackIDs
         guard !liked.isEmpty else {
             likedSimilarTracks = []
+            likedSimilarSeedNames = [:]
             return
         }
         let likedList = Array(liked)
         let seeds = LXCatalogService.rotatedWindow(likedList, start: rotation * 3, take: 6)
         let offset = (rotation % 3) * 5
-        let batches = await withTaskGroup(of: [Track].self) { group in
+        // 种子歌名与相似批并行拉：推荐理由「因为你红心了《…》」
+        // 只写能如实归属到种子的曲目，取不到名字的种子不编。
+        async let seedDetails = (try? await NeteaseAPI.songDetails(ids: seeds))?.songs ?? []
+        let batches = await withTaskGroup(of: (Int, [Track]).self) { group in
             for seed in seeds {
                 group.addTask {
-                    (try? await NeteaseAPI.similarSongs(id: seed, limit: 10, offset: offset)) ?? []
+                    (seed, (try? await NeteaseAPI.similarSongs(id: seed, limit: 10, offset: offset)) ?? [])
                 }
             }
-            var all: [[Track]] = []
-            for await batch in group { all.append(batch) }
-            return all
+            var bySeed: [Int: [Track]] = [:]
+            for await (seed, batch) in group { bySeed[seed] = batch }
+            return seeds.map { ($0, bySeed[$0] ?? []) }
         }
+        let seedSongs = await seedDetails
         guard generation == loadGeneration else { return }
+        let seedNames = Dictionary(seedSongs.map { ($0.id, $0.name) },
+                                   uniquingKeysWith: { first, _ in first })
         var seen = Set<Int>()
         var merged: [Track] = []
+        var reasons: [String: String] = [:]
         // 按种子轮流取，保证每首红心歌的相似歌都有露脸机会，
         // 而不是被第一批刷满。
-        let maxBatch = batches.map(\.count).max() ?? 0
+        let maxBatch = batches.map { $0.1.count }.max() ?? 0
         for index in 0..<maxBatch {
-            for batch in batches where batch.indices.contains(index) {
+            for (seed, batch) in batches where batch.indices.contains(index) {
                 let track = batch[index]
                 guard !liked.contains(track.id), seen.insert(track.id).inserted else { continue }
-                merged.append(track.normalizedForLXPlayback())
+                let normalized = track.normalizedForLXPlayback()
+                merged.append(normalized)
+                if let seedName = seedNames[seed] {
+                    reasons[normalized.playbackKey] = "因为你红心了《\(seedName)》"
+                }
                 if merged.count >= 12 { break }
             }
             if merged.count >= 12 { break }
         }
         likedSimilarTracks = merged
+        likedSimilarSeedNames = reasons
         LXCatalogService.logSection(.wy, page: "推荐", section: "根据喜爱推荐",
             endpoint: "/api/v1/discovery/simiSong(offset=\(offset))", count: merged.count)
     }
@@ -1141,28 +1277,36 @@ final class HomeViewModel: ObservableObject {
 
 struct HomeView: View {
     @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var settings: SettingsManager
     @StateObject private var model = HomeViewModel.shared
-#if os(iOS)
-#endif
+    /// 播放状态只观察轻量快照（审计 #2）：progress/歌词
+    /// 发布不触发本页重算；播放动作直接调 PlayerService.shared。
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var favorites = FavoritesStore.shared
     @State private var roamCovers: [URL] = []
     @State private var heartbeatCovers: [URL] = []
-    @State private var lxChartCovers: [String: [URL]] = [:]
-    /// 官方榜全量歌曲缓存（点行播放时拉一次，之后直接用）。
-    @State private var chartFullTracks: [Int: [Track]] = [:]
-    /// LX 官方榜全量歌曲缓存（键为榜单 LX id）。
-    @State private var lxChartFullTracks: [String: [Track]] = [:]
     @State private var coverToken = UUID()
     /// 上次功能卡封面加载的输入签名：切 tab 回来输入没变时
     /// 不再重复拉 FM/红心封面请求。
     @State private var lastCoverSignature = ""
+    @State private var officialFollowedArtists: [OfficialCollectionsService.ArtistItem] = []
+    /// 关注歌手派生结果缓存（审计 #4 口径）：输入变化时
+    /// 重算，body 不现算合并/排序。
+    @State private var followedEntries: [FollowedArtistEntry] = []
+    /// 推荐歌单横滑排派生缓存（LX 去重结果）。
+    @State private var lxShelfPlaylists: [LXPlaylistSummary] = []
+    /// 上次心动种子：心动播放中再点心动卡换种子时避开同一颗。
+    @State private var lastHeartbeatSeed: Int?
+
+    private var player: PlayerService { PlayerService.shared }
 
     var body: some View {
         GeometryReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    standardHomeBody
+                // 单个 LazyVStack 直挂 ScrollView（审计 #6）：
+                // 不再 ScrollView > VStack > LazyVStack 嵌套打折。
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    standardHomeBody(width: proxy.size.width)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 // Blank space below short content belongs to the
@@ -1175,6 +1319,8 @@ struct HomeView: View {
             // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
             // 滚动折叠为居中小标题栏；顶栏不再放切换平台与
             // 头像入口（平台切换保留在搜索页与「我的」页）。
+            // 折叠进度状态在 TabRootHeaderModifier 内部（子树
+            // 隔离），本页 body 不随滚动帧重算。
             .tabRootHeader(title: "推荐")
         }
         .task(id: homeTaskID) {
@@ -1187,10 +1333,18 @@ struct HomeView: View {
             // .task(id: homeTaskID)（出现与键变化都会跑），
             // 不再在 onAppear 里重复触发一轮。
             StartupTiming.markFirstFrame()
+            // 从「我的」页登录回来时官方关注歌手可能已变化：
+            // 出现时补拉一次（内部按平台校验、失败只用本地）。
+            Task { await loadOfficialFollowedArtists() }
         }
         .refreshable {
             await loadCurrentHome(force: true)
         }
+        .onChange(of: favorites.items) { _, _ in refreshFollowedEntries() }
+        .onChange(of: officialFollowedArtists) { _, _ in refreshFollowedEntries() }
+        .onChange(of: playback.recentArtistNames) { _, _ in refreshFollowedEntries() }
+        .onChange(of: model.activePlatform) { _, _ in refreshFollowedEntries() }
+        .onChange(of: lxShelfCacheKey) { _, _ in refreshLXShelfPlaylists() }
     }
 
     private var homeTaskID: String {
@@ -1198,7 +1352,7 @@ struct HomeView: View {
     }
 
     @ViewBuilder
-    private var standardHomeBody: some View {
+    private func standardHomeBody(width: CGFloat) -> some View {
         switch model.state {
         case .idle, .loading:
             loadingBody
@@ -1208,11 +1362,7 @@ struct HomeView: View {
             }
             .frame(minHeight: 400)
         case .loaded:
-            if model.activeMode == .lx {
-                lxLoadedBody
-            } else {
-                loadedBody
-            }
+            loadedSections(width: width)
         }
     }
 
@@ -1233,19 +1383,23 @@ struct HomeView: View {
                              platform: settings.homeRecommendationPlatform,
                              qishuiSessionRevision: 0)
         }
-        // 功能卡轮播封面是装饰性数据：后台补齐即可，不阻塞
-        // 本轮加载完成（下拉刷新转圈等它没有意义，卡片先以
-        // 渐变占位渲染，封面到了再填）。
+        // 功能卡轮播封面与官方关注歌手是装饰性/分区数据：
+        // 后台补齐即可，不阻塞本轮加载完成。
         Task { await loadRotatingCovers() }
+        Task { await loadOfficialFollowedArtists() }
+        // 派生缓存首帧兜底：数据已在手时 onChange 不会再
+        // 触发，加载完成后主动刷一次。
+        refreshLXShelfPlaylists()
+        refreshFollowedEntries()
     }
 
-    /// Live song art for LX 漫游, 心动模式 and the official charts. Does not start playback.
+    /// Live song art for LX 漫游 and 心动模式. Does not start playback.
     private func loadRotatingCovers() async {
         // 输入没变且封面已在手时跳过：切 tab 回来不重复拉
         // FM/红心封面请求（封面本身走图片缓存、零网络）。
-        let signature = "\(settings.homeRecommendationMode.rawValue)-\(model.activePlatform.rawValue)-\(model.recommendTracks.first?.id ?? 0)-\(model.lxToplists.count)-\(account.likedTrackIDs.count)-\(model.recommendPlaylists.first?.id ?? 0)"
+        let signature = "\(settings.homeRecommendationMode.rawValue)-\(model.activePlatform.rawValue)-\(model.recommendTracks.first?.id ?? 0)-\(account.likedTrackIDs.count)-\(model.recommendPlaylists.first?.id ?? 0)"
         if signature == lastCoverSignature,
-           !roamCovers.isEmpty || !heartbeatCovers.isEmpty || !lxChartCovers.isEmpty {
+           !roamCovers.isEmpty || !heartbeatCovers.isEmpty {
             return
         }
         lastCoverSignature = signature
@@ -1253,17 +1407,6 @@ struct HomeView: View {
         coverToken = token
         if settings.homeRecommendationMode == .lx {
             let pool = echoCoverURLs(from: model.recommendTracks, limit: 24)
-            var assigned: [String: [URL]] = [:]
-            let charts = model.lxToplists
-            if pool.count > 1, !charts.isEmpty {
-                let slice = max(1, pool.count / max(charts.count, 1))
-                for (index, chart) in charts.enumerated() {
-                    let start = min(index * slice, max(pool.count - 1, 0))
-                    let end = min(max(start + max(slice, 2), start + 1), pool.count)
-                    let part = Array(pool[start..<end])
-                    if part.count > 1 { assigned[chart.id] = part }
-                }
-            }
             // 漫游卡用 LX 推荐流的封面。心动模式封面：网易平台仍是
             // 网易云红心歌曲；其余平台用本地红心歌曲 + 红心相似推荐
             // 的封面。封面不能跟着清空，否则「进软件后这两张卡一直
@@ -1285,7 +1428,6 @@ struct HomeView: View {
                 likedTracks = seeds + model.lxLikedSimilarTracks
             }
             guard coverToken == token else { return }
-            lxChartCovers = assigned
             roamCovers = pool
             heartbeatCovers = echoCoverURLs(from: likedTracks)
             return
@@ -1311,47 +1453,17 @@ struct HomeView: View {
         guard coverToken == token else { return }
         roamCovers = echoCoverURLs(from: fm)
         heartbeatCovers = echoCoverURLs(from: liked)
-        lxChartCovers = [:]
     }
 
-    private var lxLoadedBody: some View {
-        LazyVStack(alignment: .leading, spacing: 10) {
-#if os(macOS)
-            homePlatformPicker
-#endif
-            if model.activePlatform == .wy {
-                featureCards
-            } else {
-                lxFeatureCards
-            }
-
-            #if os(iOS)
-            // QQ 音乐 home has no 我的歌单 shelf; account playlists live on the account page.
-            // 汽水的推荐页也不放「我的歌单」，收藏歌单统一收在「我的 → 汽水收藏」。
-            if model.activePlatform != .tx, model.activePlatform != .sd {
-                PlatformAccountPlaylists(platform: model.activePlatform)
-            }
-            #endif
-
-            // 网易平台与网易模式共用同一套新分区；其余平台按同一
-            // 分区结构与版式重做（官方排行榜分页 / 推荐歌单 /
-            // 最新歌单 / 红心相似推荐 / 新碟或新歌速递 / 推荐歌手），
-            // 数据换各平台官方接口。
-            if model.activePlatform == .wy {
-                netEaseHomeSections
-            } else {
-                lxHomeSections
-            }
-            PlayerClearanceSpacer()
-        }
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    // MARK: - LX 平台推荐页（网易式分区）
+    // MARK: - 已加载四板块（#120：三卡片 / 根据你喜爱的歌曲推荐 /
+    // 推荐歌单 / 关注的歌手；官方排行榜已迁发现页）
 
     @ViewBuilder
-    private var lxHomeSections: some View {
+    private func loadedSections(width: CGFloat) -> some View {
+#if os(macOS)
+        homePlatformPicker
+            .padding(.horizontal, Theme.Layout.contentInset)
+#endif
         if let sectionError = model.lxSectionError {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle")
@@ -1363,334 +1475,248 @@ struct HomeView: View {
             .padding(12)
             .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.top, 6)
         }
 
-        if !model.lxOfficialCharts.isEmpty {
-            lxOfficialChartsSection
-        } else if !model.lxToplists.isEmpty {
-            // 预览没拉到时退回卡片式榜单架，不让榜单区消失。
-            Shelf(title: "官方排行榜", rowHeight: 208) {
-                ForEach(model.lxToplists) { chart in
-                    lxPlaylistCard(chart)
-                }
+        heroCards(width: width)
+
+        if !likedSimilarDisplayTracks.isEmpty {
+            LikedSimilarPagerSection(
+                tracks: likedSimilarDisplayTracks,
+                seedNames: model.likedSimilarSeedNames,
+                currentKey: playback.currentKey,
+                isPlaying: playback.isPlaying
+            ) { track in
+                player.play(tracks: likedSimilarDisplayTracks, source: .none,
+                            startAt: track, context: nil)
             }
+            .padding(.top, 14)
         }
 
-        if !model.lxRecommendPlaylists.isEmpty {
-            Shelf(title: "推荐歌单", rowHeight: 208) {
-                ForEach(model.lxRecommendPlaylists.prefix(12)) { playlist in
-                    lxPlaylistCard(playlist)
-                }
-            }
+        if hasRecommendPlaylists {
+            recommendPlaylistsSection
+                .padding(.top, 14)
         }
 
-        if !model.lxHotPlaylists.isEmpty {
-            Shelf(title: lxHotPlaylistsTitle, rowHeight: Theme.Layout.coverShelfHeight) {
-                ForEach(model.lxHotPlaylists.prefix(12)) { playlist in
-                    lxPlaylistCard(playlist)
-                }
-            }
+        if !followedEntries.isEmpty {
+            followedArtistsSection
+                .padding(.top, 14)
         }
 
-        if model.activePlatform == .sd {
-            // 汽水的场景入口改成「点一下随机播放」的卡片，不再依赖歌单封面。
-            // id 绑刷新代次：下拉刷新时重建该分区、重拉官方场景流，
-            // 不让它停留在首次加载的数据上。
-            QishuiSceneRadio()
-                .id(model.refreshGeneration)
-                .padding(.top, 22)
-        }
-
-        if !model.lxLikedSimilarTracks.isEmpty {
-            lxLikedSimilarSection
-        }
-
-        if model.lxNewSongsFromChart, !model.lxNewSongs.isEmpty {
-            lxNewSongsSection
-        }
-
-        if !model.recommendTracks.isEmpty {
-            HStack(alignment: .center, spacing: 8) {
-                SectionHeader(title: model.activePlatform == .sd ? "汽水推荐歌曲" : "推荐歌曲")
-                #if os(iOS)
-                TrackBatchDownloadButton(tracks: model.recommendTracks)
-                #endif
-            }
-            .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.top, 16)
-            TrackListView(tracks: model.recommendTracks, showsSummary: false, showsBatchDownload: false)
-                .padding(.horizontal, Theme.Layout.contentInset - 10)
-        }
-
-        if !model.lxNewAlbums.isEmpty {
-            Shelf(title: "新碟上架", rowHeight: Theme.Layout.coverShelfHeight) {
-                ForEach(model.lxNewAlbums) { album in
-                    let destination = Destination.lxAlbum(
-                        source: album.source, id: album.id, name: album.name,
-                        artistName: album.artistName, coverURL: album.coverURL)
-                    NavigationLink(value: destination) {
-                        CoverCardBody(
-                            coverURL: album.coverURL?.resizedImageURL(384),
-                            title: album.name,
-                            subtitle: album.artistName,
-                            zoomSourceID: destination.zoomSourceID
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-
-        if !model.lxHotArtists.isEmpty {
-            Shelf(title: "推荐歌手", rowHeight: Theme.Layout.artistShelfHeight) {
-                ForEach(model.lxHotArtists) { artist in
-                    let destination = Destination.lxArtist(
-                        source: artist.source, name: artist.name,
-                        avatarURL: artist.avatarURL,
-                        artistID: artist.id.isEmpty || artist.id.hasPrefix("name:") ? nil : artist.id)
-                    NavigationLink(value: destination) {
-                        VStack(spacing: 10) {
-                            CachedAsyncImage(url: artist.avatarURL?.resizedImageURL(256))
-                                .frame(width: 128, height: 128)
-                                .clipShape(Circle())
-                                .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
-                                .libraryZoomSource(destination.zoomSourceID)
-                            Text(artist.name)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                        }
-                        .frame(width: 140)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-
-        // 汽水没有歌单广场：华语精选走官方搜索（刷新轮换
-        // cursor），新歌速递走官方新歌榜，不再用搜「新歌」
-        // 冒充新歌速递。两分区都绑刷新代次，下拉真重拉。
-        if model.activePlatform == .sd {
-            QishuiDiscoverySection(keyword: "华语", title: "华语精选",
-                                   refreshToken: model.refreshGeneration)
-            QishuiDiscoverySection(keyword: "新歌", title: "新歌速递",
-                                   refreshToken: model.refreshGeneration,
-                                   chartName: "新歌")
-        }
-
-        if model.lxOfficialCharts.isEmpty, model.lxToplists.isEmpty,
-           model.lxRecommendPlaylists.isEmpty, model.lxHotPlaylists.isEmpty,
-           model.recommendTracks.isEmpty, model.lxNewAlbums.isEmpty,
-           model.lxHotArtists.isEmpty, model.lxLikedSimilarTracks.isEmpty {
+        if likedSimilarDisplayTracks.isEmpty, !hasRecommendPlaylists, followedEntries.isEmpty {
             EmptyStateView(icon: "music.note.list", title: "暂无推荐内容，下拉刷新")
-                .frame(minHeight: 300)
+                .frame(minHeight: 260)
         }
+
+        PlayerClearanceSpacer()
     }
 
-    private var lxHotPlaylistsTitle: LocalizedStringKey {
-        switch model.activePlatform {
-        case .sd: return "更多歌单"
-        default: return "最新歌单"
-        }
+    private var isNetEaseHome: Bool {
+        model.activeMode == .netease || model.activePlatform == .wy
     }
 
-    /// LX 官方排行榜：与网易版同一分页版式，每页榜名 + 前 3 首。
-    private var lxOfficialChartsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title: "官方排行榜")
-                .padding(.horizontal, Theme.Layout.contentInset)
-            GeometryReader { geo in
-                let pageWidth = max(geo.size.width - Theme.Layout.contentInset * 2 - 28, 240)
-                lxChartPager(pageWidth: pageWidth)
-            }
-            .frame(height: Self.chartPageHeight)
-        }
-        .padding(.top, 16)
+    private var likedSimilarDisplayTracks: [Track] {
+        isNetEaseHome ? model.likedSimilarTracks : model.lxLikedSimilarTracks
     }
 
-    @ViewBuilder
-    private func lxChartPager(pageWidth: CGFloat) -> some View {
-        let pages = LazyHStack(alignment: .top, spacing: 12) {
-            ForEach(model.lxOfficialCharts) { chart in
-                lxChartPage(chart, width: pageWidth)
-            }
+    private var hasRecommendPlaylists: Bool {
+        if isNetEaseHome {
+            return !model.radarPlaylists.isEmpty || !model.recommendPlaylists.isEmpty
         }
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.vertical, 4)
-
-        if #available(iOS 17.0, macOS 14.0, *) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                pages.scrollTargetLayout()
-            }
-            .scrollTargetBehavior(.viewAligned)
-        } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                pages
-            }
-        }
+        return !model.lxHotPlaylists.isEmpty || !model.lxRecommendPlaylists.isEmpty
     }
 
-    private func lxChartPage(_ chart: LXPlaylistSummary, width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            NavigationLink(value: Destination.lxPlaylist(source: chart.source, id: chart.id)) {
-                HStack(spacing: 10) {
-                    Text(chart.name)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                    Spacer(minLength: 0)
-                    if let frequency = chart.description, !frequency.isEmpty {
-                        Text(frequency)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .frame(height: 52)
-
-            ForEach(Array((model.lxChartPreviews[chart.id] ?? []).prefix(3).enumerated()),
-                    id: \.element.playbackKey) { index, track in
-                rankedTrackRow(track: track, rank: index + 1) {
-                    playLXChartTrack(chart: chart, track: track)
-                }
-                if index < 2 {
-                    Divider().padding(.leading, 82)
-                }
-            }
-        }
-        .frame(width: width, height: Self.chartPageHeight, alignment: .topLeading)
+    private var lxShelfCacheKey: String {
+        model.lxHotPlaylists.map(\.id).joined(separator: ",")
+            + "|" + model.lxRecommendPlaylists.map(\.id).joined(separator: ",")
     }
 
-    /// 点 LX 榜单行：拉全榜后从所点歌曲开始播，失败退回预览队列。
-    private func playLXChartTrack(chart: LXPlaylistSummary, track: Track) {
-        Task {
-            var tracks = lxChartFullTracks[chart.id] ?? []
-            if tracks.isEmpty {
-                let bareID = chart.id.hasPrefix("top:") ? String(chart.id.dropFirst(4)) : chart.id
-                if let detail = try? await LXCatalogService.toplistDetail(source: chart.source, id: bareID) {
-                    tracks = detail.tracks
-                }
-                if !tracks.isEmpty {
-                    lxChartFullTracks[chart.id] = tracks
-                }
-            }
-            if tracks.isEmpty {
-                tracks = model.lxChartPreviews[chart.id] ?? []
-            }
-            guard !tracks.isEmpty else { return }
-            player.play(tracks: tracks, source: .none, startAt: track, context: nil)
-        }
+    private func refreshLXShelfPlaylists() {
+        var seen = Set<String>()
+        lxShelfPlaylists = Array((model.lxHotPlaylists + model.lxRecommendPlaylists)
+            .filter { seen.insert($0.id).inserted }
+            .prefix(16))
     }
 
-    /// LX「根据你喜爱的歌曲为你推荐」：本地红心歌手的同歌手歌曲。
-    private var lxLikedSimilarSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            SectionHeader(title: "根据你喜爱的歌曲为你推荐")
-                .padding(.horizontal, Theme.Layout.contentInset)
-            VStack(spacing: 0) {
-                ForEach(Array(model.lxLikedSimilarTracks.prefix(8).enumerated()),
-                        id: \.element.playbackKey) { index, track in
-                    likedSimilarRow(track, queue: model.lxLikedSimilarTracks)
-                    if index < min(model.lxLikedSimilarTracks.count, 8) - 1 {
-                        Divider().padding(.leading, 72)
-                    }
-                }
-            }
-            .padding(.horizontal, Theme.Layout.contentInset)
-        }
-        .padding(.top, 16)
-    }
+    // MARK: - 三卡片
 
-    /// LX 新歌速递：官方新歌榜前 8 首。
-    private var lxNewSongsSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            SectionHeader(title: "新歌速递")
-                .padding(.horizontal, Theme.Layout.contentInset)
-            VStack(spacing: 0) {
-                ForEach(Array(model.lxNewSongs.prefix(8).enumerated()),
-                        id: \.element.playbackKey) { index, track in
-                    rankedTrackRow(track: track, rank: index + 1) {
-                        player.play(tracks: model.lxNewSongs, source: .none,
-                                    startAt: track, context: nil)
-                    }
-                    if index < min(model.lxNewSongs.count, 8) - 1 {
-                        Divider().padding(.leading, 82)
-                    }
-                }
-            }
-            .padding(.horizontal, Theme.Layout.contentInset)
-        }
-        .padding(.top, 16)
-    }
-
-    /// LX 平台的功能卡：每日推荐（进详情页播该平台官方
-    /// 推荐）、LX 漫游、心动模式（本地红心 + 同歌手相似推荐）。
-    private var lxFeatureCards: some View {
-        GeometryReader { geo in
-            let gap: CGFloat = 10
-            let dailyWidth = max((geo.size.width - gap) * 0.56, 168)
-            let sideWidth = max(geo.size.width - dailyWidth - gap, 118)
+    private func heroCards(width: CGFloat) -> some View {
+        let gap: CGFloat = 10
+        let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
+        let side = min(max((contentWidth - gap) * 0.52, 150), 190)
+        return VStack(spacing: gap) {
+            dailyHeroCard
+                .frame(height: 150)
             HStack(alignment: .top, spacing: gap) {
-                // 与网易模式同一入口：进每日推荐详情页（页内
-                // 播放/下载），不再点卡直接播放。详情页两段
-                // 数据均为网易云官方推荐。
-                NavigationLink(value: Destination.daily) {
-                    FeatureCard(
-                        title: "每日推荐",
-                        subtitle: "根据你的口味生成",
-                        icon: "calendar",
-                        coverURL: model.dailyFirstCover?.resizedImageURL(512),
-                        showsDate: true,
-                        size: CGSize(width: dailyWidth, height: 148)
-                    )
-                    .libraryZoomSource(Destination.daily.zoomSourceID)
-                }
-                .buttonStyle(.plain)
-
-                VStack(spacing: gap) {
-                    Button {
-                        player.startFM()
-                    } label: {
-                        FeatureCard(
-                            title: "LX 漫游",
-                            subtitle: "按首页平台生成漫游队列",
-                            icon: "wave.3.right.circle.fill",
-                            coverURL: roamCovers.first,
-                            covers: roamCovers,
-                            gradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
-                                       Color(red: 0.36, green: 0.24, blue: 0.62)],
-                            size: CGSize(width: sideWidth, height: 69)
-                        )
-                    }
-                    .buttonStyle(.interactiveCard)
-
-                    Button {
-                        startLXHeartbeatMode()
-                    } label: {
-                        FeatureCard(
-                            title: "心动模式",
-                            subtitle: model.lxLikedSimilarTracks.isEmpty ? "先红心几首歌吧" : "你的红心歌曲和相似推荐",
-                            icon: "heart.circle.fill",
-                            coverURL: heartbeatCovers.first,
-                            covers: heartbeatCovers,
-                            gradient: [Color(red: 0.85, green: 0.19, blue: 0.41),
-                                       Color(red: 0.98, green: 0.42, blue: 0.34)],
-                            size: CGSize(width: sideWidth, height: 69)
-                        )
-                    }
-                    .buttonStyle(.interactiveCard)
-                }
+                heartbeatHeroCard
+                    .frame(width: side, height: side)
+                roamHeroCard
+                    .frame(height: side)
             }
         }
-        .frame(height: 148)
         .padding(.horizontal, Theme.Layout.contentInset)
         .padding(.vertical, 6)
+    }
+
+    private var dailyEyebrow: String {
+        let calendar = Calendar.current
+        let month = calendar.component(.month, from: .now)
+        let day = calendar.component(.day, from: .now)
+        return "\(month)月\(day)日 · 每日推荐"
+    }
+
+    private var dailyTitle: String {
+        model.dailyTracks.isEmpty ? "每日推荐" : "今天的 \(model.dailyTracks.count) 首"
+    }
+
+    private var showsDailyPlayButton: Bool {
+        isNetEaseHome ? account.isLoggedIn : !model.recommendTracks.isEmpty
+    }
+
+    private var dailyHeroCard: some View {
+        ZStack(alignment: .bottomTrailing) {
+            NavigationLink(value: Destination.daily) {
+                HeroPlayCard(
+                    eyebrow: dailyEyebrow,
+                    title: dailyTitle,
+                    subtitle: isNetEaseHome && !account.isLoggedIn
+                        ? "登录后查看每日推荐" : "根据你的口味生成",
+                    coverURL: model.dailyFirstCover?.resizedImageURL(1024),
+                    fallbackGradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
+                                       Color(red: 0.36, green: 0.24, blue: 0.62)],
+                    platform: model.activePlatform,
+                    showsPlayGlyph: showsDailyPlayButton
+                )
+                .libraryZoomSource(Destination.daily.zoomSourceID)
+            }
+            .buttonStyle(.plain)
+            if showsDailyPlayButton {
+                // 裸播放键：字形由卡面绘制，这里只叠透明点击区，
+                // 点按播放全部每日推荐、不进详情页。
+                Button {
+                    playDaily()
+                } label: {
+                    Color.clear
+                        .frame(width: 56, height: 56)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 2)
+                .padding(.bottom, 0)
+                .accessibilityLabel(Text(verbatim: "播放每日推荐"))
+            }
+        }
+    }
+
+    private func playDaily() {
+        if isNetEaseHome {
+            Task {
+                let tracks = await model.dailyTracksForPlayback()
+                guard !tracks.isEmpty else {
+                    FeedbackCenter.shared.show(String(localized: "每日推荐暂时不可用"), kind: .failure)
+                    return
+                }
+                player.play(tracks: tracks, source: .daily, context: .daily)
+            }
+        } else if !model.recommendTracks.isEmpty {
+            player.play(tracks: model.recommendTracks, source: .none, context: .daily)
+        }
+    }
+
+    private var lxHeartbeatHasSeeds: Bool {
+        !model.lxLikedSimilarTracks.isEmpty
+            || favorites.tracks.contains { ($0.source ?? "") == model.activePlatform.rawValue }
+    }
+
+    private var heartbeatSubtitle: String {
+        if isNetEaseHome {
+            return account.isLoggedIn ? "你的红心歌曲和相似推荐" : "登录后开启"
+        }
+        return lxHeartbeatHasSeeds ? "你的红心歌曲和相似推荐" : "先红心几首歌吧"
+    }
+
+    private var showsHeartbeatPlayGlyph: Bool {
+        isNetEaseHome ? account.isLoggedIn : lxHeartbeatHasSeeds
+    }
+
+    private var heartbeatHeroCard: some View {
+        Button {
+            // 心动播放中再点 = 换种子重播（start 内部每次
+            // 重新取种子）；未播时点按开播。
+            if isNetEaseHome {
+                startHeartbeatMode()
+            } else {
+                startLXHeartbeatMode()
+            }
+        } label: {
+            HeroPlayCard(
+                eyebrow: nil,
+                title: "心动模式",
+                subtitle: heartbeatSubtitle,
+                coverURL: heartbeatCovers.first,
+                fallbackGradient: [Color(red: 0.85, green: 0.19, blue: 0.41),
+                                   Color(red: 0.98, green: 0.42, blue: 0.34)],
+                platform: model.activePlatform,
+                showsPlayGlyph: showsHeartbeatPlayGlyph
+            )
+        }
+        .buttonStyle(.interactiveCard)
+    }
+
+    private var roamHeroCard: some View {
+        Button {
+            player.startFM()
+        } label: {
+            HeroPlayCard(
+                eyebrow: nil,
+                title: "LX 漫游",
+                subtitle: "按首页平台生成漫游队列",
+                coverURL: roamCovers.first,
+                fallbackGradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
+                                   Color(red: 0.36, green: 0.24, blue: 0.62)],
+                platform: model.activePlatform,
+                showsPlayGlyph: true
+            )
+        }
+        .buttonStyle(.interactiveCard)
+    }
+
+    private func startHeartbeatMode() {
+        guard account.isLoggedIn else {
+            FeedbackCenter.shared.show(String(localized: "登录网易云后即可使用心动模式"), kind: .failure)
+            return
+        }
+        Task {
+            // 启动时账号资料可能还没同步完（likedSongsPlaylist / 红心歌单为空），
+            // 这里补拉一次，避免「刚进软件点心动模式没反应，切平台回来才好」。
+            if account.likedSongsPlaylist == nil || account.likedTrackIDs.isEmpty {
+                await account.refreshLibrary()
+            }
+            guard let likedList = account.likedSongsPlaylist else {
+                FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用，请稍后重试"), kind: .failure)
+                return
+            }
+            // 换种子口径：避开上一颗种子（红心数 > 1 时），
+            // 播放中再点心动卡能听出换了种子。
+            let seedPool = account.likedTrackIDs.filter { $0 != lastHeartbeatSeed }
+            guard let seed = (seedPool.isEmpty ? Array(account.likedTrackIDs) : seedPool).randomElement() else {
+                FeedbackCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"), kind: .info)
+                return
+            }
+            lastHeartbeatSeed = seed
+            do {
+                let tracks = try await NeteaseAPI.intelligenceList(songID: seed, playlistID: likedList.id)
+                guard !tracks.isEmpty else {
+                    FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用"), kind: .failure)
+                    return
+                }
+                player.play(tracks: tracks, source: .playlist(likedList.id),
+                            context: .heartbeat)
+                FeedbackCenter.shared.show(String(localized: "已开启心动模式"), kind: .success)
+            } catch {
+                FeedbackCenter.shared.show(error.localizedDescription, kind: .failure)
+            }
+        }
     }
 
     private func startLXHeartbeatMode() {
@@ -1704,6 +1730,125 @@ struct HomeView: View {
         }
         player.play(tracks: queue, source: .none, context: .heartbeat)
         FeedbackCenter.shared.show(String(localized: "已开启心动模式"), kind: .success)
+    }
+
+    // MARK: - 推荐歌单（私人雷达打头）
+
+    private var recommendPlaylistsSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "推荐歌单") {
+                NavigationLink(destination: HomePlaylistsAllView()) {
+                    Text("查看全部")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            HorizontalShelfRow(rowHeight: 196) {
+                if isNetEaseHome {
+                    ForEach(model.radarPlaylists) { radar in
+                        RadarPlaylistCard(radar: radar).equatable()
+                    }
+                    ForEach(Array(model.recommendPlaylists.prefix(max(0, 16 - model.radarPlaylists.count)))) { playlist in
+                        NetEasePlaylistCard(playlist: playlist).equatable()
+                    }
+                } else {
+                    ForEach(lxShelfPlaylists) { playlist in
+                        LXPlaylistCard(playlist: playlist).equatable()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 关注的歌手
+
+    private var followedArtistsSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "关注的歌手") {
+                NavigationLink(value: Destination.collections) {
+                    Text("查看全部")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            HorizontalShelfRow(rowHeight: 108) {
+                ForEach(followedEntries) { entry in
+                    NavigationLink(value: entry.destination) {
+                        ArtistCircleCell(
+                            name: entry.name,
+                            avatarURL: entry.avatarURL?.resizedImageURL(256),
+                            subtitle: entry.subtitle,
+                            zoomSourceID: entry.destination.zoomSourceID
+                        )
+                        .equatable()
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func loadOfficialFollowedArtists() async {
+        let platform = model.activePlatform
+        guard OfficialCollectionsService.hasOfficialAccount(platform),
+              OfficialCollectionsService.isLoggedIn(platform) else {
+            if !officialFollowedArtists.isEmpty { officialFollowedArtists = [] }
+            return
+        }
+        let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
+        guard model.activePlatform == platform else { return }
+        officialFollowedArtists = loaded?.artists ?? []
+    }
+
+    /// 关注歌手合并口径与资料库歌手段一致（官方在前、本地
+    /// 在后、待删意图不显示、按平台|id 去重），只取当前
+    /// 平台；排序按最近播放的歌手顺序。结果缓存在
+    /// followedEntries，输入变化时由 onChange 重算。
+    private func refreshFollowedEntries() {
+        let platform = model.activePlatform
+        var entries: [FollowedArtistEntry] = []
+        var seen = Set<String>()
+        for artist in officialFollowedArtists {
+            guard PendingFavoriteSyncStore.shared.intent(
+                kind: .artist, source: platform.rawValue, providerID: artist.id) != false
+            else { continue }
+            let key = "\(platform.rawValue)|\(artist.id)"
+            guard seen.insert(key).inserted else { continue }
+            entries.append(FollowedArtistEntry(
+                id: "official|\(key)",
+                name: artist.name,
+                avatarURL: artist.avatarURL,
+                subtitle: platform.displayName,
+                destination: artist.source == .wy && Int(artist.id) != nil
+                    ? .artist(Int(artist.id) ?? 0)
+                    : .lxArtist(source: artist.source, name: artist.name,
+                                avatarURL: artist.avatarURL, artistID: artist.id)))
+        }
+        for item in favorites.items where item.kind == .artist && item.source == platform.rawValue {
+            let artistID = item.providerID.hasPrefix("name:") ? nil : item.providerID
+            let key = "\(platform.rawValue)|\(artistID ?? "name:\(item.name)")"
+            guard seen.insert(key).inserted else { continue }
+            entries.append(FollowedArtistEntry(
+                id: "favorite|\(item.id)",
+                name: item.name,
+                avatarURL: item.coverURL,
+                subtitle: "本地收藏",
+                destination: platform == .wy && Int(item.providerID) != nil
+                    ? .artist(Int(item.providerID) ?? 0)
+                    : .lxArtist(source: platform, name: item.name,
+                                avatarURL: item.coverURL, artistID: artistID)))
+        }
+        var recentRank: [String: Int] = [:]
+        for (index, name) in playback.recentArtistNames.enumerated() {
+            recentRank[name] = index
+        }
+        followedEntries = entries.enumerated().sorted { lhs, rhs in
+            let lRank = recentRank[lhs.element.name] ?? Int.max
+            let rRank = recentRank[rhs.element.name] ?? Int.max
+            return lRank == rRank ? lhs.offset < rhs.offset : lRank < rRank
+        }.map(\.element)
     }
 
 #if os(macOS)
@@ -1758,28 +1903,15 @@ struct HomeView: View {
         settings.homeRecommendationPlatform = platform
     }
 
-    private func lxPlaylistCard(_ playlist: LXPlaylistSummary) -> some View {
-        let destination = Destination.lxPlaylist(source: playlist.source, id: playlist.id)
-        return NavigationLink(value: destination) {
-            CoverCardBody(
-                coverURL: playlist.coverURL?.resizedImageURL(384),
-                title: playlist.name,
-                subtitle: playlist.author ?? "",
-                playCount: playlist.playCount,
-                covers: lxChartCovers[playlist.id] ?? [],
-                zoomSourceID: destination.zoomSourceID
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
     private var loadingBody: some View {
-        VStack(alignment: .leading, spacing: 32) {
-            HStack(spacing: 16) {
-                ForEach(0..<3, id: \.self) { _ in
-                    SkeletonView(cornerRadius: Theme.Radius.large)
-                        .frame(width: 230, height: 132)
-                }
+        VStack(alignment: .leading, spacing: 24) {
+            SkeletonView(cornerRadius: Theme.Radius.large)
+                .frame(height: 150)
+            HStack(spacing: 10) {
+                SkeletonView(cornerRadius: Theme.Radius.large)
+                    .frame(width: 176, height: 176)
+                SkeletonView(cornerRadius: Theme.Radius.large)
+                    .frame(height: 176)
             }
             SkeletonShelf()
             SkeletonShelf()
@@ -1787,521 +1919,553 @@ struct HomeView: View {
         .padding(Theme.Layout.contentInset)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
-
-    private var loadedBody: some View {
-        LazyVStack(alignment: .leading, spacing: 4) {
-#if os(macOS)
-            homePlatformPicker
-#endif
-            featureCards
-
-            netEaseHomeSections
-
-            if !model.newAlbums.isEmpty {
-                Shelf(title: "新碟上架", rowHeight: Theme.Layout.coverShelfHeight) {
-                    ForEach(model.newAlbums) { album in
-                        albumCard(album)
-                    }
-                }
-            }
-
-            if !model.topArtists.isEmpty {
-                Shelf(title: "推荐歌手", rowHeight: Theme.Layout.artistShelfHeight) {
-                    ForEach(model.topArtists) { artist in
-                        artistCard(artist)
-                    }
-                }
-            }
-
-            PlayerClearanceSpacer()
-        }
-        .padding(.top, 0)
-        .padding(.bottom, Theme.Layout.contentInset - 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    // MARK: - 网易新分区（官方排行榜分页 / 推荐歌单 / 雷达 / 红心相似推荐）
-
-    /// 每日推荐 / LX 漫游 / 心动模式下方的四个分区，网易模式与
-    /// LX 网易分支共用。每个分区数据为空时整区不出现，不留空壳。
-    @ViewBuilder
-    private var netEaseHomeSections: some View {
-        if !model.officialCharts.isEmpty {
-            officialChartsSection
-        }
-
-        if !model.recommendPlaylists.isEmpty {
-            Shelf(title: "推荐歌单", rowHeight: 208) {
-                ForEach(model.recommendPlaylists.prefix(12)) { playlist in
-                    playlistCard(playlist)
-                }
-            }
-        }
-
-        if !model.radarPlaylists.isEmpty {
-            Shelf(title: "雷达歌单", rowHeight: Theme.Layout.coverShelfHeight) {
-                ForEach(model.radarPlaylists) { radar in
-                    NavigationLink(value: Destination.playlist(radar.id)) {
-                        CoverCardBody(
-                            coverURL: radar.coverURL?.resizedImageURL(384),
-                            title: radar.title,
-                            subtitle: radar.subtitle,
-                            zoomSourceID: Destination.playlist(radar.id).zoomSourceID
-                        ) {
-                            playPlaylist(radar.id)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-
-        if !model.likedSimilarTracks.isEmpty {
-            likedSimilarSection
-        }
-    }
-
-    /// 官方排行榜：横向分页滑切换榜单，每页榜名 + 前 3 首。
-    /// 页宽钉死（屏宽减边距再减一截露出下一页），整页吸附。
-    private var officialChartsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title: "官方排行榜")
-                .padding(.horizontal, Theme.Layout.contentInset)
-            GeometryReader { geo in
-                let pageWidth = max(geo.size.width - Theme.Layout.contentInset * 2 - 28, 240)
-                chartPager(pageWidth: pageWidth)
-            }
-            .frame(height: Self.chartPageHeight)
-        }
-        .padding(.top, 16)
-    }
-
-    private static let chartPageHeight: CGFloat = 236
-
-    @ViewBuilder
-    private func chartPager(pageWidth: CGFloat) -> some View {
-        let pages = LazyHStack(alignment: .top, spacing: 12) {
-            ForEach(model.officialCharts) { chart in
-                chartPage(chart, width: pageWidth)
-            }
-        }
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.vertical, 4)
-
-        if #available(iOS 17.0, macOS 14.0, *) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                pages.scrollTargetLayout()
-            }
-            .scrollTargetBehavior(.viewAligned)
-        } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                pages
-            }
-        }
-    }
-
-    private func chartPage(_ chart: ToplistItem, width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            NavigationLink(value: Destination.toplist(chart.id)) {
-                HStack(spacing: 10) {
-                    Text(chart.name)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                    Spacer(minLength: 0)
-                    if let frequency = chart.updateFrequency, !frequency.isEmpty {
-                        Text(frequency)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .frame(height: 52)
-
-            ForEach(Array((model.chartPreviews[chart.id] ?? []).prefix(3).enumerated()),
-                    id: \.element.playbackKey) { index, track in
-                chartRow(chart: chart, track: track, rank: index + 1)
-                if index < 2 {
-                    Divider().padding(.leading, 82)
-                }
-            }
-        }
-        .frame(width: width, height: Self.chartPageHeight, alignment: .topLeading)
-    }
-
-    private func chartRow(chart: ToplistItem, track: Track, rank: Int) -> some View {
-        rankedTrackRow(track: track, rank: rank) {
-            playChartTrack(chartID: chart.id, chartName: chart.name, track: track)
-        }
-    }
-
-    /// 带名次的歌曲行（网易官方榜 / LX 官方榜 / 新歌速递共用版式）。
-    private func rankedTrackRow(track: Track, rank: Int, action: @escaping () -> Void) -> some View {
-        Button {
-            action()
-        } label: {
-            HStack(spacing: 10) {
-                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128))
-                    .frame(width: 44, height: 44)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                Text("\(rank)")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(rank == 1 ? Theme.accent : .secondary)
-                    .frame(width: 18)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(track.name)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(track.artistNames)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "play.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 30, height: 30)
-                    .background(Theme.accent.opacity(0.12), in: Circle())
-            }
-            .frame(height: 56)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("播放 \(track.name)")
-    }
-
-    /// 点榜单行：拉全榜歌曲后从所点歌曲开始播（只播 3 首
-    /// 预览队列太短）；拉取失败时退回预览队列。
-    private func playChartTrack(chartID: Int, chartName: String, track: Track) {
-        Task {
-            var tracks = chartFullTracks[chartID] ?? []
-            if tracks.isEmpty {
-                if let detail = try? await NeteaseAPI.playlistDetail(id: chartID) {
-                    tracks = detail.playlist.tracks
-                    if tracks.isEmpty {
-                        let ids = detail.playlist.trackIds.map(\.id)
-                        tracks = (try? await NeteaseAPI.songDetails(ids: Array(ids.prefix(500))))?.songs ?? []
-                    }
-                }
-                if !tracks.isEmpty {
-                    chartFullTracks[chartID] = tracks
-                }
-            }
-            if tracks.isEmpty {
-                tracks = model.chartPreviews[chartID] ?? []
-            }
-            guard !tracks.isEmpty else { return }
-            player.play(tracks: tracks, source: .playlist(chartID), startAt: track,
-                        context: .playlist(id: chartID, name: chartName))
-        }
-    }
-
-    /// 根据你喜爱的歌曲为你推荐：红心歌曲的相似歌曲列表。
-    private var likedSimilarSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            SectionHeader(title: "根据你喜爱的歌曲为你推荐")
-                .padding(.horizontal, Theme.Layout.contentInset)
-            VStack(spacing: 0) {
-                ForEach(Array(model.likedSimilarTracks.prefix(8).enumerated()),
-                        id: \.element.playbackKey) { index, track in
-                    likedSimilarRow(track, queue: model.likedSimilarTracks)
-                    if index < min(model.likedSimilarTracks.count, 8) - 1 {
-                        Divider().padding(.leading, 72)
-                    }
-                }
-            }
-            .padding(.horizontal, Theme.Layout.contentInset)
-        }
-        .padding(.top, 16)
-    }
-
-    private func likedSimilarRow(_ track: Track, queue: [Track]) -> some View {
-        Button {
-            player.play(tracks: queue, source: .none, startAt: track,
-                        context: nil)
-        } label: {
-            HStack(spacing: 10) {
-                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128))
-                    .frame(width: 44, height: 44)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(track.name)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(track.artistNames)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "play.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 30, height: 30)
-                    .background(Theme.accent.opacity(0.12), in: Circle())
-            }
-            .frame(height: 56)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("播放 \(track.name)")
-    }
-
-    // MARK: - Feature cards
-
-    private var featureCards: some View {
-        GeometryReader { geo in
-            let gap: CGFloat = 10
-            let dailyWidth = max((geo.size.width - gap) * 0.56, 168)
-            let sideWidth = max(geo.size.width - dailyWidth - gap, 118)
-            HStack(alignment: .top, spacing: gap) {
-                NavigationLink(value: Destination.daily) {
-                    FeatureCard(
-                        title: "每日推荐",
-                        subtitle: "根据你的口味生成",
-                        icon: "calendar",
-                        coverURL: model.dailyFirstCover?.resizedImageURL(512),
-                        showsDate: true,
-                        size: CGSize(width: dailyWidth, height: 148)
-                    )
-                    .libraryZoomSource(Destination.daily.zoomSourceID)
-                }
-                .buttonStyle(.plain)
-
-                VStack(spacing: gap) {
-                    Button {
-                        player.startFM()
-                    } label: {
-                        FeatureCard(
-                            title: "LX 漫游",
-                            subtitle: "按首页平台生成漫游队列",
-                            icon: "wave.3.right.circle.fill",
-                            coverURL: roamCovers.first,
-                            covers: roamCovers,
-                            gradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
-                                       Color(red: 0.36, green: 0.24, blue: 0.62)],
-                            size: CGSize(width: sideWidth, height: 69)
-                        )
-                    }
-                    .buttonStyle(.interactiveCard)
-
-                    Button {
-                        startHeartbeatMode()
-                    } label: {
-                        FeatureCard(
-                            title: "心动模式",
-                            subtitle: account.isLoggedIn ? "你的红心歌曲和相似推荐" : "登录后开启",
-                            icon: "heart.circle.fill",
-                            coverURL: heartbeatCovers.first,
-                            covers: heartbeatCovers,
-                            gradient: [Color(red: 0.85, green: 0.19, blue: 0.41),
-                                       Color(red: 0.98, green: 0.42, blue: 0.34)],
-                            size: CGSize(width: sideWidth, height: 69)
-                        )
-                    }
-                    .buttonStyle(.interactiveCard)
-                }
-            }
-        }
-        .frame(height: 148)
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.vertical, 6)
-    }
-
-    private func startHeartbeatMode() {
-        guard account.isLoggedIn else {
-            FeedbackCenter.shared.show(String(localized: "登录网易云后即可使用心动模式"), kind: .failure)
-            return
-        }
-        Task {
-            // 启动时账号资料可能还没同步完（likedSongsPlaylist / 红心歌单为空），
-            // 这里补拉一次，避免「刚进软件点心动模式没反应，切平台回来才好」。
-            if account.likedSongsPlaylist == nil || account.likedTrackIDs.isEmpty {
-                await account.refreshLibrary()
-            }
-            guard let likedList = account.likedSongsPlaylist else {
-                FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用，请稍后重试"), kind: .failure)
-                return
-            }
-            guard let seed = account.likedTrackIDs.randomElement() else {
-                FeedbackCenter.shared.show(String(localized: "先收藏一些喜欢的歌曲吧"), kind: .info)
-                return
-            }
-            do {
-                let tracks = try await NeteaseAPI.intelligenceList(songID: seed, playlistID: likedList.id)
-                guard !tracks.isEmpty else {
-                    FeedbackCenter.shared.show(String(localized: "心动模式暂时不可用"), kind: .failure)
-                    return
-                }
-                player.play(tracks: tracks, source: .playlist(likedList.id),
-                            context: .heartbeat)
-                FeedbackCenter.shared.show(String(localized: "已开启心动模式"), kind: .success)
-            } catch {
-                FeedbackCenter.shared.show(error.localizedDescription, kind: .failure)
-            }
-        }
-    }
-
-    // MARK: - Cards
-
-    private func playlistCard(_ playlist: PlaylistSummary) -> some View {
-        NavigationLink(value: Destination.playlist(playlist.id)) {
-            CoverCardBody(
-                coverURL: playlist.coverURL?.resizedImageURL(384),
-                title: playlist.name,
-                subtitle: playlist.copywriter,
-                playCount: playlist.playCount,
-                zoomSourceID: Destination.playlist(playlist.id).zoomSourceID
-            ) {
-                playPlaylist(playlist.id)
-            }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func albumCard(_ album: AlbumSummary) -> some View {
-        NavigationLink(value: Destination.album(album.id)) {
-            CoverCardBody(
-                coverURL: album.picUrl?.resizedImageURL(384),
-                title: album.name,
-                subtitle: album.artistName,
-                zoomSourceID: Destination.album(album.id).zoomSourceID
-            ) {
-                Task {
-                    if let detail = try? await NeteaseAPI.album(id: album.id) {
-                        player.play(tracks: detail.songs, source: .album(album.id),
-                                    context: .album(id: album.id, name: album.name))
-                    }
-                }
-            }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func artistCard(_ artist: ArtistSummary) -> some View {
-        NavigationLink(value: Destination.artist(artist.id)) {
-            VStack(spacing: 10) {
-                CachedAsyncImage(url: artist.picUrl?.resizedImageURL(256))
-                    .frame(width: 128, height: 128)
-                    .clipShape(Circle())
-                    .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
-                    .libraryZoomSource(Destination.artist(artist.id).zoomSourceID)
-                Text(artist.name)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-            }
-            .frame(width: 140)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func playPlaylist(_ id: Int) {
-        Task {
-            guard let detail = try? await NeteaseAPI.playlistDetail(id: id) else { return }
-            var tracks = detail.playlist.tracks
-            if tracks.isEmpty {
-                let ids = detail.playlist.trackIds.map(\.id)
-                tracks = (try? await NeteaseAPI.songDetails(ids: Array(ids.prefix(500))))?.songs ?? []
-            }
-            player.play(tracks: tracks, source: .playlist(id),
-                        context: .playlist(id: id, name: detail.playlist.name))
-        }
-    }
 }
 
-// MARK: - Feature card
+/// 关注歌手条目（推荐页横滑排与合并口径共用）。
+struct FollowedArtistEntry: Identifiable {
+    let id: String
+    let name: String
+    let avatarURL: String?
+    let subtitle: String
+    let destination: Destination
+}
 
-struct FeatureCard: View {
+// MARK: - 三卡片与发现页热议大卡共用的卡面语言（#120）
+
+/// 封面背景 + 底部渐隐交界 + 文字左下 + 裸播放键右下 +
+/// 平台标识右上。播放字形只是视觉：整卡点按由调用方
+/// 决定（心动/漫游整卡按钮；每日/热议叠透明播放点击区）。
+struct HeroPlayCard: View {
+    var eyebrow: String?
     let title: String
     let subtitle: String
-    let icon: String
     var coverURL: URL?
-    var covers: [URL] = []
-    var gradient: [Color] = [Color(red: 0.75, green: 0.16, blue: 0.22),
-                             Color(red: 0.95, green: 0.35, blue: 0.28)]
-    var showsDate = false
-    var size: CGSize = CGSize(width: 230, height: 132)
+    var fallbackGradient: [Color]
+    let platform: LXCatalogPlatform
+    var showsPlayGlyph: Bool = true
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            if covers.count > 1 {
-                RotatingCover(urls: covers)
-                    .frame(width: size.width, height: size.height)
-                LinearGradient(colors: [.black.opacity(0.1), .black.opacity(0.68)],
-                               startPoint: .top, endPoint: .bottom)
-            } else if let coverURL {
+            if let coverURL {
                 CachedAsyncImage(url: coverURL)
-                    .frame(width: size.width, height: size.height)
-                LinearGradient(colors: [.black.opacity(0.1), .black.opacity(0.68)],
-                               startPoint: .top, endPoint: .bottom)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
             } else {
-                LinearGradient(colors: gradient, startPoint: .topLeading, endPoint: .bottomTrailing)
+                LinearGradient(colors: fallbackGradient, startPoint: .topLeading, endPoint: .bottomTrailing)
                 RadialGradient(colors: [.white.opacity(0.18), .clear],
                                center: .topLeading, startRadius: 0, endRadius: 220)
             }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Group {
-                    if showsDate {
-                        dailyDateIcon
-                    } else {
-                        Image(systemName: icon)
-                            .font(.system(size: size.height < 90 ? 16 : 22, weight: .medium))
-                            .foregroundStyle(.white)
-                    }
+            // 渐隐交界：上部透明、底部压暗，文字与封面自然交界。
+            LinearGradient(colors: [.clear, .black.opacity(0.78)],
+                           startPoint: UnitPoint(x: 0.5, y: 0.35), endPoint: .bottom)
+            VStack(alignment: .leading, spacing: 2) {
+                if let eyebrow {
+                    Text(verbatim: eyebrow)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                Text(title)
-                    .font(.system(size: size.height < 90 ? 13 : 15, weight: .bold))
+                Text(verbatim: title)
+                    .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.75))
+                Text(verbatim: subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.8))
                     .lineLimit(1)
             }
-            .padding(size.height < 90 ? 10 : 14)
-            .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
+            .padding(.leading, 14)
+            .padding(.trailing, 58)
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            PlatformGlyph(platform: platform, size: 18)
+                .foregroundStyle(.white)
+                .padding(12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            if showsPlayGlyph {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.trailing, 18)
+                    .padding(.bottom, 14)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            }
         }
-        .frame(width: size.width, height: size.height)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
                 .strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
         )
         .contentShape(Rectangle())
-    }
-
-    /// 系统日历符号自带日期格点，看起来像背后的小白点。这里只画空框，日期居中。
-    private var dailyDateIcon: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .strokeBorder(.white, lineWidth: 1.4)
-            VStack(spacing: 0) {
-                Capsule()
-                    .fill(.white)
-                    .frame(width: 10, height: 1.6)
-                    .offset(y: -7)
-                Text("\(Calendar.current.component(.day, from: .now))")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.white)
-                    .offset(y: 1)
-            }
-        }
-        .frame(width: 22, height: 22)
+        .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
     }
 }
+
+/// 两页统一分区头：纯文字标题 + 右侧入口（圆箭头/查看全部）。
+struct HomeSectionHeader<Trailing: View>: View {
+    let title: LocalizedStringKey
+    @ViewBuilder var trailing: () -> Trailing
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text(title)
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(.primary)
+            Spacer(minLength: 0)
+            trailing()
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+}
+
+extension HomeSectionHeader where Trailing == EmptyView {
+    init(title: LocalizedStringKey) {
+        self.init(title: title) { EmptyView() }
+    }
+}
+
+/// 两页横滑排：LazyHStack 真懒加载、行高固定（审计 #6），
+/// 两端留白与 Shelf 同口径。
+struct HorizontalShelfRow<Content: View>: View {
+    var rowHeight: CGFloat
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 12) {
+                edgeInset
+                content()
+                edgeInset
+            }
+            .frame(height: rowHeight)
+            .padding(.vertical, 4)
+        }
+        .compatScrollClipDisabled()
+    }
+
+    private var edgeInset: some View {
+        Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
+    }
+}
+
+// MARK: - 根据你喜爱的歌曲推荐（每列 3 首横滑翻列）
+
+/// 推荐理由行：Equatable 只比 key + 展示字段（审计 #3），
+/// 播放状态经快照以值传入，未变化的行不重绘。
+struct LikedSimilarTrackRow: View, Equatable {
+    let track: Track
+    var reason: String?
+    var isCurrent = false
+    var isPlayingCurrent = false
+    let action: () -> Void
+
+    static func == (lhs: LikedSimilarTrackRow, rhs: LikedSimilarTrackRow) -> Bool {
+        lhs.track.playbackKey == rhs.track.playbackKey
+            && lhs.track.name == rhs.track.name
+            && lhs.track.artistNames == rhs.track.artistNames
+            && lhs.track.album.picUrl == rhs.track.album.picUrl
+            && lhs.reason == rhs.reason
+            && lhs.isCurrent == rhs.isCurrent
+            && lhs.isPlayingCurrent == rhs.isPlayingCurrent
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160))
+                    .frame(width: 52, height: 52)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(track.name)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(isCurrent ? Theme.accent : .primary)
+                        .lineLimit(1)
+                    Text(reason ?? track.artistNames)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if isCurrent {
+                    Image(systemName: isPlayingCurrent ? "speaker.wave.2.fill" : "pause.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+            .frame(height: 64)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
+    }
+}
+
+/// 分页状态（currentPage）收在本子树内（审计 #1 口径）：
+/// 横滑翻列只重算本区，页面 body 不随滚动帧重算。
+struct LikedSimilarPagerSection: View {
+    let tracks: [Track]
+    let seedNames: [String: String]
+    let currentKey: String?
+    let isPlaying: Bool
+    let onPlay: (Track) -> Void
+
+    @State private var currentPage: Int? = 0
+    /// 分组结果缓存：曲目变化时重算，不在 body 内现算。
+    @State private var pages: [[Track]] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "根据你喜爱的歌曲推荐") {
+                NavigationLink(destination: LikedSimilarAllView()) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Color.secondary.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: "查看全部推荐歌曲"))
+            }
+            pager
+            if pages.count > 1 {
+                HStack(spacing: 5) {
+                    ForEach(pages.indices, id: \.self) { index in
+                        Circle()
+                            .fill(index == (currentPage ?? 0) ? Color.primary : Color.secondary.opacity(0.35))
+                            .frame(width: 6, height: 6)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 2)
+            }
+        }
+        .task(id: tracks.map(\.playbackKey)) {
+            pages = stride(from: 0, to: tracks.count, by: 3).map { start in
+                Array(tracks[start..<min(start + 3, tracks.count)])
+            }
+            currentPage = 0
+        }
+    }
+
+    @ViewBuilder
+    private var pager: some View {
+        GeometryReader { geo in
+            let pageWidth = max(geo.size.width - Theme.Layout.contentInset * 2 - 28, 220)
+            if #available(iOS 17.0, macOS 14.0, *) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    pageStack(pageWidth: pageWidth)
+                        .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.viewAligned)
+                .scrollPosition(id: $currentPage)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    pageStack(pageWidth: pageWidth)
+                }
+            }
+        }
+        .frame(height: 196)
+    }
+
+    private func pageStack(pageWidth: CGFloat) -> some View {
+        LazyHStack(alignment: .top, spacing: 12) {
+            ForEach(Array(pages.enumerated()), id: \.offset) { index, pageTracks in
+                VStack(spacing: 0) {
+                    ForEach(pageTracks, id: \.playbackKey) { track in
+                        LikedSimilarTrackRow(
+                            track: track,
+                            reason: seedNames[track.playbackKey],
+                            isCurrent: track.playbackKey == currentKey,
+                            isPlayingCurrent: track.playbackKey == currentKey && isPlaying
+                        ) {
+                            onPlay(track)
+                        }
+                        .equatable()
+                    }
+                }
+                .frame(width: pageWidth)
+                .id(index)
+            }
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .padding(.vertical, 2)
+    }
+}
+
+/// 「根据你喜爱的歌曲推荐」全部列表（圆箭头入口）。
+struct LikedSimilarAllView: View {
+    @StateObject private var model = HomeViewModel.shared
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+
+    private var tracks: [Track] {
+        model.activeMode == .lx && model.activePlatform != .wy
+            ? model.lxLikedSimilarTracks
+            : model.likedSimilarTracks
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(tracks, id: \.playbackKey) { track in
+                    LikedSimilarTrackRow(
+                        track: track,
+                        reason: model.likedSimilarSeedNames[track.playbackKey],
+                        isCurrent: track.playbackKey == playback.currentKey,
+                        isPlayingCurrent: track.playbackKey == playback.currentKey && playback.isPlaying
+                    ) {
+                        PlayerService.shared.play(tracks: tracks, source: .none,
+                                                  startAt: track, context: nil)
+                    }
+                    .equatable()
+                }
+                PlayerClearanceSpacer()
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, 8)
+        }
+        .navigationTitle("根据你喜爱的歌曲推荐")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 推荐歌单卡（Equatable 只比展示字段，审计 #3）
+
+@MainActor
+func playNetEasePlaylist(id: Int) {
+    Task {
+        guard let detail = try? await NeteaseAPI.playlistDetail(id: id) else { return }
+        var tracks = detail.playlist.tracks
+        if tracks.isEmpty {
+            let ids = detail.playlist.trackIds.map(\.id)
+            tracks = (try? await NeteaseAPI.songDetails(ids: Array(ids.prefix(500))))?.songs ?? []
+        }
+        guard !tracks.isEmpty else { return }
+        PlayerService.shared.play(tracks: tracks, source: .playlist(id),
+                                  context: .playlist(id: id, name: detail.playlist.name))
+    }
+}
+
+struct NetEasePlaylistCard: View, Equatable {
+    let playlist: PlaylistSummary
+
+    static func == (lhs: NetEasePlaylistCard, rhs: NetEasePlaylistCard) -> Bool {
+        lhs.playlist.id == rhs.playlist.id
+            && lhs.playlist.name == rhs.playlist.name
+            && lhs.playlist.copywriter == rhs.playlist.copywriter
+            && lhs.playlist.playCount == rhs.playlist.playCount
+            && lhs.playlist.coverURL == rhs.playlist.coverURL
+    }
+
+    var body: some View {
+        NavigationLink(value: Destination.playlist(playlist.id)) {
+            CoverCardBody(
+                coverURL: playlist.coverURL?.resizedImageURL(480),
+                title: playlist.name,
+                subtitle: playlist.copywriter,
+                playCount: playlist.playCount,
+                compactText: true,
+                zoomSourceID: Destination.playlist(playlist.id).zoomSourceID
+            ) {
+                playNetEasePlaylist(id: playlist.id)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct RadarPlaylistCard: View, Equatable {
+    let radar: RadarPlaylist
+
+    static func == (lhs: RadarPlaylistCard, rhs: RadarPlaylistCard) -> Bool {
+        lhs.radar.id == rhs.radar.id
+            && lhs.radar.title == rhs.radar.title
+            && lhs.radar.subtitle == rhs.radar.subtitle
+            && lhs.radar.coverURL == rhs.radar.coverURL
+    }
+
+    var body: some View {
+        NavigationLink(value: Destination.playlist(radar.id)) {
+            CoverCardBody(
+                coverURL: radar.coverURL?.resizedImageURL(480),
+                title: radar.title,
+                subtitle: radar.subtitle,
+                compactText: true,
+                zoomSourceID: Destination.playlist(radar.id).zoomSourceID
+            ) {
+                playNetEasePlaylist(id: radar.id)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct LXPlaylistCard: View, Equatable {
+    let playlist: LXPlaylistSummary
+
+    static func == (lhs: LXPlaylistCard, rhs: LXPlaylistCard) -> Bool {
+        lhs.playlist.id == rhs.playlist.id
+            && lhs.playlist.source == rhs.playlist.source
+            && lhs.playlist.name == rhs.playlist.name
+            && lhs.playlist.author == rhs.playlist.author
+            && lhs.playlist.playCount == rhs.playlist.playCount
+            && lhs.playlist.coverURL == rhs.playlist.coverURL
+    }
+
+    var body: some View {
+        let destination = Destination.lxPlaylist(source: playlist.source, id: playlist.id)
+        return NavigationLink(value: destination) {
+            CoverCardBody(
+                coverURL: playlist.coverURL?.resizedImageURL(480),
+                title: playlist.name,
+                subtitle: playlist.author ?? "",
+                playCount: playlist.playCount,
+                compactText: true,
+                zoomSourceID: destination.zoomSourceID
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// 「推荐歌单」查看全部：雷达打头 + 推荐歌单全量网格。
+struct HomePlaylistsAllView: View {
+    @StateObject private var model = HomeViewModel.shared
+
+    private var isNetEaseHome: Bool {
+        model.activeMode == .netease || model.activePlatform == .wy
+    }
+
+    private var lxPlaylists: [LXPlaylistSummary] {
+        var seen = Set<String>()
+        return (model.lxHotPlaylists + model.lxRecommendPlaylists)
+            .filter { seen.insert($0.id).inserted }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                if isNetEaseHome {
+                    CardGrid {
+                        ForEach(model.radarPlaylists) { radar in
+                            RadarPlaylistCard(radar: radar).equatable()
+                        }
+                        ForEach(model.recommendPlaylists) { playlist in
+                            NetEasePlaylistCard(playlist: playlist).equatable()
+                        }
+                    }
+                } else {
+                    CardGrid {
+                        ForEach(lxPlaylists) { playlist in
+                            LXPlaylistCard(playlist: playlist).equatable()
+                        }
+                    }
+                }
+                PlayerClearanceSpacer()
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, 8)
+        }
+        .navigationTitle("推荐歌单")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 圆头像歌手格（关注的歌手 / 热门歌手共用）
+
+struct ArtistCircleCell: View, Equatable {
+    let name: String
+    var avatarURL: URL?
+    var subtitle: String?
+    var zoomSourceID: String?
+
+    static func == (lhs: ArtistCircleCell, rhs: ArtistCircleCell) -> Bool {
+        lhs.name == rhs.name
+            && lhs.avatarURL == rhs.avatarURL
+            && lhs.subtitle == rhs.subtitle
+            && lhs.zoomSourceID == rhs.zoomSourceID
+    }
+
+    var body: some View {
+        VStack(spacing: 5) {
+            CachedAsyncImage(url: avatarURL)
+                .frame(width: 72, height: 72)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+                .libraryZoomSource(zoomSourceID)
+            VStack(spacing: 1) {
+                Text(name)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(subtitle?.isEmpty == false ? subtitle! : " ")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(width: 84)
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - 带名次的歌曲行（发现页榜单卡共用）
+
+struct RankedTrackRow: View, Equatable {
+    let track: Track
+    let rank: Int
+    var coverSize: CGFloat = 36
+    var isCurrent = false
+    var isPlayingCurrent = false
+    let action: () -> Void
+
+    static func == (lhs: RankedTrackRow, rhs: RankedTrackRow) -> Bool {
+        lhs.track.playbackKey == rhs.track.playbackKey
+            && lhs.track.name == rhs.track.name
+            && lhs.track.artistNames == rhs.track.artistNames
+            && lhs.track.album.picUrl == rhs.track.album.picUrl
+            && lhs.rank == rhs.rank
+            && lhs.coverSize == rhs.coverSize
+            && lhs.isCurrent == rhs.isCurrent
+            && lhs.isPlayingCurrent == rhs.isPlayingCurrent
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text("\(rank)")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(rank == 1 ? Theme.accent : .secondary)
+                    .frame(width: 16)
+                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128))
+                    .frame(width: coverSize, height: coverSize)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(track.name)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(isCurrent ? Theme.accent : .primary)
+                        .lineLimit(1)
+                    Text(track.artistNames)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if isCurrent {
+                    Image(systemName: isPlayingCurrent ? "speaker.wave.2.fill" : "pause.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+            .frame(height: coverSize + 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
+    }
+}
+
+// MARK: - Cover card
 
 /// Card body without its own Button wrapper (for use inside NavigationLink).
 struct CoverCardBody: View {
@@ -2311,6 +2475,9 @@ struct CoverCardBody: View {
     var playCount: Int = 0
     var size: CGFloat = Theme.Layout.cardSize
     var covers: [URL] = []
+    /// 紧凑两行文字（#120 两页口径）：歌单名一行截断、
+    /// 与灰注行距收紧；默认关，其他页面版式不变。
+    var compactText = false
     /// zoom 转场源 ID：登记在封面图上（形变只动封面、不带
     /// 标题文字）；nil 时不登记。声明在 onPlay 之前，调用处
     /// 可同时传 zoomSourceID 与尾随 onPlay 闭包。
@@ -2321,7 +2488,7 @@ struct CoverCardBody: View {
     @Environment(\.flexibleCardWidth) private var flexibleWidth
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: compactText ? 5 : 8) {
             ZStack(alignment: .bottomLeading) {
                 artwork
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
@@ -2345,15 +2512,19 @@ struct CoverCardBody: View {
             // line up on the shelf no matter how many title lines or whether there is a subtitle.
             Text(title)
                 .font(.system(size: 13, weight: .medium))
-                .lineLimit(2)
+                .lineLimit(compactText ? 1 : 2)
                 .multilineTextAlignment(.leading)
                 .foregroundStyle(.primary)
-                .frame(maxWidth: flexibleWidth ? .infinity : size, minHeight: 34, maxHeight: 34, alignment: .topLeading)
+                .frame(maxWidth: flexibleWidth ? .infinity : size,
+                       minHeight: compactText ? 16 : 34, maxHeight: compactText ? 16 : 34,
+                       alignment: .topLeading)
             Text((subtitle?.isEmpty == false) ? subtitle! : " ")
                 .font(.system(size: 11))
                 .lineLimit(1)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: flexibleWidth ? .infinity : size, minHeight: 14, maxHeight: 14, alignment: .topLeading)
+                .frame(maxWidth: flexibleWidth ? .infinity : size,
+                       minHeight: compactText ? 13 : 14, maxHeight: compactText ? 13 : 14,
+                       alignment: .topLeading)
         }
         .frame(maxWidth: flexibleWidth ? .infinity : size, alignment: .leading)
         // Pin every card to the top of its shelf row; cards with a one-line title
