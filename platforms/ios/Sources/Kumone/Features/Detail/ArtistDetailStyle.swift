@@ -143,10 +143,11 @@ extension View {
     /// 封面高度（min(pageWidth, 560)）为标尺，滚到封面
     /// 45% 起、190pt 内渐完。挂在详情页 ScrollView 上，
     /// 与 detailFullBleedScroll 叠加使用。positionsTopBar
-    /// 为 true 时宿主负责顶栏定位（状态栏顶 +6、水平 16、
-    /// 页宽），与原「padding(.top, 6) + detailTopBarAnchored
-    /// + padding(.horizontal, 16) + frame(width:)」等价；
-    /// false 时顶栏构建方自理定位（每日推荐的渐隐背板）。
+    /// 为 true 时宿主负责顶栏定位：按全局坐标把顶栏钉在
+    /// 状态栏顶 +6、水平 16、页宽（与 #120 前「安全区
+    /// 顶 +6 再锚定上移」的落点一致）；false 时顶栏
+    /// 构建方自理定位，宿主只把其上沿归零到屏幕上沿
+    /// （每日推荐的渐隐背板）。
     func detailTopBarCollapseHost<TopBar: View>(
         pageWidth: CGFloat,
         safeAreaTop: CGFloat,
@@ -187,18 +188,35 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
     @State private var progress: CGFloat = 0
     @Environment(\.detailTopBarInset) private var statusBarInset
 
+    /// 顶栏目标行位（屏幕坐标）：状态栏顶 +6。注入值
+    /// 缺失时以页面安全区顶减导航栏高 44 兜底（隐藏
+    /// 导航栏的详情页安全区顶含导航栏贡献）。
+    private var targetTop: CGFloat {
+        (statusBarInset ?? max(safeAreaTop - 44, 0)) + 6
+    }
+
     func body(content: Content) -> some View {
         scrollTracked(content)
             .overlay(alignment: .top) {
-                if positionsTopBar {
-                    // 与原锚定等价：滚动区帧已全出血到屏幕
-                    // 上沿，顶栏落在状态栏顶 +6 的正常行位。
-                    topBar(progress)
-                        .padding(.top, (statusBarInset ?? safeAreaTop) + 6)
-                        .padding(.horizontal, 16)
-                        .frame(width: pageWidth)
-                } else {
-                    topBar(progress)
+                // 按全局坐标定位，不依赖 overlay 的安全区
+                // 语义：overlay 内容实际落点比滚动区帧上沿
+                // 低一个导航栏高（44pt），直接 padding
+                // 状态栏 inset 会把顶栏压低 44pt、与播放
+                // 键行重叠（#121 真机错位根因）。量出
+                // overlay 帧的全局上沿再补差，落点恒为
+                // 状态栏顶 +6。
+                GeometryReader { geometry in
+                    if positionsTopBar {
+                        topBar(progress)
+                            .padding(.top, targetTop - geometry.frame(in: .global).minY)
+                            .padding(.horizontal, 16)
+                            .frame(width: pageWidth)
+                    } else {
+                        // 背板类顶栏（每日推荐）：背板顶须贴
+                        // 屏幕上沿，同样按全局坐标归零。
+                        topBar(progress)
+                            .offset(y: -geometry.frame(in: .global).minY)
+                    }
                 }
             }
     }

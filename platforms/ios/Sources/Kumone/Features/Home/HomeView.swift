@@ -1746,15 +1746,18 @@ struct HomeView: View {
     private func heroCards(width: CGFloat) -> some View {
         let gap: CGFloat = 10
         let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
-        let side = min(max((contentWidth - gap) * 0.52, 150), 190)
+        // 心动卡缩小为较窄卡、LX 漫游拉伸成长方形补齐
+        // 整行（#121 追加定版）：两卡同高，心动约占行宽
+        // 42%、LX 占剩余宽度，整行排满。
+        let rowWidth = max(contentWidth - gap, 0)
+        let heartbeatWidth = min(max(rowWidth * 0.42, 136), 164)
+        let rowHeight = min(max(rowWidth * 0.40, 136), 156)
         return VStack(spacing: gap) {
             dailyHeroCard
-                .frame(height: 150)
             HStack(alignment: .top, spacing: gap) {
-                heartbeatHeroCard
-                    .frame(width: side, height: side)
-                roamHeroCard
-                    .frame(height: side)
+                heartbeatHeroCard(height: rowHeight)
+                    .frame(width: heartbeatWidth)
+                roamHeroCard(height: rowHeight)
             }
         }
         .padding(.horizontal, Theme.Layout.contentInset)
@@ -1788,6 +1791,7 @@ struct HomeView: View {
                     fallbackGradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
                                        Color(red: 0.36, green: 0.24, blue: 0.62)],
                     platform: model.activePlatform,
+                    height: 150,
                     showsPlayGlyph: showsDailyPlayButton
                 )
                 .libraryZoomSource(Destination.daily.zoomSourceID)
@@ -1846,7 +1850,7 @@ struct HomeView: View {
         isNetEaseHome ? account.isLoggedIn : lxHeartbeatHasSeeds
     }
 
-    private var heartbeatHeroCard: some View {
+    private func heartbeatHeroCard(height: CGFloat) -> some View {
         Button {
             // 心动播放中再点 = 换种子重播（start 内部每次
             // 重新取种子）；未播时点按开播。
@@ -1864,13 +1868,14 @@ struct HomeView: View {
                 fallbackGradient: [Color(red: 0.85, green: 0.19, blue: 0.41),
                                    Color(red: 0.98, green: 0.42, blue: 0.34)],
                 platform: model.activePlatform,
+                height: height,
                 showsPlayGlyph: showsHeartbeatPlayGlyph
             )
         }
         .buttonStyle(.interactiveCard)
     }
 
-    private var roamHeroCard: some View {
+    private func roamHeroCard(height: CGFloat) -> some View {
         Button {
             player.startFM()
         } label: {
@@ -1882,6 +1887,7 @@ struct HomeView: View {
                 fallbackGradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
                                    Color(red: 0.36, green: 0.24, blue: 0.62)],
                 platform: model.activePlatform,
+                height: height,
                 showsPlayGlyph: true
             )
         }
@@ -1973,7 +1979,10 @@ struct HomeView: View {
     private var followedArtistsSection: some View {
         VStack(alignment: .leading, spacing: 4) {
             HomeSectionHeader(title: "关注的歌手") {
-                NavigationLink(value: Destination.collections) {
+                NavigationLink(destination: FollowedArtistsAllView(
+                    entries: $followedEntries,
+                    menuModel: { entry in followedArtistMenuModel(entry) }
+                )) {
                     Text("查看全部")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -2200,19 +2209,29 @@ struct HeroPlayCard: View {
     var coverURL: URL?
     var fallbackGradient: [Color]
     let platform: LXCatalogPlatform
+    /// 卡片确切高度：由调用方定死（每日 150、心动/漫游
+    /// 正方形边长、热议 170）。卡面内部以 GeometryReader
+    /// 按此高度约束封面图，绝不依赖父级 proposal——
+    /// NavigationLink 标签拿到的是 ideal-size 提议，
+    /// 只靠 frame(maxHeight:) 时方形封面会按宽度推出
+    /// 等高、溢出卡片盖住页面大标题（#121 根因）。
+    let height: CGFloat
     var showsPlayGlyph: Bool = true
 
     var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            if let coverURL {
-                CachedAsyncImage(url: coverURL)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-            } else {
-                LinearGradient(colors: fallbackGradient, startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [.white.opacity(0.18), .clear],
-                               center: .topLeading, startRadius: 0, endRadius: 220)
-            }
+        GeometryReader { geometry in
+            ZStack(alignment: .bottomLeading) {
+                if let coverURL {
+                    CachedAsyncImage(url: coverURL, maxPixelSize: 1024)
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .clipped()
+                } else {
+                    LinearGradient(colors: fallbackGradient, startPoint: .topLeading, endPoint: .bottomTrailing)
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                    RadialGradient(colors: [.white.opacity(0.18), .clear],
+                                   center: .topLeading, startRadius: 0, endRadius: 220)
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                }
             // 渐隐交界：上部透明、底部压暗，文字与封面自然交界。
             LinearGradient(colors: [.clear, .black.opacity(0.78)],
                            startPoint: UnitPoint(x: 0.5, y: 0.35), endPoint: .bottom)
@@ -2248,15 +2267,18 @@ struct HeroPlayCard: View {
                     .padding(.bottom, 14)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
             }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
+            )
+            .contentShape(Rectangle())
+            .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
-                .strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
-        )
-        .contentShape(Rectangle())
-        .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+        .frame(height: height)
     }
 }
 
@@ -2649,6 +2671,86 @@ struct HomePlaylistsAllView: View {
         }
         .navigationTitle("推荐歌单")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// 「关注的歌手」查看全部：只有歌手的列表页（#121）。
+/// 数据与推荐页关注歌手板块同源（官方+本地合并、最近
+/// 播放排序，经绑定跟随板块刷新）；行点按进歌手详情
+/// （zoom 形变保留），长按走现行歌手菜单。
+struct FollowedArtistsAllView: View {
+    @Binding var entries: [FollowedArtistEntry]
+    let menuModel: @MainActor (FollowedArtistEntry) -> ArtistMenuModel
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                if entries.isEmpty {
+                    EmptyStateView(icon: "person.crop.circle",
+                                   title: "暂无关注的歌手")
+                        .frame(minHeight: 260)
+                } else {
+                    ForEach(entries) { entry in
+                        FollowedArtistRow(entry: entry, menuModel: menuModel)
+                            .equatable()
+                    }
+                }
+                PlayerClearanceSpacer()
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, 8)
+        }
+        .navigationTitle("关注的歌手")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// 关注歌手列表行：头像 + 歌手名/灰注紧凑两行，
+/// Equatable 只比条目展示字段。
+private struct FollowedArtistRow: View, Equatable {
+    let entry: FollowedArtistEntry
+    let menuModel: @MainActor (FollowedArtistEntry) -> ArtistMenuModel
+
+    static func == (lhs: FollowedArtistRow, rhs: FollowedArtistRow) -> Bool {
+        lhs.entry.id == rhs.entry.id
+            && lhs.entry.name == rhs.entry.name
+            && lhs.entry.avatarURL == rhs.entry.avatarURL
+            && lhs.entry.subtitle == rhs.entry.subtitle
+            && lhs.entry.destination == rhs.entry.destination
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            NavigationLink(value: entry.destination) {
+                HStack(spacing: 12) {
+                    CachedAsyncImage(url: entry.avatarURL?.resizedImageURL(256), maxPixelSize: 256)
+                        .frame(width: 52, height: 52)
+                        .clipShape(Circle())
+                        .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+                        .libraryZoomSource(entry.destination.zoomSourceID)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(entry.name)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(entry.subtitle)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(height: 64)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .artistContextMenu(menuModel(entry))
+            Divider()
+                .padding(.leading, 64)
+        }
     }
 }
 

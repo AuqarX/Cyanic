@@ -817,6 +817,7 @@ struct DiscoverView: View {
                     fallbackGradient: [Color(red: 0.75, green: 0.16, blue: 0.22),
                                        Color(red: 0.95, green: 0.35, blue: 0.28)],
                     platform: home.activePlatform,
+                    height: 170,
                     showsPlayGlyph: true
                 )
                 .libraryZoomSource(Destination.toplist(chart.id).zoomSourceID)
@@ -850,6 +851,7 @@ struct DiscoverView: View {
                     fallbackGradient: [Color(red: 0.75, green: 0.16, blue: 0.22),
                                        Color(red: 0.95, green: 0.35, blue: 0.28)],
                     platform: home.activePlatform,
+                    height: 170,
                     showsPlayGlyph: true
                 )
                 .libraryZoomSource(Destination.lxPlaylist(source: chart.source, id: chart.id).zoomSourceID)
@@ -961,7 +963,6 @@ struct DiscoverView: View {
         }
         .padding(12)
         .frame(width: 232, alignment: .topLeading)
-        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private func lxChartCard(_ chart: LXPlaylistSummary) -> some View {
@@ -1001,7 +1002,6 @@ struct DiscoverView: View {
         }
         .padding(12)
         .frame(width: 232, alignment: .topLeading)
-        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private func refreshChartCaches() {
