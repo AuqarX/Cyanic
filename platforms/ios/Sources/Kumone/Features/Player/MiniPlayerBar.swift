@@ -305,7 +305,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     }
 
     private var artwork: some View {
-        CachedAsyncImage(url: artworkURL, animated: false)
+        CachedAsyncImage(url: artworkURL, animated: false, maxPixelSize: 128)
             .aspectRatio(1, contentMode: .fit)
             .frame(width: artworkSize, height: artworkSize)
             .clipShape(.rect(cornerRadius: isSidebarForm ? 6 : 7))

@@ -3,15 +3,16 @@ import SwiftUI
 // MARK: - 最近播放
 
 struct RecentsView: View {
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player: PlayerService { PlayerService.shared }
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
 
-    private var tracks: [Track] { player.recentTracks }
+    private var tracks: [Track] { playback.recentTracks }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: 16) {
                 HStack {
                     Text("按本机最近播放排序")
                         .font(.subheadline.weight(.semibold))
@@ -53,16 +54,18 @@ struct RecentsView: View {
     private var recordList: some View {
         LazyVStack(spacing: 1) {
             ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
-                let isCurrent = track.playbackKey == player.currentTrack?.playbackKey
+                let rowKey = track.playbackKey
+                let isCurrent = rowKey == playback.currentKey
                 TrackRow(
                     track: track,
+                    playbackKey: rowKey,
                     index: index + 1,
                     style: .compact,
                     isCurrent: isCurrent,
-                    isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
-                    servedQuality: isCurrent ? player.servedQuality : nil,
-                    isLocallyFavorite: favorites.contains(track),
-                    isCloudFavorite: cloudFavorites.displayContains(track),
+                    isPlayingCurrent: isCurrent && playback.isPlaying && !playback.showNowPlaying,
+                    servedQuality: isCurrent ? playback.servedQuality : nil,
+                    isLocallyFavorite: favorites.contains(key: rowKey),
+                    isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                     onPlayNext: { player.addToPlayNext(track) },
                     onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                 ) {
@@ -81,11 +84,11 @@ struct CloudView: View {
     @State private var sizeInfo: String?
     @State private var isLoading = true
 
-    @EnvironmentObject private var player: PlayerService
+    private var player: PlayerService { PlayerService.shared }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: 16) {
                 HStack {
                     if let sizeInfo {
                         Text(sizeInfo)

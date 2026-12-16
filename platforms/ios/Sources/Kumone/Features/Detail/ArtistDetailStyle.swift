@@ -136,13 +136,28 @@ extension View {
         modifier(DetailTopBarAnchorModifier(safeAreaTop: safeAreaTop))
     }
 
-    /// 详情页顶栏折叠进度上报：滚动越过封面区后进度 0→1，
-    /// ArtistTopBar 据此渐入渐隐背景层与折叠标题。以封面
-    /// 高度（min(pageWidth, 560)）为标尺：滚到封面中部开始、
-    /// 封面底边抵达顶栏时完成。挂在详情页 ScrollView 上，
-    /// 与 detailFullBleedScroll 叠加使用。
-    func detailTopBarCollapse(pageWidth: CGFloat, progress: Binding<CGFloat>) -> some View {
-        modifier(DetailTopBarCollapseModifier(pageWidth: pageWidth, progress: progress))
+    /// 详情页顶栏折叠宿主（性能治理，审计 #1）：折叠进度
+    /// 收进修饰符内部 @State 并由修饰符自己以 overlay 渲染
+    /// 顶栏，滚动每帧只重算顶栏子树，页面 body 与曲目列表
+    /// 不再随滚动帧整页重算。进度计算式与原口径一致：以
+    /// 封面高度（min(pageWidth, 560)）为标尺，滚到封面
+    /// 45% 起、190pt 内渐完。挂在详情页 ScrollView 上，
+    /// 与 detailFullBleedScroll 叠加使用。positionsTopBar
+    /// 为 true 时宿主负责顶栏定位（状态栏顶 +6、水平 16、
+    /// 页宽），与原「padding(.top, 6) + detailTopBarAnchored
+    /// + padding(.horizontal, 16) + frame(width:)」等价；
+    /// false 时顶栏构建方自理定位（每日推荐的渐隐背板）。
+    func detailTopBarCollapseHost<TopBar: View>(
+        pageWidth: CGFloat,
+        safeAreaTop: CGFloat,
+        positionsTopBar: Bool = true,
+        @ViewBuilder topBar: @escaping (CGFloat) -> TopBar
+    ) -> some View {
+        modifier(DetailTopBarHostModifier(
+            pageWidth: pageWidth,
+            safeAreaTop: safeAreaTop,
+            positionsTopBar: positionsTopBar,
+            topBar: topBar))
     }
 
     /// 系统导航栏详情页（最近播放、社交列表等）的顶栏渐隐：
@@ -162,11 +177,34 @@ extension View {
     }
 }
 
-private struct DetailTopBarCollapseModifier: ViewModifier {
+private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
     let pageWidth: CGFloat
-    @Binding var progress: CGFloat
+    let safeAreaTop: CGFloat
+    let positionsTopBar: Bool
+    @ViewBuilder let topBar: (CGFloat) -> TopBar
+
+    /// 折叠进度只活在宿主内部：滚动帧只失效顶栏子树。
+    @State private var progress: CGFloat = 0
+    @Environment(\.detailTopBarInset) private var statusBarInset
 
     func body(content: Content) -> some View {
+        scrollTracked(content)
+            .overlay(alignment: .top) {
+                if positionsTopBar {
+                    // 与原锚定等价：滚动区帧已全出血到屏幕
+                    // 上沿，顶栏落在状态栏顶 +6 的正常行位。
+                    topBar(progress)
+                        .padding(.top, (statusBarInset ?? safeAreaTop) + 6)
+                        .padding(.horizontal, 16)
+                        .frame(width: pageWidth)
+                } else {
+                    topBar(progress)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func scrollTracked(_ content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
             content.onScrollGeometryChange(for: CGFloat.self, of: { geometry in
                 geometry.contentOffset.y + geometry.contentInsets.top
@@ -617,6 +655,8 @@ struct ArtistLatestReleaseCard: View {
     @Environment(\.detailInk) private var ink
 
     let album: AlbumSummary
+    /// 长按菜单「前往艺人」目标（歌手页传入；未知时不给）。
+    var artistDestination: Destination? = nil
 
     var body: some View {
         NavigationLink(value: Destination.album(album.id)) {
@@ -663,6 +703,7 @@ struct ArtistLatestReleaseCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.interactiveCard)
+        .collectionContextMenu(.netEaseAlbum(album, artistDestination: artistDestination))
     }
 }
 
@@ -673,6 +714,8 @@ struct ArtistAlbumShelfCard: View {
 
     let album: AlbumSummary
     var size: CGFloat = 152
+    /// 长按菜单「前往艺人」目标（歌手页传入；未知时不给）。
+    var artistDestination: Destination? = nil
 
     var body: some View {
         NavigationLink(value: Destination.album(album.id)) {
@@ -701,6 +744,7 @@ struct ArtistAlbumShelfCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.interactiveCard)
+        .collectionContextMenu(.netEaseAlbum(album, artistDestination: artistDestination))
     }
 }
 
@@ -1309,7 +1353,8 @@ struct ArtistAllSongsView: View {
     var context: PlayContext?
     var backgroundURL: URL?
 
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player: PlayerService { PlayerService.shared }
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
 
@@ -1318,14 +1363,15 @@ struct ArtistAllSongsView: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
-                        let isCurrent = track.playbackKey == player.currentTrack?.playbackKey
+                        let rowKey = track.playbackKey
+                        let isCurrent = rowKey == playback.currentKey
                         TrackRow(
-                            track: track, index: index + 1, style: .artist,
+                            track: track, playbackKey: rowKey, index: index + 1, style: .artist,
                             isCurrent: isCurrent,
-                            isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
-                            servedQuality: isCurrent ? player.servedQuality : nil,
-                            isLocallyFavorite: favorites.contains(track),
-                            isCloudFavorite: cloudFavorites.displayContains(track),
+                            isPlayingCurrent: isCurrent && playback.isPlaying && !playback.showNowPlaying,
+                            servedQuality: isCurrent ? playback.servedQuality : nil,
+                            isLocallyFavorite: favorites.contains(key: rowKey),
+                            isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                             onPlayNext: { player.addToPlayNext(track) },
                             onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                         ) {
@@ -1360,6 +1406,7 @@ struct ArtistAlbumGridView: View {
     let title: String
     let albums: [AlbumSummary]
     var backgroundURL: URL?
+    var artistDestination: Destination? = nil
 
     private let columns = [GridItem(.adaptive(minimum: 152), spacing: 18)]
 
@@ -1368,7 +1415,7 @@ struct ArtistAlbumGridView: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 22) {
                     ForEach(albums) { album in
-                        ArtistAlbumShelfCard(album: album)
+                        ArtistAlbumShelfCard(album: album, artistDestination: artistDestination)
                     }
                 }
                 .padding(.horizontal, 16)

@@ -163,7 +163,8 @@ struct LXArtistDetailView: View {
     var artistID: String? = nil
 
     @StateObject private var model = LXArtistDetailViewModel()
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player: PlayerService { PlayerService.shared }
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -174,8 +175,6 @@ struct LXArtistDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    /// 顶栏折叠进度（滚过封面区 0→1）：驱动渐隐顶栏背景与折叠标题。
-    @State private var topBarCollapse: CGFloat = 0
     @State private var showInfo = false
     @State private var showAllSongs = false
     /// Official artist id resolved from tracks / catalogue search when the
@@ -300,14 +299,14 @@ struct LXArtistDetailView: View {
                     .padding(.bottom, Theme.Layout.contentInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapse(pageWidth: geometry.size.width, progress: $topBarCollapse)
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
 
                 ArtistTopBar(
                     searchQuery: $searchQuery,
                     searchExpanded: $searchExpanded,
                     pageWidth: geometry.size.width,
                     title: artistName,
-                    collapseProgress: topBarCollapse,
+                    collapseProgress: progress,
                     shareContent: OfficialShareLinkBuilder.artistContent(
                         platform: source,
                         id: effectiveArtistID ?? "",
@@ -317,15 +316,7 @@ struct LXArtistDetailView: View {
                     menuItems: menuItems,
                     onBack: { dismiss() }
                 )
-                // 顶栏锚定状态栏顶：先按安全区顶留 6pt，再由
-                // detailTopBarAnchored 抵消安全区里多出的导航栏
-                // 高度（系统 TabView 下隐藏导航栏后 inset 不塌），
-                // 落在状态栏下方 6pt 的正常行位；背景仍全屏。
-                .padding(.top, 6)
-                .detailTopBarAnchored(safeAreaTop: geometry.safeAreaInsets.top)
-                .padding(.horizontal, 16)
-                .frame(width: geometry.size.width)
-                .zIndex(20)
+                }
             }
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { pageWidth = $0 }
@@ -595,6 +586,13 @@ struct LXArtistDetailView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .collectionContextMenu(.lxAlbum(
+                            source: source, id: album.id, name: album.name,
+                            artistName: album.artistName.isEmpty ? artistName : album.artistName,
+                            coverURL: album.coverURL,
+                            artistDestination: .lxArtist(
+                                source: source, name: artistName,
+                                avatarURL: nil, artistID: artistID)))
                     }
                 }
                 .padding(.horizontal, 16)
@@ -613,14 +611,15 @@ struct LXArtistDetailView: View {
 
             LazyVStack(spacing: 0) {
                 ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
-                    let isCurrent = track.playbackKey == player.currentTrack?.playbackKey
+                    let rowKey = track.playbackKey
+                    let isCurrent = rowKey == playback.currentKey
                     TrackRow(
-                        track: track, index: index + 1, style: .artist,
+                        track: track, playbackKey: rowKey, index: index + 1, style: .artist,
                         isCurrent: isCurrent,
-                        isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
-                        servedQuality: isCurrent ? player.servedQuality : nil,
-                        isLocallyFavorite: favorites.contains(track),
-                        isCloudFavorite: cloudFavorites.displayContains(track),
+                        isPlayingCurrent: isCurrent && playback.isPlaying && !playback.showNowPlaying,
+                        servedQuality: isCurrent ? playback.servedQuality : nil,
+                        isLocallyFavorite: favorites.contains(key: rowKey),
+                        isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                         onPlayNext: { player.addToPlayNext(track) },
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {

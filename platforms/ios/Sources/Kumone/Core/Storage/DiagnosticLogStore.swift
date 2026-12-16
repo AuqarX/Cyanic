@@ -37,6 +37,13 @@ final class DiagnosticLogStore: ObservableObject {
 
     private let fileManager = FileManager.default
     private let maxEntries = 500
+    /// 文本日志的串行后台写队列（性能治理，审计 #8）：
+    /// append 只攒行进缓冲，格式化与 FileHandle 写都在
+    /// 后台批量执行，滚动路径不再同步写文件。分享取
+    /// 文件前经 currentLogFileURL 同步刷盘，不丢行。
+    private let textLogQueue = DispatchQueue(label: "moumusic.diagnostics.textlog", qos: .utility)
+    private var pendingTextEntries: [Entry] = []
+    private var textFlushTask: Task<Void, Never>?
     /// JSON 全量落盘的合并任务：切歌突发十余次 append
     /// 此前每次都编码最多 500 条全量原子写。
     private var persistTask: Task<Void, Never>?
@@ -79,9 +86,14 @@ final class DiagnosticLogStore: ObservableObject {
     func clear() {
         persistTask?.cancel()
         persistTask = nil
+        textFlushTask?.cancel()
+        textFlushTask = nil
+        pendingTextEntries.removeAll()
         entries.removeAll(keepingCapacity: false)
-        try? fileManager.removeItem(at: fileURL)
-        try? fileManager.removeItem(at: logsDirectory)
+        textLogQueue.sync {
+            try? fileManager.removeItem(at: fileURL)
+            try? fileManager.removeItem(at: logsDirectory)
+        }
     }
 
     /// 落盘目录：App 的 Documents/EchoLogs。Info.plist 已开启
@@ -95,7 +107,9 @@ final class DiagnosticLogStore: ObservableObject {
     }
 
     /// 按天滚动的纯文本日志，分享时直接给这个文件。
+    /// 取文件前先把缓冲刷盘，保证分享到的不丢行。
     var currentLogFileURL: URL {
+        flushTextLogSync()
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .current
@@ -114,27 +128,72 @@ final class DiagnosticLogStore: ObservableObject {
         return (try? encoder.encode(entries)) ?? Data("[]".utf8)
     }
 
-    /// 把一条记录追加到当天的文本日志；单文件超过 5MB 时换新文件，
-    /// 只保留最近 7 天，避免长期占用用户空间。
+    /// 把一条记录追加到当天的文本日志：主线程只攒缓冲，
+    /// 格式化与写文件在后台串行队列批量执行（1 秒合并
+    /// 窗口）；单文件超过 5MB 时换新文件，只保留最近
+    /// 7 天（修剪随 JSON 合并落盘执行）。
     private func appendTextLog(_ entry: Entry) {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .current
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        var line = "[\(formatter.string(from: entry.date))] [\(entry.level.rawValue.uppercased())] [\(entry.category)] \(entry.message)\n"
-        if let detail = entry.detail {
-            for part in detail.split(separator: "\n") {
-                line += "    \(part)\n"
-            }
+        pendingTextEntries.append(entry)
+        guard textFlushTask == nil else { return }
+        textFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self else { return }
+            self.textFlushTask = nil
+            self.flushTextLog()
         }
-        guard let data = line.data(using: .utf8) else { return }
-        let url = currentLogFileURL
+    }
+
+    private func flushTextLog() {
+        guard !pendingTextEntries.isEmpty else { return }
+        let batch = pendingTextEntries
+        pendingTextEntries.removeAll()
+        let directory = logsDirectory
+        textLogQueue.async {
+            Self.writeTextEntries(batch, in: directory)
+        }
+    }
+
+    private func flushTextLogSync() {
+        guard !pendingTextEntries.isEmpty else { return }
+        let batch = pendingTextEntries
+        pendingTextEntries.removeAll()
+        let directory = logsDirectory
+        textLogQueue.sync {
+            Self.writeTextEntries(batch, in: directory)
+        }
+    }
+
+    private nonisolated static func writeTextEntries(_ batch: [Entry], in directory: URL) {
+        let fileManager = FileManager.default
+        let dayFormatter = DateFormatter()
+        dayFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dayFormatter.timeZone = .current
+        dayFormatter.dateFormat = "yyyyMMdd"
+        let url = directory.appendingPathComponent(
+            "Echo-\(dayFormatter.string(from: Date())).log")
+        if !fileManager.fileExists(atPath: url.path) {
+            try? Data().write(to: url, options: .atomic)
+        }
         if let attributes = try? fileManager.attributesOfItem(atPath: url.path),
            let size = attributes[.size] as? Int, size > 5 * 1024 * 1024 {
             let archive = url.deletingPathExtension()
                 .appendingPathExtension("\(UUID().uuidString).log")
             try? fileManager.moveItem(at: url, to: archive)
         }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        var text = ""
+        for entry in batch {
+            text += "[\(formatter.string(from: entry.date))] [\(entry.level.rawValue.uppercased())] [\(entry.category)] \(entry.message)\n"
+            if let detail = entry.detail {
+                for part in detail.split(separator: "\n") {
+                    text += "    \(part)\n"
+                }
+            }
+        }
+        guard let data = text.data(using: .utf8) else { return }
         if fileManager.fileExists(atPath: url.path),
            let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
@@ -143,8 +202,6 @@ final class DiagnosticLogStore: ObservableObject {
         } else {
             try? data.write(to: url, options: .atomic)
         }
-        // 目录修剪不在逐条追加时做（每次都扫目录）：
-        // 由 schedulePersist 的合并落盘统一执行。
     }
 
     private func trimTextLogs() {
@@ -176,9 +233,14 @@ final class DiagnosticLogStore: ObservableObject {
     }
 
     private func save() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(entries) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        // 编码与写文件移出主线程（条目为 Sendable 值拷贝）。
+        let snapshot = entries
+        let url = fileURL
+        textLogQueue.async {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(snapshot) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
     }
 }

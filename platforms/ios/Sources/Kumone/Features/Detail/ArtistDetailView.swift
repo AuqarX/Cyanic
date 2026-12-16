@@ -18,13 +18,12 @@ struct ArtistDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    /// 顶栏折叠进度（滚过封面区 0→1）：驱动渐隐顶栏背景与折叠标题。
-    @State private var topBarCollapse: CGFloat = 0
     @Environment(\.detailInk) private var ink
     @State private var showInfo = false
     @State private var subpage: ArtistSubpage?
 
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player: PlayerService { PlayerService.shared }
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
@@ -87,7 +86,7 @@ struct ArtistDetailView: View {
                 ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 26) {
+                    LazyVStack(alignment: .leading, spacing: 26) {
                         if let artist {
                             content(artist, pageWidth: geometry.size.width)
                         } else if isLoading {
@@ -108,14 +107,14 @@ struct ArtistDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapse(pageWidth: geometry.size.width, progress: $topBarCollapse)
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
 
                 ArtistTopBar(
                     searchQuery: $searchQuery,
                     searchExpanded: $searchExpanded,
                     pageWidth: geometry.size.width,
                     title: artist?.name ?? "",
-                    collapseProgress: topBarCollapse,
+                    collapseProgress: progress,
                     showsActions: artist != nil,
                     shareContent: OfficialShareLinkBuilder.artistContent(
                         platform: .wy,
@@ -126,15 +125,7 @@ struct ArtistDetailView: View {
                     menuItems: menuItems,
                     onBack: { dismiss() }
                 )
-                // 顶栏锚定状态栏顶：先按安全区顶留 6pt，再由
-                // detailTopBarAnchored 抵消安全区里多出的导航栏
-                // 高度（系统 TabView 下隐藏导航栏后 inset 不塌），
-                // 落在状态栏下方 6pt 的正常行位；背景仍全屏。
-                .padding(.top, 6)
-                .detailTopBarAnchored(safeAreaTop: geometry.safeAreaInsets.top)
-                .padding(.horizontal, 16)
-                .frame(width: geometry.size.width)
-                .zIndex(20)
+                }
             }
             .onAppear { pageWidth = geometry.size.width }
             .onChange(of: geometry.size.width) { pageWidth = $0 }
@@ -170,7 +161,8 @@ struct ArtistDetailView: View {
                 ArtistAlbumGridView(
                     title: title,
                     albums: list,
-                    backgroundURL: artist?.picUrl?.resizedImageURL(512)
+                    backgroundURL: artist?.picUrl?.resizedImageURL(512),
+                    artistDestination: .artist(artistID)
                 )
             }
         }
@@ -252,7 +244,8 @@ struct ArtistDetailView: View {
             searchResults
         } else {
             if let latestRelease {
-                ArtistLatestReleaseCard(album: latestRelease)
+                ArtistLatestReleaseCard(album: latestRelease,
+                                        artistDestination: .artist(artistID))
                     .padding(.horizontal, 16)
             }
 
@@ -336,14 +329,15 @@ struct ArtistDetailView: View {
 
             LazyVStack(spacing: 0) {
                 ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
-                    let isCurrent = track.playbackKey == player.currentTrack?.playbackKey
+                    let rowKey = track.playbackKey
+                    let isCurrent = rowKey == playback.currentKey
                     TrackRow(
-                        track: track, index: index + 1, style: .artist,
+                        track: track, playbackKey: rowKey, index: index + 1, style: .artist,
                         isCurrent: isCurrent,
-                        isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
-                        servedQuality: isCurrent ? player.servedQuality : nil,
-                        isLocallyFavorite: favorites.contains(track),
-                        isCloudFavorite: cloudFavorites.displayContains(track),
+                        isPlayingCurrent: isCurrent && playback.isPlaying && !playback.showNowPlaying,
+                        servedQuality: isCurrent ? playback.servedQuality : nil,
+                        isLocallyFavorite: favorites.contains(key: rowKey),
+                        isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                         onPlayNext: { player.addToPlayNext(track) },
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
@@ -382,7 +376,8 @@ struct ArtistDetailView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 16) {
                     ForEach(list) { album in
-                        ArtistAlbumShelfCard(album: album)
+                        ArtistAlbumShelfCard(album: album,
+                                             artistDestination: .artist(artistID))
                     }
                 }
                 .padding(.horizontal, 16)
@@ -414,6 +409,40 @@ struct ArtistDetailView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.interactiveCard)
+                        .artistContextMenu(ArtistMenuModel(
+                            name: sim.name,
+                            avatarURL: sim.picUrl?.resizedImageURL(256),
+                            destination: .artist(sim.id),
+                            platform: .wy,
+                            artistID: String(sim.id),
+                            isFollowed: {
+                                OfficialCollectionsService.entityDisplayCollected(
+                                    kind: .artist, platform: .wy,
+                                    providerID: String(sim.id),
+                                    officialState: sim.followed)
+                            },
+                            toggleFollow: {
+                                let target = !OfficialCollectionsService.entityDisplayCollected(
+                                    kind: .artist, platform: .wy,
+                                    providerID: String(sim.id),
+                                    officialState: sim.followed)
+                                OfficialCollectionsService.setEntityCollected(
+                                    kind: .artist, platform: .wy,
+                                    providerID: String(sim.id),
+                                    name: sim.name, coverURL: sim.picUrl,
+                                    subtitle: LXCatalogPlatform.wy.displayName,
+                                    collected: target)
+                            },
+                            fetchHotTracks: {
+                                await ArtistHotTracks.fetch(
+                                    platform: .wy, name: sim.name,
+                                    artistID: String(sim.id))
+                            },
+                            shareContent: OfficialShareLinkBuilder.artistContent(
+                                platform: .wy, id: String(sim.id), name: sim.name,
+                                coverURL: sim.picUrl?.resizedImageURL(512)),
+                            playSource: .artist(sim.id),
+                            playContext: .artist(id: sim.id, name: sim.name)))
                     }
                 }
                 .padding(.horizontal, 16)

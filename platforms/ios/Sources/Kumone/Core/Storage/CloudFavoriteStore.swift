@@ -43,6 +43,22 @@ final class CloudFavoriteStore: ObservableObject {
         return contains(track)
     }
 
+    /// 行已算好 playbackKey 时的 O(1) 显示口径：云端 key
+    /// 由 playbackKey 直接派生（与 key(for:) 同源），不再
+    /// 为每行重复构造 playbackKey 与拆分字符串。
+    func displayContains(playbackKey: String, track: Track) -> Bool {
+        if PendingFavoriteSyncStore.shared.intent(playbackKey: playbackKey) == false {
+            return false
+        }
+        let key = Self.key(playbackKey: playbackKey, hash: track.sourceMetadata["hash"])
+        if keys.contains(key) { return true }
+        if key.hasPrefix("tx|") {
+            let numeric = track.sourceMetadata["id"] ?? (track.id > 0 ? String(track.id) : "")
+            if !numeric.isEmpty, keys.contains("tx|id:\(numeric)") { return true }
+        }
+        return false
+    }
+
     /// 该平台的官方喜欢索引是否已回读（本次运行刷新过，
     /// 或持久化索引里已有该平台的 key）。
     func hasLoaded(_ platform: LXCatalogPlatform) -> Bool {
@@ -109,11 +125,15 @@ final class CloudFavoriteStore: ObservableObject {
     /// 与 `Track.playbackKey` 同源，只保留「来源 + 平台 ID」，因此同一首歌在
     /// 不同歌单里名称带后缀（Live、伴奏版等）也能匹配上。
     static func key(for track: Track) -> String {
-        let parts = track.playbackKey.split(separator: ":", maxSplits: 2,
-                                           omittingEmptySubsequences: false)
+        key(playbackKey: track.playbackKey, hash: track.sourceMetadata["hash"])
+    }
+
+    static func key(playbackKey: String, hash: String?) -> String {
+        let parts = playbackKey.split(separator: ":", maxSplits: 2,
+                                      omittingEmptySubsequences: false)
         let source = parts.first.map(String.init) ?? ""
         // 酷狗同一首歌在不同接口里的 audio_id 可能缺失，hash 才是稳定标识。
-        if source == "kg", let hash = track.sourceMetadata["hash"], !hash.isEmpty {
+        if source == "kg", let hash, !hash.isEmpty {
             return "kg|\(hash.lowercased())"
         }
         return parts.prefix(2).joined(separator: "|")

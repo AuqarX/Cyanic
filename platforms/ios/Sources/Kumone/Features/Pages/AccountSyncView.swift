@@ -35,7 +35,6 @@ struct AccountSyncView: View {
     @ObservedObject private var qishui = QishuiSessionStore.shared
 #endif
     @StateObject private var syncStore = ListeningSyncStore.shared
-    @EnvironmentObject private var player: PlayerService
 
     @State private var showLogin = false
     @State private var showQQMusicLogin = false

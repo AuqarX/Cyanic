@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 
 struct DownloadsView: View {
-    @EnvironmentObject private var player: PlayerService
+    private var player: PlayerService { PlayerService.shared }
     @Environment(\.dismiss) private var dismiss
     @StateObject private var downloads = DownloadManager.shared
 
@@ -88,6 +88,14 @@ struct DownloadsView: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            .trackContextMenu(track: record.track) {
+                                Button(role: .destructive) {
+                                    downloads.delete(record)
+                                    FeedbackCenter.shared.show("已删除下载", kind: .success)
+                                } label: {
+                                    Label("删除下载", systemImage: "trash")
+                                }
+                            }
                         }
                         .onDelete { offsets in
                             for index in offsets { downloads.delete(downloads.records[index]) }

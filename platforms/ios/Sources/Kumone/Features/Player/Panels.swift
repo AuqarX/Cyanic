@@ -148,28 +148,29 @@ struct LyricsPanel: View {
 // MARK: - Queue panel
 
 struct QueuePanel: View {
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player: PlayerService { PlayerService.shared }
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider().opacity(0.3)
-            if let current = player.currentTrack {
+            if let current = playback.currentTrack {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         sectionLabel("正在播放")
                         QueueRow(
                             track: current, isCurrent: true,
-                            isPlayingCurrent: player.isPlaying,
+                            isPlayingCurrent: playback.isPlaying,
                             onJump: {},
                             onRemove: {}
                         )
                         .equatable()
 
-                        if !player.upcomingTracks.isEmpty {
+                        if !playback.upcomingEntries.isEmpty {
                             sectionLabel("即将播放")
                                 .padding(.top, 10)
-                            ForEach(Array(player.upcomingEntries.prefix(100))) { entry in
+                            ForEach(Array(playback.upcomingEntries.prefix(100))) { entry in
                                 QueueRow(
                                     track: entry.track, isCurrent: false,
                                     isPlayingCurrent: false,
@@ -201,7 +202,7 @@ struct QueuePanel: View {
         HStack {
             Text("播放队列")
                 .font(.headline)
-            Text("\(player.upcomingTracks.count + (player.hasCurrentTrack ? 1 : 0)) 首")
+            Text("\(playback.upcomingEntries.count + (playback.hasCurrentTrack ? 1 : 0)) 首")
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
             Spacer()
@@ -239,7 +240,12 @@ private struct QueueRow: View, Equatable {
     let onRemove: () -> Void
 
     static func == (lhs: QueueRow, rhs: QueueRow) -> Bool {
-        lhs.track == rhs.track
+        // 与 TrackRow 同口径（审计 #3）：只比行展示字段，
+        // 不深比整个 Track。
+        lhs.track.playbackKey == rhs.track.playbackKey
+            && lhs.track.album == rhs.track.album
+            && lhs.track.artists == rhs.track.artists
+            && lhs.track.durationMS == rhs.track.durationMS
             && lhs.isCurrent == rhs.isCurrent
             && lhs.isPlayingCurrent == rhs.isPlayingCurrent
     }
@@ -252,7 +258,7 @@ private struct QueueRow: View, Equatable {
             onJump()
         } label: {
             HStack(spacing: 10) {
-                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(96), animated: false)
+                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(96), animated: false, maxPixelSize: 96)
                     .frame(width: 36, height: 36)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
@@ -287,6 +293,15 @@ private struct QueueRow: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(.interactiveRow)
+        .trackContextMenu(track: track) {
+            if !isCurrent {
+                Button(role: .destructive) {
+                    onRemove()
+                } label: {
+                    Label("从队列移除", systemImage: "trash")
+                }
+            }
+        }
         .onHover { isHovering = $0 }
     }
 }

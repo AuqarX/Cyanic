@@ -9,7 +9,6 @@ import UIKit
 struct MyProfileView: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
-    @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @EnvironmentObject private var kugou: KugouSessionStore
     @ObservedObject private var qishui = QishuiSessionStore.shared
@@ -33,7 +32,7 @@ struct MyProfileView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: 18) {
                 // 平台切换入口在搜索页与本页账号区；切换后强制重建整段主页，
                 // 避免 SwiftUI 复用上一平台的歌单/头像状态，
                 // 出现「已经是新平台但还显示旧歌单」。
@@ -74,9 +73,9 @@ struct MyProfileView: View {
         .sheet(item: $signedInTarget) { target in
             switch target {
             case .qq:
-                PlatformAccountPage(platform: .tx).environmentObject(qqMusic).environmentObject(kugou).environmentObject(player)
+                PlatformAccountPage(platform: .tx).environmentObject(qqMusic).environmentObject(kugou)
             case .kugou:
-                PlatformAccountPage(platform: .kg).environmentObject(qqMusic).environmentObject(kugou).environmentObject(player)
+                PlatformAccountPage(platform: .kg).environmentObject(qqMusic).environmentObject(kugou)
             }
         }
     }

@@ -3482,13 +3482,7 @@ private struct CompactQueueContent: View {
                                         Label("移除", systemImage: "trash")
                                     }
                                 }
-                                .contextMenu {
-                                    Button(role: .destructive) {
-                                        player.removeUpcoming(atPosition: entry.position)
-                                    } label: {
-                                        Label("从队列移除", systemImage: "trash")
-                                    }
-                                }
+
                         }
                         // 长按拖动即可调整接下来的播放顺序。
                         .onMove { player.moveUpcoming(fromOffsets: $0, toOffset: $1) }
@@ -3779,6 +3773,15 @@ private struct CompactQueueRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .trackContextMenu(track: track) {
+            if let position {
+                Button(role: .destructive) {
+                    player.removeUpcoming(atPosition: position)
+                } label: {
+                    Label("从队列移除", systemImage: "trash")
+                }
+            }
+        }
         .accessibilityLabel("\(track.name)，\(track.artistNames)")
     }
 }

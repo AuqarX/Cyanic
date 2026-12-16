@@ -48,11 +48,20 @@ struct FavoriteCollection: Codable, Hashable, Identifiable, Sendable {
 final class FavoritesStore: ObservableObject {
     static let shared = FavoritesStore()
 
-    @Published private(set) var items: [FavoriteCollection] = []
+    @Published private(set) var items: [FavoriteCollection] = [] {
+        didSet { itemIDSet = Set(items.map(\.id)) }
+    }
     /// Track likes are deliberately local.  Provider account likes are still
     /// exposed by AccountStore, but pressing the heart in the player must work
     /// for every LX source without requiring a provider login.
-    @Published private(set) var tracks: [Track] = []
+    @Published private(set) var tracks: [Track] = [] {
+        didSet { trackKeySet = Set(tracks.map(\.playbackKey)) }
+    }
+    /// O(1) 查找索引（性能治理，审计 #3）：与 tracks/items
+    /// 同步维护，列表行每帧查询不再线性扫描并逐首构造
+    /// playbackKey。语义与原线性扫描完全一致。
+    private var trackKeySet: Set<String> = []
+    private var itemIDSet: Set<String> = []
     /// False until both persisted lists have been decoded off the
     /// main actor. The store is touched while the root view (and
     /// the now-playing manager's like-command observer) is being
@@ -123,11 +132,16 @@ final class FavoritesStore: ObservableObject {
     }
 
     func contains(kind: FavoriteCollectionKind, source: String, providerID: String) -> Bool {
-        items.contains { $0.id == Self.key(kind: kind, source: source, providerID: providerID) }
+        itemIDSet.contains(Self.key(kind: kind, source: source, providerID: providerID))
     }
 
     func contains(_ track: Track) -> Bool {
-        tracks.contains { $0.playbackKey == track.playbackKey }
+        trackKeySet.contains(track.playbackKey)
+    }
+
+    /// 已算好 playbackKey 的行走这里，避免重复构造 key。
+    func contains(key: String) -> Bool {
+        trackKeySet.contains(key)
     }
 
     /// Toggles a source-aware local favorite and returns its new state.
@@ -151,11 +165,11 @@ final class FavoritesStore: ObservableObject {
     func setTrack(_ track: Track, liked: Bool) {
         ensureLoadedForMutation()
         if liked {
-            if !tracks.contains(where: { $0.playbackKey == track.playbackKey }) {
+            if !trackKeySet.contains(track.playbackKey) {
                 tracks.insert(track, at: 0)
                 persistTracks()
             }
-        } else if tracks.contains(where: { $0.playbackKey == track.playbackKey }) {
+        } else if trackKeySet.contains(track.playbackKey) {
             tracks.removeAll { $0.playbackKey == track.playbackKey }
             persistTracks()
         }
@@ -188,7 +202,7 @@ final class FavoritesStore: ObservableObject {
                 name: String, coverURL: String? = nil, subtitle: String? = nil) -> Bool {
         ensureLoadedForMutation()
         let id = Self.key(kind: kind, source: source, providerID: providerID)
-        if items.contains(where: { $0.id == id }) {
+        if itemIDSet.contains(id) {
             items.removeAll { $0.id == id }
             persistCollections()
             return false

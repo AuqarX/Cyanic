@@ -25,7 +25,23 @@ final class PendingFavoriteSyncStore: ObservableObject {
         var entityKey: String { "\(kind)|\(source)|\(providerID)" }
     }
 
-    @Published private(set) var entries: [Entry] = []
+    @Published private(set) var entries: [Entry] = [] {
+        didSet { rebuildIntentIndex() }
+    }
+    /// O(1) 意图索引（性能治理，审计 #3）：entityKey 与
+    /// 曲目 playbackKey 两张表，随 entries 同步重建；
+    /// entries 量级小，重建成本可忽略。语义与原线性
+    /// first 查找一致（upsert 保证同 entityKey 唯一）。
+    private var intentByEntityKey: [String: Bool] = [:]
+    private var trackIntentByKey: [String: Bool] = [:]
+
+    private func rebuildIntentIndex() {
+        intentByEntityKey = Dictionary(entries.map { ($0.entityKey, $0.liked) },
+                                       uniquingKeysWith: { first, _ in first })
+        trackIntentByKey = Dictionary(
+            entries.filter { $0.kind == "track" }.map { ($0.providerID, $0.liked) },
+            uniquingKeysWith: { first, _ in first })
+    }
 
     private let storageKey = "moumusic.pendingFavoriteSync.v1"
     private var retryingPlatforms: Set<LXCatalogPlatform> = []
@@ -35,6 +51,8 @@ final class PendingFavoriteSyncStore: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: storageKey),
            let saved = try? JSONDecoder().decode([Entry].self, from: data) {
             entries = saved
+            // init 内赋值不触发 didSet，索引手动补建。
+            rebuildIntentIndex()
         }
         // 重新登录触发重试（QQ/酷狗登录态翻转、网易云资料到达）。
         QQMusicSessionStore.shared.$isLoggedIn
@@ -56,13 +74,16 @@ final class PendingFavoriteSyncStore: ObservableObject {
     // MARK: - 意图读写
 
     func intent(for track: Track) -> Bool? {
-        entries.first { $0.kind == "track" && $0.providerID == track.playbackKey }?.liked
+        trackIntentByKey[track.playbackKey]
+    }
+
+    /// 已算好 playbackKey 的行走这里。
+    func intent(playbackKey: String) -> Bool? {
+        trackIntentByKey[playbackKey]
     }
 
     func intent(kind: FavoriteCollectionKind, source: String, providerID: String) -> Bool? {
-        entries.first {
-            $0.kind == kind.rawValue && $0.source == source && $0.providerID == providerID
-        }?.liked
+        intentByEntityKey["\(kind.rawValue)|\(source)|\(providerID)"]
     }
 
     func record(_ track: Track, liked: Bool, platform: LXCatalogPlatform) {

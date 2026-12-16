@@ -35,7 +35,7 @@ extension EnvironmentValues {
 }
 
 struct PlayerChromeModifier: ViewModifier {
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var playback = PlaybackSnapshot.shared
     let detailWidth: CGFloat
 
     func body(content: Content) -> some View {
@@ -47,12 +47,12 @@ struct PlayerChromeModifier: ViewModifier {
             .overlay(alignment: .trailing) {
                 rightPanel
             }
-            .animation(AppAnimation.standard, value: player.activePanel)
+            .animation(AppAnimation.standard, value: playback.activePanel)
     }
 
     @ViewBuilder
     private var rightPanel: some View {
-        if let panel = player.activePanel {
+        if let panel = playback.activePanel {
             Group {
                 switch panel {
                 case .lyrics:
@@ -368,6 +368,7 @@ struct NeteaseSocialUserView: View {
                         NavigationLink(value: Destination.playlist(playlist.id)) { Text(playlist.name) }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 8)
+                            .collectionContextMenu(.netEasePlaylist(playlist))
                     }
                     if !loading && error == nil && playlists.isEmpty { Text("暂无公开歌单") }
                 }

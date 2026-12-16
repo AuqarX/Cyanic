@@ -22,15 +22,13 @@ struct DailySongsView: View {
     @State private var errorStyle: String?
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    /// 顶栏折叠进度（滚过封面区 0→1）：驱动系统导航栏
-    /// 下方渐隐背板，与歌单详情页顶栏同一口径。
-    @State private var topBarCollapse: CGFloat = 0
     #if os(iOS)
     @State private var showDownloadSheet = false
     @StateObject private var downloads = DownloadManager.shared
     #endif
 
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player: PlayerService { PlayerService.shared }
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openLogin) private var openLogin
 
@@ -59,7 +57,7 @@ struct DailySongsView: View {
                 )
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: 22) {
                         content(pageWidth: geometry.size.width)
                         PlayerClearanceSpacer()
                     }
@@ -68,19 +66,25 @@ struct DailySongsView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapse(pageWidth: geometry.size.width, progress: $topBarCollapse)
-
                 // 系统导航栏的渐隐背板：滚过封面区后渐入一层
                 // 磨砂垫在返回键与标题下方（口径同歌单详情
                 // ArtistTopBar 的 collapseBackdrop），内容滚到
                 // 栏下时渐隐溶入，不与标题文字重叠打架；在
-                // 页面顶部完全透明，封面照常顶到最上沿。
-                collapseBackdrop(safeAreaTop: geometry.safeAreaInsets.top,
-                                 pageWidth: geometry.size.width)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .ignoresSafeArea(.all, edges: .top)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                // 页面顶部完全透明，封面照常顶到最上沿。背板
+                // 由折叠宿主以 overlay 渲染（滚动区帧已全
+                // 出血，背板顶即屏幕上沿），滚动帧只失效背板。
+                .detailTopBarCollapseHost(
+                    pageWidth: geometry.size.width,
+                    safeAreaTop: geometry.safeAreaInsets.top,
+                    positionsTopBar: false
+                ) { progress in
+                    collapseBackdrop(safeAreaTop: geometry.safeAreaInsets.top,
+                                     pageWidth: geometry.size.width,
+                                     progress: progress)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
             }
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
@@ -116,7 +120,7 @@ struct DailySongsView: View {
         .padding(.horizontal, Theme.Layout.contentInset)
     }
 
-    private func collapseBackdrop(safeAreaTop: CGFloat, pageWidth: CGFloat) -> some View {
+    private func collapseBackdrop(safeAreaTop: CGFloat, pageWidth: CGFloat, progress: CGFloat) -> some View {
         let fadeDepth: CGFloat = 52
         let totalHeight = safeAreaTop + fadeDepth
         return Rectangle()
@@ -133,7 +137,7 @@ struct DailySongsView: View {
                     endPoint: .bottom
                 )
             }
-            .opacity(topBarCollapse)
+            .opacity(progress)
     }
 
     @ViewBuilder
@@ -153,7 +157,7 @@ struct DailySongsView: View {
             segmentBar
 
             DailyActionRow(
-                isShuffleMode: player.shuffleEnabled,
+                isShuffleMode: playback.shuffleEnabled,
                 downloadState: downloadState,
                 onToggleMode: { togglePlayMode() },
                 onPlay: { playAll() },

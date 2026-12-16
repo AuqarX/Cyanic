@@ -818,6 +818,7 @@ struct DiscoverView: View {
                 .libraryZoomSource(Destination.toplist(chart.id).zoomSourceID)
             }
             .buttonStyle(.plain)
+            .collectionContextMenu(.toplist(chart))
             Button {
                 playNetEaseChartFull(chart: chart)
             } label: {
@@ -850,6 +851,7 @@ struct DiscoverView: View {
                 .libraryZoomSource(Destination.lxPlaylist(source: chart.source, id: chart.id).zoomSourceID)
             }
             .buttonStyle(.plain)
+            .collectionContextMenu(.lxPlaylist(chart))
             Button {
                 playLXChartFull(chart: chart)
             } label: {
@@ -939,6 +941,7 @@ struct DiscoverView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .collectionContextMenu(.toplist(chart))
             ForEach(Array((home.chartPreviews[chart.id] ?? []).prefix(3).enumerated()),
                     id: \.element.playbackKey) { index, track in
                 RankedTrackRow(
@@ -978,6 +981,7 @@ struct DiscoverView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .collectionContextMenu(.lxPlaylist(chart))
             ForEach(Array((home.lxChartPreviews[chart.id] ?? []).prefix(3).enumerated()),
                     id: \.element.playbackKey) { index, track in
                 RankedTrackRow(
@@ -1140,6 +1144,7 @@ struct DiscoverView: View {
             }
         }
         .buttonStyle(.plain)
+        .collectionContextMenu(.netEaseAlbum(album))
     }
 
     private func lxAlbumCard(_ album: LXCatalogService.LXAlbumSummary) -> some View {
@@ -1156,6 +1161,9 @@ struct DiscoverView: View {
             )
         }
         .buttonStyle(.plain)
+        .collectionContextMenu(.lxAlbum(
+            source: album.source, id: album.id, name: album.name,
+            artistName: album.artistName, coverURL: album.coverURL))
     }
 
     private func lxNewSongCard(_ track: Track) -> some View {
@@ -1171,6 +1179,7 @@ struct DiscoverView: View {
             )
         }
         .buttonStyle(.plain)
+        .trackContextMenu(track: track)
         .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
     }
 
@@ -1262,6 +1271,7 @@ struct DiscoverView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .collectionContextMenu(plazaMenuModel(item))
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
@@ -1331,6 +1341,7 @@ struct DiscoverView: View {
                             .equatable()
                         }
                         .buttonStyle(.plain)
+                        .artistContextMenu(netEaseArtistMenuModel(artist))
                     }
                 } else {
                     ForEach(home.lxHotArtists) { artist in
@@ -1348,10 +1359,88 @@ struct DiscoverView: View {
                             .equatable()
                         }
                         .buttonStyle(.plain)
+                        .artistContextMenu(lxArtistMenuModel(artist, destination: destination))
                     }
                 }
             }
         }
+    }
+
+    // MARK: - 长按菜单模型（统一轮）
+
+    private func plazaMenuModel(_ item: DiscoverViewModel.Item) -> CollectionMenuModel {
+        switch item {
+        case .playlist(let playlist):
+            return .lxPlaylist(playlist)
+        case .toplist(let toplist):
+            return .toplist(toplist)
+        }
+    }
+
+    private func netEaseArtistMenuModel(_ artist: ArtistSummary) -> ArtistMenuModel {
+        ArtistMenuModel(
+            name: artist.name,
+            avatarURL: artist.picUrl?.resizedImageURL(256),
+            destination: .artist(artist.id),
+            platform: .wy,
+            artistID: String(artist.id),
+            isFollowed: {
+                OfficialCollectionsService.entityDisplayCollected(
+                    kind: .artist, platform: .wy, providerID: String(artist.id),
+                    officialState: artist.followed)
+            },
+            toggleFollow: {
+                let target = !OfficialCollectionsService.entityDisplayCollected(
+                    kind: .artist, platform: .wy, providerID: String(artist.id),
+                    officialState: artist.followed)
+                OfficialCollectionsService.setEntityCollected(
+                    kind: .artist, platform: .wy, providerID: String(artist.id),
+                    name: artist.name, coverURL: artist.picUrl,
+                    subtitle: LXCatalogPlatform.wy.displayName, collected: target)
+            },
+            fetchHotTracks: {
+                await ArtistHotTracks.fetch(
+                    platform: .wy, name: artist.name, artistID: String(artist.id))
+            },
+            shareContent: OfficialShareLinkBuilder.artistContent(
+                platform: .wy, id: String(artist.id), name: artist.name,
+                coverURL: artist.picUrl?.resizedImageURL(512)),
+            playSource: .artist(artist.id),
+            playContext: .artist(id: artist.id, name: artist.name))
+    }
+
+    private func lxArtistMenuModel(
+        _ artist: LXCatalogService.LXArtistSummary, destination: Destination
+    ) -> ArtistMenuModel {
+        let artistID = artist.id.isEmpty || artist.id.hasPrefix("name:") ? nil : artist.id
+        let providerID = artistID ?? "name:\(artist.name)"
+        return ArtistMenuModel(
+            name: artist.name,
+            avatarURL: artist.avatarURL?.resizedImageURL(256),
+            destination: destination,
+            platform: artist.source,
+            artistID: artistID,
+            isFollowed: {
+                OfficialCollectionsService.entityDisplayCollected(
+                    kind: .artist, platform: artist.source, providerID: providerID,
+                    officialState: nil)
+            },
+            toggleFollow: {
+                let target = !OfficialCollectionsService.entityDisplayCollected(
+                    kind: .artist, platform: artist.source, providerID: providerID,
+                    officialState: nil)
+                OfficialCollectionsService.setEntityCollected(
+                    kind: .artist, platform: artist.source, providerID: providerID,
+                    name: artist.name, coverURL: artist.avatarURL,
+                    subtitle: artist.source.displayName, collected: target)
+            },
+            fetchHotTracks: {
+                await ArtistHotTracks.fetch(
+                    platform: artist.source, name: artist.name, artistID: artistID)
+            },
+            shareContent: OfficialShareLinkBuilder.artistContent(
+                platform: artist.source, id: artistID ?? "", name: artist.name,
+                coverURL: artist.avatarURL?.resizedImageURL(512)))
     }
 }
 struct ToplistGrid: View {
@@ -1451,6 +1540,7 @@ private struct ToplistCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .collectionContextMenu(.toplist(toplist))
     }
 }
 

@@ -298,6 +298,16 @@ struct PlatformCloudPlaylistPicker: View {
                         in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
+        .collectionContextMenu(CollectionMenuModel(
+            title: item.name,
+            detail: "\(item.count) 首",
+            coverURL: item.coverURL?.resizedImageURL(256),
+            shareContent: OfficialShareLinkBuilder.playlistContent(
+                platform: LXCatalogPlatform(rawValue: source.lowercased()) ?? .aggregate,
+                id: item.id, title: item.name,
+                coverURL: item.coverURL?.resizedImageURL(512)),
+            fetchTracks: { (try? await item.load()) ?? [] },
+            emptyTracksMessage: String(localized: "暂时无法读取这张歌单的歌曲")))
     }
 
     private func importSelected() {

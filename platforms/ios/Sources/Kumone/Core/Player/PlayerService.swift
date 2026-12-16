@@ -2142,7 +2142,7 @@ final class PlayerService: ObservableObject {
         // pinning the SoC awake all night.
         if isPlaying, lyricSeekTarget == nil, !isRestoringSeek,
            Date().timeIntervalSince(lastPositionPersistAt) >= (isInBackground ? 10 : 1) {
-            persistPosition(seconds)
+            persistPosition(seconds, synchronous: false)
         }
 
         // Self-healing: once no fade is running, the audible state must match what the UI says
@@ -2368,6 +2368,32 @@ final class PlayerService: ObservableObject {
             refreshLXPreResolves()
 #endif
         }
+    }
+
+    /// 长按菜单「加入播放列表」：往后排听——曲目追加到
+    /// 播放队列尾部稍后听（随机开启时批内洗牌，与自动
+    /// 续播同口径）。无当前播放时整批成为队列并开始
+    /// 播放，与 addToPlayNext 的空队列语义一致。操作后
+    /// 反馈条提示已加入播放列表。
+    func addToQueue(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        if currentTrack == nil || effectiveOrder.isEmpty {
+            play(tracks: tracks, source: .none)
+            FeedbackCenter.shared.show(String(localized: "已加入播放列表"), kind: .success)
+            return
+        }
+        let base = queue.count
+        queue.append(contentsOf: tracks)
+        var newIndices = Array(base..<(base + tracks.count))
+        if shuffleEnabled { newIndices.shuffle() }
+        effectiveOrder.append(contentsOf: newIndices)
+        pendingCycleOrder = nil
+        persistState()
+#if os(iOS)
+        refreshLXPreResolves()
+#endif
+        FeedbackCenter.shared.show(
+            String(localized: "已加入播放列表（\(tracks.count) 首）"), kind: .success)
     }
 
     /// Appends entries to the queue and splices them into the
@@ -5826,7 +5852,13 @@ final class PlayerService: ObservableObject {
         var at: TimeInterval
     }
 
-    private func persistPosition(_ value: TimeInterval) {
+    /// 位置落盘的串行后台队列（性能治理，审计 #8）：每秒
+    /// tick 的编码+原子写移出主线程；暂停/切歌/进后台/
+    /// seek 落地等即时保存点仍同步写，恢复语义不变。
+    private static let positionPersistQueue = DispatchQueue(
+        label: "moumusic.player.position-persist", qos: .utility)
+
+    private func persistPosition(_ value: TimeInterval, synchronous: Bool = true) {
         guard let track = currentTrack, value.isFinite, value >= 0 else { return }
         // 曲目变化时同步刷新单曲快照（冷启动同步恢复用）；
         // 同曲每秒落盘不重复写。
@@ -5839,8 +5871,20 @@ final class PlayerService: ObservableObject {
             time: value,
             at: Date().timeIntervalSince1970
         )
-        guard let data = try? JSONEncoder().encode(record) else { return }
-        try? data.write(to: Self.positionFileURL, options: .atomic)
+        let url = Self.positionFileURL
+        if synchronous {
+            // 同步点也走同一串行队列并等它落地：与在途的
+            // tick 异步写保持先后序，旧位置不会盖掉新位置。
+            Self.positionPersistQueue.sync {
+                guard let data = try? JSONEncoder().encode(record) else { return }
+                try? data.write(to: url, options: .atomic)
+            }
+        } else {
+            Self.positionPersistQueue.async {
+                guard let data = try? JSONEncoder().encode(record) else { return }
+                try? data.write(to: url, options: .atomic)
+            }
+        }
     }
 
     /// 落盘路径只算一次：此前计算属性每次访问都执行

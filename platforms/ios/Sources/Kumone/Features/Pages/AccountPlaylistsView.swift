@@ -25,12 +25,68 @@ struct NeteaseAccountPlaylistsView: View {
                         }
                     }
                 }
+                .collectionContextMenu(.netEasePlaylist(playlist))
             }
         }
         .navigationTitle("网易云歌单")
         .navigationBarTitleDisplayMode(.inline)
         .task { if account.isLoggedIn { await account.refreshLibrary() } }
         .refreshable { if account.isLoggedIn { await account.refreshLibrary() } }
+    }
+}
+
+extension CollectionMenuModel {
+    /// 账号歌单长按菜单模型（统一轮）：自己的账号歌单
+    /// 无收藏/减少建议语义，曲目走各平台账号歌单接口
+    /// （与详情页同源）。列表行与红心页卡片共用。
+    static func kugouAccountPlaylist(_ list: KugouAPI.CloudPlaylist) -> CollectionMenuModel {
+        CollectionMenuModel(
+            title: list.name,
+            detail: "\(list.count) 首",
+            coverURL: list.coverURL?.resizedImageURL(256),
+            shareContent: OfficialShareLinkBuilder.playlistContent(
+                platform: .kg, id: list.shareSpecialID, title: list.name,
+                coverURL: list.coverURL?.resizedImageURL(512)),
+            fetchTracks: {
+                let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
+                let rows = (try? await KugouAPI.shared.cloudPlaylistSongs(
+                    id: list.id, cookie: cookie)) ?? []
+                return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
+            },
+            emptyTracksMessage: String(localized: "暂时无法读取这张歌单的歌曲"))
+    }
+
+    static func qqAccountPlaylist(_ list: QQMusicAPI.AccountPlaylist) -> CollectionMenuModel {
+        CollectionMenuModel(
+            title: list.name,
+            detail: "\(list.count) 首",
+            coverURL: list.coverURL?.resizedImageURL(256),
+            shareContent: OfficialShareLinkBuilder.playlistContent(
+                platform: .tx, id: list.id, title: list.name,
+                coverURL: list.coverURL?.resizedImageURL(512)),
+            fetchTracks: {
+                (try? await LXCatalogService.playlistDetail(
+                    source: .tx, id: list.id))?.tracks ?? []
+            },
+            emptyTracksMessage: String(localized: "暂时无法读取这张歌单的歌曲"))
+    }
+
+    static func qishuiAccountPlaylist(
+        _ list: QishuiCatalogService.PlaylistSummary
+    ) -> CollectionMenuModel {
+        CollectionMenuModel(
+            title: list.name,
+            coverURL: list.coverURL?.resizedImageURL(256),
+            shareContent: OfficialShareLinkBuilder.playlistContent(
+                platform: .sd, id: list.id, title: list.name,
+                coverURL: list.coverURL?.resizedImageURL(512)),
+            fetchTracks: {
+                let credential = await MainActor.run { QishuiSessionStore.shared.credential }
+                return (try? await QishuiCatalogService.playlistDetail(
+                    id: list.id, ownerId: list.ownerId, limit: 1000,
+                    credential: credential))?.tracks ?? []
+            },
+            emptyTracksMessage: String(localized: "暂时无法读取这张歌单的歌曲"))
     }
 }
 
@@ -92,6 +148,7 @@ struct AccountPlaylistsView: View {
                             row(name: list.name, count: list.count, cover: list.coverURL,
                                 zoomSourceID: "playlist|kg|\(list.id)")
                         }
+                        .collectionContextMenu(.kugouAccountPlaylist(list))
                     }
                 } header: {
                     HStack(spacing: 8) {
@@ -127,6 +184,7 @@ struct AccountPlaylistsView: View {
                             row(name: list.name, count: list.count, cover: list.coverURL,
                                 zoomSourceID: "playlist|tx|\(list.id)")
                         }
+                        .collectionContextMenu(.qqAccountPlaylist(list))
                     }
                 } header: {
                     HStack(spacing: 8) {
@@ -307,7 +365,7 @@ struct AccountPlaylistTracksView: View {
     var progressiveLoad: ((@escaping @MainActor ([Track]) -> Void) async throws -> [Track])? = nil
     let load: () async throws -> [Track]
 
-    @EnvironmentObject private var player: PlayerService
+    private var player: PlayerService { PlayerService.shared }
     @Environment(\.dismiss) private var dismiss
 
     @State private var tracks: [Track] = []
@@ -318,8 +376,6 @@ struct AccountPlaylistTracksView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    /// 顶栏折叠进度（滚过封面区 0→1）：驱动渐隐顶栏背景与折叠标题。
-    @State private var topBarCollapse: CGFloat = 0
     @State private var previewImage: PreviewImage?
     @State private var showBatchDownload = false
 
@@ -363,7 +419,7 @@ struct AccountPlaylistTracksView: View {
                 pageBackground
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: 22) {
                         ZStack(alignment: .top) {
                             DetailCoverHero(
                                 coverURL: heroCoverURL,
@@ -399,14 +455,14 @@ struct AccountPlaylistTracksView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapse(pageWidth: geometry.size.width, progress: $topBarCollapse)
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
 
                 ArtistTopBar(
                     searchQuery: $filter,
                     searchExpanded: $searchExpanded,
                     pageWidth: geometry.size.width,
                     title: title,
-                    collapseProgress: topBarCollapse,
+                    collapseProgress: progress,
                     showsActions: true,
                     shareContent: shareContent ?? OfficialShareContent(
                         url: nil, title: title, coverURL: coverURL,
@@ -419,11 +475,7 @@ struct AccountPlaylistTracksView: View {
                     shareAccessibilityLabel: "分享歌单",
                     shareCopiedToast: "歌单信息已复制"
                 )
-                .padding(.top, 6)
-                .detailTopBarAnchored(safeAreaTop: geometry.safeAreaInsets.top)
-                .padding(.horizontal, 16)
-                .frame(width: geometry.size.width)
-                .zIndex(20)
+                }
             }
         }
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
@@ -702,20 +754,22 @@ struct PlatformAccountPlaylists: View {
         }
         .navigationDestination(isPresented: $showAll) {
             ScrollView {
-                PlatformCloudPlaylistsCard(source: cloudSource.key, sourceName: cloudSource.name, items: cloudItems)
-                    .padding(.top, 8)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 16, alignment: .top)], spacing: 18) {
-                    if platform == .kg {
-                        ForEach(kugouLists) { list in kugouCard(list) }
-                    } else if platform == .sd {
-                        ForEach(qishuiLists) { list in qishuiCard(list) }
-                    } else {
-                        ForEach(qqLists) { list in qqCard(list) }
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    PlatformCloudPlaylistsCard(source: cloudSource.key, sourceName: cloudSource.name, items: cloudItems)
+                        .padding(.top, 8)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 16, alignment: .top)], spacing: 18) {
+                        if platform == .kg {
+                            ForEach(kugouLists) { list in kugouCard(list) }
+                        } else if platform == .sd {
+                            ForEach(qishuiLists) { list in qishuiCard(list) }
+                        } else {
+                            ForEach(qqLists) { list in qqCard(list) }
+                        }
                     }
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                    .padding(.top, 8)
+                    PlayerClearanceSpacer()
                 }
-                .padding(.horizontal, Theme.Layout.contentInset)
-                .padding(.top, 8)
-                PlayerClearanceSpacer()
             }
             .navigationTitle("\(platformTitle)歌单")
             .navigationBarTitleDisplayMode(.inline)
@@ -873,6 +927,7 @@ struct PlatformAccountPlaylists: View {
                           zoomSourceID: "playlist|sd|\(list.id)")
         }
         .buttonStyle(.plain)
+        .collectionContextMenu(.qishuiAccountPlaylist(list))
     }
 
     private func kugouCard(_ list: KugouAPI.CloudPlaylist) -> some View {
@@ -911,6 +966,7 @@ struct PlatformAccountPlaylists: View {
                           zoomSourceID: "playlist|kg|\(list.id)")
         }
         .buttonStyle(.plain)
+        .collectionContextMenu(.kugouAccountPlaylist(list))
     }
 
     private func qqCard(_ list: QQMusicAPI.AccountPlaylist) -> some View {
@@ -936,5 +992,6 @@ struct PlatformAccountPlaylists: View {
                           zoomSourceID: "playlist|tx|\(list.id)")
         }
         .buttonStyle(.plain)
+        .collectionContextMenu(.qqAccountPlaylist(list))
     }
 }#endif

@@ -107,16 +107,9 @@ struct SidebarView: View {
             isSelected: selection == .playlist(playlist.id),
             action: { selection = .playlist(playlist.id) }
         )
-        .contextMenu {
-            Button("播放") {
-                Task {
-                    if let detail = try? await NeteaseAPI.playlistDetail(id: playlist.id) {
-                        await playPlaylist(detail)
-                    }
-                }
-            }
-            Divider()
+        .collectionContextMenu(.netEasePlaylist(playlist)) {
             if playlist.creator?.userId == account.profile?.userId {
+                Divider()
                 Button("删除歌单", role: .destructive) {
                     Task {
                         do {
@@ -128,27 +121,8 @@ struct SidebarView: View {
                         }
                     }
                 }
-            } else {
-                Button("取消收藏") {
-                    OfficialCollectionsService.setEntityCollected(
-                        kind: .playlist, platform: .wy, providerID: String(playlist.id),
-                        name: playlist.name, coverURL: playlist.coverImgUrl,
-                        subtitle: nil, collected: false)
-                    Task { await account.refreshLibrary() }
-                }
             }
         }
-    }
-
-    private func playPlaylist(_ detail: NeteaseAPI.PlaylistDetailResponse) async {
-        var tracks = detail.playlist.tracks
-        if tracks.count < detail.playlist.trackCount {
-            let ids = detail.playlist.trackIds.map(\.id)
-            if let full = try? await NeteaseAPI.songDetails(ids: Array(ids.prefix(1000))) {
-                tracks = full.songs
-            }
-        }
-        PlayerService.shared.play(tracks: tracks, source: .playlist(detail.playlist.id))
     }
 
     @ViewBuilder

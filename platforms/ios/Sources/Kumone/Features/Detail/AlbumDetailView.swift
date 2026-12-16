@@ -15,8 +15,6 @@ struct AlbumDetailView: View {
     @State private var searchExpanded = false
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
-    /// 顶栏折叠进度（滚过封面区 0→1）：驱动渐隐顶栏背景与折叠标题。
-    @State private var topBarCollapse: CGFloat = 0
     /// zoom 转场命名空间（栈根注入）：歌手页目标承接形变。
     @Environment(\.libraryZoomNamespace) private var zoomNamespace
     @State private var previewImage: PreviewImage?
@@ -30,7 +28,7 @@ struct AlbumDetailView: View {
     #endif
     @StateObject private var favorites = FavoritesStore.shared
 
-    @EnvironmentObject private var player: PlayerService
+    private var player: PlayerService { PlayerService.shared }
     @EnvironmentObject private var account: AccountStore
     @Environment(\.dismiss) private var dismiss
 
@@ -59,7 +57,7 @@ struct AlbumDetailView: View {
                 ArtistFusedBackground(imageURL: album?.picUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: 22) {
                         if let album {
                             content(album, pageWidth: geometry.size.width,
                                     topInset: geometry.safeAreaInsets.top)
@@ -78,14 +76,14 @@ struct AlbumDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapse(pageWidth: geometry.size.width, progress: $topBarCollapse)
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
 
                 ArtistTopBar(
                     searchQuery: $filter,
                     searchExpanded: $searchExpanded,
                     pageWidth: geometry.size.width,
                     title: album?.name ?? "",
-                    collapseProgress: topBarCollapse,
+                    collapseProgress: progress,
                     showsActions: album != nil,
                     shareContent: OfficialShareLinkBuilder.albumContent(
                         platform: .wy,
@@ -101,15 +99,7 @@ struct AlbumDetailView: View {
                     shareAccessibilityLabel: "分享专辑",
                     shareCopiedToast: "专辑信息已复制"
                 )
-                // 顶栏锚定状态栏顶：先按安全区顶留 6pt，再由
-                // detailTopBarAnchored 抵消安全区里多出的导航栏
-                // 高度（系统 TabView 下隐藏导航栏后 inset 不塌），
-                // 落在状态栏下方 6pt 的正常行位；背景仍全屏。
-                .padding(.top, 6)
-                .detailTopBarAnchored(safeAreaTop: geometry.safeAreaInsets.top)
-                .padding(.horizontal, 16)
-                .frame(width: geometry.size.width)
-                .zIndex(20)
+                }
             }
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
@@ -194,7 +184,9 @@ struct AlbumDetailView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: 16) {
                         ForEach(otherAlbums) { item in
-                            ArtistAlbumShelfCard(album: item)
+                            ArtistAlbumShelfCard(
+                                album: item,
+                                artistDestination: album.artist.map { Destination.artist($0.id) })
                         }
                     }
                     .padding(.horizontal, 16)

@@ -1021,7 +1021,7 @@ struct SearchView: View {
     @StateObject private var model: SearchViewModel
     @StateObject private var history = SearchHistoryStore.shared
     @ObservedObject private var favorites = FavoritesStore.shared
-    @EnvironmentObject private var player: PlayerService
+    private var player: PlayerService { PlayerService.shared }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dismissSearchAction) private var dismissSearchAction
     /// 查询的唯一事实源：系统搜索条直接绑它，模型只接收
@@ -1117,7 +1117,7 @@ struct SearchView: View {
     @ViewBuilder
     private var searchScrollView: some View {
         let scroll = ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            LazyVStack(alignment: .leading, spacing: 22) {
                 if trimmedQuery.isEmpty {
                     rootContent
                 } else {
@@ -1651,13 +1651,14 @@ struct SearchView: View {
 
     private func artistCards(_ items: some Collection<SearchViewModel.ArtistResult>) -> some View {
         ForEach(Array(items)) { artist in
-            NavigationLink(value: artistDestination(artist)) {
-                artistCard(artist, zoomSourceID: artistDestination(artist).zoomSourceID)
-            }
-            .buttonStyle(.plain)
-            .contextMenu {
+            SearchArtistCard(
+                artist: artist,
+                destination: artistDestination(artist),
+                isFollowed: isArtistFollowed(artist)
+            ) {
                 artistMenuItems(artist)
             }
+            .equatable()
         }
     }
 
@@ -1669,50 +1670,16 @@ struct SearchView: View {
                          avatarURL: artist.avatarURL, artistID: artist.providerID)
     }
 
-    private func artistCard(_ artist: SearchViewModel.ArtistResult, zoomSourceID: String?) -> some View {
-        VStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(.quaternary.opacity(0.35))
-                if let url = artist.avatarURL?.resizedImageURL(384) {
-                    CachedAsyncImage(url: url) {
-                        Image(systemName: "person.crop.circle")
-                            .font(.system(size: 52, weight: .light))
-                            .foregroundStyle(.secondary)
-                    }
-                    .clipShape(Circle())
-                } else {
-                    Image(systemName: "person.crop.circle")
-                        .font(.system(size: 52, weight: .light))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .frame(width: 128, height: 128)
-            .overlay(Circle().stroke(.white.opacity(0.16), lineWidth: 1))
-            .libraryZoomSource(zoomSourceID)
-            Text(artist.name)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-        }
-        .frame(width: 140)
-        .contentShape(Rectangle())
-    }
-
     private func albumCards(_ items: some Collection<SearchViewModel.AlbumResult>) -> some View {
         ForEach(Array(items)) { album in
-            NavigationLink(value: albumDestination(album)) {
-                CoverCardBody(
-                    coverURL: album.coverURL?.resizedImageURL(384),
-                    title: album.name,
-                    subtitle: album.artistName,
-                    zoomSourceID: albumDestination(album).zoomSourceID
-                )
-            }
-            .buttonStyle(.plain)
-            .contextMenu {
+            SearchAlbumCard(
+                album: album,
+                destination: albumDestination(album),
+                isCollected: isAlbumCollected(album)
+            ) {
                 albumMenuItems(album)
             }
+            .equatable()
         }
     }
 
@@ -1727,21 +1694,14 @@ struct SearchView: View {
 
     private func playlistCards(_ items: some Collection<LXPlaylistSummary>) -> some View {
         ForEach(Array(items)) { playlist in
-            let destination = Destination.lxPlaylist(source: playlist.source, id: playlist.id)
-            NavigationLink(value: destination) {
-                CoverCardBody(
-                    coverURL: playlist.coverURL?.resizedImageURL(384),
-                    title: playlist.name,
-                    subtitle: [playlist.source.displayName, playlist.author]
-                        .compactMap { $0 }.joined(separator: " · "),
-                    playCount: playlist.playCount,
-                    zoomSourceID: destination.zoomSourceID
-                )
-            }
-            .buttonStyle(.plain)
-            .contextMenu {
+            SearchPlaylistCard(
+                playlist: playlist,
+                destination: .lxPlaylist(source: playlist.source, id: playlist.id),
+                isCollected: isPlaylistCollected(playlist)
+            ) {
                 playlistMenuItems(playlist)
             }
+            .equatable()
         }
     }
 
@@ -1750,34 +1710,14 @@ struct SearchView: View {
     private func artistRows(_ items: [SearchViewModel.ArtistResult]) -> some View {
         LazyVStack(spacing: 0) {
             ForEach(items) { artist in
-                NavigationLink(value: artistDestination(artist)) {
-                    HStack(spacing: 12) {
-                        ZStack {
-                            Circle().fill(.quaternary.opacity(0.35))
-                            if let url = artist.avatarURL?.resizedImageURL(160) {
-                                CachedAsyncImage(url: url) {
-                                    Image(systemName: "person.crop.circle")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .clipShape(Circle())
-                            } else {
-                                Image(systemName: "person.crop.circle")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .frame(width: 50, height: 50)
-                        .libraryZoomSource(artistDestination(artist).zoomSourceID)
-                        Text(artist.name)
-                            .font(.system(size: 16))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.vertical, 7)
-                    .contentShape(Rectangle())
+                SearchArtistRow(
+                    artist: artist,
+                    destination: artistDestination(artist),
+                    isFollowed: isArtistFollowed(artist)
+                ) {
+                    artistMenuItems(artist)
                 }
-                .buttonStyle(.plain)
-                .contextMenu { artistMenuItems(artist) }
+                .equatable()
                 if artist.id != items.last?.id {
                     Divider().padding(.leading, 62)
                 }
@@ -1788,32 +1728,14 @@ struct SearchView: View {
     private func albumRows(_ items: [SearchViewModel.AlbumResult]) -> some View {
         LazyVStack(spacing: 0) {
             ForEach(items) { album in
-                NavigationLink(value: albumDestination(album)) {
-                    HStack(spacing: 12) {
-                        CachedAsyncImage(url: album.coverURL?.resizedImageURL(160)) {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(.quaternary.opacity(0.35))
-                        }
-                        .frame(width: 50, height: 50)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .libraryZoomSource(albumDestination(album).zoomSourceID)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(album.name)
-                                .font(.system(size: 16))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(album.artistName)
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.vertical, 7)
-                    .contentShape(Rectangle())
+                SearchAlbumRow(
+                    album: album,
+                    destination: albumDestination(album),
+                    isCollected: isAlbumCollected(album)
+                ) {
+                    albumMenuItems(album)
                 }
-                .buttonStyle(.plain)
-                .contextMenu { albumMenuItems(album) }
+                .equatable()
                 if album.id != items.last?.id {
                     Divider().padding(.leading, 62)
                 }
@@ -1824,35 +1746,14 @@ struct SearchView: View {
     private func playlistRows(_ items: [LXPlaylistSummary]) -> some View {
         LazyVStack(spacing: 0) {
             ForEach(items) { playlist in
-                let destination = Destination.lxPlaylist(source: playlist.source, id: playlist.id)
-                NavigationLink(value: destination) {
-                    HStack(spacing: 12) {
-                        CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(160)) {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(.quaternary.opacity(0.35))
-                        }
-                        .frame(width: 50, height: 50)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .libraryZoomSource(destination.zoomSourceID)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(playlist.name)
-                                .font(.system(size: 16))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text([playlist.author,
-                                  playlist.playCount > 0 ? "\(playlist.playCount) 次播放" : nil]
-                                .compactMap { $0 }.joined(separator: " · "))
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.vertical, 7)
-                    .contentShape(Rectangle())
+                SearchPlaylistRow(
+                    playlist: playlist,
+                    destination: .lxPlaylist(source: playlist.source, id: playlist.id),
+                    isCollected: isPlaylistCollected(playlist)
+                ) {
+                    playlistMenuItems(playlist)
                 }
-                .buttonStyle(.plain)
-                .contextMenu { playlistMenuItems(playlist) }
+                .equatable()
                 if playlist.id != items.last?.id {
                     Divider().padding(.leading, 62)
                 }
@@ -1900,91 +1801,93 @@ struct SearchView: View {
         }
     }
 
-    @ViewBuilder
+    /// 专辑长按菜单（统一轮，参考图一）：规格项走
+    /// EntityMenus 统一构建，批量下载/刷新保留为附加项。
     private func albumMenuItems(_ album: SearchViewModel.AlbumResult) -> some View {
-        Button {
-            playAlbum(album, shuffled: false)
-        } label: {
-            Label("播放全部", systemImage: "play.fill")
-        }
-        Button {
-            playAlbum(album, shuffled: true)
-        } label: {
-            Label("随机播放", systemImage: "shuffle")
-        }
-        Divider()
-        Button {
-            toggleAlbumCollect(album)
-        } label: {
-            Label(isAlbumCollected(album) ? "取消收藏" : "收藏专辑",
-                  systemImage: isAlbumCollected(album) ? "bookmark.fill" : "bookmark")
-        }
-        if let artistID = album.artistNeteaseID {
-            NavigationLink(value: Destination.artist(artistID)) {
-                Label("去歌手", systemImage: "music.mic")
+        CollectionMenuContent(model: albumMenuModel(album)) {
+            Divider()
+            #if os(iOS)
+            Button {
+                downloadAlbum(album)
+            } label: {
+                Label("批量下载", systemImage: "arrow.down.circle")
             }
-        }
-        #if os(iOS)
-        Button {
-            downloadAlbum(album)
-        } label: {
-            Label("批量下载", systemImage: "arrow.down.circle")
-        }
-        #endif
-        Divider()
-        OfficialShareLink(content: OfficialShareLinkBuilder.albumContent(
-            platform: album.source, id: album.collectID ?? "",
-            title: album.name, coverURL: album.coverURL?.resizedImageURL(512),
-            artistName: album.artistName
-        )) {
-            Label("分享", systemImage: "square.and.arrow.up")
-        }
-        Button {
-            Task { await model.load(tab: model.tab, force: true) }
-        } label: {
-            Label("刷新", systemImage: "arrow.clockwise")
+            #endif
+            Button {
+                Task { await model.load(tab: model.tab, force: true) }
+            } label: {
+                Label("刷新", systemImage: "arrow.clockwise")
+            }
         }
     }
 
-    @ViewBuilder
+    private func albumMenuModel(_ album: SearchViewModel.AlbumResult) -> CollectionMenuModel {
+        CollectionMenuModel(
+            title: album.name,
+            subtitle: album.artistName,
+            coverURL: album.coverURL?.resizedImageURL(256),
+            destination: albumDestination(album),
+            shareContent: OfficialShareLinkBuilder.albumContent(
+                platform: album.source, id: album.collectID ?? "",
+                title: album.name, coverURL: album.coverURL?.resizedImageURL(512),
+                artistName: album.artistName),
+            isCollected: { isAlbumCollected(album) },
+            toggleCollect: { toggleAlbumCollect(album) },
+            fetchTracks: { await fetchAlbumTracks(album) },
+            playContext: .recents,
+            artistDestination: album.artistNeteaseID.map { Destination.artist($0) }
+                ?? (album.source != .wy && !album.artistName.isEmpty
+                    ? .lxArtist(source: album.source, name: album.artistName,
+                                avatarURL: nil, artistID: nil)
+                    : nil),
+            notInterested: {
+                NotInterestedStore.shared.markAlbum(
+                    platform: album.source, id: album.collectID ?? album.id,
+                    artistName: album.artistName)
+            },
+            emptyTracksMessage: String(localized: "暂无可播放歌曲"))
+    }
+
+    /// 歌单长按菜单（统一轮，参考图一）：规格项走统一
+    /// 构建，批量下载/刷新保留为附加项。
     private func playlistMenuItems(_ playlist: LXPlaylistSummary) -> some View {
-        Button {
-            playPlaylist(playlist, shuffled: false)
-        } label: {
-            Label("播放全部", systemImage: "play.fill")
+        CollectionMenuContent(model: playlistMenuModel(playlist)) {
+            Divider()
+            #if os(iOS)
+            Button {
+                downloadPlaylist(playlist)
+            } label: {
+                Label("批量下载", systemImage: "arrow.down.circle")
+            }
+            #endif
+            Button {
+                Task { await model.load(tab: model.tab, force: true) }
+            } label: {
+                Label("刷新", systemImage: "arrow.clockwise")
+            }
         }
-        Button {
-            playPlaylist(playlist, shuffled: true)
-        } label: {
-            Label("随机播放", systemImage: "shuffle")
-        }
-        Divider()
-        Button {
-            togglePlaylistCollect(playlist)
-        } label: {
-            Label(isPlaylistCollected(playlist) ? "取消收藏" : "收藏歌单",
-                  systemImage: isPlaylistCollected(playlist) ? "star.fill" : "star")
-        }
-        #if os(iOS)
-        Button {
-            downloadPlaylist(playlist)
-        } label: {
-            Label("批量下载", systemImage: "arrow.down.circle")
-        }
-        #endif
-        Divider()
-        OfficialShareLink(content: OfficialShareLinkBuilder.playlistContent(
-            platform: playlist.source, id: playlist.id,
-            title: playlist.name, coverURL: playlist.coverURL?.resizedImageURL(512),
-            author: playlist.author
-        )) {
-            Label("分享", systemImage: "square.and.arrow.up")
-        }
-        Button {
-            Task { await model.load(tab: model.tab, force: true) }
-        } label: {
-            Label("刷新", systemImage: "arrow.clockwise")
-        }
+    }
+
+    private func playlistMenuModel(_ playlist: LXPlaylistSummary) -> CollectionMenuModel {
+        CollectionMenuModel(
+            title: playlist.name,
+            subtitle: playlist.author,
+            detail: playlist.trackCount > 0 ? "\(playlist.trackCount) 首" : nil,
+            coverURL: playlist.coverURL?.resizedImageURL(256),
+            destination: .lxPlaylist(source: playlist.source, id: playlist.id),
+            shareContent: OfficialShareLinkBuilder.playlistContent(
+                platform: playlist.source, id: playlist.id,
+                title: playlist.name, coverURL: playlist.coverURL?.resizedImageURL(512),
+                author: playlist.author),
+            isCollected: { isPlaylistCollected(playlist) },
+            toggleCollect: { togglePlaylistCollect(playlist) },
+            fetchTracks: { await fetchPlaylistTracks(playlist) },
+            playContext: .recents,
+            notInterested: {
+                NotInterestedStore.shared.markPlaylist(
+                    platform: playlist.source, id: playlist.id)
+            },
+            emptyTracksMessage: String(localized: "暂无可播放歌曲"))
     }
 
     // MARK: - Menu actions
@@ -2082,18 +1985,6 @@ struct SearchView: View {
             name: album.name, artistName: album.artistName)) ?? []
     }
 
-    private func playAlbum(_ album: SearchViewModel.AlbumResult, shuffled: Bool) {
-        Task {
-            let tracks = await fetchAlbumTracks(album)
-            guard !tracks.isEmpty else {
-                FeedbackCenter.shared.show("暂无可播放歌曲", kind: .failure)
-                return
-            }
-            player.play(tracks: shuffled ? tracks.shuffled() : tracks,
-                        source: .none, context: .recents)
-        }
-    }
-
     private func downloadAlbum(_ album: SearchViewModel.AlbumResult) {
         Task {
             let tracks = await fetchAlbumTracks(album)
@@ -2128,18 +2019,6 @@ struct SearchView: View {
 
     private func fetchPlaylistTracks(_ playlist: LXPlaylistSummary) async -> [Track] {
         (try? await LXCatalogService.playlistDetail(source: playlist.source, id: playlist.id))?.tracks ?? []
-    }
-
-    private func playPlaylist(_ playlist: LXPlaylistSummary, shuffled: Bool) {
-        Task {
-            let tracks = await fetchPlaylistTracks(playlist)
-            guard !tracks.isEmpty else {
-                FeedbackCenter.shared.show("暂无可播放歌曲", kind: .failure)
-                return
-            }
-            player.play(tracks: shuffled ? tracks.shuffled() : tracks,
-                        source: .none, context: .recents)
-        }
     }
 
     private func downloadPlaylist(_ playlist: LXPlaylistSummary) {
@@ -2267,6 +2146,282 @@ private struct SearchFlowLayout: Layout {
             rows.append(current)
         }
         return rows
+    }
+}
+
+
+// MARK: - Search result rows & cards (Equatable value views)
+
+/// 搜索结果行/卡抽成 Equatable 值视图（性能治理，审计
+/// #7）：父级重算时未变化的行跳过重绘。== 只比展示与
+/// 菜单状态字段；菜单闭包不参与比较（菜单内容在呈现时
+/// 按当前存储状态构建，与 TrackRow 同口径）。
+private struct SearchArtistCard<Menu: View>: View, Equatable {
+    let artist: SearchViewModel.ArtistResult
+    let destination: Destination
+    let isFollowed: Bool
+    @ViewBuilder var menu: () -> Menu
+
+    static func == (lhs: SearchArtistCard, rhs: SearchArtistCard) -> Bool {
+        lhs.artist == rhs.artist
+            && lhs.destination == rhs.destination
+            && lhs.isFollowed == rhs.isFollowed
+    }
+
+    var body: some View {
+        NavigationLink(value: destination) {
+            VStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(.quaternary.opacity(0.35))
+                    if let url = artist.avatarURL?.resizedImageURL(384) {
+                        CachedAsyncImage(url: url, maxPixelSize: 384) {
+                            Image(systemName: "person.crop.circle")
+                                .font(.system(size: 52, weight: .light))
+                                .foregroundStyle(.secondary)
+                        }
+                        .clipShape(Circle())
+                    } else {
+                        Image(systemName: "person.crop.circle")
+                            .font(.system(size: 52, weight: .light))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 128, height: 128)
+                .overlay(Circle().stroke(.white.opacity(0.16), lineWidth: 1))
+                .libraryZoomSource(destination.zoomSourceID)
+                Text(artist.name)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .frame(width: 140)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu { menu() } preview: {
+            EntityPreviewHeader(
+                coverURL: artist.avatarURL?.resizedImageURL(256),
+                title: artist.name,
+                subtitle: artist.source.displayName,
+                destination: destination,
+                isCircular: true)
+        }
+    }
+}
+
+private struct SearchAlbumCard<Menu: View>: View, Equatable {
+    let album: SearchViewModel.AlbumResult
+    let destination: Destination
+    let isCollected: Bool
+    @ViewBuilder var menu: () -> Menu
+
+    static func == (lhs: SearchAlbumCard, rhs: SearchAlbumCard) -> Bool {
+        lhs.album == rhs.album
+            && lhs.destination == rhs.destination
+            && lhs.isCollected == rhs.isCollected
+    }
+
+    var body: some View {
+        NavigationLink(value: destination) {
+            CoverCardBody(
+                coverURL: album.coverURL?.resizedImageURL(384),
+                title: album.name,
+                subtitle: album.artistName,
+                zoomSourceID: destination.zoomSourceID
+            )
+        }
+        .buttonStyle(.plain)
+        .contextMenu { menu() } preview: {
+            EntityPreviewHeader(
+                coverURL: album.coverURL?.resizedImageURL(256),
+                title: album.name,
+                subtitle: album.artistName,
+                destination: destination)
+        }
+    }
+}
+
+private struct SearchPlaylistCard<Menu: View>: View, Equatable {
+    let playlist: LXPlaylistSummary
+    let destination: Destination
+    let isCollected: Bool
+    @ViewBuilder var menu: () -> Menu
+
+    static func == (lhs: SearchPlaylistCard, rhs: SearchPlaylistCard) -> Bool {
+        lhs.playlist == rhs.playlist
+            && lhs.destination == rhs.destination
+            && lhs.isCollected == rhs.isCollected
+    }
+
+    var body: some View {
+        NavigationLink(value: destination) {
+            CoverCardBody(
+                coverURL: playlist.coverURL?.resizedImageURL(384),
+                title: playlist.name,
+                subtitle: [playlist.source.displayName, playlist.author]
+                    .compactMap { $0 }.joined(separator: " · "),
+                playCount: playlist.playCount,
+                zoomSourceID: destination.zoomSourceID
+            )
+        }
+        .buttonStyle(.plain)
+        .contextMenu { menu() } preview: {
+            EntityPreviewHeader(
+                coverURL: playlist.coverURL?.resizedImageURL(256),
+                title: playlist.name,
+                subtitle: playlist.author,
+                destination: destination)
+        }
+    }
+}
+
+private struct SearchArtistRow<Menu: View>: View, Equatable {
+    let artist: SearchViewModel.ArtistResult
+    let destination: Destination
+    let isFollowed: Bool
+    @ViewBuilder var menu: () -> Menu
+
+    static func == (lhs: SearchArtistRow, rhs: SearchArtistRow) -> Bool {
+        lhs.artist == rhs.artist
+            && lhs.destination == rhs.destination
+            && lhs.isFollowed == rhs.isFollowed
+    }
+
+    var body: some View {
+        NavigationLink(value: destination) {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle().fill(.quaternary.opacity(0.35))
+                    if let url = artist.avatarURL?.resizedImageURL(160) {
+                        CachedAsyncImage(url: url, maxPixelSize: 160) {
+                            Image(systemName: "person.crop.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                        .clipShape(Circle())
+                    } else {
+                        Image(systemName: "person.crop.circle")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 50, height: 50)
+                .libraryZoomSource(destination.zoomSourceID)
+                Text(artist.name)
+                    .font(.system(size: 16))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu { menu() } preview: {
+            EntityPreviewHeader(
+                coverURL: artist.avatarURL?.resizedImageURL(256),
+                title: artist.name,
+                subtitle: artist.source.displayName,
+                destination: destination,
+                isCircular: true)
+        }
+    }
+}
+
+private struct SearchAlbumRow<Menu: View>: View, Equatable {
+    let album: SearchViewModel.AlbumResult
+    let destination: Destination
+    let isCollected: Bool
+    @ViewBuilder var menu: () -> Menu
+
+    static func == (lhs: SearchAlbumRow, rhs: SearchAlbumRow) -> Bool {
+        lhs.album == rhs.album
+            && lhs.destination == rhs.destination
+            && lhs.isCollected == rhs.isCollected
+    }
+
+    var body: some View {
+        NavigationLink(value: destination) {
+            HStack(spacing: 12) {
+                CachedAsyncImage(url: album.coverURL?.resizedImageURL(160), maxPixelSize: 160) {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(.quaternary.opacity(0.35))
+                }
+                .frame(width: 50, height: 50)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .libraryZoomSource(destination.zoomSourceID)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(album.name)
+                        .font(.system(size: 16))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(album.artistName)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu { menu() } preview: {
+            EntityPreviewHeader(
+                coverURL: album.coverURL?.resizedImageURL(256),
+                title: album.name,
+                subtitle: album.artistName,
+                destination: destination)
+        }
+    }
+}
+
+private struct SearchPlaylistRow<Menu: View>: View, Equatable {
+    let playlist: LXPlaylistSummary
+    let destination: Destination
+    let isCollected: Bool
+    @ViewBuilder var menu: () -> Menu
+
+    static func == (lhs: SearchPlaylistRow, rhs: SearchPlaylistRow) -> Bool {
+        lhs.playlist == rhs.playlist
+            && lhs.destination == rhs.destination
+            && lhs.isCollected == rhs.isCollected
+    }
+
+    var body: some View {
+        NavigationLink(value: destination) {
+            HStack(spacing: 12) {
+                CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(160), maxPixelSize: 160) {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(.quaternary.opacity(0.35))
+                }
+                .frame(width: 50, height: 50)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .libraryZoomSource(destination.zoomSourceID)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(playlist.name)
+                        .font(.system(size: 16))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text([playlist.author,
+                          playlist.playCount > 0 ? "\(playlist.playCount) 次播放" : nil]
+                        .compactMap { $0 }.joined(separator: " · "))
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu { menu() } preview: {
+            EntityPreviewHeader(
+                coverURL: playlist.coverURL?.resizedImageURL(256),
+                title: playlist.name,
+                subtitle: playlist.author,
+                destination: destination)
+        }
     }
 }
 
@@ -2422,7 +2577,8 @@ private struct SearchArtistInfoSheet: View {
 /// 重新解析当前歌曲。
 struct QualityPreferenceMenu<LabelContent: View>: View {
     @EnvironmentObject private var settings: SettingsManager
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player: PlayerService { PlayerService.shared }
 
     /// 播放页传 true：选档后当前歌曲立即按新档位重新取流。
     var appliesToCurrentTrack = false
@@ -2437,7 +2593,7 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
             // the checkmark what was selected; this line says why
             // they differ instead of leaving a transient toast as
             // the only explanation.
-            if appliesToCurrentTrack, let notice = player.qualityPlaybackNotice {
+            if appliesToCurrentTrack, let notice = playback.qualityPlaybackNotice {
                 Section {
                     Label(notice, systemImage: "waveform")
                 }
@@ -2479,17 +2635,17 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
     /// Comparing by LX type keeps the legacy 320k alias (.higher)
     /// on the same stop as .exhigh.
     private func isSelected(_ tier: AudioQuality) -> Bool {
-        if appliesToCurrentTrack, let override = player.trackQualityOverride {
+        if appliesToCurrentTrack, let override = playback.trackQualityOverride {
             if settings.alwaysHighestQuality, override == .master { return false }
             return override.lxType == tier.lxType
         }
         guard !settings.alwaysHighestQuality else { return false }
-        let actual = appliesToCurrentTrack ? player.currentQuality : settings.effectiveAudioQuality
+        let actual = appliesToCurrentTrack ? playback.currentQuality : settings.effectiveAudioQuality
         return actual.lxType == tier.lxType
     }
 
     private var isAlwaysHighestSelected: Bool {
-        if appliesToCurrentTrack, let override = player.trackQualityOverride,
+        if appliesToCurrentTrack, let override = playback.trackQualityOverride,
            override != .master {
             return false
         }

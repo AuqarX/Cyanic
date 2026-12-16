@@ -2,7 +2,11 @@ import SwiftUI
 
 /// 私人漫游 — immersive personal FM page.
 struct FMView: View {
-    @EnvironmentObject private var player: PlayerService
+    // 状态隔离（性能治理，审计 #2）：只观察变化才发布的
+    // 快照，播放进度/歌词发布不触发本页 body 重算；
+    // 播放动作走 PlayerService.shared。
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player: PlayerService { PlayerService.shared }
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openLogin) private var openLogin
     @Environment(\.colorScheme) private var colorScheme
@@ -21,7 +25,7 @@ struct FMView: View {
     }
 
     private var track: Track? {
-        player.isFMMode ? player.currentTrack : nil
+        playback.isFMMode ? playback.currentTrack : nil
     }
 
     // MARK: - Backdrop
@@ -30,7 +34,7 @@ struct FMView: View {
         ZStack {
             Platform.windowBackgroundColor
             if let cover = track?.album.picUrl?.resizedImageURL(384) {
-                CachedAsyncImage(url: cover)
+                CachedAsyncImage(url: cover, maxPixelSize: 384)
                     .scaledToFill()
                     .blur(radius: 80)
                     .opacity(colorScheme == .dark ? 0.45 : 0.3)
@@ -51,25 +55,9 @@ struct FMView: View {
         VStack(spacing: 28) {
             Spacer()
 
-            ZStack {
-                if let cover = track?.album.picUrl?.resizedImageURL(768) {
-                    CachedAsyncImage(url: cover)
-                        .frame(width: 300, height: 300)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .shadow(color: .black.opacity(0.35), radius: 28, y: 14)
-                } else {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(.quaternary.opacity(0.4))
-                        .frame(width: 300, height: 300)
-                        .overlay(
-                            Image(systemName: "wave.3.right.circle")
-                                .font(.system(size: 56, weight: .light))
-                                .foregroundStyle(.tertiary)
-                        )
-                }
-            }
-            .scaleEffect(player.isPlaying && player.isFMMode ? 1 : 0.94)
-            .animation(AppAnimation.bouncy, value: player.isPlaying && player.isFMMode)
+            coverArt
+                .scaleEffect(playback.isPlaying && playback.isFMMode ? 1 : 0.94)
+                .animation(AppAnimation.bouncy, value: playback.isPlaying && playback.isFMMode)
 
             VStack(spacing: 6) {
                 HStack(spacing: 8) {
@@ -91,7 +79,7 @@ struct FMView: View {
             }
             .frame(maxWidth: 420)
 
-            if player.isFMMode {
+            if playback.isFMMode {
                 controls
             } else {
                 Button {
@@ -112,6 +100,36 @@ struct FMView: View {
             Spacer()
         }
         .padding(.horizontal, 40)
+    }
+
+    /// 封面区：有当前曲目时挂统一单曲长按菜单。
+    @ViewBuilder
+    private var coverArt: some View {
+        if let track {
+            coverStack.trackContextMenu(track: track)
+        } else {
+            coverStack
+        }
+    }
+
+    private var coverStack: some View {
+        ZStack {
+            if let cover = track?.album.picUrl?.resizedImageURL(768) {
+                CachedAsyncImage(url: cover, maxPixelSize: 768)
+                    .frame(width: 300, height: 300)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .shadow(color: .black.opacity(0.35), radius: 28, y: 14)
+            } else {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.quaternary.opacity(0.4))
+                    .frame(width: 300, height: 300)
+                    .overlay(
+                        Image(systemName: "wave.3.right.circle")
+                            .font(.system(size: 56, weight: .light))
+                            .foregroundStyle(.tertiary)
+                    )
+            }
+        }
     }
 
     private var controls: some View {
@@ -136,7 +154,7 @@ struct FMView: View {
                         .fill(Theme.accentGradient)
                         .frame(width: 64, height: 64)
                         .shadow(color: Theme.accent.opacity(0.4), radius: 12, y: 4)
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 24, weight: .bold))
                         .foregroundStyle(.white)
                         .contentTransition(.opacity)

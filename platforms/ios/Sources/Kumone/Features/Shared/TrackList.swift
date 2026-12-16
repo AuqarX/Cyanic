@@ -35,6 +35,10 @@ func toggleTrackFavoriteWithToast(_ track: Track) {
 
 struct TrackRow: View, Equatable {
     let track: Track
+    /// 行构造时算一次的播放键（性能治理，审计 #3）：
+    /// == 比较与父级收藏/当前判定共用，不再每帧重复
+    /// 构造含字典查找与歌手名拼接的 playbackKey。
+    let playbackKey: String
     let index: Int
     var style: TrackRowStyle = .full
     var playability: TrackPlayability = .playable
@@ -68,13 +72,53 @@ struct TrackRow: View, Equatable {
     var onToggleFavorite: () -> Void = {}
     let onPlay: () -> Void
 
+    init(track: Track,
+         playbackKey: String? = nil,
+         index: Int,
+         style: TrackRowStyle = .full,
+         playability: TrackPlayability = .playable,
+         trailingText: String? = nil,
+         removableFromPlaylistID: Int? = nil,
+         isCurrent: Bool = false,
+         isPlayingCurrent: Bool = false,
+         servedQuality: String? = nil,
+         isLocallyFavorite: Bool = false,
+         isCloudFavorite: Bool = false,
+         onRemoved: (() -> Void)? = nil,
+         onDeleteDownload: (() -> Void)? = nil,
+         zoomSourceID: String? = nil,
+         showsDestinationEntries: Bool = false,
+         onPlayNext: @escaping () -> Void = {},
+         onToggleFavorite: @escaping () -> Void = {},
+         onPlay: @escaping () -> Void) {
+        self.track = track
+        self.playbackKey = playbackKey ?? track.playbackKey
+        self.index = index
+        self.style = style
+        self.playability = playability
+        self.trailingText = trailingText
+        self.removableFromPlaylistID = removableFromPlaylistID
+        self.isCurrent = isCurrent
+        self.isPlayingCurrent = isPlayingCurrent
+        self.servedQuality = servedQuality
+        self.isLocallyFavorite = isLocallyFavorite
+        self.isCloudFavorite = isCloudFavorite
+        self.onRemoved = onRemoved
+        self.onDeleteDownload = onDeleteDownload
+        self.zoomSourceID = zoomSourceID
+        self.showsDestinationEntries = showsDestinationEntries
+        self.onPlayNext = onPlayNext
+        self.onToggleFavorite = onToggleFavorite
+        self.onPlay = onPlay
+    }
+
     static func == (lhs: TrackRow, rhs: TrackRow) -> Bool {
         // 只比行展示真正用到的字段（#120 性能治理，审计 #3）：
         // 整 Track 深比较含 sourceMetadata 字典与音频可用性，
         // 每帧每行都跑成本高。playbackKey 已含来源/曲目 id/
         // 歌名/歌手名；其余展示字段逐个列全，菜单动作依赖的
         // 歌手/专辑 id、MV、云盘、版权标记都在比较内。
-        lhs.track.playbackKey == rhs.track.playbackKey
+        lhs.playbackKey == rhs.playbackKey
             && lhs.track.album == rhs.track.album
             && lhs.track.artists == rhs.track.artists
             && lhs.track.vipLevel == rhs.track.vipLevel
@@ -106,7 +150,7 @@ struct TrackRow: View, Equatable {
     @ScaledMetric(relativeTo: .body) private var compactRowHeight: CGFloat = 64
     @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 50
     @State private var isHovering = false
-    @State private var showAddToPlaylist = false
+    @State private var showCredits = false
     #if os(iOS)
     @State private var showDownloadOptions = false
     #endif
@@ -242,9 +286,16 @@ struct TrackRow: View, Equatable {
             if isPlayable { onPlay() }
         }
         #endif
-        .contextMenu { contextMenuItems }
-        .sheet(isPresented: $showAddToPlaylist) {
-            AddToPlaylistSheet(track: track)
+        .contextMenu { trackMenuItems } preview: {
+            EntityPreviewHeader(
+                coverURL: track.album.picUrl?.resizedImageURL(256),
+                title: track.name,
+                subtitle: track.artistNames,
+                detail: track.album.name.isEmpty ? nil : track.album.name,
+                destination: TrackMenuDestinations.previewDestination(for: track))
+        }
+        .sheet(isPresented: $showCredits) {
+            TrackCreditsSheet(track: track)
         }
         #if os(iOS)
         .sheet(isPresented: $showDownloadOptions) {
@@ -262,7 +313,7 @@ struct TrackRow: View, Equatable {
 
     private var artistMenuButton: some View {
         Menu {
-            contextMenuItems
+            trackMenuItems
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 16, weight: .semibold))
@@ -277,7 +328,7 @@ struct TrackRow: View, Equatable {
     @ViewBuilder
     private var artwork: some View {
         if style == .artist || style == .playlist || style == .search {
-            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
+            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false, maxPixelSize: 160)
                 .frame(width: 50, height: 50)
                 // 详情页（歌手/歌单）封面不压正在播放徽标，
                 // 指示只在左侧位置；搜索结果行保持原样。
@@ -295,7 +346,7 @@ struct TrackRow: View, Equatable {
                 .compositingGroup()
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else if isCompact {
-            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
+            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false, maxPixelSize: 160)
                 .frame(width: compactArtworkSize, height: compactArtworkSize)
                 .overlay(alignment: .bottomTrailing) {
                     if hidesLeadingIndex, isCurrent {
@@ -311,7 +362,7 @@ struct TrackRow: View, Equatable {
                 .compositingGroup()
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
         } else {
-            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(96), animated: false)
+            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(96), animated: false, maxPixelSize: 96)
                 .frame(width: 42, height: 42)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
         }
@@ -348,63 +399,39 @@ struct TrackRow: View, Equatable {
         .frame(width: 28)
     }
 
-    @ViewBuilder
-    private var contextMenuItems: some View {
-        Button("播放") { onPlay() }
-        Button("下一首播放") {
-            onPlayNext()
-        }
-        Button {
-            onToggleFavorite()
-        } label: {
-            Label(
-                (isLocallyFavorite || isCloudFavorite) ? "取消收藏" : "收藏歌曲",
-                systemImage: (isLocallyFavorite || isCloudFavorite) ? "heart.fill" : "heart"
-            )
-        }
-#if os(iOS)
-        Button("下载") {
-            showDownloadOptions = true
-        }
-#endif
-        Divider()
-        Button("收藏到歌单…") {
-            showAddToPlaylist = true
-        }
-        if onRemoved != nil {
-            Button("从本地歌单中删除", role: .destructive) {
-                onRemoved?()
-                FeedbackCenter.shared.show(String(localized: "已从歌单中删除"), kind: .success)
-            }
-        }
-        if onDeleteDownload != nil {
-            Button("删除下载", role: .destructive) {
-                onDeleteDownload?()
-            }
-        }
-        if style == .artist || style == .playlist || showsDestinationEntries {
-            if (track.source == nil || track.source == "wy"),
-               let artist = track.artists.first, artist.id > 0 {
-                NavigationLink(value: Destination.artist(artist.id)) {
-                    Label("去歌手", systemImage: "music.mic")
+    /// 单曲统一菜单（#120 长按菜单统一轮）：长按与 •••
+    /// 共用 EntityMenus 的 TrackMenuContent（参考图二），
+    /// 收藏状态用行快照（父级 O(1) 判定传入），上下文项
+    /// （从本地歌单删除/删除下载）保留在规格项之后。
+    private var trackMenuItems: some View {
+        TrackMenuContent(
+            track: track,
+            isFavorite: { isLocallyFavorite || isCloudFavorite },
+            onToggleFavorite: { onToggleFavorite() },
+            onAddToPlaylist: { PlayerService.shared.addToQueue([track]) },
+            onShowCredits: { showCredits = true },
+            onDownload: downloadAction
+        ) {
+            if onRemoved != nil {
+                Button("从本地歌单中删除", role: .destructive) {
+                    onRemoved?()
+                    FeedbackCenter.shared.show(String(localized: "已从歌单中删除"), kind: .success)
                 }
             }
-            if (track.source == nil || track.source == "wy"), track.album.id > 0 {
-                NavigationLink(value: Destination.album(track.album.id)) {
-                    Label("去专辑", systemImage: "opticaldisc")
-                }
-            }
-            if #available(iOS 16.0, macOS 13.0, *) {
-                OfficialShareLink(content: OfficialShareLinkBuilder.trackContent(track)) {
-                    Label("分享", systemImage: "square.and.arrow.up")
+            if onDeleteDownload != nil {
+                Button("删除下载", role: .destructive) {
+                    onDeleteDownload?()
                 }
             }
         }
-        Divider()
-        Button("复制歌曲信息") {
-            Platform.copyToPasteboard(string: "\(track.name) - \(track.artistNames)")
-            FeedbackCenter.shared.show(String(localized: "歌曲信息已复制"), kind: .success)
-        }
+    }
+
+    private var downloadAction: (() -> Void)? {
+        #if os(iOS)
+        return { showDownloadOptions = true }
+        #else
+        return nil
+        #endif
     }
 }
 
@@ -762,7 +789,10 @@ struct TrackListView: View {
         return offsets
     }
 
-    @EnvironmentObject private var player: PlayerService
+    /// 播放状态只读轻量快照（审计 #2 全量推广）：progress
+    /// 与歌词发布不再触发列表重算；播放动作走 shared。
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player: PlayerService { PlayerService.shared }
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
@@ -772,7 +802,9 @@ struct TrackListView: View {
     #endif
 
     var body: some View {
-        VStack(spacing: 4) {
+        // 根容器改 LazyVStack 直挂（审计 #6）：汇总行与歌曲
+        // 行同栈懒加载，不再 VStack 包 LazyVStack 打折。
+        LazyVStack(spacing: 1) {
             #if os(iOS)
             if tracks.count > 1, showsSummary || showsBatchDownload {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -799,50 +831,50 @@ struct TrackListView: View {
                     }
                 }
                 .padding(.horizontal, 10)
+                .padding(.bottom, 3)
             }
             #endif
 
-            LazyVStack(spacing: 1) {
             // Resolve playback snapshots once per list render; rows are
             // Equatable value views and skip re-rendering when their
-            // snapshot is unchanged.
-            let currentKey = player.currentTrack?.playbackKey
-            let playingCurrent = player.isPlaying && !player.showNowPlaying
-            let currentServedQuality = player.servedQuality
+            // snapshot is unchanged. Snapshot reads only — progress
+            // and lyric publishes never re-run this body.
+            let currentKey = playback.currentKey
+            let playingCurrent = playback.isPlaying && !playback.showNowPlaying
+            let currentServedQuality = playback.servedQuality
             let visibleTracks = displayedTracks
             let albumZoomOffsets = registersAlbumZoomSources
                 ? Self.firstAlbumRowOffsets(visibleTracks) : []
             ForEach(Array(visibleTracks.enumerated()), id: \.offset) { index, track in
+                // playbackKey 每行只算一次（构造含字典查找与
+                // 字符串分配），选择键、收藏判定与行 == 共用。
+                let rowKey = track.playbackKey
                 HStack(spacing: 6) {
                     if let selection = selectedTrackKeys {
                         Button {
                             var keys = selection.wrappedValue
-                            let key = track.playbackKey
-                            if keys.contains(key) {
-                                keys.remove(key)
+                            if keys.contains(rowKey) {
+                                keys.remove(rowKey)
                             } else {
-                                keys.insert(key)
+                                keys.insert(rowKey)
                             }
                             selection.wrappedValue = keys
                         } label: {
-                            Image(systemName: selection.wrappedValue.contains(track.playbackKey)
+                            Image(systemName: selection.wrappedValue.contains(rowKey)
                                   ? "checkmark.circle.fill" : "circle")
                                 .font(.title3)
-                                .foregroundStyle(selection.wrappedValue.contains(track.playbackKey)
+                                .foregroundStyle(selection.wrappedValue.contains(rowKey)
                                                  ? Theme.accent : .secondary)
                                 .frame(width: 44, height: 44)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(selection.wrappedValue.contains(track.playbackKey)
+                        .accessibilityLabel(selection.wrappedValue.contains(rowKey)
                                             ? "取消选择 \(track.name)" : "选择 \(track.name)")
                     }
 
-                    // playbackKey 每行只算一次（构造含字典查找与
-                    // 字符串分配）；收藏判断优先走两页传入的
-                    // O(1) 快照，未传时保持原逐行查询。
-                    let rowKey = track.playbackKey
                     TrackRow(
                         track: track,
+                        playbackKey: rowKey,
                         index: style == .albumTrack ? (track.trackNo > 0 ? track.trackNo : index + 1) : index + 1,
                         style: style,
                         playability: playability(of: track),
@@ -850,8 +882,8 @@ struct TrackListView: View {
                         isCurrent: rowKey == currentKey,
                         isPlayingCurrent: rowKey == currentKey && playingCurrent,
                         servedQuality: rowKey == currentKey ? currentServedQuality : nil,
-                        isLocallyFavorite: localFavoriteKeys?.contains(rowKey) ?? favorites.contains(track),
-                        isCloudFavorite: cloudFavoriteKeys?.contains(rowKey) ?? cloudFavorites.displayContains(track),
+                        isLocallyFavorite: localFavoriteKeys?.contains(rowKey) ?? favorites.contains(key: rowKey),
+                        isCloudFavorite: cloudFavoriteKeys?.contains(rowKey) ?? cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                         onRemoved: onRemoved.map { callback in { callback(track) } },
                         zoomSourceID: albumZoomOffsets.contains(index)
                             ? Self.albumZoomID(for: track) : nil,
@@ -881,9 +913,12 @@ struct TrackListView: View {
                                            max(visibleCount, progressiveBatchSize) + progressiveBatchSize)
                     }
             }
-            }
         }
         .task(id: progressiveGrowthKey) {
+            // 封面预取窗口（审计 #5d）：首批与下一批行封面
+            // 提前进缓存，快速滚动时不现场解码。行封面
+            // 50pt，按 160 档预取与行内加载同键。
+            prefetchCovers(from: 0, count: 60)
             guard let progressiveBatchSize, progressiveBatchSize > 0,
                   selectedTrackKeys == nil else { return }
             if visibleCount < progressiveBatchSize {
@@ -895,6 +930,7 @@ struct TrackListView: View {
                 try? await Task.sleep(for: .milliseconds(60))
                 if Task.isCancelled { return }
                 visibleCount = min(tracks.count, visibleCount + progressiveBatchSize)
+                prefetchCovers(from: visibleCount, count: progressiveBatchSize * 2)
             }
         }
         #if os(iOS)
@@ -902,6 +938,13 @@ struct TrackListView: View {
             DownloadOptionsSheet(tracks: tracks)
         }
         #endif
+    }
+
+    private func prefetchCovers(from start: Int, count: Int) {
+        guard start < tracks.count else { return }
+        let end = min(tracks.count, start + count)
+        let urls = tracks[start..<end].compactMap { $0.album.picUrl?.resizedImageURL(160) }
+        ImageCache.prefetch(urls: urls)
     }
 
     /// The queue a row tap builds: the full context list (or
@@ -1017,7 +1060,7 @@ struct AddToPlaylistSheet: View {
 
     private func playlistRow(name: String, count: Int, coverURL: String?) -> some View {
         HStack(spacing: 10) {
-            CachedAsyncImage(url: coverURL?.resizedImageURL(80), animated: false)
+            CachedAsyncImage(url: coverURL?.resizedImageURL(80), animated: false, maxPixelSize: 96)
                 .frame(width: 36, height: 36)
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .overlay {

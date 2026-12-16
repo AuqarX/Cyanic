@@ -13,7 +13,8 @@ import SwiftUI
 /// 平台跟随「我的」页平台球（进入时传入），页内也可切换。
 struct ListeningRankView: View {
     @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player: PlayerService { PlayerService.shared }
     @Environment(\.openLogin) private var openLogin
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
@@ -35,7 +36,7 @@ struct ListeningRankView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: 16) {
                 header
                 content
                 PlayerClearanceSpacer()
@@ -175,17 +176,19 @@ struct ListeningRankView: View {
         LazyVStack(spacing: 1) {
             ForEach(Array(records.enumerated()), id: \.offset) { index, item in
                 let track = item.song.normalizedForLXPlayback()
-                let isCurrent = track.playbackKey == player.currentTrack?.playbackKey
+                let rowKey = track.playbackKey
+                let isCurrent = rowKey == playback.currentKey
                 TrackRow(
                     track: track,
+                    playbackKey: rowKey,
                     index: index + 1,
                     style: .compact,
                     trailingText: item.playCount > 0 ? "\(item.playCount) 次" : nil,
                     isCurrent: isCurrent,
-                    isPlayingCurrent: isCurrent && player.isPlaying && !player.showNowPlaying,
-                    servedQuality: isCurrent ? player.servedQuality : nil,
-                    isLocallyFavorite: favorites.contains(track),
-                    isCloudFavorite: cloudFavorites.displayContains(track),
+                    isPlayingCurrent: isCurrent && playback.isPlaying && !playback.showNowPlaying,
+                    servedQuality: isCurrent ? playback.servedQuality : nil,
+                    isLocallyFavorite: favorites.contains(key: rowKey),
+                    isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                     onPlayNext: { player.addToPlayNext(track) },
                     onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                 ) {
