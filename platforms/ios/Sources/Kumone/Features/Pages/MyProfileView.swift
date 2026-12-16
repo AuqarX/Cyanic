@@ -35,8 +35,11 @@ struct MyProfileView: View {
     @Environment(\.openLogin) private var openLogin
     /// 沉浸背景明暗（ArtworkPalette 按封面真实平均亮度判定）：
     /// 驱动整页前景色自适应（colorScheme 环境翻转），
-    /// 与详情页同一机制。
-    @State private var immersiveIsLight = false
+    /// 与详情页同一机制。状态共享给 TabView 层迷你栏
+    /// （#125：accessory 不在页面环境子树内，须同源信号
+    /// 才能与页面前景同步翻转，避免亮底白字不可读）。
+    @ObservedObject private var backdrop = ProfileBackdropLightState.shared
+    private var immersiveIsLight: Bool { backdrop.isLight }
     /// 头部计数同批拉到的云端歌单摘要（歌单横滑复用，
     /// 不重复发请求）。
     @State private var cloudSummaries: [LXCatalogPlatform: [CachedPlaylistSummary]] = [:]
@@ -87,7 +90,7 @@ struct MyProfileView: View {
             if immersiveEnabled {
                 MyProfileImmersiveBackground(
                     fallbackAvatarURL: currentPlatformAvatarURL,
-                    isLight: $immersiveIsLight)
+                    isLight: $backdrop.isLight)
             }
         }
         .environment(\.colorScheme,
@@ -1470,6 +1473,15 @@ struct MyProfileView: View {
     }
 
 }
+/// 「我的」页沉浸背景明暗的共享状态（#125）：背景层写入、
+/// 页面前景与 TabView 层迷你栏同读，保证两处翻转同源
+/// 同步（同一 ArtworkPalette 亮度判定、同一 0.60 阈值）。
+@MainActor
+final class ProfileBackdropLightState: ObservableObject {
+    static let shared = ProfileBackdropLightState()
+    @Published var isLight = false
+}
+
 /// 「我的」页全屏沉浸背景（#123）：以当前歌曲封面为整页
 /// 背景，复用详情页融合背景（封面模糊铺满 + 取色渐变 +
 /// 融合罩，种子图先画、主图分档解码 1024）。背景层自成

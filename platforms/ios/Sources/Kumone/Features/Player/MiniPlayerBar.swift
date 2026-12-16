@@ -54,11 +54,19 @@ struct MiniPlayerBar: View {
 
     let artworkTransitionID: String
     let artworkTransitionNamespace: Namespace.ID
+    /// Foreground ink for text and control glyphs. The
+    /// accessory layer passes an explicit black/white when
+    /// the profile page's immersive backdrop is active
+    /// (#125), so the bar stays readable over bright
+    /// artwork in dark mode; `.primary` keeps the system
+    /// scheme-adaptive behaviour everywhere else.
+    var ink: Color = .primary
     let onExpand: () -> Void
 
     var body: some View {
         if let track = player.currentTrack {
             MiniPlayerBarContent(
+                ink: ink,
                 title: track.name,
                 artist: track.artistNames,
                 artworkURL: track.album.picUrl?.resizedImageURL(128),
@@ -79,6 +87,7 @@ struct MiniPlayerBar: View {
 }
 
 private struct MiniPlayerBarContent: View, Equatable {
+    let ink: Color
     let title: String
     let artist: String
     let artworkURL: URL?
@@ -130,7 +139,8 @@ private struct MiniPlayerBarContent: View, Equatable {
     @State private var freezeGeneration = 0
 
     static func == (lhs: MiniPlayerBarContent, rhs: MiniPlayerBarContent) -> Bool {
-        lhs.title == rhs.title
+        lhs.ink == rhs.ink
+            && lhs.title == rhs.title
             && lhs.artist == rhs.artist
             && lhs.artworkURL == rhs.artworkURL
             && lhs.isPlaying == rhs.isPlaying
@@ -322,6 +332,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// that could let the artist appear a frame later.
     private var textBlock: some View {
         MiniPlayerTextBlock(
+            color: ink,
             title: title,
             artist: artist,
             titleFont: titleFont,
@@ -338,6 +349,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     private var playPauseButton: some View {
         if isBuffering {
             ProgressView()
+                .tint(ink)
                 .controlSize(.small)
                 .frame(width: playButtonWidth, height: controlButtonHeight)
                 .accessibilityLabel(Text(verbatim: L10n.string("ui.common.play")))
@@ -345,6 +357,7 @@ private struct MiniPlayerBarContent: View, Equatable {
             Button { guardedTap(onTogglePlayPause) } label: {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                     .font(controlGlyphFont)
+                    .foregroundStyle(ink)
                     .contentTransition(
                         reduceMotion
                             ? .identity
@@ -371,6 +384,7 @@ private struct MiniPlayerBarContent: View, Equatable {
         Button { guardedTap(onNext) } label: {
             Image(systemName: "forward.fill")
                 .font(controlGlyphFont)
+                .foregroundStyle(ink)
                 .frame(width: nextButtonWidth, height: controlButtonHeight)
                 .contentShape(.circle)
         }
@@ -489,6 +503,7 @@ private struct MiniPlayerBarContent: View, Equatable {
 /// Both lines freeze together during the morph and the
 /// landing window.
 private struct MiniPlayerTextBlock: View {
+    let color: Color
     let title: String
     let artist: String
     let titleFont: Font
@@ -504,7 +519,7 @@ private struct MiniPlayerTextBlock: View {
                 text: title,
                 font: titleFont,
                 uiFont: titleUIFont,
-                color: .primary,
+                color: color,
                 frozen: frozen,
                 resetToken: resetToken
             )
@@ -513,7 +528,7 @@ private struct MiniPlayerTextBlock: View {
                 text: artist,
                 font: artistFont,
                 uiFont: artistUIFont,
-                color: .primary,
+                color: color,
                 frozen: frozen,
                 resetToken: resetToken
             )

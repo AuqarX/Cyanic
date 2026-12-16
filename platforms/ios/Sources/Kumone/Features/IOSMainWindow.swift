@@ -15,6 +15,10 @@ public struct IOSMainWindow: View {
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
+    /// 「我的」页沉浸背景明暗（与页面前景同源信号）：
+    /// 迷你栏在 TabView 层不在页面环境子树内，靠它在
+    /// 我的 tab + 沉浸开时同步翻转墨色（#125）。
+    @ObservedObject private var profileBackdrop = ProfileBackdropLightState.shared
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
     /// 本机收藏的歌单：iPad 侧栏也要和手机歌单页一样能直接进入。
     @ObservedObject private var favorites = FavoritesStore.shared
@@ -1003,21 +1007,44 @@ public struct IOSMainWindow: View {
             .tabBarMinimizeBehavior(tabBarMinimizes ? .onScrollDown : .never)
     }
 
+    /// 我的 tab + 沉浸背景开启时，迷你栏实际背景就是
+    /// 当前曲封面：墨色与玻璃外观跟随封面明暗（与
+    /// 我的页前景同一信号、同一阈值），亮封面翻深色
+    /// 字、暗封面白字（#125）；其余情况保持 App 外观。
+    private var profileBackdropActive: Bool {
+        selectedTab == .profile && settings.profileImmersiveBackground
+    }
+
+    private var miniPlayerColorScheme: ColorScheme {
+        profileBackdropActive
+            ? (profileBackdrop.isLight ? .light : .dark)
+            : resolvedColorScheme
+    }
+
+    private var miniPlayerInk: Color {
+        profileBackdropActive
+            ? (profileBackdrop.isLight ? .black : .white)
+            : .primary
+    }
+
     @ViewBuilder
     private var miniPlayerBar: some View {
         // 栏体为系统原生迷你栏（见
         // Features/Player/MiniPlayerBar.swift）。accessory
         // 在 TabView 子树内，会吃到 TabView 的底栏蓝
         // tint 与系统外观；迷你栏恢复品牌强调色与 App
-        // 内外观。
+        // 内外观，我的页沉浸时改随封面明暗（#125）。
         MiniPlayerBar(
             artworkTransitionID: playerTransitionID,
-            artworkTransitionNamespace: playerTransitionNamespace
+            artworkTransitionNamespace: playerTransitionNamespace,
+            ink: miniPlayerInk
         ) {
             player.showNowPlaying = true
         }
-        .environment(\.colorScheme, resolvedColorScheme)
+        .environment(\.colorScheme, miniPlayerColorScheme)
         .tint(Theme.accent)
+        .animation(.easeInOut(duration: 0.35), value: miniPlayerInk)
+        .animation(.easeInOut(duration: 0.35), value: miniPlayerColorScheme)
     }
 
     @available(iOS 26.0, *)
