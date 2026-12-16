@@ -1111,14 +1111,19 @@ final class HomeViewModel: ObservableObject {
         }
         // 后台补齐期间用户可能已切平台/刷新：旧代次的雷达不落地。
         guard generation == loadGeneration else { return }
-        let freshRadar = Self.radarPlaylistIDs.compactMap { id in
+        // 显式标注结果与闭包返回类型：多语句闭包内含
+        // guard return nil、三元 nil 分支与嵌套类型成员
+        // 初始化，且 let 绑定无上下文类型，推断器无法
+        // 唯一确定 compactMap 的 ElementOfResult（#123
+        // Codemagic 编译失败），标注后推断无歧义。
+        let freshRadar: [RadarPlaylist] = Self.radarPlaylistIDs.compactMap { id -> RadarPlaylist? in
             guard !NotInterestedStore.shared.isPlaylistFiltered(
                 platform: .wy, id: String(id)) else { return nil }
             guard let brief = briefs[id] else { return nil }
             // Names arrive as "今天从《…》听起|私人雷达" — split into title/subtitle.
             let parts = (brief.name ?? "").components(separatedBy: "|")
             let title = parts.count > 1 ? parts.last! : (brief.name ?? String(localized: "雷达歌单"))
-            let subtitle = parts.count > 1 ? parts.dropLast().joined(separator: "|") : nil
+            let subtitle: String? = parts.count > 1 ? parts.dropLast().joined(separator: "|") : nil
             return RadarPlaylist(id: id, title: title, subtitle: subtitle, coverURL: brief.coverImgUrl)
         }
         radarPlaylists = keptIfEmpty(freshRadar, radarPlaylists)
