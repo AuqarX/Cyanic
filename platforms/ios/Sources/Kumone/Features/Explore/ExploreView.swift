@@ -816,7 +816,10 @@ struct DiscoverView: View {
         let kind: Kind
         let title: String
         let subtitle: String
-        let coverURL: URL?
+        /// 四平台源头封面均为 String?（AlbumSummary.picUrl /
+        /// Track.album.picUrl / LXAlbumSummary.coverURL），模型同存
+        /// String?，显示与预取时经 String.resizedImageURL 转 URL?。
+        let coverURL: String?
         let timeText: String?
         let destination: Destination?
         let track: Track?
