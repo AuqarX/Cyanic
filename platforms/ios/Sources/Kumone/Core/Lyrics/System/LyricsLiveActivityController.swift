@@ -126,7 +126,7 @@ private struct LyricsLiveActivityPublicationSignature: Equatable {
 final class LyricsLiveActivityController {
     private static let failedRequestRetryInterval: TimeInterval = 10
     private static let logger = Logger(
-        subsystem: "com.motrolrea.echomusic",
+        subsystem: "xiaxia.Auqarx.cyanic",
         category: "LyricsLiveActivity"
     )
 

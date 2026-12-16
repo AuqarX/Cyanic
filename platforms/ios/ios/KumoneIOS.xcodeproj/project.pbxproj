@@ -319,7 +319,7 @@
 				CODE_SIGN_IDENTITY = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = EchoMusicWidget/Info.plist;
-				PRODUCT_BUNDLE_IDENTIFIER = com.motrolrea.echomusic.ios.widget;
+				PRODUCT_BUNDLE_IDENTIFIER = xiaxia.Auqarx.cyanic.widget;
 				PRODUCT_MODULE_NAME = EchoMusicWidget;
 				PRODUCT_NAME = EchoMusicWidget;
 				SKIP_INSTALL = YES;
@@ -338,7 +338,7 @@
 				CODE_SIGN_IDENTITY = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = EchoMusicWidget/Info.plist;
-				PRODUCT_BUNDLE_IDENTIFIER = com.motrolrea.echomusic.ios.widget;
+				PRODUCT_BUNDLE_IDENTIFIER = xiaxia.Auqarx.cyanic.widget;
 				PRODUCT_MODULE_NAME = EchoMusicWidget;
 				PRODUCT_NAME = EchoMusicWidget;
 				SKIP_INSTALL = YES;

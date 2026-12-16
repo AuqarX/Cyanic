@@ -7,7 +7,7 @@
 // Project Identity
 // ==========================================
 PRODUCT_NAME = Cyanic
-PRODUCT_BUNDLE_IDENTIFIER = com.motrolrea.echomusic.ios
+PRODUCT_BUNDLE_IDENTIFIER = xiaxia.Auqarx.cyanic
 // PRODUCT_DISPLAY_NAME is not a real build setting; the Home Screen
 // name comes from CFBundleDisplayName.
 INFOPLIST_KEY_CFBundleDisplayName = Cyanic

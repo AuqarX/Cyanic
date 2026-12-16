@@ -31,8 +31,8 @@
     <true/>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
-        <string>com.motrolrea.echomusic.provider-refresh</string>
-        <string>com.motrolrea.echomusic.source-update</string>
+        <string>xiaxia.Auqarx.cyanic.provider-refresh</string>
+        <string>xiaxia.Auqarx.cyanic.source-update</string>
     </array>
     <key>UIFileSharingEnabled</key>
     <true/>

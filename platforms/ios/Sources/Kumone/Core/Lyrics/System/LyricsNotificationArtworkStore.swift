@@ -180,7 +180,7 @@ final class LyricsNotificationArtworkStore {
     private static let failedRequestRetryInterval: TimeInterval = 15
     nonisolated private static let preferredPixelSize = 256
     private static let logger = Logger(
-        subsystem: "com.motrolrea.echomusic",
+        subsystem: "xiaxia.Auqarx.cyanic",
         category: "LyricsNotificationArtwork"
     )
 

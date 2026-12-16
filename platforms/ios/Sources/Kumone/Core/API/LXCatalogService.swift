@@ -993,8 +993,10 @@ enum LXCatalogService {
     /// `generation` 是下拉刷新代次（0=首屏）：刷新时用它推进
     /// 官方分页（广场页码/窗口/场景），连续刷新尽量不重复；
     /// 不再靠本地 shuffled 碰运气。
+    /// `preferNewest`（#123 广场口径）：歌单走官方最新排序
+    /// 第一页、不按代次轮换分页；默认关，推荐页口径不变。
     static func recommendedContent(platform: LXCatalogPlatform, limit: Int = 30, variety: Bool = false,
-                                   generation: Int = 0)
+                                   generation: Int = 0, preferNewest: Bool = false)
         async -> (playlists: [LXPlaylistSummary], tracks: [Track]) {
         guard platform != .aggregate else { return ([], []) }
         let rotation = variety ? max(generation, 1) : generation
@@ -1028,8 +1030,9 @@ enum LXCatalogService {
             return (playlists: scenes, tracks: tracks)
         }
 
-        let page = 1 + (rotation % 5)
-        let playlists = (try? await recommendedSonglists(platform: platform, limit: limit, page: page)) ?? []
+        let page = preferNewest ? 1 : 1 + (rotation % 5)
+        let playlists = (try? await recommendedSonglists(platform: platform, limit: limit, page: page,
+                                                         preferNewest: preferNewest)) ?? []
 
         // 官方推荐歌曲优先：QQ 每日30首（需登录）、酷狗每日推荐。
         var officialTracks: [Track] = []
@@ -1245,16 +1248,23 @@ enum LXCatalogService {
     /// 官方推荐歌单。`page` 是刷新轮换页码：QQ 走广场 sin 分页、
     /// 酷狗走 getSpecial 的 p 分页、网易云取 100 张大池子按页
     /// 窗口轮换；汽水场景列表本身稳定，页码不适用。
-    static func recommendedSonglists(platform: LXCatalogPlatform, limit: Int = 30, page: Int = 1)
+    /// `preferNewest`（#123 广场口径）：走各平台官方最新排序
+    /// （酷狗 t=7、QQ order=2）且只取第一页，新的在上；默认
+    /// 关，保持推荐页既有最热轮换口径不变。
+    static func recommendedSonglists(platform: LXCatalogPlatform, limit: Int = 30, page: Int = 1,
+                                     preferNewest: Bool = false)
         async throws -> [LXPlaylistSummary] {
         guard platform != .aggregate else { throw LXCatalogError.unsupported }
         let safePage = max(1, page)
 
         switch platform {
         case .kg:
-            return (try? await kugouSonglists(sortID: "6", page: safePage, limit: limit)) ?? []
+            return (try? await kugouSonglists(sortID: preferNewest ? "7" : "6",
+                                              page: safePage, limit: limit)) ?? []
         case .tx:
-            return (try? await recommendedQQSonglists(limit: limit, page: safePage)) ?? []
+            return (try? await recommendedQQSonglists(limit: limit,
+                                                      order: preferNewest ? 2 : 5,
+                                                      page: safePage)) ?? []
         case .wy:
             let poolLimit = safePage > 1 ? 100 : limit
             let items = try await NeteaseAPI.personalizedPlaylists(
@@ -1279,27 +1289,33 @@ enum LXCatalogService {
     /// the words “热门” or “最新” is not equivalent to sorting a provider's
     /// songlists and is the reason the old Discover page returned malformed or
     /// unrelated results on non-NetEase platforms.
+    /// `preferNewest`（#123 广场口径）：不论分类名，走官方
+    /// 最新排序（酷狗 t=7、QQ order=2）第一页；默认关，
+    /// 分类名「最新」仍按原口径走最新排序。
     static func sortedSonglists(platform: LXCatalogPlatform, category: String,
-                                page: Int = 1, limit: Int = 30) async throws -> [LXPlaylistSummary] {
+                                page: Int = 1, limit: Int = 30,
+                                preferNewest: Bool = false) async throws -> [LXPlaylistSummary] {
         guard platform != .aggregate else { throw LXCatalogError.unsupported }
+        let newest = preferNewest || category == "最新"
+        let effectivePage = page
         switch platform {
         case .kg:
-            let sortID = category == "最新" ? "7" : "6"
-            let result = try await kugouSonglists(sortID: sortID, page: page, limit: limit)
+            let sortID = newest ? "7" : "6"
+            let result = try await kugouSonglists(sortID: sortID, page: effectivePage, limit: limit)
             return result.isEmpty
-                ? try await searchSonglists(category, platform: platform, page: page, limit: limit)
+                ? try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
                 : result
         case .tx:
-            let order = category == "最新" ? 2 : 5
-            let result = try await recommendedQQSonglists(limit: limit, order: order, page: page)
+            let order = newest ? 2 : 5
+            let result = try await recommendedQQSonglists(limit: limit, order: order, page: effectivePage)
             return result.isEmpty
-                ? try await searchSonglists(category, platform: platform, page: page, limit: limit)
+                ? try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
                 : result
         case .wy:
-            return try await searchSonglists(category, platform: platform, page: page, limit: limit)
+            return try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
         case .sd:
             // 汽水没有歌单广场：最热 / 最新也用官方搜索的真实歌单，而不是场景。
-            return try await searchQishuiSonglists(category, page: page, limit: limit)
+            return try await searchQishuiSonglists(category, page: effectivePage, limit: limit)
         case .aggregate:
             throw LXCatalogError.unsupported
         }
@@ -1454,28 +1470,34 @@ enum LXCatalogService {
     /// 保证分类页永远有真实目录数据。其他平台无等价公开标签
     /// 广场（酷狗 getSpecial 的 c 分类 id 需另行维护标签树），
     /// 直接走官方歌单搜索。
+    /// `preferNewest`（#123 广场口径）：QQ 广场走官方最新
+    /// 排序 order=2 第一页；酷狗分类走官方搜索、无最新排序
+    /// 参数，保持搜索第一页（刷新真重拉）。默认关。
     static func tagSonglists(platform: LXCatalogPlatform, category: String,
-                             page: Int = 1, limit: Int = 30) async throws -> [LXPlaylistSummary] {
+                             page: Int = 1, limit: Int = 30,
+                             preferNewest: Bool = false) async throws -> [LXPlaylistSummary] {
+        let effectivePage = page
         guard platform == .tx else {
-            return try await searchSonglists(category, platform: platform, page: page, limit: limit)
+            return try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
         }
+        let plazaOrder = preferNewest ? 2 : 5
         if category == "全部" || category == "热门" {
-            let plaza = try await recommendedQQSonglists(limit: limit, order: 5, page: page, tagID: 10000000)
+            let plaza = try await recommendedQQSonglists(limit: limit, order: plazaOrder, page: effectivePage, tagID: 10000000)
             if !plaza.isEmpty { return plaza }
-            return try await searchSonglists(category, platform: platform, page: page, limit: limit)
+            return try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
         }
         let tags = await qqPlaylistTags()
         let tagID = tags[category] ?? tags.first { $0.key.contains(category) || category.contains($0.key) }?.value
         if let tagID {
-            let plaza = (try? await recommendedQQSonglists(limit: limit, order: 5, page: page, tagID: tagID)) ?? []
+            let plaza = (try? await recommendedQQSonglists(limit: limit, order: plazaOrder, page: effectivePage, tagID: tagID)) ?? []
             if !plaza.isEmpty {
                 logSection(.tx, page: "发现", section: "分类歌单·\(category)",
-                           endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(id=\(tagID))",
+                           endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(id=\(tagID),order=\(plazaOrder))",
                            count: plaza.count)
                 return plaza
             }
         }
-        let searched = try await searchSonglists(category, platform: platform, page: page, limit: limit)
+        let searched = try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
         logSection(.tx, page: "发现", section: "分类歌单·\(category)",
                    endpoint: "music.search.SearchCgiService/DoSearchForQQMusicDesktop(search_type=3)",
                    count: searched.count)

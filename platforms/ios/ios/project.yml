@@ -55,7 +55,7 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: EchoMusicWidget/Info.plist
-        PRODUCT_BUNDLE_IDENTIFIER: com.motrolrea.echomusic.ios.widget
+        PRODUCT_BUNDLE_IDENTIFIER: xiaxia.Auqarx.cyanic.widget
         PRODUCT_NAME: EchoMusicWidget
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: "1"

@@ -14,7 +14,7 @@ final class LyricsNotificationAttachmentStager {
         60 * 60
     private static let maximumStagedAttachmentCount = 8
     private static let logger = Logger(
-        subsystem: "com.motrolrea.echomusic",
+        subsystem: "xiaxia.Auqarx.cyanic",
         category: "LyricsNotificationAttachment"
     )
 

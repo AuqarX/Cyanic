@@ -203,11 +203,11 @@ final class LyricsLiveActivityArtworkStore {
     // Echo seam: MeloX used "group.moye.MeloX" for its legacy disk cache;
     // Echo's widget already uses this App Group.
     private static let appGroupIdentifier =
-        "group.com.motrolrea.echomusic"
+        "group.xiaxia.Auqarx.cyanic"
     private static let legacyArtworkDirectoryName =
         "LyricsLiveActivityArtwork"
     private static let logger = Logger(
-        subsystem: "com.motrolrea.echomusic",
+        subsystem: "xiaxia.Auqarx.cyanic",
         category: "LyricsLiveActivityArtwork"
     )
 

@@ -89,8 +89,9 @@ final class DiscoverViewModel: ObservableObject {
     /// 每次新数据落地递增：视图据此做淡入过渡，保证刷新后
     /// 内容变化肉眼可见，而不是瞬间替换看不出动静。
     @Published var contentGeneration = 0
-    /// 下拉刷新进行中（新数据未落地）：旧内容半透明保留，
-    /// 转圈持续到 refresh() 真正 await 到数据才停。
+    /// 下拉刷新进行中（新数据未落地）：旧内容原样保留
+    /// （#123 不再整页灰化），转圈持续到 refresh() 真正
+    /// await 到数据才停。
     @Published var isRefreshing = false
 
     /// 每板块的轮换状态（按 cacheKey 分开记，切换分类后刷新
@@ -149,6 +150,11 @@ final class DiscoverViewModel: ObservableObject {
             loadedKey = cacheKey(category)
             phase = .loaded
             contentGeneration += 1
+            // 切平台后广场真重拉最新（#123）：先呈现该平台
+            // 缓存（不闪旧平台数据），后台重验证拉官方最新
+            // 第一页，落地后替换；失败保留缓存内容。
+            let target = category
+            loadTask = Task { await load(category: target, force: true) }
             return
         }
         items = []
@@ -169,6 +175,9 @@ final class DiscoverViewModel: ObservableObject {
             loadedKey = cacheKey(newCategory)
             phase = .loaded
             contentGeneration += 1
+            // 切分类同口径后台重验证（#123）：缓存先上屏，
+            // 官方最新第一页落地后替换，失败保留缓存。
+            loadTask = Task { await load(category: newCategory, force: true) }
             return
         }
         items = []
@@ -214,13 +223,22 @@ final class DiscoverViewModel: ObservableObject {
                 return
             }
         }
+        // 已取消的旧 Task 直接退出，不抢占 inFlightGeneration
+        // （#123 复核修正：否则新 Task 被去重吞掉，广场停在
+        // 缓存永不重验证）。代次在入口捕获，落地前再以
+        // generation == requestGeneration 双守卫。
+        if Task.isCancelled { return }
         let generation = requestGeneration
         guard inFlightGeneration != generation else { return }
         inFlightGeneration = generation
         defer {
             if inFlightGeneration == generation { inFlightGeneration = nil }
         }
-        phase = .loading
+        // 已有内容上屏时后台重验证不切加载态（#123）：内容
+        // 保持原样，新数据落地再替换，不闪骨架/空态。
+        if items.isEmpty, tracks.isEmpty {
+            phase = .loading
+        }
         if rotating { isRefreshing = true }
         defer { if rotating { isRefreshing = false } }
 
@@ -262,9 +280,12 @@ final class DiscoverViewModel: ObservableObject {
                 }
                 // 尽量别和上一轮重复：没出现过的排前面（精选位
                 // 先换新），重复的打散顺序排后面；整批都是重复
-                // 时整批播种洗牌，绝不原样重现。排行榜除外。
+                // 时整批播种洗牌，绝不原样重现。仅网易云推荐
+                // 歌单（个性化大池换批）走这套打散；其余分类
+                // 已按官方最新排序拉取（#123），保持官方序、
+                // 新的在上，不再洗牌。
                 var cycleReset = result.nextRotation?.cycleReset ?? false
-                if rotating, requested != "排行榜" {
+                if rotating, platform == .wy, requested == "推荐歌单" {
                     let seed = Self.rotationSeed(
                         key: key, generation: priorState.generation + 1)
                     let unseenItems = newItems.filter { !priorState.shownItemIDs.contains($0.id) }
@@ -285,9 +306,10 @@ final class DiscoverViewModel: ObservableObject {
                         cycleReset = true
                     }
                 }
-                // 服务端短时间回同一批时兜底：非排行榜板块把
-                // 首项轮到末尾，保证刷新后顺序肉眼可见地变化。
-                if rotating, requested != "排行榜" {
+                // 服务端短时间回同一批时兜底：仅网易云推荐歌单
+                // 把首项轮到末尾，保证换批顺序肉眼可见地变化；
+                // 最新优先分类保持官方序（相同即「已是最新」）。
+                if rotating, platform == .wy, requested == "推荐歌单" {
                     if newItems.count > 1, newItems.map(\.id) == items.map(\.id) {
                         newItems.append(newItems.removeFirst())
                     }
@@ -329,6 +351,13 @@ final class DiscoverViewModel: ObservableObject {
                 }
                 let identical = newItems.map(\.id) == items.map(\.id)
                     && newTracks.map(\.id) == tracks.map(\.id)
+                if identical, !rotating {
+                    // 后台重验证结果与当前一致：不递增
+                    // contentGeneration，避免网格重建闪烁。
+                    loadedKey = key
+                    phase = .loaded
+                    return
+                }
                 // 数据替换带动画落地：卡片淡入/移位，刷新结果
                 // 一眼可见；排行榜内容本就稳定时靠淡入+提示反馈。
                 withAnimation(.easeInOut(duration: 0.35)) {
@@ -457,13 +486,13 @@ final class DiscoverViewModel: ObservableObject {
     /// 网易云分类与 MeloX `playlists(category:limit:)` 逐项一致
     /// （Explore 固定 limit 50）：推荐走 personalized、排行榜走
     /// toplist、精品走 highquality/list、其余（含「全部」）走
-    /// playlist/list 的 cat + order=hot。错误直接上抛，不再用
-    /// try? 吞成空数组冒充「没有内容」。
+    /// playlist/list 的 cat + order=new（#123 最新优先）。错误
+    /// 直接上抛，不再用 try? 吞成空数组冒充「没有内容」。
     ///
-    /// 刷新轮换（每板块一发请求）：推荐取 limit 100 大池子按
-    /// 代次播种洗牌抽 50；精品用 lasttime 游标取下一批、到头
-    /// 回绕；分类用 offset 递增、按 total 回绕；排行榜保持原样。
-    /// 首屏（generation=0 且非刷新）与原实现完全一致。
+    /// 刷新口径（#123）：精品游标归零取最新一批、分类重拉
+    /// order=new 第一页，新的在上；推荐取 limit 100 大池子按
+    /// 代次播种洗牌抽 50（个性化推荐无最新排序参数，保持
+    /// 换批）；排行榜保持原样。
     private func fetchNetease(category: String, rotating: Bool, state: RotationState) async throws
         -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
         let effectiveGeneration = rotating ? state.generation + 1 : state.generation
@@ -509,18 +538,15 @@ final class DiscoverViewModel: ObservableObject {
                 endpoint: "/api/toplist", count: toplists.count)
             return (toplists.map(Item.toplist), [], next)
         case "精品歌单":
-            // 刷新用上次响应给的游标取下一批；非刷新重载用
-            // 当前展示批的游标，保持内容稳定。
-            let before = rotating ? state.highQualityNextBefore : state.highQualityBefore
+            // 精品官方按更新时间倒序：刷新回到第一批（游标
+            // 归零）取最新更新的精品，新的在上（#123）；非刷新
+            // 重载用当前展示批的游标，保持内容稳定。
+            let before = rotating ? 0 : state.highQualityBefore
             let response = try await NeteaseAPI.highQualityPlaylists(
                 category: "全部", limit: 50, before: before, bypassCache: rotating)
             next.highQualityBefore = before
-            // 游标回绕到第一批即新周期：已展示集合随之重置，
-            // 但紧邻上一批仍由 load 侧打散避开整批重现。
-            next.cycleReset = rotating && before == 0 && state.highQualityBefore != 0
-            if response.playlists.isEmpty, before != 0 {
-                next.highQualityNextBefore = 0
-            } else if response.more == true, let lasttime = response.lasttime, lasttime > 0 {
+            next.cycleReset = false
+            if response.more == true, let lasttime = response.lasttime, lasttime > 0 {
                 next.highQualityNextBefore = lasttime
             } else {
                 next.highQualityNextBefore = 0
@@ -530,22 +556,17 @@ final class DiscoverViewModel: ObservableObject {
                 count: response.playlists.count)
             return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
         default:
-            var offset = state.topOffset
-            if rotating {
-                offset = state.topOffset + 50
-                if let total = state.topTotal, total > 0, offset >= total {
-                    offset = 0
-                }
-            }
+            // 分类广场走官方最新排序（order=new）：刷新真重拉
+            // 第一页，最新更新的歌单在上（#123）；不再用最热
+            // 排序 + offset 深挖旧批。
             let response = try await NeteaseAPI.topPlaylists(
-                category: category, order: "hot", limit: 50, offset: offset,
+                category: category, order: "new", limit: 50, offset: 0,
                 bypassCache: rotating)
-            next.topOffset = response.playlists.isEmpty && offset != 0 ? 0 : offset
+            next.topOffset = 0
             next.topTotal = response.total ?? state.topTotal
-            // offset 窗口不重叠推进；回绕到 0 即新周期。
-            next.cycleReset = rotating && offset == 0 && state.topOffset != 0
+            next.cycleReset = false
             LXCatalogService.logSection(.wy, page: "发现", section: "分类歌单·\(category)",
-                endpoint: "/api/playlist/list(cat=\(category),offset=\(offset))",
+                endpoint: "/api/playlist/list(cat=\(category),order=new,offset=0)",
                 count: response.playlists.count)
             return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
         }
@@ -565,25 +586,23 @@ final class DiscoverViewModel: ObservableObject {
         // 窗口/汽水场景都按代次推进，连刷不重复同一批。
         var next = state
         next.generation = rotating ? state.generation + 1 : state.generation
+        // 广场推荐走官方最新排序第一页（#123）：QQ order=2、
+        // 酷狗 t=7，刷新真重拉、新的在上；汽水场景卡保持
+        // 官方顺序，推荐流走 fresh。
         let content = await LXCatalogService.recommendedContent(
-            platform: platform, limit: 30, variety: rotating, generation: next.generation)
+            platform: platform, limit: 30, variety: rotating, generation: next.generation,
+            preferNewest: true)
         if content.playlists.isEmpty, platform == .sd {
             let feed = (try? await QishuiCatalogService.feed(
                 preference: rotating ? "fresh" : nil, limit: 30,
                 sessionCount: next.generation + 1)) ?? []
             return ([], feed.isEmpty ? content.tracks : feed, next)
         }
-        // 汽水推荐是官方场景卡（服务端顺序固定，场景列表本身
-        // 稳定属官方行为）：刷新时按代次播种洗牌轮换展示顺序，
-        // 场景内歌曲每次点开都现拉官方推荐流。其余平台已按
-        // 代次推进官方分页。
-        let playlists = rotating && platform == .sd
-            ? Self.seededShuffle(
-                content.playlists,
-                seed: Self.rotationSeed(key: cacheKey("推荐歌单"), generation: next.generation))
-            : content.playlists
+        let playlists = content.playlists
         LXCatalogService.logSection(platform, page: "发现", section: "推荐歌单",
-            endpoint: platform == .sd ? "/luna/pc/feed/mode" : "官方歌单广场(page=\(1 + (next.generation % 5)))",
+            endpoint: platform == .sd ? "/luna/pc/feed/mode"
+                : platform == .tx ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=1)"
+                : "yueku/v9/special/getSpecial(t=7,p=1)",
             count: playlists.count)
         return (playlists.map(Item.playlist), [], next)
     }
@@ -602,38 +621,34 @@ final class DiscoverViewModel: ObservableObject {
         -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
         if platform == .sd {
             // 汽水没有精品歌单广场：精品位用官方发现页热歌
-            // （discover_top_song_list），刷新时窗口轮换批次，
-            // 不再搜「精品」关键词冒充精选。
+            // （discover_top_song_list），保持官方顺序，刷新
+            // 真重拉第一批（#123），不再窗口轮换到旧批。
             var next = state
             next.generation = rotating ? state.generation + 1 : state.generation
             let pool = await QishuiCatalogService.discoverTopTracks(limit: 90)
             if pool.isEmpty {
                 return try await fetchGenre(keyword: "精品", rotating: rotating, state: state)
             }
-            let windowed = LXCatalogService.rotatedWindow(
-                pool, start: next.generation * 30, take: 30)
-            next.cycleReset = rotating && next.generation * 30 >= pool.count
+            let windowed = Array(pool.prefix(30))
+            next.cycleReset = false
             LXCatalogService.logSection(.sd, page: "发现", section: "精品歌单",
                 endpoint: "/luna/pc/discover(discover_top_song_list)", count: windowed.count)
             return ([], windowed, next)
         }
         // QQ/酷狗没有网易云式精品歌单官方分类：精品位派生自
-        // 官方歌单广场「最热」分页，刷新取下一页、超 5 页回绕。
-        var page = state.lxPage
-        if rotating {
-            page = state.lxPage + 1
-            if page > 5 { page = 1 }
-        }
+        // 官方歌单广场最新排序第一页（#123），刷新真重拉、
+        // 新的在上，不再分页轮换到旧批。
         let sorted = try await LXCatalogService.sortedSonglists(
-            platform: platform, category: "最热", page: page, limit: 30)
+            platform: platform, category: "最新", page: 1, limit: 30,
+            preferNewest: true)
         var next = state
         next.generation = rotating ? state.generation + 1 : state.generation
-        next.lxPage = sorted.isEmpty && page != 1 ? 1 : page
-        next.cycleReset = rotating && page == 1 && state.lxPage != 1
+        next.lxPage = 1
+        next.cycleReset = false
         LXCatalogService.logSection(platform, page: "发现", section: "精品歌单",
             endpoint: platform == .tx
-                ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=5,page=\(page))"
-                : "yueku/v9/special/getSpecial(t=6,p=\(page))",
+                ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=1)"
+                : "yueku/v9/special/getSpecial(t=7,p=1)",
             count: sorted.count)
         return (sorted.map(Item.playlist), [], next)
     }
@@ -643,51 +658,44 @@ final class DiscoverViewModel: ObservableObject {
         var next = state
         next.generation = rotating ? state.generation + 1 : state.generation
         if platform == .sd {
-            // 汽水曲风按 offset 轮换：刷新取下一批歌曲。
-            var offset = state.qishuiOffset
-            if rotating {
-                offset = state.qishuiOffset + 30
-                if offset > 90 { offset = 0 }
-            }
+            // 汽水曲风走官方搜索：刷新真重拉第一批（#123），
+            // 不再 offset 轮换到旧批。
             let songs = (try? await QishuiCatalogService.search(
-                keyword, limit: 30, offset: offset)) ?? []
-            next.qishuiOffset = songs.isEmpty && offset != 0 ? 0 : offset
-            next.cycleReset = rotating && offset == 0 && state.qishuiOffset != 0
+                keyword, limit: 30, offset: 0)) ?? []
+            next.qishuiOffset = 0
+            next.cycleReset = false
             LXCatalogService.logSection(.sd, page: "发现", section: "分类歌曲·\(keyword)",
-                endpoint: "/luna/pc/search/track(q=\(keyword),cursor=\(offset))", count: songs.count)
+                endpoint: "/luna/pc/search/track(q=\(keyword),cursor=0)", count: songs.count)
             return ([], songs, next)
         }
-        // 曲风分类走官方分类数据：QQ 按官方歌单标签走广场
-        // 分页（tagSonglists，标签缺失时退回官方搜索），酷狗
-        // 走官方歌单搜索。首屏合并前两页，刷新只发一发请求
-        // 取轮换页。
+        // 曲风分类走官方分类数据最新排序（#123）：QQ 按官方
+        // 歌单标签走广场 order=2（tagSonglists，标签缺失时
+        // 退回官方搜索），酷狗走官方歌单搜索第一页。首屏
+        // 合并前两页（官方序不变），刷新真重拉第一页。
         if !rotating, state.generation == 0 {
             var merged: [LXPlaylistSummary] = []
             var seen = Set<String>()
             for page in 1...2 {
                 let batch = try await LXCatalogService.tagSonglists(
-                    platform: platform, category: keyword, page: page, limit: 30)
+                    platform: platform, category: keyword, page: page, limit: 30,
+                    preferNewest: true)
                 for playlist in batch where seen.insert("\(playlist.source.rawValue)|\(playlist.id)").inserted {
                     merged.append(playlist)
                 }
                 if batch.count < 30 { break }
             }
             LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
-                endpoint: platform == .tx ? "playlist.PlayListPlazaServer/get_playlist_by_tag" : "msearchretry.kugou.com/api/v3/search/special",
+                endpoint: platform == .tx ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2)" : "msearchretry.kugou.com/api/v3/search/special",
                 count: merged.count)
             return (merged.map(Item.playlist), [], next)
         }
-        var page = state.lxPage
-        if rotating {
-            page = state.lxPage + 1
-            if page > 4 { page = 1 }
-        }
         let batch = try await LXCatalogService.tagSonglists(
-            platform: platform, category: keyword, page: page, limit: 30)
-        next.lxPage = batch.isEmpty && page != 1 ? 1 : page
-        next.cycleReset = rotating && page == 1 && state.lxPage != 1
+            platform: platform, category: keyword, page: 1, limit: 30,
+            preferNewest: true)
+        next.lxPage = 1
+        next.cycleReset = false
         LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
-            endpoint: platform == .tx ? "playlist.PlayListPlazaServer/get_playlist_by_tag(page=\(page))" : "msearchretry.kugou.com/api/v3/search/special(page=\(page))",
+            endpoint: platform == .tx ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=1)" : "msearchretry.kugou.com/api/v3/search/special(page=1)",
             count: batch.count)
         return (batch.map(Item.playlist), [], next)
     }
@@ -716,10 +724,69 @@ struct DiscoverView: View {
     /// 广场歌曲行的收藏快照（审计 #3）：行构造 O(1) 查找。
     @State private var localFavoriteKeys: Set<String> = []
     @State private var cloudFavoriteKeys: Set<String> = []
+    /// 首帧轻量化（#123）：首次切到发现页时先渲染等高
+    /// 占位，下一帧再挂载重板块（榜单卡/广场网格），
+    /// 切 tab 不再等整页层级构建完才换页、两页不叠影。
+    @State private var sectionsMounted = false
+    /// 动态加载代次：后完成的旧轮次不得覆盖新轮次结果。
+    @State private var dynamicsGeneration = 0
 
     private var player: PlayerService { PlayerService.shared }
     private var isNetEaseCharts: Bool {
         home.activeMode == .netease || home.activePlatform == .wy
+    }
+
+    /// 首页数据是否仍在落地（核心区或补充区未跑完）：发现页
+    /// 板块据此决定占位还是收起，避免数据到了才插入顶开
+    /// 下方内容（#123）。
+    private var homeDataPending: Bool {
+        // 只认加载中/未开始为 pending：首页 .error 终态时
+        // 板块收起，不让骨架永驻（#123 复核修正）。
+        home.state == .loading || home.state == .idle
+            || home.corePending || home.deferredPending
+    }
+
+    private var chartsPending: Bool { !sectionsMounted || homeDataPending }
+    private var newReleasesPending: Bool { !sectionsMounted || homeDataPending }
+    private var hotArtistsPending: Bool { !sectionsMounted || homeDataPending }
+
+    /// 与真实板块等高的占位（#123）：标题用真实文案，内容区
+    /// 骨架高度与真实板块一致，数据落地原地替换不跳动。
+    private func shelfPlaceholder(title: LocalizedStringKey, contentHeight: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: title)
+            SkeletonView(cornerRadius: Theme.Radius.standard)
+                .frame(height: contentHeight - 8)
+                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.vertical, 4)
+        }
+    }
+
+    private var chartsPlaceholder: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "排行榜")
+            SkeletonView(cornerRadius: Theme.Radius.standard)
+                .frame(height: 240)
+                .padding(.horizontal, Theme.Layout.contentInset)
+                .padding(.vertical, 4)
+        }
+    }
+
+    private var plazaPlaceholder: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HomeSectionHeader(title: "歌单广场")
+            HStack(spacing: 8) {
+                ForEach(0..<4, id: \.self) { _ in
+                    SkeletonView(cornerRadius: 17)
+                        .frame(width: 64, height: 34)
+                }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, 2)
+            SkeletonView(cornerRadius: Theme.Radius.standard)
+                .frame(height: 200)
+                .padding(.horizontal, Theme.Layout.contentInset)
+        }
     }
 
     var body: some View {
@@ -728,21 +795,37 @@ struct DiscoverView: View {
                 dynamicsSection
                     .padding(.top, 6)
 
-                if hasCharts {
+                // 板块占位与真实板块等高（#123）：数据逐区
+                // 落地时原地替换，不再插入顶开下方内容。
+                if hasCharts, sectionsMounted {
                     chartsSection
                         .padding(.top, 18)
-                }
-
-                if hasNewReleases {
-                    newReleasesSection
+                } else if chartsPending {
+                    chartsPlaceholder
                         .padding(.top, 18)
                 }
 
-                plazaSection
-                    .padding(.top, 18)
+                if hasNewReleases, sectionsMounted {
+                    newReleasesSection
+                        .padding(.top, 18)
+                } else if newReleasesPending {
+                    shelfPlaceholder(title: "新歌首发", contentHeight: 204)
+                        .padding(.top, 18)
+                }
 
-                if hasHotArtists {
+                if sectionsMounted {
+                    plazaSection
+                        .padding(.top, 18)
+                } else {
+                    plazaPlaceholder
+                        .padding(.top, 18)
+                }
+
+                if hasHotArtists, sectionsMounted {
                     hotArtistsSection
+                        .padding(.top, 18)
+                } else if hotArtistsPending {
+                    shelfPlaceholder(title: "热门歌手", contentHeight: 116)
                         .padding(.top, 18)
                 }
 
@@ -764,6 +847,10 @@ struct DiscoverView: View {
             await loadDynamics(force: true)
         }
         .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)") {
+            // 首帧只渲染占位，下一帧挂载重板块（#123）：
+            // 切 tab 时旧页即时让位，不等整页构建。
+            await Task.yield()
+            sectionsMounted = true
             model.followHome(platform: settings.homeRecommendationPlatform,
                              mode: settings.homeRecommendationMode.rawValue)
             async let plaza: Void = model.load(category: model.category)
@@ -995,20 +1082,41 @@ struct DiscoverView: View {
         }
     }
 
+    /// 动态加载（#123 修复刷新丢失）：代次守卫防竞态覆盖；
+    /// 逐平台独立落地——某平台本轮失败/为空时保留该平台
+    /// 已有条目，一平台失败不拖垮整批；全平台失败时保留
+    /// 旧动态并提示。首载与刷新区分：已有数据时刷新全程
+    /// 不闪空态/加载文案（dynamicsLoaded 只在首轮完成后
+    /// 置真，刷新不重置）。
     private func loadDynamics(force: Bool = false) async {
         if dynamicsLoaded && !force { return }
-        async let netEaseAlbumsTask = (try? await NeteaseAPI.newAlbums(limit: 8)) ?? []
-        async let netEaseSongsTask = (try? await NeteaseAPI.personalizedNewSongs(limit: 8)) ?? []
+        dynamicsGeneration += 1
+        let generation = dynamicsGeneration
+        async let netEaseAlbumsTask: [AlbumSummary]? = try? await NeteaseAPI.newAlbums(limit: 8)
+        async let netEaseSongsTask: [Track]? = try? await NeteaseAPI.personalizedNewSongs(limit: 8)
         async let qqAlbumsTask = LXCatalogService.newAlbums(platform: .tx, limit: 8)
         async let qqSongsTask = Self.newChartSongs(platform: .tx)
         async let kgSongsTask = Self.newChartSongs(platform: .kg)
         async let sdSongsTask = Self.newChartSongs(platform: .sd)
-        let netEaseAlbums = await netEaseAlbumsTask
-        let netEaseSongs = await netEaseSongsTask
+        let netEaseAlbumsResult = await netEaseAlbumsTask
+        let netEaseSongsResult = await netEaseSongsTask
         let qqAlbums = await qqAlbumsTask
         let qqSongs = await qqSongsTask
         let kgSongs = await kgSongsTask
         let sdSongs = await sdSongsTask
+        guard generation == dynamicsGeneration else { return }
+        let netEaseAlbums = netEaseAlbumsResult ?? []
+        let netEaseSongs = netEaseSongsResult ?? []
+        // 网易云任一路抛错且本轮无新条目即算该平台失败
+        // （单路失败不整平台清空）；QQ/酷狗/汽水接口不抛
+        // 错、空即失败（无动态的平台旧条目为空，保留逻辑
+        // 自然不出现）。
+        let wyAnySourceFailed = netEaseAlbumsResult == nil || netEaseSongsResult == nil
+        let wySucceeded = !wyAnySourceFailed
+            || !netEaseAlbums.isEmpty || !netEaseSongs.isEmpty
+        let txSucceeded = !qqAlbums.isEmpty || !qqSongs.isEmpty
+        let kgSucceeded = !kgSongs.isEmpty
+        let sdSucceeded = !sdSongs.isEmpty
 
         var wyItems: [MusicDynamicItem] = []
         for index in 0..<max(netEaseAlbums.count, netEaseSongs.count) {
@@ -1070,10 +1178,26 @@ struct DiscoverView: View {
                 destination: TrackMenuDestinations.albumDestination(for: track),
                 track: track, menu: .track(track))
         }
+        // 逐平台独立落地：本轮失败的平台保留其已有条目，
+        // 成功平台用新数据替换；记录保留了旧条目的平台
+        // 用于刷新提示。
+        var retainedPlatforms: [LXCatalogPlatform] = []
+        func resolved(_ fresh: [MusicDynamicItem], platform: LXCatalogPlatform,
+                      succeeded: Bool) -> [MusicDynamicItem] {
+            if succeeded { return fresh }
+            let kept = dynamics.filter { $0.platform == platform }
+            if !kept.isEmpty { retainedPlatforms.append(platform) }
+            return kept
+        }
+        let resolvedWY = resolved(wyItems, platform: .wy, succeeded: wySucceeded)
+        let resolvedTX = resolved(txItems, platform: .tx, succeeded: txSucceeded)
+        let resolvedKG = resolved(kgItems, platform: .kg, succeeded: kgSucceeded)
+        let resolvedSD = resolved(sdItems, platform: .sd, succeeded: sdSucceeded)
+
         // 四平台轮转混合：每轮各平台取一条，卡上平台标识
         // 区分来源。
         var merged: [MusicDynamicItem] = []
-        var queues = [wyItems, txItems, kgItems, sdItems]
+        var queues = [resolvedWY, resolvedTX, resolvedKG, resolvedSD]
         while merged.count < 24 {
             var progressed = false
             for index in queues.indices where !queues[index].isEmpty {
@@ -1083,8 +1207,21 @@ struct DiscoverView: View {
             }
             if !progressed { break }
         }
+        guard generation == dynamicsGeneration else { return }
+        let hadDynamics = !dynamics.isEmpty
+        if merged.isEmpty, hadDynamics {
+            // 全平台本轮无数据：保留旧动态，不闪空态。
+            dynamicsLoaded = true
+            if force {
+                FeedbackCenter.shared.show("动态刷新失败，已保留原动态", kind: .failure)
+            }
+            return
+        }
         dynamics = merged
         dynamicsLoaded = true
+        if force, hadDynamics, !retainedPlatforms.isEmpty {
+            FeedbackCenter.shared.show("部分平台动态刷新失败，已保留原动态", kind: .info)
+        }
         ImageCache.prefetch(urls: merged.prefix(12).compactMap { $0.coverURL?.resizedImageURL(1024) },
                             maxPixelSize: 1024)
     }
@@ -1483,16 +1620,15 @@ struct DiscoverView: View {
         if !filteredPlazaTracks.isEmpty {
             // 汽水曲风：没有歌单广场，直接出歌曲列表。
             // contentGeneration 变化时整块淡入，刷新结果可见；
-            // 刷新进行中旧内容半透明，转圈与内容状态对应。
+            // 刷新进行中旧内容原样保留（#123 不整页灰化），
+            // 只靠下拉转圈表示进行中。
             TrackListView(tracks: filteredPlazaTracks, showsSummary: false, showsBatchDownload: false,
                           localFavoriteKeys: localFavoriteKeys,
                           cloudFavoriteKeys: cloudFavoriteKeys)
                 .padding(.horizontal, Theme.Layout.contentInset - 10)
                 .id(model.contentGeneration)
                 .transition(.opacity)
-                .opacity(model.isRefreshing ? 0.55 : 1)
                 .animation(.easeInOut(duration: 0.35), value: model.contentGeneration)
-                .animation(.easeInOut(duration: 0.25), value: model.isRefreshing)
         } else if !filteredPlazaItems.isEmpty {
             CardGrid {
                 ForEach(filteredPlazaItems) { item in
@@ -1514,9 +1650,7 @@ struct DiscoverView: View {
             .padding(.horizontal, Theme.Layout.contentInset)
             .id(model.contentGeneration)
             .transition(.opacity)
-            .opacity(model.isRefreshing ? 0.55 : 1)
             .animation(.easeInOut(duration: 0.35), value: model.contentGeneration)
-            .animation(.easeInOut(duration: 0.25), value: model.isRefreshing)
 
             if model.phase == .loading {
                 ProgressView()

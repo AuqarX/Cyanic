@@ -210,7 +210,7 @@ final class HomeViewModel: ObservableObject {
     /// Shared so the loaded page survives sidebar switches (no skeleton flash).
     static let shared = HomeViewModel()
 
-    enum State {
+    enum State: Equatable {
         case idle, loading, loaded
         case error(String)
     }
@@ -363,6 +363,34 @@ final class HomeViewModel: ObservableObject {
             || !lxRecommendPlaylists.isEmpty || !toplists.isEmpty
             || !lxToplists.isEmpty || !newAlbums.isEmpty
             || !topArtists.isEmpty
+    }
+
+    /// 核心区/补充区是否仍在落地（#123）：视图据此给未
+    /// 落地板块留等高占位，数据到了原地替换、不顶开
+    /// 下方内容。
+    @Published private(set) var corePending = false
+    @Published private(set) var deferredPending = false
+
+    /// 本轮刷新是否有分区取到空结果而保留了旧内容。
+    private var refreshPartialFailure = false
+
+    /// 刷新部分失败保旧（#123）：新结果为空而旧内容已
+    /// 上屏时保留旧值并记一次部分失败，整轮结束统一
+    /// 提示；首载无旧内容时不触发（空就是空）。
+    private func keptIfEmpty<T>(_ new: [T], _ old: [T]) -> [T] {
+        if new.isEmpty, !old.isEmpty {
+            refreshPartialFailure = true
+            return old
+        }
+        return new
+    }
+
+    /// 部分失败提示：整轮全失败的回滚提示优先（已置位
+    /// 时不覆盖）。
+    private func surfacePartialFailureIfNeeded() {
+        if refreshPartialFailure, lxSectionError == nil {
+            lxSectionError = "部分内容刷新失败，已保留上次内容"
+        }
     }
 
     /// 首个核心分区落地即上屏：骨架只等最快的一路，
@@ -632,6 +660,10 @@ final class HomeViewModel: ObservableObject {
         guard generation == loadGeneration else { return }
         let variety = wantsVariety
         wantsVariety = false
+        refreshPartialFailure = false
+        lxSectionError = nil
+        corePending = true
+        deferredPending = false
         activeMode = mode
         activePlatform = mode == .netease ? .wy : platform
         let hasExistingContent = !recommendTracks.isEmpty || !recommendPlaylists.isEmpty
@@ -679,7 +711,8 @@ final class HomeViewModel: ObservableObject {
                         endpoint: "/api/v6/playlist/detail(热歌榜3778678,offset=\(rotation * 30))",
                         count: tracks.count)
                 }
-                recommendTracks = NotInterestedStore.shared.filterTracks(tracks)
+                recommendTracks = keptIfEmpty(
+                    NotInterestedStore.shared.filterTracks(tracks), recommendTracks)
                 dailyFirstCover = recommendTracks.first?.album.picUrl
                     ?? contentPlaylists.first?.coverURL
                 markCoreReadyIfNeeded()
@@ -729,15 +762,15 @@ final class HomeViewModel: ObservableObject {
                     }
                     switch section {
                     case .toplists(let charts):
-                        lxToplists = charts
+                        lxToplists = keptIfEmpty(charts, lxToplists)
                     case .content(let playlists, let tracks):
                         contentPlaylists = playlists
                         contentTracks = tracks
                         contentSettled = true
-                        lxRecommendPlaylists = playlists.filter {
+                        lxRecommendPlaylists = keptIfEmpty(playlists.filter {
                             !NotInterestedStore.shared.isPlaylistFiltered(
                                 platform: $0.source, id: $0.id)
-                        }
+                        }, lxRecommendPlaylists)
                     case .liveTracks(let tracks):
                         liveTracks = tracks
                         liveSettled = true
@@ -762,6 +795,7 @@ final class HomeViewModel: ObservableObject {
                 markCoreReadyIfNeeded()
             }
 
+            corePending = false
             let coreHasContent = !recommendTracks.isEmpty
                 || !lxRecommendPlaylists.isEmpty || !lxToplists.isEmpty
             if coreHasContent {
@@ -804,6 +838,7 @@ final class HomeViewModel: ObservableObject {
                 state = .loaded
                 return
             }
+            surfacePartialFailureIfNeeded()
             saveSnapshot()
             state = lxAllEmpty
                 ? .error("LX 暂无推荐结果，请检查网络或切换推荐平台")
@@ -867,35 +902,37 @@ final class HomeViewModel: ObservableObject {
                 }
                 switch section {
                 case .playlists(let playlists):
-                    recommendPlaylists = playlists.filter {
+                    recommendPlaylists = keptIfEmpty(playlists.filter {
                         !NotInterestedStore.shared.isPlaylistFiltered(
                             platform: .wy, id: String($0.id))
-                    }
+                    }, recommendPlaylists)
                 case .tracks(let tracks):
                     // Never replace a live recommendation feed with a fixed keyword
                     // search. An empty response is shown as an empty state and can be
                     // retried with pull-to-refresh.
-                    recommendTracks = NotInterestedStore.shared.filterTracks(tracks)
+                    recommendTracks = keptIfEmpty(
+                        NotInterestedStore.shared.filterTracks(tracks), recommendTracks)
                     LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌曲",
                         endpoint: "/api/v6/playlist/detail(热歌榜3778678,offset=\(rotation * 30))",
                         count: recommendTracks.count)
                 case .toplists(let charts):
-                    toplists = charts
+                    toplists = keptIfEmpty(charts, toplists)
                     LXCatalogService.logSection(.wy, page: "推荐", section: "官方排行榜",
                         endpoint: "/api/toplist", count: toplists.count)
                 case .albums(let albums):
-                    newAlbums = albums
+                    newAlbums = keptIfEmpty(albums, newAlbums)
                     LXCatalogService.logSection(.wy, page: "推荐", section: "新碟上架",
                         endpoint: "/api/album/new(offset=\(variety ? (rotation * 20) % 40 : 0))",
                         count: newAlbums.count)
                 case .artists(let artists):
-                    topArtists = artists
+                    topArtists = keptIfEmpty(artists, topArtists)
                     LXCatalogService.logSection(.wy, page: "推荐", section: "推荐歌手",
                         endpoint: "/api/toplist/artist", count: topArtists.count)
                 }
                 markCoreReadyIfNeeded()
             }
         }
+        corePending = false
         guard generation == loadGeneration else { return }
         let coreHasContent = !recommendPlaylists.isEmpty || !recommendTracks.isEmpty
             || !newAlbums.isEmpty || !toplists.isEmpty || !topArtists.isEmpty
@@ -926,6 +963,7 @@ final class HomeViewModel: ObservableObject {
             state = .loaded
             return
         }
+        surfacePartialFailureIfNeeded()
         saveSnapshot()
         state = netEaseAllEmpty
             ? .error("网易云推荐暂时不可用，请检查网络后重试")
@@ -945,9 +983,12 @@ final class HomeViewModel: ObservableObject {
     private func scheduleDeferredExtras(generation: Int,
                                         _ work: @escaping @MainActor () async -> Void) {
         deferredExtrasTask?.cancel()
+        deferredPending = true
         deferredExtrasTask = Task { @MainActor [weak self] in
             await work()
             guard let self, generation == self.loadGeneration else { return }
+            self.deferredPending = false
+            self.surfacePartialFailureIfNeeded()
             self.saveSnapshot()
             self.prefetchHomeCovers()
             self.deferredExtrasTask = nil
@@ -973,8 +1014,10 @@ final class HomeViewModel: ObservableObject {
         guard loggedIn else { return }
         guard let daily = try? await NeteaseAPI.dailyRecommendSongs(afresh: variety) else { return }
         guard generation == loadGeneration else { return }
-        dailyFirstCover = daily.first?.album.picUrl
-        dailyTracks = daily
+        if !daily.isEmpty {
+            dailyFirstCover = daily.first?.album.picUrl
+        }
+        dailyTracks = keptIfEmpty(daily, dailyTracks)
         LXCatalogService.logSection(.wy, page: "推荐", section: "每日推荐",
             endpoint: "/api/v3/discovery/recommend/songs(afresh=\(variety ? 1 : 0))",
             count: daily.count)
@@ -1068,7 +1111,7 @@ final class HomeViewModel: ObservableObject {
         }
         // 后台补齐期间用户可能已切平台/刷新：旧代次的雷达不落地。
         guard generation == loadGeneration else { return }
-        radarPlaylists = Self.radarPlaylistIDs.compactMap { id in
+        let freshRadar = Self.radarPlaylistIDs.compactMap { id in
             guard !NotInterestedStore.shared.isPlaylistFiltered(
                 platform: .wy, id: String(id)) else { return nil }
             guard let brief = briefs[id] else { return nil }
@@ -1078,6 +1121,7 @@ final class HomeViewModel: ObservableObject {
             let subtitle = parts.count > 1 ? parts.dropLast().joined(separator: "|") : nil
             return RadarPlaylist(id: id, title: title, subtitle: subtitle, coverURL: brief.coverImgUrl)
         }
+        radarPlaylists = keptIfEmpty(freshRadar, radarPlaylists)
         // 雷达是固定 10 个官方全局歌单 id，但歌单内容由官方按
         // 登录账号实时生成（标题/封面每次现拉），不是本地固定内容。
         LXCatalogService.logSection(.wy, page: "推荐", section: "雷达歌单",
@@ -1126,12 +1170,12 @@ final class HomeViewModel: ObservableObject {
                 }
                 switch section {
                 case .playlists(let playlists):
-                    recommendPlaylists = playlists.filter {
+                    recommendPlaylists = keptIfEmpty(playlists.filter {
                         !NotInterestedStore.shared.isPlaylistFiltered(
                             platform: .wy, id: String($0.id))
-                    }
+                    }, recommendPlaylists)
                 case .toplists(let charts):
-                    toplists = charts
+                    toplists = keptIfEmpty(charts, toplists)
                     LXCatalogService.logSection(.wy, page: "推荐", section: "官方排行榜",
                         endpoint: "/api/toplist", count: toplists.count)
                 }
@@ -1159,13 +1203,14 @@ final class HomeViewModel: ObservableObject {
     private func loadNewAlbumsExtra(variety: Bool, rotation: Int, generation: Int) async {
         let albums = await fetchNewAlbums(variety: variety, rotation: rotation)
         guard generation == loadGeneration else { return }
-        newAlbums = albums
+        newAlbums = keptIfEmpty(albums, newAlbums)
     }
 
     private func loadTopArtistsExtra(variety: Bool, rotation: Int, generation: Int) async {
         let artists = (try? await NeteaseAPI.topArtists(limit: 30)) ?? []
         guard generation == loadGeneration else { return }
-        topArtists = LXCatalogService.rotatedWindow(artists, start: rotation * 10, take: 15)
+        topArtists = keptIfEmpty(
+            LXCatalogService.rotatedWindow(artists, start: rotation * 10, take: 15), topArtists)
     }
 
     /// 非网易 LX 平台的网易式分区数据：官方排行榜前 3 首预览、
@@ -1191,7 +1236,13 @@ final class HomeViewModel: ObservableObject {
         _ = await (albumsArtists, likedSimilar)
         guard generation == loadGeneration else { return }
 
-        lxSectionError = failures > 0 ? "部分推荐内容加载失败，下拉可重试" : nil
+        if failures > 0 {
+            lxSectionError = "部分推荐内容加载失败，下拉可重试"
+        } else if refreshPartialFailure {
+            lxSectionError = "部分内容刷新失败，已保留上次内容"
+        } else {
+            lxSectionError = nil
+        }
     }
 
     /// 官方排行榜预览 + 新歌速递：取前 5 个官方榜，并确保
@@ -1206,10 +1257,13 @@ final class HomeViewModel: ObservableObject {
            !charts.contains(where: { $0.id == newSongChart.id }) {
             charts.append(newSongChart)
         }
+        guard generation == loadGeneration else { return 0 }
         guard !charts.isEmpty else {
-            lxChartPreviews = [:]
-            lxNewSongs = []
-            lxNewSongsFromChart = false
+            // 榜单源本轮为空：保留已有预览/新歌速递（#123），
+            // 不整区清空。
+            if !lxChartPreviews.isEmpty || !lxNewSongs.isEmpty {
+                refreshPartialFailure = true
+            }
             return 0
         }
         let fetched = await withTaskGroup(of: (String, [Track]).self) { group in
@@ -1227,7 +1281,15 @@ final class HomeViewModel: ObservableObject {
             return byID
         }
         guard generation == loadGeneration else { return 0 }
-        lxChartPreviews = fetched.mapValues { Array($0.prefix(3)) }
+        if fetched.isEmpty {
+            if !lxChartPreviews.isEmpty || !lxNewSongs.isEmpty {
+                refreshPartialFailure = true
+            }
+            return 1
+        }
+        // 预览逐榜合并：本轮缺失的榜保留旧预览，不整区消失。
+        lxChartPreviews = lxChartPreviews.merging(
+            fetched.mapValues { Array($0.prefix(3)) }) { _, new in new }
         LXCatalogService.logSection(platform, page: "推荐", section: "排行榜预览",
             endpoint: platform == .tx
                 ? "musicToplist.ToplistInfoServer/GetDetail"
@@ -1240,10 +1302,10 @@ final class HomeViewModel: ObservableObject {
             lxNewSongsFromChart = true
             LXCatalogService.logSection(platform, page: "推荐", section: "新歌速递",
                 endpoint: "官方新歌榜(\(newSongChart.name))", count: lxNewSongs.count)
-        } else {
-            lxNewSongs = []
+        } else if lxNewSongs.isEmpty {
             lxNewSongsFromChart = false
         }
+        // 新歌榜本轮无数据时保留旧速递（#123），不清空。
         return fetched.isEmpty ? 1 : 0
     }
 
@@ -1262,9 +1324,9 @@ final class HomeViewModel: ObservableObject {
             failures = 1
         }
         guard generation == loadGeneration else { return 0 }
-        lxHotPlaylists = playlists.filter {
+        lxHotPlaylists = keptIfEmpty(playlists.filter {
             !NotInterestedStore.shared.isPlaylistFiltered(platform: $0.source, id: $0.id)
-        }
+        }, lxHotPlaylists)
         LXCatalogService.logSection(platform, page: "推荐", section: "最新歌单",
             endpoint: platform == .tx
                 ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=\(hotPage))"
@@ -1285,7 +1347,7 @@ final class HomeViewModel: ObservableObject {
         let albums = await albumsTask
         var artists = await artistsTask
         guard generation == loadGeneration else { return }
-        lxNewAlbums = albums
+        lxNewAlbums = keptIfEmpty(albums, lxNewAlbums)
         if artists.isEmpty {
             // 无官方歌手列表接口的平台（汽水）：从本轮
             // 官方推荐歌曲的歌手派生，数据仍是该平台真实目录。
@@ -1293,7 +1355,7 @@ final class HomeViewModel: ObservableObject {
             LXCatalogService.logSection(platform, page: "推荐", section: "推荐歌手",
                 endpoint: "无官方接口,派生自官方推荐歌曲歌手", count: artists.count)
         }
-        lxHotArtists = artists
+        lxHotArtists = keptIfEmpty(artists, lxHotArtists)
     }
 
     /// 红心相似推荐：本地红心歌曲（该平台）的歌手种子搜索汇总，
@@ -1317,8 +1379,14 @@ final class HomeViewModel: ObservableObject {
                 reasons[track.playbackKey] = "因为你红心了《\(seed.name)》"
             }
         }
-        lxLikedSimilarTracks = NotInterestedStore.shared.filterTracks(tracks)
-        likedSimilarSeedNames = reasons
+        if tracks.isEmpty, !seeds.isEmpty, !lxLikedSimilarTracks.isEmpty {
+            // 有种子却取到空：保留旧推荐（#123）；种子为空
+            // 是合法清零，正常赋值为空。
+            refreshPartialFailure = true
+        } else {
+            lxLikedSimilarTracks = NotInterestedStore.shared.filterTracks(tracks)
+            likedSimilarSeedNames = reasons
+        }
     }
 
     private static func derivedArtists(from tracks: [Track], platform: LXCatalogPlatform) -> [LXCatalogService.LXArtistSummary] {
@@ -1358,7 +1426,12 @@ final class HomeViewModel: ObservableObject {
             return byID
         }
         guard generation == loadGeneration else { return }
-        chartPreviews = previews
+        if previews.isEmpty, !chartPreviews.isEmpty {
+            refreshPartialFailure = true
+        } else {
+            // 逐榜合并：本轮缺失的榜保留旧预览。
+            chartPreviews = chartPreviews.merging(previews) { _, new in new }
+        }
         LXCatalogService.logSection(.wy, page: "推荐", section: "排行榜预览",
             endpoint: "/api/v6/playlist/detail(官方四榜前3首)",
             count: previews.values.reduce(0) { $0 + $1.count })
@@ -1415,8 +1488,14 @@ final class HomeViewModel: ObservableObject {
             }
             if merged.count >= 12 { break }
         }
-        likedSimilarTracks = merged
-        likedSimilarSeedNames = reasons
+        if merged.isEmpty, !likedSimilarTracks.isEmpty {
+            // 有红心却取到空：保留旧推荐（#123）；红心为空
+            // 已在上方合法清零。
+            refreshPartialFailure = true
+        } else {
+            likedSimilarTracks = merged
+            likedSimilarSeedNames = reasons
+        }
         LXCatalogService.logSection(.wy, page: "推荐", section: "根据喜爱推荐",
             endpoint: "/api/v1/discovery/simiSong(offset=\(offset))", count: merged.count)
     }
@@ -1473,6 +1552,9 @@ struct HomeView: View {
     /// 不再重复拉 FM/红心封面请求。
     @State private var lastCoverSignature = ""
     @State private var officialFollowedArtists: [OfficialCollectionsService.ArtistItem] = []
+    /// 关注歌手首轮派生是否完成（#123）：完成前板块以
+    /// 等高占位顶位，完成且无关注时板块收起。
+    @State private var followedSettled = false
     /// 关注歌手派生结果缓存（审计 #4 口径）：输入变化时
     /// 重算，body 不现算合并/排序。
     @State private var followedEntries: [FollowedArtistEntry] = []
@@ -1516,6 +1598,9 @@ struct HomeView: View {
             // .task(id: homeTaskID)（出现与键变化都会跑），
             // 不再在 onAppear 里重复触发一轮。
             StartupTiming.markFirstFrame()
+            // 首帧即派生关注歌手（本地收藏同步可算），
+            // 关注板块首帧有数据、不等加载完成才出现。
+            refreshFollowedEntries()
             // 从「我的」页登录回来时官方关注歌手可能已变化：
             // 出现时补拉一次（内部按平台校验、失败只用本地）。
             Task { await loadOfficialFollowedArtists() }
@@ -1526,7 +1611,12 @@ struct HomeView: View {
         .onChange(of: favorites.items) { _, _ in refreshFollowedEntries() }
         .onChange(of: officialFollowedArtists) { _, _ in refreshFollowedEntries() }
         .onChange(of: playback.recentArtistNames) { _, _ in refreshFollowedEntries() }
-        .onChange(of: model.activePlatform) { _, _ in refreshFollowedEntries() }
+        .onChange(of: model.activePlatform) { _, _ in
+            // 切平台后关注板块回到 pending：官方关注落地前
+            // 以等高占位顶位，不先收起后插入跳动。
+            followedSettled = false
+            refreshFollowedEntries()
+        }
         .onChange(of: lxShelfCacheKey) { _, _ in refreshLXShelfPlaylists() }
         .onChange(of: notInterested.playlistKeys) { _, _ in refreshLXShelfPlaylists() }
     }
@@ -1664,6 +1754,9 @@ struct HomeView: View {
 
         heroCards(width: width)
 
+        // 板块逐区落地但布局全程稳定（#123）：未落地的
+        // 板块以等高占位顶住位置，数据到了原地替换，
+        // 不再插入顶开下方板块、不重叠。
         if !likedSimilarDisplayTracks.isEmpty {
             LikedSimilarPagerSection(
                 tracks: likedSimilarDisplayTracks,
@@ -1675,19 +1768,29 @@ struct HomeView: View {
                             startAt: track, context: nil)
             }
             .padding(.top, 14)
+        } else if likedSectionPending {
+            likedSectionPlaceholder
+                .padding(.top, 14)
         }
 
         if hasRecommendPlaylists {
             recommendPlaylistsSection
+                .padding(.top, 14)
+        } else if playlistsSectionPending {
+            playlistsSectionPlaceholder
                 .padding(.top, 14)
         }
 
         if !followedEntries.isEmpty {
             followedArtistsSection
                 .padding(.top, 14)
+        } else if followedSectionPending {
+            followedSectionPlaceholder
+                .padding(.top, 14)
         }
 
-        if likedSimilarDisplayTracks.isEmpty, !hasRecommendPlaylists, followedEntries.isEmpty {
+        if likedSimilarDisplayTracks.isEmpty, !hasRecommendPlaylists, followedEntries.isEmpty,
+           !likedSectionPending, !playlistsSectionPending, !followedSectionPending {
             EmptyStateView(icon: "music.note.list", title: "暂无推荐内容，下拉刷新")
                 .frame(minHeight: 260)
         }
@@ -1697,6 +1800,79 @@ struct HomeView: View {
 
     private var isNetEaseHome: Bool {
         model.activeMode == .netease || model.activePlatform == .wy
+    }
+
+    // MARK: - 板块占位（#123：等高顶位，落地原地替换）
+
+    /// 「根据你喜爱的歌曲推荐」是否适用：网易登录或 LX
+    /// 有红心种子；不适用时板块永不出现、不留占位。
+    private var likedSectionApplicable: Bool {
+        isNetEaseHome ? account.isLoggedIn : lxHeartbeatHasSeeds
+    }
+
+    private var likedSectionPending: Bool {
+        likedSectionApplicable
+            && (model.state != .loaded || model.corePending || model.deferredPending)
+    }
+
+    private var playlistsSectionPending: Bool {
+        model.state != .loaded || model.corePending || model.deferredPending
+    }
+
+    private var followedSectionPending: Bool {
+        !followedSettled
+    }
+
+    private var likedSectionPlaceholder: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "根据你喜爱的歌曲推荐")
+            SkeletonView(cornerRadius: Theme.Radius.standard)
+                .frame(height: 196)
+                .padding(.horizontal, Theme.Layout.contentInset)
+            Color.clear.frame(height: 8)
+        }
+    }
+
+    private var playlistsSectionPlaceholder: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "推荐歌单")
+            HStack(spacing: 12) {
+                ForEach(0..<3, id: \.self) { _ in
+                    VStack(alignment: .leading, spacing: 5) {
+                        SkeletonView()
+                            .frame(width: Theme.Layout.cardSize, height: Theme.Layout.cardSize)
+                        SkeletonView(cornerRadius: 4)
+                            .frame(width: 120, height: 16)
+                        SkeletonView(cornerRadius: 4)
+                            .frame(width: 80, height: 13)
+                    }
+                }
+            }
+            .frame(height: 196, alignment: .top)
+            .clipped()
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var followedSectionPlaceholder: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "关注的歌手")
+            HStack(spacing: 12) {
+                ForEach(0..<4, id: \.self) { _ in
+                    VStack(spacing: 6) {
+                        SkeletonView(cornerRadius: 42)
+                            .frame(width: 84, height: 84)
+                        SkeletonView(cornerRadius: 4)
+                            .frame(width: 56, height: 12)
+                    }
+                }
+            }
+            .frame(height: 122, alignment: .top)
+            .clipped()
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, 4)
+        }
     }
 
     private var likedSimilarDisplayTracks: [Track] {
@@ -2067,11 +2243,13 @@ struct HomeView: View {
         guard OfficialCollectionsService.hasOfficialAccount(platform),
               OfficialCollectionsService.isLoggedIn(platform) else {
             if !officialFollowedArtists.isEmpty { officialFollowedArtists = [] }
+            followedSettled = true
             return
         }
         let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
         guard model.activePlatform == platform else { return }
         officialFollowedArtists = loaded?.artists ?? []
+        followedSettled = true
     }
 
     /// 关注歌手合并口径与资料库歌手段一致（官方在前、本地
@@ -2176,25 +2354,39 @@ struct HomeView: View {
     }
 
     private func loadingBody(width: CGFloat) -> some View {
-        // 骨架尺寸与 heroCards 同公式，加载完成不跳动。
+        // 骨架与 loadedSections 同构同高（#123）：三卡区同
+        // 公式，下方三板块用与落地后等高的占位，骨架→内容
+        // 切换全程不跳动、不重叠。
         let gap: CGFloat = 10
         let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
         let rowWidth = max(contentWidth - gap, 0)
         let heartbeatWidth = min(max(rowWidth * 0.42, 136), 164)
         let rowHeight = min(max(rowWidth * 0.40, 136), 156)
-        return VStack(alignment: .leading, spacing: 24) {
-            SkeletonView(cornerRadius: Theme.Radius.large)
-                .frame(height: rowHeight + 40)
-            HStack(spacing: gap) {
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(spacing: gap) {
                 SkeletonView(cornerRadius: Theme.Radius.large)
-                    .frame(width: heartbeatWidth, height: rowHeight)
-                SkeletonView(cornerRadius: Theme.Radius.large)
-                    .frame(width: max(rowWidth - heartbeatWidth, 0), height: rowHeight)
+                    .frame(height: rowHeight + 40)
+                HStack(spacing: gap) {
+                    SkeletonView(cornerRadius: Theme.Radius.large)
+                        .frame(width: heartbeatWidth, height: rowHeight)
+                    SkeletonView(cornerRadius: Theme.Radius.large)
+                        .frame(width: max(rowWidth - heartbeatWidth, 0), height: rowHeight)
+                }
             }
-            SkeletonShelf()
-            SkeletonShelf()
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, 6)
+
+            if likedSectionApplicable {
+                likedSectionPlaceholder
+                    .padding(.top, 14)
+            }
+
+            playlistsSectionPlaceholder
+                .padding(.top, 14)
+
+            followedSectionPlaceholder
+                .padding(.top, 14)
         }
-        .padding(Theme.Layout.contentInset)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -2262,6 +2454,10 @@ struct HeroPlayCard: View {
                     .foregroundStyle(.white.opacity(0.8))
                     .lineLimit(1)
             }
+            // 卡内文字更新直接替换（#123）：占位文案切到
+            // 真实文案时不交叉淡化、不叠影（每日卡标题、
+            // 心动副标题同口径）。
+            .transaction { $0.animation = nil }
             .padding(.leading, 14)
             .padding(.trailing, 58)
             .padding(.bottom, 12)
@@ -2906,6 +3102,9 @@ struct CoverCardBody: View {
         VStack(alignment: .leading, spacing: compactText ? 5 : 8) {
             ZStack(alignment: .bottomLeading) {
                 artwork
+                    // 封面加载中给明确占位底色（#123）：卡片
+                    // 不再「隐形」，播放量胶囊与歌单名不悬空。
+                    .background(Color.secondary.opacity(0.14))
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
