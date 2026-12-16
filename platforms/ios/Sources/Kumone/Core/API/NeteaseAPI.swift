@@ -1615,8 +1615,31 @@ enum NeteaseAPI {
     }
 
     static func topArtists(limit: Int = 100) async throws -> [ArtistSummary] {
-        let response: MeloXArtistToplistResponse = try await client.eapi("/api/toplist/artist")
-        let artists = response.list.artists.map(MeloXNeteaseAdapter.artistSummary(from:))
+        // 官方歌手榜走 weapi 并带 type（1=华语榜）：eapi
+        // 无参调用回空列表（#125 真机日志 /api/toplist/artist
+        // 反复 count=0，发现页热门歌手整区缺失）。weapi
+        // 仍空时回退官方歌手分类列表（男/女两类合并去重），
+        // 保证分区有真实数据。
+        let response: MeloXArtistToplistResponse = try await client.weapi(
+            "/api/toplist/artist",
+            data: ["type": 1, "limit": 100, "offset": 0, "total": true]
+        )
+        var artists = response.list.artists.map(MeloXNeteaseAdapter.artistSummary(from:))
+        if artists.isEmpty {
+            var seen = Set<Int>()
+            var merged: [ArtistSummary] = []
+            for type in [1, 2] {
+                let list: MeloXArtistListResponse = try await client.weapi(
+                    "/api/v1/artist/list",
+                    data: ["type": type, "area": -1, "limit": 50, "offset": 0, "total": true]
+                )
+                for artist in list.artists.map(MeloXNeteaseAdapter.artistSummary(from:))
+                where seen.insert(artist.id).inserted {
+                    merged.append(artist)
+                }
+            }
+            artists = merged
+        }
         return Array(artists.prefix(max(limit, 0)))
     }
 

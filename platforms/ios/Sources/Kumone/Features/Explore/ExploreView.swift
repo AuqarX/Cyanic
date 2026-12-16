@@ -825,19 +825,21 @@ struct DiscoverView: View {
                         .padding(.top, 18)
                 }
 
-                if sectionsMounted {
-                    plazaSection
-                        .padding(.top, 18)
-                } else {
-                    plazaPlaceholder
-                        .padding(.top, 18)
-                }
-
+                // 热门歌手在歌单广场上方（#125 用户定版）：
+                // 动态→排行榜→新歌首发→热门歌手→歌单广场。
                 if hasHotArtists, sectionsMounted {
                     hotArtistsSection
                         .padding(.top, 18)
                 } else if hotArtistsPending {
                     shelfPlaceholder(title: "热门歌手", contentHeight: 116)
+                        .padding(.top, 18)
+                }
+
+                if sectionsMounted {
+                    plazaSection
+                        .padding(.top, 18)
+                } else {
+                    plazaPlaceholder
                         .padding(.top, 18)
                 }
 

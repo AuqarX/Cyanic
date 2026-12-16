@@ -3481,7 +3481,7 @@ extension LXCatalogService {
             var artists = await qqHotArtists(limit: limit, sin: sin)
             if artists.isEmpty, sin > 0 { artists = await qqHotArtists(limit: limit, sin: 0) }
             logSection(platform, page: "推荐", section: "推荐歌手",
-                       endpoint: "music.musichallSinger.SingerListServer/GetSingerList(sin=\(sin))",
+                       endpoint: "c.y.qq.com/v8/fcg-bin/v8.fcg(channel=singer,key=all_all_all,sin=\(sin))",
                        count: artists.count)
             return artists
         case .kg:
@@ -3500,6 +3500,49 @@ extension LXCatalogService {
     }
 
     private static func qqHotArtists(limit: Int, sin: Int) async -> [LXArtistSummary] {
+        // 官方网页歌手列表 v8.fcg（key=all_all_all 热门序，
+        // 2026-12-16 实测 code=0 返回 100 位）：SingerListServer
+        // 现回 500003（#125 实测），改以 v8 为主路、musicu
+        // 为兜底。v8 每页 100 位，sin 窗口在页内切片轮换。
+        let page = sin / 100 + 1
+        let offsetInPage = sin % 100
+        var components = URLComponents(string: "https://c.y.qq.com/v8/fcg-bin/v8.fcg")!
+        components.queryItems = [
+            URLQueryItem(name: "channel", value: "singer"),
+            URLQueryItem(name: "page", value: "list"),
+            URLQueryItem(name: "key", value: "all_all_all"),
+            URLQueryItem(name: "pagesize", value: "100"),
+            URLQueryItem(name: "pagenum", value: String(page)),
+            URLQueryItem(name: "g_tk", value: "5381"),
+            URLQueryItem(name: "loginUin", value: "0"),
+            URLQueryItem(name: "hostUin", value: "0"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "inCharset", value: "utf8"),
+            URLQueryItem(name: "outCharset", value: "utf-8"),
+            URLQueryItem(name: "notice", value: "0"),
+            URLQueryItem(name: "platform", value: "yqq.json"),
+            URLQueryItem(name: "needNewCode", value: "0"),
+        ]
+        if let url = components.url,
+           let root = try? await fetchObject(url, headers: ["Referer": "https://y.qq.com/"]) as? [String: Any] {
+            let rows = dictionaryArray(root, keys: ["list", "data"])
+            var seen: Set<String> = []
+            let artists: [LXArtistSummary] = rows.compactMap { row -> LXArtistSummary? in
+                guard let mid = firstText(row["Fsinger_mid"], row["singer_mid"], row["mid"]),
+                      !mid.isEmpty, seen.insert(mid).inserted,
+                      let name = firstText(row["Fsinger_name"], row["singer_name"], row["name"]),
+                      !name.isEmpty else { return nil }
+                return LXArtistSummary(
+                    id: mid, name: name,
+                    avatarURL: normalizedImageURL(
+                        "https://y.gtimg.cn/music/photo_new/T001R300x300M000\(mid).jpg"),
+                    source: .tx)
+            }
+            if !artists.isEmpty {
+                return Array(artists.dropFirst(min(offsetInPage, artists.count))
+                    .prefix(max(1, limit)))
+            }
+        }
         let body = try? JSONSerialization.data(withJSONObject: [
             "comm": ["ct": 24, "cv": 0],
             "req": ["module": "music.musichallSinger.SingerListServer", "method": "GetSingerList",

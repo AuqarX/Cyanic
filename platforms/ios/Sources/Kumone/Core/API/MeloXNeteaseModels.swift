@@ -734,6 +734,12 @@ struct MeloXArtistToplist: Decodable {
     let artists: [MeloXArtist]
 }
 
+/// /api/v1/artist/list（歌手分类列表）响应：热门歌手
+/// 兜底数据源（#125）。
+struct MeloXArtistListResponse: Decodable {
+    let artists: [MeloXArtist]
+}
+
 struct MeloXSearchResponse: Decodable {
     let result: MeloXSearchPayload?
     /// NetEase answers search rejections (400/-460/301…) with a bare
