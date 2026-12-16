@@ -96,28 +96,28 @@ struct CapsuleProgressShape: Shape {
         let clamped = min(max(fraction, 0), 1)
         guard clamped > 0 else { return path }
 
-        let rect = rect.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+        let insetRect = rect.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
 
         // 防御退化 rect（宽<高时按宽钳半径、纵向居中，现用
         // 尺寸恒宽>高、此分支不可达）。
-        let radius = min(rect.width, rect.height) / 2
+        let radius = min(insetRect.width, insetRect.height) / 2
         guard radius > 0 else { return path }
-        let rect = CGRect(x: rect.minX, y: rect.midY - radius,
-                          width: rect.width, height: radius * 2)
-        let straight = max(rect.width - rect.height, 0)
-        let perimeter = straight * 2 + CGFloat.pi * rect.height
+        let pathRect = CGRect(x: insetRect.minX, y: insetRect.midY - radius,
+                              width: insetRect.width, height: radius * 2)
+        let straight = max(pathRect.width - pathRect.height, 0)
+        let perimeter = straight * 2 + CGFloat.pi * pathRect.height
         let target = CGFloat(clamped) * perimeter
         let steps = 180
         let stepLength = perimeter / CGFloat(steps)
 
-        path.move(to: point(at: 0, in: rect, radius: radius, straight: straight))
+        path.move(to: point(at: 0, in: pathRect, radius: radius, straight: straight))
         var distance = stepLength
         while distance < target {
-            path.addLine(to: point(at: distance, in: rect,
+            path.addLine(to: point(at: distance, in: pathRect,
                                    radius: radius, straight: straight))
             distance += stepLength
         }
-        path.addLine(to: point(at: target, in: rect,
+        path.addLine(to: point(at: target, in: pathRect,
                                radius: radius, straight: straight))
         if clamped >= 1 { path.closeSubpath() }
         return path
