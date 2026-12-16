@@ -1427,17 +1427,46 @@ struct ArtistAllSongsView: View {
     var source: PlaySource = .none
     var context: PlayContext?
     var backgroundURL: URL?
+    /// 官方总量（build126）：标题下计数与耗尽判定用；
+    /// nil 表示平台未给总量，按已加载数呈现。
+    var totalCount: Int?
+    /// 分页加载器（build126）：入参为已加载条数（offset），
+    /// 返回下一页与是否耗尽；nil 时为静态全量列表。
+    var pageLoader: ((Int) async -> (tracks: [Track], total: Int?, exhausted: Bool))?
+
+    @State private var allTracks: [Track] = []
+    @State private var loadedTotal: Int?
+    @State private var isLoadingMore = false
+    @State private var exhausted = false
+    @State private var didSeed = false
+    /// 分页偏移独立累计（build126 复核）：按已请求页的
+    /// 原始条数推进，不与去重后的展示计数绑定——酷狗
+    /// 页内重复曲目被去重后 offset 变非整页倍数会重拉
+    /// 第一页并误判耗尽。
+    @State private var nextOffset = 0
 
     @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
 
+    private var displayTracks: [Track] { didSeed ? allTracks : tracks }
+    private var displayTotal: Int? { loadedTotal ?? totalCount }
+
     var body: some View {
         ZStack {
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
+                    HStack {
+                        Text(verbatim: displayTotal.map { "共 \($0) 首歌曲" }
+                             ?? "已加载 \(displayTracks.count) 首歌曲")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                    ForEach(Array(displayTracks.enumerated()), id: \.element.playbackKey) { index, track in
                         let rowKey = track.playbackKey
                         let isCurrent = rowKey == playback.currentKey
                         TrackRow(
@@ -1449,14 +1478,17 @@ struct ArtistAllSongsView: View {
                             isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                             onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                         ) {
-                            player.play(tracks: tracks, source: source, startAt: track, context: context)
+                            player.play(tracks: displayTracks, source: source, startAt: track, context: context)
                         }
                         .equatable()
-                        if index < tracks.count - 1 {
+                        if index < displayTracks.count - 1 {
                             Divider()
-                                .padding(.leading, 78)
+                                .padding(.leading, 86)
                                 .padding(.trailing, 16)
                         }
+                    }
+                    if pageLoader != nil {
+                        loadMoreSentinel
                     }
                     PlayerClearanceSpacer()
                 }
@@ -1472,6 +1504,69 @@ struct ArtistAllSongsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .task {
+            guard !didSeed else { return }
+            allTracks = tracks
+            loadedTotal = totalCount
+            nextOffset = tracks.count
+            didSeed = true
+            if let totalCount, tracks.count >= totalCount { exhausted = true }
+            if pageLoader != nil, allTracks.isEmpty, !exhausted {
+                await loadMore()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var loadMoreSentinel: some View {
+        if isLoadingMore {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("正在加载更多歌曲…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+        } else if displayTracks.isEmpty, exhausted {
+            // 首屏拉取失败（build126 复核）：空页给重试
+            // 入口，不留无路可走的「已加载 0 首」。
+            VStack(spacing: 10) {
+                Text("歌曲加载失败")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("重新加载") {
+                    exhausted = false
+                    nextOffset = 0
+                    Task { await loadMore() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+        } else if !exhausted {
+            Color.clear
+                .frame(height: 1)
+                .onAppear { Task { await loadMore() } }
+        }
+    }
+
+    private func loadMore() async {
+        guard let pageLoader, !isLoadingMore, !exhausted else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        let page = await pageLoader(nextOffset)
+        nextOffset += page.tracks.count
+        if let total = page.total { loadedTotal = total }
+        var seen = Set(allTracks.map(\.playbackKey))
+        let fresh = page.tracks.filter { seen.insert($0.playbackKey).inserted }
+        allTracks.append(contentsOf: fresh)
+        if page.exhausted || page.tracks.isEmpty {
+            exhausted = true
+        }
+        if let total = loadedTotal, nextOffset >= total {
+            exhausted = true
+        }
     }
 }
 

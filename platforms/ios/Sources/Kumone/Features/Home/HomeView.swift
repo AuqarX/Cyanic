@@ -3109,16 +3109,15 @@ struct RankedTrackRow: View, Equatable {
                     CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(256), maxPixelSize: 256)
                         .frame(width: coverSize, height: coverSize)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    // 序号字形照 #122 参考图：无衬线粗体窄体
-                    // 数字（1 无底脚、2/3 平切端），字高约
-                    // 歌名的 0.84 倍；SF 粗体 + condensed
-                    // 宽度最接近，比例字宽（非等宽数字）。
+                    // 序号数字用 OPPO Sans 4.0 粗体子集
+                    // （build126，与详情页序号同口径），
+                    // 字高约歌名的 0.84 倍。
                     Text("\(rank)")
-                        .font(.system(size: 20, weight: .bold).width(.condensed))
+                        .font(RankNumeralFont.font(size: 16))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
-                        .frame(width: 22)
+                        .frame(width: 28)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(track.name)
                             .font(.system(size: 16, weight: .medium))

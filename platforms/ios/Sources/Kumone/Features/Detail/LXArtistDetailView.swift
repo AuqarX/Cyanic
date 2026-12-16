@@ -3,6 +3,16 @@ import SwiftUI
 @MainActor
 private final class LXArtistDetailViewModel: ObservableObject {
     @Published private(set) var tracks: [Track] = []
+    /// 官方总量（build126）：头部计数取平台分页 total；
+    /// nil 表示本次响应未带总量，头部如实标注已加载数。
+    @Published private(set) var totalSongs: Int?
+    @Published private(set) var totalAlbums: Int?
+    /// 专辑是否为歌曲派生兜底（计数只是已加载下限）。
+    @Published private(set) var albumsDerived = false
+    /// 全部歌曲分页上下文（build126）：官方 ID 路线才有
+    /// 分页；名字搜索兜底路线无官方分页，totalSongs 为 nil。
+    private(set) var pagingSource: LXCatalogPlatform?
+    private(set) var pagingArtistID: String?
     /// 官方专辑列表（#97）：专辑/EP 与单曲两分区按曲目数
     /// 分（>1 专辑、≤1 EP 与单曲，曲目数未知归专辑）。
     @Published private(set) var albums: [LXCatalogService.LXArtistAlbum] = []
@@ -10,6 +20,19 @@ private final class LXArtistDetailViewModel: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var hasLoaded = false
     @Published private(set) var errorMessage: String?
+
+    /// 头部计数行（build126）：官方总量优先；取不到时
+    /// 显示已加载数并注明口径，不冒充官方全量。
+    var detailLine: String? {
+        guard !tracks.isEmpty else { return nil }
+        let songsPart = totalSongs.map { "\($0) 首歌曲" }
+            ?? "已加载 \(tracks.count) 首歌曲"
+        guard !albums.isEmpty else { return songsPart }
+        let albumsPart = totalAlbums.map { "\($0) 张专辑" }
+            ?? ((albumsDerived || albums.count >= 100)
+                ? "已加载 \(albums.count) 张专辑" : "\(albums.count) 张专辑")
+        return "\(songsPart) · \(albumsPart)"
+    }
 
     var fullAlbums: [LXCatalogService.LXArtistAlbum] {
         albums.filter { !$0.isEPOrSingle }
@@ -24,25 +47,27 @@ private final class LXArtistDetailViewModel: ObservableObject {
         isLoading = true
         hasLoaded = false
         errorMessage = nil
+        totalSongs = nil
+        totalAlbums = nil
+        albumsDerived = false
+        pagingSource = nil
+        pagingArtistID = nil
         defer {
             isLoading = false
             hasLoaded = true
         }
 
-        // 汽水收藏的歌手带 ID：直接读原生歌手歌曲，比按名字搜索更准。
-        if source == .sd, let artistID, !artistID.isEmpty,
-           let native = try? await QishuiCatalogService.artistTracks(id: artistID, limit: 100),
-           !native.isEmpty {
-            tracks = native
-            await loadAlbums(source: source, artistName: artistName, artistID: artistID)
-            return
-        }
-        // 带官方 ID 进入（搜索真结果/收藏）：先走平台歌手
-        // 热门歌曲官方接口，未命中再回退按名字搜索。
+        // 带官方 ID 进入（搜索真结果/收藏/汽水原生）：走
+        // 官方全部歌曲分页接口首屏（build126），带回官方
+        // 总量；未命中再回退按名字搜索。
         if let artistID, !artistID.isEmpty {
-            let hot = await LXCatalogService.artistHotSongs(source: source, artistID: artistID, limit: 100)
-            if !hot.isEmpty {
-                tracks = hot
+            let page = await LXCatalogService.artistSongsPage(
+                source: source, artistID: artistID, offset: 0, limit: 50)
+            if !page.tracks.isEmpty {
+                tracks = page.tracks
+                totalSongs = page.total
+                pagingSource = source
+                pagingArtistID = artistID
                 await loadAlbums(source: source, artistName: artistName, artistID: artistID)
                 return
             }
@@ -83,8 +108,14 @@ private final class LXArtistDetailViewModel: ObservableObject {
                 resolved = await LXCatalogService.resolveArtistID(source: source, name: artistName)
             }
             if let resolved, resolved != artistID {
-                let hot = await LXCatalogService.artistHotSongs(source: source, artistID: resolved, limit: 100)
-                if !hot.isEmpty { tracks = hot }
+                let page = await LXCatalogService.artistSongsPage(
+                    source: source, artistID: resolved, offset: 0, limit: 50)
+                if !page.tracks.isEmpty {
+                    tracks = page.tracks
+                    totalSongs = page.total
+                    pagingSource = source
+                    pagingArtistID = resolved
+                }
             }
             await loadAlbums(source: source, artistName: artistName, artistID: resolved)
         }
@@ -98,12 +129,18 @@ private final class LXArtistDetailViewModel: ObservableObject {
         albumsLoaded = false
         var official: [LXCatalogService.LXArtistAlbum] = []
         if let artistID, !artistID.isEmpty {
-            official = await LXCatalogService.artistAlbums(source: source, artistID: artistID, limit: 100)
+            let page = await LXCatalogService.artistAlbumsPage(
+                source: source, artistID: artistID, offset: 0, limit: 100)
+            official = page.albums
+            totalAlbums = page.total
         }
         if !official.isEmpty {
             albums = official
+            albumsDerived = false
         } else {
             albums = Self.derivedAlbums(from: tracks, source: source, artistName: artistName)
+            albumsDerived = true
+            totalAlbums = nil
         }
         albumsLoaded = true
     }
@@ -333,7 +370,7 @@ struct LXArtistDetailView: View {
                 name: artistName,
                 imageURL: resolvedImageURL,
                 alias: source.displayName,
-                detailLine: model.tracks.isEmpty ? nil : "\(model.tracks.count) 首歌曲",
+                detailLine: model.detailLine,
                 // 官方简介未到之前先给官方目录基本信息，
                 // 不再显示「暂无艺人简介」。
                 brief: artistBrief ?? LXCatalogService.basicArtistInfo(
@@ -489,9 +526,7 @@ struct LXArtistDetailView: View {
             width: isCompact ? pageWidth : min(920, max(0, pageWidth - Theme.Layout.contentInset * 2)),
             name: artistName,
             subtitle: source.displayName,
-            detailLine: model.tracks.isEmpty ? nil : (model.albums.isEmpty
-                ? "\(model.tracks.count) 首歌曲"
-                : "\(model.tracks.count) 首歌曲 · \(model.albums.count) 张专辑"),
+            detailLine: model.detailLine,
             // 三圆钮居中：简介（i）、播放、收藏（星）。
             // 随机播放圆钮已删，随机播放保留在右上「…」菜单。
             buttons: [
@@ -593,13 +628,17 @@ struct LXArtistDetailView: View {
 
     private var songsSection: some View {
         let tracks = isSearching ? filteredTracks : Array(model.tracks.prefix(8))
+        let allSongsDestination: Destination? = (!isSearching
+            && ((model.totalSongs ?? model.tracks.count) > 8))
+            ? .lxArtistAllSongs(source: source, artistID: model.pagingArtistID,
+                                tracks: model.tracks,
+                                totalCount: model.totalSongs,
+                                backgroundURL: resolvedImageURL)
+            : nil
         return VStack(alignment: .leading, spacing: 6) {
             ArtistSectionTitle(
                 title: "歌曲排行",
-                destination: (!isSearching && model.tracks.count > 8)
-                    ? .lxArtistAllSongs(source: source, tracks: model.tracks,
-                                        backgroundURL: resolvedImageURL)
-                    : nil
+                destination: allSongsDestination
             )
             .padding(.horizontal, 16)
 
@@ -631,12 +670,33 @@ struct LXArtistDetailView: View {
                     .equatable()
                     if index < tracks.count - 1 {
                         Divider()
-                            .padding(.leading, 78)
+                            .padding(.leading, 86)
                             .padding(.trailing, 16)
                     }
                 }
             }
             .padding(.horizontal, 6)
+
+            if let allSongsDestination {
+                // 预览下方「全部 N 首歌曲」入口（build126）：
+                // N 为官方总量；官方总量未到时按已加载数
+                // 呈现并在全量页继续分页拉取。
+                NavigationLink(value: allSongsDestination) {
+                    HStack(spacing: 4) {
+                        Text(verbatim: model.totalSongs.map { "全部 \($0) 首歌曲" }
+                             ?? "全部歌曲")
+                            .font(.system(size: 15, weight: .medium))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 }

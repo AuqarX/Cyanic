@@ -1241,6 +1241,11 @@ struct SettingsView: View {
                 Text("支持导入 ttf 或 otf。导入后重新打开页面即可看到效果。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                // OPPO Sans 授权要求显著声明（build126）：
+                // 序号数字使用 OPPO Sans 4.0，授权文本随包。
+                Text("单曲行序号数字使用 OPPO Sans 字体（© Guangdong OPPO Mobile Telecommunications Corp., Ltd.）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 #endif
         }

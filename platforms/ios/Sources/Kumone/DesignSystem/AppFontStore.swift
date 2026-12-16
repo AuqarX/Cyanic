@@ -13,6 +13,7 @@ final class AppFontStore {
     private let fileName = "custom-font.dat"
 
     private init() {
+        RankNumeralFont.registerIfNeeded()
         registerSavedFont()
     }
 

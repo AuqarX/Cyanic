@@ -1588,6 +1588,33 @@ enum NeteaseAPI {
         return (artist.alias ?? []) + [artist.trans].compactMap { $0 } + (artist.transNames ?? [])
     }
 
+    /// 歌手全部歌曲分页（build126）：官方 /artist/songs
+    /// 按热度序分页，total 为官方总量（头部「N 首歌曲」
+    /// 与 musicSize 同源核对），more 指示是否还有下一页。
+    struct ArtistSongsResponse: Decodable {
+        let tracks: [Track]
+        let total: Int?
+        let more: Bool?
+    }
+
+    static func artistSongs(id: Int, limit: Int = 50, offset: Int = 0) async throws -> ArtistSongsResponse {
+        struct Response: Decodable {
+            let songs: [MeloXSong]?
+            let total: Int?
+            let more: Bool?
+        }
+        let response: Response = try await client.eapi(
+            "/api/v1/artist/songs",
+            data: ["id": id, "limit": limit, "offset": offset,
+                   "order": "hot", "total": true]
+        )
+        return ArtistSongsResponse(
+            tracks: MeloXNeteaseAdapter.tracks(from: response.songs ?? []),
+            total: response.total,
+            more: response.more
+        )
+    }
+
     struct ArtistAlbumsResponse: Decodable {
         let hotAlbums: [AlbumSummary]
         let more: Bool?

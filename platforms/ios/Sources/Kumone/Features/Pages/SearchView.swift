@@ -60,6 +60,20 @@ final class SearchHistoryStore: ObservableObject {
     }
 }
 
+/// One combined-page section's failure, carried out of the
+/// task group as a value so sibling sections can still land
+/// (build126). The message is the original error's wording,
+/// so rate-limit detection downstream keeps working.
+/// File-scoped (not nested in the @MainActor model) so its
+/// memberwise initializer stays nonisolated for the task
+/// group's child tasks.
+private struct SearchSectionError: LocalizedError, Sendable {
+    let message: String
+    let rateLimited: Bool
+    let cancelled: Bool
+    var errorDescription: String? { message }
+}
+
 @MainActor
 final class SearchViewModel: ObservableObject {
     enum Tab: String, CaseIterable, Identifiable {
@@ -171,7 +185,9 @@ final class SearchViewModel: ObservableObject {
     }
     /// Loads currently in flight, keyed by platform|query|tab, so the
     /// debounced task and an explicit submit cannot double-send.
-    private var inFlightKeys: Set<String> = []
+    /// The token lets a timed-out load's late exit avoid removing
+    /// the marker of the retry that replaced it (build126).
+    private var inFlightKeys: [String: UUID] = [:]
     private var hotKeywordsCache: [LXCatalogPlatform: [String]] = [:]
     private var hotKeywordsLoadingPlatforms: Set<LXCatalogPlatform> = []
     /// When a platform's hot-keyword chain last produced nothing;
@@ -405,14 +421,42 @@ final class SearchViewModel: ObservableObject {
             guard !loadedTabs.contains(tab) else { return }
         }
         let key = "\(platform.rawValue)|\(trimmed)|\(tab.rawValue)"
-        guard !inFlightKeys.contains(key) else { return }
-        inFlightKeys.insert(key)
-        defer { inFlightKeys.remove(key) }
+        guard inFlightKeys[key] == nil else { return }
+        let flightToken = UUID()
+        inFlightKeys[key] = flightToken
+        defer {
+            if inFlightKeys[key] == flightToken { inFlightKeys[key] = nil }
+        }
 
         let generation = requestGeneration
         hasAttemptedSearch = true
         errorMessage = nil
         isLoading = true
+        // Search deadline (build126): a request chain that never
+        // lands (405 gate storm, a queued semaphore waiter, a
+        // coalesced send nobody cancels) must not hold the
+        // skeleton forever. Past the deadline the generation is
+        // bumped so the stuck load can no longer land, the
+        // loading state clears, and the user gets a retryable
+        // error instead of an endless skeleton.
+        let deadlineTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(30))
+            guard let self, !Task.isCancelled,
+                  generation == self.requestGeneration,
+                  self.inFlightKeys[key] == flightToken else { return }
+            self.requestGeneration += 1
+            self.inFlightKeys[key] = nil
+            self.isLoading = false
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "搜索", message: "搜索超时",
+                detail: "platform=\(self.platform.rawValue) keyword=\(trimmed) type=\(tab.rawValue)")
+            if self.hasAnyResults {
+                FeedbackCenter.shared.show("搜索超时，已保留当前结果", kind: .failure)
+            } else {
+                self.errorMessage = "搜索超时，请重试"
+            }
+        }
+        defer { deadlineTask.cancel() }
         defer {
             // A superseded load (tab switch cancels the view task
             // without bumping the generation) must not clear the
@@ -428,6 +472,9 @@ final class SearchViewModel: ObservableObject {
 
         var didLoad = false
         var lastError: Error?
+        // Combined-page songs failure with other sections on
+        // screen: handled after the load lands (build126).
+        var pendingSongsFailure: SearchSectionError?
         do {
             switch tab {
             case .all:
@@ -437,26 +484,62 @@ final class SearchViewModel: ObservableObject {
                 // ≤3 与退避门之内，405 治理不回归）。歌单
                 // 独立容错：失败只记分区错误，不拖垮整页。
                 let allStartedAt = ContinuousClock.now
-                try await withThrowingTaskGroup(of: Void.self) { group in
+                // Section outcomes are collected instead of thrown
+                // (build126): a songs failure (e.g. a 405) used to
+                // fail the whole combined page even when the
+                // playlist/artist/album sections had already
+                // landed, so the page sat on the skeleton through
+                // the backoff retries. Now each section lands on
+                // its own; only a total failure (nothing landed)
+                // takes the error path below.
+                var songsFailure: SearchSectionError?
+                await withTaskGroup(of: SearchSectionError?.self) { group in
                     group.addTask { [weak self] in
-                        guard let self else { return }
-                        try await self.loadSongs(trimmed: trimmed, limit: 20, force: force)
+                        guard let self else { return nil }
+                        do {
+                            try await self.loadSongs(trimmed: trimmed, limit: 20, force: force)
+                            return nil
+                        } catch is CancellationError {
+                            return SearchSectionError(message: "", rateLimited: false, cancelled: true)
+                        } catch {
+                            return SearchSectionError(
+                                message: error.localizedDescription,
+                                rateLimited: await self.isRateLimitError(error),
+                                cancelled: false)
+                        }
                     }
                     group.addTask { [weak self] in
-                        guard let self else { return }
+                        guard let self else { return nil }
                         if await self.platform == .wy {
                             try? await Task.sleep(for: .milliseconds(120))
                         }
                         await self.loadPlaylistsForAll(trimmed: trimmed, force: force)
+                        return nil
                     }
                     // 综合页歌手/专辑区走真搜索接口（#98）：
                     // 与分类页同源，真结果排前、派生补齐；
                     // 失败静默（派生兜底），不拖垮整页。
                     group.addTask { [weak self] in
-                        guard let self else { return }
+                        guard let self else { return nil }
                         await self.loadTrueArtistsAlbums(trimmed: trimmed)
+                        return nil
                     }
-                    try await group.waitForAll()
+                    for await outcome in group {
+                        if let outcome { songsFailure = outcome }
+                    }
+                }
+                if let songsFailure {
+                    if songsFailure.cancelled { throw CancellationError() }
+                    if hasAnyResults {
+                        // Other sections landed: keep them on
+                        // screen. A 405 still schedules the
+                        // bounded backoff retry so the songs
+                        // section fills in once the limit lifts;
+                        // any other failure only hints.
+                        pendingSongsFailure = songsFailure
+                    } else {
+                        throw songsFailure
+                    }
                 }
                 SearchTimingLog.log(platform: platform, keyword: trimmed,
                                     phase: "综合全部完成", startedAt: allStartedAt)
@@ -565,6 +648,26 @@ final class SearchViewModel: ObservableObject {
 
         guard isCurrentRequest() else { return }
         if didLoad {
+            if let pendingSongsFailure {
+                // The combined page landed without its songs
+                // section: do not mark the tab loaded (the
+                // snapshot would cache the gap), and let a 405
+                // run its bounded backoff retry to fill the
+                // section in. Other failures only hint over
+                // the kept results.
+                if pendingSongsFailure.rateLimited {
+                    handleRateLimitFailure(tab: tab, generation: generation,
+                                           error: pendingSongsFailure)
+                } else {
+                    // 不标记已加载、不存快照（build126 复核
+                    // B2）：缺口缓存进快照后综合页回访命中
+                    // 快速路径不再重试单曲；保持未加载，
+                    // 回访/重提交即重试，与基线语义一致。
+                    FeedbackCenter.shared.show(
+                        "单曲加载失败：" + pendingSongsFailure.message, kind: .failure)
+                }
+                return
+            }
             loadedTabs.insert(tab)
             rateLimitRetryCount = 0
             rateLimitRetryTab = nil
@@ -903,6 +1006,12 @@ final class SearchViewModel: ObservableObject {
     }
 
     private func isRateLimitError(_ error: Error) -> Bool {
+        // 分区失败已在子任务内捕获限流标志（build126
+        // 复核 B1）：HTTP 405 的文本「网络错误 (405)」
+        // 不含「频繁/接口错误」，按文本重判会丢退避。
+        if let sectionError = error as? SearchSectionError {
+            return sectionError.rateLimited
+        }
         if NeteaseAPI.isRateLimited(error) { return true }
         // The LX layer may wrap the transport error; fall back to the
         // surfaced text so a wrapped 405 still backs off.

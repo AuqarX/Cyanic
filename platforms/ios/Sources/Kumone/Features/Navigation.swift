@@ -134,9 +134,9 @@ enum Destination: Hashable {
     case homePlaylistsAll
     case likedSimilarAll
     case followedArtistsAll(LXCatalogPlatform)
-    case artistAllSongs(artistID: Int, artistName: String, tracks: [Track], backgroundURL: URL?)
+    case artistAllSongs(artistID: Int, artistName: String, tracks: [Track], totalCount: Int?, backgroundURL: URL?)
     case artistAlbums(artistID: Int, title: String, albums: [AlbumSummary], backgroundURL: URL?)
-    case lxArtistAllSongs(source: LXCatalogPlatform, tracks: [Track], backgroundURL: URL?)
+    case lxArtistAllSongs(source: LXCatalogPlatform, artistID: String?, tracks: [Track], totalCount: Int?, backgroundURL: URL?)
 
     /// zoom 转场源 ID：与资料库列表登记的封面源同口径。无对应
     /// 封面源的入口（推荐/搜索等）系统自动回退默认转场。
@@ -646,13 +646,27 @@ struct AppDestinationsView<Content: View>: View {
             LikedSimilarAllView()
         case .followedArtistsAll(let platform):
             FollowedArtistsAllView(platform: platform)
-        case .artistAllSongs(let artistID, let artistName, let tracks, let backgroundURL):
+        case .artistAllSongs(let artistID, let artistName, let tracks, let totalCount, let backgroundURL):
             ArtistAllSongsView(
                 title: "歌曲排行",
                 tracks: tracks,
                 source: .artist(artistID),
                 context: .artist(id: artistID, name: artistName),
-                backgroundURL: backgroundURL
+                backgroundURL: backgroundURL,
+                totalCount: totalCount,
+                pageLoader: { offset in
+                    // 网易云全部歌曲走官方 /artist/songs
+                    // 分页（build126）；种子为空时首屏即
+                    // offset 0 页，队列随已加载全量增长。
+                    do {
+                        let page = try await NeteaseAPI.artistSongs(
+                            id: artistID, limit: 50, offset: offset)
+                        return (page.tracks, page.total,
+                                !(page.more ?? false) || page.tracks.isEmpty)
+                    } catch {
+                        return ([], nil, true)
+                    }
+                }
             )
         case .artistAlbums(let artistID, let title, let albums, let backgroundURL):
             ArtistAlbumGridView(
@@ -661,12 +675,22 @@ struct AppDestinationsView<Content: View>: View {
                 backgroundURL: backgroundURL,
                 artistDestination: .artist(artistID)
             )
-        case .lxArtistAllSongs(_, let tracks, let backgroundURL):
+        case .lxArtistAllSongs(let source, let artistID, let tracks, let totalCount, let backgroundURL):
             ArtistAllSongsView(
                 title: "歌曲排行",
                 tracks: tracks,
                 source: .none,
-                backgroundURL: backgroundURL
+                backgroundURL: backgroundURL,
+                totalCount: totalCount,
+                pageLoader: artistID.map { id in
+                    { offset in
+                        let page = await LXCatalogService.artistSongsPage(
+                            source: source, artistID: id, offset: offset, limit: 50)
+                        let reachedTotal = page.total.map { offset + page.tracks.count >= $0 } ?? false
+                        return (page.tracks, page.total,
+                                page.tracks.count < 50 || reachedTotal)
+                    }
+                }
             )
         }
     }

@@ -218,7 +218,8 @@ struct ArtistDetailView: View {
             }
 
             if !hotSongs.isEmpty {
-                hotSongsSection(artist, tracks: Array(hotSongs.prefix(8)), showsChevron: hotSongs.count > 8)
+                hotSongsSection(artist, tracks: Array(hotSongs.prefix(8)),
+                                showsChevron: artist.musicSize > 8 || hotSongs.count > 8)
             }
 
             if !albums.isEmpty {
@@ -294,7 +295,8 @@ struct ArtistDetailView: View {
         VStack(alignment: .leading, spacing: 6) {
             ArtistSectionTitle(title: "歌曲排行", destination: showsChevron
                 ? .artistAllSongs(artistID: artistID, artistName: artist.name,
-                                  tracks: hotSongs,
+                                  tracks: [],
+                                  totalCount: artist.musicSize > 0 ? artist.musicSize : nil,
                                   backgroundURL: artist.picUrl?.resizedImageURL(512))
                 : nil)
                 .padding(.horizontal, 16)
@@ -328,12 +330,37 @@ struct ArtistDetailView: View {
                     .equatable()
                     if index < tracks.count - 1 {
                         Divider()
-                            .padding(.leading, 78)
+                            .padding(.leading, 86)
                             .padding(.trailing, 16)
                     }
                 }
             }
             .padding(.horizontal, 6)
+
+            if showsChevron {
+                // 预览下方「全部 N 首歌曲」入口（build126）：
+                // N 为官方总量 musicSize，点按进全量分页列表。
+                NavigationLink(value: Destination.artistAllSongs(
+                    artistID: artistID, artistName: artist.name,
+                    tracks: [],
+                    totalCount: artist.musicSize > 0 ? artist.musicSize : nil,
+                    backgroundURL: artist.picUrl?.resizedImageURL(512))) {
+                    HStack(spacing: 4) {
+                        Text(verbatim: artist.musicSize > 0
+                             ? "全部 \(artist.musicSize) 首歌曲"
+                             : "全部歌曲")
+                            .font(.system(size: 15, weight: .medium))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 

@@ -4388,6 +4388,13 @@ final class PlayerService: ObservableObject {
         // A pause fade still running from the previous track must not leave the gain low.
         fadeTask?.cancel()
         engine.volume = crossfadeTailActivated ? crossfadeMainGain : 1
+        // Entry gate (build126 audit): whatever path led here, a
+        // standby probe for this asset must be detached before
+        // the main chain mounts its own item, so the standby
+        // state can never outlive the handoff.
+        if let probe = standbyPlayer?.currentItem, probe.asset === asset {
+            standbyPlayer?.replaceCurrentItem(with: nil)
+        }
         engine.replaceCurrentItem(with: item)
         let seekPosition = pendingSeek
         pendingSeek = nil

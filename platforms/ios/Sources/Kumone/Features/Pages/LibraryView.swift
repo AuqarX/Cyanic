@@ -1872,7 +1872,7 @@ struct LibraryView: View {
                 TrackRow(
                     track: record.track,
                     playbackKey: rowKey,
-                    index: index,
+                    index: index + 1,
                     style: .compact,
                     trailingText: AudioQuality.resolvedDisplayName(record.quality),
                     isCurrent: isCurrent,
@@ -1892,7 +1892,7 @@ struct LibraryView: View {
                 .equatable()
                 if index < records.count - 1 {
                     Divider()
-                        .padding(.leading, Theme.Layout.contentInset + 64)
+                        .padding(.leading, Theme.Layout.contentInset + 108)
                 }
             }
         }

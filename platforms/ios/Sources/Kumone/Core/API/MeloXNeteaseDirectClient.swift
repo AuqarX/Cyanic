@@ -72,13 +72,27 @@ actor NeteaseRateLimitGate {
     /// case a fresh 405 extended it. Returns how long the caller
     /// actually waited (zero when the gate was open) for diagnostics.
     /// Throws `CancellationError` if the waiting task is cancelled.
-    func waitIfNeeded() async throws -> Duration {
+    ///
+    /// The wait is capped (build126): a 405 storm re-arms the gate
+    /// from other endpoints faster than the window drains, and an
+    /// uncapped waiter looped for as long as the storm lasted —
+    /// the search page sat on its skeleton with no way out. Past
+    /// the cap the waiter fails as rate-limited instead, so the
+    /// caller's bounded backoff (and ultimately its error state
+    /// with a retry) takes over.
+    func waitIfNeeded(maxWait: Duration = .seconds(12)) async throws -> Duration {
         var waited = Duration.zero
+        let deadline = ContinuousClock.now + maxWait
         while let until = limitedUntil {
             let remaining = ContinuousClock.now.duration(to: until)
             guard remaining > .zero else { break }
+            let budgetLeft = ContinuousClock.now.duration(to: deadline)
+            guard budgetLeft > .zero else {
+                throw NeteaseAPIError.business(
+                    code: 405, message: "操作频繁，请稍候再试")
+            }
             let staggerMS = Int.random(in: 0...600)
-            let sleepFor = remaining + .milliseconds(staggerMS)
+            let sleepFor = min(remaining + .milliseconds(staggerMS), budgetLeft)
             let sleepStart = ContinuousClock.now
             try await Task.sleep(for: sleepFor)
             waited += sleepStart.duration(to: ContinuousClock.now)
@@ -95,6 +109,12 @@ actor NeteaseRateLimitGate {
 private actor NeteaseRequestSemaphore {
     private var available: Int
     private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    /// Waiters cancelled before their continuation was appended
+    /// (build126): the cancellation handler can run ahead of the
+    /// append, and a waiter that then queued anyway would sit in
+    /// the queue until some unrelated release reached it. The
+    /// append checks this set and fails the waiter immediately.
+    private var cancelledWaiterIDs: Set<UUID> = []
 
     init(limit: Int) {
         available = limit
@@ -109,13 +129,18 @@ private actor NeteaseRequestSemaphore {
         let id = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                waiters.append((id: id, continuation: continuation))
+                if cancelledWaiterIDs.remove(id) != nil {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    waiters.append((id: id, continuation: continuation))
+                }
             }
         } onCancel: {
             Task { await self.cancelWaiter(id) }
         }
         // Granted. If cancellation landed between the grant and here,
         // pass the slot on instead of doing doomed work with it.
+        cancelledWaiterIDs.remove(id)
         if Task.isCancelled {
             release()
             throw CancellationError()
@@ -132,7 +157,12 @@ private actor NeteaseRequestSemaphore {
     }
 
     private func cancelWaiter(_ id: UUID) {
-        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+            // Not queued yet: remember the cancellation so the
+            // append that follows fails instead of queueing.
+            cancelledWaiterIDs.insert(id)
+            return
+        }
         waiters.remove(at: index).continuation.resume(throwing: CancellationError())
     }
 }

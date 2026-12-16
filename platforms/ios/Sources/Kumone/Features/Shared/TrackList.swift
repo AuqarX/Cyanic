@@ -161,6 +161,9 @@ struct TrackRow: View, Equatable {
         if style == .artist { return true }
         if style == .search { return true }
         if style == .playlist { return false }
+        // 列表型详情页（云盘/本地等 .compact 行，build126）：
+        // 与歌单/专辑详情同口径显示序号，不再因紧凑隐藏。
+        if style == .compact { return false }
         #if os(iOS)
         return isCompact && showsArtwork
         #else
@@ -179,14 +182,21 @@ struct TrackRow: View, Equatable {
     var body: some View {
         HStack(spacing: 12) {
             if style == .artist {
-                // 歌手详情行无序号：左侧留指示位，正在播放
-                // 时显示声波，其余行留空（封面不压徽标）。
+                // 歌手排行行（build126）：左侧名次序号与发现
+                // 页榜单同口径（SF 粗体窄体），正在播放时
+                // 序号让位声波（封面不压徽标）。
                 ZStack {
                     if isCurrent {
                         PlayingIndicator(animating: isPlayingCurrent)
+                    } else {
+                        Text(String(index))
+                            .font(RankNumeralFont.font(size: 15))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.65)
                     }
                 }
-                .frame(width: 28)
+                .frame(width: 36)
             } else if !hidesLeadingIndex {
                 leadingIndicator
             }
@@ -388,12 +398,17 @@ struct TrackRow: View, Equatable {
                 }
                 .buttonStyle(.pressable)
             } else {
+                // 详情页序号（build126）：与发现页排行榜同
+                // 口径（SF 粗体窄体、行首定宽），三位数靠
+                // 缩放不挤压封面；正在播放时声波替换序号。
                 Text(String(index))
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                    .font(RankNumeralFont.font(size: 15))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
             }
         }
-        .frame(width: 28)
+        .frame(width: 36)
     }
 
     /// 单曲统一菜单（#120 长按菜单统一轮）：长按与 •••
@@ -895,7 +910,7 @@ struct TrackListView: View {
                 }
                 if style == .playlist || style == .search, index < visibleTracks.count - 1 {
                     Divider()
-                        .padding(.leading, style == .search ? 72 : 112)
+                        .padding(.leading, style == .search ? 72 : 120)
                         .padding(.trailing, 16)
                 }
             }

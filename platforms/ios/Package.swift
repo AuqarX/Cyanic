@@ -23,6 +23,7 @@ let package = Package(
             resources: [
                 .copy("LXUserAPIPreload.js"),
                 .copy("QishuiVerification"),
+                .copy("Fonts"),
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5),
