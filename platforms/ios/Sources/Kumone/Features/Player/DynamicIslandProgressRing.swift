@@ -6,7 +6,7 @@ import UIKit
 #if os(iOS)
 /// 灵动岛播放进度环（QQ 音乐同款，#123）：应用内顶部正中椭圆环，
 /// 环内放 Cyanic 图标 +「Cyanic」文字，环的描边弧线表示当前歌曲
-/// 播放进度（已播段绿色、未播段浅灰，弧线自顶部正中顺时针推进）。
+/// 播放进度（已播段蓝色、未播段浅灰，弧线自顶部正中顺时针推进）。
 /// 真机上灵动岛正好盖住环内文字、只露出岛外一圈进度线——预期
 /// 效果，文字仍绘制（截图与无岛设备可见）。纯应用内绘制，不改
 /// ActivityKit / 锁屏歌词 Live Activity 逻辑。
@@ -35,13 +35,17 @@ struct DynamicIslandRingLayout: Equatable {
         // 47–50，无刘海更小，54 为分界。
         if isPhone, safeAreaTop >= 54 {
             // 几何严格按 QQ 参考图量测（#124 复量，1320×2868
-            // @3x）：环外宽 387px≈129pt、高 121px≈40pt、顶距
-            // 36px=12pt、线宽约 2.3pt（取 2.5pt）。岛 126×37、
-            // 顶距 11：环顶 12 比岛顶低 1pt，顶直段与上弧
-            // 落在岛轮廓内被岛遮挡（与 QQ 同几何同效果，
-            // 进度自右侧中段起显形）；两侧描边外缘距岛边
-            // 1.5pt、可见线宽约 1.5pt；环底 52 对岛底 48，
-            // 底部描边完整露出。
+            // @3x、屏宽 440pt）：环外框 129.3×41.0pt、左
+            // 155.3pt、顶 11.7pt、底 52.3pt、中心距顶
+            // 32.0pt、线宽约 2.5pt。代码取整对齐：外宽
+            // 129pt、外高 41pt、顶距 11.5pt（中心 = 11.5 +
+            // 41/2 = 32.0pt，与量测一致）、线宽 2.5pt。岛
+            // 126×37、顶距 11、底 48、水平居中（左 157pt）：
+            // 环顶 11.5 比岛顶低 0.5pt，顶直段与上弧落在
+            // 岛轮廓内被岛遮挡（与 QQ 同几何同效果，进度
+            // 自右侧中段起显形）；两侧描边外缘距岛边
+            // 1.5pt、可见线宽约 1.5pt；环底 52.5 对岛底
+            // 48，底部间隙 4.5pt、描边完整露出。
             // Display Zoom 下逻辑点密度变化、岛在点坐标下等比
             // 放大，safeAreaTop 同比放大：以 safeAreaTop/59 缩放
             // 全部几何量。标准显示 safeAreaTop=59、scale 恒为
@@ -51,8 +55,8 @@ struct DynamicIslandRingLayout: Equatable {
             // 大于图二，本轮按外尺寸口径收紧。
             let scale = safeAreaTop / 59
             let ringSize = CGSize(width: 129 * scale,
-                                  height: 40 * scale)
-            // 环顶 12×scale，中心 = 顶 + 高/2 = 32×scale；
+                                  height: 41 * scale)
+            // 环顶 11.5×scale，中心 = 顶 + 高/2 = 32×scale；
             // 岛中心 29.5×scale，环中心低 2.5×scale（与图二
             // 下缘间隙大于上缘一致）。
             let centerY = 32 * scale
@@ -63,8 +67,9 @@ struct DynamicIslandRingLayout: Equatable {
         }
 
         // 无灵动岛：安全区内居中胶囊，图标+名字+进度环全
-        // 可见；宽高比与图二一致（129:40≈3.2）。
-        let capsuleSize = CGSize(width: 110, height: 34)
+        // 可见；宽高比与图二一致（129:41≈3.15，宽 110
+        // 对应高 110×41/129≈35）。
+        let capsuleSize = CGSize(width: 110, height: 35)
         let centerY = safeAreaTop + 4 + capsuleSize.height / 2
         return DynamicIslandRingLayout(size: capsuleSize,
                                        centerY: centerY,
