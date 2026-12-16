@@ -140,12 +140,21 @@ actor ImageCache {
     /// 只查内存、不触发加载。
     nonisolated func cachedImageVariant(for url: URL?) -> PlatformImage? {
         guard let url else { return nil }
-        if let hit = cachedImage(for: url) { return hit }
+        // 内存键为 MD5(全串)@bucket：卡片以 384 声明 URL +
+        // maxPixelSize 480 加载，驻留键是 @480，只按 URL 声明
+        // 尺寸推导 bucket 必 miss——变体 × 档位小矩阵探查。
         let base = url.absoluteString
+        var candidates = [url]
         for size in [384, 256, 512, 160, 96] {
-            if let variant = base.resizedImageURL(size), variant != url,
-               let hit = cachedImage(for: variant) {
-                return hit
+            if let variant = base.resizedImageURL(size), variant != url {
+                candidates.append(variant)
+            }
+        }
+        for candidate in candidates {
+            for bucketSize in [480, 384, 256, 512, 160, 96] {
+                if let hit = cachedImage(for: candidate, maxPixelSize: bucketSize) {
+                    return hit
+                }
             }
         }
         return nil

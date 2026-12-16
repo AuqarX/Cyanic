@@ -613,8 +613,8 @@ struct LibraryView: View {
         .padding(.horizontal, Theme.Layout.contentInset)
     }
 
-    /// 本地/收藏/官方走 value 导航（与原页面同链路），云端
-    /// 账号歌单走加载器的视图目标（酷狗/汽水需云歌单页）。
+    /// 全部走 value 导航（#123 栈序统一）：云端账号歌单
+    /// 经 Destination.accountPlaylist 由账号歌单页呈现。
     @ViewBuilder
     private func playlistLink<Label: View>(
         _ entry: LibraryPlaylistEntry,
@@ -807,8 +807,8 @@ struct LibraryView: View {
             emptyTracksMessage: String(localized: "暂时无法读取这张歌单的歌曲"))
     }
 
-    /// 预览头点按目标：与行点按同链路的值型目标；云端
-    /// 酷狗/汽水走视图型加载器，无值型目标时预览只展示。
+    /// 预览头点按目标：与行点按（playlistLink）逐路同构的
+    /// 值型目标，预览头点按与行点按进同一详情页。
     private func playlistPreviewDestination(_ entry: LibraryPlaylistEntry) -> Destination? {
         switch entry.kind {
         case .local(let playlist):
@@ -816,7 +816,11 @@ struct LibraryView: View {
         case .favorite(let item):
             return favoriteDestination(item)
         case .official(let item):
-            if item.cloudGID != nil { return nil }
+            if let gid = item.cloudGID {
+                return .accountPlaylist(AccountPlaylistRoute(
+                    platform: .kg, id: gid, name: item.name,
+                    coverURL: item.coverURL, trackCount: item.trackCount))
+            }
             if item.source == .wy, let id = Int(item.id) { return .playlist(id) }
             return .lxPlaylist(source: item.source, id: item.id)
         case .cloud(let platform, let summary):
@@ -825,8 +829,11 @@ struct LibraryView: View {
                 return Int(summary.id).map { Destination.playlist($0) }
             case .tx:
                 return .lxPlaylist(source: .tx, id: summary.id)
-            case .kg, .sd, .aggregate:
-                return nil
+            default:
+                return .accountPlaylist(AccountPlaylistRoute(
+                    platform: platform, id: summary.id, name: summary.name,
+                    coverURL: summary.coverURL, trackCount: summary.trackCount,
+                    ownerId: summary.ownerId, isLiked: summary.isLiked))
             }
         }
     }

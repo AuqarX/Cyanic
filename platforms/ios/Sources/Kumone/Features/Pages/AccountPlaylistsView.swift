@@ -44,6 +44,10 @@ extension CollectionMenuModel {
             title: list.name,
             detail: "\(list.count) 首",
             coverURL: list.coverURL?.resizedImageURL(256),
+            destination: .accountPlaylist(AccountPlaylistRoute(
+                platform: .kg, id: list.id, name: list.name,
+                coverURL: list.coverURL, trackCount: list.count,
+                shareID: list.shareSpecialID)),
             shareContent: OfficialShareLinkBuilder.playlistContent(
                 platform: .kg, id: list.shareSpecialID, title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(512)),
@@ -61,6 +65,9 @@ extension CollectionMenuModel {
             title: list.name,
             detail: "\(list.count) 首",
             coverURL: list.coverURL?.resizedImageURL(256),
+            destination: .accountPlaylist(AccountPlaylistRoute(
+                platform: .tx, id: list.id, name: list.name,
+                coverURL: list.coverURL, trackCount: list.count)),
             shareContent: OfficialShareLinkBuilder.playlistContent(
                 platform: .tx, id: list.id, title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(512)),
@@ -77,6 +84,10 @@ extension CollectionMenuModel {
         CollectionMenuModel(
             title: list.name,
             coverURL: list.coverURL?.resizedImageURL(256),
+            destination: .accountPlaylist(AccountPlaylistRoute(
+                platform: .sd, id: list.id, name: list.name,
+                coverURL: list.coverURL, trackCount: list.trackCount,
+                ownerId: list.ownerId, isLiked: list.isLiked)),
             shareContent: OfficialShareLinkBuilder.playlistContent(
                 platform: .sd, id: list.id, title: list.name,
                 coverURL: list.coverURL?.resizedImageURL(512)),

@@ -345,32 +345,26 @@ struct ArtistFusedBackground: View {
                 )
 
                 if let imageURL {
-                    // 首帧种子图（#123 zoom 口径）：源卡片已驻留
-                    // 的同图位图先行模糊上屏，形变全程背景不空缺。
-                    if let seed = ImageCache.shared.cachedImageVariant(for: imageURL) {
-                        Image(platformImage: seed)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: geometry.size.width, height: geometry.size.height)
-                            .clipped()
-                            .blur(radius: 90)
-                            .saturation(1.15)
-                            .opacity(0.62)
-                            .drawingGroup()
-                            .scaleEffect(1.3)
-                    }
-
                     // The backdrop is blurred at radius 90, so a
                     // 1024px source is visually identical to the
                     // full-resolution photo while decoding far less;
                     // drawingGroup rasterizes the blur once instead of
                     // re-filtering the full-screen layer while the
                     // page scrolls over it.
+                    // 首帧种子图（#123 zoom 口径）作占位：源卡片
+                    // 已驻留的同图位图先行模糊上屏，主图就绪后
+                    // 占位自动移出，不与主图双层叠加不透明度。
                     CachedAsyncImage(
                         url: imageURL.absoluteString.resizedImageURL(1024) ?? imageURL,
                         animated: false
                     ) {
-                        Color.clear
+                        if let seed = ImageCache.shared.cachedImageVariant(for: imageURL) {
+                            Image(platformImage: seed)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                        } else {
+                            Color.clear
+                        }
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
                     .clipped()

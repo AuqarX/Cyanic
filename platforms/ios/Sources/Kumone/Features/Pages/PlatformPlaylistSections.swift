@@ -184,7 +184,9 @@ struct AccountPlaylistDestinationView: View {
                 isLikedList: route.name.contains("我喜欢"),
                 cacheKey: "kg|\(PlatformPlaylistLoader.accountFingerprint(.kg))|\(route.id)",
                 progressiveLoad: { publish in
-                    let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
+                    guard let cookie = await KugouSessionStore.shared.cookieWithDevice() else {
+                        throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
+                    }
                     let rows = try await KugouAPI.shared.cloudPlaylistSongs(
                         id: route.id, cookie: cookie
                     ) { accumulated in
@@ -194,7 +196,9 @@ struct AccountPlaylistDestinationView: View {
                     return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
                 }
             ) {
-                let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
+                guard let cookie = await KugouSessionStore.shared.cookieWithDevice() else {
+                    throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
+                }
                 let rows = try await KugouAPI.shared.cloudPlaylistSongs(
                     id: route.id, cookie: cookie)
                 return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
