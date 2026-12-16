@@ -1335,13 +1335,13 @@ enum LXCatalogService {
     // getSpecial（t=6 最热）是 LX 同款稳定官方来源，推荐歌单
     // 与最新歌单（t=7）都走它，靠 p 分页轮换刷新内容。
     private static func kugouSonglists(sortID: String, page: Int,
-                                       limit: Int) async throws -> [LXPlaylistSummary] {
+                                       limit: Int, categoryID: String = "") async throws -> [LXPlaylistSummary] {
         var components = URLComponents(string: "http://www2.kugou.kugou.com/yueku/v9/special/getSpecial")!
         components.queryItems = [
             URLQueryItem(name: "is_ajax", value: "1"),
             URLQueryItem(name: "cdn", value: "cdn"),
             URLQueryItem(name: "t", value: sortID),
-            URLQueryItem(name: "c", value: ""),
+            URLQueryItem(name: "c", value: categoryID),
             URLQueryItem(name: "p", value: String(page)),
         ]
         let root = try await fetchObject(components.url!) as? [String: Any]
@@ -1477,6 +1477,28 @@ enum LXCatalogService {
                              page: Int = 1, limit: Int = 30,
                              preferNewest: Bool = false) async throws -> [LXPlaylistSummary] {
         let effectivePage = page
+        if platform == .kg {
+            // 酷狗走官方乐库广场分类（getSpecial 的 c 分类
+            // id，2026-12-16 从乐库页面核实：国语 84、英语
+            // 20、流行 9、摇滚 27、民谣 83、电子 33、轻音乐
+            // 34、影视 79、ACG 77），t=7 最新/t=6 最热；
+            // 广场无结果才退回官方歌单搜索（#125）。
+            let kugouIDs = ["华语": "84", "欧美": "20", "流行": "9", "摇滚": "27",
+                            "民谣": "83", "电子": "33", "轻音乐": "34",
+                            "影视原声": "79", "ACG": "77"]
+            if let categoryID = kugouIDs[category] {
+                let plaza = (try? await kugouSonglists(
+                    sortID: preferNewest ? "7" : "6", page: effectivePage,
+                    limit: limit, categoryID: categoryID)) ?? []
+                if !plaza.isEmpty {
+                    logSection(.kg, page: "发现", section: "分类歌单·\(category)",
+                               endpoint: "yueku/v9/special/getSpecial(t=\(preferNewest ? 7 : 6),c=\(categoryID),p=\(effectivePage))",
+                               count: plaza.count)
+                    return plaza
+                }
+            }
+            return try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
+        }
         guard platform == .tx else {
             return try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
         }
@@ -1487,7 +1509,22 @@ enum LXCatalogService {
             return try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
         }
         let tags = await qqPlaylistTags()
-        let tagID = tags[category] ?? tags.first { $0.key.contains(category) || category.contains($0.key) }?.value
+        // 界面分类名与 QQ 标签树命名不一致（#125 实测官方
+        // 标签树：语种只有国语/英语/粤语…，无「华语/欧美」；
+        // 影视标签名为「影视」）：先按别名映射到官方标签名，
+        // 再精确/模糊匹配；标签树拉取失败时用官方
+        // fcg_get_diss_tag_conf 的 id 兜底（2026-12-16 实测：
+        // 国语 165、英语 167、流行 6、摇滚 11、民谣 28、
+        // 电子 24、轻音乐 15、影视 133、ACG 39），保证分类
+        // 始终走广场标签路线，搜索只作广场失败的最后手段。
+        let aliases = ["华语": "国语", "欧美": "英语", "影视原声": "影视"]
+        let builtinIDs = ["华语": 165, "欧美": 167, "流行": 6, "摇滚": 11,
+                          "民谣": 28, "电子": 24, "轻音乐": 15,
+                          "影视原声": 133, "ACG": 39]
+        let tagName = aliases[category] ?? category
+        let tagID = tags[tagName]
+            ?? tags.first { $0.key.contains(tagName) || tagName.contains($0.key) }?.value
+            ?? builtinIDs[category]
         if let tagID {
             let plaza = (try? await recommendedQQSonglists(limit: limit, order: plazaOrder, page: effectivePage, tagID: tagID)) ?? []
             if !plaza.isEmpty {

@@ -559,14 +559,24 @@ final class DiscoverViewModel: ObservableObject {
             // 分类广场走官方最新排序（order=new）：刷新真重拉
             // 第一页，最新更新的歌单在上（#123）；不再用最热
             // 排序 + offset 深挖旧批。
-            let response = try await NeteaseAPI.topPlaylists(
+            var response = try await NeteaseAPI.topPlaylists(
                 category: category, order: "new", limit: 50, offset: 0,
                 bypassCache: rotating)
+            var effectiveOrder = "new"
+            if response.playlists.isEmpty {
+                // 最新路线偶发回空时回退最热保数据（#125）：
+                // 广场不能因排序参数问题整页空白；回退只在本
+                // 次取数生效，下次刷新仍先试最新。
+                response = try await NeteaseAPI.topPlaylists(
+                    category: category, order: "hot", limit: 50, offset: 0,
+                    bypassCache: rotating)
+                effectiveOrder = "hot（new 回空兜底）"
+            }
             next.topOffset = 0
             next.topTotal = response.total ?? state.topTotal
             next.cycleReset = false
             LXCatalogService.logSection(.wy, page: "发现", section: "分类歌单·\(category)",
-                endpoint: "/api/playlist/list(cat=\(category),order=new,offset=0)",
+                endpoint: "/api/playlist/list(cat=\(category),order=\(effectiveOrder),offset=0)",
                 count: response.playlists.count)
             return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
         }
@@ -660,8 +670,10 @@ final class DiscoverViewModel: ObservableObject {
         if platform == .sd {
             // 汽水曲风走官方搜索：刷新真重拉第一批（#123），
             // 不再 offset 轮换到旧批。
-            let songs = (try? await QishuiCatalogService.search(
-                keyword, limit: 30, offset: 0)) ?? []
+            // 失败上抛走 load() 的重试/失败提示，不吞成空列表
+            // 静默冒充「暂无内容」（#125）。
+            let songs = try await QishuiCatalogService.search(
+                keyword, limit: 30, offset: 0)
             next.qishuiOffset = 0
             next.cycleReset = false
             LXCatalogService.logSection(.sd, page: "发现", section: "分类歌曲·\(keyword)",
@@ -685,7 +697,7 @@ final class DiscoverViewModel: ObservableObject {
                 if batch.count < 30 { break }
             }
             LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
-                endpoint: platform == .tx ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2)" : "msearchretry.kugou.com/api/v3/search/special",
+                endpoint: platform == .tx ? "QQ 分类歌单（标签广场优先，实际路线见目录层日志）" : "酷狗分类歌单（乐库广场分类优先，实际路线见目录层日志）",
                 count: merged.count)
             return (merged.map(Item.playlist), [], next)
         }
@@ -695,7 +707,7 @@ final class DiscoverViewModel: ObservableObject {
         next.lxPage = 1
         next.cycleReset = false
         LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
-            endpoint: platform == .tx ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=1)" : "msearchretry.kugou.com/api/v3/search/special(page=1)",
+            endpoint: platform == .tx ? "QQ 分类歌单（标签广场优先，实际路线见目录层日志）" : "酷狗分类歌单（乐库广场分类优先，实际路线见目录层日志）",
             count: batch.count)
         return (batch.map(Item.playlist), [], next)
     }

@@ -746,14 +746,21 @@ enum NeteaseAPI {
     static func topPlaylists(category: String, order: String = "hot",
                              limit: Int = 50, offset: Int = 0,
                              bypassCache: Bool = false) async throws -> TopPlaylistResponse {
-        let response: MeloXTopPlaylistsResponse = try await client.eapi(
-            "/api/playlist/list",
-            data: [
-                "cat": category, "order": order,
-                "offset": offset, "limit": limit, "total": true,
-            ],
-            bypassCache: bypassCache
-        )
+        // order=new 是官方网页端（weapi）口径：eapi 的
+        // /api/playlist/list 对 order=new 回 code=200 空列表
+        // （#125 真机日志：全部/华语/ACG 反复 count=0，同页
+        // toplist/highquality/personalized 均正常；MeloX 只用
+        // eapi+hot）。最新排序走 weapi（music.163.com 歌单
+        // 广场同路线），hot 保持 MeloX 的 eapi 路线。
+        let data: [String: Any] = [
+            "cat": category, "order": order,
+            "offset": offset, "limit": limit, "total": true,
+        ]
+        let response: MeloXTopPlaylistsResponse = order == "new"
+            ? try await client.weapi("/api/playlist/list", data: data,
+                                     bypassCache: bypassCache)
+            : try await client.eapi("/api/playlist/list", data: data,
+                                    bypassCache: bypassCache)
         return TopPlaylistResponse(
             playlists: MeloXNeteaseAdapter.playlistSummaries(from: response.playlists),
             total: response.total,
