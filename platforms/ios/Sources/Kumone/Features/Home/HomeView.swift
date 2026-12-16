@@ -28,6 +28,10 @@ final class PlaybackSnapshot: ObservableObject {
     @Published private(set) var qualityPlaybackNotice: String?
     @Published private(set) var activePanel: RightPanel?
     @Published private(set) var upcomingEntries: [QueueEntry] = []
+    /// 完整队列（含已播段）与当前生效序位置：队列面板
+    /// 全量渲染、定位当前行用（#125 不限量）。
+    @Published private(set) var queueEntries: [QueueEntry] = []
+    @Published private(set) var currentQueuePosition: Int = -1
 
     var hasCurrentTrack: Bool { currentTrack != nil }
 
@@ -48,6 +52,8 @@ final class PlaybackSnapshot: ObservableObject {
         trackQualityOverride = player.trackQualityOverride
         activePanel = player.activePanel
         upcomingEntries = player.upcomingEntries
+        queueEntries = player.queueEntries
+        currentQueuePosition = player.currentIndex
         refreshQualityDerived()
         refreshRecentArtistNames()
 
@@ -166,13 +172,25 @@ final class PlaybackSnapshot: ObservableObject {
     }
 
     private func refreshUpcomingEntries() {
-        let entries = PlayerService.shared.upcomingEntries
+        let player = PlayerService.shared
+        let entries = player.upcomingEntries
         let unchanged = entries.count == upcomingEntries.count
             && zip(entries, upcomingEntries).allSatisfy {
                 $0.position == $1.position && $0.track == $1.track
             }
         if !unchanged {
             upcomingEntries = entries
+        }
+        let all = player.queueEntries
+        let allUnchanged = all.count == queueEntries.count
+            && zip(all, queueEntries).allSatisfy {
+                $0.position == $1.position && $0.track == $1.track
+            }
+        if !allUnchanged {
+            queueEntries = all
+        }
+        if currentQueuePosition != player.currentIndex {
+            currentQueuePosition = player.currentIndex
         }
     }
 

@@ -3471,12 +3471,12 @@ private struct CompactQueueContent: View {
                     .font(.title3.weight(.bold))
                     .foregroundStyle(.white)
                 Spacer()
-                Text("\(player.upcomingTracks.count) 首")
+                Text("\(player.queueEntries.count) 首")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.46))
             }
 
-            if player.upcomingTracks.isEmpty && player.currentTrack == nil {
+            if player.queueEntries.isEmpty && player.currentTrack == nil {
                 VStack(spacing: 8) {
                     Image(systemName: "list.bullet")
                         .font(.system(size: 28, weight: .light))
@@ -3487,36 +3487,42 @@ private struct CompactQueueContent: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
+                    // 完整队列渲染（#125 不限量）：已播段在
+                    // 当前行上方，可向上翻看；打开时一次性
+                    // 定位当前行，之后自由滚动不回弹锁定；
+                    // 切歌不强制拉回（用户翻看中不打扰）。
                     List {
-                        if let current = player.currentTrack {
-                            CompactQueueRow(track: current, isCurrent: true,
-                                            onNavigate: openDestinationAction)
-                                .id("queue-current")
-                                .padding(.vertical, 3)
-                                .modifier(QueueRowChrome())
-                        }
-                        ForEach(player.upcomingEntries) { entry in
-                            CompactQueueRow(track: entry.track, position: entry.position,
-                                            onNavigate: openDestinationAction)
-                                .id(entry.position)
-                                .modifier(QueueRowChrome())
-                                // 自带拖拽预览是纯黑无边缘的快照，换成圆角描边的浮动卡片。
-                                .onDrag {
-                                    NSItemProvider(object: entry.track.playbackKey as NSString)
-                                } preview: {
-                                    QueueDragPreview(track: entry.track)
-                                }
-                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button(role: .destructive) {
-                                        player.removeUpcoming(atPosition: entry.position)
-                                    } label: {
-                                        Label("移除", systemImage: "trash")
+                        ForEach(player.queueEntries) { entry in
+                            if entry.position == player.currentIndex {
+                                CompactQueueRow(track: entry.track, isCurrent: true,
+                                                onNavigate: openDestinationAction)
+                                    .id("queue-current")
+                                    .padding(.vertical, 3)
+                                    .modifier(QueueRowChrome())
+                            } else {
+                                CompactQueueRow(track: entry.track, position: entry.position,
+                                                onNavigate: openDestinationAction)
+                                    .id(entry.position)
+                                    .modifier(QueueRowChrome())
+                                    // 自带拖拽预览是纯黑无边缘的快照，换成圆角描边的浮动卡片。
+                                    .onDrag {
+                                        NSItemProvider(object: entry.track.playbackKey as NSString)
+                                    } preview: {
+                                        QueueDragPreview(track: entry.track)
                                     }
-                                }
-
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                        if entry.position > player.currentIndex {
+                                            Button(role: .destructive) {
+                                                player.removeUpcoming(atPosition: entry.position)
+                                            } label: {
+                                                Label("移除", systemImage: "trash")
+                                            }
+                                        }
+                                    }
+                            }
                         }
-                        // 长按拖动即可调整接下来的播放顺序。
-                        .onMove { player.moveUpcoming(fromOffsets: $0, toOffset: $1) }
+                        // 长按拖动调整待播段顺序（已播段不可拖）。
+                        .onMove { player.moveQueueEntries(fromOffsets: $0, toOffset: $1) }
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)

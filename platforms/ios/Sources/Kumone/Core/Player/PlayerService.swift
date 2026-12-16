@@ -479,9 +479,33 @@ final class PlayerService: ObservableObject {
         guard currentIndex >= 0, currentIndex + 1 < effectiveOrder.count else {
             return []
         }
-        return ((currentIndex + 1)..<effectiveOrder.count).prefix(200).map { position in
+        // 不设上限（#125：原 prefix(200) 使队列显示截断，
+        // 用户要求不限量；列表渲染走 List/LazyVStack 懒加载）。
+        return ((currentIndex + 1)..<effectiveOrder.count).map { position in
             QueueEntry(position: position, track: queue[effectiveOrder[position]])
         }
+    }
+
+    /// 完整队列（生效序全部位置，含当前曲之前的已播段）：
+    /// 队列 UI 用它渲染，打开时定位当前行、可向上翻看
+    /// 已播歌曲、向下滚到队尾。不设数量上限。
+    var queueEntries: [QueueEntry] {
+        effectiveOrder.indices.compactMap { position -> QueueEntry? in
+            let queueIndex = effectiveOrder[position]
+            guard queue.indices.contains(queueIndex) else { return nil }
+            return QueueEntry(position: position, track: queue[queueIndex])
+        }
+    }
+
+    /// 队列 UI 全量列表的拖动重排：只允许在当前曲之后的
+    /// 待播段内移动（已播段与当前行不可拖），偏移为全量
+    /// 列表下标，内部换算回待播段后走 moveUpcoming。
+    func moveQueueEntries(fromOffsets: IndexSet, toOffset: Int) {
+        guard currentIndex >= 0 else { return }
+        guard fromOffsets.allSatisfy({ $0 > currentIndex }),
+              toOffset > currentIndex else { return }
+        let segmentOffsets = IndexSet(fromOffsets.map { $0 - (currentIndex + 1) })
+        moveUpcoming(fromOffsets: segmentOffsets, toOffset: toOffset - (currentIndex + 1))
     }
 
     var upcomingTracks: [Track] {

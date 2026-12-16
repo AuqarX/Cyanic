@@ -155,33 +155,30 @@ struct QueuePanel: View {
         VStack(spacing: 0) {
             header
             Divider().opacity(0.3)
-            if let current = playback.currentTrack {
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        sectionLabel("正在播放")
-                        QueueRow(
-                            track: current, isCurrent: true,
-                            isPlayingCurrent: playback.isPlaying,
-                            onJump: {},
-                            onRemove: {}
-                        )
-                        .equatable()
-
-                        if !playback.upcomingEntries.isEmpty {
-                            sectionLabel("即将播放")
-                                .padding(.top, 10)
-                            ForEach(Array(playback.upcomingEntries.prefix(100))) { entry in
+            if playback.currentTrack != nil {
+                // 完整队列（#125 不限量）：已播段在当前行
+                // 上方可向上翻看；打开时一次性定位当前行。
+                ScrollViewReader { proxy in
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(playback.queueEntries) { entry in
+                                let isCurrent = entry.position == playback.currentQueuePosition
                                 QueueRow(
-                                    track: entry.track, isCurrent: false,
-                                    isPlayingCurrent: false,
+                                    track: entry.track, isCurrent: isCurrent,
+                                    isPlayingCurrent: isCurrent && playback.isPlaying,
+                                    canRemove: entry.position > playback.currentQueuePosition,
                                     onJump: { player.jumpToQueuePosition(entry.position) },
                                     onRemove: { player.removeUpcoming(atPosition: entry.position) }
                                 )
                                 .equatable()
+                                .id(isCurrent ? "queue-panel-current" : "queue-panel-\(entry.position)")
                             }
                         }
+                        .padding(10)
                     }
-                    .padding(10)
+                    .onAppear {
+                        proxy.scrollTo("queue-panel-current", anchor: .center)
+                    }
                 }
             } else {
                 EmptyStateView(icon: "list.bullet", title: "播放队列是空的",
@@ -202,7 +199,7 @@ struct QueuePanel: View {
         HStack {
             Text("播放队列")
                 .font(.headline)
-            Text("\(playback.upcomingEntries.count + (playback.hasCurrentTrack ? 1 : 0)) 首")
+            Text("\(playback.queueEntries.count) 首")
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
             Spacer()
@@ -220,14 +217,6 @@ struct QueuePanel: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
     }
-
-    private func sectionLabel(_ text: LocalizedStringKey) -> some View {
-        Text(text)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.tertiary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-    }
 }
 
 private struct QueueRow: View, Equatable {
@@ -236,6 +225,8 @@ private struct QueueRow: View, Equatable {
     /// Snapshot inputs: the row no longer observes PlayerService, so a
     /// lyric-line publish does not re-render the whole queue.
     let isPlayingCurrent: Bool
+    /// 已播段行不可移除（#125 全量队列）：不显示移除钮。
+    var canRemove: Bool = true
     let onJump: () -> Void
     let onRemove: () -> Void
 
@@ -245,9 +236,10 @@ private struct QueueRow: View, Equatable {
         lhs.track.playbackKey == rhs.track.playbackKey
             && lhs.track.album == rhs.track.album
             && lhs.track.artists == rhs.track.artists
-            && lhs.track.durationMS == rhs.track.durationMS
+            && lhs.track.durationMS == rhs.durationMS
             && lhs.isCurrent == rhs.isCurrent
             && lhs.isPlayingCurrent == rhs.isPlayingCurrent
+            && lhs.canRemove == rhs.canRemove
     }
 
     @State private var isHovering = false
@@ -277,7 +269,7 @@ private struct QueueRow: View, Equatable {
                 Spacer(minLength: 0)
                 if isCurrent {
                     PlayingIndicator(animating: isPlayingCurrent)
-                } else if isHovering {
+                } else if isHovering, canRemove {
                     Button {
                         onRemove()
                     } label: {
