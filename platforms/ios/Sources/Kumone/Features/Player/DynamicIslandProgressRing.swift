@@ -17,9 +17,12 @@ import UIKit
 /// 弧线完整露在岛外。无岛设备退化为安全区内居中胶囊。横屏返回
 /// nil（岛在侧边，隐藏更稳妥）。
 struct DynamicIslandRingLayout: Equatable {
+    /// 环的外尺寸（描边外缘，pt）。描边以线宽/2 内缩绘制，
+    /// 外缘与此尺寸严格一致。
     var size: CGSize
     /// 环中心距屏幕顶的距离（pt）。
     var centerY: CGFloat
+    var lineWidth: CGFloat
     var isIslandMode: Bool
 
     static func resolve(safeAreaTop: CGFloat,
@@ -31,33 +34,41 @@ struct DynamicIslandRingLayout: Equatable {
         // 灵动岛判定：DI 机型 safeAreaInsets.top ≈ 59，刘海机型
         // 47–50，无刘海更小，54 为分界。
         if isPhone, safeAreaTop >= 54 {
+            // 几何严格按 QQ 参考图量测（#124 复量，1320×2868
+            // @3x）：环外宽 387px≈129pt、高 121px≈40pt、顶距
+            // 36px=12pt、线宽约 2.3pt（取 2.5pt）。岛 126×37、
+            // 顶距 11：环顶 12 比岛顶低 1pt，顶直段与上弧
+            // 落在岛轮廓内被岛遮挡（与 QQ 同几何同效果，
+            // 进度自右侧中段起显形）；两侧描边外缘距岛边
+            // 1.5pt、可见线宽约 1.5pt；环底 52 对岛底 48，
+            // 底部描边完整露出。
             // Display Zoom 下逻辑点密度变化、岛在点坐标下等比
             // 放大，safeAreaTop 同比放大：以 safeAreaTop/59 缩放
-            // 岛尺寸与顶距，环随之等比放大、仍完整包住岛。
+            // 全部几何量。标准显示 safeAreaTop=59、scale 恒为
+            // 1；放大显示下环与岛同比放大、比例不变、仍完整
+            // 包岛。#123 的 134×44（岛+8/+7）且描边居中外扩
+            // 2.5pt，真机实测约 143×49pt（图一量测），明显
+            // 大于图二，本轮按外尺寸口径收紧。
             let scale = safeAreaTop / 59
-            let islandWidth: CGFloat = 126 * scale
-            let islandHeight: CGFloat = 37 * scale
-            let islandTop: CGFloat = 11 * scale
-            // 环宽 = 岛宽 + 8×scale（两侧各 4pt 间隙，线宽 2.5
-            // 时线内缘距岛边 2.75pt）；环高 = 岛高 + 7×scale；
-            // 环中心比岛中心低 1.5×scale（对照 QQ 参考图：下缘
-            // 间隙大于上缘）。16 Pro Max 标准模式实测落位：环顶
-            // 9pt（线 7.75–10.25，岛顶 11，完整露出）、环底
-            // 53pt（岛底 48，间隙 5pt）、两侧间隙各 4pt，圆角
-            // 处间隙约 3.5–4pt。
-            let ringSize = CGSize(width: islandWidth + 8 * scale,
-                                  height: islandHeight + 7 * scale)
-            let centerY = islandTop + islandHeight / 2 + 1.5 * scale
+            let ringSize = CGSize(width: 129 * scale,
+                                  height: 40 * scale)
+            // 环顶 12×scale，中心 = 顶 + 高/2 = 32×scale；
+            // 岛中心 29.5×scale，环中心低 2.5×scale（与图二
+            // 下缘间隙大于上缘一致）。
+            let centerY = 32 * scale
             return DynamicIslandRingLayout(size: ringSize,
                                            centerY: centerY,
+                                           lineWidth: 2.5 * scale,
                                            isIslandMode: true)
         }
 
-        // 无灵动岛：安全区内居中胶囊，图标+名字+进度环全可见。
-        let capsuleSize = CGSize(width: 106, height: 34)
+        // 无灵动岛：安全区内居中胶囊，图标+名字+进度环全
+        // 可见；宽高比与图二一致（129:40≈3.2）。
+        let capsuleSize = CGSize(width: 110, height: 34)
         let centerY = safeAreaTop + 4 + capsuleSize.height / 2
         return DynamicIslandRingLayout(size: capsuleSize,
                                        centerY: centerY,
+                                       lineWidth: 2.5,
                                        isIslandMode: false)
     }
 }
@@ -66,6 +77,9 @@ struct DynamicIslandRingLayout: Equatable {
 /// 不依赖 Capsule trim 的起始点约定；fraction 可动画插值。
 struct CapsuleProgressShape: Shape {
     var fraction: Double
+    /// 描边线宽：路径以线宽/2 内缩，使描边外缘与 frame
+    /// 严格一致（#124 外尺寸口径，描边不外扩）。
+    var lineWidth: CGFloat = 2.5
 
     var animatableData: Double {
         get { fraction }
@@ -76,6 +90,8 @@ struct CapsuleProgressShape: Shape {
         var path = Path()
         let clamped = min(max(fraction, 0), 1)
         guard clamped > 0 else { return path }
+
+        let rect = rect.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
 
         // 防御退化 rect（宽<高时按宽钳半径、纵向居中，现用
         // 尺寸恒宽>高、此分支不可达）。
@@ -150,9 +166,11 @@ struct DynamicIslandProgressRing: View {
         return min(max(clock.progress / duration, 0), 1)
     }
 
-    /// 已播弧线绿：QQ 参考图实测中位 RGB(4,204,114)。
+    /// 已播弧线蓝（#124 用户定版）：与底栏选中 tab 同一
+    /// 来源——TabView 的 .tint(.blue)（IOSMainWindow），
+    /// 系统蓝，不另调色。
     private var progressColor: Color {
-        Color(red: 4 / 255, green: 204 / 255, blue: 114 / 255)
+        .blue
     }
 
     /// 未播段：浅色模式取参考图实测 #C8C8CA，深色模式用低透明白。
@@ -170,10 +188,10 @@ struct DynamicIslandProgressRing: View {
                 Capsule().fill(.ultraThinMaterial)
             }
             Capsule()
-                .stroke(trackColor, lineWidth: 2.5)
-            CapsuleProgressShape(fraction: fraction)
+                .strokeBorder(trackColor, lineWidth: layout.lineWidth)
+            CapsuleProgressShape(fraction: fraction, lineWidth: layout.lineWidth)
                 .stroke(progressColor,
-                        style: StrokeStyle(lineWidth: 2.5, lineCap: .butt))
+                        style: StrokeStyle(lineWidth: layout.lineWidth, lineCap: .butt))
                 .animation(.linear(duration: 0.12), value: fraction)
             HStack(spacing: 5) {
                 icon

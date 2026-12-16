@@ -178,60 +178,59 @@ struct MyProfileView: View {
         settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform
     }
 
-    /// 四平台切换行（#123 取代头像右下角平台球）：四个
-    /// 平台标识一排，当前平台强调色高亮、已登录正常、
-    /// 未登录降透明度；点按切换当前平台，整页数据随
-    /// platformHome 的平台 id 重建同步切换；点未登录平台
-    /// 切换后走该平台现行登录流程。字形走模板图 +
-    /// foregroundStyle，沉浸背景下随 colorScheme 环境
-    /// 翻转（浅底黑、深底白，判定基准为背景明暗）。
-    private var platformSwitchRow: some View {
-        HStack(spacing: 0) {
-            ForEach(LXCatalogPlatform.switcherCases) { platform in
-                platformSwitchButton(platform)
-                if platform != LXCatalogPlatform.switcherCases.last {
-                    Spacer(minLength: 0)
-                }
-            }
+    /// 两卡共用的液态玻璃面（#124）：玻璃作背景层单独
+    /// 成容器，卡内元素（尤其头像平台圆钮）不在容器
+    /// 作用域内，相邻玻璃形状不合并、圆钮圆形边缘独立。
+    private var profileCardGlass: some View {
+        GlassEffectContainer {
+            Color.clear
+                .glassEffect(.regular,
+                             in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
-        .padding(.horizontal, 20)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("切换音乐平台，当前\(activeProfilePlatform.displayName)")
     }
 
-    private func platformSwitchButton(_ platform: LXCatalogPlatform) -> some View {
-        let selected = isActiveProfilePlatform(platform)
-        let loggedIn = isLoggedIn(platform)
-        return Button {
-            selectProfilePlatform(platform)
-            if !loggedIn { presentLogin(platform) }
-        } label: {
-            VStack(spacing: 5) {
-                PlatformGlyph(platform: platform, size: 22)
-                    .foregroundStyle(selected ? .white : .primary)
-                    .frame(width: 46, height: 46)
-                    .background {
-                        if selected {
-                            Circle().fill(Theme.accent)
-                        } else {
-                            Circle().fill(.primary.opacity(0.07))
+    /// 头像右下角平台圆钮（#124 恢复原口径，取代 #123
+    /// 四平台横排行）：液态玻璃圆钮显示当前平台标识，
+    /// 点按展开系统 Menu（玻璃胀开）切换四平台，菜单项
+    /// 图标在前文字在后、无对勾、选中加粗，顺序
+    /// switcherCases（网易云/QQ/酷狗/汽水）；切换后整页
+    /// 数据随 platformHome 的平台 id 重建同步切换（代次
+    /// 守卫防旧平台回写）；点未登录平台切换后走该平台
+    /// 现行登录流程。字形走模板图 + foregroundStyle，
+    /// 沉浸背景下随 colorScheme 环境翻转。
+    private func platformBall(current: LXCatalogPlatform) -> some View {
+        Menu {
+            ForEach(LXCatalogPlatform.switcherCases) { platform in
+                Button {
+                    selectProfilePlatform(platform)
+                    if !isLoggedIn(platform) { presentLogin(platform) }
+                } label: {
+                    if isActiveProfilePlatform(platform) {
+                        Label {
+                            Text(platform.displayName).fontWeight(.semibold)
+                        } icon: {
+                            PlatformGlyph(platform: platform, size: 18)
+                        }
+                    } else {
+                        Label {
+                            Text(platform.displayName)
+                        } icon: {
+                            PlatformGlyph(platform: platform, size: 18)
                         }
                     }
-                    .overlay {
-                        if !selected {
-                            Circle().strokeBorder(.primary.opacity(0.10), lineWidth: 0.5)
-                        }
-                    }
-                Text(platform.displayName)
-                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                }
             }
-            .opacity(loggedIn || selected ? 1 : 0.45)
-            .contentShape(Rectangle())
+        } label: {
+            PlatformGlyph(platform: current, size: 15)
+                .foregroundStyle(.primary)
+                .frame(width: 27, height: 27)
+                .glassEffect(.regular.interactive(), in: Circle())
+                // 视觉圆 27pt，命中区扩到 44pt 规范下限，
+                // 边缘点按不误落头像预览。
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(platform.displayName)\(selected ? "，当前平台" : "")\(loggedIn ? "" : "，未登录")")
+        .accessibilityLabel(Text(verbatim: "切换音乐平台，当前\(current.displayName)"))
     }
 
     private func isLoggedIn(_ platform: LXCatalogPlatform) -> Bool {
@@ -293,8 +292,9 @@ struct MyProfileView: View {
         settings.homeRecommendationPlatform = platform
     }
 
-    /// A 个人主页式结构（#123 定版）：沉浸账号卡 → 四平台
-    /// 切换行 → 四入口 → 听歌报告卡 → 我的歌单横滑 →
+    /// A 个人主页式结构（#123 定版，#124 平台切换改回
+    /// 头像右下玻璃圆钮）：沉浸账号卡 → 四入口 → 听歌
+    /// 报告卡 → 我的歌单横滑 →
     /// 收藏歌手横滑。资料库保留全量管理（排序/筛选/新建/
     /// 导入），本页歌单/歌手为快捷入口，「查看全部」回
     /// 资料库对应段或专属歌手列表页。
@@ -317,7 +317,6 @@ struct MyProfileView: View {
             }
             .padding(.horizontal, 16)
         }
-        platformSwitchRow
         quickEntries
         reportCard
         playlistsRail
@@ -378,9 +377,11 @@ struct MyProfileView: View {
         var destination: Destination? = nil
     }
 
-    /// A 版账号卡：大头像（58）+ 昵称与等级 + 平台名与
-    /// 登录状态 + 会员行，下方四格数据一排。卡面走系统
-    /// 材质，沉浸背景开启时浮在封面背景上、文字随
+    /// A 版账号卡：大头像（72，右下液态玻璃平台圆钮）+
+    /// 昵称与等级 + 平台名与登录状态 + 会员行，下方四格
+    /// 数据一排。卡面走系统液态玻璃（GlassEffectContainer
+    /// + glassEffect .regular，#124），沉浸背景开启时浮
+    /// 在封面背景上、文字随
     /// colorScheme 环境按背景明暗自适应；关闭时为普通
     /// 分组卡面。账号管理入口维持现行（设置顶部账号卡），
     /// 本卡纯展示（头像点按预览、四格点按跳转除外）。
@@ -400,26 +401,33 @@ struct MyProfileView: View {
         avatarAction: @escaping () -> Void,
         login: @escaping () -> Void
     ) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .center, spacing: 14) {
                 Group {
                     if loggedIn, let avatar {
-                        CachedAsyncImage(url: avatar.resizedImageURL(256)) {
-                            PlatformMarkPlaceholder(platform: platform, size: 58)
+                        CachedAsyncImage(url: avatar.resizedImageURL(384)) {
+                            PlatformMarkPlaceholder(platform: platform, size: 72)
                         }
                     } else if platform == .wy {
                         Image(systemName: "person.crop.circle.fill")
                             .resizable().scaledToFit().foregroundStyle(.secondary)
                     } else {
-                        PlatformMarkPlaceholder(platform: platform, size: 58)
+                        PlatformMarkPlaceholder(platform: platform, size: 72)
                     }
                 }
-                .frame(width: 58, height: 58)
+                .frame(width: 72, height: 72)
                 .clipShape(Circle())
                 .overlay(Circle().strokeBorder(.primary.opacity(0.14), lineWidth: 1))
                 .contentShape(Circle())
                 .onTapGesture { avatarAction() }
                 .accessibilityLabel("头像")
+                .overlay(alignment: .bottomTrailing) {
+                    // 圆钮命中框 44pt、视觉圆居中：offset
+                    // 11.5 使视觉圆心与 27pt 框时一致（贴
+                    // 头像右下边缘）。
+                    platformBall(current: platform)
+                        .offset(x: 11.5, y: 11.5)
+                }
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -474,12 +482,9 @@ struct MyProfileView: View {
                 }
             }
         }
-        .padding(16)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 20)
+        .background { profileCardGlass }
         .padding(.horizontal, 16)
     }
 
@@ -497,9 +502,9 @@ struct MyProfileView: View {
     }
 
     private func headerSlot(_ slot: HeaderSlot) -> some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 6) {
             Text(slot.value.map(Self.groupedCount) ?? "—")
-                .font(.system(size: 17, weight: .bold, design: .rounded))
+                .font(.system(size: 19, weight: .bold, design: .rounded))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(slot.label)
@@ -860,11 +865,7 @@ struct MyProfileView: View {
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-            }
+            .background { profileCardGlass }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
