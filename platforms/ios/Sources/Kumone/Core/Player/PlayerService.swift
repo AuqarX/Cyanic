@@ -1174,8 +1174,10 @@ final class PlayerService: ObservableObject {
     fileprivate var stallLastPosition: TimeInterval = -1
     fileprivate var stallFrozenSince: Date?
     fileprivate var stallRecoverySuppressedUntil: Date = .distantPast
-    /// Standby player pre-buffering the handoff-prepared item so
-    /// the end-of-track swap starts from buffered audio (#125).
+    /// Standby player holding the handoff pre-buffer probe so
+    /// the next asset and its connection are warm at the swap
+    /// (#125). The probe item is discarded at consume time;
+    /// the main chain mounts a fresh item (#126).
     fileprivate var standbyPlayer: AVPlayer?
     /// Last handoff preparation duration; widens the next prepare
     /// window when resolutions run slow.
@@ -1807,15 +1809,22 @@ final class PlayerService: ObservableObject {
         case superseded
     }
 
-    /// A next track resolved ahead of its start, with its AVPlayer
-    /// item pre-built (AVPlayer chain) so the end-of-track switch is
-    /// a local item swap, not a network wait.
+    /// A next track resolved ahead of its start (AVPlayer chain):
+    /// its asset is warmed and a standby-only probe item is
+    /// pre-buffered so the end-of-track switch is a local start,
+    /// not a network wait. The probe item itself is never handed
+    /// to the main player — an AVPlayerItem that has been
+    /// associated with one AVPlayer cannot be associated with
+    /// another (#126 crash), so the main chain always builds a
+    /// fresh item from the warmed asset.
     private struct PreparedNext {
         let trackKey: String
         let requestedQuality: AudioQuality
         let sourceMode: PlaybackSourceMode
         let stream: ResolvedStream
         let preparedAt: Date
+        /// Standby-owned pre-buffer probe; discarded at consume
+        /// time, never mounted on the main player.
         var avItem: AVPlayerItem?
         var avAsset: AVURLAsset?
 
@@ -1826,8 +1835,11 @@ final class PlayerService: ObservableObject {
 
     private struct ConsumedPrepared {
         let stream: ResolvedStream
-        let item: AVPlayerItem?
         let asset: AVURLAsset?
+        /// Forward buffer the standby probe had accumulated when
+        /// it was discarded (diagnostic; the fresh main item
+        /// refills from the warmed asset).
+        let standbyBufferedSeconds: Double
     }
 
     private var preparedNext: PreparedNext?
@@ -3799,7 +3811,11 @@ final class PlayerService: ObservableObject {
             if desiredBackend(for: next) == .engine {
                 // Engine chain: load the next asset's metadata and
                 // pre-create its reader so the switch only has to
-                // reconfigure the graph and start the pump.
+                // reconfigure the graph and start the pump. Any
+                // standby probe from an earlier AVPlayer-chain
+                // preparation is stale now — clear it so the
+                // standby state matches the new preparation.
+                standbyPlayer?.replaceCurrentItem(with: nil)
                 let player = enginePlayer ?? makeEnginePlayer()
                 enginePlayer = player
                 await player.prepare(url: stream.url, logLabel: next.name)
@@ -3814,20 +3830,38 @@ final class PlayerService: ObservableObject {
                 // Warm the asset (manifest / headers / first range)
                 // so the item is playable the moment it is swapped in.
                 _ = try? await asset.load(.isPlayable)
-                // Pre-buffer in a standby player (#125): an item
-                // only accumulates forward buffer while attached
-                // to a player, so the prepared item waits paused
-                // in the standby and the end-of-track swap starts
-                // from buffered audio instead of a cold range
-                // request. Detached again at consume time.
-                let standby = standbyPlayer ?? AVPlayer()
-                standbyPlayer = standby
-                standby.volume = 0
-                standby.replaceCurrentItem(with: item)
-                standby.pause()
+                // Pre-buffer probe in a standby player (#125):
+                // an item only accumulates forward buffer while
+                // attached to a player, so this probe waits
+                // paused in the standby, warming the asset and
+                // its connection. The probe is standby-owned
+                // for its whole life: an AVPlayerItem cannot be
+                // re-associated with a second AVPlayer (#126
+                // crash), so at consume time the probe is
+                // discarded and the main chain builds a fresh
+                // item from this warmed asset.
+                // Re-check the target after the asset-load await:
+                // a superseded preparation must not attach its
+                // probe over a newer preparation's probe.
+                if preResolveTargetKey == key {
+                    let standby = standbyPlayer ?? AVPlayer()
+                    standbyPlayer = standby
+                    standby.volume = 0
+                    standby.replaceCurrentItem(with: item)
+                    standby.pause()
+                }
             }
 #endif
-            guard preResolveTargetKey == key else { return }
+            guard preResolveTargetKey == key else {
+                // Superseded after the probe was attached: do
+                // not leave an orphan probe holding the standby
+                // (a newer probe may already have replaced it —
+                // the identity check keeps that one intact).
+                if let avItem, standbyPlayer?.currentItem === avItem {
+                    standbyPlayer?.replaceCurrentItem(with: nil)
+                }
+                return
+            }
             lastPrepareDuration = Date().timeIntervalSince(startedAt)
             preparedNext = PreparedNext(
                 trackKey: key,
@@ -3895,20 +3929,26 @@ final class PlayerService: ObservableObject {
             return nil
         }
         preparedNext = nil
-        // Detach the pre-buffered item from the standby player
-        // before the main engine adopts it (an item lives in one
-        // player at a time); buffered ranges ride along.
+        // The standby probe is discarded here, never adopted by
+        // the main player: an AVPlayerItem that has been
+        // associated with one AVPlayer cannot be associated
+        // with another, even after detach (#126 crash —
+        // NSInvalidArgumentException in startAVPlayerItem).
+        // The main chain builds a fresh item from the warmed
+        // asset; the probe's forward ranges do not transfer,
+        // but the asset's loaded tracks and connection do.
+        let buffered: Double = prepared.avItem?.loadedTimeRanges.first
+            .map { $0.timeRangeValue.duration.seconds } ?? 0
         if let item = prepared.avItem, standbyPlayer?.currentItem === item {
             standbyPlayer?.replaceCurrentItem(with: nil)
         }
-        let buffered: Double = prepared.avItem?.loadedTimeRanges.first
-            .map { $0.timeRangeValue.duration.seconds } ?? 0
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "衔接命中预解析：《\(track.name)》",
-            detail: String(format: "直接使用曲末前备好的地址起播，不再联网等待。预缓冲 %.1f 秒。", buffered))
+            detail: String(format: "直接使用曲末前备好的地址起播，不再联网等待。预缓冲 %.1f 秒（待命探针已摘除，主链以同一 asset 新建条目）。", buffered))
         return ConsumedPrepared(stream: prepared.stream,
-                                item: prepared.avItem, asset: prepared.avAsset)
+                                asset: prepared.avAsset,
+                                standbyBufferedSeconds: buffered)
     }
 
     private func dropPreparedNext() {
@@ -4323,12 +4363,16 @@ final class PlayerService: ObservableObject {
     /// so the engine chain can take the same resolved URL instead.
     private func startAVPlayerItem(track: Track, url: URL, asset: AVURLAsset,
                                    generation: Int,
-                                   preparedItem: AVPlayerItem? = nil) -> AVPlayerItem {
-        // A handoff-prepared item already carries its forward buffer;
-        // resetting the buffer duration would throw that head start
-        // away, so only fresh items get the streaming default.
-        let item = preparedItem ?? AVPlayerItem(asset: asset)
-        if preparedItem == nil { item.preferredForwardBufferDuration = 0 }
+                                   standbyBufferedSeconds: Double? = nil) -> AVPlayerItem {
+        // The mounted item is always built fresh here, so it is
+        // unassociated by construction: a standby pre-buffer
+        // probe must never be re-mounted on this player (an
+        // AVPlayerItem cannot be associated with more than one
+        // AVPlayer — #126 crash). A handoff start keeps the
+        // 30 s forward-buffer target the probe used; a cold
+        // start keeps the streaming default.
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = standbyBufferedSeconds == nil ? 0 : 30
         AudioSpectrum.shared.markUntappable()
 
         if let old = endObserver {
@@ -4941,11 +4985,11 @@ final class PlayerService: ObservableObject {
             isPlaying = true
         } else {
             item = startAVPlayerItem(track: track, url: url, asset: asset, generation: generation,
-                                     preparedItem: consumed?.item)
+                                     standbyBufferedSeconds: consumed?.standbyBufferedSeconds)
         }
 #else
         item = startAVPlayerItem(track: track, url: url, asset: asset, generation: generation,
-                                 preparedItem: consumed?.item)
+                                 standbyBufferedSeconds: consumed?.standbyBufferedSeconds)
 #endif
         didStartPlayback = true
 
