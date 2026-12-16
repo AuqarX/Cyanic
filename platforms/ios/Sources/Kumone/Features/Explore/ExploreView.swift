@@ -1107,7 +1107,7 @@ struct DiscoverView: View {
                         lxAlbumCard(album)
                     }
                 } else {
-                    ForEach(home.lxNewSongs) { track in
+                    ForEach(home.lxNewSongs, id: \.playbackKey) { track in
                         lxNewSongCard(track)
                     }
                 }
