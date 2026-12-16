@@ -19,7 +19,6 @@ struct MyProfileView: View {
     @State private var previewImage: PreviewImage?
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var appearance = ProfileAppearanceStore.shared
-    @ObservedObject private var stats = ListeningStatsStore.shared
     @State private var signedInTarget: SignedInTarget?
     /// Per-platform header counts loaded with the playlist APIs, so
     /// the header 歌单 number matches the account's real playlists.
@@ -28,50 +27,111 @@ struct MyProfileView: View {
     @State private var headerLikedCounts: [LXCatalogPlatform: Int] = [:]
     private enum SignedInTarget: String, Identifiable { case qq, kugou; var id: String { rawValue } }
 
+    // MARK: - #123 A 个人主页式新增状态
+
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var localStore = LocalPlaylistStore.shared
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    @Environment(\.openLogin) private var openLogin
+    /// 沉浸背景明暗（ArtworkPalette 按封面真实平均亮度判定）：
+    /// 驱动整页前景色自适应（colorScheme 环境翻转），
+    /// 与详情页同一机制。
+    @State private var immersiveIsLight = false
+    /// 头部计数同批拉到的云端歌单摘要（歌单横滑复用，
+    /// 不重复发请求）。
+    @State private var cloudSummaries: [LXCatalogPlatform: [CachedPlaylistSummary]] = [:]
+    /// 当前平台官方收藏（歌单/歌手横滑合并口径与资料库、
+    /// 推荐页一致）。
+    @State private var officialCollections: OfficialCollectionsService.Collections?
+    @State private var railsSettled = false
+    /// 听歌报告卡（网易云官方周播放记录聚合）。
+    @State private var reportTopArtists: [(name: String, count: Int)] = []
+    @State private var reportWeekMinutes: Double?
+    @State private var reportSettled = false
+    @State private var reportFailed = false
+
+
+    /// 沉浸背景开关（设置「页面与标签栏」）：开时整页以
+    /// 当前歌曲封面为背景、前景色按封面明暗自适应；
+    /// 关时回到系统底色与常规深浅配色。
+    private var immersiveEnabled: Bool { settings.profileImmersiveBackground }
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
-                // 平台切换入口在搜索页与本页账号区；切换后强制重建整段主页，
-                // 避免 SwiftUI 复用上一平台的歌单/头像状态，
-                // 出现「已经是新平台但还显示旧歌单」。
+                // 平台切换后强制重建整段主页，避免 SwiftUI
+                // 复用上一平台的歌单/头像状态，出现「已经是
+                // 新平台但还显示旧歌单」。横滑区自带左右留白，
+                // 故整栈不加水平 padding，各分区自行内缩。
                 platformHome
                     .id(activeProfilePlatform.rawValue)
                 PlayerClearanceSpacer()
             }
-            .padding(.horizontal, 16)
             .padding(.top, 10)
         }
         // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
-        // 右上账号/深浅/设置玻璃胶囊保留在大标题行与折叠栏；
+        // 右上深浅/设置玻璃胶囊保留在大标题行与折叠栏；
         // 滚动折叠为居中小标题栏。
         .tabRootHeader(title: "我的") {
             profileHeaderCapsule
         }
         .scrollIndicators(.hidden)
+        // 全屏沉浸背景（#123）：封面融合背景铺满整页（含
+        // 状态栏下），与详情页同语言；背景层自成子树观察
+        // 播放快照，切歌只重绘背景层。前景自适应走
+        // colorScheme 环境翻转（.primary/.secondary、玻璃
+        // 材质、平台字形 .primary 全部随之切换），判定
+        // 来自 ArtworkPalette 对封面的真实平均亮度；
+        // 渐变遮罩（融合背景自带）保底线对比。
+        .background {
+            if immersiveEnabled {
+                MyProfileImmersiveBackground(
+                    fallbackAvatarURL: currentPlatformAvatarURL,
+                    isLight: $immersiveIsLight)
+            }
+        }
+        .environment(\.colorScheme,
+                     immersiveEnabled ? (immersiveIsLight ? .light : .dark) : colorScheme)
+        .environment(\.detailInk,
+                     immersiveEnabled
+                        ? (immersiveIsLight ? .black : .white)
+                        : (colorScheme == .light ? .black : .white))
+        .animation(.easeInOut(duration: 0.35), value: immersiveIsLight)
+        .animation(.easeInOut(duration: 0.35), value: immersiveEnabled)
+        .task(id: "\(activeProfilePlatform.rawValue)-\(isLoggedIn(activeProfilePlatform))") {
+            await loadRails()
+        }
         .fullScreenCover(item: $previewImage) { image in
             ImagePreviewViewer(image: image)
         }
         .sheet(isPresented: $showSettings) {
+            // sheet 不继承沉浸翻转色：设置是外观控制面，
+            // 保持 App 原始深浅（与深浅按钮隔离同法）。
             SettingsSheetView()
+                .environment(\.colorScheme, colorScheme)
         }
         .sheet(isPresented: $showQQMusicLogin) {
             QQMusicLoginSheet()
                 .environmentObject(qqMusic)
+                .environment(\.colorScheme, colorScheme)
         }
         .sheet(isPresented: $showKugouLogin) {
             KugouLoginSheet()
                 .environmentObject(kugou)
+                .environment(\.colorScheme, colorScheme)
         }
         .sheet(isPresented: $showQishuiLogin) {
             QishuiLoginSheet()
+                .environment(\.colorScheme, colorScheme)
         }
         .sheet(item: $signedInTarget) { target in
             switch target {
             case .qq:
                 PlatformAccountPage(platform: .tx).environmentObject(qqMusic).environmentObject(kugou)
+                    .environment(\.colorScheme, colorScheme)
             case .kugou:
                 PlatformAccountPage(platform: .kg).environmentObject(qqMusic).environmentObject(kugou)
+                    .environment(\.colorScheme, colorScheme)
             }
         }
     }
@@ -86,7 +146,15 @@ struct MyProfileView: View {
     /// 从设置顶部账号卡进入（Destination.accountSync）。
     private var profileHeaderCapsule: some View {
         HStack(spacing: 4) {
+            // 深浅按钮读 colorScheme 决定切换方向：沉浸
+            // 背景翻转了页面环境色，须把按钮隔离回 App
+            // 原始深浅（方向与图标语义不变），图标颜色则
+            // 单独走背景自适应墨色保证可读。
             ThemeRevealButton()
+                .environment(\.colorScheme, colorScheme)
+                .foregroundStyle(immersiveEnabled
+                                 ? (immersiveIsLight ? Color.black : Color.white)
+                                 : Color.primary)
                 .font(.system(size: 16, weight: .semibold))
                 .frame(width: 40, height: 44)
                 .contentShape(Rectangle())
@@ -110,35 +178,106 @@ struct MyProfileView: View {
         settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform
     }
 
-    /// 头像右下角的平台切换小球：静止时显示当前平台标识，
-    /// 点击展开四平台菜单（图标在前文字在后、无对勾、选中
-    /// 加粗，顺序网易云/QQ/酷狗/汽水），点哪个切到哪个，
-    /// 账号信息随 activeProfilePlatform 同步切换（整段主页
-    /// 以平台为 id 重建，数据不会串台）。
-    private var avatarPlatformBall: some View {
-        Menu {
+    /// 四平台切换行（#123 取代头像右下角平台球）：四个
+    /// 平台标识一排，当前平台强调色高亮、已登录正常、
+    /// 未登录降透明度；点按切换当前平台，整页数据随
+    /// platformHome 的平台 id 重建同步切换；点未登录平台
+    /// 切换后走该平台现行登录流程。字形走模板图 +
+    /// foregroundStyle，沉浸背景下随 colorScheme 环境
+    /// 翻转（浅底黑、深底白，判定基准为背景明暗）。
+    private var platformSwitchRow: some View {
+        HStack(spacing: 0) {
             ForEach(LXCatalogPlatform.switcherCases) { platform in
-                let selected = isActiveProfilePlatform(platform)
-                Button {
-                    selectProfilePlatform(platform)
-                } label: {
-                    Label {
-                        Text(platform.displayName)
-                            .font(.body.weight(selected ? .bold : .regular))
-                    } icon: {
-                        PlatformGlyph(platform: platform, size: 20)
-                            .foregroundStyle(.primary)
-                    }
+                platformSwitchButton(platform)
+                if platform != LXCatalogPlatform.switcherCases.last {
+                    Spacer(minLength: 0)
                 }
             }
-        } label: {
-            PlatformGlyph(platform: activeProfilePlatform, size: 17)
-                .foregroundStyle(.primary)
-                .frame(width: 32, height: 32)
-                .contentShape(Circle())
-                .artistGlass(interactive: true, in: Circle())
         }
+        .padding(.horizontal, 20)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("切换音乐平台，当前\(activeProfilePlatform.displayName)")
+    }
+
+    private func platformSwitchButton(_ platform: LXCatalogPlatform) -> some View {
+        let selected = isActiveProfilePlatform(platform)
+        let loggedIn = isLoggedIn(platform)
+        return Button {
+            selectProfilePlatform(platform)
+            if !loggedIn { presentLogin(platform) }
+        } label: {
+            VStack(spacing: 5) {
+                PlatformGlyph(platform: platform, size: 22)
+                    .foregroundStyle(selected ? .white : .primary)
+                    .frame(width: 46, height: 46)
+                    .background {
+                        if selected {
+                            Circle().fill(Theme.accent)
+                        } else {
+                            Circle().fill(.primary.opacity(0.07))
+                        }
+                    }
+                    .overlay {
+                        if !selected {
+                            Circle().strokeBorder(.primary.opacity(0.10), lineWidth: 0.5)
+                        }
+                    }
+                Text(platform.displayName)
+                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .opacity(loggedIn || selected ? 1 : 0.45)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(platform.displayName)\(selected ? "，当前平台" : "")\(loggedIn ? "" : "，未登录")")
+    }
+
+    private func isLoggedIn(_ platform: LXCatalogPlatform) -> Bool {
+        switch platform {
+        case .wy: return account.isLoggedIn
+        case .tx: return qqMusic.isLoggedIn
+        case .kg: return kugou.isLoggedIn
+        case .sd: return qishui.isLoggedIn
+        default: return false
+        }
+    }
+
+    /// 未登录平台的现行登录流程：网易云走全局 openLogin，
+    /// 其余三平台走各自登录 sheet。
+    private func presentLogin(_ platform: LXCatalogPlatform) {
+        switch platform {
+        case .wy: openLogin()
+        case .tx: showQQMusicLogin = true
+        case .kg: showKugouLogin = true
+        case .sd: showQishuiLogin = true
+        default: break
+        }
+    }
+
+    /// 跳资料库 tab 并切段：通知延一拍发，等资料库页
+    /// 挂载订阅后再送达，首访不丢分段（与 iPad 侧栏
+    /// 收藏入口同法，IOSMainWindow 侧栏注明的坑）。
+    private func openLibrary(segment: LibrarySegment) {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(
+                name: .echoOpenLibrary, object: nil,
+                userInfo: ["segment": segment.rawValue])
+        }
+    }
+
+    /// 当前平台头像（沉浸背景无当前歌曲时的回退图源）。
+    private var currentPlatformAvatarURL: URL? {
+        let raw: String?
+        switch activeProfilePlatform {
+        case .wy: raw = account.profile?.avatarUrl
+        case .tx: raw = qqMusic.avatarURL
+        case .kg: raw = kugou.avatarURL
+        case .sd: raw = qishui.avatarURL
+        default: raw = nil
+        }
+        return raw?.resizedImageURL(512)
     }
 
     private func isActiveProfilePlatform(_ platform: LXCatalogPlatform) -> Bool {
@@ -154,6 +293,11 @@ struct MyProfileView: View {
         settings.homeRecommendationPlatform = platform
     }
 
+    /// A 个人主页式结构（#123 定版）：沉浸账号卡 → 四平台
+    /// 切换行 → 四入口 → 听歌报告卡 → 我的歌单横滑 →
+    /// 收藏歌手横滑。资料库保留全量管理（排序/筛选/新建/
+    /// 导入），本页歌单/歌手为快捷入口，「查看全部」回
+    /// 资料库对应段或专属歌手列表页。
     @ViewBuilder
     private var platformHome: some View {
         switch activeProfilePlatform {
@@ -165,105 +309,60 @@ struct MyProfileView: View {
             qqProfile
         case .sd:
             qishuiProfile
-            if qishui.isLoggedIn {
-                QishuiAccountLibrary()
-            }
         default:
             MouGlassCard {
                 Text("\(activeProfilePlatform.displayName) 还没有个人主页，下面这些是本机记录。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
+            .padding(.horizontal, 16)
         }
-        // 歌单统一在资料库 tab 管理，本页不再列分区歌单；
-        // 原分区位置改放听歌报告，内容直接内嵌呈现。
-        quickLinks
-        listeningReportSection
+        platformSwitchRow
+        quickEntries
+        reportCard
+        playlistsRail
+        artistsRail
+        if activeProfilePlatform == .sd, qishui.isLoggedIn {
+            QishuiAccountLibrary()
+                .padding(.horizontal, 16)
+        }
     }
 
     private var neteaseProfile: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // 账号信息平铺在页面背景上，不套液态玻璃卡片。
-            VStack(spacing: 10) {
-                    HStack(alignment: .center, spacing: 18) {
-                        VStack(spacing: 22) {
-                            NavigationLink(value: Destination.neteaseSocial(uid: account.profile?.userId ?? 0, kind: .follows)) {
-                                profileCount("关注", account.profile?.follows ?? 0)
-                            }.buttonStyle(.plain)
-                            NavigationLink(value: Destination.neteaseAccountPlaylists) {
-                                profileCount("歌单", account.userPlaylists.count)
-                            }.buttonStyle(.plain)
-                        }
-                        .frame(maxWidth: .infinity)
-
-                        CachedAsyncImage(url: account.profile?.avatarUrl?.resizedImageURL(384)) {
-                            Image(systemName: "person.crop.circle.fill")
-                                .resizable().scaledToFit().foregroundStyle(.secondary)
-                        }
-                        .frame(width: 100, height: 100)
-                        .clipShape(Circle())
-                        .overlay(Circle().strokeBorder(.white.opacity(0.65), lineWidth: 3))
-                        .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
-                        .contentShape(Circle())
-                        .onTapGesture { previewAvatar() }
-                        .overlay(alignment: .bottomTrailing) {
-                            avatarPlatformBall
-                                .offset(x: 5, y: 5)
-                        }
-
-                        VStack(spacing: 22) {
-                            NavigationLink(value: Destination.neteaseSocial(uid: account.profile?.userId ?? 0, kind: .fans)) {
-                                profileCount("粉丝", account.profile?.followeds ?? 0)
-                            }.buttonStyle(.plain)
-                            NavigationLink(value: Destination.listeningRank(.wy)) {
-                                profileCount("听歌", account.profile?.listenSongs ?? 0)
-                            }.buttonStyle(.plain)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .padding(.vertical, 16)
-
-                    HStack(spacing: 6) {
-                        Text(account.profile?.nickname ?? "未登录网易云")
-                            .font(.title3.weight(.bold))
-                            .lineLimit(1)
-                        if let level = account.profile?.level, level > 0 {
-                            Text("Lv.\(level)")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(Theme.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Theme.accent.opacity(0.14), in: Capsule())
-                        }
-                    }
-
-                    if account.profile?.hasActiveVIP == true {
-                        ProfileCardMembershipBadge(title: account.vipLabel ?? "黑胶 VIP")
-                    } else {
-                        Text(account.isLoggedIn ? (account.vipLabel ?? "非会员") : "登录后同步歌单和收藏")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if let signature = account.profile?.signature, !signature.isEmpty {
-                        Text(signature)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(3)
-                    }
-
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
-        }
+        accountCard(
+            name: account.profile?.nickname,
+            avatar: account.profile?.avatarUrl,
+            platform: .wy,
+            title: "网易云音乐",
+            loggedIn: account.isLoggedIn,
+            level: account.profile?.level ?? 0,
+            membershipBadge: account.profile?.hasActiveVIP == true
+                ? (account.vipLabel ?? "黑胶 VIP") : nil,
+            membershipText: account.isLoggedIn
+                ? (account.profile?.hasActiveVIP == true ? nil : (account.vipLabel ?? "非会员"))
+                : "登录后同步歌单和收藏",
+            signature: account.profile?.signature,
+            stats: [
+                CardStat(slot: HeaderSlot(label: "关注", value: account.profile?.follows),
+                         destination: .neteaseSocial(uid: account.profile?.userId ?? 0, kind: .follows)),
+                CardStat(slot: HeaderSlot(label: "歌单",
+                                          value: account.isLoggedIn ? account.userPlaylists.count : nil),
+                         destination: .neteaseAccountPlaylists),
+                CardStat(slot: HeaderSlot(label: "粉丝", value: account.profile?.followeds),
+                         destination: .neteaseSocial(uid: account.profile?.userId ?? 0, kind: .fans)),
+                CardStat(slot: HeaderSlot(label: "听歌", value: account.profile?.listenSongs),
+                         destination: .listeningRank(.wy)),
+            ],
+            avatarAction: { previewAvatar() },
+            login: { openLogin() }
+        )
         .task {
             guard account.isLoggedIn else { return }
             await account.refreshLibrary()
         }
     }
 
-    // MARK: - Unified platform profile header
+    // MARK: - 沉浸账号卡（A 个人主页式）
 
     /// One header slot: a real metric label plus its count.
     /// nil renders "—" — the layout skeleton stays, no fake numbers.
@@ -272,13 +371,22 @@ struct MyProfileView: View {
         let value: Int?
     }
 
-    /// The NetEase header layout, shared by every platform: avatar
-    /// centered, two counts on each side (top-leading / bottom-leading /
-    /// top-trailing / bottom-trailing), nickname + level capsule below,
-    /// then the membership badge (or a plain membership line). The
-    /// NetEase header above stays untouched as the reference layout.
+    /// 账号卡四格之一：数值 + 可选跳转（关注/歌单/粉丝/
+    /// 听歌各自去向与改造前一致）。
+    private struct CardStat {
+        let slot: HeaderSlot
+        var destination: Destination? = nil
+    }
+
+    /// A 版账号卡：大头像（58）+ 昵称与等级 + 平台名与
+    /// 登录状态 + 会员行，下方四格数据一排。卡面走系统
+    /// 材质，沉浸背景开启时浮在封面背景上、文字随
+    /// colorScheme 环境按背景明暗自适应；关闭时为普通
+    /// 分组卡面。账号管理入口维持现行（设置顶部账号卡），
+    /// 本卡纯展示（头像点按预览、四格点按跳转除外）。
+    /// 已登录不显示「重新登录」按钮（现行口径）。
     @ViewBuilder
-    private func platformProfileHeader(
+    private func accountCard(
         name: String?,
         avatar: String?,
         platform: LXCatalogPlatform,
@@ -287,133 +395,111 @@ struct MyProfileView: View {
         level: Int,
         membershipBadge: String?,
         membershipText: String?,
-        topLeading: HeaderSlot,
-        bottomLeading: HeaderSlot,
-        topTrailing: HeaderSlot,
-        bottomTrailing: HeaderSlot,
-        caption: String? = nil,
-        statsLink: LXCatalogPlatform? = nil,
+        signature: String? = nil,
+        stats: [CardStat],
         avatarAction: @escaping () -> Void,
         login: @escaping () -> Void
     ) -> some View {
-        // 账号信息平铺在页面背景上，不套液态玻璃卡片。
-        VStack(spacing: 10) {
-            headerStatsRow(avatar: avatar, platform: platform, loggedIn: loggedIn,
-                           topLeading: topLeading, bottomLeading: bottomLeading,
-                           topTrailing: topTrailing, bottomTrailing: bottomTrailing,
-                           statsLink: statsLink, avatarAction: avatarAction)
-
-            HStack(spacing: 6) {
-                Text(loggedIn ? (name ?? title) : "未登录\(title)")
-                    .font(.title3.weight(.bold))
-                    .lineLimit(1)
-                if loggedIn, level > 0 {
-                    Text("Lv.\(level)")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(Theme.accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Theme.accent.opacity(0.14), in: Capsule())
-                }
-            }
-
-            if loggedIn, let membershipBadge {
-                ProfileCardMembershipBadge(title: membershipBadge)
-            } else if let membershipText {
-                Text(membershipText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if let caption {
-                Text(caption)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            // 已登录不再显示「重新登录」按钮；重新登录与退出登录
-            // 统一在设置「账号与平台」的平台账号分区内管理。
-            if !loggedIn {
-                Button(action: login) {
-                    Label("登录\(title)", systemImage: "person.badge.plus")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 7)
-                        .background(.primary.opacity(0.06), in: Capsule())
-                }
-                .buttonStyle(.pressable)
-                .accessibilityLabel("登录\(title)")
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 4)
-    }
-
-    private func headerStatsRow(
-        avatar: String?,
-        platform: LXCatalogPlatform,
-        loggedIn: Bool,
-        topLeading: HeaderSlot,
-        bottomLeading: HeaderSlot,
-        topTrailing: HeaderSlot,
-        bottomTrailing: HeaderSlot,
-        statsLink: LXCatalogPlatform?,
-        avatarAction: @escaping () -> Void
-    ) -> some View {
-        HStack(alignment: .center, spacing: 18) {
-            // Slot columns link to the platform status page (QQ/Kugou,
-            // as before); the avatar stays outside the links so its own
-            // tap (preview / account page) keeps working.
-            slotColumn(top: topLeading, bottom: bottomLeading, statsLink: statsLink)
-
-            Group {
-                if loggedIn, let avatar {
-                    CachedAsyncImage(url: avatar.resizedImageURL(384)) {
-                        PlatformMarkPlaceholder(platform: platform, size: 100)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 14) {
+                Group {
+                    if loggedIn, let avatar {
+                        CachedAsyncImage(url: avatar.resizedImageURL(256)) {
+                            PlatformMarkPlaceholder(platform: platform, size: 58)
+                        }
+                    } else if platform == .wy {
+                        Image(systemName: "person.crop.circle.fill")
+                            .resizable().scaledToFit().foregroundStyle(.secondary)
+                    } else {
+                        PlatformMarkPlaceholder(platform: platform, size: 58)
                     }
-                } else {
-                    PlatformMarkPlaceholder(platform: platform, size: 100)
+                }
+                .frame(width: 58, height: 58)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(.primary.opacity(0.14), lineWidth: 1))
+                .contentShape(Circle())
+                .onTapGesture { avatarAction() }
+                .accessibilityLabel("头像")
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(loggedIn ? (name ?? title) : "未登录\(title)")
+                            .font(.system(size: 19, weight: .bold))
+                            .lineLimit(1)
+                        if loggedIn, level > 0 {
+                            Text("Lv.\(level)")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Theme.accent.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text("\(title) · \(loggedIn ? "已登录" : "未登录")")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if loggedIn, let membershipBadge {
+                        ProfileCardMembershipBadge(title: membershipBadge)
+                    } else if let membershipText {
+                        Text(membershipText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if let signature, !signature.isEmpty {
+                        Text(signature)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 0)
+                if !loggedIn {
+                    Button(action: login) {
+                        Label("登录", systemImage: "person.badge.plus")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(.primary.opacity(0.07), in: Capsule())
+                    }
+                    .buttonStyle(.pressable)
+                    .accessibilityLabel("登录\(title)")
                 }
             }
-            .frame(width: 100, height: 100)
-            .clipShape(Circle())
-            .overlay(Circle().strokeBorder(.white.opacity(0.65), lineWidth: 3))
-            .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
-            .contentShape(Circle())
-            .onTapGesture { avatarAction() }
-            .overlay(alignment: .bottomTrailing) {
-                avatarPlatformBall
-                    .offset(x: 5, y: 5)
-            }
 
-            slotColumn(top: topTrailing, bottom: bottomTrailing, statsLink: statsLink)
+            HStack(spacing: 0) {
+                ForEach(Array(stats.enumerated()), id: \.offset) { _, stat in
+                    cardStatCell(stat)
+                }
+            }
         }
-        .padding(.vertical, 16)
+        .padding(16)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+        }
+        .padding(.horizontal, 16)
     }
 
     @ViewBuilder
-    private func slotColumn(top: HeaderSlot, bottom: HeaderSlot, statsLink: LXCatalogPlatform?) -> some View {
-        let column = VStack(spacing: 22) {
-            headerSlot(top)
-            headerSlot(bottom)
-        }
-        .frame(maxWidth: .infinity)
-        if let statsLink {
-            NavigationLink(value: Destination.providerProfile(statsLink)) {
-                column
-            }
-            .buttonStyle(.plain)
+    private func cardStatCell(_ stat: CardStat) -> some View {
+        let cell = headerSlot(stat.slot)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        if let destination = stat.destination {
+            NavigationLink(value: destination) { cell }
+                .buttonStyle(.plain)
         } else {
-            column
+            cell
         }
     }
 
     private func headerSlot(_ slot: HeaderSlot) -> some View {
         VStack(spacing: 4) {
             Text(slot.value.map(Self.groupedCount) ?? "—")
-                .font(.system(size: 20, weight: .bold, design: .rounded))
+                .font(.system(size: 17, weight: .bold, design: .rounded))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(slot.label)
@@ -440,7 +526,7 @@ struct MyProfileView: View {
     // MARK: Per-platform headers
 
     private var qqProfile: some View {
-        platformProfileHeader(
+        accountCard(
             name: qqMusic.profileName,
             avatar: qqMusic.avatarURL,
             platform: .tx,
@@ -451,13 +537,18 @@ struct MyProfileView: View {
             membershipText: qqMusic.isLoggedIn
                 ? (qqMusic.isVIP == false ? "非会员" : nil)
                 : "登录后同步这个平台的歌单",
-            topLeading: HeaderSlot(label: "关注", value: qqMusic.follows),
-            bottomLeading: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.tx]),
-            topTrailing: HeaderSlot(label: "粉丝", value: qqMusic.fans),
-            bottomTrailing: qqMusic.listenSongs != nil
-                ? HeaderSlot(label: "听歌", value: qqMusic.listenSongs)
-                : HeaderSlot(label: "喜欢", value: headerLikedCounts[.tx]),
-            statsLink: .tx,
+            stats: [
+                CardStat(slot: HeaderSlot(label: "关注", value: qqMusic.follows),
+                         destination: .providerProfile(.tx)),
+                CardStat(slot: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.tx]),
+                         destination: .providerProfile(.tx)),
+                CardStat(slot: HeaderSlot(label: "粉丝", value: qqMusic.fans),
+                         destination: .providerProfile(.tx)),
+                CardStat(slot: qqMusic.listenSongs != nil
+                            ? HeaderSlot(label: "听歌", value: qqMusic.listenSongs)
+                            : HeaderSlot(label: "喜欢", value: headerLikedCounts[.tx]),
+                         destination: .providerProfile(.tx)),
+            ],
             avatarAction: { previewAvatar(urlString: qqMusic.avatarURL, title: qqMusic.profileName ?? "QQ 音乐") },
             login: { showQQMusicLogin = true }
         )
@@ -465,7 +556,7 @@ struct MyProfileView: View {
     }
 
     private var kugouProfile: some View {
-        platformProfileHeader(
+        accountCard(
             name: kugou.profileName,
             avatar: kugou.avatarURL,
             platform: .kg,
@@ -476,13 +567,18 @@ struct MyProfileView: View {
             membershipText: kugou.isLoggedIn
                 ? (kugou.isVIP ? nil : "非会员")
                 : "登录后同步这个平台的歌单",
-            topLeading: HeaderSlot(label: "关注", value: kugou.follows),
-            bottomLeading: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.kg]),
-            topTrailing: HeaderSlot(label: "粉丝", value: kugou.fans),
-            bottomTrailing: kugou.listenSongs != nil
-                ? HeaderSlot(label: "听歌", value: kugou.listenSongs)
-                : HeaderSlot(label: "喜欢", value: headerLikedCounts[.kg]),
-            statsLink: .kg,
+            stats: [
+                CardStat(slot: HeaderSlot(label: "关注", value: kugou.follows),
+                         destination: .providerProfile(.kg)),
+                CardStat(slot: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.kg]),
+                         destination: .providerProfile(.kg)),
+                CardStat(slot: HeaderSlot(label: "粉丝", value: kugou.fans),
+                         destination: .providerProfile(.kg)),
+                CardStat(slot: kugou.listenSongs != nil
+                            ? HeaderSlot(label: "听歌", value: kugou.listenSongs)
+                            : HeaderSlot(label: "喜欢", value: headerLikedCounts[.kg]),
+                         destination: .providerProfile(.kg)),
+            ],
             avatarAction: { previewAvatar(urlString: kugou.avatarURL, title: kugou.profileName ?? "酷狗音乐") },
             login: { showKugouLogin = true }
         )
@@ -490,7 +586,7 @@ struct MyProfileView: View {
     }
 
     private var qishuiProfile: some View {
-        platformProfileHeader(
+        accountCard(
             name: qishui.profileName,
             avatar: qishui.avatarURL,
             platform: .sd,
@@ -501,10 +597,12 @@ struct MyProfileView: View {
             membershipText: qishui.isLoggedIn
                 ? (qishui.isVIP ? nil : "非会员")
                 : "登录后同步这个平台的歌单",
-            topLeading: HeaderSlot(label: "关注", value: qishui.follows),
-            bottomLeading: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.sd]),
-            topTrailing: HeaderSlot(label: "粉丝", value: qishui.fans),
-            bottomTrailing: HeaderSlot(label: "喜欢", value: headerLikedCounts[.sd]),
+            stats: [
+                CardStat(slot: HeaderSlot(label: "关注", value: qishui.follows)),
+                CardStat(slot: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.sd])),
+                CardStat(slot: HeaderSlot(label: "粉丝", value: qishui.fans)),
+                CardStat(slot: HeaderSlot(label: "喜欢", value: headerLikedCounts[.sd])),
+            ],
             avatarAction: { previewAvatar(urlString: qishui.avatarURL, title: qishui.profileName ?? "汽水音乐") },
             login: { showQishuiLogin = true }
         )
@@ -555,7 +653,9 @@ struct MyProfileView: View {
                 }
             }
             _ = await profileRefresh
-            if let summaries = await summaries {
+            if let summaries = await summaries,
+               PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie) == account {
+                cloudSummaries[.tx] = summaries
                 headerPlaylistCounts[.tx] = summaries.count
                 headerLikedCounts[.tx] = summaries.first { $0.name.contains("我喜欢") }?.trackCount
                 PlaylistLoadTiming.log(
@@ -579,7 +679,9 @@ struct MyProfileView: View {
                 }
             }
             _ = await profileRefresh
-            if let summaries = await summaries {
+            if let summaries = await summaries,
+               PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie) == account {
+                cloudSummaries[.kg] = summaries
                 headerPlaylistCounts[.kg] = summaries.count
                 headerLikedCounts[.kg] = summaries.first { $0.name.contains("我喜欢") }?.trackCount
                 PlaylistLoadTiming.log(
@@ -605,7 +707,9 @@ struct MyProfileView: View {
                 }
             }
             _ = await profileRefresh
-            if let summaries = await summaries {
+            if let summaries = await summaries,
+               PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId) == account {
+                cloudSummaries[.sd] = summaries
                 headerPlaylistCounts[.sd] = summaries.count
                 headerLikedCounts[.sd] = summaries.first { $0.isLiked }?.trackCount
                 PlaylistLoadTiming.log(
@@ -623,6 +727,7 @@ struct MyProfileView: View {
                                    cache: PlatformPlaylistListCache,
                                    account: String, started: Date) {
         guard let entry = cache.entry(platform: platform, account: account) else { return }
+        cloudSummaries[platform] = entry.summaries
         headerPlaylistCounts[platform] = entry.summaries.count
         headerLikedCounts[platform] = platform == .sd
             ? entry.summaries.first { $0.isLiked }?.trackCount
@@ -674,111 +779,748 @@ struct MyProfileView: View {
         previewImage = PreviewImage(url: url, title: title)
     }
 
-    private func profileCount(_ title: String, _ value: Int) -> some View {
-        VStack(spacing: 4) {
-            Text("\(value)")
-                .font(.system(size: 20, weight: .bold, design: .rounded))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
+    // MARK: - 四入口（取代三小球）
 
-    /// 功能入口：三个原生液态玻璃小球，居中排在账号信息下方。
-    /// 顺序：红心歌曲、最近播放、听歌排行（原「更多」展开球
-    /// 直接改为听歌排行，点按直达排行页；其唯一入口本就是
-    /// 听歌排行，无其他功能随菜单丢失）。
-    /// 收藏数据已迁资料库 tab，本页不再留收藏入口。
-    private var quickLinks: some View {
+    /// 红心歌曲 / 最近播放 / 听歌排行 / 下载管理一行四入口：
+    /// 圆形玻璃图标 + 文字，红心实心红、其余中性（随
+    /// colorScheme 环境在沉浸背景下自适应）。下载管理跳
+    /// 资料库已下载段（echoOpenLibrary 通知切 tab + 切段，
+    /// 与 iPad 侧栏收藏入口同机制）。
+    private var quickEntries: some View {
         HStack(spacing: 0) {
-            profileBall("红心歌曲", icon: "heart.fill", tint: .pink, destination: .likedSongs)
+            entryLink("红心歌曲", icon: "heart.fill", tint: .red, destination: .likedSongs)
             Spacer(minLength: 0)
-            profileBall("最近播放", icon: "clock.fill", tint: .orange, destination: .recents)
+            entryLink("最近播放", icon: "clock.fill", tint: .primary, destination: .recents)
             Spacer(minLength: 0)
-            rankBall
+            entryLink("听歌排行", icon: "chart.bar.fill", tint: .primary,
+                      destination: .listeningRank(activeProfilePlatform))
+            Spacer(minLength: 0)
+            Button {
+                openLibrary(segment: .downloads)
+            } label: {
+                entryLabel("下载管理", icon: "arrow.down.circle.fill", tint: .primary)
+            }
+            .buttonStyle(.plain)
         }
-        .frame(maxWidth: 360)
-        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
     }
 
-    /// 听歌报告分区：原分区歌单位置改放听歌报告，内容直接
-    /// 内嵌呈现（与完整报告页同一份 ListeningReportContent）。
-    /// 区头只留标题（箭头入口与「查看全部」已删，报告就在
-    /// 本页看）。无听歌记录时诚实空态，不编数。
-    private var listeningReportSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Image(systemName: "waveform.path.ecg")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 28, height: 28)
-                Text("听歌报告")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 8)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("听歌报告")
-
-            if stats.totalPlayCount == 0 {
-                Text("还没有听歌记录，听几首歌后这里会生成你的报告")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
-                    .background(Color(.secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            } else {
-                ListeningReportContent(horizontalPadding: 0)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func profileBall(_ title: String, icon: String, tint: Color, destination: Destination) -> some View {
+    private func entryLink(_ title: String, icon: String, tint: Color,
+                           destination: Destination) -> some View {
         NavigationLink(value: destination) {
-            profileBallLabel(title, tint: tint) {
-                Image(systemName: icon)
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 68, height: 68)
-                    .libraryZoomSource(destination.zoomSourceID)
-            }
+            entryLabel(title, icon: icon, tint: tint)
+                .libraryZoomSource(destination.zoomSourceID)
         }
         .buttonStyle(.plain)
     }
 
-    private func profileBallLabel<Icon: View>(_ title: String, tint: Color,
-                                              @ViewBuilder icon: () -> Icon) -> some View {
+    private func entryLabel(_ title: String, icon: String, tint: Color) -> some View {
         VStack(spacing: 6) {
-            icon()
-                .frame(width: 68, height: 68)
+            Image(systemName: icon)
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 52, height: 52)
                 .artistGlass(interactive: true, in: Circle())
             Text(title)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }
         .contentShape(Rectangle())
+        .accessibilityLabel(Text(verbatim: title))
     }
 
-    /// 第三个小球「听歌排行」：与红心/最近播放同尺寸同玻璃
-    /// 样式，点按直接进入当前平台的听歌排行页。
-    private var rankBall: some View {
-        NavigationLink(value: Destination.listeningRank(activeProfilePlatform)) {
-            profileBallLabel("听歌排行", tint: .purple) {
-                Image(systemName: "chart.bar.fill")
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(.purple)
-                    .frame(width: 68, height: 68)
+    // MARK: - 听歌报告卡
+
+    /// 报告卡（取代内嵌报告分区）：本周听歌时长大数字 +
+    /// Top 歌手前 3，点进完整报告页（Destination
+    /// .listeningReport，内容与原内嵌同一份
+    /// ListeningReportContent）。数据口径：网易云走官方
+    /// 周播放记录聚合（时长为次数×曲长估算，卡面注明）；
+    /// 其余平台无可核实逐曲数据，诚实空态不编数。
+    private var reportCard: some View {
+        NavigationLink(value: Destination.listeningReport) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                    Text("听歌报告")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.primary)
+                    Text("本周")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                reportCardBody
             }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .padding(.horizontal, 16)
+        .accessibilityLabel("听歌报告，本周")
     }
 
+    @ViewBuilder
+    private var reportCardBody: some View {
+        if activeProfilePlatform != .wy {
+            Text("\(activeProfilePlatform.displayName)暂未开放逐曲播放数据，本周报告暂不可用；点按查看本机听歌报告")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if !account.isLoggedIn {
+            Text("登录网易云后，这里会生成你的本周听歌报告")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if !reportSettled {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("正在生成本周报告…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        } else if reportFailed {
+            Text("本周报告暂时无法读取，点按查看本机听歌报告")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if reportTopArtists.isEmpty {
+            Text("本周还没有听歌记录，听几首歌后这里会生成你的报告")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            HStack(alignment: .center, spacing: 18) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(reportDurationText)
+                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Text("本周听歌（按官方记录估算）")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(reportTopArtists.enumerated()), id: \.offset) { _, artist in
+                        HStack(spacing: 6) {
+                            Text(artist.name)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text("\(artist.count) 次")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
 
+    private var reportDurationText: String {
+        guard let minutes = reportWeekMinutes, minutes > 0 else { return "—" }
+        if minutes >= 60 {
+            return String(format: "%.1f 小时", minutes / 60)
+        }
+        return "\(Int(minutes.rounded())) 分钟"
+    }
+
+    /// 网易云官方周播放记录聚合：Top 歌手按播放次数合计
+    /// （以第一位歌手归属），时长为次数×曲长估算。
+    @MainActor
+    private func loadReport() async {
+        reportSettled = false
+        reportFailed = false
+        guard activeProfilePlatform == .wy, account.isLoggedIn,
+              let uid = account.profile?.userId else {
+            reportSettled = true
+            return
+        }
+        do {
+            let records = try await NeteaseAPI.playRecords(uid: uid, week: true)
+            guard activeProfilePlatform == .wy else { return }
+            var counts: [String: Int] = [:]
+            var minutes = 0.0
+            for record in records where record.playCount > 0 {
+                let name = record.song.artists.first?.name ?? record.song.artistNames
+                if !name.isEmpty { counts[name, default: 0] += record.playCount }
+                minutes += Double(record.playCount) * record.song.duration / 60
+            }
+            reportTopArtists = counts.sorted {
+                $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+            }.prefix(3).map { (name: $0.key, count: $0.value) }
+            reportWeekMinutes = minutes
+            reportFailed = false
+            reportSettled = true
+        } catch {
+            // 取消（含 URLSession 的 URLError.cancelled）不
+            // 写失败态，避免旧任务的失败盖掉新任务的成功。
+            if error is CancellationError || Task.isCancelled { return }
+            reportFailed = true
+            reportSettled = true
+        }
+    }
+
+    // MARK: - 我的歌单横滑
+
+    /// 歌单横滑条目：我喜欢打头，自建/云端/收藏混排，
+    /// 与资料库歌手段同一合并口径（待删意图隐藏、按
+    /// 平台|id 去重），只取当前平台 + 本地歌单。
+    private struct ProfilePlaylistEntry: Identifiable {
+        enum Kind {
+            case liked
+            case local(LocalPlaylist)
+            case cloud(LXCatalogPlatform, CachedPlaylistSummary)
+            case netease(PlaylistSummary)
+            case official(OfficialCollectionsService.PlaylistItem)
+            case favorite(FavoriteCollection)
+        }
+
+        let id: String
+        let name: String
+        let coverURL: String?
+        let subtitle: String
+        let platform: LXCatalogPlatform?
+        let destination: Destination
+        let kind: Kind
+
+        /// 兜底我喜欢卡与红心歌曲入口同 destination，
+        /// zoom 源只登记入口一处，避免同 ID 重复登记。
+        var zoomID: String? {
+            if case .liked = kind { return nil }
+            return destination.zoomSourceID
+        }
+    }
+
+    private var playlistsRail: some View {
+        let entries = profilePlaylistEntries
+        return VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "我的歌单") {
+                Button {
+                    openLibrary(segment: .playlists)
+                } label: {
+                    Text("查看全部")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            if entries.isEmpty {
+                Text(railsSettled
+                     ? "还没有歌单，登录或导入歌单后会显示在这里"
+                     : "正在加载歌单…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+            } else {
+                HorizontalShelfRow(rowHeight: 196) {
+                    ForEach(entries) { entry in
+                        NavigationLink(value: entry.destination) {
+                            CoverCardBody(
+                                coverURL: entry.coverURL?.resizedImageURL(384),
+                                title: entry.name,
+                                subtitle: entry.subtitle,
+                                compactText: true,
+                                zoomSourceID: entry.zoomID
+                            )
+                            .overlay(alignment: .topTrailing) {
+                                if let platform = entry.platform {
+                                    PlatformGlyph(platform: platform, size: 16)
+                                        .foregroundStyle(.secondary)
+                                        .padding(6)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                        }
+                        .buttonStyle(.interactiveCard)
+                        .collectionContextMenu(profilePlaylistMenuModel(entry))
+                    }
+                }
+            }
+        }
+    }
+
+    /// 横滑条目合并：我喜欢 → 本平台云端歌单（网易云按
+    /// 官方 updateTime 降序，其余保持官方顺序，接口无
+    /// 更新时间不编造）→ 官方收藏歌单（去重）→ 本地
+    /// 歌单 → 本地收藏歌单（去重），取前 10 张。
+    private var profilePlaylistEntries: [ProfilePlaylistEntry] {
+        let platform = activeProfilePlatform
+        var entries: [ProfilePlaylistEntry] = []
+        var seen = Set<String>()
+
+        func append(_ entry: ProfilePlaylistEntry, key: String) {
+            guard seen.insert(key).inserted else { return }
+            entries.append(entry)
+        }
+
+        // 我喜欢的音乐打头：优先真实云端喜欢歌单，
+        // 无云端时落到红心歌曲页（本地收藏仍可达）。
+        if platform == .wy, let liked = account.userPlaylists.first(where: \.isLikedSongsList),
+           PendingFavoriteSyncStore.shared.intent(
+               kind: .playlist, source: "wy", providerID: String(liked.id)) != false {
+            append(ProfilePlaylistEntry(
+                id: "liked|wy|\(liked.id)", name: "我喜欢的音乐",
+                coverURL: liked.coverURL,
+                subtitle: liked.trackCount > 0 ? "\(liked.trackCount) 首" : "红心歌曲",
+                platform: .wy, destination: .playlist(liked.id),
+                kind: .netease(liked)), key: "wy|\(liked.id)")
+        } else if let liked = (cloudSummaries[platform] ?? []).first(where: {
+            $0.isLiked || $0.name.contains("我喜欢")
+        }) {
+            append(ProfilePlaylistEntry(
+                id: "liked|\(platform.rawValue)|\(liked.id)", name: "我喜欢的音乐",
+                coverURL: liked.coverURL,
+                subtitle: liked.trackCount > 0 ? "\(liked.trackCount) 首" : "红心歌曲",
+                platform: platform, destination: cloudDestination(platform, liked),
+                kind: .cloud(platform, liked)), key: "\(platform.rawValue)|\(liked.id)")
+        } else {
+            append(ProfilePlaylistEntry(
+                id: "likedSongs", name: "我喜欢的音乐",
+                coverURL: favorites.tracks.first?.album.picUrl,
+                subtitle: "红心歌曲",
+                platform: platform == .aggregate ? nil : platform,
+                destination: .likedSongs, kind: .liked), key: "likedSongs")
+        }
+
+        if platform == .wy {
+            let own = account.userPlaylists
+                .filter { !$0.isLikedSongsList }
+                .sorted { $0.updateTime > $1.updateTime }
+            for playlist in own {
+                guard PendingFavoriteSyncStore.shared.intent(
+                    kind: .playlist, source: "wy", providerID: String(playlist.id)) != false
+                else { continue }
+                append(ProfilePlaylistEntry(
+                    id: "wy|\(playlist.id)", name: playlist.name,
+                    coverURL: playlist.coverURL,
+                    subtitle: playlist.trackCount > 0 ? "\(playlist.trackCount) 首" : "",
+                    platform: .wy, destination: .playlist(playlist.id),
+                    kind: .netease(playlist)), key: "wy|\(playlist.id)")
+            }
+        } else {
+            for summary in cloudSummaries[platform] ?? [] {
+                guard PendingFavoriteSyncStore.shared.intent(
+                    kind: .playlist, source: platform.rawValue, providerID: summary.id) != false
+                else { continue }
+                append(ProfilePlaylistEntry(
+                    id: "cloud|\(platform.rawValue)|\(summary.id)", name: summary.name,
+                    coverURL: summary.coverURL,
+                    subtitle: summary.trackCount > 0 ? "\(summary.trackCount) 首" : "",
+                    platform: platform, destination: cloudDestination(platform, summary),
+                    kind: .cloud(platform, summary)), key: "\(platform.rawValue)|\(summary.id)")
+            }
+        }
+
+        for item in officialCollections?.playlists ?? [] {
+            guard PendingFavoriteSyncStore.shared.intent(
+                kind: .playlist, source: platform.rawValue, providerID: item.id) != false
+            else { continue }
+            let key = "\(platform.rawValue)|\(item.id)"
+            let nameKey = "\(platform.rawValue)|name|\(item.name)"
+            guard !seen.contains(key), !seen.contains(nameKey) else { continue }
+            seen.insert(nameKey)
+            append(ProfilePlaylistEntry(
+                id: "official|\(key)", name: item.name,
+                coverURL: item.coverURL,
+                subtitle: item.trackCount > 0 ? "\(item.trackCount) 首" : "收藏歌单",
+                platform: platform, destination: officialDestination(item),
+                kind: .official(item)), key: key)
+        }
+
+        for playlist in localStore.playlists {
+            append(ProfilePlaylistEntry(
+                id: "local|\(playlist.id.uuidString)", name: playlist.name,
+                coverURL: playlist.coverURL,
+                subtitle: playlist.tracks.isEmpty ? "本地歌单" : "\(playlist.tracks.count) 首",
+                platform: nil, destination: .localPlaylist(playlist.id),
+                kind: .local(playlist)), key: "local|\(playlist.id.uuidString)")
+        }
+
+        for item in favorites.items where item.kind == .playlist
+            && LibraryView.platform(forSource: item.source) == platform {
+            let key = "\(platform.rawValue)|\(item.providerID)"
+            let nameKey = "\(platform.rawValue)|name|\(item.name)"
+            guard !seen.contains(key), !seen.contains(nameKey),
+                  let destination = favoriteDestination(item) else { continue }
+            seen.insert(nameKey)
+            append(ProfilePlaylistEntry(
+                id: "favorite|\(item.id)", name: item.name,
+                coverURL: item.coverURL,
+                subtitle: "收藏歌单",
+                platform: platform, destination: destination,
+                kind: .favorite(item)), key: key)
+        }
+
+        return Array(entries.prefix(10))
+    }
+
+    private func cloudDestination(_ platform: LXCatalogPlatform,
+                                  _ summary: CachedPlaylistSummary) -> Destination {
+        switch platform {
+        case .wy:
+            return .playlist(Int(summary.id) ?? 0)
+        case .tx:
+            return .lxPlaylist(source: .tx, id: summary.id)
+        default:
+            return .accountPlaylist(AccountPlaylistRoute(
+                platform: platform, id: summary.id, name: summary.name,
+                coverURL: summary.coverURL, trackCount: summary.trackCount,
+                ownerId: summary.ownerId, isLiked: summary.isLiked))
+        }
+    }
+
+    private func officialDestination(_ item: OfficialCollectionsService.PlaylistItem) -> Destination {
+        if let gid = item.cloudGID {
+            return .accountPlaylist(AccountPlaylistRoute(
+                platform: .kg, id: gid, name: item.name,
+                coverURL: item.coverURL, trackCount: item.trackCount))
+        }
+        if item.source == .wy, let id = Int(item.id) { return .playlist(id) }
+        return .lxPlaylist(source: item.source, id: item.id)
+    }
+
+    private func favoriteDestination(_ item: FavoriteCollection) -> Destination? {
+        switch item.source.lowercased() {
+        case "wy", "163", "netease", "neteasecloudmusic", "cloudmusic":
+            return Int(item.providerID).map { Destination.playlist($0) }
+        case "kg", "kugou":
+            return .lxPlaylist(source: .kg, id: item.providerID)
+        case "tx", "qq", "qqmusic", "qq-music":
+            return .lxPlaylist(source: .tx, id: item.providerID)
+        case "sd", "soda", "qishui":
+            return .lxPlaylist(source: .sd, id: item.providerID)
+        default:
+            return nil
+        }
+    }
+
+    /// 横滑歌单长按菜单（统一口径，与资料库 playlistMenuModel
+    /// 同语义）：自己的云端/本地歌单无收藏星星，官方收藏与
+    /// 本地收藏走本地优先收藏切换。
+    private func profilePlaylistMenuModel(_ entry: ProfilePlaylistEntry) -> CollectionMenuModel {
+        let shareContent: OfficialShareContent
+        let isCollected: (@MainActor () -> Bool)?
+        let toggleCollect: (@MainActor () -> Void)?
+        let notInterested: (@MainActor () -> Void)?
+        switch entry.kind {
+        case .liked:
+            shareContent = OfficialShareContent(
+                url: nil, title: entry.name,
+                coverURL: entry.coverURL?.resizedImageURL(512),
+                fallbackText: entry.name)
+            isCollected = nil
+            toggleCollect = nil
+            notInterested = nil
+        case .local(let playlist):
+            shareContent = OfficialShareContent(
+                url: nil, title: entry.name,
+                coverURL: entry.coverURL?.resizedImageURL(512),
+                fallbackText: localStore.exportText(playlist))
+            isCollected = nil
+            toggleCollect = nil
+            notInterested = nil
+        case .netease(let playlist):
+            shareContent = OfficialShareLinkBuilder.playlistContent(
+                platform: .wy, id: String(playlist.id), title: entry.name,
+                coverURL: entry.coverURL?.resizedImageURL(512))
+            // 自己创建的歌单无收藏语义；订阅（收藏）的歌单
+            // 走本地优先收藏切换（与资料库同口径）。
+            if playlist.subscribed {
+                isCollected = {
+                    OfficialCollectionsService.entityDisplayCollected(
+                        kind: .playlist, platform: .wy,
+                        providerID: String(playlist.id), officialState: true)
+                }
+                toggleCollect = {
+                    let target = !OfficialCollectionsService.entityDisplayCollected(
+                        kind: .playlist, platform: .wy,
+                        providerID: String(playlist.id), officialState: true)
+                    OfficialCollectionsService.setEntityCollected(
+                        kind: .playlist, platform: .wy,
+                        providerID: String(playlist.id),
+                        name: playlist.name, coverURL: playlist.coverURL,
+                        subtitle: nil, collected: target)
+                }
+                notInterested = {
+                    NotInterestedStore.shared.markPlaylist(
+                        platform: .wy, id: String(playlist.id))
+                }
+            } else {
+                isCollected = nil
+                toggleCollect = nil
+                notInterested = nil
+            }
+        case .cloud(let platform, let summary):
+            shareContent = OfficialShareLinkBuilder.playlistContent(
+                platform: platform, id: summary.id, title: entry.name,
+                coverURL: entry.coverURL?.resizedImageURL(512))
+            isCollected = nil
+            toggleCollect = nil
+            notInterested = nil
+        case .official(let item):
+            let platform = entry.platform ?? item.source
+            shareContent = OfficialShareLinkBuilder.playlistContent(
+                platform: platform, id: item.id, title: entry.name,
+                coverURL: entry.coverURL?.resizedImageURL(512))
+            isCollected = {
+                OfficialCollectionsService.entityDisplayCollected(
+                    kind: .playlist, platform: platform, providerID: item.id,
+                    officialState: true)
+            }
+            toggleCollect = {
+                let target = !OfficialCollectionsService.entityDisplayCollected(
+                    kind: .playlist, platform: platform, providerID: item.id,
+                    officialState: true)
+                OfficialCollectionsService.setEntityCollected(
+                    kind: .playlist, platform: platform, providerID: item.id,
+                    name: item.name, coverURL: item.coverURL,
+                    subtitle: nil, collected: target)
+            }
+            notInterested = {
+                NotInterestedStore.shared.markPlaylist(platform: platform, id: item.id)
+            }
+        case .favorite(let item):
+            let platform = entry.platform ?? activeProfilePlatform
+            shareContent = OfficialShareLinkBuilder.playlistContent(
+                platform: platform, id: item.providerID, title: entry.name,
+                coverURL: entry.coverURL?.resizedImageURL(512))
+            isCollected = {
+                favorites.contains(kind: .playlist, source: item.source,
+                                   providerID: item.providerID)
+            }
+            toggleCollect = {
+                if favorites.contains(kind: .playlist, source: item.source,
+                                      providerID: item.providerID) {
+                    favorites.remove(item)
+                } else {
+                    favorites.setCollected(
+                        kind: .playlist, source: item.source,
+                        providerID: item.providerID, name: item.name,
+                        coverURL: item.coverURL, subtitle: item.subtitle,
+                        collected: true)
+                }
+            }
+            notInterested = nil
+        }
+        return CollectionMenuModel(
+            title: entry.name,
+            subtitle: entry.subtitle.isEmpty ? nil : entry.subtitle,
+            coverURL: entry.coverURL?.resizedImageURL(256),
+            destination: entry.destination,
+            shareContent: shareContent,
+            isCollected: isCollected,
+            toggleCollect: toggleCollect,
+            fetchTracks: { await fetchProfilePlaylistTracks(entry) },
+            notInterested: notInterested,
+            emptyTracksMessage: String(localized: "暂时无法读取这张歌单的歌曲"))
+    }
+
+    /// 菜单播放/随机取数（与资料库 fetchPlaylistTracks 同源）。
+    private func fetchProfilePlaylistTracks(_ entry: ProfilePlaylistEntry) async -> [Track] {
+        switch entry.kind {
+        case .liked:
+            return favorites.tracks.filter { OfficialCollectionsService.trackPlatform($0) == activeProfilePlatform }
+        case .local(let playlist):
+            return playlist.tracks
+        case .netease(let playlist):
+            return (try? await NeteaseAPI.playlistDetail(id: playlist.id))?.playlist.tracks ?? []
+        case .favorite(let item):
+            guard let platform = entry.platform else { return [] }
+            if platform == .wy, let id = Int(item.providerID) {
+                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+            }
+            return (try? await LXCatalogService.playlistDetail(
+                source: platform, id: item.providerID))?.tracks ?? []
+        case .cloud(let platform, let summary):
+            switch platform {
+            case .wy:
+                guard let id = Int(summary.id) else { return [] }
+                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+            case .tx:
+                return (try? await LXCatalogService.playlistDetail(source: .tx, id: summary.id))?.tracks ?? []
+            case .kg:
+                guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
+                        ?? KugouSessionStore.shared.cookie else { return [] }
+                let songs = (try? await KugouAPI.shared.cloudPlaylistSongs(id: summary.id, cookie: cookie)) ?? []
+                return songs.compactMap { AccountPlaylistsView.kugouTrack($0) }
+            case .sd:
+                guard let credential = QishuiSessionStore.shared.credential else { return [] }
+                return (try? await QishuiCatalogService.playlistDetail(
+                    id: summary.id, ownerId: summary.ownerId, limit: 1000,
+                    credential: credential))?.tracks ?? []
+            case .aggregate:
+                return []
+            }
+        case .official(let item):
+            switch item.source {
+            case .wy:
+                guard let id = Int(item.id) else { return [] }
+                return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
+            case .tx:
+                return (try? await LXCatalogService.playlistDetail(source: .tx, id: item.id))?.tracks ?? []
+            case .kg:
+                if let gid = item.cloudGID,
+                   let cookie = await KugouSessionStore.shared.cookieWithDevice()
+                       ?? KugouSessionStore.shared.cookie {
+                    let songs = (try? await KugouAPI.shared.cloudPlaylistSongs(id: gid, cookie: cookie)) ?? []
+                    return songs.compactMap { AccountPlaylistsView.kugouTrack($0) }
+                }
+                return (try? await LXCatalogService.playlistDetail(source: .kg, id: item.id))?.tracks ?? []
+            case .sd:
+                guard let credential = QishuiSessionStore.shared.credential else { return [] }
+                return (try? await QishuiCatalogService.playlistDetail(
+                    id: item.id, limit: 1000, credential: credential))?.tracks ?? []
+            case .aggregate:
+                return []
+            }
+        }
+    }
+
+    // MARK: - 收藏歌手横滑
+
+    /// 与推荐页关注歌手同口径：官方+本地合并、按最近
+    /// 播放歌手排序、大头像 84；「查看全部」进专属
+    /// 歌手列表页。
+    private var artistsRail: some View {
+        let entries = followedArtistEntries
+        return VStack(alignment: .leading, spacing: 4) {
+            HomeSectionHeader(title: "收藏歌手") {
+                NavigationLink(value: Destination.followedArtistsAll(activeProfilePlatform)) {
+                    Text("查看全部")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            if entries.isEmpty {
+                Text(railsSettled ? "还没有收藏的歌手" : "正在加载歌手…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+            } else {
+                HorizontalShelfRow(rowHeight: 122) {
+                    ForEach(Array(entries.prefix(12))) { entry in
+                        NavigationLink(value: entry.destination) {
+                            ArtistCircleCell(
+                                name: entry.name,
+                                avatarURL: entry.avatarURL?.resizedImageURL(256),
+                                subtitle: entry.subtitle,
+                                zoomSourceID: entry.destination.zoomSourceID,
+                                avatarSize: 84
+                            )
+                            .equatable()
+                        }
+                        .buttonStyle(.plain)
+                        .artistContextMenu(
+                            FollowedArtistEntry.menuModel(
+                                entry: entry, platform: activeProfilePlatform) {
+                                await loadRails()
+                            })
+                    }
+                }
+            }
+        }
+    }
+
+    private var followedArtistEntries: [FollowedArtistEntry] {
+        FollowedArtistEntry.merged(
+            platform: activeProfilePlatform,
+            official: officialCollections?.artists ?? [],
+            favoriteItems: favorites.items,
+            recentNames: playback.recentArtistNames)
+    }
+
+    /// 横滑数据加载：官方收藏（歌单+歌手同批）与报告
+    /// 并行；切平台由 platformHome 的 id 重建触发重跑，
+    /// 代次守卫防旧平台结果回写。
+    @MainActor
+    private func loadRails() async {
+        let platform = activeProfilePlatform
+        railsSettled = false
+        officialCollections = nil
+        async let report: Void = loadReport()
+        if OfficialCollectionsService.hasOfficialAccount(platform),
+           OfficialCollectionsService.isLoggedIn(platform) {
+            let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
+            guard activeProfilePlatform == platform else { return }
+            officialCollections = loaded
+        }
+        _ = await report
+        guard activeProfilePlatform == platform else { return }
+        railsSettled = true
+    }
+
+}
+/// 「我的」页全屏沉浸背景（#123）：以当前歌曲封面为整页
+/// 背景，复用详情页融合背景（封面模糊铺满 + 取色渐变 +
+/// 融合罩，种子图先画、主图分档解码 1024）。背景层自成
+/// 子树观察播放快照：切歌只重绘背景，内容层不陪跑；
+/// 明暗判定来自 ArtworkPalette 对封面小图的真实平均
+/// 亮度（brightness > 0.60 为浅），经 isLight 回报页面
+/// 翻转前景色。无当前歌曲时回退当前平台头像，头像也
+/// 没有时融合背景自带中性渐变兜底。
+private struct MyProfileImmersiveBackground: View {
+    let fallbackAvatarURL: URL?
+    @Binding var isLight: Bool
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+
+    private var imageURL: URL? {
+        playback.currentTrack?.album.picUrl?.resizedImageURL(1024) ?? fallbackAvatarURL
+    }
+
+    var body: some View {
+        ArtistFusedBackground(imageURL: imageURL, isLight: $isLight)
+            .animation(.easeInOut(duration: 0.5), value: imageURL)
+    }
+}
+
+/// 完整听歌报告页（Destination.listeningReport）：报告卡
+/// 点按进入，内容与原「我的」页内嵌报告同一份
+/// ListeningReportContent（本机听歌记录口径不变）。
+struct ListeningReportPage: View {
+    @ObservedObject private var stats = ListeningStatsStore.shared
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                if stats.totalPlayCount == 0 {
+                    Text("还没有听歌记录，听几首歌后这里会生成你的报告")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                        .background(Color(.secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .padding(.horizontal, 16)
+                } else {
+                    ListeningReportContent(horizontalPadding: 16)
+                }
+                PlayerClearanceSpacer()
+            }
+            .padding(.top, 12)
+        }
+        .detailSoftTopScrollEdge()
+        .navigationTitle("听歌报告")
+        .navigationBarTitleDisplayMode(.inline)
+    }
 }
 
 private struct ListeningRibbon: View {

@@ -128,6 +128,7 @@ enum Destination: Hashable {
     case accountPlaylists
     case platformPlaylistsAll(LXCatalogPlatform)
     case listeningRank(LXCatalogPlatform)
+    case listeningReport
     case providerProfile(LXCatalogPlatform)
     case qishuiRecents(tracks: [Track])
     case homePlaylistsAll
@@ -166,7 +167,7 @@ enum Destination: Hashable {
         case .accountSync, .toplists, .collections, .cloud,
              .search, .localPlaylists, .neteaseSocial, .neteaseUser,
              .neteaseAccountPlaylists, .accountPlaylists,
-             .platformPlaylistsAll, .listeningRank, .providerProfile,
+             .platformPlaylistsAll, .listeningRank, .listeningReport, .providerProfile,
              .qishuiRecents, .homePlaylistsAll, .likedSimilarAll,
              .followedArtistsAll, .artistAllSongs, .artistAlbums,
              .lxArtistAllSongs:
@@ -610,6 +611,12 @@ struct AppDestinationsView<Content: View>: View {
         case .listeningRank(let platform):
             #if os(iOS)
             ListeningRankView(platform: platform)
+            #else
+            EmptyView()
+            #endif
+        case .listeningReport:
+            #if os(iOS)
+            ListeningReportPage()
             #else
             EmptyView()
             #endif

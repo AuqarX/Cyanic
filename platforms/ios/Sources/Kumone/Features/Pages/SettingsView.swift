@@ -1123,6 +1123,10 @@ struct SettingsView: View {
             Text("默认跟随系统；开启后保持最高刷新率，耗电会增加。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            Toggle("我的页沉浸背景", isOn: $settings.profileImmersiveBackground)
+            Text("以当前歌曲封面为「我的」页背景，文字与图标随封面明暗自适应；关闭后使用普通背景。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 #else
             Text("页面与标签栏设置在 iOS 上提供。")
                 .font(.caption)
@@ -1383,7 +1387,7 @@ struct SettingsView: View {
         "音乐插件源": "lx 音源 脚本 导入",
         "存储管理": "缓存 清理 下载 空间",
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
-        "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能",
+        "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能 我的页 沉浸 背景 封面",
         "通用": "主题 深色 浅色 外观 强调色 颜色 语言 字体 性能 发热 耗电 电池",
         "关于 Cyanic": "Cyanic Echo Music 版本 崩溃 卡死 免责声明 运行环境 诊断 日志"
     ]

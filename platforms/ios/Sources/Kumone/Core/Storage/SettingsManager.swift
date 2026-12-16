@@ -380,6 +380,7 @@ final class SettingsManager: ObservableObject {
         static let lockScreenImmersiveArtwork = "settings.lockScreenImmersiveArtwork"
         static let lockScreenAnimatedAutoPlay = "settings.lockScreenAnimatedAutoPlay"
         static let lockScreenAnimatedLowResolution = "settings.lockScreenAnimatedLowResolution"
+        static let profileImmersiveBackground = "settings.profileImmersiveBackground"
         #endif
         static let volume = "settings.volume"
         static let fmMode = "settings.fmMode"
@@ -514,6 +515,17 @@ final class SettingsManager: ObservableObject {
         }
     }
 
+    /// 「我的」页沉浸背景（#123 定版）：以当前歌曲封面为
+    /// 整页背景，前景色按封面明暗自适应；默认开，关时
+    /// 「我的」页回到系统底色与常规深浅配色。设置入口在
+    /// 设置「页面与标签栏」。
+    @Published var profileImmersiveBackground: Bool {
+        didSet {
+            UserDefaults.standard.set(profileImmersiveBackground,
+                                      forKey: Keys.profileImmersiveBackground)
+        }
+    }
+
     #endif
 
     /// Resolve gray tracks from third-party sources (UnblockNeteaseMusic-style).
@@ -604,6 +616,7 @@ final class SettingsManager: ObservableObject {
         lockScreenImmersiveArtwork = defaults.object(forKey: Keys.lockScreenImmersiveArtwork) as? Bool ?? true
         lockScreenAnimatedArtworkAutoPlay = defaults.object(forKey: Keys.lockScreenAnimatedAutoPlay) as? Bool ?? true
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false
+        profileImmersiveBackground = defaults.object(forKey: Keys.profileImmersiveBackground) as? Bool ?? true
         #endif
         enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? false
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
@@ -669,6 +682,7 @@ final class SettingsManager: ObservableObject {
         lockScreenImmersiveArtwork = defaults.object(forKey: Keys.lockScreenImmersiveArtwork) as? Bool ?? true
         lockScreenAnimatedArtworkAutoPlay = defaults.object(forKey: Keys.lockScreenAnimatedAutoPlay) as? Bool ?? true
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false
+        profileImmersiveBackground = defaults.object(forKey: Keys.profileImmersiveBackground) as? Bool ?? true
 #endif
         enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? false
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
