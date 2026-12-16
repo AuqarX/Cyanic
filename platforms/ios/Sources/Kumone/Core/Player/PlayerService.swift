@@ -1166,6 +1166,21 @@ final class PlayerService: ObservableObject {
     }
 #endif
 
+    /// Mid-playback stall recovery (#125): a position frozen ≥8 s
+    /// while playing (away from the end, not seeking) hands the
+    /// track to retryAfterBadSource — reject the URL, re-resolve,
+    /// resume at the frozen position (≤4 rounds, then skip/stop
+    /// with the real reason; never a silent freeze).
+    private var stallLastPosition: TimeInterval = -1
+    private var stallFrozenSince: Date?
+    private var stallRecoverySuppressedUntil: Date = .distantPast
+    /// Standby player pre-buffering the handoff-prepared item so
+    /// the end-of-track swap starts from buffered audio (#125).
+    private var standbyPlayer: AVPlayer?
+    /// Last handoff preparation duration; widens the next prepare
+    /// window when resolutions run slow.
+    private var lastPrepareDuration: TimeInterval = 0
+
     func availableQualitiesForCurrentTrack(forceRefresh: Bool = false) async -> [AudioQuality] {
         guard let track = currentTrack else { return [] }
         let trackKey = track.playbackKey
@@ -2210,6 +2225,8 @@ final class PlayerService: ObservableObject {
             NowPlayingManager.shared.updateMetadata(for: track, duration: itemSeconds)
             if progress > itemSeconds { progress = itemSeconds }
         }
+
+        updateStallRecovery(position: seconds)
 
         // Background handoff upkeep runs on the corrected duration:
         // pre-resolve the next track inside the last 20 s, arm the
@@ -3632,6 +3649,66 @@ final class PlayerService: ObservableObject {
     }
 #endif
 
+    /// Mid-playback stall watchdog (#125): a position frozen for
+    /// ≥8 s while playing (not seeking/scrubbing, not within 2 s
+    /// of the end) means the current direct link died or the CDN
+    /// stalled. Recovery reuses retryAfterBadSource (reject URL,
+    /// re-resolve, resume at the frozen position, ≤4 rounds then
+    /// skip/stop with reason). Suppressed for 20 s after each
+    /// trigger so the re-resolve gets room to land.
+    private func updateStallRecovery(position: TimeInterval) {
+        guard isPlaying, backendHasItem, let track = currentTrack,
+              lyricSeekTarget == nil, !isRestoringSeek, !isScrubbing,
+              duration > 0, position < duration - 2 else {
+            stallLastPosition = position
+            stallFrozenSince = nil
+            return
+        }
+        if abs(position - stallLastPosition) > 0.3 {
+            stallLastPosition = position
+            stallFrozenSince = nil
+            return
+        }
+        guard Date() >= stallRecoverySuppressedUntil else { return }
+        if stallFrozenSince == nil {
+            stallFrozenSince = Date()
+            return
+        }
+        guard let since = stallFrozenSince,
+              Date().timeIntervalSince(since) >= 8 else { return }
+        stallFrozenSince = nil
+        stallRecoverySuppressedUntil = Date().addingTimeInterval(20)
+#if os(iOS)
+        let stalledURL = currentResolvedURL
+#else
+        let stalledURL: URL? = engine.currentItem?.asset is AVURLAsset
+            ? (engine.currentItem?.asset as? AVURLAsset)?.url : nil
+#endif
+        DiagnosticLogStore.shared.append(
+            level: .warning, category: "播放卡住",
+            message: "《\(track.name)》播放卡住，自动换源续播",
+            detail: [
+                String(format: "卡住位置 %.1f / %.1f 秒", position, duration),
+#if os(iOS)
+                "播放链：\(activeBackend == .engine ? "engine" : "player")",
+#endif
+                "地址主机：\(stalledURL?.host ?? "-")",
+                "处理：拒绝当前地址、重新解析并从卡住位置续播（上限四轮）",
+            ].joined(separator: "\n"))
+        if let url = stalledURL {
+            retryAfterBadSource(track: track, url: url,
+                                generation: resolveGeneration,
+                                reason: "播放卡住（8 秒无进度）")
+        } else {
+            // No resolved URL on record (local file path): restart
+            // the same track at the frozen position.
+            startPlaying(track, indexUnchanged: true,
+                         resumeAt: position > 3 ? position : nil,
+                         preserveTrackQualityOverride: true,
+                         autoAdvance: currentStartWasAutoAdvance)
+        }
+    }
+
     /// Per-tick handoff upkeep, driven by the shared position tick
     /// (AVPlayer periodic observer / engine ticker): start the next
     /// track's pre-resolve inside the last 20 s, arm the end
@@ -3646,10 +3723,16 @@ final class PlayerService: ObservableObject {
 #endif
         let remaining = duration - position
         guard remaining > 0 else { return }
-        // With crossfade on, the next track must be ready
-        // before the overlap starts: preparation begins at
-        // crossfade duration + margin instead of the last 20 s.
-        let prepareWindow = crossfadeEnabled ? max(20, crossfadeDuration + 8) : 20
+        // Preparation window (#125): base 40 s, widened when the
+        // last preparation ran slow (dynamic lead time instead of
+        // a fixed slice), and never shorter than the crossfade
+        // overlap + margin. The LX cache pre-resolve for the next
+        // two entries already runs from track start; this window
+        // covers the full stream resolve + item pre-buffer.
+        let dynamicBase = max(40, lastPrepareDuration * 2 + 12)
+        let prepareWindow = crossfadeEnabled
+            ? max(dynamicBase, crossfadeDuration + 12)
+            : dynamicBase
         if remaining <= prepareWindow {
             schedulePreResolveIfNeeded(remaining: remaining)
             if crossfadeEnabled { preCaptureCrossfadeTail() }
@@ -3724,15 +3807,27 @@ final class PlayerService: ObservableObject {
                     ? AVURLAsset(url: stream.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
                     : AVURLAsset(url: stream.url)
                 let item = AVPlayerItem(asset: asset)
-                item.preferredForwardBufferDuration = 20
+                item.preferredForwardBufferDuration = 30
                 avAsset = asset
                 avItem = item
                 // Warm the asset (manifest / headers / first range)
                 // so the item is playable the moment it is swapped in.
                 _ = try? await asset.load(.isPlayable)
+                // Pre-buffer in a standby player (#125): an item
+                // only accumulates forward buffer while attached
+                // to a player, so the prepared item waits paused
+                // in the standby and the end-of-track swap starts
+                // from buffered audio instead of a cold range
+                // request. Detached again at consume time.
+                let standby = standbyPlayer ?? AVPlayer()
+                standbyPlayer = standby
+                standby.volume = 0
+                standby.replaceCurrentItem(with: item)
+                standby.pause()
             }
 #endif
             guard preResolveTargetKey == key else { return }
+            lastPrepareDuration = Date().timeIntervalSince(startedAt)
             preparedNext = PreparedNext(
                 trackKey: key,
                 requestedQuality: requested,
@@ -3799,16 +3894,25 @@ final class PlayerService: ObservableObject {
             return nil
         }
         preparedNext = nil
+        // Detach the pre-buffered item from the standby player
+        // before the main engine adopts it (an item lives in one
+        // player at a time); buffered ranges ride along.
+        if let item = prepared.avItem, standbyPlayer?.currentItem === item {
+            standbyPlayer?.replaceCurrentItem(with: nil)
+        }
+        let buffered = prepared.avItem?.loadedTimeRanges.first
+            .map { $0.timeRangeValue.duration.seconds } ?? 0
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "衔接命中预解析：《\(track.name)》",
-            detail: "直接使用曲末前备好的地址起播，不再联网等待。")
+            detail: String(format: "直接使用曲末前备好的地址起播，不再联网等待。预缓冲 %.1f 秒。", buffered))
         return ConsumedPrepared(stream: prepared.stream,
                                 item: prepared.avItem, asset: prepared.avAsset)
     }
 
     private func dropPreparedNext() {
         preparedNext = nil
+        standbyPlayer?.replaceCurrentItem(with: nil)
 #if os(iOS)
         enginePlayer?.discardPrepared()
 #endif
