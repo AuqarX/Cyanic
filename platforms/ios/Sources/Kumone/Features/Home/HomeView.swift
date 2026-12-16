@@ -1539,7 +1539,7 @@ struct HomeView: View {
     private func standardHomeBody(width: CGFloat) -> some View {
         switch model.state {
         case .idle, .loading:
-            loadingBody
+            loadingBody(width: width)
         case .error(let message):
             ErrorStateView(message: message) {
                 Task { await loadCurrentHome(force: true) }
@@ -1752,8 +1752,12 @@ struct HomeView: View {
         let rowWidth = max(contentWidth - gap, 0)
         let heartbeatWidth = min(max(rowWidth * 0.42, 136), 164)
         let rowHeight = min(max(rowWidth * 0.40, 136), 156)
+        // 每日卡加高（#122）：恒比心动/LX 行高 40pt，
+        // 全宽不变；三卡区在滚动内容内排版，加高只向下
+        // 延伸，不盖大标题、不压下方板块。
+        let dailyHeight = rowHeight + 40
         return VStack(spacing: gap) {
-            dailyHeroCard
+            dailyHeroCard(height: dailyHeight)
             HStack(alignment: .top, spacing: gap) {
                 heartbeatHeroCard(height: rowHeight)
                     .frame(width: heartbeatWidth)
@@ -1779,7 +1783,7 @@ struct HomeView: View {
         isNetEaseHome ? account.isLoggedIn : !model.recommendTracks.isEmpty
     }
 
-    private var dailyHeroCard: some View {
+    private func dailyHeroCard(height: CGFloat) -> some View {
         ZStack(alignment: .bottomTrailing) {
             NavigationLink(value: Destination.daily) {
                 HeroPlayCard(
@@ -1791,7 +1795,7 @@ struct HomeView: View {
                     fallbackGradient: [Color(red: 0.16, green: 0.20, blue: 0.42),
                                        Color(red: 0.36, green: 0.24, blue: 0.62)],
                     platform: model.activePlatform,
-                    height: 150,
+                    height: height,
                     showsPlayGlyph: showsDailyPlayButton
                 )
                 .libraryZoomSource(Destination.daily.zoomSourceID)
@@ -2171,15 +2175,21 @@ struct HomeView: View {
         settings.homeRecommendationPlatform = platform
     }
 
-    private var loadingBody: some View {
-        VStack(alignment: .leading, spacing: 24) {
+    private func loadingBody(width: CGFloat) -> some View {
+        // 骨架尺寸与 heroCards 同公式，加载完成不跳动。
+        let gap: CGFloat = 10
+        let contentWidth = max(width - Theme.Layout.contentInset * 2, 0)
+        let rowWidth = max(contentWidth - gap, 0)
+        let heartbeatWidth = min(max(rowWidth * 0.42, 136), 164)
+        let rowHeight = min(max(rowWidth * 0.40, 136), 156)
+        return VStack(alignment: .leading, spacing: 24) {
             SkeletonView(cornerRadius: Theme.Radius.large)
-                .frame(height: 150)
-            HStack(spacing: 10) {
+                .frame(height: rowHeight + 40)
+            HStack(spacing: gap) {
                 SkeletonView(cornerRadius: Theme.Radius.large)
-                    .frame(width: 176, height: 176)
+                    .frame(width: heartbeatWidth, height: rowHeight)
                 SkeletonView(cornerRadius: Theme.Radius.large)
-                    .frame(height: 176)
+                    .frame(width: max(rowWidth - heartbeatWidth, 0), height: rowHeight)
             }
             SkeletonShelf()
             SkeletonShelf()
@@ -2210,8 +2220,8 @@ struct HeroPlayCard: View {
     var coverURL: URL?
     var fallbackGradient: [Color]
     let platform: LXCatalogPlatform
-    /// 卡片确切高度：由调用方定死（每日 150、心动/漫游
-    /// 正方形边长、热议 170）。卡面内部以 GeometryReader
+    /// 卡片确切高度：由调用方定死（每日卡恒高于心动/
+    /// 漫游行、心动/漫游同高）。卡面内部以 GeometryReader
     /// 按此高度约束封面图，绝不依赖父级 proposal——
     /// NavigationLink 标签拿到的是 ideal-size 提议，
     /// 只靠 frame(maxHeight:) 时方形封面会按宽度推出
@@ -2829,9 +2839,15 @@ struct RankedTrackRow: View, Equatable {
                     CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(256), maxPixelSize: 256)
                         .frame(width: coverSize, height: coverSize)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    // 序号字形照 #122 参考图：无衬线粗体窄体
+                    // 数字（1 无底脚、2/3 平切端），字高约
+                    // 歌名的 0.84 倍；SF 粗体 + condensed
+                    // 宽度最接近，比例字宽（非等宽数字）。
                     Text("\(rank)")
-                        .font(.system(size: 20, weight: .bold))
+                        .font(.system(size: 20, weight: .bold).width(.condensed))
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(track.name)

@@ -853,22 +853,46 @@ struct DiscoverView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                 }
-                .frame(height: 120)
-                .padding(.horizontal, Theme.Layout.contentInset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .aspectRatio(1.77, contentMode: .fit)
+                .containerRelativeFrame(.horizontal) { length, _ in
+                    min(max(length - Theme.Layout.contentInset * 2 - 20, 0), 560)
+                }
+                .padding(.leading, Theme.Layout.contentInset)
+                .padding(.vertical, 4)
             } else if filteredDynamics.isEmpty {
                 Text("暂时没有获取到各平台的新歌与新专辑动态")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
-                    .frame(height: 120)
-                    .padding(.horizontal, Theme.Layout.contentInset)
-            } else {
-                HorizontalShelfRow(rowHeight: 212) {
-                    ForEach(filteredDynamics) { item in
-                        dynamicCard(item)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .aspectRatio(1.77, contentMode: .fit)
+                    .containerRelativeFrame(.horizontal) { length, _ in
+                        min(max(length - Theme.Layout.contentInset * 2 - 20, 0), 560)
                     }
-                }
+                    .padding(.leading, Theme.Layout.contentInset)
+                    .padding(.vertical, 4)
+            } else {
+                dynamicsRail
             }
         }
+    }
+
+    /// 动态横幅轨（#122）：一卡近一屏宽、下一卡露边，
+    /// 横滑吸附对齐；卡高由卡面 1.77:1 宽高比决定。
+    /// 边距走 contentMargins：每卡吸附后左距恒为 contentInset。
+    private var dynamicsRail: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 12) {
+                ForEach(filteredDynamics) { item in
+                    dynamicCard(item)
+                }
+            }
+            .scrollTargetLayout()
+            .padding(.vertical, 4)
+        }
+        .scrollTargetBehavior(.viewAligned)
+        .contentMargins(.horizontal, Theme.Layout.contentInset, for: .scrollContent)
+        .compatScrollClipDisabled()
     }
 
     @ViewBuilder
@@ -907,47 +931,67 @@ struct DiscoverView: View {
         }
     }
 
+    /// 动态横幅卡（#122）：封面铺满全宽横幅，底部渐隐
+    /// 叠标题/类型/歌手/时间，平台标识右上。宽高比照
+    /// 官方横幅参考图实测约 1.77:1；卡宽为屏宽减边距
+    /// 再留露边，宽屏上限 560pt 不无限拉高。
     private struct DynamicCardBody: View {
         let item: MusicDynamicItem
 
         var body: some View {
-            VStack(alignment: .leading, spacing: 6) {
-                ZStack(alignment: .topTrailing) {
-                    CachedAsyncImage(url: item.coverURL?.resizedImageURL(480), maxPixelSize: 480)
-                        .frame(width: 148, height: 148)
+            GeometryReader { geometry in
+                ZStack(alignment: .bottomLeading) {
+                    CachedAsyncImage(url: item.coverURL?.resizedImageURL(1024), maxPixelSize: 1024)
+                        .frame(width: geometry.size.width, height: geometry.size.height)
                         .clipped()
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-                        )
                         .libraryZoomSource(item.destination?.zoomSourceID)
-                    PlatformGlyph(platform: item.platform, size: 16)
+                    LinearGradient(colors: [.clear, .black.opacity(0.78)],
+                                   startPoint: UnitPoint(x: 0.5, y: 0.42), endPoint: .bottom)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            Text(item.kind.label)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Text(item.subtitle)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .lineLimit(1)
+                        }
+                        if let timeText = item.timeText {
+                            Text(timeText)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    PlatformGlyph(platform: item.platform, size: 18)
                         .foregroundStyle(.white)
-                        .padding(5)
-                        .background(.black.opacity(0.35), in: Circle())
                         .padding(6)
+                        .background(.black.opacity(0.35), in: Circle())
+                        .padding(10)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 }
-                Text(item.title)
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                HStack(spacing: 4) {
-                    Text(item.kind.label)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                    Text(item.subtitle)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Text(item.timeText ?? " ")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
+                )
+                .contentShape(Rectangle())
+                .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
             }
-            .frame(width: 148, alignment: .leading)
-            .contentShape(Rectangle())
+            .aspectRatio(1.77, contentMode: .fit)
+            .containerRelativeFrame(.horizontal) { length, _ in
+                // length 已扣除轨的 contentMargins，再留 20pt 给下一卡露边。
+                min(max(length - 20, 0), 560)
+            }
         }
     }
 
@@ -1041,8 +1085,8 @@ struct DiscoverView: View {
         }
         dynamics = merged
         dynamicsLoaded = true
-        ImageCache.prefetch(urls: merged.prefix(12).compactMap { $0.coverURL?.resizedImageURL(480) },
-                            maxPixelSize: 480)
+        ImageCache.prefetch(urls: merged.prefix(12).compactMap { $0.coverURL?.resizedImageURL(1024) },
+                            maxPixelSize: 1024)
     }
 
     /// 官方新歌榜前 8 首（QQ/酷狗/汽水的新歌动态来源，
