@@ -805,6 +805,7 @@ struct DiscoverView: View {
         lxCharts.first ?? home.lxToplists.first
     }
 
+    @MainActor
     private func netEaseHeroSection(_ chart: ToplistItem) -> some View {
         ZStack(alignment: .bottomTrailing) {
             NavigationLink(value: Destination.toplist(chart.id)) {
@@ -922,6 +923,7 @@ struct DiscoverView: View {
         .padding(.vertical, 4)
     }
 
+    @MainActor
     private func netEaseChartCard(_ chart: ToplistItem) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             NavigationLink(value: Destination.toplist(chart.id)) {
@@ -1408,6 +1410,7 @@ struct DiscoverView: View {
 
     // MARK: - 长按菜单模型（统一轮）
 
+    @MainActor
     private func plazaMenuModel(_ item: DiscoverViewModel.Item) -> CollectionMenuModel {
         switch item {
         case .playlist(let playlist):

@@ -2539,6 +2539,7 @@ struct NetEasePlaylistCard: View, Equatable {
 
 extension CollectionMenuModel {
     /// 私人雷达卡菜单：官方歌单实体，与网易云歌单同口径。
+    @MainActor
     static func radarPlaylist(_ radar: HomeViewModel.RadarPlaylist) -> CollectionMenuModel {
         netEasePlaylist(id: radar.id, name: radar.title, coverURL: radar.coverURL,
                         subtitle: radar.subtitle, detail: nil,

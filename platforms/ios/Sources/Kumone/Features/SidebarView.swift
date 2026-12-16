@@ -103,6 +103,7 @@ struct SidebarView: View {
 
     /// 侧栏歌单菜单模型：收藏切换后刷新账号歌单列表，
     /// 与统一菜单前的「取消收藏」行为一致（列表即时更新）。
+    @MainActor
     private func sidebarPlaylistModel(_ playlist: PlaylistSummary) -> CollectionMenuModel {
         var model = CollectionMenuModel.netEasePlaylist(playlist)
         if let toggle = model.toggleCollect {
@@ -114,6 +115,7 @@ struct SidebarView: View {
         return model
     }
 
+    @MainActor
     private func playlistRow(_ playlist: PlaylistSummary) -> some View {
         SidebarPlaylistRow(
             playlist: playlist,

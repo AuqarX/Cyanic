@@ -98,6 +98,11 @@ struct EntityPreviewHeader: View {
 /// 退回 album.id 数字形态；专辑名为空时不给目标
 /// （不编造）。
 enum TrackMenuDestinations {
+    /// 平台判定走 OfficialCollectionsService（@MainActor
+    /// 枚举）的 trackPlatform，故本解析链整体标 @MainActor；
+    /// 调用点均在菜单构建/呈现的 MainActor 上下文，判定
+    /// 结果与时机不变。
+    @MainActor
     static func platform(for track: Track) -> LXCatalogPlatform? {
         if let platform = OfficialCollectionsService.trackPlatform(track) {
             return platform
@@ -110,6 +115,7 @@ enum TrackMenuDestinations {
         return nil
     }
 
+    @MainActor
     static func albumDestination(for track: Track) -> Destination? {
         guard let platform = platform(for: track) else { return nil }
         switch platform {
@@ -131,6 +137,7 @@ enum TrackMenuDestinations {
         }
     }
 
+    @MainActor
     static func artistDestination(for track: Track) -> Destination? {
         guard let platform = platform(for: track),
               let artist = track.artists.first,
@@ -149,6 +156,7 @@ enum TrackMenuDestinations {
     }
 
     /// 预览头点按目标：专辑优先，其次艺人。
+    @MainActor
     static func previewDestination(for track: Track) -> Destination? {
         albumDestination(for: track) ?? artistDestination(for: track)
     }
@@ -162,6 +170,7 @@ enum TrackMenuDestinations {
 /// 歌手优先（与自动续播同款种子逻辑）。本地/未知来源
 /// 无相似来源，canMakeRadio 为假、菜单项置灰。
 enum TrackRadio {
+    @MainActor
     static func canMakeRadio(for track: Track) -> Bool {
         TrackMenuDestinations.platform(for: track) != nil
     }
@@ -269,6 +278,7 @@ struct TrackCreditsSheet: View {
         }
     }
 
+    @MainActor
     private var sourceText: String {
         if let platform = TrackMenuDestinations.platform(for: track) {
             return platform.displayName
@@ -643,6 +653,10 @@ extension View {
 extension CollectionMenuModel {
     /// 网易云歌单（推荐/雷达/榜单共用）。自己的歌单不
     /// 显示星星与减少建议；收藏走本地优先实体收藏。
+    /// 工厂标 @MainActor：菜单模型在各页 body（MainActor）
+    /// 构建，「自己的歌单」判定需读 AccountStore.profile，
+    /// 构建时机与判定结果不变。
+    @MainActor
     static func netEasePlaylist(_ playlist: PlaylistSummary) -> CollectionMenuModel {
         netEasePlaylist(id: playlist.id, name: playlist.name,
                         coverURL: playlist.coverURL,
@@ -653,12 +667,17 @@ extension CollectionMenuModel {
                         officialSubscribed: playlist.subscribed)
     }
 
+    @MainActor
     static func netEasePlaylist(id: Int, name: String, coverURL: String?,
                                 subtitle: String?, detail: String?,
                                 creatorUserID: Int?, creatorName: String?,
                                 officialSubscribed: Bool?) -> CollectionMenuModel {
+        // profile 先在 MainActor 上下文取值存 let，再进
+        // && 的 autoclosure 比较（autoclosure 非隔离，不能
+        // 在其中引用 MainActor 隔离属性）。
+        let currentUserID = AccountStore.shared.profile?.userId
         let isOwn = creatorUserID != nil
-            && creatorUserID == AccountStore.shared.profile?.userId
+            && creatorUserID == currentUserID
         let isCollected: (@MainActor () -> Bool)?
         let toggleCollect: (@MainActor () -> Void)?
         let notInterested: (@MainActor () -> Void)?
@@ -706,6 +725,7 @@ extension CollectionMenuModel {
     }
 
     /// 网易云官方榜单（歌单实体）。
+    @MainActor
     static func toplist(_ toplist: ToplistItem) -> CollectionMenuModel {
         netEasePlaylist(id: toplist.id, name: toplist.name,
                         coverURL: toplist.coverImgUrl,
