@@ -1350,10 +1350,10 @@ struct SearchView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
                 Text("搜索历史")
-                    .font(.title3.weight(.semibold))
+                    .font(AppFont.font(.title3, weight: .semibold))
                 Spacer()
                 Button("清空") { history.clear() }
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             }
 
@@ -1365,7 +1365,7 @@ struct SearchView: View {
                         performSearch(item)
                     } label: {
                         Text(item)
-                            .font(.system(size: 16))
+                            .font(AppFont.font(size: 16))
                             .lineLimit(1)
                             .padding(.horizontal, 15)
                             .frame(minHeight: 38)
@@ -1413,7 +1413,7 @@ struct SearchView: View {
                         PlatformGlyph(platform: model.hotPlatform, size: 21)
                             .foregroundStyle(.primary)
                         Text("热搜词")
-                            .font(.title3.weight(.semibold))
+                            .font(AppFont.font(.title3, weight: .semibold))
                             .foregroundStyle(.primary)
                         Image(systemName: "chevron.up.chevron.down")
                             .font(.system(size: 11, weight: .semibold))
@@ -1424,7 +1424,7 @@ struct SearchView: View {
                 .accessibilityLabel("切换热搜平台，当前\(model.hotPlatform.displayName)")
                 Spacer()
                 Text(model.hotPlatform.displayName)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
 
@@ -1435,10 +1435,10 @@ struct SearchView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Text("\(index + 1)")
-                                .font(.system(size: 13, weight: .bold).monospacedDigit())
+                                .font(AppFont.font(size: 13, weight: .bold).monospacedDigit())
                                 .foregroundStyle(index < 3 ? Theme.accent : .secondary)
                             Text(keyword)
-                                .font(.system(size: 16))
+                                .font(AppFont.font(size: 16))
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, 15)
@@ -1471,7 +1471,7 @@ struct SearchView: View {
     private var platformRow: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("音乐平台")
-                .font(.subheadline.weight(.medium))
+                .font(AppFont.font(.subheadline, weight: .medium))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, Theme.Layout.contentInset)
 
@@ -1484,7 +1484,7 @@ struct SearchView: View {
                             HStack(spacing: 6) {
                                 PlatformGlyph(platform: platform, size: 16)
                                 Text(platform.displayName)
-                                    .font(.system(size: 13,
+                                    .font(AppFont.font(size: 13,
                                                   weight: model.platform == platform ? .bold : .medium))
                             }
                             .foregroundStyle(model.platform == platform ? .white : .primary)
@@ -1551,7 +1551,7 @@ struct SearchView: View {
             HStack(spacing: 8) {
                 ProgressView()
                 Text("加载更多…")
-                    .font(.footnote)
+                    .font(AppFont.font(.footnote))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
@@ -1571,9 +1571,9 @@ struct SearchView: View {
                 .font(.system(size: 34, weight: .medium))
                 .foregroundStyle(Theme.accent)
             Text("搜索暂时不可用")
-                .font(.headline)
+                .font(AppFont.font(.headline))
             Text(message)
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             Button("重新搜索") {
@@ -1741,12 +1741,12 @@ struct SearchView: View {
             Image(systemName: "exclamationmark.circle")
                 .foregroundStyle(.secondary)
             Text(message)
-                .font(.footnote)
+                .font(AppFont.font(.footnote))
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
             Spacer(minLength: 8)
             Button("重试", action: retry)
-                .font(.footnote.weight(.semibold))
+                .font(AppFont.font(.footnote, weight: .semibold))
                 .foregroundStyle(Theme.accent)
         }
         .padding(.horizontal, 14)
@@ -2266,13 +2266,15 @@ private struct SearchFlowLayout: Layout {
 /// 菜单状态字段；菜单闭包不参与比较（菜单内容在呈现时
 /// 按当前存储状态构建，与 TrackRow 同口径）。
 private struct SearchArtistCard<Menu: View>: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let artist: SearchViewModel.ArtistResult
     let destination: Destination
     let isFollowed: Bool
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchArtistCard, rhs: SearchArtistCard) -> Bool {
-        lhs.artist == rhs.artist
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.artist == rhs.artist
             && lhs.destination == rhs.destination
             && lhs.isFollowed == rhs.isFollowed
     }
@@ -2300,7 +2302,7 @@ private struct SearchArtistCard<Menu: View>: View, Equatable {
                 .overlay(Circle().stroke(.white.opacity(0.16), lineWidth: 1))
                 .libraryZoomSource(destination.zoomSourceID)
                 Text(artist.name)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(AppFont.font(size: 13, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
             }
@@ -2320,13 +2322,15 @@ private struct SearchArtistCard<Menu: View>: View, Equatable {
 }
 
 private struct SearchAlbumCard<Menu: View>: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let album: SearchViewModel.AlbumResult
     let destination: Destination
     let isCollected: Bool
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchAlbumCard, rhs: SearchAlbumCard) -> Bool {
-        lhs.album == rhs.album
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.album == rhs.album
             && lhs.destination == rhs.destination
             && lhs.isCollected == rhs.isCollected
     }
@@ -2352,13 +2356,15 @@ private struct SearchAlbumCard<Menu: View>: View, Equatable {
 }
 
 private struct SearchPlaylistCard<Menu: View>: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let playlist: LXPlaylistSummary
     let destination: Destination
     let isCollected: Bool
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchPlaylistCard, rhs: SearchPlaylistCard) -> Bool {
-        lhs.playlist == rhs.playlist
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.playlist == rhs.playlist
             && lhs.destination == rhs.destination
             && lhs.isCollected == rhs.isCollected
     }
@@ -2386,13 +2392,15 @@ private struct SearchPlaylistCard<Menu: View>: View, Equatable {
 }
 
 private struct SearchArtistRow<Menu: View>: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let artist: SearchViewModel.ArtistResult
     let destination: Destination
     let isFollowed: Bool
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchArtistRow, rhs: SearchArtistRow) -> Bool {
-        lhs.artist == rhs.artist
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.artist == rhs.artist
             && lhs.destination == rhs.destination
             && lhs.isFollowed == rhs.isFollowed
     }
@@ -2416,7 +2424,7 @@ private struct SearchArtistRow<Menu: View>: View, Equatable {
                 .frame(width: 50, height: 50)
                 .libraryZoomSource(destination.zoomSourceID)
                 Text(artist.name)
-                    .font(.system(size: 16))
+                    .font(AppFont.font(size: 16))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
@@ -2437,13 +2445,15 @@ private struct SearchArtistRow<Menu: View>: View, Equatable {
 }
 
 private struct SearchAlbumRow<Menu: View>: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let album: SearchViewModel.AlbumResult
     let destination: Destination
     let isCollected: Bool
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchAlbumRow, rhs: SearchAlbumRow) -> Bool {
-        lhs.album == rhs.album
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.album == rhs.album
             && lhs.destination == rhs.destination
             && lhs.isCollected == rhs.isCollected
     }
@@ -2460,11 +2470,11 @@ private struct SearchAlbumRow<Menu: View>: View, Equatable {
                 .libraryZoomSource(destination.zoomSourceID)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(album.name)
-                        .font(.system(size: 16))
+                        .font(AppFont.font(size: 16))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(album.artistName)
-                        .font(.system(size: 13))
+                        .font(AppFont.font(size: 13))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -2485,13 +2495,15 @@ private struct SearchAlbumRow<Menu: View>: View, Equatable {
 }
 
 private struct SearchPlaylistRow<Menu: View>: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let playlist: LXPlaylistSummary
     let destination: Destination
     let isCollected: Bool
     @ViewBuilder var menu: () -> Menu
 
     static func == (lhs: SearchPlaylistRow, rhs: SearchPlaylistRow) -> Bool {
-        lhs.playlist == rhs.playlist
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.playlist == rhs.playlist
             && lhs.destination == rhs.destination
             && lhs.isCollected == rhs.isCollected
     }
@@ -2508,13 +2520,13 @@ private struct SearchPlaylistRow<Menu: View>: View, Equatable {
                 .libraryZoomSource(destination.zoomSourceID)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(playlist.name)
-                        .font(.system(size: 16))
+                        .font(AppFont.font(size: 16))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text([playlist.author,
                           playlist.playCount > 0 ? "\(playlist.playCount) 次播放" : nil]
                         .compactMap { $0 }.joined(separator: " · "))
-                        .font(.system(size: 13))
+                        .font(AppFont.font(size: 13))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -2623,9 +2635,9 @@ private struct SearchArtistInfoSheet: View {
                         .frame(width: 72, height: 72)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(artist.name)
-                                .font(.title3.weight(.semibold))
+                                .font(AppFont.font(.title3, weight: .semibold))
                             Text(artist.source.displayName)
-                                .font(.footnote)
+                                .font(AppFont.font(.footnote))
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -2636,11 +2648,11 @@ private struct SearchArtistInfoSheet: View {
                             .frame(maxWidth: .infinity, minHeight: 120)
                     } else if let brief, !brief.isEmpty {
                         Text(brief)
-                            .font(.body)
+                            .font(AppFont.font(.body))
                             .lineSpacing(4)
                     } else {
                         Text("暂无该歌手的简介")
-                            .font(.body)
+                            .font(AppFont.font(.body))
                             .foregroundStyle(.secondary)
                     }
                 }

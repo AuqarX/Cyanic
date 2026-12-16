@@ -66,7 +66,7 @@ struct StandardLyricsView: View {
                 .onTapGesture { onToggleInterface?() }
         } else {
             Text(verbatim: errorMessage ?? L10n.string("ui.lyrics.empty"))
-                .font(.title3.weight(.semibold))
+                .font(AppFont.font(.title3, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -263,6 +263,7 @@ struct StandardLyricsView: View {
 /// actually changed; the word-by-word TimelineView lives only on the
 /// current row and non-current rows stay fully static.
 private struct StandardLyricRowView: View, Equatable {
+    var fontVersion: Int = AppFont.version
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Environment(\.effectiveLyricsRefreshRate) private var effectiveLyricsRefreshRate
     @Environment(\.scenePhase) private var scenePhase
@@ -287,7 +288,8 @@ private struct StandardLyricRowView: View, Equatable {
     let onTap: () -> Void
 
     static func == (lhs: StandardLyricRowView, rhs: StandardLyricRowView) -> Bool {
-        lhs.line == rhs.line
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.line == rhs.line
             && lhs.isCurrent == rhs.isCurrent
             && lhs.baseFontSize == rhs.baseFontSize
             && lhs.currentFontSize == rhs.currentFontSize
@@ -321,7 +323,7 @@ private struct StandardLyricRowView: View, Equatable {
         VStack(alignment: alignment.horizontalAlignment, spacing: 4) {
             if showsRomanization, let romanization = line.romanization {
                 Text(verbatim: romanization)
-                    .font(.system(size: romanizationFontSize))
+                    .font(AppFont.font(size: romanizationFontSize))
                     .foregroundStyle(.secondary)
                     .opacity(romanizationOpacity)
                     .multilineTextAlignment(alignment.textAlignment)
@@ -334,7 +336,7 @@ private struct StandardLyricRowView: View, Equatable {
 
             if showsTranslation, let translation = line.translation {
                 Text(verbatim: translation)
-                    .font(.system(size: translationFontSize))
+                    .font(AppFont.font(size: translationFontSize))
                     .foregroundStyle(.secondary)
                     .opacity(translationOpacity)
                     .multilineTextAlignment(alignment.textAlignment)
@@ -371,12 +373,12 @@ private struct StandardLyricRowView: View, Equatable {
                 let playbackTime = player.estimatedProgress(at: timeline.date)
                     + advanceTime
                 Text(wordByWordText(at: playbackTime))
-                    .font(.system(size: currentFontSize, weight: .semibold))
+                    .font(AppFont.font(size: currentFontSize, weight: .semibold))
             }
         } else {
             Text(verbatim: line.text)
                 .font(
-                    .system(
+                    AppFont.font(
                         size: isCurrent ? currentFontSize : baseFontSize,
                         weight: isCurrent ? .semibold : .regular
                     )

@@ -217,7 +217,7 @@ struct DynamicIslandProgressRing: View {
             HStack(spacing: 5) {
                 icon
                 Text("Cyanic")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(AppFont.font(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
             }
         }

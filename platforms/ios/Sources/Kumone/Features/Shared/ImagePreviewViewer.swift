@@ -125,7 +125,7 @@ struct ImagePreviewViewer: View {
 
                 if let title = image.title, !title.isEmpty {
                     Text(title)
-                        .font(.footnote)
+                        .font(AppFont.font(.footnote))
                         .foregroundStyle(.white.opacity(0.7))
                         .padding(.bottom, 20)
                 }

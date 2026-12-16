@@ -5,7 +5,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 
-/// 用户导入的第三方字体。只作用于界面文字，不改系统控件自己的字重。
+/// 用户导入的第三方字体。导入后经 AppFont 统一解析
+/// 覆盖全软件文字（build126 真全局）；系统菜单、分享
+/// 面板、键盘与锁屏 Live Activity 属系统渲染，不在
+/// 覆盖面内。单曲行序号数字固定 OPPO Sans，不随导入
+/// 字体变化。
 @MainActor
 final class AppFontStore {
     static let shared = AppFontStore()
@@ -21,15 +25,31 @@ final class AppFontStore {
         guard let data = try? Data(contentsOf: url),
               let provider = CGDataProvider(data: data as CFData),
               let cgFont = CGFont(provider),
-              let name = cgFont.postScriptName as String? else { return nil }
+              let name = cgFont.postScriptName as String?,
+              !name.isEmpty else { return nil }
+        // Validate before persisting: registration must
+        // succeed and the face must resolve, otherwise the
+        // file is rejected and the current font stays.
+        var registerError: Unmanaged<CFError>?
+        let registered = CTFontManagerRegisterGraphicsFont(
+            cgFont, &registerError
+        )
+        registerError?.release()
+        // Re-registering an already-registered face
+        // returns false; if the name resolves, the font
+        // is usable and the import counts as success.
+        _ = registered
+        guard UIFont(name: name, size: 12) != nil else {
+            return nil
+        }
         do {
             try data.write(to: fontURL, options: .atomic)
         } catch {
             return nil
         }
-        CTFontManagerRegisterGraphicsFont(cgFont, nil)
         UserDefaults.standard.set(name, forKey: AppAppearanceKeys.customFont)
         apply(name)
+        AppFont.invalidate()
         return name
     }
 
@@ -42,14 +62,43 @@ final class AppFontStore {
     private func registerSavedFont() {
         guard let data = try? Data(contentsOf: fontURL),
               let provider = CGDataProvider(data: data as CFData),
-              let cgFont = CGFont(provider) else { return }
-        CTFontManagerRegisterGraphicsFont(cgFont, nil)
-        if let name = UserDefaults.standard.string(forKey: AppAppearanceKeys.customFont) {
-            apply(name)
+              let cgFont = CGFont(provider),
+              let savedName = cgFont.postScriptName as String? else {
+            // Unreadable saved font: clear the stale name
+            // too, or Settings would show a phantom font
+            // while the UI renders the system font.
+            if UserDefaults.standard.string(
+                forKey: AppAppearanceKeys.customFont
+            ) != nil {
+                UserDefaults.standard.removeObject(
+                    forKey: AppAppearanceKeys.customFont
+                )
+                try? FileManager.default.removeItem(at: fontURL)
+                apply(nil)
+            }
+            return
         }
+        var registerError: Unmanaged<CFError>?
+        let registered = CTFontManagerRegisterGraphicsFont(
+            cgFont, &registerError
+        )
+        registerError?.release()
+        _ = registered
+        guard UIFont(name: savedName, size: 12) != nil else {
+            // Saved font no longer resolves: drop it so the
+            // app falls back to the system font cleanly.
+            UserDefaults.standard.removeObject(
+                forKey: AppAppearanceKeys.customFont
+            )
+            try? FileManager.default.removeItem(at: fontURL)
+            apply(nil)
+            return
+        }
+        apply(savedName)
     }
 
     private func apply(_ name: String?) {
+        AppFont.setImported(name: name)
         NotificationCenter.default.post(name: .echoCustomFontDidChange, object: name)
     }
 
@@ -69,7 +118,19 @@ struct EchoCustomFontModifier: ViewModifier {
     @AppStorage(AppAppearanceKeys.customFont) private var fontName = ""
 
     func body(content: Content) -> some View {
-        content.font(fontName.isEmpty ? nil : .custom(fontName, size: 17))
+        // Register the saved font synchronously on first
+        // render: AppFontStore init does the registration,
+        // and touching shared here guarantees it happens
+        // before any child resolves a font (the .task in
+        // IOSMainWindow runs after the first frame).
+        _ = AppFontStore.shared
+        // Keep the resolver in sync before children render;
+        // the @AppStorage change re-renders the tree and
+        // AppFont.version invalidates Equatable rows.
+        AppFont.setImported(name: fontName.isEmpty ? nil : fontName)
+        return content.font(
+            fontName.isEmpty ? nil : AppFont.font(.body)
+        )
     }
 }
 

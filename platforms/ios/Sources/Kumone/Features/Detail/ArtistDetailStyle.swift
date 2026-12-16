@@ -464,19 +464,19 @@ struct ArtistHeroView: View {
             photo
             VStack(spacing: 8) {
                 Text(name)
-                    .font(.system(size: 42, weight: .black))
+                    .font(AppFont.font(size: 42, weight: .black))
                     .lineLimit(2)
                     .minimumScaleFactor(0.6)
                     .multilineTextAlignment(.center)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 14, weight: .medium))
+                        .font(AppFont.font(size: 14, weight: .medium))
                         .foregroundColor(ink.opacity(0.78))
                         .lineLimit(1)
                 }
                 if let detailLine, !detailLine.isEmpty {
                     Text(detailLine)
-                        .font(.system(size: 12))
+                        .font(AppFont.font(size: 12))
                         .foregroundColor(ink.opacity(0.64))
                 }
                 heroButtonRow
@@ -671,7 +671,7 @@ struct ArtistSectionTitle: View {
     private var label: some View {
         HStack(spacing: 4) {
             Text(title)
-                .font(.system(size: 22, weight: .bold))
+                .font(AppFont.font(size: 22, weight: .bold))
                 .foregroundColor(ink)
             Image(systemName: "chevron.right")
                 .font(.system(size: 14, weight: .bold))
@@ -690,7 +690,7 @@ struct ArtistSectionTitle: View {
                     .buttonStyle(.plain)
             } else {
                 Text(title)
-                    .font(.system(size: 22, weight: .bold))
+                    .font(AppFont.font(size: 22, weight: .bold))
                     .foregroundColor(ink)
             }
             Spacer()
@@ -720,21 +720,21 @@ struct ArtistLatestReleaseCard: View {
                     .libraryZoomSource(Destination.album(album.id).zoomSourceID)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("最新发行")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(AppFont.font(size: 12, weight: .semibold))
                         .foregroundColor(ink.opacity(0.62))
                     if album.publishTime > 0 {
                         Text(Formatters.date(fromMS: album.publishTime))
-                            .font(.system(size: 12))
+                            .font(AppFont.font(size: 12))
                             .foregroundColor(ink.opacity(0.62))
                     }
                     Text(album.name)
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(AppFont.font(size: 17, weight: .semibold))
                         .foregroundColor(ink)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     if album.size > 0 {
                         Text("\(album.size) 首歌曲")
-                            .font(.system(size: 12))
+                            .font(AppFont.font(size: 12))
                             .foregroundColor(ink.opacity(0.62))
                     }
                 }
@@ -779,13 +779,13 @@ struct ArtistAlbumShelfCard: View {
                     .shadow(color: .black.opacity(0.25), radius: 10, y: 6)
                     .libraryZoomSource(Destination.album(album.id).zoomSourceID)
                 Text(album.name)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(AppFont.font(size: 14, weight: .medium))
                     .foregroundColor(ink)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                 if !album.publishYear.isEmpty {
                     Text(album.publishYear)
-                        .font(.system(size: 12))
+                        .font(AppFont.font(size: 12))
                         .foregroundColor(ink.opacity(0.58))
                 }
             }
@@ -817,23 +817,23 @@ struct ArtistInfoSheet: View {
                         .clipShape(Circle())
                         .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8))
                     Text(name)
-                        .font(.system(size: 24, weight: .bold))
+                        .font(AppFont.font(size: 24, weight: .bold))
                         .multilineTextAlignment(.center)
                     if let alias, !alias.isEmpty {
                         Text(alias)
-                            .font(.system(size: 14))
+                            .font(AppFont.font(size: 14))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
                     if let detailLine, !detailLine.isEmpty {
                         Text(detailLine)
-                            .font(.system(size: 13))
+                            .font(AppFont.font(size: 13))
                             .foregroundStyle(.secondary)
                     }
                     Divider()
                         .padding(.vertical, 4)
                     Text(brief?.isEmpty == false ? brief! : String(localized: "暂无艺人简介"))
-                        .font(.system(size: 15))
+                        .font(AppFont.font(size: 15))
                         .lineSpacing(5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -980,7 +980,7 @@ struct ArtistTopBar: View {
         let t = min(max((collapseProgress - 0.35) / 0.65, 0), 1)
         let eased = t * t * (3 - 2 * t)
         return Text(title)
-            .font(.system(size: 15, weight: .semibold))
+            .font(AppFont.font(size: 15, weight: .semibold))
             .foregroundStyle(ink)
             .lineLimit(2)
             .multilineTextAlignment(.center)
@@ -1086,7 +1086,7 @@ struct ArtistTopBar: View {
                 .foregroundStyle(ink.opacity(0.85))
             TextField(searchPlaceholder, text: $searchQuery)
                 .textFieldStyle(.plain)
-                .font(.system(size: 15))
+                .font(AppFont.font(size: 15))
                 .foregroundStyle(ink)
                 .tint(ink)
                 .focused($searchFocused)
@@ -1295,7 +1295,7 @@ struct ArtistTopBar: View {
                 .foregroundColor(ink.opacity(0.85))
             TextField(searchPlaceholder, text: $searchQuery)
                 .textFieldStyle(.plain)
-                .font(.system(size: 15))
+                .font(AppFont.font(size: 15))
                 .foregroundColor(ink)
                 .tint(ink)
                 .focused($searchFocused)
@@ -1395,7 +1395,7 @@ struct ArtistTopBar: View {
                 .foregroundColor(Theme.accent)
                 .frame(width: 26)
             Text(item.title)
-                .font(.system(size: 17))
+                .font(AppFont.font(size: 17))
                 .foregroundColor(item.isDestructive ? .red : ink)
             Spacer(minLength: 0)
         }
@@ -1460,7 +1460,7 @@ struct ArtistAllSongsView: View {
                     HStack {
                         Text(verbatim: displayTotal.map { "共 \($0) 首歌曲" }
                              ?? "已加载 \(displayTracks.count) 首歌曲")
-                            .font(.subheadline)
+                            .font(AppFont.font(.subheadline))
                             .foregroundStyle(.secondary)
                         Spacer()
                     }
@@ -1523,7 +1523,7 @@ struct ArtistAllSongsView: View {
             HStack(spacing: 8) {
                 ProgressView()
                 Text("正在加载更多歌曲…")
-                    .font(.footnote)
+                    .font(AppFont.font(.footnote))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
@@ -1533,7 +1533,7 @@ struct ArtistAllSongsView: View {
             // 入口，不留无路可走的「已加载 0 首」。
             VStack(spacing: 10) {
                 Text("歌曲加载失败")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                 Button("重新加载") {
                     exhausted = false

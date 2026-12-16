@@ -576,7 +576,7 @@ final class NowPlayingManager {
             }
             let initial = String(track.name.trimmingCharacters(in: .whitespaces).first ?? "♪")
             let attributes: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 460, weight: .bold),
+                .font: AppFont.uiFont(size: 460, weight: .bold),
                 .foregroundColor: UIColor.white.withAlphaComponent(0.85)
             ]
             let text = NSAttributedString(string: initial, attributes: attributes)

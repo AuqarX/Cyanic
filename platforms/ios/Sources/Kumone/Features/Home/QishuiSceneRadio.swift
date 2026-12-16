@@ -37,7 +37,7 @@ struct QishuiSceneRadio: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Text(title)
-                    .font(.title2.weight(.semibold))
+                    .font(AppFont.font(.title2, weight: .semibold))
                 Spacer(minLength: 0)
                 if loading {
                     ProgressView().controlSize(.small)
@@ -48,7 +48,7 @@ struct QishuiSceneRadio: View {
             if modes.isEmpty {
                 if !loading {
                     Text("暂时拿不到汽水场景，稍后再试")
-                        .font(.footnote)
+                        .font(AppFont.font(.footnote))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, Theme.Layout.contentInset)
                 }
@@ -113,12 +113,12 @@ private struct QishuiSceneCard: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(mode.group.isEmpty ? "场景电台" : mode.group)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(AppFont.font(size: 10, weight: .medium))
                         .foregroundStyle(.white.opacity(0.72))
                         .lineLimit(1)
                     HStack(spacing: 6) {
                         Text(mode.name)
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(AppFont.font(size: 15, weight: .semibold))
                             .lineLimit(1)
                         Image(systemName: "shuffle")
                             .font(.system(size: 10, weight: .bold))

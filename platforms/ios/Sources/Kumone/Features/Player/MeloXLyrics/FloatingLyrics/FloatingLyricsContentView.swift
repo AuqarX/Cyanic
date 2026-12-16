@@ -78,12 +78,12 @@ struct FloatingLyricsContentView: View {
             albumArtwork
 
             Text(presentation.title)
-                .font(.system(size: 20, weight: .bold))
+                .font(AppFont.font(size: 20, weight: .bold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.68)
 
             Text(presentation.artist)
-                .font(.system(size: 15, weight: .semibold))
+                .font(AppFont.font(size: 15, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.62))
                 .lineLimit(1)
                 .minimumScaleFactor(0.68)
@@ -108,7 +108,7 @@ struct FloatingLyricsContentView: View {
                 )
 
                 Text("♪")
-                    .font(.system(size: 52, weight: .semibold))
+                    .font(AppFont.font(size: 52, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.52))
             }
         }

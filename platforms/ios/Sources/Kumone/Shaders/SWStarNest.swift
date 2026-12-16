@@ -319,7 +319,7 @@ private struct SliderRow: View {
                 Text(label)
                 Spacer()
                 Text(String(format: "%.4f", value))
-                    .font(.callout.monospacedDigit())
+                    .font(AppFont.font(.callout).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
             Slider(value: $value, in: range, step: step)

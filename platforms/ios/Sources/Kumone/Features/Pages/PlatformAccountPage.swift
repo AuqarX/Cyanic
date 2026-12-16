@@ -34,9 +34,9 @@ struct PlatformAccountPage: View {
                             HStack(spacing: 14) {
                                 accountAvatar
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(title).font(.title3.weight(.semibold))
+                                    Text(title).font(AppFont.font(.title3, weight: .semibold))
                                     Text(statusText)
-                                        .font(.subheadline)
+                                        .font(AppFont.font(.subheadline))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(2)
                                 }
@@ -57,7 +57,7 @@ struct PlatformAccountPage: View {
                                 .buttonStyle(.borderedProminent)
                             }
                             Text("账号登录只用于同步资料、歌单和播放记录；播放来源由设置里的播放来源决定。")
-                                .font(.caption)
+                                .font(AppFont.font(.caption))
                                 .foregroundStyle(.secondary)
                         }
                     }

@@ -67,7 +67,7 @@ struct MeloXSettingsCard<Content: View>: View {
         VStack(alignment: .leading, spacing: 10) {
             if let title {
                 Text(title)
-                    .font(.headline)
+                    .font(AppFont.font(.headline))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 14)
             }
@@ -83,7 +83,7 @@ struct MeloXSettingsCard<Content: View>: View {
             )
             if let footer {
                 footer
-                    .font(.footnote)
+                    .font(AppFont.font(.footnote))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 14)
@@ -114,7 +114,7 @@ struct MeloXSettingsListCard<Content: View>: View {
         VStack(alignment: .leading, spacing: 10) {
             if let title {
                 Text(title)
-                    .font(.headline)
+                    .font(AppFont.font(.headline))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 14)
             }
@@ -127,7 +127,7 @@ struct MeloXSettingsListCard<Content: View>: View {
             )
             if let footerText {
                 Text(footerText)
-                    .font(.footnote)
+                    .font(AppFont.font(.footnote))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 14)
@@ -161,11 +161,11 @@ struct MeloXSettingsNavRowLabel: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(.body.weight(.semibold))
+                    .font(AppFont.font(.body, weight: .semibold))
                     .foregroundStyle(.primary)
 
                 Text(subtitle)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

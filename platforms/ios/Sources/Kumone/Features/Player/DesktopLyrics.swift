@@ -141,20 +141,20 @@ private struct DesktopLyricsBox: View {
                 // capsule width eases to the new line's size.
                 VStack(spacing: 5) {
                     Text(line.text)
-                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .font(AppFont.font(size: 26, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                         .frame(maxWidth: 720)
                         .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
                     if AppSettings.shared.lyricsRomanizationEnabled,
                        let romanization = line.romanization,
                        !romanization.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(romanization).font(.system(size: 14)).foregroundStyle(.white.opacity(0.72))
+                        Text(romanization).font(AppFont.font(size: 14)).foregroundStyle(.white.opacity(0.72))
                     }
                     if AppSettings.shared.lyricsTranslationEnabled,
                        let translation = line.translation,
                        !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(translation)
-                            .font(.system(size: 16, weight: .semibold, design: .rounded))
+                            .font(AppFont.font(size: 16, weight: .semibold, design: .rounded))
                             .foregroundStyle(.white.opacity(0.78))
                             .shadow(color: .black.opacity(0.5), radius: 2, y: 1)
                             .contentTransition(.opacity)

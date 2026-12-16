@@ -144,7 +144,7 @@ struct SettingsView: View {
                     let matchedPages = SettingsPage.allCases.filter { isPageVisible($0) }
                     if matchedPages.isEmpty && !isRestoreRowVisible {
                         Text("没有找到匹配的设置项")
-                            .font(.subheadline)
+                            .font(AppFont.font(.subheadline))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity)
                             .padding(.top, 40)
@@ -183,7 +183,7 @@ struct SettingsView: View {
                 HStack(spacing: 8) {
                     appIconImage
                     Text("Cyanic")
-                        .font(.headline)
+                        .font(AppFont.font(.headline))
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -205,11 +205,11 @@ struct SettingsView: View {
                 accountRowAvatar
                 VStack(alignment: .leading, spacing: 5) {
                     Text(accountRowInfo.nickname)
-                        .font(.title3.weight(.semibold))
+                        .font(AppFont.font(.title3, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(accountRowInfo.subtitle)
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
@@ -304,7 +304,7 @@ struct SettingsView: View {
     private var restoreSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("还原")
-                .font(.headline)
+                .font(AppFont.font(.headline))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 14)
             VStack(alignment: .leading, spacing: 0) {
@@ -312,7 +312,7 @@ struct SettingsView: View {
             }
             .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             Text("播放、歌词、界面、壁纸与锁屏设置回到默认值")
-                .font(.footnote)
+                .font(AppFont.font(.footnote))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 14)
         }
@@ -328,7 +328,7 @@ struct SettingsView: View {
                     .foregroundStyle(.red)
                     .frame(width: 30)
                 Text("恢复默认设置")
-                    .font(.body.weight(.semibold))
+                    .font(AppFont.font(.body, weight: .semibold))
                     .foregroundStyle(.red)
                 Spacer(minLength: 8)
             }
@@ -349,10 +349,10 @@ struct SettingsView: View {
                     .frame(width: 30)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(page.title)
-                        .font(.body.weight(.semibold))
+                        .font(AppFont.font(.body, weight: .semibold))
                         .foregroundStyle(.primary)
                     Text(page.summary)
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -377,7 +377,7 @@ struct SettingsView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(.headline)
+                .font(AppFont.font(.headline))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 14)
             VStack(alignment: .leading, spacing: 0) {
@@ -424,7 +424,7 @@ struct SettingsView: View {
                         pageGroups(page)
                         if !page.groups.contains(where: { isGroupVisible($0) }) {
                             Text("没有找到匹配的设置项")
-                                .font(.subheadline)
+                                .font(AppFont.font(.subheadline))
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 40)
@@ -465,7 +465,7 @@ struct SettingsView: View {
                         showRestoreConfirm = true
                     }
                     Text("播放、歌词、界面、壁纸与锁屏设置回到默认值；不影响账号登录与收藏、歌单、下载数据。")
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -495,7 +495,7 @@ struct SettingsView: View {
             // 此处仅 macOS 内联占位。
             settingsGroupCard(page.title) {
                 Text("歌词设置在 iOS 上提供。")
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
         case .plugins:
@@ -524,7 +524,7 @@ struct SettingsView: View {
         if isGroupVisible(title) {
             VStack(alignment: .leading, spacing: 10) {
                 Text(title)
-                    .font(.headline)
+                    .font(AppFont.font(.headline))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 14)
                 VStack(alignment: .leading, spacing: 14) {
@@ -577,16 +577,16 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
 #endif
             Text(settings.playbackSourceMode.explanation)
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 
             Label("重要：自动模式先请求已登录账号能提供的完整音频；如果官方接口只返回试听片段或目标音质不可用，再回退到已启用的三方音源，避免歌曲播放 30 秒后停止。", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption.weight(.semibold))
+                .font(AppFont.font(.caption, weight: .semibold))
                 .foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
 
             Text("自动模式先尝试对应平台已登录账号的官方音源；账号不可用时再按顺序回退到 LX。最终显示以接口实际返回的音质为准，不会把请求档位当成真实音质。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 
 #if os(iOS)
@@ -594,16 +594,16 @@ struct SettingsView: View {
             Text(settings.enableSourcePlatformFallback
                  ? "当前平台无法播放时，允许音源尝试其他平台的同名歌曲。"
                  : "单平台模式：只使用歌曲标记的平台，不跨平台匹配。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("账号模式下用第三方音源播放会员歌曲", isOn: $vipThirdPartyFallback)
             Text("仅在播放来源为「账号音源（官方）」、账号不是会员、而歌曲需要会员时生效；会员账号始终使用账号音源播放会员歌曲。汽水只返回试听片段时，会自动尝试第三方音源补完整版。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("第三方音源播放会员歌时提醒", isOn: $vipReminder)
             Toggle("音质降级时提示", isOn: $qualityDowngradeNotice)
             Text("所选音质（如母带、环绕声）这首歌没有、改按较低音质播放时，是否弹出提示。关闭后只在诊断日志里记录。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 #endif
             Button {
@@ -613,17 +613,17 @@ struct SettingsView: View {
                     Label("均衡器", systemImage: "waveform.path.ecg")
                     Spacer()
                     Text(equalizer.isEnabled ? "已开启" : "已关闭")
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                 }
             }
             .frame(minHeight: 44)
             VStack(alignment: .leading, spacing: 6) {
                 Text("左右声道")
-                    .font(.subheadline.weight(.semibold))
+                    .font(AppFont.font(.subheadline, weight: .semibold))
                 HStack(spacing: 10) {
                     Text("左")
-                        .font(.subheadline.weight(.medium))
+                        .font(AppFont.font(.subheadline, weight: .medium))
                         .foregroundStyle(.secondary)
                     Slider(
                         value: Binding(
@@ -647,7 +647,7 @@ struct SettingsView: View {
                         in: -1...1
                     )
                     Text("右")
-                        .font(.subheadline.weight(.medium))
+                        .font(AppFont.font(.subheadline, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
                 HStack(spacing: 0) {
@@ -660,10 +660,10 @@ struct SettingsView: View {
                 }
                 .padding(.horizontal, 28)
                 Text(equalizer.balance > 0.02 ? "偏右" : (equalizer.balance < -0.02 ? "偏左" : "居中"))
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                 Text("声道平衡对任意音质生效（无损、母带均可处理）。")
-                    .font(.caption2)
+                    .font(AppFont.font(.caption2))
                     .foregroundStyle(.tertiary)
             }
             .frame(minHeight: 44)
@@ -674,19 +674,19 @@ struct SettingsView: View {
             Text(settings.vocalSeparationEnabled
                  ? "播放器右侧会出现人声 / 原声 / 伴奏推子：向上推接近人声，向下推接近伴奏，居中为原声。"
                  : "打开后可在播放器右侧调节人声与伴奏比例。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             if settings.vocalSeparationEnabled {
                 Text("通过中置声道分离实现：人声会被增强或抵消，低频鼓点会尽量保留。对任意音质生效（无损、母带均可处理）。")
-                    .font(.caption2)
+                    .font(AppFont.font(.caption2))
                     .foregroundStyle(.tertiary)
             }
 #endif
             Text("音频会按播放来源设置选择账号音源或已导入的 LX 音源；歌词、封面和评论仍按歌曲平台获取。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Text("音质也可在歌曲播放页的音质菜单里调整；可用档位由账号接口或当前 LX 音源实际返回的数据共同决定。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
         }
     }
@@ -698,7 +698,7 @@ struct SettingsView: View {
         settingsGroupCard("音质选择") {
             Toggle("总是最高音质", isOn: $settings.alwaysHighestQuality)
             Text("打开后不分网络，始终请求最高档位；歌曲或账号不支持时自动降级。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 
             Group {
@@ -725,7 +725,7 @@ struct SettingsView: View {
             .opacity(settings.alwaysHighestQuality ? 0.55 : 1)
 
             Text("按当前网络使用对应的音质选择（标准 128k、极高 320k、无损 16bit、Hi-Res 24bit，不足时降级，超清母带为音源可提供的最高音质），下一首开始生效。音质受歌曲版权和账号权限限制；均衡器、左右声道或人声分离开启时按所选音质播放并实时处理。无法判断网络类型时按无线网络档位播放。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -750,10 +750,10 @@ struct SettingsView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Label(title, systemImage: systemImage)
-                    .font(.body.weight(.medium))
+                    .font(AppFont.font(.body, weight: .medium))
                 if isCurrentNetwork {
                     Text("当前网络")
-                        .font(.caption2.weight(.semibold))
+                        .font(AppFont.font(.caption2, weight: .semibold))
                         .foregroundStyle(Theme.accent)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -761,7 +761,7 @@ struct SettingsView: View {
                 }
                 Spacer()
                 Text(selection.wrappedValue.displayName)
-                    .font(.body.weight(.semibold))
+                    .font(AppFont.font(.body, weight: .semibold))
                     .foregroundStyle(Theme.accent)
             }
             Slider(value: indexBinding, in: 0...Double(tiers.count - 1), step: 1)
@@ -770,7 +770,7 @@ struct SettingsView: View {
             HStack(spacing: 0) {
                 ForEach(tiers) { tier in
                     Text(tier.shortName)
-                        .font(.system(size: 10, weight: tier == selection.wrappedValue ? .bold : .regular))
+                        .font(AppFont.font(size: 10, weight: tier == selection.wrappedValue ? .bold : .regular))
                         .foregroundStyle(tier == selection.wrappedValue ? Theme.accent : .secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
@@ -810,23 +810,23 @@ struct SettingsView: View {
                 .frame(minHeight: 44)
             }
             Text("自然切歌时上一首尾部淡出、下一首头部淡入重叠过渡；手动切歌只做短暂微淡。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("启动时自动播放上次歌曲", isOn: $settings.resumePlaybackPosition)
             Text(settings.resumePlaybackPosition
                  ? "重新打开应用时，会从上次听到的进度继续播放。"
                  : "重新打开应用时，当前歌曲从头播放。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("拔出耳机自动暂停", isOn: $settings.autoPauseOnRouteChange)
             Text(settings.autoPauseOnRouteChange
                  ? "断开耳机、车载或蓝牙输出时自动暂停当前歌曲。"
                  : "断开输出设备时继续播放，请确认周围环境适合播放。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 #else
             Text("播放行为设置在 iOS 上提供。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 #endif
         }
@@ -841,10 +841,10 @@ struct SettingsView: View {
                 }
             }
             Text("选择播放页的布局风格；Apple Music/AMLL、唱片模式与唱片架互不覆盖。旧样式（经典、简洁、旧 AMLL）升级后自动切换到 Apple Music/AMLL。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Text(settings.nowPlayingMode.summary)
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Button {
                 showPlayerLayoutEditor = true
@@ -853,11 +853,11 @@ struct SettingsView: View {
             }
             .frame(minHeight: 44)
             Text("调整歌词缩放、歌词行距和当前选中歌词大小，所有播放器模式共用并自动保存。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 #else
             Text("播放器界面设置在 iOS 上提供。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 #endif
         }
@@ -882,7 +882,7 @@ struct SettingsView: View {
             }
             .pickerStyle(.menu)
             Text(dynamicWallpaper.kind.summary)
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             if dynamicWallpaper.kind == .dots {
                 Picker("点阵样式", selection: $dynamicWallpaper.dotsStyleRaw) {
@@ -905,14 +905,14 @@ struct SettingsView: View {
                 Text("显示强度")
                 Slider(value: $dynamicWallpaper.intensity, in: 0.2...1.0)
                 Text(String(format: "%.0f%%", dynamicWallpaper.intensity * 100))
-                    .font(.caption.monospacedDigit())
+                    .font(AppFont.font(.caption).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .frame(width: 48, alignment: .trailing)
             }
 
             Divider()
             Text("自定义壁纸")
-                .font(.subheadline.weight(.semibold))
+                .font(AppFont.font(.subheadline, weight: .semibold))
             VStack(alignment: .leading, spacing: 10) {
                 wallpaperPicker(
                     title: "浅色模式壁纸",
@@ -928,23 +928,23 @@ struct SettingsView: View {
                 )
                 backgroundBlurControl
                 Text("浅色和深色各自一张图。只设置其中一张时，另一种外观会沿用这张图。")
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
 
             Divider()
             Text("壁纸同步")
-                .font(.subheadline.weight(.semibold))
+                .font(AppFont.font(.subheadline, weight: .semibold))
             Toggle("同步到应用页面", isOn: wallpaperSyncToApp)
             Toggle("同步到播放页", isOn: wallpaperSyncToPlayer)
             Text("动态壁纸与自定义壁纸共用这两个开关；动态壁纸启用时优先显示，静态背景仍会保留。动态壁纸会在应用进入后台或开启减少动态效果时自动暂停。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
 #else
             Text("壁纸设置在 iOS 上提供。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 #endif
         }
@@ -1007,7 +1007,7 @@ struct SettingsView: View {
 #if os(iOS)
             sourceManagerRow
             Text("自定义音源是独立页面：可导入脚本、按优先级排序、订阅 GitHub 音源仓库并更新。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 #endif
         }
@@ -1025,7 +1025,7 @@ struct SettingsView: View {
                         Spacer(minLength: 8)
                         if let summary = cacheSummaries[category.rawValue] {
                             Text("\(summary.fileCount) · \(ByteCountFormatter.string(fromByteCount: summary.byteCount, countStyle: .file))")
-                                .font(.caption)
+                                .font(AppFont.font(.caption))
                                 .foregroundStyle(.secondary)
                         }
                         Image(systemName: "trash")
@@ -1040,12 +1040,12 @@ struct SettingsView: View {
             if let cacheProgress {
                 ProgressView(value: cacheProgress)
                 Text("正在清理缓存 \(Int(cacheProgress * 100))%")
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
             if let cacheClearMessage {
                 Text(cacheClearMessage)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
             Button {
@@ -1061,7 +1061,7 @@ struct SettingsView: View {
         settingsGroupCard("数据备份与恢复") {
             Toggle("自动备份到 iCloud", isOn: $backupStore.automaticICloudBackup)
             Text("只备份收藏、歌单和应用设置；账号 Cookie、Token 和密码不会导出或上传。未启用 iCloud 时仍可使用文件备份。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -1095,7 +1095,7 @@ struct SettingsView: View {
             }
             if !backupStore.statusMessage.isEmpty {
                 Text(backupStore.statusMessage)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1112,24 +1112,24 @@ struct SettingsView: View {
             }
             Toggle("关闭液态模式", isOn: $disableLiquid)
             Text("关闭后卡片和按钮使用普通半透明材质，更省电。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("全局漂浮特效", isOn: $floatingEffects)
             Toggle("触摸反馈", isOn: $hapticsEnabled)
             Text("点击按钮、卡片时让手机轻微震动一下。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("强制 120Hz", isOn: $highRefresh.isForced)
             Text("默认跟随系统；开启后保持最高刷新率，耗电会增加。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("我的页沉浸背景", isOn: $settings.profileImmersiveBackground)
             Text("以当前歌曲封面为「我的」页背景，文字与图标随封面明暗自适应；关闭后使用普通背景。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 #else
             Text("页面与标签栏设置在 iOS 上提供。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 #endif
         }
@@ -1138,12 +1138,12 @@ struct SettingsView: View {
     private var generalGroup: some View {
         settingsGroupCard("通用") {
             VStack(alignment: .leading, spacing: 10) {
-                Text("主题").font(.subheadline.weight(.semibold))
+                Text("主题").font(AppFont.font(.subheadline, weight: .semibold))
                 AppearancePicker(selection: $settings.appearance)
             }
 #if os(iOS)
             VStack(alignment: .leading, spacing: 10) {
-                Text("强调色").font(.subheadline.weight(.semibold))
+                Text("强调色").font(AppFont.font(.subheadline, weight: .semibold))
                 HStack(spacing: 12) {
                     ForEach(AppAccent.allCases) { accent in
                         Button {
@@ -1166,7 +1166,7 @@ struct SettingsView: View {
                     }
                 }
                 Text("部分界面需重新打开页面后才会应用新颜色。")
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
             Picker("语言", selection: $appLanguage) {
@@ -1192,9 +1192,9 @@ struct SettingsView: View {
                                     in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
                         Text("第三方字体")
-                            .font(.subheadline.weight(.medium))
+                            .font(AppFont.font(.subheadline, weight: .medium))
                         Text(customFontName.isEmpty ? "系统默认" : customFontName)
-                            .font(.caption)
+                            .font(AppFont.font(.caption))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -1204,7 +1204,7 @@ struct SettingsView: View {
                             AppFontStore.shared.clear()
                             customFontName = ""
                         }
-                        .font(.caption.weight(.medium))
+                        .font(AppFont.font(.caption, weight: .medium))
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
                     }
@@ -1213,7 +1213,7 @@ struct SettingsView: View {
                     showFontImporter = true
                 } label: {
                     Label("导入字体文件", systemImage: "square.and.arrow.down")
-                        .font(.subheadline.weight(.medium))
+                        .font(AppFont.font(.subheadline, weight: .medium))
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .background(Theme.accent.opacity(0.12),
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1238,13 +1238,13 @@ struct SettingsView: View {
                     }
                     .ignoresSafeArea()
                 }
-                Text("支持导入 ttf 或 otf。导入后重新打开页面即可看到效果。")
-                    .font(.caption)
+                Text("支持导入 ttf 或 otf。导入后全软件文字立即生效（Apple Music 歌词样式除外）；单曲行序号数字保持 OPPO Sans。")
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                 // OPPO Sans 授权要求显著声明（build126）：
                 // 序号数字使用 OPPO Sans 4.0，授权文本随包。
                 Text("单曲行序号数字使用 OPPO Sans 字体（© Guangdong OPPO Mobile Telecommunications Corp., Ltd.）。")
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
 #endif
@@ -1265,7 +1265,7 @@ struct SettingsView: View {
                         .foregroundStyle(Theme.accent)
                     Spacer()
                     Text("\(logStore.entries.count) 条")
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -1642,7 +1642,7 @@ struct SettingsView: View {
                 Spacer()
                 if image != nil {
                     Text("已设置")
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -1703,7 +1703,7 @@ struct SettingsView: View {
                 Text(lxStore.sources.isEmpty
                      ? "未导入"
                      : "\(lxStore.playbackSources.count) / \(lxStore.sources.count) 已启用")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -1721,7 +1721,7 @@ struct SettingsView: View {
                 set: { backgroundStore.blurRadius = $0 }
             ), in: 0...24, step: 1)
             Text(Int(safeRadius), format: .number)
-                .font(.caption.monospacedDigit())
+                .font(AppFont.font(.caption).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(width: 24, alignment: .trailing)
         }
@@ -1819,7 +1819,7 @@ private struct SettingsFloatingSearchBar: View {
                     query = ""
                     isFocused = false
                 }
-                .font(.subheadline.weight(.medium))
+                .font(AppFont.font(.subheadline, weight: .medium))
                 .foregroundStyle(Theme.accent)
                 .buttonStyle(.plain)
                 .transition(.opacity)

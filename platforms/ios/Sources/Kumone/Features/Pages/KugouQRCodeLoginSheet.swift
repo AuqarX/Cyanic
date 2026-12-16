@@ -22,11 +22,11 @@ struct KugouQRCodeLoginSheet: View {
             ScrollView {
                 VStack(spacing: 18) {
                     Label("酷狗音乐扫码登录", systemImage: "qrcode.viewfinder")
-                        .font(.title3.weight(.semibold))
+                        .font(AppFont.font(.title3, weight: .semibold))
                         .padding(.top, 12)
 
                     Text("使用酷狗音乐 App 扫码确认。登录凭据只保存在本机钥匙串，账号音源仍按播放设置决定。")
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
@@ -82,7 +82,7 @@ struct KugouQRCodeLoginSheet: View {
                         .font(.system(size: 34))
                         .foregroundStyle(phase == .expired ? Theme.accent : .green)
                     Text(phase == .expired ? "二维码已失效" : "已扫码，请在手机确认")
-                        .font(.subheadline.weight(.semibold))
+                        .font(AppFont.font(.subheadline, weight: .semibold))
                 }
                 .padding(16)
                 .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))

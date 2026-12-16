@@ -143,7 +143,7 @@ struct FeedbackBannerView: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(item.kind.iconColor)
             Text(item.message)
-                .font(.system(size: 15, weight: .semibold))
+                .font(AppFont.font(size: 15, weight: .semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)

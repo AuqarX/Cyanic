@@ -798,7 +798,7 @@ struct RecordShelfView: UIViewRepresentable {
                 paragraph.alignment = .center
                 paragraph.lineBreakMode = .byTruncatingTail
                 let attributes: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 34, weight: .regular),
+                    .font: AppFont.uiFont(size: 34, weight: .regular),
                     .foregroundColor: UIColor.white.withAlphaComponent(0.95),
                     .paragraphStyle: paragraph,
                 ]

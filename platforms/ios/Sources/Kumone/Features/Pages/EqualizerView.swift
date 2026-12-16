@@ -53,9 +53,9 @@ struct EqualizerView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("频响预览")
-                        .font(.headline.weight(.semibold))
+                        .font(AppFont.font(.headline, weight: .semibold))
                     Text("调整下方频段，实时塑造声音")
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -76,7 +76,7 @@ struct EqualizerView: View {
                 Spacer()
                 Text("16 kHz")
             }
-            .font(.caption)
+            .font(AppFont.font(.caption))
             .foregroundStyle(.secondary)
         }
         .glassContainer()
@@ -90,9 +90,9 @@ struct EqualizerView: View {
                     .foregroundStyle(Theme.accent)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("启用均衡器")
-                        .font(.body.weight(.semibold))
+                        .font(AppFont.font(.body, weight: .semibold))
                     Text(equalizer.isEnabled ? "正在对播放音频实时处理" : "关闭后保持原始音频")
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -111,7 +111,7 @@ struct EqualizerView: View {
             }
             .frame(minHeight: 44)
             Text("均衡器与左右声道对任意音质生效（无损、母带均可处理）。")
-                .font(.caption2)
+                .font(AppFont.font(.caption2))
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -140,7 +140,7 @@ struct EqualizerView: View {
                 Spacer()
                 Text("+12")
             }
-            .font(.caption)
+            .font(AppFont.font(.caption))
             .foregroundStyle(.secondary)
         }
         .glassContainer()
@@ -150,13 +150,13 @@ struct EqualizerView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("预设")
-                    .font(.headline.weight(.semibold))
+                    .font(AppFont.font(.headline, weight: .semibold))
                 Spacer()
                 Button {
                     isShowingPresetName = true
                 } label: {
                     Label("保存当前", systemImage: "square.and.arrow.down")
-                        .font(.subheadline.weight(.medium))
+                        .font(AppFont.font(.subheadline, weight: .medium))
                 }
                 .buttonStyle(.bordered)
             }
@@ -201,7 +201,7 @@ struct EqualizerView: View {
     private func presetButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.subheadline.weight(.medium))
+                .font(AppFont.font(.subheadline, weight: .medium))
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .background(selected ? Theme.accent.opacity(0.18) : Color.primary.opacity(0.045), in: Capsule())
                 .overlay {
@@ -215,9 +215,9 @@ struct EqualizerView: View {
     private var bandsCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("自定义调节")
-                .font(.headline.weight(.semibold))
+                .font(AppFont.font(.headline, weight: .semibold))
             Text("范围 −12 dB 至 +12 dB")
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .padding(.top, 2)
 

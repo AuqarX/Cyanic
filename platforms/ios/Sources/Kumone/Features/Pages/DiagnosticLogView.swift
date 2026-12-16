@@ -54,18 +54,18 @@ struct DiagnosticLogView: View {
                     .foregroundStyle(color(for: entry.level))
                     .font(.caption)
                 Text(entry.message)
-                    .font(.subheadline.weight(.medium))
+                    .font(AppFont.font(.subheadline, weight: .medium))
                 Spacer(minLength: 8)
                 Text(entry.date, format: .dateTime.month().day().hour().minute().second())
-                    .font(.caption2.monospacedDigit())
+                    .font(AppFont.font(.caption2).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
             Text(entry.category)
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             if let detail = entry.detail {
                 Text(detail)
-                    .font(.caption2)
+                    .font(AppFont.font(.caption2))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

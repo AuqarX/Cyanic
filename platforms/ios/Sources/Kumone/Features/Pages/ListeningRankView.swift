@@ -82,7 +82,7 @@ struct ListeningRankView: View {
                         PlatformGlyph(platform: platform, size: 20)
                             .foregroundStyle(.primary)
                         Text(platform.displayName)
-                            .font(.system(size: 17, weight: .bold))
+                            .font(AppFont.font(size: 17, weight: .bold))
                             .foregroundStyle(.primary)
                         Image(systemName: "chevron.up.chevron.down")
                             .font(.system(size: 11, weight: .semibold))
@@ -99,7 +99,7 @@ struct ListeningRankView: View {
                         player.play(tracks: tracks, source: .none, startAtIndex: nil)
                     } label: {
                         Label("播放全部", systemImage: "play.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(AppFont.font(size: 12.5, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
@@ -111,7 +111,7 @@ struct ListeningRankView: View {
                         player.play(tracks: tracks, source: .none, startAtIndex: nil, shuffleOrder: true)
                     } label: {
                         Label("随机播放", systemImage: "shuffle")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(AppFont.font(size: 12.5, weight: .semibold))
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)

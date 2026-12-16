@@ -41,7 +41,7 @@ struct LoginSheet: View {
         VStack(spacing: 20) {
             VStack(spacing: 6) {
                 Text("登录网易云音乐")
-                    .font(.title3.weight(.semibold))
+                    .font(AppFont.font(.title3, weight: .semibold))
                 Picker("", selection: $mode) {
                     ForEach(Mode.allCases) { mode in
                         Text(LocalizedStringKey(mode.rawValue)).tag(mode)
@@ -65,7 +65,7 @@ struct LoginSheet: View {
                 dismiss()
             }
             .buttonStyle(.plain)
-            .font(.system(size: 12.5))
+            .font(AppFont.font(size: 12.5))
             .foregroundStyle(.secondary)
             .padding(.bottom, 20)
         }
@@ -92,7 +92,7 @@ struct LoginSheet: View {
     private var qrSection: some View {
         VStack(spacing: 20) {
             Text("使用网易云音乐 App 扫码登录")
-                .font(.system(size: 12.5))
+                .font(AppFont.font(size: 12.5))
                 .foregroundStyle(.secondary)
 
             ZStack {
@@ -119,7 +119,7 @@ struct LoginSheet: View {
                                 .font(.system(size: 34))
                                 .foregroundStyle(Theme.accent)
                             Text("二维码已失效")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(AppFont.font(size: 12, weight: .medium))
                             Button("刷新") {
                                 startLogin()
                             }
@@ -131,9 +131,9 @@ struct LoginSheet: View {
                                 .font(.system(size: 34))
                                 .foregroundStyle(.green)
                             Text("已扫码")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(AppFont.font(size: 13, weight: .semibold))
                             Text("\(nickname)，请在手机上确认")
-                                .font(.system(size: 11))
+                                .font(AppFont.font(size: 11))
                                 .foregroundStyle(.secondary)
                         default:
                             EmptyView()
@@ -160,12 +160,12 @@ struct LoginSheet: View {
                     Text(message).foregroundStyle(Theme.accent)
                 }
             }
-            .font(.system(size: 12))
+            .font(AppFont.font(size: 12))
             .foregroundStyle(.secondary)
 
             #if os(iOS)
             Text("只有一台设备？截图二维码，到网易云音乐 App 的扫一扫里选择相册识别，然后回到这里即可")
-                .font(.system(size: 11))
+                .font(AppFont.font(size: 11))
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 24)
@@ -251,7 +251,7 @@ struct LoginSheet: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
                 Text("可能被网易云风控拦截而不可用，推荐使用扫码登录")
-                    .font(.system(size: 11.5))
+                    .font(AppFont.font(size: 11.5))
                     .multilineTextAlignment(.leading)
             }
             .foregroundStyle(Theme.accent)
@@ -265,10 +265,10 @@ struct LoginSheet: View {
                 HStack(spacing: 10) {
                     Image(systemName: "iphone")
                         .font(.system(size: 15)).foregroundStyle(.secondary).frame(width: 20)
-                    Text("+86").font(.system(size: 15, weight: .medium))
+                    Text("+86").font(AppFont.font(size: 15, weight: .medium))
                     Rectangle().fill(.quaternary).frame(width: 1, height: 20)
                     TextField("手机号", text: $phone)
-                        .textFieldStyle(.plain).font(.system(size: 15))
+                        .textFieldStyle(.plain).font(AppFont.font(size: 15))
                         #if os(iOS)
                         .keyboardType(.phonePad).textContentType(.telephoneNumber)
                         #endif
@@ -277,7 +277,7 @@ struct LoginSheet: View {
 
                 HStack(spacing: 10) {
                     TextField("验证码", text: $code)
-                        .textFieldStyle(.plain).font(.system(size: 15))
+                        .textFieldStyle(.plain).font(AppFont.font(size: 15))
                         #if os(iOS)
                         .keyboardType(.numberPad).textContentType(.oneTimeCode)
                         #endif
@@ -293,7 +293,7 @@ struct LoginSheet: View {
                                 Text("获取验证码")
                             }
                         }
-                        .font(.system(size: 13, weight: .medium))
+                        .font(AppFont.font(size: 13, weight: .medium))
                         .foregroundStyle(canSendCode ? Theme.accent : .secondary)
                     }
                     .buttonStyle(.plain).disabled(!canSendCode)
@@ -304,7 +304,7 @@ struct LoginSheet: View {
 
             if let smsMessage {
                 Text(smsMessage)
-                    .font(.system(size: 12)).foregroundStyle(Theme.accent)
+                    .font(AppFont.font(size: 12)).foregroundStyle(Theme.accent)
                     .multilineTextAlignment(.center).padding(.horizontal, 24)
             }
 
@@ -318,7 +318,7 @@ struct LoginSheet: View {
                         Text("登录")
                     }
                 }
-                .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                .font(AppFont.font(size: 15, weight: .semibold)).foregroundStyle(.white)
                 .frame(maxWidth: .infinity).padding(.vertical, 13)
                 .background(
                     Capsule().fill(canLogin ? AnyShapeStyle(Theme.accentGradient)

@@ -137,8 +137,8 @@ struct ProfileCardBackgroundEditor: View {
                     if store.cardBackground != nil {
                         VStack(spacing: 10) {
                             Image(systemName: "person.crop.circle.fill").font(.largeTitle)
-                            Text("个人卡片预览").font(.headline)
-                            Text("昵称 · 关注 · 粉丝").font(.caption).profileCardForeground(.secondary)
+                            Text("个人卡片预览").font(AppFont.font(.headline))
+                            Text("昵称 · 关注 · 粉丝").font(AppFont.font(.caption)).profileCardForeground(.secondary)
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 180)
@@ -158,7 +158,7 @@ struct ProfileCardBackgroundEditor: View {
                 }
                 Section {
                     Text("图片和取景设置仅保存在本机，调整后自动保存。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(AppFont.font(.footnote)).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("编辑卡片背景")
@@ -210,7 +210,7 @@ struct ProfileCardMembershipBadge: View {
     var body: some View {
         if let ink {
             Label(title, systemImage: "crown.fill")
-                .font(.system(size: 10, weight: .heavy))
+                .font(AppFont.font(size: 10, weight: .heavy))
                 .foregroundStyle(ink)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)

@@ -88,7 +88,7 @@ struct ChipButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         #if os(macOS)
         configuration.label
-            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+            .font(AppFont.font(size: 12, weight: isSelected ? .semibold : .medium))
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(
@@ -105,7 +105,7 @@ struct ChipButtonStyle: ButtonStyle {
             .onHover { isHovering = $0 }
         #else
         configuration.label
-            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+            .font(AppFont.font(size: 12, weight: isSelected ? .semibold : .medium))
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(

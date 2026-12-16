@@ -462,7 +462,7 @@ public struct IOSMainWindow: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("音乐")
-                    .font(.system(size: 26, weight: .bold))
+                    .font(AppFont.font(size: 26, weight: .bold))
                     .foregroundStyle(PadSidebarPalette.primaryText)
                 Spacer(minLength: 0)
                 padSidebarToggle
@@ -509,7 +509,7 @@ public struct IOSMainWindow: View {
                             }
                         }
                         Text("\(favorites.tracks.count) 首歌曲 · \(favoritePlaylists.count) 个收藏歌单")
-                            .font(.caption2)
+                            .font(AppFont.font(.caption2))
                             .foregroundStyle(PadSidebarPalette.secondaryText)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
@@ -540,7 +540,7 @@ public struct IOSMainWindow: View {
                         }
                         if sidebarPlaylists.isEmpty {
                             Text("暂无已同步歌单")
-                                .font(.system(size: 12.5))
+                                .font(AppFont.font(size: 12.5))
                                 .foregroundStyle(PadSidebarPalette.secondaryText)
                                 .padding(.horizontal, 22)
                                 .padding(.vertical, 4)
@@ -554,7 +554,7 @@ public struct IOSMainWindow: View {
                         }
                         if !favoritePlaylists.isEmpty {
                             Text("收藏的歌单")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(AppFont.font(size: 11, weight: .semibold))
                                 .foregroundStyle(PadSidebarPalette.secondaryText)
                                 .padding(.horizontal, 22)
                                 .padding(.top, 10)
@@ -755,7 +755,7 @@ public struct IOSMainWindow: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(AppFont.font(size: 12.5, weight: .semibold))
                     .foregroundStyle(PadSidebarPalette.secondaryText)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
@@ -781,7 +781,7 @@ public struct IOSMainWindow: View {
                     .font(.system(size: 15, weight: .semibold))
                     .frame(width: 22)
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(AppFont.font(size: 15, weight: .semibold))
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
@@ -812,7 +812,7 @@ public struct IOSMainWindow: View {
                     .font(.system(size: 12, weight: .semibold))
                     .frame(width: 18)
                 Text(title)
-                    .font(.system(size: 13.5))
+                    .font(AppFont.font(size: 13.5))
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }

@@ -157,7 +157,7 @@ struct SidebarView: View {
                             .font(.system(size: 18))
                             .foregroundStyle(.secondary)
                         Text("登录网易云音乐")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(AppFont.font(size: 12.5, weight: .medium))
                         Spacer()
                     }
                     .contentShape(Rectangle())
@@ -189,12 +189,12 @@ private struct AccountChip: View {
                 avatar(diameter: 26)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(profile.nickname)
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(AppFont.font(size: 12.5, weight: .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     if profile.vipType > 0 {
                         Text("黑胶 VIP")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(AppFont.font(size: 9.5, weight: .medium))
                             .foregroundStyle(Theme.accent)
                     }
                 }
@@ -241,14 +241,14 @@ private struct AccountChip: View {
             VStack(spacing: 3) {
                 HStack(spacing: 6) {
                     Text(profile.nickname)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(AppFont.font(size: 14, weight: .semibold))
                     if profile.vipType > 0 {
                         VIPBadge()
                     }
                 }
                 if let signature = profile.signature, !signature.isEmpty {
                     Text(signature)
-                        .font(.system(size: 11))
+                        .font(AppFont.font(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
@@ -260,7 +260,7 @@ private struct AccountChip: View {
                 Task { await account.logout() }
             } label: {
                 Text("退出登录")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(AppFont.font(size: 12.5, weight: .medium))
                     .foregroundStyle(Theme.accent)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 7)
@@ -325,7 +325,7 @@ private struct SidebarPlaylistRow: View {
                     .frame(width: 22, height: 22)
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 Text(playlist.name)
-                    .font(.system(size: 12.5))
+                    .font(AppFont.font(size: 12.5))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 0)

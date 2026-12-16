@@ -21,11 +21,11 @@ struct LyricsLiveActivitySettingsView: View {
                     "ui.settings.live_activity.warning.title",
                     systemImage: "exclamationmark.triangle.fill"
                 )
-                .font(.headline)
+                .font(AppFont.font(.headline))
                 .foregroundStyle(.orange)
 
                 Text("ui.settings.live_activity.warning.footer")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

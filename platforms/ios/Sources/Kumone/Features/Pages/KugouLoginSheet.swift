@@ -17,9 +17,9 @@ struct KugouLoginSheet: View {
                 Section {
                     VStack(alignment: .leading, spacing: 12) {
                         Label("使用酷狗音乐 Cookie 登录", systemImage: "person.badge.key.fill")
-                            .font(.headline)
+                            .font(AppFont.font(.headline))
                         Text("登录后，酷狗歌曲可在官方账号模式下使用账号音源；自动模式仍优先使用已启用的 LX 音源，失败后才回退到酷狗官方账号接口。Cookie 仅保存在本机钥匙串。")
-                            .font(.subheadline)
+                            .font(AppFont.font(.subheadline))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
 #if os(iOS)
@@ -34,7 +34,7 @@ struct KugouLoginSheet: View {
 #endif
                         TextEditor(text: $cookie)
                             .frame(minHeight: 110)
-                            .font(.system(.footnote, design: .monospaced))
+                            .font(AppFont.font(.footnote, design: .monospaced))
                             .privacySensitive()
                             .scrollContentBackground(.hidden)
                             .padding(8)

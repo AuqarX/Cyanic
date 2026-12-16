@@ -349,7 +349,7 @@ struct ArtistDetailView: View {
                         Text(verbatim: artist.musicSize > 0
                              ? "全部 \(artist.musicSize) 首歌曲"
                              : "全部歌曲")
-                            .font(.system(size: 15, weight: .medium))
+                            .font(AppFont.font(size: 15, weight: .medium))
                         Image(systemName: "chevron.right")
                             .font(.system(size: 12, weight: .semibold))
                         Spacer()
@@ -399,7 +399,7 @@ struct ArtistDetailView: View {
                                     .overlay(Circle().strokeBorder(ink.opacity(0.12), lineWidth: 0.8))
                                     .libraryZoomSource(Destination.artist(sim.id).zoomSourceID)
                                 Text(sim.name)
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(AppFont.font(size: 13, weight: .medium))
                                     .foregroundColor(ink)
                                     .lineLimit(1)
                             }
@@ -517,7 +517,7 @@ struct ArtistDetailView: View {
             ProgressView()
                 .tint(ink)
             Text("正在载入歌手")
-                .font(.system(size: 14, weight: .medium))
+                .font(AppFont.font(size: 14, weight: .medium))
                 .foregroundColor(ink.opacity(0.72))
         }
         .frame(maxWidth: .infinity, minHeight: 580)

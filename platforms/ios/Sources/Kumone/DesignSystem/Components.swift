@@ -110,7 +110,7 @@ struct SectionHeader: View {
     private var label: some View {
         HStack(spacing: 4) {
             Text(title)
-                .font(.title2.weight(.semibold))
+                .font(AppFont.font(.title2, weight: .semibold))
                 .foregroundStyle(.primary)
             Image(systemName: "chevron.right")
                 .font(.system(size: 13, weight: .semibold))
@@ -135,11 +135,11 @@ struct SectionHeader: View {
                     }
             } else {
                 Text(title)
-                    .font(.title2.weight(.semibold))
+                    .font(AppFont.font(.title2, weight: .semibold))
             }
             if let subtitle {
                 Text(subtitle)
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -157,7 +157,7 @@ struct PlayCountBadge: View {
             Image(systemName: "play.fill")
                 .font(.system(size: 8, weight: .bold))
             Text(Formatters.playCount(count))
-                .font(.system(size: 10, weight: .semibold))
+                .font(AppFont.font(size: 10, weight: .semibold))
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 7)
@@ -180,7 +180,7 @@ struct VIPBadge: View {
 
     var body: some View {
         Text(isSVIP ? "SVIP" : "VIP")
-            .font(.system(size: 8.5, weight: .bold))
+            .font(AppFont.font(size: 8.5, weight: .bold))
             .foregroundStyle(tint)
             .padding(.horizontal, 4)
             .padding(.vertical, 1)
@@ -201,7 +201,7 @@ struct PlatformMembershipBadge: View {
             Image(systemName: "crown.fill")
                 .font(.system(size: 8, weight: .bold))
             Text(title)
-                .font(.system(size: 10, weight: .heavy))
+                .font(AppFont.font(size: 10, weight: .heavy))
         }
         .foregroundStyle(
             LinearGradient(
@@ -252,7 +252,7 @@ struct QualityTag: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 9, weight: .semibold))
+            .font(AppFont.font(size: 9, weight: .semibold))
             .foregroundStyle(Theme.accent)
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
@@ -329,6 +329,7 @@ final class MarqueeTextView: PlatformView {
     private var text: String
     private var fontSize: CGFloat
     private var weight: PlatformFont.Weight
+    private var fontVersion: Int = AppFont.version
     private var textWidth: CGFloat = 0
     /// Guards against re-running layout on every display cycle: the host view
     /// calls layout() each frame while an animation is in flight, and tearing
@@ -367,15 +368,18 @@ final class MarqueeTextView: PlatformView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     func update(text: String, fontSize: CGFloat, weight: PlatformFont.Weight) {
-        guard text != self.text || fontSize != self.fontSize || weight != self.weight else { return }
+        let version = AppFont.version
+        guard text != self.text || fontSize != self.fontSize || weight != self.weight
+            || version != fontVersion else { return }
         self.text = text
         self.fontSize = fontSize
         self.weight = weight
+        self.fontVersion = version
         applyText()
         relayout()
     }
 
-    private var font: PlatformFont { .systemFont(ofSize: fontSize, weight: weight) }
+    private var font: PlatformFont { AppFont.uiFont(size: fontSize, weight: weight) }
 
     private var labelColor: CGColor {
         #if os(macOS)

@@ -1152,9 +1152,9 @@ struct NowPlayingView: View {
                 titleSize: shelfIsPad ? 22 : 20,
                 centered: true
             )
-            PlayerArtistLink(font: .system(size: shelfIsPad ? 15 : 13.5),
+            PlayerArtistLink(font: AppFont.font(size: shelfIsPad ? 15 : 13.5),
                              opacity: 0.65,
-                             uiFont: .systemFont(ofSize: shelfIsPad ? 15 : 13.5),
+                             uiFont: AppFont.uiFont(size: shelfIsPad ? 15 : 13.5),
                              track: track, centered: true)
         }
         .frame(maxWidth: .infinity)
@@ -1210,14 +1210,14 @@ struct NowPlayingView: View {
                             ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(line.text)
-                                        .font(.system(
+                                        .font(AppFont.font(
                                             size: index == 0 ? playerLayout.lyricsCurrentLineFontSize : playerLayout.lyricsInactiveLineFontSize,
                                             weight: index == 0 ? .semibold : .regular))
                                         .foregroundStyle(index == 0 ? .white : .white.opacity(0.55))
                                     if let translation = line.translation,
                                        !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                         Text(translation)
-                                            .font(.system(size: 15, weight: .medium))
+                                            .font(AppFont.font(size: 15, weight: .medium))
                                             .foregroundStyle(.white.opacity(index == 0 ? 0.7 : 0.35))
                                     }
                                 }
@@ -1415,11 +1415,11 @@ struct NowPlayingView: View {
                 Group {
                     if lines.indices.contains(index) {
                         Text(lines[index].text)
-                            .font(.system(size: bigSize * scale, weight: .semibold))
+                            .font(AppFont.font(size: bigSize * scale, weight: .semibold))
                             .foregroundStyle(.white)
                     } else {
                         Text(lines.isEmpty && offset == 0 ? (loading ? "歌词加载中" : "暂无歌词") : " ")
-                            .font(.system(size: bigSize * scale))
+                            .font(AppFont.font(size: bigSize * scale))
                             .foregroundStyle(.white.opacity(0.45))
                     }
                 }
@@ -1476,7 +1476,7 @@ struct NowPlayingView: View {
                     }
                 }
             }
-            .font(.system(size: 12, weight: .semibold))
+            .font(AppFont.font(size: 12, weight: .semibold))
             .foregroundStyle(.white.opacity(0.82))
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
@@ -1598,7 +1598,7 @@ struct NowPlayingView: View {
                             .frame(width: 52, height: 52)
                             .matchedGeometryEffect(id: "vinylArtwork", in: vinylMorphNamespace)
                         Text("点击唱片返回")
-                            .font(.footnote)
+                            .font(AppFont.font(.footnote))
                             .foregroundStyle(.white.opacity(0.65))
                         Spacer(minLength: 0)
                     }
@@ -1749,8 +1749,8 @@ struct NowPlayingView: View {
                 titleSize: 18,
                 centered: false
             )
-            PlayerArtistLink(font: .system(size: 15), opacity: 0.6,
-                             uiFont: .systemFont(ofSize: 15), centered: false)
+            PlayerArtistLink(font: AppFont.font(size: 15), opacity: 0.6,
+                             uiFont: AppFont.uiFont(size: 15), centered: false)
         }
         .contentShape(Rectangle())
     }
@@ -2114,8 +2114,8 @@ struct NowPlayingView: View {
                 titleSize: 21,
                 centered: false
             )
-            PlayerArtistLink(font: .system(size: 13.5), opacity: 0.65,
-                             uiFont: .systemFont(ofSize: 13.5), centered: false)
+            PlayerArtistLink(font: AppFont.font(size: 13.5), opacity: 0.65,
+                             uiFont: AppFont.uiFont(size: 13.5), centered: false)
         }
         .frame(maxWidth: 400, alignment: .leading)
         #if os(iOS)
@@ -2134,8 +2134,8 @@ struct NowPlayingView: View {
                 titleSize: 21,
                 centered: false
             )
-            PlayerArtistLink(font: .system(size: 13.5), opacity: 0.65,
-                             uiFont: .systemFont(ofSize: 13.5), centered: false)
+            PlayerArtistLink(font: AppFont.font(size: 13.5), opacity: 0.65,
+                             uiFont: AppFont.uiFont(size: 13.5), centered: false)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // contentShape 让标题/歌手旁边的空白也算头部区域。
@@ -2156,8 +2156,8 @@ struct NowPlayingView: View {
                 titleSize: 20,
                 centered: false
             )
-            PlayerArtistLink(font: .system(size: 13.5), opacity: 0.65,
-                             uiFont: .systemFont(ofSize: 13.5))
+            PlayerArtistLink(font: AppFont.font(size: 13.5), opacity: 0.65,
+                             uiFont: AppFont.uiFont(size: 13.5))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
@@ -2914,9 +2914,9 @@ private struct CompactTrackHeader: View {
                         centered: false
                     )
                     PlayerArtistLink(
-                        font: .system(size: showsExpandedArtwork ? 17 : 15),
+                        font: AppFont.font(size: showsExpandedArtwork ? 17 : 15),
                         opacity: 0.6,
-                        uiFont: .systemFont(ofSize: showsExpandedArtwork ? 17 : 15)
+                        uiFont: AppFont.uiFont(size: showsExpandedArtwork ? 17 : 15)
                     )
                 }
                 .frame(width: textWidth, alignment: .leading)
@@ -3468,11 +3468,11 @@ private struct CompactQueueContent: View {
 
             HStack(alignment: .firstTextBaseline) {
                 Text("继续播放")
-                    .font(.title3.weight(.bold))
+                    .font(AppFont.font(.title3, weight: .bold))
                     .foregroundStyle(.white)
                 Spacer()
                 Text("\(player.queueEntries.count) 首")
-                    .font(.caption.monospacedDigit())
+                    .font(AppFont.font(.caption).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.46))
             }
 
@@ -3481,7 +3481,7 @@ private struct CompactQueueContent: View {
                     Image(systemName: "list.bullet")
                         .font(.system(size: 28, weight: .light))
                     Text("播放队列是空的")
-                        .font(.subheadline.weight(.semibold))
+                        .font(AppFont.font(.subheadline, weight: .semibold))
                 }
                 .foregroundStyle(.white.opacity(0.5))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3585,7 +3585,7 @@ private struct CompactQueueContent: View {
     ) -> some View {
         Button(action: action) {
             glyph()
-                .font(.system(size: 20, weight: .semibold))
+                .font(AppFont.font(size: 20, weight: .semibold))
                 .foregroundStyle(
                     isActive
                         ? Color.black.opacity(0.85)
@@ -3672,10 +3672,10 @@ private struct CompactQueueContent: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(banner.title)
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(AppFont.font(size: 19, weight: .semibold))
                     .foregroundStyle(.white)
                 Text(banner.subtitle)
-                    .font(.system(size: 15))
+                    .font(AppFont.font(size: 15))
                     .foregroundStyle(.white.opacity(0.55))
             }
 
@@ -3801,13 +3801,13 @@ private struct CompactQueueRow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
                         Text(track.name)
-                            .font(.subheadline.weight(.semibold))
+                            .font(AppFont.font(.subheadline, weight: .semibold))
                             .foregroundStyle(isCurrent ? Theme.accent : .white.opacity(0.9))
                             .lineLimit(1)
                         if track.isVIP { VIPBadge(level: track.vipLevel) }
                     }
                     Text(track.artistNames)
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.white.opacity(0.48))
                         .lineLimit(1)
                 }
@@ -3857,10 +3857,10 @@ private struct QueueDragPreview: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(track.name)
-                    .font(.subheadline.weight(.semibold))
+                    .font(AppFont.font(.subheadline, weight: .semibold))
                     .lineLimit(1)
                 Text(track.artistNames)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.white.opacity(0.6))
                     .lineLimit(1)
             }
@@ -4013,7 +4013,7 @@ struct NowPlayingScrubber: View {
                                     .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
                             }
                         }
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(AppFont.font(size: 12, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.78))
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
@@ -4036,7 +4036,7 @@ struct NowPlayingScrubber: View {
             .offset(y: -10)
             .allowsHitTesting(false)
             }
-            .font(.system(size: 12).monospacedDigit())
+            .font(AppFont.font(size: 12).monospacedDigit())
             .foregroundStyle(.white.opacity(0.6))
         }
         #if os(iOS)
@@ -4079,7 +4079,7 @@ struct VocalSeparationControl: View {
     var body: some View {
         VStack(spacing: 7) {
             Text("人声")
-                .font(.system(size: 9, weight: .semibold))
+                .font(AppFont.font(size: 9, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.68))
 
             GeometryReader { geo in
@@ -4143,11 +4143,11 @@ struct VocalSeparationControl: View {
             .frame(width: 40, height: 168)
 
             Text("伴奏")
-                .font(.system(size: 9, weight: .semibold))
+                .font(AppFont.font(size: 9, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.68))
 
             Text(stageName)
-                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .font(AppFont.font(size: 9, weight: .bold, design: .rounded))
                 .foregroundStyle(Theme.accent)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -4206,7 +4206,7 @@ struct VocalSeparationBar: View {
     var body: some View {
         HStack(spacing: 8) {
             Text("伴奏")
-                .font(.system(size: 9, weight: .semibold))
+                .font(AppFont.font(size: 9, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.62))
 
             GeometryReader { geo in
@@ -4256,7 +4256,7 @@ struct VocalSeparationBar: View {
             .frame(height: 30)
 
             Text("人声")
-                .font(.system(size: 9, weight: .semibold))
+                .font(AppFont.font(size: 9, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.62))
         }
         .padding(.horizontal, 12)
@@ -4361,12 +4361,12 @@ struct MiniLyricsView: View {
         Group {
             if let line, !line.text.isEmpty {
                 Text(line.text)
-                    .font(.system(size: size,
+                    .font(AppFont.font(size: size,
                                   weight: emphasized ? .bold : .medium))
                     .foregroundStyle(.white.opacity(emphasized ? 1 : 0.45))
             } else {
                 Text(" ")
-                    .font(.system(size: size,
+                    .font(AppFont.font(size: size,
                                   weight: emphasized ? .bold : .medium))
                     .foregroundStyle(.white.opacity(emphasized ? 1 : 0.45))
             }
@@ -4401,7 +4401,7 @@ private struct PlayerTitleRow: View {
             HStack(spacing: 6) {
                 if centered, isVIP { VIPBadge(level: vipLevel).hidden() }
                 Text(name)
-                    .font(.system(size: titleSize, weight: .bold))
+                    .font(AppFont.font(size: titleSize, weight: .bold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
@@ -4415,8 +4415,8 @@ private struct PlayerTitleRow: View {
                 }
                 LoopMarqueeText(
                     text: name,
-                    font: .system(size: titleSize, weight: .bold),
-                    uiFont: .boldSystemFont(ofSize: titleSize),
+                    font: AppFont.font(size: titleSize, weight: .bold),
+                    uiFont: AppFont.uiFont(size: titleSize, weight: .bold),
                     color: .white,
                     frozen: false,
                     resetToken: player.currentTrack?.playbackKey
@@ -4483,7 +4483,7 @@ struct PlayerArtistLink: View {
     let font: Font
     let opacity: Double
     /// 跑马灯量测字体（与 font 同字号）。
-    var uiFont: PlatformFont = .systemFont(ofSize: 15)
+    var uiFont: PlatformFont = AppFont.uiFont(size: 15)
     /// 指定歌手行对应的曲目；不传时用当前播放曲目。
     var track: Track? = nil
     var centered = false

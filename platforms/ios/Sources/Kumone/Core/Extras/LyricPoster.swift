@@ -57,7 +57,7 @@ struct LyricPosterSheet: View {
                                     Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
                                         .foregroundStyle(isOn ? Theme.accent : Color.secondary)
                                     Text(item.text)
-                                        .font(.system(size: 15))
+                                        .font(AppFont.font(size: 15))
                                         .foregroundStyle(Color.primary)
                                         .multilineTextAlignment(.leading)
                                     Spacer(minLength: 0)
@@ -158,8 +158,8 @@ struct LyricPosterCanvas: View {
                         .frame(width: 150 * u, height: 150 * u)
                         .clipShape(RoundedRectangle(cornerRadius: 28 * u, style: .continuous))
                         VStack(alignment: .leading, spacing: 8 * u) {
-                            Text(track.name).font(.system(size: 46 * u, weight: .bold)).lineLimit(2)
-                            Text(track.artistNames).font(.system(size: 32 * u)).opacity(0.75).lineLimit(1)
+                            Text(track.name).font(AppFont.font(size: 46 * u, weight: .bold)).lineLimit(2)
+                            Text(track.artistNames).font(AppFont.font(size: 32 * u)).opacity(0.75).lineLimit(1)
                         }
                         .foregroundStyle(.white)
                         Spacer(minLength: 0)
@@ -168,16 +168,16 @@ struct LyricPosterCanvas: View {
                     VStack(alignment: .leading, spacing: 30 * u) {
                         ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                             Text(line)
-                                .font(.system(size: 58 * u, weight: .bold))
+                                .font(AppFont.font(size: 58 * u, weight: .bold))
                                 .foregroundStyle(.white)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     Spacer(minLength: 0)
                     HStack {
-                        Text("Cyanic").font(.system(size: 30 * u, weight: .semibold))
+                        Text("Cyanic").font(AppFont.font(size: 30 * u, weight: .semibold))
                         Spacer()
-                        Text("听见喜欢的每一句").font(.system(size: 28 * u))
+                        Text("听见喜欢的每一句").font(AppFont.font(size: 28 * u))
                     }
                     .foregroundStyle(.white.opacity(0.6))
                 }

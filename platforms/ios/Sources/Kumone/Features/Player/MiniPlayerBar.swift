@@ -87,6 +87,7 @@ struct MiniPlayerBar: View {
 }
 
 private struct MiniPlayerBarContent: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let ink: Color
     let title: String
     let artist: String
@@ -139,7 +140,8 @@ private struct MiniPlayerBarContent: View, Equatable {
     @State private var freezeGeneration = 0
 
     static func == (lhs: MiniPlayerBarContent, rhs: MiniPlayerBarContent) -> Bool {
-        lhs.ink == rhs.ink
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.ink == rhs.ink
             && lhs.title == rhs.title
             && lhs.artist == rhs.artist
             && lhs.artworkURL == rhs.artworkURL
@@ -207,21 +209,21 @@ private struct MiniPlayerBarContent: View, Equatable {
     }
 
     private var titleFont: Font {
-        .system(size: titleFontSize, weight: .semibold)
+        AppFont.font(size: titleFontSize, weight: .semibold)
     }
 
     private var artistFont: Font {
-        .system(size: artistFontSize, weight: .semibold)
+        AppFont.font(size: artistFontSize, weight: .semibold)
     }
 
     /// Measurement fonts for the marquee, matching the
     /// SwiftUI fonts above in size and weight.
     private var titleUIFont: UIFont {
-        .systemFont(ofSize: titleFontSize, weight: .semibold)
+        AppFont.uiFont(size: titleFontSize, weight: .semibold)
     }
 
     private var artistUIFont: UIFont {
-        .systemFont(ofSize: artistFontSize, weight: .semibold)
+        AppFont.uiFont(size: artistFontSize, weight: .semibold)
     }
 
     /// Control glyphs are 18 pt in every form (#119),
@@ -229,6 +231,8 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// the button frames keep their 3/5-height touch
     /// targets around the smaller glyphs.
     private var controlGlyphFont: Font {
+        // SF Symbol glyphs keep the system font; imported
+        // text fonts must not restyle control icons.
         .system(size: 18, weight: .semibold)
     }
 

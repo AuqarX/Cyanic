@@ -187,7 +187,7 @@ struct PlayerLayoutEditorView: View {
                 Text(title)
                 Spacer()
                 Text(String(format: isScale ? "%.2f×" : "%.0f pt", Double(value.wrappedValue)))
-                    .font(.caption.monospacedDigit())
+                    .font(AppFont.font(.caption).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
             Slider(value: value, in: range)

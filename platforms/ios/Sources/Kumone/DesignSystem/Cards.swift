@@ -37,13 +37,13 @@ struct CoverCard: View {
                 .frame(width: size, height: size)
 
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(AppFont.font(size: 13, weight: .medium))
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                     .foregroundStyle(.primary)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 11))
+                        .font(AppFont.font(size: 11))
                         .lineLimit(1)
                         .foregroundStyle(.secondary)
                 }
@@ -71,7 +71,7 @@ struct ArtistCard: View {
                     .clipShape(Circle())
                     .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
                 Text(artist.name)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(AppFont.font(size: 13, weight: .medium))
                     .lineLimit(1)
                     .foregroundStyle(.primary)
             }
@@ -189,9 +189,9 @@ struct ErrorStateView: View {
             Image(systemName: "wifi.exclamationmark")
                 .font(.system(size: 40))
                 .foregroundStyle(.tertiary)
-            Text("加载失败").font(.headline)
+            Text("加载失败").font(AppFont.font(.headline))
             Text(message)
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             Button("重试", action: retry)
@@ -214,10 +214,10 @@ struct EmptyStateView: View {
                 .font(.system(size: 40))
                 .foregroundStyle(.tertiary)
             Text(title)
-                .font(.headline)
+                .font(AppFont.font(.headline))
             if let subtitle {
                 Text(subtitle)
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             }
         }
@@ -282,7 +282,7 @@ struct SettingsCard<Content: View>: View {
                                         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     Text(title)
-                        .font(.subheadline.weight(.semibold))
+                        .font(AppFont.font(.subheadline, weight: .semibold))
                         .foregroundStyle(.primary)
                 }
             }

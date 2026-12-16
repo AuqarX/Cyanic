@@ -165,7 +165,10 @@ struct LoopMarqueeText: View {
     private static let measureCache = MarqueeMeasureCache()
 
     private static func measuredWidth(_ text: String, font: PlatformFont) -> CGFloat {
-        let key = "\(text)|\(font.fontName)|\(font.pointSize)"
+        // AppFont.version in the key: re-importing a
+        // different file under the same PostScript name
+        // must not reuse stale widths.
+        let key = "\(text)|\(font.fontName)|\(font.pointSize)|\(AppFont.version)"
         if let cached = measureCache.value(forKey: key) {
             return cached
         }

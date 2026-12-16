@@ -20,8 +20,8 @@ struct NeteaseAccountPlaylistsView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                         .libraryZoomSource(Destination.playlist(playlist.id).zoomSourceID)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(playlist.name).font(.body.weight(.semibold)).lineLimit(1)
-                            Text("\(playlist.trackCount) 首").font(.caption).foregroundStyle(.secondary)
+                            Text(playlist.name).font(AppFont.font(.body, weight: .semibold)).lineLimit(1)
+                            Text("\(playlist.trackCount) 首").font(AppFont.font(.caption)).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -121,7 +121,7 @@ struct AccountPlaylistsView: View {
             if kugou.isLoggedIn {
                 Section {
                     if let kugouError, kugouLists.isEmpty {
-                        Text(kugouError).font(.footnote).foregroundStyle(.secondary)
+                        Text(kugouError).font(AppFont.font(.footnote)).foregroundStyle(.secondary)
                     }
                     ForEach(kugouLists) { list in
                         NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
@@ -144,7 +144,7 @@ struct AccountPlaylistsView: View {
             if qqMusic.isLoggedIn {
                 Section {
                     if let qqError, qqLists.isEmpty {
-                        Text(qqError).font(.footnote).foregroundStyle(.secondary)
+                        Text(qqError).font(AppFont.font(.footnote)).foregroundStyle(.secondary)
                     }
                     ForEach(qqLists) { list in
                         NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
@@ -182,9 +182,9 @@ struct AccountPlaylistsView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .libraryZoomSource(zoomSourceID)
             VStack(alignment: .leading, spacing: 3) {
-                Text(name).font(.body.weight(.semibold)).lineLimit(1)
+                Text(name).font(AppFont.font(.body, weight: .semibold)).lineLimit(1)
                 if count > 0 {
-                    Text("\(count) 首").font(.caption).foregroundStyle(.secondary)
+                    Text("\(count) 首").font(AppFont.font(.caption)).foregroundStyle(.secondary)
                 }
             }
         }

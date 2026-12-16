@@ -41,7 +41,7 @@ struct PlayerBar: View {
                     }
                 }
                 Text(player.currentTrack?.artistNames ?? "Kumone")
-                    .font(.system(size: 11))
+                    .font(AppFont.font(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -297,7 +297,7 @@ struct ScrubberLane: View {
 
     private func timeLabel(_ value: TimeInterval) -> some View {
         Text(Formatters.duration(value))
-            .font(.system(size: 10).monospacedDigit())
+            .font(AppFont.font(size: 10).monospacedDigit())
             .foregroundStyle(.secondary)
             .frame(width: 34)
     }

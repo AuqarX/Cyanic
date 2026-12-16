@@ -64,7 +64,7 @@ struct SongCommentsSheet: View {
 
                         if let metadataNotice {
                             Text(metadataNotice)
-                                .font(.caption)
+                                .font(AppFont.font(.caption))
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal)
@@ -74,19 +74,19 @@ struct SongCommentsSheet: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(alignment: .firstTextBaseline) {
                                     Text(comment.author ?? "匿名用户")
-                                        .font(.subheadline.weight(.medium))
+                                        .font(AppFont.font(.subheadline, weight: .medium))
                                     if let date = commentDate(comment.date) {
                                         Text(date)
-                                            .font(.caption)
+                                            .font(AppFont.font(.caption))
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
                                     Text("赞 \(comment.likedCount)")
-                                        .font(.caption)
+                                        .font(AppFont.font(.caption))
                                         .foregroundStyle(.secondary)
                                 }
                                 Text(comment.content)
-                                    .font(.body)
+                                    .font(AppFont.font(.body))
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             .padding(.horizontal, 14)
@@ -148,7 +148,7 @@ struct SongCommentsSheet: View {
                         showWebComment = true
                     } label: {
                         Label("用网易云网页版发表", systemImage: "safari.fill")
-                            .font(.subheadline.weight(.semibold))
+                            .font(AppFont.font(.subheadline, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity, minHeight: 40)
                             .background(Theme.accent, in: Capsule())
@@ -316,10 +316,10 @@ struct SongCommentsSheet: View {
             Image(systemName: icon)
                 .font(.system(size: 32))
                 .foregroundStyle(.secondary)
-            Text(title).font(.headline)
+            Text(title).font(AppFont.font(.headline))
             if let detail {
                 Text(detail)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }

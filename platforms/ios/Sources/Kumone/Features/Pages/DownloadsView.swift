@@ -20,9 +20,9 @@ struct DownloadsView: View {
                             .font(.system(size: 42))
                             .foregroundStyle(.secondary)
                         Text("暂无下载")
-                            .font(.headline)
+                            .font(AppFont.font(.headline))
                         Text("在歌曲列表或播放页的“更多操作”中选择下载")
-                            .font(.subheadline)
+                            .font(AppFont.font(.subheadline))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
@@ -41,7 +41,7 @@ struct DownloadsView: View {
                                             Text(item.track.name)
                                                 .lineLimit(1)
                                             Text("请求音质：\(item.requestedQuality.displayName)")
-                                                .font(.caption)
+                                                .font(AppFont.font(.caption))
                                                 .foregroundStyle(.secondary)
                                             if let fraction = item.fraction {
                                                 ProgressView(value: fraction)
@@ -52,7 +52,7 @@ struct DownloadsView: View {
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         if let fraction = item.fraction {
                                             Text("\(Int(fraction * 100))%")
-                                                .font(.caption.monospacedDigit())
+                                                .font(AppFont.font(.caption).monospacedDigit())
                                                 .foregroundStyle(.secondary)
                                         }
                                     }
@@ -78,7 +78,7 @@ struct DownloadsView: View {
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
                     Text("\(record.track.artistNames) · \(AudioQuality.resolvedDisplayName(record.quality))")
-                                            .font(.caption)
+                                            .font(AppFont.font(.caption))
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                     }

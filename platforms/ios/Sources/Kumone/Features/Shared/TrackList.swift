@@ -69,6 +69,9 @@ struct TrackRow: View, Equatable {
     /// NavigationLink 直达 push。
     var showsDestinationEntries = false
     var onToggleFavorite: () -> Void = {}
+    /// Font version at init: part of equality so a font
+    /// import re-renders rows instead of reusing them.
+    let fontVersion: Int
     let onPlay: () -> Void
 
     init(track: Track,
@@ -107,6 +110,7 @@ struct TrackRow: View, Equatable {
         self.showsDestinationEntries = showsDestinationEntries
         self.onToggleFavorite = onToggleFavorite
         self.onPlay = onPlay
+        self.fontVersion = AppFont.version
     }
 
     static func == (lhs: TrackRow, rhs: TrackRow) -> Bool {
@@ -115,7 +119,8 @@ struct TrackRow: View, Equatable {
         // 每帧每行都跑成本高。playbackKey 已含来源/曲目 id/
         // 歌名/歌手名；其余展示字段逐个列全，菜单动作依赖的
         // 歌手/专辑 id、MV、云盘、版权标记都在比较内。
-        lhs.playbackKey == rhs.playbackKey
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.playbackKey == rhs.playbackKey
             && lhs.track.album == rhs.track.album
             && lhs.track.artists == rhs.track.artists
             && lhs.track.vipLevel == rhs.track.vipLevel
@@ -210,13 +215,13 @@ struct TrackRow: View, Equatable {
                 HStack(spacing: 6) {
                     Text(track.name)
                         .font(style == .search
-                              ? .system(size: 16, weight: .medium)
-                              : (isCompact ? .callout.weight(.medium) : .system(size: 13, weight: .medium)))
+                              ? AppFont.font(size: 16, weight: .medium)
+                              : (isCompact ? AppFont.font(.callout, weight: .medium) : AppFont.font(size: 13, weight: .medium)))
                         .foregroundStyle(isCurrent ? Theme.accent : .primary)
                         .lineLimit(1)
                     if let subtitle = track.subtitle, !isCompact {
                         Text("(\(subtitle))")
-                            .font(.system(size: 12))
+                            .font(AppFont.font(size: 12))
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
                     }
@@ -225,7 +230,7 @@ struct TrackRow: View, Equatable {
                     }
                 }
                 Text(style == .artist && !track.album.name.isEmpty ? track.album.name : track.artistNames)
-                    .font(isCompact ? .footnote : .system(size: 11.5))
+                    .font(isCompact ? AppFont.font(.footnote) : AppFont.font(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -233,7 +238,7 @@ struct TrackRow: View, Equatable {
 
             if style == .full && !isCompact {
                 Text(track.album.name)
-                    .font(.system(size: 12))
+                    .font(AppFont.font(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .frame(maxWidth: 220, alignment: .leading)
@@ -241,7 +246,7 @@ struct TrackRow: View, Equatable {
 
             if let reason = playability.reason {
                 Text(reason)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(AppFont.font(size: 10, weight: .medium))
                     .foregroundStyle(.tertiary)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
@@ -261,7 +266,7 @@ struct TrackRow: View, Equatable {
 
                 if let trailingText {
                     Text(trailingText)
-                        .font(.system(size: 11).monospacedDigit())
+                        .font(AppFont.font(size: 11).monospacedDigit())
                         .foregroundStyle(.tertiary)
                 }
 
@@ -687,7 +692,7 @@ struct TrackBatchDownloadButton: View {
                 showBatchDownload = true
             } label: {
                 Label("批量下载", systemImage: "arrow.down.circle")
-                    .font(.footnote.weight(.medium))
+                    .font(AppFont.font(.footnote, weight: .medium))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .overlay {
@@ -822,7 +827,7 @@ struct TrackListView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     if showsSummary {
                         Text("\(tracks.count) 首歌曲")
-                            .font(.footnote)
+                            .font(AppFont.font(.footnote))
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
@@ -831,7 +836,7 @@ struct TrackListView: View {
                             showBatchDownload = true
                         } label: {
                             Label("批量下载", systemImage: "arrow.down.circle")
-                                .font(.footnote.weight(.medium))
+                                .font(AppFont.font(.footnote, weight: .medium))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .overlay {
@@ -1023,19 +1028,19 @@ struct AddToPlaylistSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("收藏到歌单")
-                .font(.headline)
+                .font(AppFont.font(.headline))
                 .padding(16)
             Divider().opacity(0.4)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
                     Text("本地歌单")
-                        .font(.subheadline.weight(.semibold))
+                        .font(AppFont.font(.subheadline, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 10)
                         .padding(.top, 8)
                     if localStore.playlists.isEmpty {
                         Text("还没有本地歌单，可在下方新建")
-                            .font(.footnote)
+                            .font(AppFont.font(.footnote))
                             .foregroundStyle(.tertiary)
                             .padding(10)
                     } else {
@@ -1086,11 +1091,11 @@ struct AddToPlaylistSheet: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
                 Text(name)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(AppFont.font(size: 13, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Text("\(count) 首")
-                    .font(.system(size: 11))
+                    .font(AppFont.font(size: 11))
                     .foregroundStyle(.secondary)
             }
             Spacer()

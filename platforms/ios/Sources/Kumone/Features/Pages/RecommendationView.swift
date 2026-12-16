@@ -24,7 +24,7 @@ struct RecommendationView: View {
                 }
 
                 Text("本地推荐")
-                    .font(.title3.weight(.bold))
+                    .font(AppFont.font(.title3, weight: .bold))
 
                 if playlists.playlists.isEmpty {
                     emptyRecommendations
@@ -65,9 +65,9 @@ struct RecommendationView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("欢迎回来")
-                .font(.largeTitle.weight(.bold))
+                .font(AppFont.font(.largeTitle, weight: .bold))
             Text("来自你的歌单和当前 LX 音源")
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
         }
     }
@@ -84,14 +84,14 @@ struct RecommendationView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("正在播放")
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(Theme.accent)
                     Text(track.name)
-                        .font(.headline)
+                        .font(AppFont.font(.headline))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(track.artistNames)
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -138,11 +138,11 @@ struct RecommendationView: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(playlist.name)
-                    .font(.headline)
+                    .font(AppFont.font(.headline))
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                 Text("\(playlist.tracks.count) 首歌曲")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
@@ -157,11 +157,11 @@ struct RecommendationView: View {
     private var sourceExplanation: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("播放音源", systemImage: "waveform")
-                .font(.headline)
+                .font(AppFont.font(.headline))
             Text(sourceStore.selectedSource?.name ?? "尚未选择 LX 音源")
-                .font(.subheadline.weight(.semibold))
+                .font(AppFont.font(.subheadline, weight: .semibold))
             Text(sourceAPI.statusMessage)
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }

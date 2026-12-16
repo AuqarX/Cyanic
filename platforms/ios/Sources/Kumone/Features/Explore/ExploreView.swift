@@ -951,7 +951,7 @@ struct DiscoverView: View {
                 HStack(spacing: 8) {
                     ProgressView()
                     Text("正在获取各平台动态")
-                        .font(.system(size: 13))
+                        .font(AppFont.font(size: 13))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -963,7 +963,7 @@ struct DiscoverView: View {
                 .padding(.vertical, 4)
             } else if filteredDynamics.isEmpty {
                 Text("暂时没有获取到各平台的新歌与新专辑动态")
-                    .font(.system(size: 13))
+                    .font(AppFont.font(size: 13))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .aspectRatio(1.77, contentMode: .fit)
@@ -1050,21 +1050,21 @@ struct DiscoverView: View {
                                    startPoint: UnitPoint(x: 0.5, y: 0.42), endPoint: .bottom)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(item.title)
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(AppFont.font(size: 17, weight: .semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                         HStack(spacing: 5) {
                             Text(item.kind.label)
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(AppFont.font(size: 12, weight: .semibold))
                                 .foregroundStyle(.white)
                             Text(item.subtitle)
-                                .font(.system(size: 12))
+                                .font(AppFont.font(size: 12))
                                 .foregroundStyle(.white.opacity(0.85))
                                 .lineLimit(1)
                         }
                         if let timeText = item.timeText {
                             Text(timeText)
-                                .font(.system(size: 11.5))
+                                .font(AppFont.font(size: 11.5))
                                 .foregroundStyle(.white.opacity(0.75))
                                 .lineLimit(1)
                         }
@@ -1262,7 +1262,7 @@ struct DiscoverView: View {
                 if isNetEaseCharts {
                     NavigationLink(value: Destination.toplists) {
                         Text("查看全部")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(AppFont.font(size: 13, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
@@ -1314,7 +1314,7 @@ struct DiscoverView: View {
             NavigationLink(value: Destination.toplist(chart.id)) {
                 HStack(spacing: 4) {
                     Text(chart.name)
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(AppFont.font(size: 20, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Image(systemName: "chevron.right")
@@ -1348,7 +1348,7 @@ struct DiscoverView: View {
             NavigationLink(value: Destination.lxPlaylist(source: chart.source, id: chart.id)) {
                 HStack(spacing: 4) {
                     Text(chart.name)
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(AppFont.font(size: 20, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Image(systemName: "chevron.right")
@@ -1560,11 +1560,11 @@ struct DiscoverView: View {
             HomeSectionHeader(title: "歌单广场") {
                 if !filteredPlazaTracks.isEmpty {
                     Text("\(filteredPlazaTracks.count) 首")
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                 } else if !filteredPlazaItems.isEmpty {
                     Text("\(filteredPlazaItems.count) 个歌单")
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -1586,7 +1586,7 @@ struct DiscoverView: View {
                             }
                         } label: {
                             Text(category)
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(AppFont.font(size: 14, weight: .semibold))
                                 .foregroundStyle(selected ? Color.white : Color.primary.opacity(0.8))
                                 .padding(.horizontal, 14)
                                 .frame(height: 34)
@@ -1686,7 +1686,7 @@ struct DiscoverView: View {
                         .font(.system(size: 34))
                         .foregroundStyle(.secondary)
                     Text("暂无歌单")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(AppFont.font(size: 15, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, minHeight: 200)
@@ -1861,9 +1861,9 @@ struct ToplistGrid: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(title)
-                    .font(.system(size: 20, weight: .bold))
+                    .font(AppFont.font(size: 20, weight: .bold))
                 Text("\(items.count)")
-                    .font(.system(size: 13))
+                    .font(AppFont.font(size: 13))
                     .foregroundStyle(.secondary)
                 Spacer()
             }
@@ -1900,13 +1900,13 @@ private struct ToplistCard: View {
                 )
 
                 Text(toplist.name)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(AppFont.font(size: 14, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
                 if let frequency = toplist.updateFrequency, !frequency.isEmpty {
                     Text(frequency)
-                        .font(.system(size: 11))
+                        .font(AppFont.font(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -1915,7 +1915,7 @@ private struct ToplistCard: View {
                     VStack(alignment: .leading, spacing: 3) {
                         ForEach(Array(toplist.tracks.prefix(3).enumerated()), id: \.offset) { i, preview in
                             Text("\(i + 1). \(preview.first) - \(preview.second)")
-                                .font(.system(size: 11))
+                                .font(AppFont.font(size: 11))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }

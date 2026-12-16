@@ -66,14 +66,14 @@ struct FMView: View {
                         VIPBadge(level: track?.vipLevel ?? 1).hidden()
                     }
                     Text(track?.name ?? String(localized: "私人漫游"))
-                        .font(.system(size: 22, weight: .bold))
+                        .font(AppFont.font(size: 22, weight: .bold))
                         .lineLimit(1)
                     if track?.isVIP == true {
                         VIPBadge(level: track?.vipLevel ?? 1)
                     }
                 }
                 Text(track?.artistNames ?? String(localized: "根据你的口味漫游好音乐"))
-                    .font(.system(size: 14))
+                    .font(AppFont.font(size: 14))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -86,7 +86,7 @@ struct FMView: View {
                     player.startFM()
                 } label: {
                     Label("开始漫游", systemImage: "wave.3.right")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(AppFont.font(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 28)
                         .padding(.vertical, 12)
@@ -188,9 +188,9 @@ struct FMView: View {
                 .font(.system(size: 52, weight: .light))
                 .foregroundStyle(.tertiary)
             Text("登录后开启私人漫游")
-                .font(.headline)
+                .font(AppFont.font(.headline))
             Text("网易云会根据你的听歌口味推荐音乐")
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
             Button("登录") { openLogin() }
                 .buttonStyle(.borderedProminent)

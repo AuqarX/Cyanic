@@ -101,7 +101,7 @@ struct ProviderWebLoginSheet: View {
                     VStack {
                         Spacer()
                         Label(statusMessage, systemImage: "checkmark.circle.fill")
-                            .font(.subheadline.weight(.semibold))
+                            .font(AppFont.font(.subheadline, weight: .semibold))
                             .foregroundStyle(.green)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 11)

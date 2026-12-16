@@ -78,10 +78,10 @@ struct LyricsSelectionView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(store.presentation.song.name)
-                    .font(.headline)
+                    .font(AppFont.font(.headline))
                     .lineLimit(1)
                 Text(store.presentation.song.artistText)
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -95,9 +95,9 @@ struct LyricsSelectionView: View {
     private var selectionSummary: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(selectionTitle)
-                .font(.title3.weight(.semibold))
+                .font(AppFont.font(.title3, weight: .semibold))
             Text(selectionSubtitle)
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .contentTransition(.numericText())
         }
@@ -208,7 +208,7 @@ private struct LyricsSelectionRow: View {
     var body: some View {
         Button(action: action) {
             Text(lyric.text)
-                .font(.title2.weight(.bold))
+                .font(AppFont.font(.title2, weight: .bold))
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 18)

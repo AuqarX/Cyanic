@@ -143,7 +143,7 @@ struct LXSourceManagerView: View {
                         .foregroundStyle(.primary)
                     Spacer()
                     Text("\(lxStore.playbackSources.count) / \(lxStore.sources.count) 已启用")
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                     Image(systemName: isSourceListExpanded ? "chevron.up" : "chevron.down")
                         .font(.caption.weight(.semibold))
@@ -156,7 +156,7 @@ struct LXSourceManagerView: View {
             if isSourceListExpanded {
                 if lxStore.sources.isEmpty {
                     Text("还没有音源，从下方导入脚本或订阅 GitHub 仓库。")
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(lxStore.sources) { source in
@@ -218,19 +218,19 @@ struct LXSourceManagerView: View {
                 }
                 if let detail = Self.detailText(for: source) {
                     Text(detail)
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 if let failure = loadFailures[source.id], lxStore.isEnabled(source.id) {
                     Text(failure)
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.red)
                         .lineLimit(2)
                 } else if let caps = capabilitiesBySource[source.id],
                           let summary = Self.capabilitySummary(caps) {
                     Text(summary)
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
@@ -332,7 +332,7 @@ struct LXSourceManagerView: View {
                 .accessibilityLabel("正在检测延迟…")
         case .measured(let milliseconds):
             Text("\(milliseconds) ms")
-                .font(.caption.monospacedDigit())
+                .font(AppFont.font(.caption).monospacedDigit())
                 .foregroundStyle(Self.latencyColor(milliseconds))
                 .fixedSize()
                 .accessibilityLabel("延迟 \(milliseconds) 毫秒")
@@ -340,7 +340,7 @@ struct LXSourceManagerView: View {
             Button("检测失败") {
                 latencyFailureDetail = reason
             }
-            .font(.caption)
+            .font(AppFont.font(.caption))
             .foregroundStyle(.red)
             .buttonStyle(.plain)
             .fixedSize()
@@ -354,7 +354,7 @@ struct LXSourceManagerView: View {
         if let notice = lxAPI.sourceUpdateNotices[source.id] {
             VStack(alignment: .leading, spacing: 2) {
                 Text(notice.log)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.orange)
                     .lineLimit(3)
                 Button("查看更新") {
@@ -364,19 +364,19 @@ struct LXSourceManagerView: View {
                         updateSource(source)
                     }
                 }
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .buttonStyle(.borderless)
             }
         } else if let pending = subscriptions.pendingUpdates[source.id] {
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(source.name) \(Self.versionText(pending.newVersion) ?? "新版本") 已发布，请到下载页重新下载并导入。")
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.orange)
                     .lineLimit(3)
                 Button("查看更新") {
                     updateSource(source)
                 }
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .buttonStyle(.borderless)
             }
         }
@@ -392,7 +392,7 @@ struct LXSourceManagerView: View {
                         Text(subscription.displayName)
                         if let summary = subscription.lastResultSummary {
                             Text(summary)
-                                .font(.caption)
+                                .font(AppFont.font(.caption))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
                         }
@@ -428,7 +428,7 @@ struct LXSourceManagerView: View {
                     Text(subscriptions.autoUpdateEnabled
                          ? "已开启：每 24 小时自动检查并应用更新（App 回到前台与后台唤醒时均可触发）"
                          : "已关闭（仅手动更新）：不自动联网检查，仅点「立即更新音源」时同步")
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -460,7 +460,7 @@ struct LXSourceManagerView: View {
             .disabled(subscriptions.isSyncing)
             if let status = subscriptions.syncStatusText {
                 Text(status)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
         } header: {

@@ -364,7 +364,7 @@ struct LibraryView: View {
                 } label: {
                     Label {
                         Text(option.displayName)
-                            .font(.body.weight(selected ? .bold : .regular))
+                            .font(AppFont.font(.body, weight: selected ? .bold : .regular))
                     } icon: {
                         option.glyph
                             .foregroundStyle(.primary)
@@ -502,12 +502,12 @@ struct LibraryView: View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
             Text(text)
-                .font(.footnote)
+                .font(AppFont.font(.footnote))
             Spacer(minLength: 0)
             Button("重试") {
                 Task { await load() }
             }
-            .font(.footnote.weight(.semibold))
+            .font(AppFont.font(.footnote, weight: .semibold))
         }
         .foregroundStyle(.secondary)
         .padding(12)
@@ -684,12 +684,12 @@ struct LibraryView: View {
                 .libraryZoomSource(entry.zoomID)
             VStack(alignment: .leading, spacing: 3) {
                 Text(entry.name)
-                    .font(.body.weight(.medium))
+                    .font(AppFont.font(.body, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 if !entry.subtitle.isEmpty {
                     Text(entry.subtitle)
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -1187,7 +1187,7 @@ struct LibraryView: View {
                 .libraryZoomSource(entry.zoomID)
             // 标题下方不注释平台名，平台只看行右侧标识。
             Text(entry.name)
-                .font(.body.weight(.medium))
+                .font(AppFont.font(.body, weight: .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
             Spacer(minLength: 0)
@@ -1483,12 +1483,12 @@ struct LibraryView: View {
                 .libraryZoomSource(entry.zoomID)
             VStack(alignment: .leading, spacing: 3) {
                 Text(entry.name)
-                    .font(.body.weight(.medium))
+                    .font(AppFont.font(.body, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 if !entry.subtitle.isEmpty {
                     Text(entry.subtitle)
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -1609,7 +1609,7 @@ struct LibraryView: View {
             ForEach(cachedAlbumGroups, id: \.artist) { group in
                 VStack(alignment: .leading, spacing: 10) {
                     Text(group.artist)
-                        .font(.title3.weight(.bold))
+                        .font(AppFont.font(.title3, weight: .bold))
                         .padding(.horizontal, Theme.Layout.contentInset)
                     if albumLayout == .grid {
                         albumGrid(group.albums)
@@ -1724,9 +1724,9 @@ struct LibraryView: View {
                     .font(.system(size: 42))
                     .foregroundStyle(.secondary)
                 Text("暂无下载")
-                    .font(.headline)
+                    .font(AppFont.font(.headline))
                 Text("在歌曲列表或播放页的“更多操作”中选择下载")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
@@ -1765,7 +1765,7 @@ struct LibraryView: View {
     private var activeDownloadsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("正在下载")
-                .font(.title3.weight(.bold))
+                .font(AppFont.font(.title3, weight: .bold))
                 .padding(.horizontal, Theme.Layout.contentInset)
             LazyVStack(spacing: 0) {
                 ForEach(Array(downloads.activeDownloads.values)) { item in
@@ -1777,7 +1777,7 @@ struct LibraryView: View {
                             Text(item.track.name)
                                 .lineLimit(1)
                             Text("请求音质：\(item.requestedQuality.displayName)")
-                                .font(.caption)
+                                .font(AppFont.font(.caption))
                                 .foregroundStyle(.secondary)
                             if let fraction = item.fraction {
                                 ProgressView(value: fraction)
@@ -1788,7 +1788,7 @@ struct LibraryView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         if let fraction = item.fraction {
                             Text("\(Int(fraction * 100))%")
-                                .font(.caption.monospacedDigit())
+                                .font(AppFont.font(.caption).monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -1844,7 +1844,7 @@ struct LibraryView: View {
             ForEach(cachedDownloadGroups, id: \.artist) { group in
                 VStack(alignment: .leading, spacing: 10) {
                     Text(group.artist)
-                        .font(.title3.weight(.bold))
+                        .font(AppFont.font(.title3, weight: .bold))
                         .padding(.horizontal, Theme.Layout.contentInset)
                     downloadList(group.records)
                 }
@@ -1908,7 +1908,7 @@ struct LibraryView: View {
                 subtitle: "登录后这里会显示你的官方收藏")
             NavigationLink(value: Destination.accountSync) {
                 Text("去登录")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(AppFont.font(size: 15, weight: .semibold))
                     .padding(.horizontal, 22)
                     .padding(.vertical, 10)
                     .background(Theme.accent, in: Capsule())

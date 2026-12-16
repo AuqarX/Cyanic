@@ -106,7 +106,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     private func largeTitle(phantom: CGFloat, progress: CGFloat) -> some View {
         HStack(alignment: .center, spacing: 12) {
             Text(title)
-                .font(.largeTitle.weight(.bold))
+                .font(AppFont.font(.largeTitle, weight: .bold))
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 12)
         }
@@ -125,7 +125,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
         VStack(spacing: 0) {
             Color.clear.frame(height: statusTop)
             Text(title)
-                .font(.headline)
+                .font(AppFont.font(.headline))
                 .frame(maxWidth: .infinity)
                 .frame(height: barHeight)
                 .opacity(smallTitleOpacity)

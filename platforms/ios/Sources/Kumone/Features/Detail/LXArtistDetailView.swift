@@ -568,7 +568,7 @@ struct LXArtistDetailView: View {
                 ArtistSectionTitle(title: "专辑")
                     .padding(.horizontal, 16)
                 Text("该平台暂无此歌手的专辑数据")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 16)
             }
@@ -599,11 +599,11 @@ struct LXArtistDetailView: View {
                                 .frame(width: 140, height: 140)
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 Text(album.name)
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(AppFont.font(size: 13, weight: .medium))
                                     .lineLimit(1)
                                 if let count = album.songCount {
                                     Text("\(count) 首")
-                                        .font(.system(size: 12))
+                                        .font(AppFont.font(size: 12))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
@@ -685,7 +685,7 @@ struct LXArtistDetailView: View {
                     HStack(spacing: 4) {
                         Text(verbatim: model.totalSongs.map { "全部 \($0) 首歌曲" }
                              ?? "全部歌曲")
-                            .font(.system(size: 15, weight: .medium))
+                            .font(AppFont.font(size: 15, weight: .medium))
                         Image(systemName: "chevron.right")
                             .font(.system(size: 12, weight: .semibold))
                         Spacer()

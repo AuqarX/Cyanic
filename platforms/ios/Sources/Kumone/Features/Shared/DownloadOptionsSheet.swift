@@ -22,7 +22,7 @@ struct DownloadOptionsSheet: View {
                         .lineLimit(2)
                     if tracks.count == 1 {
                         Text(tracks[0].artistNames)
-                            .font(.footnote)
+                            .font(AppFont.font(.footnote))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -47,7 +47,7 @@ struct DownloadOptionsSheet: View {
                     Text(isLoading
                          ? "正在读取当前音源支持的音质…"
                          : "不支持的音质会自动降级，并显示实际下载音质")
-                        .font(.footnote)
+                        .font(AppFont.font(.footnote))
                         .foregroundStyle(.secondary)
                 }
 

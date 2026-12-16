@@ -142,7 +142,7 @@ struct MainWindow: View {
                 .font(.system(size: 48))
                 .foregroundStyle(.tertiary)
             Text("登录后查看你喜欢的音乐")
-                .font(.headline)
+                .font(AppFont.font(.headline))
             Button("登录") { showLogin = true }
                 .buttonStyle(.borderedProminent)
                 .tint(Theme.accent)
@@ -168,7 +168,7 @@ struct SearchFieldView: View {
                 .foregroundStyle(.secondary)
             TextField(placeholder, text: $text)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+                .font(AppFont.font(size: 12.5))
                 .focused($focused)
                 .frame(width: 168)
                 .onSubmit {

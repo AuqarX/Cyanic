@@ -297,7 +297,7 @@ struct NeteaseSocialListView: View {
                             VStack(alignment: .leading) {
                                 Text(user.nickname)
                                 if let signature = user.signature, !signature.isEmpty {
-                                    Text(signature).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                    Text(signature).font(AppFont.font(.caption)).foregroundStyle(.secondary).lineLimit(2)
                                 }
                             }
                         }
@@ -387,14 +387,14 @@ struct NeteaseSocialUserView: View {
                         Spacer()
                         Text(socialLabel("动态", count: detail?.eventCount))
                     }
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     if let detailError {
-                        Text(detailError).font(.caption).foregroundStyle(.secondary)
+                        Text(detailError).font(AppFont.font(.caption)).foregroundStyle(.secondary)
                         Button("重试个人资料") { Task { await loadDetail() } }
                     }
                     Divider()
-                    Text("公开歌单").font(.title3.bold())
+                    Text("公开歌单").font(AppFont.font(.title3, weight: .bold))
                     if loading { ProgressView() }
                     if let error {
                         Text(error).foregroundStyle(.secondary)
@@ -434,15 +434,15 @@ struct NeteaseSocialUserView: View {
             .clipShape(Circle())
             .overlay(Circle().stroke(.white.opacity(0.8), lineWidth: 3))
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(displayedProfile.nickname).font(.title2.bold())
+                Text(displayedProfile.nickname).font(AppFont.font(.title2, weight: .bold))
                 if let level = detail?.level, level >= 0 {
-                    Text("Lv.\(level)").font(.subheadline.bold())
+                    Text("Lv.\(level)").font(AppFont.font(.subheadline, weight: .bold))
                 }
             }
-            Text("网易云音乐 · uid \(profile.userId)").font(.caption).foregroundStyle(.secondary)
+            Text("网易云音乐 · uid \(profile.userId)").font(AppFont.font(.caption)).foregroundStyle(.secondary)
             if let signature = displayedProfile.signature, !signature.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Text(signature)
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -472,8 +472,8 @@ struct NeteaseSocialUserView: View {
     private func socialStatistic(_ title: String, count: Int?) -> some View {
         VStack(spacing: 5) {
             Text(count.map { $0 >= 0 ? String($0) : "—" } ?? "—")
-                .font(.title3.bold())
-            Text(title).font(.caption).foregroundStyle(.secondary)
+                .font(AppFont.font(.title3, weight: .bold))
+            Text(title).font(AppFont.font(.caption)).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
     }

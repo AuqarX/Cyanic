@@ -211,9 +211,9 @@ struct LikedSongsView: View {
                             // 选中态不用对勾：胶囊变强调色 +
                             // 文字加粗区分（图标随前景色变白）。
                             Text(option.rawValue)
-                                .font(.system(size: 13, weight: selected ? .bold : .medium))
+                                .font(AppFont.font(size: 13, weight: selected ? .bold : .medium))
                         }
-                        .font(.system(size: 13, weight: .medium))
+                        .font(AppFont.font(size: 13, weight: .medium))
                         .foregroundStyle(selected ? .white : .primary)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
@@ -450,11 +450,11 @@ struct LikedSongsView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                         Text(currentFailureMessage)
-                            .font(.footnote)
+                            .font(AppFont.font(.footnote))
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 0)
                         Button("重试") { Task { await load(force: true) } }
-                            .font(.footnote.weight(.semibold))
+                            .font(AppFont.font(.footnote, weight: .semibold))
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 4)
@@ -703,7 +703,7 @@ struct ImportPlaylistSheet: View {
                 Section("粘贴歌单") {
                     TextEditor(text: $input)
                         .frame(minHeight: 180)
-                        .font(.body)
+                        .font(AppFont.font(.body))
                         .overlay(alignment: .topLeading) {
                             if input.isEmpty {
                                 Text("粘贴任意支持平台的歌单链接，或粘贴包含链接的整段文字。也支持其他音乐软件导出的歌单 JSON；网易云、QQ 和酷狗歌曲会保留原平台标识，并由已选 LX 音源负责播放。")
@@ -718,7 +718,7 @@ struct ImportPlaylistSheet: View {
 
                 Section("汽水音乐") {
                     Text("仅支持导入汽水音乐公开歌单。导入会读取完整曲目列表；播放、歌词和音质统一交给你已启用的 LX 音源，不再调用内置汽水播放接口。")
-                        .font(.footnote)
+                        .font(AppFont.font(.footnote))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -745,7 +745,7 @@ struct ImportPlaylistSheet: View {
 
                 Section("说明") {
                     Text("歌单只保存到本机，不会修改原音乐软件。支持网易云、QQ 和酷狗的公开歌单链接，也支持从分享文本中自动识别链接及导入 JSON。在线目录只读取公开信息，实际播放仍使用你自己添加的 LX 音源。")
-                        .font(.footnote)
+                        .font(AppFont.font(.footnote))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -996,17 +996,17 @@ struct LocalPlaylistDetailView: View {
     private var selectionHeader: some View {
         HStack(spacing: 8) {
             Text("选择歌曲")
-                .font(.system(size: 20, weight: .bold))
+                .font(AppFont.font(size: 20, weight: .bold))
                 .foregroundStyle(.primary)
             Text("已选 \(selectedTrackKeys.count)")
-                .font(.system(size: 13))
+                .font(AppFont.font(size: 13))
                 .foregroundStyle(.secondary)
             Spacer()
             Button("完成") {
                 isSelectingTracks = false
                 selectedTrackKeys.removeAll()
             }
-            .font(.system(size: 15, weight: .semibold))
+            .font(AppFont.font(size: 15, weight: .semibold))
             .foregroundStyle(Theme.accent)
         }
         .padding(.horizontal, 16)

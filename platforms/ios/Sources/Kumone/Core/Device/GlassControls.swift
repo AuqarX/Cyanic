@@ -18,6 +18,7 @@ struct GlassButton: View {
                     Image(systemName: systemName)
                 }
                 Text(LocalizedStringKey(title))
+                    .font(AppFont.font(size: 15, weight: .semibold))
             }
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(prominent ? Color.white : Color.primary)

@@ -120,13 +120,13 @@ struct PlatformCloudPlaylistsCard: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Label("云端歌单", systemImage: "music.note.list")
-                    .font(.headline)
+                    .font(AppFont.font(.headline))
                 Spacer()
                 if isRefreshing { ProgressView().controlSize(.small) }
             }
 
             Text("已获取 \(items.count) 个\(sourceName)歌单，其中 \(importedCount) 个已加入本地歌单。选择后才会加入本地歌单；已加入的歌单会在每次打开应用时检查更新。")
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -134,7 +134,7 @@ struct PlatformCloudPlaylistsCard: View {
                 Image(systemName: lastSyncTime == 0 ? "clock" : "checkmark.circle.fill")
                     .foregroundStyle(lastSyncTime == 0 ? Color.secondary : Color.green)
                 Text(lastSyncText)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
                 Button("刷新") {
@@ -145,7 +145,7 @@ struct PlatformCloudPlaylistsCard: View {
                         isRefreshing = false
                     }
                 }
-                .font(.caption.weight(.semibold))
+                .font(AppFont.font(.caption, weight: .semibold))
                 .disabled(isRefreshing)
             }
 
@@ -208,21 +208,21 @@ struct PlatformCloudPlaylistPicker: View {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 8) {
                     Label("选择要同步的歌单", systemImage: "arrow.down.circle")
-                        .font(.title3.weight(.semibold))
+                        .font(AppFont.font(.title3, weight: .semibold))
                     Text("只会导入你勾选的歌单。之后应用每次打开都会检查已加入歌单的更新，有变化时自动更新本地副本。")
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                 }
 
                 HStack(spacing: 12) {
                     Text("已选择 \(selected.count) / \(items.count)")
-                        .font(.caption.weight(.semibold))
+                        .font(AppFont.font(.caption, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                     Button(allSelected ? "取消全选" : "全选") {
                         if allSelected { selected.removeAll() } else { selected = Set(items.map(\.id)) }
                     }
-                    .font(.subheadline.weight(.semibold))
+                    .font(AppFont.font(.subheadline, weight: .semibold))
                     .disabled(items.isEmpty || isImporting)
                 }
 
@@ -273,17 +273,17 @@ struct PlatformCloudPlaylistPicker: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(item.name)
-                            .font(.body.weight(.semibold))
+                            .font(AppFont.font(.body, weight: .semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         if isImported {
                             Text("已加入")
-                                .font(.caption2.weight(.semibold))
+                                .font(AppFont.font(.caption2, weight: .semibold))
                                 .foregroundStyle(Theme.accent)
                         }
                     }
                     Text("\(item.count) 首 · \(sourceName)")
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }

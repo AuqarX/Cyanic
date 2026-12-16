@@ -26,11 +26,11 @@ struct QQMusicQRCodeLoginSheet: View {
         NavigationStack {
             VStack(spacing: 18) {
                 Text("使用 QQ 音乐 App 扫码登录")
-                    .font(.title3.weight(.semibold))
+                    .font(AppFont.font(.title3, weight: .semibold))
                     .padding(.top, 16)
 
                 Text("登录只用于同步 QQ 音乐账号资料与歌单。Cookie 仅保存在本机钥匙串，不会显示给网页或上传服务器。")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -102,7 +102,7 @@ struct QQMusicQRCodeLoginSheet: View {
                         .font(.system(size: 30))
                         .foregroundStyle(Theme.accent)
                     Text("二维码暂时不可用")
-                        .font(.subheadline.weight(.semibold))
+                        .font(AppFont.font(.subheadline, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
             } else {
@@ -114,7 +114,7 @@ struct QQMusicQRCodeLoginSheet: View {
                         .font(.system(size: 34))
                         .foregroundStyle(phase == .expired ? Theme.accent : .green)
                     Text(phase == .expired ? "二维码已失效" : "已扫码，请在手机上确认")
-                        .font(.subheadline.weight(.semibold))
+                        .font(AppFont.font(.subheadline, weight: .semibold))
                 }
                 .padding(16)
                 .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))

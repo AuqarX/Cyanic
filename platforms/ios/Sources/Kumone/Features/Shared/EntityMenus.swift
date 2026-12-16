@@ -59,19 +59,19 @@ struct EntityPreviewHeader: View {
                        : AnyShape(RoundedRectangle(cornerRadius: 8, style: .continuous)))
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(AppFont.font(size: 16, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 13))
+                        .font(AppFont.font(size: 13))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 if let detail, !detail.isEmpty {
                     Text(detail)
-                        .font(.system(size: 12))
+                        .font(AppFont.font(size: 12))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                 }
@@ -256,7 +256,7 @@ struct TrackCreditsSheet: View {
                 }
                 Section {
                     Text("该平台未提供这首歌的制作人员名单，这里只列歌曲的基本信息。")
-                        .font(.footnote)
+                        .font(AppFont.font(.footnote))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -294,7 +294,7 @@ struct TrackCreditsSheet: View {
             Text(value)
                 .multilineTextAlignment(.trailing)
         }
-        .font(.subheadline)
+        .font(AppFont.font(.subheadline))
     }
 
     private static func durationText(_ duration: TimeInterval) -> String {
@@ -1028,9 +1028,9 @@ struct ArtistBriefSheet: View {
                         .frame(width: 72, height: 72)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(model.name)
-                                .font(.title3.weight(.semibold))
+                                .font(AppFont.font(.title3, weight: .semibold))
                             Text(model.platform.displayName)
-                                .font(.footnote)
+                                .font(AppFont.font(.footnote))
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -1040,11 +1040,11 @@ struct ArtistBriefSheet: View {
                             .frame(maxWidth: .infinity, minHeight: 120)
                     } else if let brief, !brief.isEmpty {
                         Text(brief)
-                            .font(.body)
+                            .font(AppFont.font(.body))
                             .lineSpacing(4)
                     } else {
                         Text("暂无该歌手的简介")
-                            .font(.body)
+                            .font(AppFont.font(.body))
                             .foregroundStyle(.secondary)
                     }
                 }

@@ -15,7 +15,7 @@ struct RecentsView: View {
             LazyVStack(alignment: .leading, spacing: 16) {
                 HStack {
                     Text("按本机最近播放排序")
-                        .font(.subheadline.weight(.semibold))
+                        .font(AppFont.font(.subheadline, weight: .semibold))
                         .foregroundStyle(.secondary)
 
                     Spacer()
@@ -24,7 +24,7 @@ struct RecentsView: View {
                         player.play(tracks: tracks, source: .none, context: .recents)
                     } label: {
                         Label("播放全部", systemImage: "play.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(AppFont.font(size: 12.5, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
@@ -91,7 +91,7 @@ struct CloudView: View {
                 HStack {
                     if let sizeInfo {
                         Text(sizeInfo)
-                            .font(.system(size: 12))
+                            .font(AppFont.font(size: 12))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -99,7 +99,7 @@ struct CloudView: View {
                         player.play(tracks: tracks, source: .cloud, context: .cloud)
                     } label: {
                         Label("播放全部", systemImage: "play.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(AppFont.font(size: 12.5, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)

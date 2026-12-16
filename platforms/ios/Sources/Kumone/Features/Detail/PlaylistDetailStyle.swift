@@ -47,7 +47,7 @@ struct ImmersiveCoverHero: View {
 
             VStack(spacing: 7) {
                 Text(title)
-                    .font(.system(size: 26, weight: .bold))
+                    .font(AppFont.font(size: 26, weight: .bold))
                     .lineLimit(3)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -58,7 +58,7 @@ struct ImmersiveCoverHero: View {
 
                 if let metadataLine, !metadataLine.isEmpty {
                     Text(metadataLine)
-                        .font(.system(size: 12.5))
+                        .font(AppFont.font(size: 12.5))
                         .foregroundColor(ink.opacity(0.66))
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
@@ -143,7 +143,7 @@ struct ImmersiveCoverHero: View {
                     .overlay(Circle().strokeBorder(ink.opacity(0.16), lineWidth: 0.6))
             }
             Text(name)
-                .font(.system(size: 13.5, weight: .medium))
+                .font(AppFont.font(size: 13.5, weight: .medium))
                 .foregroundColor(ink.opacity(0.85))
                 .lineLimit(1)
         }
@@ -306,7 +306,7 @@ struct DetailActionRow: View {
                     Image(systemName: "play.fill")
                         .font(.system(size: 16, weight: .bold))
                     Text("播放")
-                        .font(.system(size: 15, weight: .bold))
+                        .font(AppFont.font(size: 15, weight: .bold))
                 }
                 .foregroundStyle(onInk)
                 .frame(maxWidth: .infinity)
@@ -365,7 +365,7 @@ struct DetailActionRow: View {
                     Image(systemName: "play.fill")
                         .font(.system(size: 16, weight: .bold))
                     Text("播放")
-                        .font(.system(size: 15, weight: .bold))
+                        .font(AppFont.font(size: 15, weight: .bold))
                 }
                 .foregroundColor(onInk)
                 .frame(maxWidth: .infinity)
@@ -423,7 +423,7 @@ struct DetailExpandableDescription: View {
         } label: {
             VStack(spacing: 5) {
                 Text(text.replacingOccurrences(of: "\n", with: expanded ? "\n" : " "))
-                    .font(.system(size: 12.5))
+                    .font(AppFont.font(size: 12.5))
                     .foregroundColor(ink.opacity(0.7))
                     .lineSpacing(3)
                     .lineLimit(expanded ? nil : 2)
@@ -449,10 +449,10 @@ struct DetailTracksHeader: View {
     var body: some View {
         HStack(spacing: 8) {
             Text("歌曲")
-                .font(.system(size: 20, weight: .bold))
+                .font(AppFont.font(size: 20, weight: .bold))
                 .foregroundColor(ink)
             Text("\(count)")
-                .font(.system(size: 13))
+                .font(AppFont.font(size: 13))
                 .foregroundColor(ink.opacity(0.55))
             Spacer()
         }
@@ -471,7 +471,7 @@ struct DetailLoadingState: View {
             ProgressView()
                 .tint(ink)
             Text(text)
-                .font(.system(size: 14, weight: .medium))
+                .font(AppFont.font(size: 14, weight: .medium))
                 .foregroundColor(ink.opacity(0.72))
         }
         .frame(maxWidth: .infinity, minHeight: 520)

@@ -158,7 +158,7 @@ struct MyProfileView: View {
                 .foregroundStyle(immersiveEnabled
                                  ? (immersiveIsLight ? Color.black : Color.white)
                                  : Color.primary)
-                .font(.system(size: 16, weight: .semibold))
+                .font(AppFont.font(size: 16, weight: .semibold))
                 .frame(width: 40, height: 44)
                 .contentShape(Rectangle())
             Button {
@@ -315,7 +315,7 @@ struct MyProfileView: View {
         default:
             MouGlassCard {
                 Text("\(activeProfilePlatform.displayName) 还没有个人主页，下面这些是本机记录。")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 16)
@@ -435,11 +435,11 @@ struct MyProfileView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(loggedIn ? (name ?? title) : "未登录\(title)")
-                            .font(.system(size: 19, weight: .bold))
+                            .font(AppFont.font(size: 19, weight: .bold))
                             .lineLimit(1)
                         if loggedIn, level > 0 {
                             Text("Lv.\(level)")
-                                .font(.system(size: 11, weight: .bold))
+                                .font(AppFont.font(size: 11, weight: .bold))
                                 .foregroundStyle(Theme.accent)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -447,20 +447,20 @@ struct MyProfileView: View {
                         }
                     }
                     Text("\(title) · \(loggedIn ? "已登录" : "未登录")")
-                        .font(.system(size: 12.5))
+                        .font(AppFont.font(size: 12.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     if loggedIn, let membershipBadge {
                         ProfileCardMembershipBadge(title: membershipBadge)
                     } else if let membershipText {
                         Text(membershipText)
-                            .font(.caption)
+                            .font(AppFont.font(.caption))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     if let signature, !signature.isEmpty {
                         Text(signature)
-                            .font(.system(size: 12.5))
+                            .font(AppFont.font(size: 12.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                     }
@@ -469,7 +469,7 @@ struct MyProfileView: View {
                 if !loggedIn {
                     Button(action: login) {
                         Label("登录", systemImage: "person.badge.plus")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(AppFont.font(size: 12.5, weight: .semibold))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
                             .background(.primary.opacity(0.07), in: Capsule())
@@ -507,11 +507,11 @@ struct MyProfileView: View {
     private func headerSlot(_ slot: HeaderSlot) -> some View {
         VStack(spacing: 6) {
             Text(slot.value.map(Self.groupedCount) ?? "—")
-                .font(.system(size: 19, weight: .bold, design: .rounded))
+                .font(AppFont.font(size: 19, weight: .bold, design: .rounded))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(slot.label)
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
         }
         .accessibilityLabel("\(slot.label) \(slot.value.map(Self.groupedCount) ?? "暂无数据")")
@@ -830,7 +830,7 @@ struct MyProfileView: View {
                 .frame(width: 52, height: 52)
                 .artistGlass(interactive: true, in: Circle())
             Text(title)
-                .font(.system(size: 12, weight: .medium))
+                .font(AppFont.font(size: 12, weight: .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }
@@ -854,10 +854,10 @@ struct MyProfileView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Theme.accent)
                     Text("听歌报告")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(AppFont.font(size: 16, weight: .bold))
                         .foregroundStyle(.primary)
                     Text("本周")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(AppFont.font(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
                     Image(systemName: "chevron.right")
@@ -883,52 +883,52 @@ struct MyProfileView: View {
     private var reportCardBody: some View {
         if activeProfilePlatform != .wy {
             Text("\(activeProfilePlatform.displayName)暂未开放逐曲播放数据，本周报告暂不可用；点按查看本机听歌报告")
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         } else if !account.isLoggedIn {
             Text("登录网易云后，这里会生成你的本周听歌报告")
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         } else if !reportSettled {
             HStack(spacing: 10) {
                 ProgressView()
                 Text("正在生成本周报告…")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             }
         } else if reportFailed {
             Text("本周报告暂时无法读取，点按查看本机听歌报告")
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         } else if reportTopArtists.isEmpty {
             Text("本周还没有听歌记录，听几首歌后这里会生成你的报告")
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
             HStack(alignment: .center, spacing: 18) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(reportDurationText)
-                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                        .font(AppFont.font(size: 30, weight: .bold, design: .rounded))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                     Text("本周听歌（按官方记录估算）")
-                        .font(.system(size: 11))
+                        .font(AppFont.font(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(Array(reportTopArtists.enumerated()), id: \.offset) { _, artist in
                         HStack(spacing: 6) {
                             Text(artist.name)
-                                .font(.system(size: 13, weight: .medium))
+                                .font(AppFont.font(size: 13, weight: .medium))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                             Text("\(artist.count) 次")
-                                .font(.system(size: 12))
+                                .font(AppFont.font(size: 12))
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                         }
@@ -1022,7 +1022,7 @@ struct MyProfileView: View {
                     openLibrary(segment: .playlists)
                 } label: {
                     Text("查看全部")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(AppFont.font(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -1031,7 +1031,7 @@ struct MyProfileView: View {
                 Text(railsSettled
                      ? "还没有歌单，登录或导入歌单后会显示在这里"
                      : "正在加载歌单…")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
@@ -1411,14 +1411,14 @@ struct MyProfileView: View {
             HomeSectionHeader(title: "收藏歌手") {
                 NavigationLink(value: Destination.followedArtistsAll(activeProfilePlatform)) {
                     Text("查看全部")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(AppFont.font(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
             }
             if entries.isEmpty {
                 Text(railsSettled ? "还没有收藏的歌手" : "正在加载歌手…")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
@@ -1519,7 +1519,7 @@ struct ListeningReportPage: View {
             LazyVStack(alignment: .leading, spacing: 16) {
                 if stats.totalPlayCount == 0 {
                     Text("还没有听歌记录，听几首歌后这里会生成你的报告")
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(16)
@@ -1573,7 +1573,7 @@ private struct ListeningRibbon: View {
                     Group {
                         if day.minutes > 0 {
                             Text(ListeningRibbon.shortDuration(day.minutes))
-                                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                .font(AppFont.font(size: 9, weight: .semibold, design: .rounded))
                                 .foregroundStyle(active ? Theme.accent : .secondary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.6)
@@ -1599,7 +1599,7 @@ private struct ListeningRibbon: View {
                                 .strokeBorder(Color.white.opacity(active ? 0.28 : 0.08), lineWidth: 1)
                         }
                     Text(day.label)
-                        .font(.system(size: 10, weight: active ? .semibold : .medium))
+                        .font(AppFont.font(size: 10, weight: active ? .semibold : .medium))
                         .foregroundStyle(active ? .primary : .secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
@@ -1624,7 +1624,7 @@ private struct ListeningRibbon: View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text(rangeText)
-                    .font(.footnote.weight(.semibold))
+                    .font(AppFont.font(.footnote, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                 Spacer(minLength: 8)
@@ -1633,7 +1633,7 @@ private struct ListeningRibbon: View {
             HStack(spacing: cellSpacing) {
                 ForEach(weekdaySymbols, id: \.self) { symbol in
                     Text(symbol)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(AppFont.font(size: 10, weight: .semibold))
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity)
                 }
@@ -1657,11 +1657,11 @@ private struct ListeningRibbon: View {
         let active = selected == index
         return VStack(spacing: 1) {
             Text("\(calendar.component(.day, from: date(at: index)))")
-                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .font(AppFont.font(size: 10, weight: .semibold, design: .rounded))
                 .foregroundStyle(day.minutes > 0 ? Color.white.opacity(0.82) : Color.secondary)
                 .monospacedDigit()
             Text(day.minutes > 0 ? ListeningRibbon.shortDuration(day.minutes) : "–")
-                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .font(AppFont.font(size: 9, weight: .bold, design: .rounded))
                 .foregroundStyle(day.minutes > 0 ? Color.white.opacity(0.95) : Color.secondary.opacity(0.5))
                 .lineLimit(1)
                 .minimumScaleFactor(0.55)
@@ -1691,7 +1691,7 @@ private struct ListeningRibbon: View {
     private var legend: some View {
         HStack(spacing: 3) {
             Text("少")
-                .font(.system(size: 9, weight: .medium))
+                .font(AppFont.font(size: 9, weight: .medium))
                 .foregroundStyle(.tertiary)
             ForEach([0.18, 0.44, 0.70, 0.92], id: \.self) { level in
                 RoundedRectangle(cornerRadius: 2.5, style: .continuous)
@@ -1699,7 +1699,7 @@ private struct ListeningRibbon: View {
                     .frame(width: 10, height: 10)
             }
             Text("多")
-                .font(.system(size: 9, weight: .medium))
+                .font(AppFont.font(size: 9, weight: .medium))
                 .foregroundStyle(.tertiary)
         }
     }
@@ -1713,16 +1713,16 @@ private struct ListeningRibbon: View {
             VStack(alignment: .leading, spacing: 2) {
                 if let selected, days.indices.contains(selected) {
                     Text(dateLabel(selected))
-                        .font(.subheadline.weight(.semibold))
+                        .font(AppFont.font(.subheadline, weight: .semibold))
                     Text(ListeningRibbon.duration(days[selected].minutes)
                          + (peak > 0 ? " · 占本区间最高 \(Int((days[selected].minutes / peak * 100).rounded()))%" : ""))
-                        .font(.footnote)
+                        .font(AppFont.font(.footnote))
                         .foregroundStyle(.secondary)
                 } else {
                     Text(dense ? "颜色越深，当天听得越久" : "柱高代表当天听了多久")
-                        .font(.subheadline.weight(.semibold))
+                        .font(AppFont.font(.subheadline, weight: .semibold))
                     Text(dense ? "轻点任意方格查看当天日期与时长" : "轻点任意柱子查看具体时长")
-                        .font(.footnote)
+                        .font(AppFont.font(.footnote))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -1807,9 +1807,9 @@ private struct ListeningReportContent: View {
             VStack(spacing: 0) {
                 VStack(spacing: 6) {
                     Text(stats.formattedDuration)
-                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                        .font(AppFont.font(size: 34, weight: .bold, design: .rounded))
                     Text("累计听歌")
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
@@ -1835,7 +1835,7 @@ private struct ListeningReportContent: View {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
                         Text("聆听分布")
-                            .font(.headline.weight(.semibold))
+                            .font(AppFont.font(.headline, weight: .semibold))
                         Spacer()
                         Menu {
                             Button("近三天") { blockSpan = .threeDays }
@@ -1850,7 +1850,7 @@ private struct ListeningReportContent: View {
                                 Text(blockTitle)
                                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                             }
-                            .font(.caption.weight(.semibold))
+                            .font(AppFont.font(.caption, weight: .semibold))
                             .foregroundStyle(.secondary)
                         }
                     }
@@ -1889,12 +1889,12 @@ private struct ListeningReportContent: View {
                 .background(Theme.accent.opacity(0.12), in: Circle())
             VStack(alignment: .leading, spacing: 2) {
                 Text(value)
-                    .font(.system(size: wide ? 20 : 16, weight: .semibold, design: .rounded))
+                    .font(AppFont.font(size: wide ? 20 : 16, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                 Text(title)
-                    .font(.caption2)
+                    .font(AppFont.font(.caption2))
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)

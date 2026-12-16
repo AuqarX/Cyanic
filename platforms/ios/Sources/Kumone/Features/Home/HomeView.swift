@@ -1765,7 +1765,7 @@ struct HomeView: View {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle")
                 Text(sectionError)
-                    .font(.footnote)
+                    .font(AppFont.font(.footnote))
                 Spacer(minLength: 0)
             }
             .foregroundStyle(.secondary)
@@ -2155,7 +2155,7 @@ struct HomeView: View {
             HomeSectionHeader(title: "推荐歌单") {
                 NavigationLink(value: Destination.homePlaylistsAll) {
                     Text("查看全部")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(AppFont.font(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -2184,7 +2184,7 @@ struct HomeView: View {
             HomeSectionHeader(title: "关注的歌手") {
                 NavigationLink(value: Destination.followedArtistsAll(model.activePlatform)) {
                     Text("查看全部")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(AppFont.font(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -2246,7 +2246,7 @@ struct HomeView: View {
     private var homePlatformPicker: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("首页推荐平台")
-                .font(.subheadline.weight(.medium))
+                .font(AppFont.font(.subheadline, weight: .medium))
                 .foregroundStyle(.secondary)
 
             HStack(spacing: 10) {
@@ -2259,9 +2259,9 @@ struct HomeView: View {
                             // 选中态不用对勾：胶囊变强调色 +
                             // 文字加粗区分（图标随前景色变白）。
                             Text(platform.displayName)
-                                .font(.system(size: 13, weight: isHomePlatform(platform) ? .bold : .medium))
+                                .font(AppFont.font(size: 13, weight: isHomePlatform(platform) ? .bold : .medium))
                         }
-                        .font(.system(size: 13, weight: .medium))
+                        .font(AppFont.font(size: 13, weight: .medium))
                         .foregroundStyle(isHomePlatform(platform) ? .white : .primary)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
@@ -2485,16 +2485,16 @@ struct HeroPlayCard: View {
             VStack(alignment: .leading, spacing: 2) {
                 if let eyebrow {
                     Text(verbatim: eyebrow)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(AppFont.font(size: 11, weight: .medium))
                         .foregroundStyle(.white.opacity(0.85))
                         .lineLimit(1)
                 }
                 Text(verbatim: title)
-                    .font(.system(size: 18, weight: .bold))
+                    .font(AppFont.font(size: 18, weight: .bold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                 Text(verbatim: subtitle)
-                    .font(.system(size: 11.5))
+                    .font(AppFont.font(size: 11.5))
                     .foregroundStyle(.white.opacity(0.8))
                     .lineLimit(1)
             }
@@ -2541,7 +2541,7 @@ struct HomeSectionHeader<Trailing: View>: View {
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
             Text(title)
-                .font(.title2.weight(.semibold))
+                .font(AppFont.font(.title2, weight: .semibold))
                 .foregroundStyle(.primary)
             Spacer(minLength: 0)
             trailing()
@@ -2585,6 +2585,7 @@ struct HorizontalShelfRow<Content: View>: View {
 /// 推荐理由行：Equatable 只比 key + 展示字段（审计 #3），
 /// 播放状态经快照以值传入，未变化的行不重绘。
 struct LikedSimilarTrackRow: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let track: Track
     var reason: String?
     var isCurrent = false
@@ -2592,7 +2593,8 @@ struct LikedSimilarTrackRow: View, Equatable {
     let action: () -> Void
 
     static func == (lhs: LikedSimilarTrackRow, rhs: LikedSimilarTrackRow) -> Bool {
-        lhs.track.playbackKey == rhs.track.playbackKey
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.track.playbackKey == rhs.track.playbackKey
             && lhs.track.name == rhs.track.name
             && lhs.track.artistNames == rhs.track.artistNames
             && lhs.track.album == rhs.track.album
@@ -2610,11 +2612,11 @@ struct LikedSimilarTrackRow: View, Equatable {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(track.name)
-                        .font(.system(size: 15, weight: .medium))
+                        .font(AppFont.font(size: 15, weight: .medium))
                         .foregroundStyle(isCurrent ? Theme.accent : .primary)
                         .lineLimit(1)
                     Text(reason ?? track.artistNames)
-                        .font(.system(size: 12))
+                        .font(AppFont.font(size: 12))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -2782,10 +2784,12 @@ func playNetEasePlaylist(id: Int) {
 }
 
 struct NetEasePlaylistCard: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let playlist: PlaylistSummary
 
     static func == (lhs: NetEasePlaylistCard, rhs: NetEasePlaylistCard) -> Bool {
-        lhs.playlist.id == rhs.playlist.id
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.playlist.id == rhs.playlist.id
             && lhs.playlist.name == rhs.playlist.name
             && lhs.playlist.copywriter == rhs.playlist.copywriter
             && lhs.playlist.playCount == rhs.playlist.playCount
@@ -2822,10 +2826,12 @@ extension CollectionMenuModel {
 }
 
 struct RadarPlaylistCard: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let radar: HomeViewModel.RadarPlaylist
 
     static func == (lhs: RadarPlaylistCard, rhs: RadarPlaylistCard) -> Bool {
-        lhs.radar == rhs.radar
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.radar == rhs.radar
     }
 
     var body: some View {
@@ -2846,10 +2852,12 @@ struct RadarPlaylistCard: View, Equatable {
 }
 
 struct LXPlaylistCard: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let playlist: LXPlaylistSummary
 
     static func == (lhs: LXPlaylistCard, rhs: LXPlaylistCard) -> Bool {
-        lhs.playlist.id == rhs.playlist.id
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.playlist.id == rhs.playlist.id
             && lhs.playlist.source == rhs.playlist.source
             && lhs.playlist.name == rhs.playlist.name
             && lhs.playlist.author == rhs.playlist.author
@@ -2989,11 +2997,13 @@ struct FollowedArtistsAllView: View {
 /// 关注歌手列表行：头像 + 歌手名/灰注紧凑两行，
 /// Equatable 只比条目展示字段。
 private struct FollowedArtistRow: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let entry: FollowedArtistEntry
     let menuModel: @MainActor (FollowedArtistEntry) -> ArtistMenuModel
 
     static func == (lhs: FollowedArtistRow, rhs: FollowedArtistRow) -> Bool {
-        lhs.entry.id == rhs.entry.id
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.entry.id == rhs.entry.id
             && lhs.entry.name == rhs.entry.name
             && lhs.entry.avatarURL == rhs.entry.avatarURL
             && lhs.entry.subtitle == rhs.entry.subtitle
@@ -3011,11 +3021,11 @@ private struct FollowedArtistRow: View, Equatable {
                         .libraryZoomSource(entry.destination.zoomSourceID)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(entry.name)
-                            .font(.system(size: 15, weight: .medium))
+                            .font(AppFont.font(size: 15, weight: .medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         Text(entry.subtitle)
-                            .font(.system(size: 12))
+                            .font(AppFont.font(size: 12))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -3038,6 +3048,7 @@ private struct FollowedArtistRow: View, Equatable {
 // MARK: - 圆头像歌手格（关注的歌手 / 热门歌手共用）
 
 struct ArtistCircleCell: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let name: String
     var avatarURL: URL?
     var subtitle: String?
@@ -3047,7 +3058,8 @@ struct ArtistCircleCell: View, Equatable {
     var avatarSize: CGFloat = 72
 
     static func == (lhs: ArtistCircleCell, rhs: ArtistCircleCell) -> Bool {
-        lhs.name == rhs.name
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.name == rhs.name
             && lhs.avatarURL == rhs.avatarURL
             && lhs.subtitle == rhs.subtitle
             && lhs.zoomSourceID == rhs.zoomSourceID
@@ -3063,11 +3075,11 @@ struct ArtistCircleCell: View, Equatable {
                 .libraryZoomSource(zoomSourceID)
             VStack(spacing: 1) {
                 Text(name)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(AppFont.font(size: 12, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Text(subtitle?.isEmpty == false ? subtitle! : " ")
-                    .font(.system(size: 10.5))
+                    .font(AppFont.font(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -3080,6 +3092,7 @@ struct ArtistCircleCell: View, Equatable {
 // MARK: - 带名次的歌曲行（发现页榜单卡共用）
 
 struct RankedTrackRow: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let track: Track
     let rank: Int
     var coverSize: CGFloat = 36
@@ -3088,7 +3101,8 @@ struct RankedTrackRow: View, Equatable {
     let action: () -> Void
 
     static func == (lhs: RankedTrackRow, rhs: RankedTrackRow) -> Bool {
-        lhs.track.playbackKey == rhs.track.playbackKey
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.track.playbackKey == rhs.track.playbackKey
             && lhs.track.name == rhs.track.name
             && lhs.track.artistNames == rhs.track.artistNames
             && lhs.track.album == rhs.track.album
@@ -3120,11 +3134,11 @@ struct RankedTrackRow: View, Equatable {
                         .frame(width: 28)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(track.name)
-                            .font(.system(size: 16, weight: .medium))
+                            .font(AppFont.font(size: 16, weight: .medium))
                             .foregroundStyle(isCurrent ? Theme.accent : .primary)
                             .lineLimit(1)
                         Text(track.artistNames)
-                            .font(.system(size: 13))
+                            .font(AppFont.font(size: 13))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -3201,7 +3215,7 @@ struct CoverCardBody: View {
             // Fixed-height text block: every card is exactly the same height, so cards
             // line up on the shelf no matter how many title lines or whether there is a subtitle.
             Text(title)
-                .font(.system(size: 13, weight: .medium))
+                .font(AppFont.font(size: 13, weight: .medium))
                 .lineLimit(compactText ? 1 : 2)
                 .multilineTextAlignment(.leading)
                 .foregroundStyle(.primary)
@@ -3209,7 +3223,7 @@ struct CoverCardBody: View {
                        minHeight: compactText ? 16 : 34, maxHeight: compactText ? 16 : 34,
                        alignment: .topLeading)
             Text((subtitle?.isEmpty == false) ? subtitle! : " ")
-                .font(.system(size: 11))
+                .font(AppFont.font(size: 11))
                 .lineLimit(1)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: flexibleWidth ? .infinity : size,
@@ -3300,7 +3314,7 @@ struct QishuiDiscoverySection: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .center, spacing: 8) {
                         Text(title)
-                            .font(.title2.weight(.semibold))
+                            .font(AppFont.font(.title2, weight: .semibold))
                         #if os(iOS)
                         TrackBatchDownloadButton(tracks: tracks)
                         #endif

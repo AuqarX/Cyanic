@@ -14,23 +14,23 @@ struct QishuiAccountLibrary: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 8) {
                 Text("汽水最近播放")
-                    .font(.headline.weight(.semibold))
+                    .font(AppFont.font(.headline, weight: .semibold))
                 Spacer(minLength: 0)
                 if isLoading { ProgressView().controlSize(.small) }
             }
 
             if !session.isLoggedIn {
                 Text("登录汽水音乐后，这里会显示官方最近播放。")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else if isLoading && recentTracks.isEmpty {
                 Text("正在读取汽水账号…")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             } else if recentTracks.isEmpty {
                 Text(errorMessage ?? "汽水账号暂时没有最近播放")
-                    .font(.subheadline)
+                    .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -43,7 +43,7 @@ struct QishuiAccountLibrary: View {
 
             if let errorMessage, !recentTracks.isEmpty {
                 Text(errorMessage)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
         }
@@ -72,8 +72,8 @@ struct QishuiAccountLibrary: View {
                 .frame(width: 44, height: 44)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                    Text(title).font(AppFont.font(.subheadline, weight: .semibold)).lineLimit(1)
+                    Text(subtitle).font(AppFont.font(.caption)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)

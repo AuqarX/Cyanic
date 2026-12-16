@@ -27,7 +27,7 @@ struct LyricsPanel: View {
     private var header: some View {
         HStack {
             Text("歌词")
-                .font(.headline)
+                .font(AppFont.font(.headline))
             Spacer()
             Button {
                 player.activePanel = nil
@@ -94,7 +94,7 @@ struct LyricsPanel: View {
         } else if player.lyricsStore.plainText != nil {
             ScrollView(showsIndicators: false) {
                 Text(player.lyricsStore.plainText ?? "")
-                    .font(.system(size: 15))
+                    .font(AppFont.font(size: 15))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(20)
             }
@@ -102,7 +102,7 @@ struct LyricsPanel: View {
             VStack(spacing: 10) {
                 ProgressView().controlSize(.small)
                 Text("歌词加载中…")
-                    .font(.system(size: 12))
+                    .font(AppFont.font(size: 12))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -120,17 +120,17 @@ struct LyricsPanel: View {
                    let romanization = line.romanization,
                    !romanization.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(romanization)
-                        .font(.system(size: 12))
+                        .font(AppFont.font(size: 12))
                         .foregroundStyle(isActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
                 }
                 Text(line.text)
-                    .font(.system(size: 20, weight: .bold))
+                    .font(AppFont.font(size: 20, weight: .bold))
                     .foregroundStyle(.primary)
                 if AppSettings.shared.lyricsTranslationEnabled,
                    let translation = line.translation,
                    !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(translation)
-                        .font(.system(size: 13))
+                        .font(AppFont.font(size: 13))
                         .foregroundStyle(isActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
                 }
             }
@@ -206,9 +206,9 @@ struct QueuePanel: View {
     private var header: some View {
         HStack {
             Text("播放队列")
-                .font(.headline)
+                .font(AppFont.font(.headline))
             Text("\(playback.queueEntries.count) 首")
-                .font(.system(size: 11))
+                .font(AppFont.font(size: 11))
                 .foregroundStyle(.tertiary)
             Spacer()
             Button {
@@ -228,6 +228,7 @@ struct QueuePanel: View {
 }
 
 private struct QueueRow: View, Equatable {
+    var fontVersion: Int = AppFont.version
     let track: Track
     let isCurrent: Bool
     /// Snapshot inputs: the row no longer observes PlayerService, so a
@@ -241,7 +242,8 @@ private struct QueueRow: View, Equatable {
     static func == (lhs: QueueRow, rhs: QueueRow) -> Bool {
         // 与 TrackRow 同口径（审计 #3）：只比行展示字段，
         // 不深比整个 Track。
-        lhs.track.playbackKey == rhs.track.playbackKey
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.track.playbackKey == rhs.track.playbackKey
             && lhs.track.album == rhs.track.album
             && lhs.track.artists == rhs.track.artists
             && lhs.track.durationMS == rhs.track.durationMS
@@ -264,13 +266,13 @@ private struct QueueRow: View, Equatable {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
                         Text(track.name)
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(AppFont.font(size: 12.5, weight: .medium))
                             .foregroundStyle(isCurrent ? Theme.accent : .primary)
                             .lineLimit(1)
                         if track.isVIP { VIPBadge(level: track.vipLevel) }
                     }
                     Text(track.artistNames)
-                        .font(.system(size: 11))
+                        .font(AppFont.font(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }

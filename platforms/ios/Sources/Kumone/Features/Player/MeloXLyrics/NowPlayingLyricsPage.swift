@@ -73,7 +73,7 @@ struct NowPlayingLyricsPage: View {
             if lyricsStore.songID == song.id, let text = lyricsStore.plainText {
                 ScrollView {
                     Text(verbatim: text)
-                        .font(.title2.weight(.semibold))
+                        .font(AppFont.font(.title2, weight: .semibold))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding()
                 }

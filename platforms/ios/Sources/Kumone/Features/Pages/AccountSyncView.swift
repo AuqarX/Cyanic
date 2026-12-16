@@ -94,7 +94,7 @@ struct AccountSyncView: View {
                     platformSyncCapabilitiesCard
                         .padding(.top, 12)
                 }
-                .font(.subheadline.weight(.medium))
+                .font(AppFont.font(.subheadline, weight: .medium))
                 .tint(Theme.accent)
                 sourceOnlyNotice
 
@@ -165,9 +165,9 @@ struct AccountSyncView: View {
     private func sectionHeading(_ title: String, detail: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
-                .font(.title3.weight(.semibold))
+                .font(AppFont.font(.title3, weight: .semibold))
             Text(detail)
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
         }
         .padding(.top, 8)
@@ -189,9 +189,9 @@ struct AccountSyncView: View {
     private var cloudPlaylistsLoginHint: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("云端歌单", systemImage: "music.note.list")
-                .font(.headline)
+                .font(AppFont.font(.headline))
             Text("登录网易云、QQ 音乐、酷狗或汽水后，这里会按平台列出各自的云端歌单，可选择加入本地歌单并自动保持更新。")
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -210,7 +210,7 @@ struct AccountSyncView: View {
             glyph()
                 .frame(width: 28, height: 28)
             Text(title)
-                .font(.headline)
+                .font(AppFont.font(.headline))
             Spacer(minLength: 8)
         }
         .accessibilityElement(children: .combine)
@@ -221,12 +221,12 @@ struct AccountSyncView: View {
     private var platformAccountsCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             Label("平台账号同步", systemImage: "person.2.badge.key.fill")
-                .font(.headline)
+                .font(AppFont.font(.headline))
                 .foregroundStyle(Theme.accent)
                 .padding(.bottom, 6)
 
             Text("账号登录只同步资料、歌单和历史；播放仍由当前播放策略决定。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 8)
@@ -289,11 +289,11 @@ struct AccountSyncView: View {
     private var platformSyncCapabilitiesCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("同步能力", systemImage: "arrow.triangle.2.circlepath")
-                .font(.headline)
+                .font(AppFont.font(.headline))
                 .foregroundStyle(Theme.accent)
 
             Text("这里只展示已经接入并验证过的云端同步能力；没有接口的平台不会伪造“已同步”。本地最近播放和听歌时长仍会保留。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -329,9 +329,9 @@ struct AccountSyncView: View {
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(AppFont.font(.subheadline, weight: .semibold))
                 Text(detail)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -372,11 +372,11 @@ struct AccountSyncView: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(isLoggedIn ? displayName : platformName)
-                    .font(.body.weight(.semibold))
+                    .font(AppFont.font(.body, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Text(isLoggedIn ? "\(platformName) · \(loggedInDetail)" : loggedOutDetail)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -450,10 +450,10 @@ struct AccountSyncView: View {
     private var sourceOnlyNotice: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("网易云账号与同步", systemImage: "lock.shield.fill")
-                .font(.headline)
+                .font(AppFont.font(.headline))
                 .foregroundStyle(Theme.accent)
             Text("登录网易云后可以同步账号资料、每日推荐、云端歌单、播放记录和听歌时长。QQ 音乐、酷狗与汽水的云端歌单可在上方「同步选项」中按平台同步到本地歌单。")
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -466,7 +466,7 @@ struct AccountSyncView: View {
     private var syncCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("听歌同步", systemImage: "chart.bar.xaxis")
-                .font(.headline)
+                .font(AppFont.font(.headline))
             HStack(spacing: 10) {
                 syncMetric(title: "本机已提交", value: syncStore.formattedDuration)
                 syncMetric(title: "歌曲数", value: "\(syncStore.syncedTrackCount)")
@@ -474,26 +474,26 @@ struct AccountSyncView: View {
             }
             if syncStore.remotePlayCount > 0 {
                 Text("网易云云端播放次数：\(syncStore.remotePlayCount)")
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
             if syncStore.remoteRecordsError != nil {
                 Text("网易云最近播放暂时无法读取；播放时长上报会在网络恢复后继续尝试。")
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Text("播放歌曲达到有效时长后，Cyanic 会提交实际收听时长。这里显示本机已提交的累计量，网易云听歌足迹的入账结果以官方统计为准。没有可用账号音频时，LX 音源负责提供回退音频地址。")
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 
             if let date = syncStore.lastSyncedAt {
                 Text("最近上报 " + sharedRelativeDateFormatter.localizedString(for: date, relativeTo: .now))
-                    .font(.caption2)
+                    .font(AppFont.font(.caption2))
                     .foregroundStyle(.tertiary)
             } else {
                 Text("播放达到有效时长后会自动上报")
-                    .font(.caption2)
+                    .font(AppFont.font(.caption2))
                     .foregroundStyle(.tertiary)
             }
         }
@@ -505,7 +505,7 @@ struct AccountSyncView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Label("云端歌单", systemImage: "music.note.list")
-                    .font(.headline)
+                    .font(AppFont.font(.headline))
                 Spacer()
                 if account.isSyncingPlaylists {
                     ProgressView()
@@ -514,7 +514,7 @@ struct AccountSyncView: View {
             }
 
             Text("已获取 \(account.userPlaylists.count) 个歌单，包含我喜欢的音乐和收藏歌单。选择后才会加入本地歌单；已加入的歌单会在每次打开应用时检查更新。")
-                .font(.subheadline)
+                .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -522,7 +522,7 @@ struct AccountSyncView: View {
                 Image(systemName: account.lastPlaylistSyncAt == nil ? "clock" : "checkmark.circle.fill")
                     .foregroundStyle(account.lastPlaylistSyncAt == nil ? Color.secondary : Color.green)
                 Text(lastPlaylistSyncText)
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             }
@@ -537,7 +537,7 @@ struct AccountSyncView: View {
 
             if let error = account.lastPlaylistSyncError {
                 Label(error, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
         }
@@ -553,11 +553,11 @@ struct AccountSyncView: View {
     private func syncMetric(title: String, value: String) -> some View {
         return VStack(alignment: .leading, spacing: 5) {
             Text(value)
-                .font(.subheadline.weight(.semibold))
+                .font(AppFont.font(.subheadline, weight: .semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
             Text(title)
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -617,22 +617,22 @@ struct RemotePlaylistPickerView: View {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 8) {
                     Label("选择要同步的歌单", systemImage: "arrow.down.circle")
-                        .font(.title3.weight(.semibold))
+                        .font(AppFont.font(.title3, weight: .semibold))
                     Text("只会导入你勾选的歌单。之后应用每次打开都会检查已加入歌单的更新时间，有变化时自动更新本地副本。")
-                        .font(.subheadline)
+                        .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 4)
 
                 HStack(spacing: 12) {
                     Text("已选择 \(selectedIDs.count) / \(visiblePlaylists.count)")
-                        .font(.caption.weight(.semibold))
+                        .font(AppFont.font(.caption, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                     Button(allVisiblePlaylistsSelected ? "取消全选" : "全选") {
                         toggleSelectAll()
                     }
-                    .font(.subheadline.weight(.semibold))
+                    .font(AppFont.font(.subheadline, weight: .semibold))
                     .disabled(visiblePlaylists.isEmpty || isImporting)
                 }
 
@@ -688,7 +688,7 @@ struct RemotePlaylistPickerView: View {
         if !playlists.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 Text(title)
-                    .font(.headline)
+                    .font(AppFont.font(.headline))
                 VStack(spacing: 8) {
                     ForEach(playlists) { playlist in
                         playlistRow(playlist)
@@ -718,17 +718,17 @@ struct RemotePlaylistPickerView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(playlist.name)
-                            .font(.body.weight(.semibold))
+                            .font(AppFont.font(.body, weight: .semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         if isImported {
                             Text("已加入")
-                                .font(.caption2.weight(.semibold))
+                                .font(AppFont.font(.caption2, weight: .semibold))
                                 .foregroundStyle(Theme.accent)
                         }
                     }
                     Text("\(playlist.trackCount) 首 · \(playlist.creator?.nickname ?? "云端歌单")")
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -859,9 +859,9 @@ private struct AccountCloudPlatformSection: View {
             glyph
                 .frame(width: 28, height: 28)
             Text(kind.title)
-                .font(.headline)
+                .font(AppFont.font(.headline))
             Text(headerCountText)
-                .font(.caption)
+                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer(minLength: 8)
@@ -905,7 +905,7 @@ private struct AccountCloudPlatformSection: View {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("正在读取歌单…")
-                        .font(.caption)
+                        .font(AppFont.font(.caption))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -916,7 +916,7 @@ private struct AccountCloudPlatformSection: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
                         Text("歌单读取失败，点击重试")
-                            .font(.caption)
+                            .font(AppFont.font(.caption))
                     }
                     .foregroundStyle(.secondary)
                     .contentShape(Rectangle())
@@ -927,7 +927,7 @@ private struct AccountCloudPlatformSection: View {
         } else if items.isEmpty {
             statePlaceholder {
                 Text("暂无歌单")
-                    .font(.caption)
+                    .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
         } else {
