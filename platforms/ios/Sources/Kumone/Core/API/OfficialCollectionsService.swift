@@ -1,7 +1,7 @@
 import Foundation
 
-/// Unified official-collections layer for the four account platforms
-/// （网易云 / QQ / 酷狗 / 汽水）.
+/// Unified official-collections layer for the two account platforms
+/// （网易云 / QQ）.
 ///
 /// Reads and writes go through each provider's official endpoints with the
 /// signed-in session. Every write is verified by reading the official state
@@ -11,7 +11,7 @@ import Foundation
 enum OfficialCollectionsService {
 
     struct AlbumItem: Identifiable, Hashable {
-        /// Provider album id (NetEase numeric id as text, QQ albummid, Qishui id).
+        /// Provider album id (NetEase numeric id as text, QQ albummid).
         let id: String
         let name: String
         let coverURL: String?
@@ -23,8 +23,7 @@ enum OfficialCollectionsService {
     }
 
     struct ArtistItem: Identifiable, Hashable {
-        /// Provider artist id (NetEase numeric id as text, QQ singermid,
-        /// Kugou singerid, Qishui artist id).
+        /// Provider artist id (NetEase numeric id as text, QQ singermid).
         let id: String
         let name: String
         let avatarURL: String?
@@ -32,16 +31,12 @@ enum OfficialCollectionsService {
     }
 
     struct PlaylistItem: Identifiable, Hashable {
-        /// LX detail id used for navigation and as the local-mirror key
-        /// (Kugou keeps the catalogue `id_<specialid>` form when known).
+        /// LX detail id used for navigation and as the local-mirror key.
         let id: String
         let name: String
         let coverURL: String?
         let trackCount: Int
         let source: LXCatalogPlatform
-        /// Kugou account gid for rows whose special id is unknown; those
-        /// open through the account cloud-playlist page instead.
-        var cloudGID: String? = nil
     }
 
     struct Collections {
@@ -82,7 +77,7 @@ enum OfficialCollectionsService {
 
     static func hasOfficialAccount(_ platform: LXCatalogPlatform) -> Bool {
         switch platform {
-        case .wy, .tx, .kg, .sd: return true
+        case .wy, .tx: return true
         case .aggregate: return false
         }
     }
@@ -91,8 +86,6 @@ enum OfficialCollectionsService {
         switch platform {
         case .wy: return AccountStore.shared.isLoggedIn
         case .tx: return QQMusicSessionStore.shared.isLoggedIn
-        case .kg: return KugouSessionStore.shared.isLoggedIn
-        case .sd: return QishuiSessionStore.shared.isLoggedIn
         case .aggregate: return false
         }
     }
@@ -144,57 +137,6 @@ enum OfficialCollectionsService {
                 albumError: albumError, artistError: artistError, playlistError: playlistError)
             logCollections("QQ 收藏读取完成", detail: "albums=\(result.albums.count) artists=\(result.artists.count) playlists=\(result.playlists.count) errors=\(result.failedSectionNames.joined(separator: "/"))", failed: result.hasAnySectionError)
             return result
-        case .kg:
-            guard let cookie = await kugouCookie() else {
-                throw ServiceError.message("请先登录酷狗音乐")
-            }
-            logCollections("酷狗收藏读取开始", detail: "sections=歌手/歌单（专辑官方未提供）")
-            async let singersAttempt = attempt { try await KugouAPI.shared.followedSingers(cookie: cookie) }
-            async let rowsAttempt = attempt { try await KugouAPI.shared.accountListRows(cookie: cookie) }
-            let (singers, artistError) = try await singersAttempt
-            let (rows, playlistError) = try await rowsAttempt
-            let collected = (rows ?? []).filter { !$0.isOwn }
-            let result = Collections(
-                // Kugou exposes no verified official collected-album endpoint.
-                albums: [],
-                artists: (singers ?? []).map {
-                    ArtistItem(id: $0.id, name: $0.name, avatarURL: $0.avatarURL, source: .kg)
-                },
-                playlists: collected.map {
-                    PlaylistItem(id: $0.createListID.isEmpty ? $0.gid : "id_\($0.createListID)",
-                                 name: $0.name, coverURL: $0.coverURL,
-                                 trackCount: $0.count, source: .kg,
-                                 cloudGID: $0.createListID.isEmpty ? $0.gid : nil)
-                },
-                artistError: artistError, playlistError: playlistError)
-            logCollections("酷狗收藏读取完成", detail: "artists=\(result.artists.count) playlists=\(result.playlists.count) errors=\(result.failedSectionNames.joined(separator: "/"))", failed: result.hasAnySectionError)
-            return result
-        case .sd:
-            guard let credential = QishuiSessionStore.shared.credential else {
-                throw ServiceError.message("请先登录汽水音乐")
-            }
-            logCollections("汽水收藏读取开始", detail: "sections=专辑/歌手/歌单")
-            async let albumsAttempt = attempt { try await QishuiCatalogService.collectedAlbums(credential: credential) }
-            async let artistsAttempt = attempt { try await QishuiCatalogService.collectedArtists(credential: credential) }
-            async let playlistsAttempt = attempt { try await QishuiCatalogService.collectedPlaylists(credential: credential) }
-            let (albums, albumError) = try await albumsAttempt
-            let (artists, artistError) = try await artistsAttempt
-            let (playlists, playlistError) = try await playlistsAttempt
-            let result = Collections(
-                albums: (albums ?? []).map {
-                    AlbumItem(id: $0.id, name: $0.name, coverURL: $0.coverURL,
-                              artistName: $0.artistName, source: .sd)
-                },
-                artists: (artists ?? []).map {
-                    ArtistItem(id: $0.id, name: $0.name, avatarURL: $0.avatarURL, source: .sd)
-                },
-                playlists: (playlists ?? []).map {
-                    PlaylistItem(id: $0.id, name: $0.name, coverURL: $0.coverURL,
-                                 trackCount: $0.trackCount, source: .sd)
-                },
-                albumError: albumError, artistError: artistError, playlistError: playlistError)
-            logCollections("汽水收藏读取完成", detail: "albums=\(result.albums.count) artists=\(result.artists.count) playlists=\(result.playlists.count) errors=\(result.failedSectionNames.joined(separator: "/"))", failed: result.hasAnySectionError)
-            return result
         case .aggregate:
             return Collections()
         }
@@ -217,14 +159,6 @@ enum OfficialCollectionsService {
                 guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
                 let singers = try await QQMusicAPI.shared.followedSingers(cookie: cookie)
                 return singers.contains { $0.mid == artistID }
-            case .kg:
-                guard let cookie = await kugouCookie() else { return nil }
-                let singers = try await KugouAPI.shared.followedSingers(cookie: cookie)
-                return singers.contains { $0.id == artistID }
-            case .sd:
-                guard let credential = QishuiSessionStore.shared.credential else { return nil }
-                let artists = try await QishuiCatalogService.collectedArtists(credential: credential)
-                return artists.contains { $0.id == artistID || $0.name == name }
             case .aggregate:
                 return nil
             }
@@ -260,22 +194,6 @@ enum OfficialCollectionsService {
             guard singers.contains(where: { $0.mid == artistID }) == followed else {
                 throw ServiceError.message(followed ? "QQ 关注歌手未生效，请稍后重试" : "QQ 取消关注未生效，请稍后重试")
             }
-        case .kg:
-            guard let cookie = await kugouCookie() else {
-                throw ServiceError.message("请先登录酷狗音乐")
-            }
-            try await KugouAPI.shared.setSingerFollowed(id: artistID, followed: followed, cookie: cookie)
-            let singers = try await KugouAPI.shared.followedSingers(cookie: cookie)
-            guard singers.contains(where: { $0.id == artistID }) == followed else {
-                throw ServiceError.message(followed ? "酷狗关注歌手未生效，请稍后重试" : "酷狗取消关注未生效，请稍后重试")
-            }
-        case .sd:
-            guard let credential = QishuiSessionStore.shared.credential else {
-                throw ServiceError.message("请先登录汽水音乐")
-            }
-            // QishuiCatalogService verifies by reading back internally.
-            try await QishuiCatalogService.setArtistCollected(id: artistID, collected: followed,
-                                                              credential: credential)
         case .aggregate:
             throw ServiceError.message("\(platform.displayName)暂无官方关注接口")
         }
@@ -309,16 +227,6 @@ enum OfficialCollectionsService {
                 guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
                 let own = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
                 return own.contains { $0.id == playlistID }
-            case .kg:
-                guard let cookie = await kugouCookie() else { return nil }
-                let specialID = kugouSpecialID(from: playlistID)
-                let rows = try await KugouAPI.shared.accountListRows(cookie: cookie)
-                return rows.contains { $0.isOwn && ($0.createListID == specialID || $0.gid == specialID || $0.listID == specialID) }
-            case .sd:
-                guard let credential = QishuiSessionStore.shared.credential else { return nil }
-                let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
-                guard let match = lists.first(where: { $0.id == playlistID }) else { return false }
-                return match.isOwned || match.isLiked
             case .aggregate:
                 return nil
             }
@@ -339,15 +247,6 @@ enum OfficialCollectionsService {
             case .tx:
                 guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
                 let lists = try await QQMusicAPI.shared.collectedPlaylists(cookie: cookie)
-                return lists.contains { $0.id == playlistID }
-            case .kg:
-                guard let cookie = await kugouCookie() else { return nil }
-                let specialID = kugouSpecialID(from: playlistID)
-                let rows = try await KugouAPI.shared.accountListRows(cookie: cookie)
-                return rows.contains { !$0.isOwn && ($0.createListID == specialID || $0.gid == specialID) }
-            case .sd:
-                guard let credential = QishuiSessionStore.shared.credential else { return nil }
-                let lists = try await QishuiCatalogService.collectedPlaylists(credential: credential)
                 return lists.contains { $0.id == playlistID }
             case .aggregate:
                 return nil
@@ -380,25 +279,6 @@ enum OfficialCollectionsService {
             guard lists.contains(where: { $0.id == playlistID }) == collected else {
                 throw ServiceError.message(collected ? "QQ 收藏歌单未生效，请稍后重试" : "QQ 取消收藏未生效，请稍后重试")
             }
-        case .kg:
-            guard let cookie = await kugouCookie() else {
-                throw ServiceError.message("请先登录酷狗音乐")
-            }
-            let specialID = kugouSpecialID(from: playlistID)
-            try await KugouAPI.shared.setPlaylistCollected(specialID: specialID, name: name,
-                                                           collected: collected, cookie: cookie)
-            let rows = try await KugouAPI.shared.accountListRows(cookie: cookie)
-            let present = rows.contains { !$0.isOwn && ($0.createListID == specialID || $0.gid == specialID) }
-            guard present == collected else {
-                throw ServiceError.message(collected ? "酷狗收藏歌单未生效，请稍后重试" : "酷狗取消收藏未生效，请稍后重试")
-            }
-        case .sd:
-            guard let credential = QishuiSessionStore.shared.credential else {
-                throw ServiceError.message("请先登录汽水音乐")
-            }
-            // QishuiCatalogService verifies by reading back internally.
-            try await QishuiCatalogService.setPlaylistCollected(id: playlistID, collected: collected,
-                                                                credential: credential)
         case .aggregate:
             throw ServiceError.message("\(platform.displayName)暂无官方收藏接口")
         }
@@ -430,7 +310,7 @@ enum OfficialCollectionsService {
             case .wy:
                 guard let id = Int(albumID) else { return nil }
                 return try await NeteaseAPI.albumDynamic(id: id).isSub
-            case .kg, .sd, .aggregate:
+            case .aggregate:
                 return nil
             }
         } catch {
@@ -465,7 +345,7 @@ enum OfficialCollectionsService {
             guard state == collected else {
                 throw ServiceError.message(collected ? "网易云收藏专辑未生效，请稍后重试" : "网易云取消收藏专辑未生效，请稍后重试")
             }
-        case .kg, .sd, .aggregate:
+        case .aggregate:
             throw ServiceError.message("\(platform.displayName)暂无官方收藏专辑接口")
         }
     }
@@ -576,17 +456,14 @@ enum OfficialCollectionsService {
         switch track.normalizedForLXPlayback().source?.lowercased() {
         case "wy": return .wy
         case "tx": return .tx
-        case "kg": return .kg
-        case "sd": return .sd
         default: return nil
         }
     }
 
     /// Whether this track's platform has an official track-like
-    /// endpoint wired in this app: NetEase `/api/radio/like`,
-    /// QQ PlaylistDetailWrite（dirId 201）, Kugou cloudlist
-    /// add_song/delete_songs, Qishui collection/track — each
-    /// verified by reading the official liked list back.
+    /// endpoint wired in this app: NetEase `/api/radio/like` and
+    /// QQ PlaylistDetailWrite（dirId 201）— each verified by
+    /// reading the official liked list back.
     static func hasOfficialTrackLike(_ track: Track) -> Bool {
         trackPlatform(track) != nil
     }
@@ -601,7 +478,7 @@ enum OfficialCollectionsService {
         case .wy:
             guard track.id > 0 else { return nil }
             return AccountStore.shared.isLiked(track.id)
-        case .tx, .kg, .sd:
+        case .tx:
             guard CloudFavoriteStore.shared.hasLoaded(platform) else { return nil }
             return CloudFavoriteStore.shared.contains(track)
         case .aggregate:
@@ -648,36 +525,6 @@ enum OfficialCollectionsService {
             guard CloudFavoriteStore.shared.contains(track) == liked else {
                 throw ServiceError.message(liked ? "QQ 收藏歌曲未生效，请稍后重试" : "QQ 取消收藏歌曲未生效，请稍后重试")
             }
-        case .kg:
-            guard let cookie = await kugouCookie() else {
-                throw ServiceError.message("请先登录酷狗音乐")
-            }
-            let hash = normalized.sourceMetadata["hash"] ?? ""
-            guard !hash.isEmpty else {
-                throw ServiceError.message("未能识别这首酷狗歌曲")
-            }
-            try await KugouAPI.shared.setTrackLiked(
-                hash: hash,
-                name: "\(track.artistNames) - \(track.name)",
-                albumID: normalized.sourceMetadata["albumId"] ?? "",
-                mixSongID: normalized.sourceMetadata["albumAudioID"] ?? "",
-                durationMS: track.durationMS,
-                liked: liked, cookie: cookie)
-            try await CloudFavoriteStore.shared.refreshPlatform(.kg)
-            guard CloudFavoriteStore.shared.contains(track) == liked else {
-                throw ServiceError.message(liked ? "酷狗收藏歌曲未生效，请稍后重试" : "酷狗取消收藏歌曲未生效，请稍后重试")
-            }
-        case .sd:
-            guard let credential = QishuiSessionStore.shared.credential else {
-                throw ServiceError.message("请先登录汽水音乐")
-            }
-            let trackID = normalized.sourceMetadata["songmid"] ?? String(track.id)
-            try await QishuiCatalogService.setTrackCollected(
-                id: trackID, collected: liked, credential: credential)
-            try await CloudFavoriteStore.shared.refreshPlatform(.sd)
-            guard CloudFavoriteStore.shared.contains(track) == liked else {
-                throw ServiceError.message(liked ? "汽水收藏歌曲未生效，请稍后重试" : "汽水取消收藏歌曲未生效，请稍后重试")
-            }
         case .aggregate:
             throw ServiceError.message("该歌曲暂无官方收藏接口")
         }
@@ -713,15 +560,5 @@ enum OfficialCollectionsService {
         guard publishTime > 0 else { return nil }
         return Calendar.current.component(
             .year, from: Date(timeIntervalSince1970: Double(publishTime) / 1000))
-    }
-
-    private static func kugouCookie() async -> String? {
-        await KugouSessionStore.shared.cookieWithDevice() ?? KugouSessionStore.shared.cookie
-    }
-
-    /// LX Kugou playlist ids are `id_<specialid>`; account rows key on the
-    /// bare special id (or the gid for lists without one).
-    private static func kugouSpecialID(from playlistID: String) -> String {
-        playlistID.hasPrefix("id_") ? String(playlistID.dropFirst(3)) : playlistID
     }
 }

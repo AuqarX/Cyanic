@@ -92,7 +92,7 @@ final class SearchViewModel: ObservableObject {
         let neteaseID: Int?
         let source: LXCatalogPlatform
         var avatarURL: String?
-        /// 平台原生歌手 ID（QQ mid / 酷狗 singerid / 汽水 id），
+        /// 平台原生歌手 ID（QQ mid），
         /// 从搜索歌曲的歌手引用带出，点进歌手页时直接传入，
         /// 关注/简介不用再靠名字解析。
         var providerID: String? = nil
@@ -141,8 +141,8 @@ final class SearchViewModel: ObservableObject {
     /// 分区显示小重试条，不拖垮整页。
     @Published private(set) var playlistsError: String?
     @Published var loadedTabs: Set<Tab> = []
-    /// 搜索平台：结果页顶部平台行切换（网易云/QQ/酷狗/
-    /// 汽水），默认网易云——综合页单曲按该平台官方顺序取
+    /// 搜索平台：结果页顶部平台行切换（网易云/QQ），
+    /// 默认网易云——综合页单曲按该平台官方顺序取
     /// 前 8，聚合口径无法满足，故不再默认聚合。
     @Published var platform: LXCatalogPlatform = .wy
     /// 热搜词当前平台（根页「热搜词」前平台标识切换）。
@@ -197,10 +197,6 @@ final class SearchViewModel: ObservableObject {
     }
     private var songPage = 1
     private var playlistPage = 1
-    /// 汽水服务端不透明游标（#97）：sd 分页用 next_cursor
-    /// 续页，不用页码换算 offset。
-    private var nextSongCursor = "0"
-    private var nextPlaylistCursor = "0"
     /// 上次已防抖的关键词：切分类/切平台而词未变时跳过
     /// 防抖立即加载（#97 提速，405 治理只约束新关键词）。
     private var lastDebouncedQuery: String?
@@ -256,8 +252,6 @@ final class SearchViewModel: ObservableObject {
         var playlistTotal: Int?
         var searchedArtists: [ArtistResult]
         var searchedAlbums: [AlbumResult]
-        var nextSongCursor: String
-        var nextPlaylistCursor: String
         var storedAt: Date
     }
 
@@ -355,8 +349,6 @@ final class SearchViewModel: ObservableObject {
             playlistTotal: playlistTotal,
             searchedArtists: searchedArtists,
             searchedAlbums: searchedAlbums,
-            nextSongCursor: nextSongCursor,
-            nextPlaylistCursor: nextPlaylistCursor,
             storedAt: Date())
         pruneResultCache()
     }
@@ -397,8 +389,6 @@ final class SearchViewModel: ObservableObject {
         playlistTotal = snapshot.playlistTotal
         searchedArtists = snapshot.searchedArtists
         searchedAlbums = snapshot.searchedAlbums
-        nextSongCursor = snapshot.nextSongCursor
-        nextPlaylistCursor = snapshot.nextPlaylistCursor
         hasAttemptedSearch = true
     }
 
@@ -432,8 +422,6 @@ final class SearchViewModel: ObservableObject {
             isLoadingMorePlaylists = false
             searchedArtists = []
             searchedAlbums = []
-            nextSongCursor = "0"
-            nextPlaylistCursor = "0"
             songs = []
             artists = []
             albums = []
@@ -658,29 +646,10 @@ final class SearchViewModel: ObservableObject {
                 }
                 didLoad = true
             case .playlists:
-                let result: [LXPlaylistSummary]
-                var sdHasMore: Bool?
-                var fetchedTotal: Int?
-                if platform == .sd {
-                    // 汽水歌单首屏走 cursor 接口；真歌单为空
-                    // 时回退既有占位路径（不参与续页）。
-                    let page = try await LXCatalogService.searchQishuiPlaylistsPage(
-                        trimmed, cursor: "0", limit: 50)
-                    if page.playlists.isEmpty {
-                        result = try await LXCatalogService.searchSonglists(trimmed, platform: platform, limit: 50)
-                        sdHasMore = false
-                    } else {
-                        result = page.playlists
-                        sdHasMore = page.hasMore
-                        fetchedTotal = page.total
-                        if isCurrentRequest() { nextPlaylistCursor = page.nextCursor }
-                    }
-                } else {
-                    let page = try await LXCatalogService.searchSonglistsWithTotal(
-                        trimmed, platform: platform, limit: 50)
-                    result = page.playlists
-                    fetchedTotal = page.total
-                }
+                let page = try await LXCatalogService.searchSonglistsWithTotal(
+                    trimmed, platform: platform, limit: 50)
+                let result = page.playlists
+                let fetchedTotal = page.total
                 guard isCurrentRequest() else { return }
                 if let fetchedTotal { playlistTotal = fetchedTotal }
                 // 深度单调守卫：浅结果不覆盖已拉深结果。
@@ -688,7 +657,7 @@ final class SearchViewModel: ObservableObject {
                     playlists = result
                     loadedPlaylistLimit = 50
                     playlistPage = 1
-                    playlistsExhausted = sdHasMore.map { !$0 } ?? (result.count < 50)
+                    playlistsExhausted = result.count < 50
                 }
                 playlistsError = nil
                 prefetchPlaylistCovers()
@@ -837,25 +806,10 @@ final class SearchViewModel: ObservableObject {
         let effectiveLimit = max(limit, loadedSongLimit)
         let generation = requestGeneration
         let startedAt = ContinuousClock.now
-        let result: [Track]
-        var sdHasMore: Bool?
-        var fetchedTotal: Int?
-        if platform == .sd {
-            // 汽水首屏走 cursor 分页接口并记下续页游标。
-            let page = try await LXCatalogService.searchQishuiSongsPage(
-                trimmed, cursor: "0", limit: min(effectiveLimit, 50))
-            result = page.tracks
-            sdHasMore = page.hasMore
-            fetchedTotal = page.total
-            if generation == requestGeneration {
-                nextSongCursor = page.nextCursor
-            }
-        } else {
-            let page = try await LXCatalogService.searchWithTotal(
-                trimmed, platform: platform, limit: effectiveLimit)
-            result = page.tracks
-            fetchedTotal = page.total
-        }
+        let page = try await LXCatalogService.searchWithTotal(
+            trimmed, platform: platform, limit: effectiveLimit)
+        let result = page.tracks
+        let fetchedTotal = page.total
         guard generation == requestGeneration else { return }
         // 深度单调守卫（#97）：并发的浅请求晚落地时不覆盖
         // 已拉深结果（综合 20 与单曲 50 同代际竞态）。
@@ -864,7 +818,7 @@ final class SearchViewModel: ObservableObject {
         if let fetchedTotal { songTotal = fetchedTotal }
         loadedSongLimit = effectiveLimit
         songPage = 1
-        songsExhausted = sdHasMore.map { !$0 } ?? (result.count < effectiveLimit)
+        songsExhausted = result.count < effectiveLimit
         rebuildMetadata(from: result)
         if effectiveLimit >= 50 { loadedTabs.insert(.songs) }
         SearchTimingLog.log(platform: platform, keyword: trimmed,
@@ -950,24 +904,10 @@ final class SearchViewModel: ObservableObject {
         let generation = requestGeneration
         let nextPage = songPage + 1
         do {
-            let result: [Track]
-            var sdHasMore: Bool?
-            var fetchedTotal: Int?
-            if platform == .sd {
-                let page = try await LXCatalogService.searchQishuiSongsPage(
-                    trimmed, cursor: nextSongCursor, limit: 50)
-                result = page.tracks
-                sdHasMore = page.hasMore
-                fetchedTotal = page.total
-                if generation == requestGeneration {
-                    nextSongCursor = page.nextCursor
-                }
-            } else {
-                let page = try await LXCatalogService.searchWithTotal(
-                    trimmed, platform: platform, page: nextPage, limit: 50)
-                result = page.tracks
-                fetchedTotal = page.total
-            }
+            let page = try await LXCatalogService.searchWithTotal(
+                trimmed, platform: platform, page: nextPage, limit: 50)
+            let result = page.tracks
+            let fetchedTotal = page.total
             guard generation == requestGeneration else { return }
             if let fetchedTotal { songTotal = fetchedTotal }
             var seen = Set(songs.map(\.playbackKey))
@@ -975,7 +915,7 @@ final class SearchViewModel: ObservableObject {
             songs += fresh
             songPage = nextPage
             loadedSongLimit = songs.count
-            songsExhausted = sdHasMore.map { !$0 } ?? (result.count < 50) || fresh.isEmpty
+            songsExhausted = (result.count < 50) || fresh.isEmpty
             rebuildMetadata(from: songs)
             storeCurrentSnapshot()
             prefetchSongCovers()
@@ -1003,9 +943,6 @@ final class SearchViewModel: ObservableObject {
         if let catalogError = error as? LXCatalogError {
             return catalogError == .invalidResponse
         }
-        if let qishuiError = error as? QishuiError {
-            return qishuiError.kind == .invalidResponse
-        }
         return false
     }
 
@@ -1026,24 +963,10 @@ final class SearchViewModel: ObservableObject {
         let generation = requestGeneration
         let nextPage = playlistPage + 1
         do {
-            let result: [LXPlaylistSummary]
-            var sdHasMore: Bool?
-            var fetchedTotal: Int?
-            if platform == .sd {
-                let page = try await LXCatalogService.searchQishuiPlaylistsPage(
-                    trimmed, cursor: nextPlaylistCursor, limit: 50)
-                result = page.playlists
-                sdHasMore = page.hasMore
-                fetchedTotal = page.total
-                if generation == requestGeneration {
-                    nextPlaylistCursor = page.nextCursor
-                }
-            } else {
-                let page = try await LXCatalogService.searchSonglistsWithTotal(
-                    trimmed, platform: platform, page: nextPage, limit: 50)
-                result = page.playlists
-                fetchedTotal = page.total
-            }
+            let page = try await LXCatalogService.searchSonglistsWithTotal(
+                trimmed, platform: platform, page: nextPage, limit: 50)
+            let result = page.playlists
+            let fetchedTotal = page.total
             guard generation == requestGeneration else { return }
             if let fetchedTotal { playlistTotal = fetchedTotal }
             var seen = Set(playlists.map { "\($0.source.rawValue)|\($0.id)" })
@@ -1053,7 +976,7 @@ final class SearchViewModel: ObservableObject {
             playlists += fresh
             playlistPage = nextPage
             loadedPlaylistLimit = playlists.count
-            playlistsExhausted = sdHasMore.map { !$0 } ?? (result.count < 50) || fresh.isEmpty
+            playlistsExhausted = (result.count < 50) || fresh.isEmpty
             storeCurrentSnapshot()
             prefetchPlaylistCovers()
         } catch is CancellationError {
@@ -2137,11 +2060,6 @@ struct SearchView: View {
     private func fetchArtistHotSongs(_ artist: SearchViewModel.ArtistResult) async -> [Track] {
         if let neteaseID = artist.neteaseID {
             return (try? await NeteaseAPI.artist(id: neteaseID))?.hotSongs ?? []
-        }
-        if artist.source == .sd, let providerID = artist.providerID, !providerID.isEmpty,
-           let native = try? await QishuiCatalogService.artistTracks(id: providerID, limit: 100),
-           !native.isEmpty {
-            return native
         }
         let results = (try? await LXCatalogService.search(artist.name, platform: artist.source, limit: 100)) ?? []
         let target = artist.name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)

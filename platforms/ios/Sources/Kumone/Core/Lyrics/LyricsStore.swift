@@ -69,7 +69,7 @@ final class LyricsStore {
         }
     }
 
-    // Echo integration glue: lets the Echo supply layer (e.g. LX/Qishui
+    // Echo integration glue: lets the Echo supply layer (e.g. LX
     // native lyrics resolved outside LyricsService) publish into the
     // store for the song currently loaded.
     func publishExternal(

@@ -20,7 +20,20 @@ final class CloudFavoriteStore: ObservableObject {
 
     private init() {
         if let saved = UserDefaults.standard.stringArray(forKey: storageKey) {
-            keys = Set(saved)
+            // 数据兼容：只保留当前平台的官方镜像分片。已移除
+            // 平台的旧分片（平台 rawValue 已不在枚举内）在此
+            // 丢弃——官方同步通道已不存在，留着只会让红心
+            // 误报；本地收藏在 FavoritesStore，不受影响。
+            let kept = Set(saved.filter { key in
+                guard let prefix = key.split(separator: "|", maxSplits: 1).first else {
+                    return false
+                }
+                return LXCatalogPlatform(rawValue: String(prefix)) != nil
+            })
+            keys = kept
+            if kept.count != saved.count {
+                UserDefaults.standard.set(Array(kept), forKey: storageKey)
+            }
         }
     }
 
@@ -90,11 +103,6 @@ final class CloudFavoriteStore: ObservableObject {
             await AccountStore.shared.refreshLibrary()
             await collectNetease(&collected)
             readSucceeded = true
-        case .sd:
-            guard QishuiSessionStore.shared.credential != nil else {
-                throw OfficialCollectionsService.ServiceError.message("请先登录汽水音乐")
-            }
-            readSucceeded = await collectQishui(&collected)
         case .tx:
             guard QQMusicSessionStore.shared.isLoggedIn else {
                 throw OfficialCollectionsService.ServiceError.message("请先登录 QQ 音乐")
@@ -103,11 +111,6 @@ final class CloudFavoriteStore: ObservableObject {
             // 不吞成通用回读失败。
             collected = try await collectQQKeys()
             readSucceeded = true
-        case .kg:
-            guard KugouSessionStore.shared.isLoggedIn else {
-                throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
-            }
-            readSucceeded = await collectKugou(&collected)
         case .aggregate:
             return
         }
@@ -131,11 +134,9 @@ final class CloudFavoriteStore: ObservableObject {
     static func key(playbackKey: String, hash: String?) -> String {
         let parts = playbackKey.split(separator: ":", maxSplits: 2,
                                       omittingEmptySubsequences: false)
-        let source = parts.first.map(String.init) ?? ""
-        // 酷狗同一首歌在不同接口里的 audio_id 可能缺失，hash 才是稳定标识。
-        if source == "kg", let hash, !hash.isEmpty {
-            return "kg|\(hash.lowercased())"
-        }
+        // hash 参数保留给调用方签名兼容；键只由 playbackKey
+        // 的「来源 + 平台 ID」两段构成（playbackKey 本身已
+        // 优先取 songmid/songId/hash 作平台 ID）。
         return parts.prefix(2).joined(separator: "|")
     }
 
@@ -162,9 +163,7 @@ final class CloudFavoriteStore: ObservableObject {
             succeeded.insert(.wy)
             loadedPlatforms.insert(.wy)
         }
-        if await collectQishui(&collected) { succeeded.insert(.sd); loadedPlatforms.insert(.sd) }
         if await collectQQ(&collected) { succeeded.insert(.tx); loadedPlatforms.insert(.tx) }
-        if await collectKugou(&collected) { succeeded.insert(.kg); loadedPlatforms.insert(.kg) }
 
         // 没有任何平台读成功时保留旧索引（星星保持上次已知
         // 状态）；读失败的平台分片不清空，只替换读成功的。
@@ -186,24 +185,6 @@ final class CloudFavoriteStore: ObservableObject {
         for id in AccountStore.shared.likedTrackIDs {
             collected.insert("wy|\(id)")
         }
-    }
-
-    /// 汽水音乐：只取账号里的「喜欢」歌单。返回是否读成功
-    /// （读失败与空列表必须分开，写入回读验证靠它）。
-    @discardableResult
-    private func collectQishui(_ collected: inout Set<String>) async -> Bool {
-        guard let credential = QishuiSessionStore.shared.credential,
-              let lists = try? await QishuiCatalogService.myPlaylists(credential: credential),
-              let liked = lists.first(where: { $0.isLiked }) ?? lists.first(where: { $0.name.contains("喜欢") })
-        else { return false }
-        guard let page = try? await QishuiCatalogService.playlistDetail(
-            id: liked.id, ownerId: liked.ownerId, limit: 1000, offset: 0,
-            credential: credential, playlistType: 1
-        ) else { return false }
-        for track in page.tracks {
-            collected.insert(Self.key(for: track))
-        }
-        return true
     }
 
     /// QQ 音乐：只取账号里的「我喜欢」歌单。走带登录态的
@@ -236,41 +217,5 @@ final class CloudFavoriteStore: ObservableObject {
         guard let qqKeys = try? await collectQQKeys() else { return false }
         collected.formUnion(qqKeys)
         return true
-    }
-
-    /// 酷狗音乐：只取账号里的「我喜欢」歌单。
-    @discardableResult
-    private func collectKugou(_ collected: inout Set<String>) async -> Bool {
-        guard KugouSessionStore.shared.isLoggedIn,
-              let cookie = await KugouSessionStore.shared.cookieWithDevice(),
-              let lists = try? await KugouAPI.shared.userPlaylists(cookie: cookie),
-              let liked = lists.first(where: { $0.name.contains("喜欢") })
-        else { return false }
-        guard let rows = try? await KugouAPI.shared.cloudPlaylistSongs(id: liked.id,
-                                                                       cookie: cookie) else { return false }
-        for row in rows {
-            if let track = Self.kugouTrack(row) {
-                collected.insert(Self.key(for: track))
-            }
-        }
-        return true
-    }
-
-    /// 云端歌单行把歌曲写成「歌手 - 歌名」，解析前先拆开。
-    private static func kugouTrack(_ raw: [String: Any]) -> Track? {
-        var item = raw
-        if item["songname"] == nil, let full = (raw["name"] ?? raw["filename"]) as? String {
-            let parts = full.components(separatedBy: " - ")
-            if parts.count >= 2 {
-                item["singername"] = item["singername"] ?? parts[0]
-                item["songname"] = parts.dropFirst().joined(separator: " - ")
-            } else {
-                item["songname"] = full
-            }
-        }
-        if item["timelength"] == nil, let seconds = raw["timelen"] as? Int {
-            item["timelength"] = seconds
-        }
-        return LXCatalogService.parseTrack(item, source: .kg)
     }
 }

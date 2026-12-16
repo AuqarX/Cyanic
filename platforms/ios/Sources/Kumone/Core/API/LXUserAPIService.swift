@@ -734,9 +734,12 @@ final class LXUserAPIService: ObservableObject {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         let caps = (object["capabilities"] as? [String: [String]]) ?? [:]
         let qualityCaps = (object["qualityCapabilities"] as? [String: [String]]) ?? [:]
-        guard !caps.isEmpty else { return }
-        engine.capabilities = caps
-        engine.qualityCapabilities = qualityCaps
+        // A cache written by an older build may still carry
+        // platforms the app no longer serves; drop them on seed.
+        let supportedCaps = caps.filter { isSupportedScriptPlatform($0.key) }
+        guard !supportedCaps.isEmpty else { return }
+        engine.capabilities = supportedCaps
+        engine.qualityCapabilities = qualityCaps.filter { isSupportedScriptPlatform($0.key) }
         engine.capabilitiesFromCache = true
     }
 
@@ -763,15 +766,6 @@ final class LXUserAPIService: ObservableObject {
                 throw LXError.sourceUnavailable("请先登录对应平台账号，并选择该平台歌曲")
             }
             return try await resolveOfficialMusicURL(for: track, quality: quality)
-        }
-
-        // Qishui has its own protocol and cannot be served by an LX source
-        // script. Prefer the native resolver so a Qishui track does not get
-        // silently replaced by a same-name track on another platform.
-        if sourceMode == .automatic,
-           canonicalPlatform(track.source ?? track.sourceMetadata["source"]) == "sd",
-           let official = try? await resolveOfficialMusicURL(for: track, quality: quality) {
-            return official
         }
 
         // Automatic mode follows the same rule as the player and download
@@ -850,86 +844,6 @@ final class LXUserAPIService: ObservableObject {
             }
             if let best { return best }
             throw lastError ?? LXError.sourceUnavailable("QQ 音乐账号没有可用音质")
-        case "kg":
-            guard let cookie = KugouSessionStore.shared.cookie,
-                  KugouSessionStore.shared.isLoggedIn else {
-                throw LXError.sourceUnavailable("酷狗音乐账号未登录")
-            }
-            guard let hash = track.sourceMetadata["hash"] ?? track.sourceMetadata["Hash"],
-                  !hash.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw LXError.sourceUnavailable("酷狗歌曲缺少官方 hash，无法使用账号音源")
-            }
-            // Step down tier by tier from the requested tier; a
-            // downgraded answer is kept as best-so-far while lower
-            // tiers are still asked (never jump straight to 128k).
-            let requestedTier = AudioQuality(rawValue: quality) ?? AudioQuality(lxType: quality) ?? .standard
-            let candidates = AudioQuality.allCases.drop { $0 != requestedTier }
-            var lastError: Error?
-            var best: ResolvedURL?
-            var attemptedTokens = Set<String>()
-            for candidate in candidates {
-                if let best, Self.qualityRank(best.quality) >= Self.qualityRank(candidate.lxType) { break }
-                let token = candidate.lxType
-                guard attemptedTokens.insert(token).inserted else { continue }
-                do {
-                    let audio = try await KugouAPI.shared.musicURL(
-                        hash: hash,
-                        quality: token,
-                        cookie: cookie,
-                        albumID: track.sourceMetadata["albumId"],
-                        albumAudioID: track.sourceMetadata["albumAudioId"]
-                            ?? track.sourceMetadata["albumAudioID"]
-                            ?? track.sourceMetadata["mixsongid"]
-                    )
-                    let resolved = ResolvedURL(url: audio.url, quality: audio.quality)
-                    let satisfied = Self.qualityRank(audio.quality) >= Self.qualityRank(candidate.lxType)
-                    DiagnosticLogStore.shared.append(level: satisfied ? .info : .warning, category: "Kugou", message: "取流 \(token) → \(audio.quality)", detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(audio.quality) 结果=\(satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探")")
-                    if satisfied { return resolved }
-                    if best == nil || Self.qualityRank(resolved.quality) > Self.qualityRank(best?.quality ?? "") {
-                        best = resolved
-                    }
-                } catch {
-                    lastError = error
-                    DiagnosticLogStore.shared.append(level: .warning, category: "Kugou", message: "取流 \(token) 失败", detail: "《\(track.name)》请求档=\(candidate.lxType) 结果=\(error.localizedDescription)，继续逐档下探")
-                }
-            }
-            if let best { return best }
-            throw lastError ?? LXError.sourceUnavailable("酷狗音乐账号没有可用音质")
-        case "sd":
-            let trackID = track.sourceMetadata["songmid"]
-                ?? track.sourceMetadata["songId"]
-                ?? String(track.id)
-            // Step down tier by tier; a preview answer returns at
-            // once (the caller looks for a full stream elsewhere),
-            // a downgraded full answer is kept as best-so-far.
-            let requestedTier = AudioQuality(rawValue: quality) ?? AudioQuality(lxType: quality) ?? .standard
-            let candidates = AudioQuality.allCases.drop { $0 != requestedTier }
-            var best: ResolvedURL?
-            var attemptedTokens = Set<String>()
-            var lastError: Error?
-            for candidate in candidates {
-                if let best, Self.qualityRank(best.quality) >= Self.qualityRank(candidate.lxType) { break }
-                guard attemptedTokens.insert(candidate.lxType).inserted else { continue }
-                do {
-                    let audio = try await QishuiPlayback.resolve(trackID: trackID, lxQuality: candidate.lxType,
-                                                                  expectedDuration: track.duration)
-                    // 汽水各档都是 CENC 加密媒体，与官方路由一致先解密
-                    // 成本地文件再交给播放器，加密 URL 直接播必失败。
-                    let playable = try await QishuiPlayback.playableURL(for: audio, trackID: trackID)
-                    let resolved = ResolvedURL(url: playable, quality: audio.quality)
-                    let satisfied = Self.qualityRank(audio.quality) >= Self.qualityRank(candidate.lxType)
-                    DiagnosticLogStore.shared.append(level: satisfied || audio.preview ? .info : .warning, category: "汽水音源", message: "取流 \(candidate.lxType) → \(audio.quality)", detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(audio.quality) 结果=\(audio.preview ? "试听" : (satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探"))")
-                    if audio.preview || satisfied { return resolved }
-                    if best == nil || Self.qualityRank(resolved.quality) > Self.qualityRank(best?.quality ?? "") {
-                        best = resolved
-                    }
-                } catch {
-                    lastError = error
-                    DiagnosticLogStore.shared.append(level: .warning, category: "汽水音源", message: "取流 \(candidate.lxType) 失败", detail: "《\(track.name)》请求档=\(candidate.lxType) 结果=\(error.localizedDescription)，继续逐档下探")
-                }
-            }
-            if let best { return best }
-            throw lastError ?? LXError.sourceUnavailable("汽水音乐没有可用音质")
         default:
             break
         }
@@ -969,12 +883,6 @@ final class LXUserAPIService: ObservableObject {
             return QQMusicSessionStore.shared.isLoggedIn && QQMusicSessionStore.shared.cookie != nil
         case "wy":
             return MeloXNeteaseDirectClient.shared.isLoggedIn
-        case "kg":
-            return KugouSessionStore.shared.isLoggedIn && KugouSessionStore.shared.cookie != nil
-        case "sd":
-            // The car protocol serves free tracks anonymously and full tracks
-            // for an entitled account; playback itself reports previews.
-            return true
         default:
             return false
         }
@@ -1434,7 +1342,7 @@ final class LXUserAPIService: ObservableObject {
         }
 
         // Own-platform candidates need no matching; build them
-        // (and their QQ/Kugou song-tier tables) right away.
+        // (and their QQ song-tier tables) right away.
         let ownCandidates = await buildCandidates(
             engines: readyEngines, track: track, primaryPlatform: primaryPlatform,
             quality: quality, matchedTracks: [:], ownOnly: true, failures: &failures)
@@ -1744,7 +1652,7 @@ final class LXUserAPIService: ObservableObject {
     /// Builds race candidates for the ready engines. With
     /// `ownOnly` only the song's own platform is built (no
     /// catalogue matching needed); otherwise only the cross
-    /// platforms present in `matchedTracks`. QQ/Kugou song-tier
+    /// platforms present in `matchedTracks`. QQ song-tier
     /// tables are fetched concurrently.
     private func buildCandidates(engines readyEngines: [(priority: Int, engine: SourceEngine)],
                                  track: Track, primaryPlatform: String, quality: String,
@@ -1757,10 +1665,10 @@ final class LXUserAPIService: ObservableObject {
         } else {
             platformTracks = matchedTracks
         }
-        // QQ / Kugou publish which files a song really has: fetch
-        // those tables concurrently (one lookup per platform).
+        // QQ publishes which files a song really has: fetch
+        // that table concurrently (one lookup per platform).
         var songTiersByPlatform: [String: Set<String>] = [:]
-        let tierPlatforms = platformTracks.keys.filter { $0 == "tx" || $0 == "kg" }
+        let tierPlatforms = platformTracks.keys.filter { $0 == "tx" }
         if !tierPlatforms.isEmpty {
             await withTaskGroup(of: (String, Set<String>?).self) { group in
                 for platform in tierPlatforms {
@@ -1794,7 +1702,7 @@ final class LXUserAPIService: ObservableObject {
                 if let songTiers, !songTiers.isEmpty {
                     supported = Self.qualityOrder.filter(songTiers.contains)
                 }
-                if platform == "tx" || platform == "kg" {
+                if platform == "tx" {
                     let table = songTiers.map { "平台文件表：" + Self.qualityOrder.filter($0.contains).joined(separator: "、") } ?? "平台文件表读取失败"
                     DiagnosticLogStore.shared.append(level: .info, category: "音质表", message: "\(platform) 《\(requestTrack.name)》", detail: table)
                 }
@@ -1803,8 +1711,8 @@ final class LXUserAPIService: ObservableObject {
                 // intersects the per-song size table, which can be
                 // incomplete (a song whose metadata only carries a
                 // 128k size would otherwise be capped at 128k
-                // without ever asking for more). QQ / Kugou song
-                // file tables are exact, so those still cap it.
+                // without ever asking for more). QQ's song
+                // file table is exact, so it still caps it.
                 let declared = Self.qualityOrder.filter { tier in
                     engine.qualityCapabilities[platform, default: []]
                         .map { Self.normalizedQuality($0) }
@@ -1841,7 +1749,7 @@ final class LXUserAPIService: ObservableObject {
                     Self.qualityRank($0) >= 0 && Self.qualityRank($0) < Self.qualityRank(baseTier)
                 })
                 askable.insert(baseTier)
-                // QQ / Kugou file tables are exact: a tier the
+                // QQ's file table is exact: a tier the
                 // table does not list (e.g. atmos on a song
                 // whose files stop at flac) cannot be served,
                 // and asking for it only burns a step-down
@@ -2252,7 +2160,7 @@ final class LXUserAPIService: ObservableObject {
                                      detail: statusMessage)
         }
 
-        let platformOrder = ["wy", "kg", "tx"]
+        let platformOrder = ["wy", "tx"]
         let supportedPlatforms = platformOrder.filter {
             engine.capabilities[$0]?.contains("musicUrl") == true
         }
@@ -2371,7 +2279,7 @@ final class LXUserAPIService: ObservableObject {
         guard await activate(engine, waitTime: 6) else {
             throw LXError.sourceUnavailable(engine.initFailedMessage ?? "音源脚本未就绪")
         }
-        let platformOrder = ["wy", "kg", "tx"]
+        let platformOrder = ["wy", "tx"]
         let supportedPlatforms = platformOrder.filter {
             engine.capabilities[$0]?.contains("musicUrl") == true
         }
@@ -2437,18 +2345,7 @@ final class LXUserAPIService: ObservableObject {
     }
 
     func resolveLyrics(for track: Track) async throws -> ResolvedLyrics {
-        // Qishui lyrics live on the same track entity as playback, so they do
-        // not go through an LX source script.
-        if canonicalPlatform(track.source ?? track.sourceMetadata["source"]) == "sd" {
-            let trackID = track.sourceMetadata["songmid"]
-                ?? track.sourceMetadata["songId"]
-                ?? String(track.id)
-            if let payload = try? await QishuiCatalogService.lyrics(id: trackID) {
-                return ResolvedLyrics(lyric: payload.lrc, tlyric: nil, rlyric: nil,
-                                      lxlyric: nil, yrc: payload.yrc)
-            }
-        }
-        return try await resolveLyricsAcrossSources(for: track)
+        try await resolveLyricsAcrossSources(for: track)
     }
     private func resolveLyricsAcrossSources(for track: Track) async throws -> ResolvedLyrics {
         let playbackSources = LXSourceStore.shared.playbackSources
@@ -2491,8 +2388,8 @@ final class LXUserAPIService: ObservableObject {
 
     /// LX source scripts do not all return the same lyric shape. In the wild
     /// `data` may be a string, an object with `lyric`/`lrc`, or an object that
-    /// points to a separate LRC URL. Accept all of those forms so Kugou,
-    /// QQ and other sources are not incorrectly reported as lyric-less.
+    /// points to a separate LRC URL. Accept all of those forms so QQ
+    /// and other sources are not incorrectly reported as lyric-less.
     private func lyricPayload(from response: [String: Any]) async -> ResolvedLyrics? {
         let raw = response["data"]
         let object = raw as? [String: Any]
@@ -2634,13 +2531,18 @@ final class LXUserAPIService: ObservableObject {
             }
             if let info = payload["info"] as? [String: Any],
                let sources = info["sources"] as? [String: Any] {
+                // Script-declared platforms the app cannot serve
+                // are dropped here, so no later stage can send
+                // them a request or present them as usable.
                 engine.capabilities = sources.reduce(into: [:]) { result, pair in
-                    guard let value = pair.value as? [String: Any] else { return }
+                    guard isSupportedScriptPlatform(pair.key),
+                          let value = pair.value as? [String: Any] else { return }
                     let actions = value["actions"] as? [String] ?? []
                     result[pair.key] = actions
                 }
                 engine.qualityCapabilities = sources.reduce(into: [:]) { result, pair in
-                    guard let value = pair.value as? [String: Any] else { return }
+                    guard isSupportedScriptPlatform(pair.key),
+                          let value = pair.value as? [String: Any] else { return }
                     result[pair.key] = value["qualitys"] as? [String] ?? []
                 }
                 engine.capabilitiesFromCache = false
@@ -2923,17 +2825,18 @@ final class LXUserAPIService: ObservableObject {
         let primary = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? "wy"
         var values: [String] = []
 
-        // Soda Music is a playlist-import format only. Its IDs are not sent
-        // to an LX source as a playable platform; imported tracks are matched
-        // against the real catalogue platforms below instead.
-        if primary != "sd" {
+        // Only wy/tx are built-in catalogue platforms. A track
+        // whose own platform is unsupported (for example an
+        // imported playlist format) is never sent to an LX source
+        // as its own platform; it is matched against the
+        // supported catalogue platforms instead.
+        if Self.supportedScriptPlatforms.contains(primary) {
             values.append(primary)
-        }
-
-        if primary == "sd" {
-            values.append(contentsOf: ["wy", "kg", "tx"])
-        } else if SettingsManager.shared.enableSourcePlatformFallback {
-            values.append(contentsOf: ["wy", "kg", "tx"])
+            if SettingsManager.shared.enableSourcePlatformFallback {
+                values.append(contentsOf: ["wy", "tx"])
+            }
+        } else {
+            values.append(contentsOf: ["wy", "tx"])
         }
         var seen = Set<String>()
         return values.filter { platform in
@@ -2975,11 +2878,20 @@ final class LXUserAPIService: ObservableObject {
         switch value {
         case "wy", "163", "netease", "neteasecloudmusic", "netease-cloud-music", "cloudmusic":
             return "wy"
-        case "kg", "kugou": return "kg"
         case "tx", "qq", "qqmusic", "qq-music": return "tx"
-        case "sd", "soda", "sodamusic", "soda-music", "qishui", "qishui-music": return "sd"
         default: return value
         }
+    }
+
+    /// Catalogue platforms this app can actually serve. A user
+    /// script may declare additional platforms; those entries
+    /// are ignored (never sent a request, never presented as
+    /// usable) instead of failing the script's init.
+    private static let supportedScriptPlatforms: Set<String> = ["wy", "tx"]
+
+    private func isSupportedScriptPlatform(_ key: String) -> Bool {
+        guard let canonical = canonicalPlatform(key) else { return false }
+        return Self.supportedScriptPlatforms.contains(canonical)
     }
 
     /// This is only request metadata for the source's health check. It is not
@@ -3029,8 +2941,6 @@ final class LXUserAPIService: ObservableObject {
                 ))
             } else if primaryPlatform == "tx", QQMusicSessionStore.shared.isLoggedIn {
                 available.formUnion(await officialQualityNames(for: track, platform: "tx"))
-            } else if primaryPlatform == "kg", KugouSessionStore.shared.isLoggedIn {
-                available.formUnion(await officialQualityNames(for: track, platform: "kg"))
             }
         }
         for source in playbackSources {
@@ -3100,23 +3010,6 @@ final class LXUserAPIService: ObservableObject {
             for requested in ["jymaster", "flac24bit", "atmos", "dolby", "flac", "320k", "128k"] {
                 if let audio = try? await QQMusicAPI.shared.musicURL(
                     songMid: songMid, mediaMid: mediaMid, quality: requested, cookie: cookie
-                ), isValidAudioURL(audio.url) {
-                    append(audio.quality)
-                }
-            }
-        }
-
-        if platform == "kg", let cookie = KugouSessionStore.shared.cookie,
-           let hash = track.sourceMetadata["hash"] ?? track.sourceMetadata["Hash"],
-           !hash.isEmpty {
-            let albumID = track.sourceMetadata["albumId"]
-            let albumAudioID = track.sourceMetadata["albumAudioId"]
-                ?? track.sourceMetadata["albumAudioID"]
-                ?? track.sourceMetadata["mixsongid"]
-            for requested in ["jymaster", "atmos", "dolby", "flac24bit", "flac", "320k", "128k"] {
-                if let audio = try? await KugouAPI.shared.musicURL(
-                    hash: hash, quality: requested, cookie: cookie,
-                    albumID: albumID, albumAudioID: albumAudioID
                 ), isValidAudioURL(audio.url) {
                     append(audio.quality)
                 }
@@ -3325,7 +3218,7 @@ final class LXUserAPIService: ObservableObject {
             return declared
         }
         // Not declared by the source: LX's current protocol names the top tier `master` (`jymaster` is NetEase's
-        // old spelling), which is what sources accept for Kugou / QQ.
+        // old spelling), which is what sources accept for QQ.
         return canonical == "jymaster" ? "master" : quality
     }
 
@@ -3374,12 +3267,6 @@ final class LXUserAPIService: ObservableObject {
             "_types": qualityMap,
         ]
         switch platform {
-        case "kg":
-            info["hash"] = track.sourceMetadata["hash"] ?? ""
-            info["albumId"] = track.sourceMetadata["albumId"] ?? albumID
-            info["albumAudioId"] = track.sourceMetadata["albumAudioId"]
-                ?? track.sourceMetadata["albumAudioID"]
-                ?? track.sourceMetadata["mixsongid"]
         case "tx":
             info["songId"] = Int(track.sourceMetadata["id"] ?? "") ?? track.id
             info["strMediaMid"] = track.sourceMetadata["strMediaMid"]?.isEmpty == false

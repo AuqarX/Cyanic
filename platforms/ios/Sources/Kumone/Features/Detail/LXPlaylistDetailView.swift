@@ -11,10 +11,7 @@ final class LXPlaylistDetailViewModel: ObservableObject {
     /// switch while a fetch is in flight).
     private var loadGeneration = 0
 
-    /// Stale-while-revalidate with an account-scoped cache. Qishui
-    /// account playlists stream cursor page by cursor page (first
-    /// page paints while later pages load); other sources return
-    /// their full list in one response.
+    /// Stale-while-revalidate with an account-scoped cache.
     func load(source: LXCatalogPlatform, playlistID: String,
               account: String, force: Bool = false) async {
         loadGeneration &+= 1
@@ -39,14 +36,7 @@ final class LXPlaylistDetailViewModel: ObservableObject {
         }
         do {
             let networkStarted = Date()
-            let loaded: LXPlaylistDetail
-            if source == .sd, !playlistID.hasPrefix("top:"),
-               !playlistID.hasPrefix("feed:"), !playlistID.hasPrefix("search:") {
-                loaded = try await loadQishuiStreaming(
-                    playlistID: playlistID, generation: generation, started: started)
-            } else {
-                loaded = try await LXCatalogService.playlistDetail(source: source, id: playlistID)
-            }
+            let loaded = try await LXCatalogService.playlistDetail(source: source, id: playlistID)
             guard generation == loadGeneration, !Task.isCancelled else { return }
             detail = loaded
             cache.save(loaded, account: account)
@@ -67,43 +57,6 @@ final class LXPlaylistDetailViewModel: ObservableObject {
         }
     }
 
-    /// Qishui pages 50 tracks per cursor request; publish each
-    /// accumulated snapshot so the first page paints immediately.
-    private func loadQishuiStreaming(playlistID: String, generation: Int,
-                                     started: Date) async throws -> LXPlaylistDetail {
-        let credential = QishuiSessionStore.shared.credential
-        var firstPaintLogged = false
-        let page = try await QishuiCatalogService.playlistDetail(
-            id: playlistID, ownerId: "", limit: 1000, credential: credential
-        ) { [weak self] snapshot in
-            guard !snapshot.tracks.isEmpty else { return }
-            Task { @MainActor [weak self] in
-                guard let self, generation == self.loadGeneration,
-                      !Task.isCancelled else { return }
-                // Snapshots only grow; never let an out-of-order
-                // delivery shrink the visible list.
-                if let current = self.detail, current.tracks.count > snapshot.tracks.count {
-                    return
-                }
-                self.detail = LXPlaylistDetail(
-                    id: playlistID, name: snapshot.name, coverURL: snapshot.coverURL,
-                    description: snapshot.description, author: snapshot.author,
-                    playCount: 0, tracks: snapshot.tracks, source: .sd)
-                self.isLoading = false
-                if !firstPaintLogged {
-                    firstPaintLogged = true
-                    PlaylistLoadTiming.log(
-                        category: "歌单详情", message: "汽水歌单首屏就绪",
-                        detail: "歌单：\(playlistID) · 首屏歌曲：\(snapshot.tracks.count) · 首屏耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
-                }
-            }
-        }
-        guard !page.tracks.isEmpty else { throw LXCatalogError.invalidResponse }
-        return LXPlaylistDetail(
-            id: playlistID, name: page.name, coverURL: page.coverURL,
-            description: page.description, author: page.author,
-            playCount: 0, tracks: page.tracks, source: .sd)
-    }
 }
 
 /// Detail page for an LX catalogue songlist. It never converts the ID to a
@@ -118,8 +71,6 @@ struct LXPlaylistDetailView: View {
     @StateObject private var favorites = FavoritesStore.shared
     private var player: PlayerService { PlayerService.shared }
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
-    @EnvironmentObject private var kugou: KugouSessionStore
-    @ObservedObject private var qishui = QishuiSessionStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var filter = ""
     @State private var searchExpanded = false
@@ -140,8 +91,6 @@ struct LXPlaylistDetailView: View {
     private var accountFingerprint: String {
         switch source {
         case .tx: return PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
-        case .kg: return PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie)
-        case .sd: return PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId)
         case .wy: return PlaylistAccountFingerprint.netease(uid: AccountStore.shared.profile?.userId)
         case .aggregate: return "aggregate:anon"
         }
@@ -477,14 +426,6 @@ struct LXPlaylistDetailView: View {
             guard let cookie = qqMusic.cookie,
                   let lists = try? await QQMusicAPI.shared.userPlaylists(cookie: cookie) else { return }
             isLikedPlaylist = lists.first(where: { $0.name.contains("我喜欢") })?.id == playlistID
-        case .kg:
-            guard let cookie = await kugou.cookieWithDevice(),
-                  let lists = try? await KugouAPI.shared.userPlaylists(cookie: cookie) else { return }
-            isLikedPlaylist = lists.first(where: { $0.name.contains("我喜欢") })?.id == playlistID
-        case .sd:
-            guard let credential = qishui.credential,
-                  let lists = try? await QishuiCatalogService.myPlaylists(credential: credential) else { return }
-            isLikedPlaylist = lists.first(where: \.isLiked)?.id == playlistID
         default:
             break
         }

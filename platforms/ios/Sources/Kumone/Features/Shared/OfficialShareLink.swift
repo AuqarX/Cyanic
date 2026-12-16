@@ -25,11 +25,6 @@ struct OfficialShareContent: Equatable {
 ///   （移动端 302 到 y.music.163.com/m/... 官方页）
 /// - QQ：y.qq.com/n/ryqq/{songDetail|playlist|albumDetail|singer}/
 ///   （移动端 302 到 i.y.qq.com 官方分享页）
-/// - 酷狗：单曲 www.kugou.com/song/#hash=（带 album_id 时附带），
-///   歌单 /yy/special/single/{id}.html，专辑 /album/{id}.html，
-///   歌手 /singer/{id}.html
-/// - 汽水：music.douyin.com/qishui/share/{track|playlist|album|artist}
-///   ?{track_id|playlist_id|album_id|artist_id}=（页面含实体数据实测）
 enum OfficialShareLinkBuilder {
     enum EntityKind {
         case track
@@ -39,19 +34,14 @@ enum OfficialShareLinkBuilder {
     }
 
     /// 平台 + 类型 + 实体 ID → 官方 URL；ID 不可用时返回 nil。
-    /// `extra` 目前仅酷狗单曲用（album_id）。
+    /// `extra` 为附加参数预留（当前无平台使用）。
     static func url(platform: LXCatalogPlatform, kind: EntityKind,
                     id: String, extra: [String: String] = [:]) -> URL? {
-        var trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != "0" else { return nil }
         // LX 目录里的合成 ID（top:/feed:/search: 等榜单与聚合
         // 伪歌单）没有官方页面，诚实降级为文本。
         guard !trimmed.contains(":") else { return nil }
-        // 酷狗 LX 歌单 ID 是 `id_<specialid>` 形态。
-        if platform == .kg, kind == .playlist, trimmed.hasPrefix("id_") {
-            trimmed = String(trimmed.dropFirst(3))
-            guard !trimmed.isEmpty else { return nil }
-        }
         switch platform {
         case .wy:
             guard let numeric = Int(trimmed), numeric > 0 else { return nil }
@@ -79,37 +69,13 @@ enum OfficialShareLinkBuilder {
                 guard trimmed.contains(where: \.isLetter) else { return nil }
                 return URL(string: "https://y.qq.com/n/ryqq/singer/\(trimmed)")
             }
-        case .kg:
-            switch kind {
-            case .track:
-                var link = "https://www.kugou.com/song/#hash=\(trimmed.lowercased())"
-                if let albumID = extra["album_id"], !albumID.isEmpty, albumID != "0" {
-                    link += "&album_id=\(albumID)"
-                }
-                return URL(string: link)
-            case .playlist:
-                return URL(string: "https://www.kugou.com/yy/special/single/\(trimmed).html")
-            case .album:
-                return URL(string: "https://www.kugou.com/album/\(trimmed).html")
-            case .artist:
-                return URL(string: "https://www.kugou.com/singer/\(trimmed).html")
-            }
-        case .sd:
-            let (path, key): (String, String)
-            switch kind {
-            case .track: (path, key) = ("track", "track_id")
-            case .playlist: (path, key) = ("playlist", "playlist_id")
-            case .album: (path, key) = ("album", "album_id")
-            case .artist: (path, key) = ("artist", "artist_id")
-            }
-            return URL(string: "https://music.douyin.com/qishui/share/\(path)?\(key)=\(trimmed)")
         case .aggregate:
             return nil
         }
     }
 
     /// 歌曲的官方链接：按歌曲自身平台与平台 ID 生成。
-    /// LX 歌曲带 songmid/hash/平台数字 ID 时同样成立；
+    /// LX 歌曲带 songmid/平台数字 ID 时同样成立；
     /// 本地文件等无平台 ID 的歌曲返回 nil。
     static func trackURL(_ track: Track) -> URL? {
         let normalized = track.normalizedForLXPlayback()
@@ -125,13 +91,6 @@ enum OfficialShareLinkBuilder {
                 return nil
             }
             return url(platform: .tx, kind: .track, id: mid)
-        case "kg":
-            let hash = normalized.sourceMetadata["hash"] ?? ""
-            return url(platform: .kg, kind: .track, id: hash,
-                       extra: ["album_id": normalized.sourceMetadata["albumId"] ?? ""])
-        case "sd":
-            let rawID = normalized.sourceMetadata["songmid"] ?? String(track.id)
-            return url(platform: .sd, kind: .track, id: rawID)
         default:
             return nil
         }

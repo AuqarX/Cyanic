@@ -40,8 +40,6 @@ decode "AppIcon-Tinted" "$APPICONSET/AppIcon-Tinted.png" "4b4dc6c70095ea028c402d
 # template-rendering-intent; PNGs materialize here before actool runs.
 decode "PlatformGlyphWy" "$ASSETS/PlatformGlyphWy.imageset/PlatformGlyphWy.png" "c0f8b934e413a5f03e46a833813754de8e20b37672cff2a68b045e6efd0c09d3"
 decode "PlatformGlyphTx" "$ASSETS/PlatformGlyphTx.imageset/PlatformGlyphTx.png" "96ddf654ea0b7b1bbe27b6b970d750afde4e2b39c90d31e5e513d9b47528deb6"
-decode "PlatformGlyphKg" "$ASSETS/PlatformGlyphKg.imageset/PlatformGlyphKg.png" "1f28c66c9c358e8eeac0ed44f3d9e5743843f767cc9e0c915d90110aaf5cf0ce"
-decode "PlatformGlyphSd" "$ASSETS/PlatformGlyphSd.imageset/PlatformGlyphSd.png" "7a0603a0f91eb2831f20af2295effa420fcca5f065c5db17511dbe0b71e51a32"
 
 # Lyrics translation toggle glyphs (512 white-on-transparent template
 # images extracted from the user's reference screenshot; filled =

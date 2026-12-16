@@ -16,13 +16,10 @@ final class HomeRecommendationCache {
         let loggedIn: Bool
         let mode: String
         let platform: String
-        /// A Qishui Cookie change must not reuse the public-feed snapshot.
-        /// Other platforms keep the default value of zero.
-        let qishuiSessionRevision: Int
 
         /// Stable file-name-safe identity for the disk tier.
         var storageID: String {
-            "\(loggedIn ? 1 : 0)-\(mode)-\(platform)-\(qishuiSessionRevision)"
+            "\(loggedIn ? 1 : 0)-\(mode)-\(platform)"
         }
     }
 
@@ -133,9 +130,13 @@ final class HomeRecommendationCache {
 
     private static func key(fromStorageID storageID: String) -> Key? {
         let parts = storageID.split(separator: "-").map(String.init)
-        guard parts.count == 4, let revision = Int(parts[3]) else { return nil }
+        // 数据兼容：旧格式带第 4 段会话修订号，解析时忽略；
+        // 平台已不在枚举内（已移除平台的旧快照）直接丢弃，
+        // 不把旧平台的首页快照画到新平台上。
+        guard parts.count == 3 || parts.count == 4,
+              LXCatalogPlatform(rawValue: parts[2]) != nil else { return nil }
         return Key(loggedIn: parts[0] == "1", mode: parts[1],
-                   platform: parts[2], qishuiSessionRevision: revision)
+                   platform: parts[2])
     }
 
     private func loadFromDisk(_ key: Key) -> Snapshot? {
@@ -217,19 +218,19 @@ private struct SnapshotDTO: Codable {
             topArtists: topArtists.map(\.model),
             dailyFirstCover: dailyFirstCover,
             recommendTracks: recommendTracks,
-            lxRecommendPlaylists: lxRecommendPlaylists.map(\.model),
-            lxToplists: lxToplists?.map(\.model),
+            lxRecommendPlaylists: lxRecommendPlaylists.compactMap(\.model),
+            lxToplists: lxToplists?.compactMap(\.model),
             chartPreviews: Dictionary(uniqueKeysWithValues:
                 chartPreviews.compactMap { key, value in
                     Int(key).map { ($0, value) }
                 }),
             likedSimilarTracks: likedSimilarTracks,
             lxChartPreviews: lxChartPreviews,
-            lxHotPlaylists: lxHotPlaylists.map(\.model),
-            lxNewAlbums: lxNewAlbums.map(\.model),
+            lxHotPlaylists: lxHotPlaylists.compactMap(\.model),
+            lxNewAlbums: lxNewAlbums.compactMap(\.model),
             lxNewSongs: lxNewSongs,
             lxNewSongsFromChart: lxNewSongsFromChart,
-            lxHotArtists: lxHotArtists.map(\.model),
+            lxHotArtists: lxHotArtists.compactMap(\.model),
             lxLikedSimilarTracks: lxLikedSimilarTracks
         )
     }
@@ -407,11 +408,12 @@ private struct LXPlaylistDTO: Codable {
         source = model.source.rawValue
     }
 
-    var model: LXPlaylistSummary {
-        LXPlaylistSummary(id: id, name: name, coverURL: coverURL,
-                          playCount: playCount, trackCount: trackCount,
-                          description: description, author: author,
-                          source: LXCatalogPlatform(rawValue: source) ?? .aggregate)
+    var model: LXPlaylistSummary? {
+        guard let platform = LXCatalogPlatform(rawValue: source) else { return nil }
+        return LXPlaylistSummary(id: id, name: name, coverURL: coverURL,
+                                 playCount: playCount, trackCount: trackCount,
+                                 description: description, author: author,
+                                 source: platform)
     }
 }
 
@@ -430,10 +432,11 @@ private struct LXAlbumDTO: Codable {
         source = model.source.rawValue
     }
 
-    var model: LXCatalogService.LXAlbumSummary {
-        LXCatalogService.LXAlbumSummary(
+    var model: LXCatalogService.LXAlbumSummary? {
+        guard let platform = LXCatalogPlatform(rawValue: source) else { return nil }
+        return LXCatalogService.LXAlbumSummary(
             id: id, name: name, coverURL: coverURL, artistName: artistName,
-            source: LXCatalogPlatform(rawValue: source) ?? .aggregate)
+            source: platform)
     }
 }
 
@@ -450,9 +453,10 @@ private struct LXArtistDTO: Codable {
         source = model.source.rawValue
     }
 
-    var model: LXCatalogService.LXArtistSummary {
-        LXCatalogService.LXArtistSummary(
+    var model: LXCatalogService.LXArtistSummary? {
+        guard let platform = LXCatalogPlatform(rawValue: source) else { return nil }
+        return LXCatalogService.LXArtistSummary(
             id: id, name: name, avatarURL: avatarURL,
-            source: LXCatalogPlatform(rawValue: source) ?? .aggregate)
+            source: platform)
     }
 }

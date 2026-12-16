@@ -57,7 +57,7 @@ private final class LXArtistDetailViewModel: ObservableObject {
             hasLoaded = true
         }
 
-        // 带官方 ID 进入（搜索真结果/收藏/汽水原生）：走
+        // 带官方 ID 进入（搜索真结果/收藏）：走
         // 官方全部歌曲分页接口首屏（build126），带回官方
         // 总量；未命中再回退按名字搜索。
         if let artistID, !artistID.isEmpty {
@@ -85,7 +85,7 @@ private final class LXArtistDetailViewModel: ObservableObject {
             if !exactMatches.isEmpty {
                 tracks = exactMatches
             } else {
-                // QQ/KuGou sometimes return artist aliases or omit the
+                // QQ sometimes returns artist aliases or omits the
                 // artist field on part of a valid result. Keeping the
                 // provider-ranked response is preferable to a blank artist
                 // page, and it still stays inside the selected source.
@@ -201,7 +201,7 @@ private final class LXArtistDetailViewModel: ObservableObject {
 /// keeps the selected LX catalogue attached to both search and playback.
 /// Layout mirrors the NetEase artist page (full-bleed hero, glass buttons,
 /// preview list). Follow syncs through the platform's official endpoint
-/// where one exists （网易云/QQ/酷狗/汽水） and mirrors into the local
+/// where one exists （网易云/QQ） and mirrors into the local
 ///收藏歌手 list; sources without an official follow endpoint stay
 /// local-only with honest copy. Album / EP sections load the
 /// platform's official singer-album endpoints (#97), falling back
@@ -211,7 +211,7 @@ struct LXArtistDetailView: View {
     let source: LXCatalogPlatform
     let artistName: String
     let avatarURL: String?
-    /// 汽水收藏歌手带平台 ID；为空时退回按名字搜索。
+    /// 收藏歌手带平台 ID；为空时退回按名字搜索。
     var artistID: String? = nil
 
     @StateObject private var model = LXArtistDetailViewModel()
@@ -398,11 +398,10 @@ struct LXArtistDetailView: View {
 
     /// Resolves the official artist id when the entry did not carry
     /// one. Order: (1) the loaded tracks' artist refs — QQ mid /
-    /// Kugou singerid / Qishui & NetEase ids now ride on the songs
-    /// themselves; (2) the platform's official singer/song search
-    /// (LXCatalogService.resolveArtistID, exact-name verified);
-    /// (3) Qishui's collected-artist list as a last resort. Follow
-    /// only proceeds when one route identifies the singer.
+    /// NetEase ids now ride on the songs themselves; (2) the
+    /// platform's official singer/song search
+    /// (LXCatalogService.resolveArtistID, exact-name verified).
+    /// Follow only proceeds when one route identifies the singer.
     private func resolveArtistIDIfNeeded() async {
         guard effectiveArtistID == nil else { return }
         if let id = LXCatalogService.artistID(fromTracks: model.tracks, name: artistName) {
@@ -410,12 +409,6 @@ struct LXArtistDetailView: View {
             return
         }
         resolvedArtistID = await LXCatalogService.resolveArtistID(source: source, name: artistName)
-        if resolvedArtistID == nil, source == .sd,
-           let credential = QishuiSessionStore.shared.credential,
-           let artists = try? await QishuiCatalogService.collectedArtists(credential: credential),
-           let match = artists.first(where: { $0.name == artistName }) {
-            resolvedArtistID = match.id
-        }
     }
 
     /// Loads the official biography for the info sheet. Resolves

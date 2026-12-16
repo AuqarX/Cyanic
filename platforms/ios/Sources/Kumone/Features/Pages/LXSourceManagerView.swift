@@ -748,15 +748,18 @@ struct LXSourceManagerView: View {
     }
 
     private static let platformNames = [
-        "wy": "网易云", "tx": "QQ 音乐", "kg": "酷狗", "kw": "酷我", "mg": "咪咕"
+        "wy": "网易云", "tx": "QQ 音乐", "kw": "酷我", "mg": "咪咕"
     ]
 
-    /// "网易云、QQ 音乐、酷狗、酷我、咪咕 · 最高 flac24bit".
-    /// Platforms are the script's own declarations, shown as-is.
+    /// "网易云、QQ 音乐、酷我、咪咕 · 最高 flac24bit".
+    /// Platforms are the script's own declarations, shown as-is
+    /// (已删除平台的条目不再展示).
     static func capabilitySummary(_ capabilities: [String: [String]]) -> String? {
-        let keys = capabilities.filter { !$0.value.isEmpty }.map(\.key)
+        let keys = capabilities.filter {
+            !$0.value.isEmpty && (platformNames[$0.key] != nil || LXCatalogPlatform(rawValue: $0.key) != nil)
+        }.map(\.key)
         guard !keys.isEmpty else { return nil }
-        let order = ["wy", "tx", "kg", "kw", "mg"]
+        let order = ["wy", "tx", "kw", "mg"]
         let ordered = order.filter { keys.contains($0) }
             + keys.filter { !order.contains($0) }.sorted()
         let names = ordered.map { platformNames[$0] ?? LXCatalogPlatform.displayName(for: $0) }

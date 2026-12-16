@@ -738,7 +738,7 @@ extension String {
     private static let resizedImageURLCache = ResizedImageURLCache()
 
     /// Applies NetEase's resize query only to NetEase URLs. Other providers
-    /// either encode the size in the path (Kugou) or ignore the query,
+    /// either encode the size in the path or ignore the query,
     /// and some of them reject the extra `param` item altogether.
     func resizedImageURL(_ size: Int) -> URL? {
         if let cached = Self.resizedImageURLCache.value(for: self, size: size) {

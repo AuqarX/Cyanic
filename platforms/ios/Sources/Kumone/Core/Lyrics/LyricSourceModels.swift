@@ -7,7 +7,7 @@ nonisolated enum LyricSource: String, Hashable, Sendable {
     case custom
     case local
     /// Echo seam: lyrics supplied by Echo's platform layer (LX
-    /// scripts/catalogues, Qishui) when MeloX's own sources
+    /// scripts/catalogues) when MeloX's own sources
     /// find nothing. Not a MeloX case.
     case echoPlatform
 

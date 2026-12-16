@@ -30,23 +30,15 @@ private let sharedRelativeDateFormatter = RelativeDateTimeFormatter()
 struct AccountSyncView: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
-    @EnvironmentObject private var kugou: KugouSessionStore
-#if os(iOS)
-    @ObservedObject private var qishui = QishuiSessionStore.shared
-#endif
     @StateObject private var syncStore = ListeningSyncStore.shared
 
     @State private var showLogin = false
     @State private var showQQMusicLogin = false
-    @State private var showKugouLogin = false
-#if os(iOS)
-    @State private var showQishuiLogin = false
-#endif
     @State private var logoutTarget: LogoutTarget?
 
     /// 「平台账号」分区内各平台的退出登录确认目标。
     private enum LogoutTarget: String, Identifiable {
-        case netease, qq, kugou, qishui
+        case netease, qq
 
         var id: String { rawValue }
 
@@ -54,8 +46,6 @@ struct AccountSyncView: View {
             switch self {
             case .netease: return "网易云音乐"
             case .qq: return "QQ 音乐"
-            case .kugou: return "酷狗音乐"
-            case .qishui: return "汽水音乐"
             }
         }
     }
@@ -81,8 +71,6 @@ struct AccountSyncView: View {
                 }
 #if os(iOS)
                 AccountCloudPlatformSection(kind: .qq)
-                AccountCloudPlatformSection(kind: .kugou)
-                AccountCloudPlatformSection(kind: .qishui)
 #endif
                 if !anyPlatformLoggedIn {
                     cloudPlaylistsLoginHint
@@ -131,15 +119,6 @@ struct AccountSyncView: View {
             QQMusicLoginSheet()
                 .environmentObject(qqMusic)
         }
-        .sheet(isPresented: $showKugouLogin) {
-            KugouLoginSheet()
-                .environmentObject(kugou)
-        }
-#if os(iOS)
-        .sheet(isPresented: $showQishuiLogin) {
-            QishuiLoginSheet()
-        }
-#endif
         .confirmationDialog(
             "退出登录",
             isPresented: Binding(
@@ -177,12 +156,7 @@ struct AccountSyncView: View {
 
     /// 任一平台已登录（云端歌单分区至少有一区）。
     private var anyPlatformLoggedIn: Bool {
-#if os(iOS)
-        account.isLoggedIn || qqMusic.isLoggedIn || kugou.isLoggedIn
-            || qishui.isLoggedIn
-#else
-        account.isLoggedIn || qqMusic.isLoggedIn || kugou.isLoggedIn
-#endif
+        account.isLoggedIn || qqMusic.isLoggedIn
     }
 
     /// 无平台登录时云端歌单区的提示（不让整区无声消失）。
@@ -190,7 +164,7 @@ struct AccountSyncView: View {
         VStack(alignment: .leading, spacing: 10) {
             Label("云端歌单", systemImage: "music.note.list")
                 .font(AppFont.font(.headline))
-            Text("登录网易云、QQ 音乐、酷狗或汽水后，这里会按平台列出各自的云端歌单，可选择加入本地歌单并自动保持更新。")
+            Text("登录网易云或 QQ 音乐后，这里会按平台列出各自的云端歌单，可选择加入本地歌单并自动保持更新。")
                 .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -254,32 +228,6 @@ struct AccountSyncView: View {
                 login: { showQQMusicLogin = true },
                 logoutTarget: .qq
             )
-            Divider().padding(.leading, 52)
-            platformAccountRow(
-                platformName: "酷狗音乐",
-                nickname: kugou.profileName,
-                avatarURL: kugou.avatarURL,
-                platform: .kg,
-                loggedInDetail: "已登录 · 同步账号资料",
-                loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
-                isLoggedIn: kugou.isLoggedIn,
-                login: { showKugouLogin = true },
-                logoutTarget: .kugou
-            )
-#if os(iOS)
-            Divider().padding(.leading, 52)
-            platformAccountRow(
-                platformName: "汽水音乐",
-                nickname: qishui.profileName,
-                avatarURL: qishui.avatarURL,
-                platform: .sd,
-                loggedInDetail: "已登录 · 同步账号资料",
-                loggedOutDetail: "未登录 · 扫码登录",
-                isLoggedIn: qishui.isLoggedIn,
-                login: { showQishuiLogin = true },
-                logoutTarget: .qishui
-            )
-#endif
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -305,16 +253,6 @@ struct AccountSyncView: View {
                 title: "QQ 音乐",
                 detail: qqMusic.isLoggedIn ? "云端歌单：可同步到本地歌单；听歌时长云同步：无法同步" : "未登录：登录后可同步云端歌单"
             )
-            syncCapabilityRow(
-                title: "酷狗音乐",
-                detail: kugou.isLoggedIn ? "云端歌单：可同步到本地歌单；听歌时长云同步：无法同步" : "未登录：登录后可同步云端歌单"
-            )
-#if os(iOS)
-            syncCapabilityRow(
-                title: "汽水音乐",
-                detail: qishui.isLoggedIn ? "云端歌单：可同步到本地歌单；听歌时长云同步：无法同步" : "未登录：登录后可同步云端歌单"
-            )
-#endif
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -422,15 +360,6 @@ struct AccountSyncView: View {
             Task { await account.logout() }
         case .qq:
             qqMusic.signOut()
-        case .kugou:
-            kugou.signOut()
-#if os(iOS)
-        case .qishui:
-            qishui.signOut()
-#else
-        case .qishui:
-            break
-#endif
         case nil:
             break
         }
@@ -452,7 +381,7 @@ struct AccountSyncView: View {
             Label("网易云账号与同步", systemImage: "lock.shield.fill")
                 .font(AppFont.font(.headline))
                 .foregroundStyle(Theme.accent)
-            Text("登录网易云后可以同步账号资料、每日推荐、云端歌单、播放记录和听歌时长。QQ 音乐、酷狗与汽水的云端歌单可在上方「同步选项」中按平台同步到本地歌单。")
+            Text("登录网易云后可以同步账号资料、每日推荐、云端歌单、播放记录和听歌时长。QQ 音乐的云端歌单可在上方「同步选项」中同步到本地歌单。")
                 .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -775,28 +704,24 @@ struct RemotePlaylistPickerView: View {
 }
 
 #if os(iOS)
-/// 账号与平台页的单平台云端歌单分区（QQ 音乐 / 酷狗 / 汽水）：
+/// 账号与平台页的单平台云端歌单分区（QQ 音乐）：
 /// 已登录平台恒显示分区，区内加载中 / 读取失败可重试 / 暂无歌单 /
 /// 歌单卡四态，与资料库歌单段同口径；
 /// 同步动作复用 PlatformCloudPlaylistsCard（勾选加入本地歌单、
 /// 已加入的自动保持更新）。网易云分区走 AccountStore 既有卡片。
 private struct AccountCloudPlatformSection: View {
     enum Kind {
-        case qq, kugou, qishui
+        case qq
 
         var title: String {
             switch self {
             case .qq: return "QQ 音乐"
-            case .kugou: return "酷狗音乐"
-            case .qishui: return "汽水音乐"
             }
         }
 
         var source: String {
             switch self {
             case .qq: return "qq"
-            case .kugou: return "kugou"
-            case .qishui: return "qishui"
             }
         }
 
@@ -808,9 +733,6 @@ private struct AccountCloudPlatformSection: View {
     let kind: Kind
 
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
-    @EnvironmentObject private var kugou: KugouSessionStore
-    @ObservedObject private var qishui = QishuiSessionStore.shared
-
     @State private var items: [CloudPlaylistItem] = []
     @State private var isLoading = true
     @State private var loadFailed = false
@@ -819,8 +741,6 @@ private struct AccountCloudPlatformSection: View {
     private var isLoggedIn: Bool {
         switch kind {
         case .qq: return qqMusic.isLoggedIn
-        case .kugou: return kugou.isLoggedIn
-        case .qishui: return qishui.isLoggedIn
         }
     }
 
@@ -831,10 +751,6 @@ private struct AccountCloudPlatformSection: View {
         switch kind {
         case .qq:
             return "qq-\(qqMusic.isLoggedIn)-\(qqMusic.sessionRevision)-\(reloadNonce)"
-        case .kugou:
-            return "kugou-\(kugou.isLoggedIn)-\(kugou.sessionRevision)-\(reloadNonce)"
-        case .qishui:
-            return "qishui-\(qishui.isLoggedIn)-\(qishui.sessionRevision)-\(reloadNonce)"
         }
     }
 
@@ -875,10 +791,6 @@ private struct AccountCloudPlatformSection: View {
         switch kind {
         case .qq:
             PlatformSectionGlyph(platform: .tx)
-        case .kugou:
-            PlatformSectionGlyph(platform: .kg)
-        case .qishui:
-            PlatformSectionGlyph(platform: .sd)
         }
     }
 
@@ -950,16 +862,12 @@ private struct AccountCloudPlatformSection: View {
     private var platform: LXCatalogPlatform {
         switch kind {
         case .qq: return .tx
-        case .kugou: return .kg
-        case .qishui: return .sd
         }
     }
 
     private var accountFingerprint: String {
         switch kind {
         case .qq: return PlaylistAccountFingerprint.cookie(platform: .tx, cookie: qqMusic.cookie)
-        case .kugou: return PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie)
-        case .qishui: return PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId)
         }
     }
 
@@ -1026,12 +934,9 @@ private struct AccountCloudPlatformSection: View {
     @MainActor
     private func refreshMirroredIfNeeded() async {
         // Keep playlists the user already added up to date every
-        // time the page opens (Qishui mirrors PlatformAccountPlaylists,
-        // which does not auto-refresh its local copies).
-        if kind != .qishui {
-            await CloudPlaylistSync.refreshMirrored(
-                source: kind.source, sourceName: kind.sourceName, items: items)
-        }
+        // time the page opens.
+        await CloudPlaylistSync.refreshMirrored(
+            source: kind.source, sourceName: kind.sourceName, items: items)
     }
 
     @MainActor
@@ -1046,25 +951,6 @@ private struct AccountCloudPlatformSection: View {
                 CachedPlaylistSummary(id: $0.id, name: $0.name,
                                       coverURL: $0.coverURL, trackCount: $0.count)
             }
-        case .kugou:
-            guard let cookie = await kugou.cookieWithDevice() else {
-                throw SectionLoadError.missingCredential
-            }
-            let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
-            return Self.unique(lists, by: \.id).map {
-                CachedPlaylistSummary(id: $0.id, name: $0.name,
-                                      coverURL: $0.coverURL, trackCount: $0.count)
-            }
-        case .qishui:
-            guard let credential = qishui.credential else {
-                throw SectionLoadError.missingCredential
-            }
-            let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
-            return Self.unique(lists, by: \.id).map {
-                CachedPlaylistSummary(id: $0.id, name: $0.name,
-                                      coverURL: $0.coverURL, trackCount: $0.trackCount,
-                                      ownerId: $0.ownerId, isLiked: $0.isLiked)
-            }
         }
     }
 
@@ -1074,23 +960,6 @@ private struct AccountCloudPlatformSection: View {
             return CloudPlaylistItem(id: summary.id, name: summary.name,
                                      coverURL: summary.coverURL, count: summary.trackCount) {
                 try await LXCatalogService.playlistDetail(source: .tx, id: summary.id).tracks
-            }
-        case .kugou:
-            return CloudPlaylistItem(id: summary.id, name: summary.name,
-                                     coverURL: summary.coverURL, count: summary.trackCount) {
-                let cookie = await KugouSessionStore.shared.cookieWithDevice() ?? ""
-                let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                    id: summary.id, cookie: cookie)
-                return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
-            }
-        case .qishui:
-            return CloudPlaylistItem(id: summary.id, name: summary.name,
-                                     coverURL: summary.coverURL, count: summary.trackCount) {
-                let credential = await MainActor.run { QishuiSessionStore.shared.credential }
-                return try await QishuiCatalogService.playlistDetail(
-                    id: summary.id, ownerId: summary.ownerId, limit: 1000,
-                    credential: credential
-                ).tracks
             }
         }
     }

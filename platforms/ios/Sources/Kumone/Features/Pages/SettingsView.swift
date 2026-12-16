@@ -48,8 +48,6 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var lxStore = LXSourceStore.shared
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
-    @EnvironmentObject private var kugou: KugouSessionStore
-    @ObservedObject private var qishui = QishuiSessionStore.shared
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
 #endif
@@ -274,22 +272,6 @@ struct SettingsView: View {
                     : "点击登录 QQ 音乐，同步歌单与收藏",
                 avatarURL: qqMusic.isLoggedIn ? qqMusic.avatarURL : nil,
                 platform: .tx)
-        case .kg:
-            return AccountRowInfo(
-                nickname: kugou.isLoggedIn ? (kugou.profileName ?? "酷狗音乐") : "未登录",
-                subtitle: kugou.isLoggedIn
-                    ? "酷狗音乐账号 · 账号与平台"
-                    : "点击登录酷狗音乐，同步歌单与收藏",
-                avatarURL: kugou.isLoggedIn ? kugou.avatarURL : nil,
-                platform: .kg)
-        case .sd:
-            return AccountRowInfo(
-                nickname: qishui.isLoggedIn ? (qishui.profileName ?? "汽水音乐") : "未登录",
-                subtitle: qishui.isLoggedIn
-                    ? "汽水音乐账号 · 账号与平台"
-                    : "点击登录汽水音乐，同步歌单与收藏",
-                avatarURL: qishui.isLoggedIn ? qishui.avatarURL : nil,
-                platform: .sd)
         default:
             return AccountRowInfo(
                 nickname: "未登录",
@@ -597,7 +579,7 @@ struct SettingsView: View {
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("账号模式下用第三方音源播放会员歌曲", isOn: $vipThirdPartyFallback)
-            Text("仅在播放来源为「账号音源（官方）」、账号不是会员、而歌曲需要会员时生效；会员账号始终使用账号音源播放会员歌曲。汽水只返回试听片段时，会自动尝试第三方音源补完整版。")
+            Text("仅在播放来源为「账号音源（官方）」、账号不是会员、而歌曲需要会员时生效；会员账号始终使用账号音源播放会员歌曲。官方只返回试听片段时，会自动尝试第三方音源补完整版。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("第三方音源播放会员歌时提醒", isOn: $vipReminder)
@@ -1371,7 +1353,7 @@ struct SettingsView: View {
     private var isAccountRowVisible: Bool {
         let query = normalizedQuery
         guard !query.isEmpty else { return true }
-        return "账号 网易云 QQ 酷狗 汽水 登录 平台 同步 歌单".contains(query)
+        return "账号 网易云 QQ 登录 平台 同步 歌单".contains(query)
     }
 
     private var isRestoreRowVisible: Bool {

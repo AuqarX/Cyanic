@@ -26,7 +26,7 @@ enum TrackRowStyle: Equatable {
 
 /// Shared favorite toggle for track rows: rows receive favorite
 /// snapshots and report the tap upward instead of observing the store.
-/// 与播放页星星/菜单共用 TrackFavoriteAction：四平台已登录
+/// 与播放页星星/菜单共用 TrackFavoriteAction：两平台已登录
 /// 走官方写→回读→镜像，未登录/无官方接口走本地存储。
 @MainActor
 func toggleTrackFavoriteWithToast(_ track: Track) {

@@ -4,18 +4,18 @@ import SwiftUI
 import UIKit
 #endif
 
-/// 平台字形图标：四枚基准字形以模板图（template image）呈现——
-/// 网易云 = 螺旋音符、QQ = 实心圆内音符镂空、酷狗 = 圆环内粗 K、
-/// 汽水 = 音符剪影加闪电横切。512×512 白色字形 + 透明底 PNG
-/// 放在 app target 的 Assets.xcassets（PlatformGlyphWy / Tx /
-/// Kg / Sd imageset，template-rendering-intent: template），PNG
-/// 本体由 Scripts/decode-icons.sh 从 icon-b64/ 解码生成。
+/// 平台字形图标：两枚基准字形以模板图（template image）呈现——
+/// 网易云 = 螺旋音符、QQ = 实心圆内音符镂空。512×512 白色
+/// 字形 + 透明底 PNG 放在 app target 的 Assets.xcassets
+/// （PlatformGlyphWy / Tx imageset，template-rendering-intent:
+/// template），PNG 本体由 Scripts/decode-icons.sh 从
+/// icon-b64/ 解码生成。
 ///
 /// 模板图只取 alpha 通道着色：颜色不写死，走调用处
 /// foregroundStyle；.primary 时浅色模式为黑、深色模式为白，
 /// 并随 App 内手动深浅切换（preferredColorScheme）同步变化；
 /// 选中胶囊上的白图标等由调用处显式设置 foregroundStyle。
-/// 图标裸显示，不自带圆圈衬底或玻璃容器（酷狗与 QQ 的圆是
+/// 图标裸显示，不自带圆圈衬底或玻璃容器（QQ 的圆是
 /// 字形本身）；按钮的系统玻璃形态由调用处的工具栏/菜单负责。
 /// 用真实 Image 而非自绘 Shape：系统 Menu 的 Label 图标位
 /// 只认 Image / SF Symbol，自绘 Shape 会被丢弃只剩文字。
@@ -55,8 +55,6 @@ struct PlatformGlyph: View {
         switch platform {
         case .wy: return "PlatformGlyphWy"
         case .tx: return "PlatformGlyphTx"
-        case .kg: return "PlatformGlyphKg"
-        case .sd: return "PlatformGlyphSd"
         case .aggregate: return nil
         }
     }
@@ -79,10 +77,10 @@ struct PlatformMarkPlaceholder: View {
 }
 
 extension LXCatalogPlatform {
-    /// 平台切换入口：汇总不是真实平台，其余（含汽水）都可以选择。
+    /// 平台切换入口：汇总不是真实平台，其余都可以选择。
     static var switcherCases: [LXCatalogPlatform] {
-        // 平台切换顺序（用户定版）：网易云、QQ、酷狗、汽水。
-        [.wy, .tx, .kg, .sd]
+        // 平台切换顺序（用户定版）：网易云、QQ。
+        [.wy, .tx]
     }
 }
 

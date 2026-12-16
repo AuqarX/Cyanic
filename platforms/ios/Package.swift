@@ -22,7 +22,6 @@ let package = Package(
             exclude: ["Resources", "Features/Player/MeloXLyrics/Skyline", "Features/Player/MeloXLyrics/EVA", "Features/Player/MeloXLyrics/TextPV", "Features/Player/MeloXLyrics/FloatingLyrics/FloatingLyricsButton.swift", "Features/Player/MeloXLyrics/Shared/LyricAnnotationLayout.swift"],
             resources: [
                 .copy("LXUserAPIPreload.js"),
-                .copy("QishuiVerification"),
                 .copy("Fonts"),
             ],
             swiftSettings: [

@@ -10,12 +10,8 @@ struct MyProfileView: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
-    @EnvironmentObject private var kugou: KugouSessionStore
-    @ObservedObject private var qishui = QishuiSessionStore.shared
     @State private var showSettings = false
     @State private var showQQMusicLogin = false
-    @State private var showKugouLogin = false
-    @State private var showQishuiLogin = false
     @State private var previewImage: PreviewImage?
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var appearance = ProfileAppearanceStore.shared
@@ -25,7 +21,7 @@ struct MyProfileView: View {
     /// Missing = not loaded / failed.
     @State private var headerPlaylistCounts: [LXCatalogPlatform: Int] = [:]
     @State private var headerLikedCounts: [LXCatalogPlatform: Int] = [:]
-    private enum SignedInTarget: String, Identifiable { case qq, kugou; var id: String { rawValue } }
+    private enum SignedInTarget: String, Identifiable { case qq; var id: String { rawValue } }
 
     // MARK: - #123 A 个人主页式新增状态
 
@@ -118,22 +114,10 @@ struct MyProfileView: View {
                 .environmentObject(qqMusic)
                 .environment(\.colorScheme, colorScheme)
         }
-        .sheet(isPresented: $showKugouLogin) {
-            KugouLoginSheet()
-                .environmentObject(kugou)
-                .environment(\.colorScheme, colorScheme)
-        }
-        .sheet(isPresented: $showQishuiLogin) {
-            QishuiLoginSheet()
-                .environment(\.colorScheme, colorScheme)
-        }
         .sheet(item: $signedInTarget) { target in
             switch target {
             case .qq:
-                PlatformAccountPage(platform: .tx).environmentObject(qqMusic).environmentObject(kugou)
-                    .environment(\.colorScheme, colorScheme)
-            case .kugou:
-                PlatformAccountPage(platform: .kg).environmentObject(qqMusic).environmentObject(kugou)
+                PlatformAccountPage(platform: .tx).environmentObject(qqMusic)
                     .environment(\.colorScheme, colorScheme)
             }
         }
@@ -193,10 +177,10 @@ struct MyProfileView: View {
     }
 
     /// 头像右下角平台圆钮（#124 恢复原口径，取代 #123
-    /// 四平台横排行）：液态玻璃圆钮显示当前平台标识，
-    /// 点按展开系统 Menu（玻璃胀开）切换四平台，菜单项
+    /// 平台横排行）：液态玻璃圆钮显示当前平台标识，
+    /// 点按展开系统 Menu（玻璃胀开）切换平台，菜单项
     /// 图标在前文字在后、无对勾、选中加粗，顺序
-    /// switcherCases（网易云/QQ/酷狗/汽水）；切换后整页
+    /// switcherCases（网易云/QQ）；切换后整页
     /// 数据随 platformHome 的平台 id 重建同步切换（代次
     /// 守卫防旧平台回写）；点未登录平台切换后走该平台
     /// 现行登录流程。字形走模板图 + foregroundStyle，
@@ -240,20 +224,16 @@ struct MyProfileView: View {
         switch platform {
         case .wy: return account.isLoggedIn
         case .tx: return qqMusic.isLoggedIn
-        case .kg: return kugou.isLoggedIn
-        case .sd: return qishui.isLoggedIn
         default: return false
         }
     }
 
     /// 未登录平台的现行登录流程：网易云走全局 openLogin，
-    /// 其余三平台走各自登录 sheet。
+    /// QQ 走登录 sheet。
     private func presentLogin(_ platform: LXCatalogPlatform) {
         switch platform {
         case .wy: openLogin()
         case .tx: showQQMusicLogin = true
-        case .kg: showKugouLogin = true
-        case .sd: showQishuiLogin = true
         default: break
         }
     }
@@ -275,8 +255,6 @@ struct MyProfileView: View {
         switch activeProfilePlatform {
         case .wy: raw = account.profile?.avatarUrl
         case .tx: raw = qqMusic.avatarURL
-        case .kg: raw = kugou.avatarURL
-        case .sd: raw = qishui.avatarURL
         default: raw = nil
         }
         return raw?.resizedImageURL(512)
@@ -306,12 +284,8 @@ struct MyProfileView: View {
         switch activeProfilePlatform {
         case .wy:
             neteaseProfile
-        case .kg:
-            kugouProfile
         case .tx:
             qqProfile
-        case .sd:
-            qishuiProfile
         default:
             MouGlassCard {
                 Text("\(activeProfilePlatform.displayName) 还没有个人主页，下面这些是本机记录。")
@@ -324,10 +298,6 @@ struct MyProfileView: View {
         reportCard
         playlistsRail
         artistsRail
-        if activeProfilePlatform == .sd, qishui.isLoggedIn {
-            QishuiAccountLibrary()
-                .padding(.horizontal, 16)
-        }
     }
 
     private var neteaseProfile: some View {
@@ -563,60 +533,6 @@ struct MyProfileView: View {
         .task(id: headerLoadKey(.tx)) { await loadHeaderCounts(.tx) }
     }
 
-    private var kugouProfile: some View {
-        accountCard(
-            name: kugou.profileName,
-            avatar: kugou.avatarURL,
-            platform: .kg,
-            title: "酷狗音乐",
-            loggedIn: kugou.isLoggedIn,
-            level: kugou.level,
-            membershipBadge: kugou.isVIP ? "酷狗 VIP" : nil,
-            membershipText: kugou.isLoggedIn
-                ? (kugou.isVIP ? nil : "非会员")
-                : "登录后同步这个平台的歌单",
-            stats: [
-                CardStat(slot: HeaderSlot(label: "关注", value: kugou.follows),
-                         destination: .providerProfile(.kg)),
-                CardStat(slot: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.kg]),
-                         destination: .providerProfile(.kg)),
-                CardStat(slot: HeaderSlot(label: "粉丝", value: kugou.fans),
-                         destination: .providerProfile(.kg)),
-                CardStat(slot: kugou.listenSongs != nil
-                            ? HeaderSlot(label: "听歌", value: kugou.listenSongs)
-                            : HeaderSlot(label: "喜欢", value: headerLikedCounts[.kg]),
-                         destination: .providerProfile(.kg)),
-            ],
-            avatarAction: { previewAvatar(urlString: kugou.avatarURL, title: kugou.profileName ?? "酷狗音乐") },
-            login: { showKugouLogin = true }
-        )
-        .task(id: headerLoadKey(.kg)) { await loadHeaderCounts(.kg) }
-    }
-
-    private var qishuiProfile: some View {
-        accountCard(
-            name: qishui.profileName,
-            avatar: qishui.avatarURL,
-            platform: .sd,
-            title: "汽水音乐",
-            loggedIn: qishui.isLoggedIn,
-            level: 0,
-            membershipBadge: qishui.isVIP ? "汽水会员" : nil,
-            membershipText: qishui.isLoggedIn
-                ? (qishui.isVIP ? nil : "非会员")
-                : "登录后同步这个平台的歌单",
-            stats: [
-                CardStat(slot: HeaderSlot(label: "关注", value: qishui.follows)),
-                CardStat(slot: HeaderSlot(label: "歌单", value: headerPlaylistCounts[.sd])),
-                CardStat(slot: HeaderSlot(label: "粉丝", value: qishui.fans)),
-                CardStat(slot: HeaderSlot(label: "喜欢", value: headerLikedCounts[.sd])),
-            ],
-            avatarAction: { previewAvatar(urlString: qishui.avatarURL, title: qishui.profileName ?? "汽水音乐") },
-            login: { showQishuiLogin = true }
-        )
-        .task(id: headerLoadKey(.sd)) { await loadHeaderCounts(.sd) }
-    }
-
     // MARK: Header count loading
 
     /// Keyed on login state only: loadHeaderCounts calls refreshProfile,
@@ -626,8 +542,6 @@ struct MyProfileView: View {
     private func headerLoadKey(_ platform: LXCatalogPlatform) -> String {
         switch platform {
         case .tx: return "tx-\(qqMusic.isLoggedIn)"
-        case .kg: return "kg-\(kugou.isLoggedIn)"
-        case .sd: return "sd-\(qishui.isLoggedIn)"
         default: return platform.rawValue
         }
     }
@@ -670,60 +584,6 @@ struct MyProfileView: View {
                     category: "我的页分区", message: "QQ 头部计数已加载",
                     detail: "歌单数：\(summaries.count) · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
             }
-        case .kg:
-            guard kugou.isLoggedIn else { return }
-            let account = PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie)
-            applyHeaderCounts(platform: .kg, cache: cache, account: account, started: started)
-            // Device registration gates the playlist API, so resolve
-            // the cookie first; profile and list then run together.
-            guard let cookie = await kugou.cookieWithDevice() else { return }
-            async let profileRefresh: Void = kugou.refreshProfile()
-            async let summaries = loadHeaderSummaries(cache: cache, account: account) {
-                let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
-                var seen = Set<String>()
-                return lists.filter { seen.insert($0.id).inserted }.map {
-                    CachedPlaylistSummary(id: $0.id, name: $0.name,
-                                          coverURL: $0.coverURL, trackCount: $0.count)
-                }
-            }
-            _ = await profileRefresh
-            if let summaries = await summaries,
-               PlaylistAccountFingerprint.cookie(platform: .kg, cookie: kugou.cookie) == account {
-                cloudSummaries[.kg] = summaries
-                headerPlaylistCounts[.kg] = summaries.count
-                headerLikedCounts[.kg] = summaries.first { $0.name.contains("我喜欢") }?.trackCount
-                PlaylistLoadTiming.log(
-                    category: "我的页分区", message: "酷狗头部计数已加载",
-                    detail: "歌单数：\(summaries.count) · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
-            }
-        case .sd:
-            guard qishui.isLoggedIn else { return }
-            let account = PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId)
-            applyHeaderCounts(platform: .sd, cache: cache, account: account, started: started)
-            // Capture on the main actor: the fetch closure is
-            // nonisolated and cannot touch the session store.
-            let qishuiCredential = qishui.credential
-            async let profileRefresh: Void = qishui.refreshProfile()
-            async let summaries = loadHeaderSummaries(cache: cache, account: account) {
-                guard let credential = qishuiCredential else { return nil }
-                let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
-                var seen = Set<String>()
-                return lists.filter { seen.insert($0.id).inserted }.map {
-                    CachedPlaylistSummary(id: $0.id, name: $0.name,
-                                          coverURL: $0.coverURL, trackCount: $0.trackCount,
-                                          ownerId: $0.ownerId, isLiked: $0.isLiked)
-                }
-            }
-            _ = await profileRefresh
-            if let summaries = await summaries,
-               PlaylistAccountFingerprint.qishui(userId: qishui.credential?.userId) == account {
-                cloudSummaries[.sd] = summaries
-                headerPlaylistCounts[.sd] = summaries.count
-                headerLikedCounts[.sd] = summaries.first { $0.isLiked }?.trackCount
-                PlaylistLoadTiming.log(
-                    category: "我的页分区", message: "汽水头部计数已加载",
-                    detail: "歌单数：\(summaries.count) · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
-            }
         default:
             break
         }
@@ -737,9 +597,8 @@ struct MyProfileView: View {
         guard let entry = cache.entry(platform: platform, account: account) else { return }
         cloudSummaries[platform] = entry.summaries
         headerPlaylistCounts[platform] = entry.summaries.count
-        headerLikedCounts[platform] = platform == .sd
-            ? entry.summaries.first { $0.isLiked }?.trackCount
-            : entry.summaries.first { $0.name.contains("我喜欢") }?.trackCount
+        headerLikedCounts[platform] =
+            entry.summaries.first { $0.name.contains("我喜欢") }?.trackCount
         PlaylistLoadTiming.log(
             category: "我的页分区", message: "\(platform.displayName)头部计数缓存命中",
             detail: "歌单数：\(entry.summaries.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
@@ -753,11 +612,9 @@ struct MyProfileView: View {
         fetch: @escaping () async throws -> [CachedPlaylistSummary]?
     ) async -> [CachedPlaylistSummary]? {
         // The platform is recoverable from the account fingerprint
-        // prefix ("tx:…", "kg:…", "sd:…").
+        // prefix ("tx:…").
         let platform: LXCatalogPlatform
         if account.hasPrefix("tx:") { platform = .tx }
-        else if account.hasPrefix("kg:") { platform = .kg }
-        else if account.hasPrefix("sd:") { platform = .sd }
         else { return nil }
         if let entry = cache.entry(platform: platform, account: account),
            cache.isFresh(entry) {
@@ -1194,11 +1051,6 @@ struct MyProfileView: View {
     }
 
     private func officialDestination(_ item: OfficialCollectionsService.PlaylistItem) -> Destination {
-        if let gid = item.cloudGID {
-            return .accountPlaylist(AccountPlaylistRoute(
-                platform: .kg, id: gid, name: item.name,
-                coverURL: item.coverURL, trackCount: item.trackCount))
-        }
         if item.source == .wy, let id = Int(item.id) { return .playlist(id) }
         return .lxPlaylist(source: item.source, id: item.id)
     }
@@ -1207,12 +1059,8 @@ struct MyProfileView: View {
         switch item.source.lowercased() {
         case "wy", "163", "netease", "neteasecloudmusic", "cloudmusic":
             return Int(item.providerID).map { Destination.playlist($0) }
-        case "kg", "kugou":
-            return .lxPlaylist(source: .kg, id: item.providerID)
         case "tx", "qq", "qqmusic", "qq-music":
             return .lxPlaylist(source: .tx, id: item.providerID)
-        case "sd", "soda", "qishui":
-            return .lxPlaylist(source: .sd, id: item.providerID)
         default:
             return nil
         }
@@ -1362,16 +1210,6 @@ struct MyProfileView: View {
                 return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
             case .tx:
                 return (try? await LXCatalogService.playlistDetail(source: .tx, id: summary.id))?.tracks ?? []
-            case .kg:
-                guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
-                        ?? KugouSessionStore.shared.cookie else { return [] }
-                let songs = (try? await KugouAPI.shared.cloudPlaylistSongs(id: summary.id, cookie: cookie)) ?? []
-                return songs.compactMap { AccountPlaylistsView.kugouTrack($0) }
-            case .sd:
-                guard let credential = QishuiSessionStore.shared.credential else { return [] }
-                return (try? await QishuiCatalogService.playlistDetail(
-                    id: summary.id, ownerId: summary.ownerId, limit: 1000,
-                    credential: credential))?.tracks ?? []
             case .aggregate:
                 return []
             }
@@ -1382,18 +1220,6 @@ struct MyProfileView: View {
                 return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
             case .tx:
                 return (try? await LXCatalogService.playlistDetail(source: .tx, id: item.id))?.tracks ?? []
-            case .kg:
-                if let gid = item.cloudGID,
-                   let cookie = await KugouSessionStore.shared.cookieWithDevice()
-                       ?? KugouSessionStore.shared.cookie {
-                    let songs = (try? await KugouAPI.shared.cloudPlaylistSongs(id: gid, cookie: cookie)) ?? []
-                    return songs.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                }
-                return (try? await LXCatalogService.playlistDetail(source: .kg, id: item.id))?.tracks ?? []
-            case .sd:
-                guard let credential = QishuiSessionStore.shared.credential else { return [] }
-                return (try? await QishuiCatalogService.playlistDetail(
-                    id: item.id, limit: 1000, credential: credential))?.tracks ?? []
             case .aggregate:
                 return []
             }

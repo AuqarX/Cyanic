@@ -50,20 +50,19 @@ final class PendingFavoriteSyncStore: ObservableObject {
     private init() {
         if let data = UserDefaults.standard.data(forKey: storageKey),
            let saved = try? JSONDecoder().decode([Entry].self, from: data) {
-            entries = saved
+            // 数据兼容：已移除平台的待同步条目无法再同步，
+            // 加载时丢弃（平台 rawValue 已不在枚举内即丢弃）；
+            // 本地收藏本身在 FavoritesStore，不受影响。
+            entries = saved.filter { LXCatalogPlatform(rawValue: $0.source) != nil }
+            if entries.count != saved.count { persist() }
             // init 内赋值不触发 didSet，索引手动补建。
             rebuildIntentIndex()
         }
-        // 重新登录触发重试（QQ/酷狗登录态翻转、网易云资料到达）。
+        // 重新登录触发重试（QQ 登录态翻转、网易云资料到达）。
         QQMusicSessionStore.shared.$isLoggedIn
             .removeDuplicates()
             .filter { $0 }
             .sink { _ in Task { await PendingFavoriteSyncStore.shared.retry(platform: .tx) } }
-            .store(in: &cancellables)
-        KugouSessionStore.shared.$isLoggedIn
-            .removeDuplicates()
-            .filter { $0 }
-            .sink { _ in Task { await PendingFavoriteSyncStore.shared.retry(platform: .kg) } }
             .store(in: &cancellables)
         AccountStore.shared.$profile
             .compactMap { $0 }

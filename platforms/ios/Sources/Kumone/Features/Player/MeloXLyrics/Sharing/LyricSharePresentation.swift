@@ -22,7 +22,7 @@ struct LyricSharePayload: Identifiable {
     var songURL: URL? {
         // Echo seam: MeloX routes this through NeteaseShareResource (social
         // sharing models, not ported). Echo 按歌曲自身平台生成官方
-        // 链接（网易云/QQ/酷狗/汽水），无链接时不冒充。
+        // 链接（网易云/QQ），无链接时不冒充。
         officialURL
     }
 

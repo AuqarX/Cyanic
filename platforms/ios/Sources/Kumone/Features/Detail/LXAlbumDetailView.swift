@@ -32,7 +32,7 @@ private final class LXAlbumDetailViewModel: ObservableObject {
     }
 }
 
-/// Source-native album detail for KuGou, QQ and Qishui. The source ID is
+/// Source-native album detail for QQ. The source ID is
 /// kept separate from NetEase's album integer so clicking an aggregate result
 /// never sends a provider-specific ID to the wrong API.
 /// UI 与网易专辑页同一套 MeloX 式布局；LX 无发行日期等数据，不显示对应元数据。

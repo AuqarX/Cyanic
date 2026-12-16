@@ -4,8 +4,8 @@ struct ArtistRef: Codable, Hashable, Identifiable, Sendable {
     let id: Int
     let name: String
     let picUrl: String?
-    /// 平台原生歌手 ID 的文本形（QQ singermid / 酷狗 singerid /
-    /// 汽水 artist id）。QQ 的 singermid 是字母数字串、装不进
+    /// 平台原生歌手 ID 的文本形（QQ singermid 等）。QQ 的
+    /// singermid 是字母数字串、装不进
     /// Int 型 `id`，此前随歌曲一起被丢弃，导致从歌曲/搜索进
     /// 歌手页时关注解析不到歌手账号。解析歌曲时把原生 ID
     /// 存在这里，歌手页关注/简介直接用它，不再靠名字猜。
@@ -106,8 +106,8 @@ struct Track: Codable, Hashable, Identifiable, Sendable {
 
     var artistNames: String { artists.map(\.name).joined(separator: " / ") }
     var duration: TimeInterval { TimeInterval(durationMS) / 1000 }
-    /// 0 = 普通歌曲，1 = VIP，2 = SVIP。汽水把「必须会员才能听」的版权歌
-    /// 标成 `only_vip_playable`，这类歌在汽水客户端显示的是金色 SVIP 标识。
+    /// 0 = 普通歌曲，1 = VIP，2 = SVIP。部分平台把「必须会员
+    /// 才能听」的版权歌标成 SVIP，这类歌显示金色 SVIP 标识。
     var vipLevel: Int {
         if let raw = sourceMetadata["vip_level"], let value = Int(raw), value > 0 {
             return value
@@ -121,8 +121,8 @@ struct Track: Codable, Hashable, Identifiable, Sendable {
     var isVIP: Bool { vipLevel > 0 }
     var subtitle: String? { transNames.first ?? alias.first }
 
-    /// Queue identity must include the catalogue platform. NetEase, QQ and
-    /// Kugou commonly reuse the same numeric IDs, so comparing `id` alone can
+    /// Queue identity must include the catalogue platform. NetEase and QQ
+    /// commonly reuse the same numeric IDs, so comparing `id` alone can
     /// make a rapid tap jump to (or keep) the wrong song.
     var playbackKey: String {
         let sourceKey = source?.lowercased() ?? sourceMetadata["source"]?.lowercased() ?? "wy"
@@ -255,16 +255,17 @@ struct Track: Codable, Hashable, Identifiable, Sendable {
         let normalized: String
         switch rawSource.lowercased() {
         case "163", "netease", "neteasecloudmusic", "netease-cloud-music", "cloudmusic": normalized = "wy"
-        case "kugou": normalized = "kg"
         case "qq", "qqmusic", "qq-music": normalized = "tx"
-        case "sd", "soda", "sodamusic", "soda-music", "qishui", "qishui-music": normalized = "sd"
+        // 未知/已移除平台的旧存量 source 原样保留小写 raw 值，
+        // 不改写、不丢弃，保证旧收藏/歌单里的曲目仍可解码与
+        // 按 playbackKey 匹配（播放时走 LX 通用解析）。
         default: normalized = rawSource.lowercased()
         }
         var copy = self
         copy.source = normalized
         var metadata = sourceMetadata
         switch normalized {
-        case "wy", "tx", "sd":
+        case "wy", "tx":
             metadata["songmid"] = metadata["songmid"] ?? String(id)
         default: break
         }

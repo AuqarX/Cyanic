@@ -323,10 +323,6 @@ final class PlayerService: ObservableObject {
             return .wy
         case "tx", "qq", "qqmusic", "qq-music":
             return .tx
-        case "kg", "kugou":
-            return .kg
-        case "sd", "soda", "sodamusic", "soda-music", "qishui", "qishui-music":
-            return .sd
         default:
             return nil
         }
@@ -427,13 +423,13 @@ final class PlayerService: ObservableObject {
                 : .lxArtist(source: .wy, name: artist.name, avatarURL: artist.picUrl,
                             artistID: artist.providerID)
         default:
-            let key = ["qq", "qqmusic", "qq-music"].contains(source) ? "tx" : (source == "kugou" ? "kg" : source)
+            let key = ["qq", "qqmusic", "qq-music"].contains(source) ? "tx" : source
             guard let platform = LXCatalogPlatform(rawValue: key) else {
                 FeedbackCenter.shared.show("暂不支持打开该平台的歌手页", kind: .failure)
                 return nil
             }
-            // Tracks carry the platform-native singer id (QQ mid /
-            // Kugou singerid / Qishui artist id) on the artist ref;
+            // Tracks carry the platform-native singer id (QQ mid)
+            // on the artist ref;
             // pass it through so follow/brief on the artist page
             // never has to guess the singer from the name alone.
             // The page still resolves by official search when a
@@ -1218,7 +1214,6 @@ final class PlayerService: ObservableObject {
         let isNativeNetease = source.isEmpty || ["wy", "163", "netease",
                                                   "neteasecloudmusic", "cloudmusic"].contains(source)
         let isQQMusic = ["tx", "qq", "qqmusic", "qq-music"].contains(source)
-        let isKugou = ["kg", "kugou"].contains(source)
         var qualityTasks: [Task<[String], Never>] = []
         if playbackMode != .official {
             qualityTasks.append(Task { @MainActor in
@@ -1241,13 +1236,6 @@ final class PlayerService: ObservableObject {
         if playbackMode != .thirdParty,
            QQMusicSessionStore.shared.isLoggedIn,
            isQQMusic {
-            qualityTasks.append(Task { @MainActor in
-                await officialQualityNames(for: track)
-            })
-        }
-        if playbackMode != .thirdParty,
-           KugouSessionStore.shared.isLoggedIn,
-           isKugou {
             qualityTasks.append(Task { @MainActor in
                 await officialQualityNames(for: track)
             })
@@ -1311,7 +1299,6 @@ final class PlayerService: ObservableObject {
             MeloXNeteaseDirectClient.shared.isLoggedIn ? "wy1" : "wy0",
             AccountStore.shared.hasActiveVIP ? "wyvip1" : "wyvip0",
             QQMusicSessionStore.shared.isLoggedIn ? "tx1" : "tx0",
-            KugouSessionStore.shared.isLoggedIn ? "kg1" : "kg0",
         ].joined(separator: ",")
         return [track.playbackKey, mode.rawValue, sourceIDs, accountState]
             .joined(separator: "|")
@@ -1751,8 +1738,9 @@ final class PlayerService: ObservableObject {
     private var isRestoringSeek = false
     /// URLs already found to be 30-second previews, per track, so the re-resolve asks for another one.
     private var previewRejects: [String: Set<String>] = [:]
-    /// 同一首歌最近的解析时间。汽水试听/解密每次都会生成本地新地址，基于 URL 的去重拦不住，
-    /// 这里用次数上限兜底，避免「解析 → 播放失败 → 再解析」的循环拖垮 CPU。
+    /// 同一首歌最近的解析时间。部分音源每次解析都会生成新地址，
+    /// 基于 URL 的去重拦不住，这里用次数上限兜底，避免
+    /// 「解析 → 播放失败 → 再解析」的循环拖垮 CPU。
     private var resolveBursts: [String: [Date]] = [:]
     /// URLs that failed inside AVPlayer (HTTP error, HTML body, unreadable stream): excluded when re-resolving.
     private var playbackRejects: [String: Set<String>] = [:]
@@ -1879,9 +1867,6 @@ final class PlayerService: ObservableObject {
         let url: URL
         let quality: String
         let sourceLabel: String
-        /// 官方接口只给试听片段（汽水会员歌）。这类结果可以临时兜底播放，
-        /// 但不应挡住随后用第三方音源取完整版。
-        var isPreview = false
     }
 #endif
     private var runtimeStarted = false
@@ -3147,9 +3132,9 @@ final class PlayerService: ObservableObject {
     /// Fetches one similar batch seeded by the queue tail and
     /// appends it to both orders. Returns how many songs were
     /// appended. Sources: NetEase official similar songs;
-    /// QQ/Kugou/Qishui official recommendation batches with
-    /// same-artist songs first (those catalogues expose no
-    /// per-song similar endpoint in this app).
+    /// QQ official recommendation batches with same-artist
+    /// songs first (that catalogue exposes no per-song
+    /// similar endpoint in this app).
     private func fetchAndAppendAutoPlayBatch() async -> Int {
         guard let seed = autoPlaySeedTrack,
               let platform = Self.autoPlayPlatform(for: seed) else { return 0 }
@@ -3166,7 +3151,7 @@ final class PlayerService: ObservableObject {
                     }
                     guard let seedID else { throw AutoPlayFetchError.noSeed }
                     fetched = try await NeteaseAPI.similarSongs(id: seedID, limit: 20)
-                case .tx, .kg, .sd:
+                case .tx:
                     let batch = try await LXCatalogService.recommendedTracks(platform: platform, limit: 30)
                     let seedArtists = Set(seed.artists.map(\.name))
                     fetched = batch.sorted { lhs, rhs in
@@ -4583,20 +4568,13 @@ final class PlayerService: ObservableObject {
             let isNativeNetease = sourceValue.isEmpty || ["wy", "163", "netease",
                                                            "neteasecloudmusic", "cloudmusic"].contains(sourceValue)
             let isQQMusic = ["tx", "qq", "qqmusic", "qq-music"].contains(sourceValue)
-            let isKugou = ["kg", "kugou"].contains(sourceValue)
-            // Qishui uses its own car protocol. Public reads work anonymously;
-            // a signed-in VIP account unlocks full tracks of protected songs.
-            let isQishui = ["sd", "qishui", "soda", "sodamusic", "soda-music"].contains(sourceValue)
             let playbackMode = SettingsManager.shared.playbackSourceMode
             let hasOfficialAccount = (isNativeNetease && MeloXNeteaseDirectClient.shared.isLoggedIn)
                 || (isQQMusic && QQMusicSessionStore.shared.isLoggedIn)
-                || (isKugou && KugouSessionStore.shared.isLoggedIn)
-                || isQishui
             let hasLXSource = !LXSourceStore.shared.playbackSources.isEmpty
             // Automatic mode with an enabled LX source goes to the source first (one fast request); the account is
             // only the fallback. Probing the account first cost seconds and often could not deliver the top tiers.
-            // Qishui is not an LX platform: its own resolver must run first.
-            let thirdPartyFirst = playbackMode == .automatic && hasLXSource && !isQishui
+            let thirdPartyFirst = playbackMode == .automatic && hasLXSource
             guard hasLXSource || (playbackMode != .thirdParty && hasOfficialAccount) else {
                 return .noSourceAvailable
             }
@@ -4607,46 +4585,32 @@ final class PlayerService: ObservableObject {
                let official = await resolveOfficialAudio(
                 for: track, quality: requestedQuality
                ) {
-                if official.isPreview, hasLXSource {
-                    // 汽水会员歌官方只给 60 秒试听：先留着兜底，优先向第三方要完整版。
+                resolvedURL = official.url
+                servedByLXQuality = official.quality
+                servedBySourceLabel = official.sourceLabel
+                if playbackMode == .automatic, hasLXSource,
+                   let servedRank = Self.qualityRank(official.quality),
+                   let wantedRank = Self.qualityRank(requestedQuality.lxType), servedRank > wantedRank {
                     officialFallback = official
-                    servedByLXQuality = official.quality
-                    servedBySourceLabel = official.sourceLabel
-                    DiagnosticLogStore.shared.append(
-                        level: .warning, category: "汽水音源",
-                        message: "官方只有试听，尝试第三方完整音源",
-                        detail: "《\(track.name)》\(track.artistNames) · 会员歌=\(track.isVIP)"
-                    )
-                } else {
-                    resolvedURL = official.url
-                    servedByLXQuality = official.quality
-                    servedBySourceLabel = official.sourceLabel
-                    if playbackMode == .automatic, hasLXSource,
-                       let servedRank = Self.qualityRank(official.quality),
-                       let wantedRank = Self.qualityRank(requestedQuality.lxType), servedRank > wantedRank {
-                        officialFallback = official
-                        resolvedURL = nil
-                    }
+                    resolvedURL = nil
                 }
             }
 
-            let previewFallback = officialFallback?.isPreview == true
             // Account-only mode normally never leaves the account. A free account playing a
             // VIP song may opt in (Settings) to a third-party source, with a notice.
             let isVIPSong = track.isVIP || track.fee == 4
             let accountIsVIP = isNativeNetease ? AccountStore.shared.hasActiveVIP
-                : (isQQMusic ? (QQMusicSessionStore.shared.isVIP == true)
-                   : (isKugou ? KugouSessionStore.shared.isVIP : false))
+                : (isQQMusic ? (QQMusicSessionStore.shared.isVIP == true) : false)
             let vipFallbackAllowed = playbackMode == .official && resolvedURL == nil && isVIPSong
                 && !accountIsVIP && hasLXSource
                 && UserDefaults.standard.bool(forKey: "moumusic.vipThirdPartyFallback")
             if vipFallbackAllowed {
                 notice("当前账号不是会员，正在使用第三方音源播放会员歌曲")
-            } else if resolvedURL == nil, playbackMode == .official, isVIPSong, !accountIsVIP, !previewFallback {
+            } else if resolvedURL == nil, playbackMode == .official, isVIPSong, !accountIsVIP {
                 notice("会员歌曲需要会员账号；可在设置里开启「账号模式下用第三方音源播放会员歌曲」")
             }
 
-            if resolvedURL == nil, playbackMode != .official || vipFallbackAllowed || previewFallback, hasLXSource {
+            if resolvedURL == nil, playbackMode != .official || vipFallbackAllowed, hasLXSource {
             do {
                 var resolved: LXUserAPIService.ResolvedURL?
                 var lastError: Error?
@@ -4668,7 +4632,7 @@ final class PlayerService: ObservableObject {
                             for: track,
                             quality: quality,
                             excludingURLs: rejectedPreviewURLs,
-                            forceThirdParty: vipFallbackAllowed || previewFallback
+                            forceThirdParty: vipFallbackAllowed
                         )
                         // Preview clips are caught after playback starts (see the duration check below), not by a
                         // network probe that used to delay every start by up to 4 s.
@@ -4699,7 +4663,7 @@ final class PlayerService: ObservableObject {
                 servedByLXMeasuredTier = resolved.measuredQuality
                 servedBySourceLabel = "LX 第三方音源"
                 servedByPlatform = resolved.platform
-                if let officialFallback, !officialFallback.isPreview,
+                if let officialFallback,
                    let officialRank = Self.qualityRank(officialFallback.quality),
                    let thirdRank = Self.qualityRank(resolved.quality), thirdRank >= officialRank {
                     // The third-party source did not beat the account's tier: keep the account stream.
@@ -4712,9 +4676,7 @@ final class PlayerService: ObservableObject {
                 }
                 // Only the account-mode fallback is worth a notice: with a third-party source chosen
                 // on purpose, "会员歌曲将通过第三方音源播放" is just noise.
-                if previewFallback {
-                    notice("汽水只提供试听，已用第三方音源播放完整版")
-                } else if vipFallbackAllowed, track.isVIP,
+                if vipFallbackAllowed, track.isVIP,
                    UserDefaults.standard.object(forKey: "moumusic.vipReminder") as? Bool ?? true {
                     notice("会员歌曲，已通过第三方音源播放")
                 }
@@ -5259,68 +5221,6 @@ final class PlayerService: ObservableObject {
         let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
         let requestedCandidates = qualityCandidates(startingAt: quality)
 
-        if ["sd", "qishui", "soda", "sodamusic", "soda-music"].contains(source) {
-            let trackID = track.sourceMetadata["songmid"]
-                ?? track.sourceMetadata["songId"]
-                ?? String(track.id)
-            // Step down tier by tier like the other official routes:
-            // a downgraded (non-preview) answer is decrypted and kept
-            // as best-so-far while lower tiers are still asked; a
-            // preview answer keeps the old behaviour (returned at
-            // once so the caller can look for a full third-party
-            // stream instead of stepping through preview tiers).
-            var bestQishui: OfficialAudio?
-            var attemptedQishui = Set<String>()
-            for candidate in requestedCandidates {
-                if let bestQishui, let bestRank = Self.qualityRank(bestQishui.quality),
-                   let candidateRank = Self.qualityRank(candidate.lxType),
-                   candidateRank >= bestRank { break }
-                guard attemptedQishui.insert(candidate.lxType).inserted else { continue }
-                do {
-                    let audio = try await QishuiPlayback.resolve(trackID: trackID,
-                                                                 lxQuality: candidate.lxType,
-                                                                 expectedDuration: track.duration)
-                    // 汽水的每个档位都是 CENC 加密媒体，这里解密成本地文件再交给播放器。
-                    let playable = try await QishuiPlayback.playableURL(for: audio, trackID: trackID)
-                    if audio.needsDecryption {
-                        let attributes = try? FileManager.default.attributesOfItem(atPath: playable.path)
-                        let bytes = (attributes?[.size] as? Int) ?? 0
-                        DiagnosticLogStore.shared.append(
-                            level: .info, category: "汽水音源",
-                            message: "《\(track.name)》已解密为本地音频",
-                            detail: "\(audio.quality) \(bytes / 1024) KB"
-                        )
-                    }
-                    let official = OfficialAudio(url: playable,
-                                                 quality: audio.quality,
-                                                 sourceLabel: audio.preview ? "汽水音乐（试听）" : "汽水音乐",
-                                                 isPreview: audio.preview)
-                    let satisfied = (Self.qualityRank(audio.quality) ?? .max)
-                        <= (Self.qualityRank(candidate.lxType) ?? .max)
-                    DiagnosticLogStore.shared.append(
-                        level: satisfied || audio.preview ? .info : .warning, category: "汽水音源",
-                        message: "取流 \(candidate.lxType) → \(audio.quality)",
-                        detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(audio.quality) 结果=\(audio.preview ? "试听" : (satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探"))"
-                    )
-                    if audio.preview || satisfied { return official }
-                    if bestQishui == nil
-                        || (Self.qualityRank(official.quality) ?? .max) < (Self.qualityRank(bestQishui?.quality) ?? .max) {
-                        bestQishui = official
-                    }
-                } catch {
-                    lastOfficialFailure = error.localizedDescription
-                    DiagnosticLogStore.shared.append(
-                        level: .warning, category: "汽水音源",
-                        message: "《\(track.name)》取流 \(candidate.lxType) 失败",
-                        detail: "id=\(trackID) \(error.localizedDescription)，继续逐档下探"
-                    )
-                    continue
-                }
-            }
-            if let bestQishui { return bestQishui }
-            return nil
-        }
-
         if source.isEmpty || ["wy", "163", "netease", "neteasecloudmusic", "cloudmusic"].contains(source),
            MeloXNeteaseDirectClient.shared.isLoggedIn {
             await AccountStore.shared.ensureVIPInfo()
@@ -5404,59 +5304,6 @@ final class PlayerService: ObservableObject {
             if let bestQQ { return bestQQ }
         }
 
-        if ["kg", "kugou"].contains(source),
-           KugouSessionStore.shared.isLoggedIn,
-           let cookie = KugouSessionStore.shared.cookie,
-           let hash = track.sourceMetadata["hash"] ?? track.sourceMetadata["Hash"], !hash.isEmpty {
-            let albumID = track.sourceMetadata["albumId"]
-            let albumAudioID = track.sourceMetadata["albumAudioId"]
-                ?? track.sourceMetadata["albumAudioID"]
-                ?? track.sourceMetadata["mixsongid"]
-            var attempted = Set<String>()
-            // Same step-down rule as the QQ branch: keep a
-            // downgraded answer only as best-so-far and keep asking
-            // the next lower tiers until one is satisfied or the
-            // held tier beats every remaining candidate.
-            var bestKugou: OfficialAudio?
-            for candidate in requestedCandidates {
-                if let bestKugou, let bestRank = Self.qualityRank(bestKugou.quality),
-                   let candidateRank = Self.qualityRank(candidate.lxType),
-                   candidateRank >= bestRank { break }
-                let token = candidate.lxType
-                guard attempted.insert(token).inserted else { continue }
-                guard let resolved = try? await KugouAPI.shared.musicURL(
-                        hash: hash, quality: token, cookie: cookie,
-                        albumID: albumID, albumAudioID: albumAudioID
-                      ),
-                      let actual = AudioQuality(lxType: resolved.quality) else {
-                    DiagnosticLogStore.shared.append(
-                        level: .warning, category: "Kugou",
-                        message: "取流 \(token) 失败",
-                        detail: "《\(track.name)》请求档=\(candidate.lxType) 结果=无可用地址或返回档位不可识别，继续逐档下探"
-                    )
-                    continue
-                }
-                let audio = OfficialAudio(
-                    url: resolved.url,
-                    quality: actual.lxType,
-                    sourceLabel: "酷狗音乐官方账号音源"
-                )
-                let satisfied = (Self.qualityRank(actual.lxType) ?? .max)
-                    <= (Self.qualityRank(candidate.lxType) ?? .max)
-                DiagnosticLogStore.shared.append(
-                    level: satisfied ? .info : .warning, category: "Kugou",
-                    message: "取流 \(token) → \(actual.lxType)",
-                    detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(actual.lxType) 结果=\(satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探")"
-                )
-                if satisfied { return audio }
-                if bestKugou == nil
-                    || (Self.qualityRank(audio.quality) ?? .max) < (Self.qualityRank(bestKugou?.quality) ?? .max) {
-                    bestKugou = audio
-                }
-            }
-            if let bestKugou { return bestKugou }
-        }
-
         return nil
     }
 
@@ -5489,44 +5336,6 @@ final class PlayerService: ObservableObject {
                                 mediaMid: mediaMid,
                                 quality: requested,
                                 cookie: cookie
-                            )
-                        }),
-                        ["http", "https"].contains(resolved.url.scheme?.lowercased()) else {
-                            return nil
-                        }
-                        return AudioQuality(lxType: resolved.quality)?.lxType
-                    }
-                }
-                var values: [String] = []
-                for await value in group {
-                    if let value { values.append(value) }
-                }
-                return values
-            }
-            for result in results {
-                if let quality = AudioQuality(lxType: result) {
-                    append(quality)
-                }
-            }
-        }
-
-        if ["kg", "kugou"].contains(source),
-           let cookie = KugouSessionStore.shared.cookie,
-           let hash = track.sourceMetadata["hash"] ?? track.sourceMetadata["Hash"], !hash.isEmpty {
-            let albumID = track.sourceMetadata["albumId"]
-            let albumAudioID = track.sourceMetadata["albumAudioId"]
-                ?? track.sourceMetadata["albumAudioID"]
-                ?? track.sourceMetadata["mixsongid"]
-            let results = await withTaskGroup(of: String?.self) { group in
-                for requested in ["jymaster", "atmos", "dolby", "flac24bit", "flac", "320k", "128k"] {
-                    group.addTask {
-                        guard let resolved = await Self.withQualityProbeTimeout(operation: {
-                            try? await KugouAPI.shared.musicURL(
-                                hash: hash,
-                                quality: requested,
-                                cookie: cookie,
-                                albumID: albumID,
-                                albumAudioID: albumAudioID
                             )
                         }),
                         ["http", "https"].contains(resolved.url.scheme?.lowercased()) else {
@@ -5754,7 +5563,7 @@ final class PlayerService: ObservableObject {
     /// run MeloX's own source race (NetEase / AMLL TTML / QQ Music /
     /// custom source, ranked by MeloX's merger), and only when that finds
     /// nothing fall back to Echo's platform supply (LX scripts and
-    /// catalogues, Qishui), parsed by MeloX's parser.
+    /// catalogues), parsed by MeloX's parser.
     private func loadLyrics(for track: Track, generation: Int) async {
         guard generation == resolveGeneration else { return }
         let requestID = UUID()

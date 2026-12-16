@@ -38,7 +38,7 @@ final class NotInterestedStore: ObservableObject {
     func markTrack(_ track: Track) {
         var keys = trackKeys
         // 与推荐生成侧同口径：先归一化再取键，source 别名
-        // 曲目（qq/kugou 等）归一化后键一致，不漏网。
+        // 曲目（qq 等）归一化后键一致，不漏网。
         keys.insert(track.normalizedForLXPlayback().playbackKey)
         trackKeys = keys
         persist()

@@ -18,8 +18,10 @@ enum FavoriteCollectionKind: String, Codable, CaseIterable, Identifiable, Sendab
 }
 
 /// Local collection bookmarks are intentionally independent from provider
-/// subscriptions. This keeps an imported LX playlist or a QQ/KuGou album
+/// subscriptions. This keeps an imported LX playlist or a QQ album
 /// usable even when the user is not logged in to that provider.
+/// Bookmarks from removed platforms stay stored as-is (source is a
+/// plain string); they simply no longer sync officially.
 struct FavoriteCollection: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let kind: FavoriteCollectionKind

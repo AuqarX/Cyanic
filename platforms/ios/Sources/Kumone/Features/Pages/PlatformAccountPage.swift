@@ -1,26 +1,22 @@
-﻿#if os(iOS)
+#if os(iOS)
 import SwiftUI
 
-/// Account page of one music platform (QQ 音乐 / 酷狗音乐), opened from that platform's own
+/// Account page of QQ 音乐, opened from that platform's own
 /// home page. Login, membership and cloud playlists live here, not in a mixed account list.
 struct PlatformAccountPage: View {
     let platform: LXCatalogPlatform
 
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
-    @EnvironmentObject private var kugou: KugouSessionStore
     @Environment(\.dismiss) private var dismiss
     @State private var showLogin = false
     @State private var confirmSignOut = false
 
-    private var title: String { platform == .kg ? "酷狗音乐" : "QQ 音乐" }
-    private var isLoggedIn: Bool { platform == .kg ? kugou.isLoggedIn : qqMusic.isLoggedIn }
-    private var avatarURL: String? { platform == .kg ? kugou.avatarURL : qqMusic.avatarURL }
+    private var title: String { "QQ 音乐" }
+    private var isLoggedIn: Bool { qqMusic.isLoggedIn }
+    private var avatarURL: String? { qqMusic.avatarURL }
 
     private var statusText: String {
         guard isLoggedIn else { return "未登录 · 扫码 / 手机号 / 网页登录" }
-        if platform == .kg {
-            return (kugou.profileName ?? "已登录") + (kugou.isVIP ? " · 会员" : " · 非会员")
-        }
         let vip = qqMusic.isVIP.map { $0 ? " · 会员" : " · 非会员" } ?? ""
         return (qqMusic.profileName ?? "已登录") + vip
     }
@@ -79,15 +75,11 @@ struct PlatformAccountPage: View {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
             .sheet(isPresented: $showLogin) {
-                if platform == .kg {
-                    KugouLoginSheet().environmentObject(kugou)
-                } else {
-                    QQMusicLoginSheet().environmentObject(qqMusic)
-                }
+                QQMusicLoginSheet().environmentObject(qqMusic)
             }
             .confirmationDialog("退出\(title)登录？", isPresented: $confirmSignOut, titleVisibility: .visible) {
                 Button("退出登录", role: .destructive) {
-                    if platform == .kg { kugou.signOut() } else { qqMusic.signOut() }
+                    qqMusic.signOut()
                 }
                 Button("取消", role: .cancel) {}
             }

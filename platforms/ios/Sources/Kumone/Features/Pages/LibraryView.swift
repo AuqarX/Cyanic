@@ -28,7 +28,7 @@ enum LibrarySegment: String, CaseIterable, Identifiable {
 }
 
 /// 「资料库」页：头部大标题 + 系统液态玻璃分段横条（歌单 /
-/// 歌手 / 专辑 / 已下载）。歌单段合并本地歌单与四平台云端
+/// 歌手 / 专辑 / 已下载）。歌单段合并本地歌单与网易云/QQ 云端
 /// 歌单、官方收藏歌单；歌手/专辑段承接原「收藏」页的官方
 /// 关注歌手与收藏专辑（OfficialCollectionsService 数据与同步
 /// 逻辑不变，只换呈现位置）；已下载段复用 DownloadManager。
@@ -113,7 +113,7 @@ struct LibraryView: View {
     }
 
     private static let topAnchor = "libraryTop"
-    private static let accountPlatforms: [LXCatalogPlatform] = [.wy, .tx, .kg, .sd]
+    private static let accountPlatforms: [LXCatalogPlatform] = [.wy, .tx]
 
     var body: some View {
         scrollContent
@@ -353,7 +353,7 @@ struct LibraryView: View {
     }
 
     /// 切换平台（筛选歌单来源）：模板图标菜单，顺序网易云 /
-    /// QQ / 酷狗 / 汽水 / 本地 / 全部；选中靠文字加粗、无对勾
+    /// QQ / 本地 / 全部；选中靠文字加粗、无对勾
     /// （与全站平台切换菜单同口径）。
     private var platformFilterMenu: some View {
         Menu {
@@ -434,7 +434,7 @@ struct LibraryView: View {
         Self.accountPlatforms.filter(PlatformPlaylistLoader.isLoggedIn)
     }
 
-    /// 云端歌单与官方收藏一次合并加载：先画缓存，再四平台
+    /// 云端歌单与官方收藏一次合并加载：先画缓存，再各平台
     /// 并行拉取（歌单走 PlatformPlaylistListCache 合并请求，
     /// 收藏走 OfficialCollectionsService 官方接口）。单平台
     /// 失败只记该平台错误，不拖垮其他平台与本地数据。
@@ -659,15 +659,7 @@ struct LibraryView: View {
         _ playlist: OfficialCollectionsService.PlaylistItem,
         @ViewBuilder label: () -> Label
     ) -> some View {
-        if let gid = playlist.cloudGID {
-            // value 导航（#123 栈序统一）：目标页由
-            // AccountPlaylistDestinationView 按同一构造呈现
-            // （macOS 回落 LX 详情，与原 macOS 分支一致）。
-            NavigationLink(value: Destination.accountPlaylist(AccountPlaylistRoute(
-                platform: .kg, id: gid, name: playlist.name,
-                coverURL: playlist.coverURL, trackCount: playlist.trackCount))) { label() }
-                .buttonStyle(.plain)
-        } else if playlist.source == .wy, let id = Int(playlist.id) {
+        if playlist.source == .wy, let id = Int(playlist.id) {
             NavigationLink(value: Destination.playlist(id)) { label() }
                 .buttonStyle(.plain)
         } else {
@@ -816,11 +808,6 @@ struct LibraryView: View {
         case .favorite(let item):
             return favoriteDestination(item)
         case .official(let item):
-            if let gid = item.cloudGID {
-                return .accountPlaylist(AccountPlaylistRoute(
-                    platform: .kg, id: gid, name: item.name,
-                    coverURL: item.coverURL, trackCount: item.trackCount))
-            }
             if item.source == .wy, let id = Int(item.id) { return .playlist(id) }
             return .lxPlaylist(source: item.source, id: item.id)
         case .cloud(let platform, let summary):
@@ -935,20 +922,6 @@ struct LibraryView: View {
                 return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
             case .tx:
                 return (try? await LXCatalogService.playlistDetail(source: .tx, id: summary.id))?.tracks ?? []
-            case .kg:
-                #if os(iOS)
-                guard let cookie = await KugouSessionStore.shared.cookieWithDevice()
-                        ?? KugouSessionStore.shared.cookie else { return [] }
-                let songs = (try? await KugouAPI.shared.cloudPlaylistSongs(id: summary.id, cookie: cookie)) ?? []
-                return songs.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                #else
-                return (try? await LXCatalogService.playlistDetail(source: .kg, id: summary.id))?.tracks ?? []
-                #endif
-            case .sd:
-                guard let credential = QishuiSessionStore.shared.credential else { return [] }
-                return (try? await QishuiCatalogService.playlistDetail(
-                    id: summary.id, ownerId: summary.ownerId, limit: 1000,
-                    credential: credential))?.tracks ?? []
             case .aggregate:
                 return []
             }
@@ -959,20 +932,6 @@ struct LibraryView: View {
                 return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
             case .tx:
                 return (try? await LXCatalogService.playlistDetail(source: .tx, id: item.id))?.tracks ?? []
-            case .kg:
-                #if os(iOS)
-                if let gid = item.cloudGID,
-                   let cookie = await KugouSessionStore.shared.cookieWithDevice()
-                       ?? KugouSessionStore.shared.cookie {
-                    let songs = (try? await KugouAPI.shared.cloudPlaylistSongs(id: gid, cookie: cookie)) ?? []
-                    return songs.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                }
-                #endif
-                return (try? await LXCatalogService.playlistDetail(source: .kg, id: item.id))?.tracks ?? []
-            case .sd:
-                guard let credential = QishuiSessionStore.shared.credential else { return [] }
-                return (try? await QishuiCatalogService.playlistDetail(
-                    id: item.id, limit: 1000, credential: credential))?.tracks ?? []
             case .aggregate:
                 return []
             }
@@ -1011,7 +970,7 @@ struct LibraryView: View {
     }
 
     /// 合并顺序（手动排序的基准）：本地歌单（存储顺序）→
-    /// 云端账号歌单（网易云/QQ/酷狗/汽水）→ 官方收藏歌单
+    /// 云端账号歌单（网易云/QQ）→ 官方收藏歌单
     /// （与云端去重后剩余）→ 本地收藏歌单（去重后剩余）。
     /// 云端与官方条目接口不给加入日期，加入日期排序时无日期
     /// 的条目排在有日期之后并保持合并顺序，不编造日期。
@@ -1060,7 +1019,7 @@ struct LibraryView: View {
                     kind: .playlist, source: platform.rawValue, providerID: item.id) != false
                 else { continue }
                 let key = "\(platform.rawValue)|\(item.id)"
-                // 酷狗官方收藏 id 形态与账号列表不一致时按名称兜底去重。
+                // 官方收藏 id 形态与账号列表不一致时按名称兜底去重。
                 let nameKey = "\(platform.rawValue)|name|\(item.name)"
                 guard !seenKeys.contains(key), !seenKeys.contains(nameKey) else { continue }
                 seenKeys.insert(key)
@@ -1079,14 +1038,14 @@ struct LibraryView: View {
         }
 
         for item in favorites.items where item.kind == .playlist {
-            let platform = Self.platform(forSource: item.source)
-            if let platform {
-                let key = "\(platform.rawValue)|\(item.providerID)"
-                let nameKey = "\(platform.rawValue)|name|\(item.name)"
-                guard !seenKeys.contains(key), !seenKeys.contains(nameKey) else { continue }
-                seenKeys.insert(key)
-                seenKeys.insert(nameKey)
-            }
+            // 已删除平台的收藏不再呈现（与歌手/专辑段同口径，
+            // 数据保留在本地存储、不在此删除）。
+            guard let platform = Self.platform(forSource: item.source) else { continue }
+            let key = "\(platform.rawValue)|\(item.providerID)"
+            let nameKey = "\(platform.rawValue)|name|\(item.name)"
+            guard !seenKeys.contains(key), !seenKeys.contains(nameKey) else { continue }
+            seenKeys.insert(key)
+            seenKeys.insert(nameKey)
             entries.append(LibraryPlaylistEntry(
                 id: "favorite|\(item.id)",
                 name: item.name,
@@ -1109,12 +1068,8 @@ struct LibraryView: View {
             return .playlist(id)
         }
         switch source {
-        case "kg", "kugou":
-            return .lxPlaylist(source: .kg, id: item.providerID)
         case "tx", "qq", "qqmusic", "qq-music":
             return .lxPlaylist(source: .tx, id: item.providerID)
-        case "sd", "soda", "qishui":
-            return .lxPlaylist(source: .sd, id: item.providerID)
         default:
             return nil
         }
@@ -1124,8 +1079,6 @@ struct LibraryView: View {
         switch source.lowercased() {
         case "wy", "163", "netease", "neteasecloudmusic", "cloudmusic": return .wy
         case "tx", "qq", "qqmusic", "qq-music": return .tx
-        case "kg", "kugou": return .kg
-        case "sd", "soda", "qishui": return .sd
         default: return LXCatalogPlatform(rawValue: source.lowercased())
         }
     }
@@ -1241,14 +1194,7 @@ struct LibraryView: View {
         case .wy:
             guard let id = entry.artistID.flatMap(Int.init) else { return [] }
             return (try? await NeteaseAPI.artist(id: id))?.hotSongs ?? []
-        case .sd:
-            if let id = entry.artistID, !id.isEmpty,
-               let tracks = try? await QishuiCatalogService.artistTracks(id: id, limit: 100),
-               !tracks.isEmpty {
-                return tracks
-            }
-            return await searchArtistTracks(entry)
-        case .tx, .kg, .aggregate:
+        case .tx, .aggregate:
             return await searchArtistTracks(entry)
         }
     }
@@ -1393,9 +1339,6 @@ struct LibraryView: View {
                 .frame(minHeight: 300)
             } else if loggedInPlatforms.isEmpty {
                 notLoggedInState(platformName: nil)
-            } else if loggedInPlatforms == [.kg] {
-                EmptyStateView(icon: "square.stack", title: "酷狗官方未提供收藏专辑列表")
-                    .frame(minHeight: 300)
             } else {
                 EmptyStateView(icon: "square.stack", title: "还没有收藏专辑")
                     .frame(minHeight: 300)
@@ -1507,8 +1450,7 @@ struct LibraryView: View {
 
     /// 专辑长按菜单模型（统一轮，参考图一）：收藏走
     /// 本地优先既有口径（官方条目取消收藏写本地意图，
-    /// 网易云/QQ 再异步同步官方；酷狗/汽水官方无取消
-    /// 接口时本地意图即时隐藏条目），导入为本地歌单
+    /// 网易云/QQ 再异步同步官方），导入为本地歌单
     /// 保留在 albumMenuExtras。
     private func albumMenuModel(_ entry: LibraryAlbumEntry) -> CollectionMenuModel {
         CollectionMenuModel(
@@ -1956,20 +1898,16 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
     case local
     case wy
     case tx
-    case kg
-    case sd
 
     var id: String { rawValue }
 
-    /// 菜单顺序：网易云 / QQ / 酷狗 / 汽水 / 本地 / 全部。
-    static let menuOrder: [PlaylistPlatformFilter] = [.wy, .tx, .kg, .sd, .local, .all]
+    /// 菜单顺序：网易云 / QQ / 本地 / 全部。
+    static let menuOrder: [PlaylistPlatformFilter] = [.wy, .tx, .local, .all]
 
     var platform: LXCatalogPlatform? {
         switch self {
         case .wy: return .wy
         case .tx: return .tx
-        case .kg: return .kg
-        case .sd: return .sd
         case .all, .local: return nil
         }
     }
@@ -1978,7 +1916,7 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return "全部"
         case .local: return "本地"
-        case .wy, .tx, .kg, .sd: return platform?.displayName ?? rawValue
+        case .wy, .tx: return platform?.displayName ?? rawValue
         }
     }
 
@@ -2001,7 +1939,7 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return true
         case .local: return entry.platform == nil
-        case .wy, .tx, .kg, .sd: return entry.platform == platform
+        case .wy, .tx: return entry.platform == platform
         }
     }
 
@@ -2011,7 +1949,7 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return true
         case .local: return entryPlatform == nil
-        case .wy, .tx, .kg, .sd: return entryPlatform == platform
+        case .wy, .tx: return entryPlatform == platform
         }
     }
 
@@ -2020,7 +1958,7 @@ private enum PlaylistPlatformFilter: String, CaseIterable, Identifiable {
     func matchesDownload(platform entryPlatform: LXCatalogPlatform?) -> Bool {
         switch self {
         case .all, .local: return true
-        case .wy, .tx, .kg, .sd: return entryPlatform == platform
+        case .wy, .tx: return entryPlatform == platform
         }
     }
 }

@@ -93,10 +93,9 @@ struct EntityPreviewHeader: View {
 
 /// 从一首曲目解析「前往专辑 / 前往艺人」的导航目标与
 /// 所属平台。LX 曲目的专辑 id 存在 sourceMetadata 的
-/// albumMid/albumId（QQ 双写同值、酷狗写 albumId、汽水
-/// 两键皆不写只写 songmid，见各曲目构造处），取不到时
-/// 退回 album.id 数字形态；专辑名为空时不给目标
-/// （不编造）。
+/// albumMid/albumId（QQ 双写同值，见各曲目构造处），
+/// 取不到时退回 album.id 数字形态；专辑名为空时不给
+/// 目标（不编造）。
 enum TrackMenuDestinations {
     /// 平台判定走 OfficialCollectionsService（@MainActor
     /// 枚举）的 trackPlatform，故本解析链整体标 @MainActor；
@@ -121,7 +120,7 @@ enum TrackMenuDestinations {
         switch platform {
         case .wy:
             return track.album.id > 0 ? .album(track.album.id) : nil
-        case .tx, .kg, .sd:
+        case .tx:
             let name = track.album.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { return nil }
             let albumID = [track.sourceMetadata["albumMid"],
@@ -145,7 +144,7 @@ enum TrackMenuDestinations {
         switch platform {
         case .wy:
             return artist.id > 0 ? .artist(artist.id) : nil
-        case .tx, .kg, .sd:
+        case .tx:
             return .lxArtist(source: platform, name: artist.name,
                              avatarURL: artist.picUrl,
                              artistID: artist.providerID
@@ -166,9 +165,9 @@ enum TrackMenuDestinations {
 
 /// 「制作电台」：以该曲为种子生成相似电台队列。网易云
 /// 走官方相似歌曲接口（种子 id 缺失时先按歌名/歌手/
-/// 时长匹配官方曲目）；QQ/酷狗/汽水走官方推荐流并同
-/// 歌手优先（与自动续播同款种子逻辑）。本地/未知来源
-/// 无相似来源，canMakeRadio 为假、菜单项置灰。
+/// 时长匹配官方曲目）；QQ 走官方推荐流并同歌手优先
+/// （与自动续播同款种子逻辑）。本地/未知来源无相似
+/// 来源，canMakeRadio 为假、菜单项置灰。
 enum TrackRadio {
     @MainActor
     static func canMakeRadio(for track: Track) -> Bool {
@@ -188,7 +187,7 @@ enum TrackRadio {
             }
             guard let seedID else { return [] }
             fetched = (try? await NeteaseAPI.similarSongs(id: seedID, limit: 30)) ?? []
-        case .tx, .kg, .sd:
+        case .tx:
             let batch = (try? await LXCatalogService.recommendedTracks(
                 platform: platform, limit: 30)) ?? []
             let seedArtists = Set(seed.artists.map(\.name))
@@ -226,7 +225,7 @@ enum TrackRadio {
 // MARK: 检视制作人员名单
 
 /// 「检视制作人员名单」：只列曲目真实元数据（歌名/
-/// 艺人/专辑/时长/曲序/来源等）。四平台接口均未提供
+/// 艺人/专辑/时长/曲序/来源等）。各平台接口均未提供
 /// 制作人员名单数据，页面明示未提供，绝不编造名单。
 struct TrackCreditsSheet: View {
     let track: Track
@@ -734,7 +733,7 @@ extension CollectionMenuModel {
                         officialSubscribed: nil)
     }
 
-    /// LX 歌单（QQ/酷狗/汽水/网易云 LX 形态）。曲目走
+    /// LX 歌单（QQ/网易云 LX 形态）。曲目走
     /// LXCatalogService.playlistDetail（top: 前缀榜单由
     /// 其内部转榜单详情，与详情页同源）。
     static func lxPlaylist(_ playlist: LXPlaylistSummary) -> CollectionMenuModel {
@@ -814,7 +813,7 @@ extension CollectionMenuModel {
             })
     }
 
-    /// LX 专辑（QQ/酷狗/汽水）。曲目走
+    /// LX 专辑（QQ）。曲目走
     /// LXCatalogService.albumTracks（与专辑详情页同源）。
     static func lxAlbum(source: LXCatalogPlatform, id: String?, name: String,
                         artistName: String, coverURL: String?,
@@ -868,18 +867,13 @@ extension CollectionMenuModel {
 // MARK: 歌手菜单
 
 /// 歌手热门曲目拉取（歌手菜单「播放热门歌曲」共用）：
-/// 网易云走官方歌手接口，汽水走原生歌手曲目，其余平台
-/// 走歌手名精确过滤搜索（与歌手页/资料库同款口径）。
+/// 网易云走官方歌手接口，QQ 走歌手名精确过滤搜索
+/// （与歌手页/资料库同款口径）。
 enum ArtistHotTracks {
     static func fetch(platform: LXCatalogPlatform, name: String,
                       artistID: String?) async -> [Track] {
         if platform == .wy, let id = artistID.flatMap(Int.init) {
             return (try? await NeteaseAPI.artist(id: id))?.hotSongs ?? []
-        }
-        if platform == .sd, let artistID, !artistID.isEmpty,
-           let native = try? await QishuiCatalogService.artistTracks(
-               id: artistID, limit: 100), !native.isEmpty {
-            return native
         }
         let results = (try? await LXCatalogService.search(
             name, platform: platform, limit: 100)) ?? []

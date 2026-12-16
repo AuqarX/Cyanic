@@ -2,7 +2,7 @@ import Foundation
 
 /// Echo platform lyric supply feeding the MeloX engine when MeloX's own
 /// sources (NetEase / AMLL TTML / QQ Music / custom source) find nothing:
-/// LX user-API scripts, LX catalogues (Kugou / QQ / Qishui) and
+/// LX user-API scripts, LX catalogues (QQ / NetEase) and
 /// cross-platform catalogue matches. All texts are parsed with MeloX's
 /// `LyricParser`; LX verbatim payloads
 /// (`[mm:ss.xxx]<offsetMs,durMs>word`) are first converted to
@@ -24,7 +24,7 @@ nonisolated enum EchoPlatformLyricsFallback {
             let lines = parse(native: native)
             if !lines.isEmpty { return lines }
         }
-        for platform in ["tx", "wy", "kg"] where platform != sourceKey {
+        for platform in ["tx", "wy"] where platform != sourceKey {
             guard let matched = await LXCatalogService.matchingTrack(track, on: platform),
                   let native = try? await LXCatalogService.nativeLyrics(for: matched) else {
                 continue

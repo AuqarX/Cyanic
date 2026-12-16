@@ -75,7 +75,7 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// The tier's name on the song's own platform (QQ 臻品 / 酷狗 蝰蛇 ...); NetEase and
+    /// The tier's name on the song's own platform (QQ 臻品 ...); NetEase and
     /// anything else keep the app's generic names.
     func platformLabel(_ source: String?) -> String {
         switch (source ?? "").lowercased() {
@@ -88,16 +88,6 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
             case .hires: return "Hi-Res 臻品音质"
             case .lossless: return "SQ 无损品质"
             case .exhigh, .higher: return "HQ 高品质"
-            case .standard: return "标准音质"
-            }
-        case "kg", "kugou":
-            switch self {
-            case .master: return "蝰蛇超清母带"
-            case .atmos: return "蝰蛇全景声"
-            case .dolby, .surround: return "蝰蛇超清音质"
-            case .hires: return "Hi-Res 超清音质"
-            case .lossless: return "无损音质"
-            case .exhigh, .higher: return "高品质"
             case .standard: return "标准音质"
             }
         default:
@@ -273,7 +263,7 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable {
         case .automatic:
             return String(localized: "优先使用已登录账号的完整音频；账号不可用时按已启用的 LX 音源顺序回退")
         case .official:
-            return String(localized: "网易云、QQ 音乐、酷狗按对应平台使用已登录账号的官方播放；未登录或不可用时不会偷偷换源")
+            return String(localized: "网易云、QQ 音乐按对应平台使用已登录账号的官方播放；未登录或不可用时不会偷偷换源")
         case .thirdParty:
             return String(localized: "只使用已导入并启用的 LX 音源")
         }
@@ -623,11 +613,15 @@ final class SettingsManager: ObservableObject {
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         homeRecommendationMode = defaults.string(forKey: Keys.homeRecommendationMode)
             .flatMap(HomeRecommendationMode.init) ?? .lx
-        let storedPlatform = defaults.string(forKey: Keys.homeRecommendationPlatform)
-            .flatMap(LXCatalogPlatform.init)
-        homeRecommendationPlatform = storedPlatform.flatMap {
-            ($0 == .aggregate) ? nil : $0
-        } ?? .wy
+        // 数据兼容：存量平台值若已不在枚举内（已移除平台）
+        // 或为聚合，一律回退网易云并写回，保证下次启动与
+        // 设置页读到的都是现行平台。
+        let storedPlatformRaw = defaults.string(forKey: Keys.homeRecommendationPlatform)
+        let migratedPlatform = Self.migratedHomePlatform(rawValue: storedPlatformRaw)
+        homeRecommendationPlatform = migratedPlatform
+        if storedPlatformRaw != migratedPlatform.rawValue {
+            defaults.set(migratedPlatform.rawValue, forKey: Keys.homeRecommendationPlatform)
+        }
         enableSourcePlatformFallback = defaults.object(forKey: Keys.sourcePlatformFallback) as? Bool ?? true
         autoPauseOnRouteChange = defaults.object(forKey: Keys.autoPauseOnRouteChange) as? Bool ?? true
         resumePlaybackPosition = defaults.object(forKey: Keys.resumePlaybackPosition) as? Bool ?? true
@@ -644,6 +638,17 @@ final class SettingsManager: ObservableObject {
         // is exactly what it did while the monitor was starting.
         Task { @MainActor [weak self] in
             self?.startPathMonitor()
+        }
+    }
+
+    /// 首页推荐平台的存量迁移：只接受现行单平台值
+    /// （网易云 / QQ）；聚合、已移除平台与未知值一律
+    /// 回退网易云。
+    private static func migratedHomePlatform(rawValue: String?) -> LXCatalogPlatform {
+        switch rawValue.flatMap(LXCatalogPlatform.init(rawValue:)) {
+        case .wy: return .wy
+        case .tx: return .tx
+        default: return .wy
         }
     }
 
@@ -689,11 +694,11 @@ final class SettingsManager: ObservableObject {
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         homeRecommendationMode = defaults.string(forKey: Keys.homeRecommendationMode)
             .flatMap(HomeRecommendationMode.init) ?? .lx
-        let storedPlatform = defaults.string(forKey: Keys.homeRecommendationPlatform)
-            .flatMap(LXCatalogPlatform.init)
-        homeRecommendationPlatform = storedPlatform.flatMap {
-            ($0 == .aggregate) ? nil : $0
-        } ?? .wy
+        // 备份恢复带回的已移除平台值同样回退网易云
+        // （赋值触发 didSet，迁移结果随即写回）。
+        homeRecommendationPlatform = Self.migratedHomePlatform(
+            rawValue: defaults.string(forKey: Keys.homeRecommendationPlatform)
+        )
         enableSourcePlatformFallback = defaults.object(forKey: Keys.sourcePlatformFallback) as? Bool ?? true
         autoPauseOnRouteChange = defaults.object(forKey: Keys.autoPauseOnRouteChange) as? Bool ?? true
         resumePlaybackPosition = defaults.object(forKey: Keys.resumePlaybackPosition) as? Bool ?? true

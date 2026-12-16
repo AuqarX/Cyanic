@@ -16,8 +16,6 @@ enum PlatformPlaylistLoader {
         switch platform {
         case .wy: return AccountStore.shared.isLoggedIn
         case .tx: return QQMusicSessionStore.shared.isLoggedIn
-        case .kg: return KugouSessionStore.shared.isLoggedIn
-        case .sd: return QishuiSessionStore.shared.isLoggedIn
         default: return false
         }
     }
@@ -33,12 +31,6 @@ enum PlatformPlaylistLoader {
         case .tx:
             return PlaylistAccountFingerprint.cookie(
                 platform: .tx, cookie: QQMusicSessionStore.shared.cookie)
-        case .kg:
-            return PlaylistAccountFingerprint.cookie(
-                platform: .kg, cookie: KugouSessionStore.shared.cookie)
-        case .sd:
-            return PlaylistAccountFingerprint.qishui(
-                userId: QishuiSessionStore.shared.credential?.userId)
         default:
             return "\(platform.rawValue):anon"
         }
@@ -95,25 +87,6 @@ enum PlatformPlaylistLoader {
                 CachedPlaylistSummary(id: $0.id, name: $0.name,
                                       coverURL: $0.coverURL, trackCount: $0.count)
             }
-        case .kg:
-            guard let cookie = await KugouSessionStore.shared.cookieWithDevice() else {
-                throw LoadError.missingCredential
-            }
-            let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
-            return unique(lists, by: \.id).map {
-                CachedPlaylistSummary(id: $0.id, name: $0.name,
-                                      coverURL: $0.coverURL, trackCount: $0.count)
-            }
-        case .sd:
-            guard let credential = QishuiSessionStore.shared.credential else {
-                throw LoadError.missingCredential
-            }
-            let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
-            return unique(lists, by: \.id).map {
-                CachedPlaylistSummary(id: $0.id, name: $0.name,
-                                      coverURL: $0.coverURL, trackCount: $0.trackCount,
-                                      ownerId: $0.ownerId, isLiked: $0.isLiked)
-            }
         default:
             return []
         }
@@ -140,8 +113,7 @@ enum PlatformPlaylistLoader {
 
 /// 账号歌单详情页（Destination.accountPlaylist 的目标）：
 /// 按平台路由到与原视图型入口完全相同的页面构造——
-/// 网易云走歌单详情、QQ 走账号歌单页（LX 取数）、酷狗/
-/// 汽水走账号云歌单页（渐进加载）；macOS 无账号歌单页，
+/// 网易云走歌单详情、QQ 走账号歌单页（LX 取数）；macOS 无账号歌单页，
 /// 回落 LX 歌单详情（与原视图型路由的 macOS 分支一致）。
 /// 账号指纹在此解析，调用方只传路由。
 struct AccountPlaylistDestinationView: View {
@@ -169,75 +141,6 @@ struct AccountPlaylistDestinationView: View {
             }
             #else
             LXPlaylistDetailView(source: .tx, playlistID: route.id)
-            #endif
-        case .kg:
-            #if os(iOS)
-            AccountPlaylistTracksView(
-                title: route.name,
-                coverURL: route.coverURL?.resizedImageURL(1024),
-                platformName: "酷狗音乐",
-                shareContent: route.shareID.isEmpty ? nil : OfficialShareLinkBuilder.playlistContent(
-                    platform: .kg, id: route.shareID,
-                    title: route.name,
-                    coverURL: route.coverURL?.resizedImageURL(512)
-                ),
-                isLikedList: route.name.contains("我喜欢"),
-                cacheKey: "kg|\(PlatformPlaylistLoader.accountFingerprint(.kg))|\(route.id)",
-                progressiveLoad: { publish in
-                    guard let cookie = await KugouSessionStore.shared.cookieWithDevice() else {
-                        throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
-                    }
-                    let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                        id: route.id, cookie: cookie
-                    ) { accumulated in
-                        let batch = accumulated.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                        Task { @MainActor in publish(batch) }
-                    }
-                    return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
-                }
-            ) {
-                guard let cookie = await KugouSessionStore.shared.cookieWithDevice() else {
-                    throw OfficialCollectionsService.ServiceError.message("请先登录酷狗音乐")
-                }
-                let rows = try await KugouAPI.shared.cloudPlaylistSongs(
-                    id: route.id, cookie: cookie)
-                return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
-            }
-            #else
-            LXPlaylistDetailView(source: .kg, playlistID: route.id)
-            #endif
-        case .sd:
-            #if os(iOS)
-            AccountPlaylistTracksView(
-                title: route.name,
-                coverURL: route.coverURL?.resizedImageURL(1024),
-                platformName: "汽水音乐",
-                shareContent: OfficialShareLinkBuilder.playlistContent(
-                    platform: .sd, id: route.id,
-                    title: route.name,
-                    coverURL: route.coverURL?.resizedImageURL(512)
-                ),
-                isLikedList: route.isLiked,
-                cacheKey: "sd|\(PlatformPlaylistLoader.accountFingerprint(.sd))|\(route.id)",
-                progressiveLoad: { publish in
-                    let credential = await MainActor.run { QishuiSessionStore.shared.credential }
-                    return try await QishuiCatalogService.playlistDetail(
-                        id: route.id, ownerId: route.ownerId, limit: 1000,
-                        credential: credential
-                    ) { page in
-                        let batch = page.tracks
-                        Task { @MainActor in publish(batch) }
-                    }.tracks
-                }
-            ) {
-                let credential = await MainActor.run { QishuiSessionStore.shared.credential }
-                return try await QishuiCatalogService.playlistDetail(
-                    id: route.id, ownerId: route.ownerId, limit: 1000,
-                    credential: credential
-                ).tracks
-            }
-            #else
-            LXPlaylistDetailView(source: .sd, playlistID: route.id)
             #endif
         default:
             EmptyStateView(icon: "music.note.list", title: "暂无歌单")

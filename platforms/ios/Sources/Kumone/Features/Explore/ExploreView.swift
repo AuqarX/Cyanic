@@ -10,9 +10,8 @@ import AppKit
 /// 是精选横滑大卡，再下面是同分类的歌单网格。网易云分类
 /// 与 MeloX `playlists(category:limit:)` 一致：推荐走
 /// personalized、排行榜走 toplist、精品走 highquality/list、
-/// 其余走 playlist/list 的 cat 分类；其他平台走 Echo 现有
-/// 接口层（各平台推荐、官方榜、歌单搜索）；汽水没有歌单
-/// 广场，曲风分类直接出歌曲列表。
+/// 其余走 playlist/list 的 cat 分类；QQ 走 Echo 现有
+/// 接口层（推荐、官方榜、歌单搜索）。
 @MainActor
 final class DiscoverViewModel: ObservableObject {
     static let shared = DiscoverViewModel()
@@ -83,7 +82,7 @@ final class DiscoverViewModel: ObservableObject {
     @Published var platform: LXCatalogPlatform = .wy
     @Published var category = "推荐歌单"
     @Published var items: [Item] = []
-    /// 汽水曲风分类的歌曲结果（没有歌单广场时出歌曲）。
+    /// 曲风分类的歌曲结果（歌单为空时出歌曲）。
     @Published var tracks: [Track] = []
     @Published var phase: Phase = .loading
     /// 每次新数据落地递增：视图据此做淡入过渡，保证刷新后
@@ -104,7 +103,6 @@ final class DiscoverViewModel: ObservableObject {
         var topOffset = 0
         var topTotal: Int?
         var lxPage = 1
-        var qishuiOffset = 0
         /// 本轮换周期内已展示过的 id：刷新优先取没出现过的，
         /// 连刷多轮尽量不重叠；周期回绕后重置。
         var shownItemIDs: Set<String> = []
@@ -593,26 +591,17 @@ final class DiscoverViewModel: ObservableObject {
         -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
         // 空结果的重试统一在 load() 里做，这里只取一次。
         // 刷新时把轮换代次传给目录层：官方广场分页/官方日推
-        // 窗口/汽水场景都按代次推进，连刷不重复同一批。
+        // 窗口都按代次推进，连刷不重复同一批。
         var next = state
         next.generation = rotating ? state.generation + 1 : state.generation
-        // 广场推荐走官方最新排序第一页（#123）：QQ order=2、
-        // 酷狗 t=7，刷新真重拉、新的在上；汽水场景卡保持
-        // 官方顺序，推荐流走 fresh。
+        // 广场推荐走官方最新排序第一页（#123）：QQ order=2，
+        // 刷新真重拉、新的在上。
         let content = await LXCatalogService.recommendedContent(
             platform: platform, limit: 30, variety: rotating, generation: next.generation,
             preferNewest: true)
-        if content.playlists.isEmpty, platform == .sd {
-            let feed = (try? await QishuiCatalogService.feed(
-                preference: rotating ? "fresh" : nil, limit: 30,
-                sessionCount: next.generation + 1)) ?? []
-            return ([], feed.isEmpty ? content.tracks : feed, next)
-        }
         let playlists = content.playlists
         LXCatalogService.logSection(platform, page: "发现", section: "推荐歌单",
-            endpoint: platform == .sd ? "/luna/pc/feed/mode"
-                : platform == .tx ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=1)"
-                : "yueku/v9/special/getSpecial(t=7,p=1)",
+            endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=1)",
             count: playlists.count)
         return (playlists.map(Item.playlist), [], next)
     }
@@ -629,23 +618,7 @@ final class DiscoverViewModel: ObservableObject {
 
     private func fetchFeatured(rotating: Bool, state: RotationState) async throws
         -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
-        if platform == .sd {
-            // 汽水没有精品歌单广场：精品位用官方发现页热歌
-            // （discover_top_song_list），保持官方顺序，刷新
-            // 真重拉第一批（#123），不再窗口轮换到旧批。
-            var next = state
-            next.generation = rotating ? state.generation + 1 : state.generation
-            let pool = await QishuiCatalogService.discoverTopTracks(limit: 90)
-            if pool.isEmpty {
-                return try await fetchGenre(keyword: "精品", rotating: rotating, state: state)
-            }
-            let windowed = Array(pool.prefix(30))
-            next.cycleReset = false
-            LXCatalogService.logSection(.sd, page: "发现", section: "精品歌单",
-                endpoint: "/luna/pc/discover(discover_top_song_list)", count: windowed.count)
-            return ([], windowed, next)
-        }
-        // QQ/酷狗没有网易云式精品歌单官方分类：精品位派生自
+        // QQ 没有网易云式精品歌单官方分类：精品位派生自
         // 官方歌单广场最新排序第一页（#123），刷新真重拉、
         // 新的在上，不再分页轮换到旧批。
         let sorted = try await LXCatalogService.sortedSonglists(
@@ -656,9 +629,7 @@ final class DiscoverViewModel: ObservableObject {
         next.lxPage = 1
         next.cycleReset = false
         LXCatalogService.logSection(platform, page: "发现", section: "精品歌单",
-            endpoint: platform == .tx
-                ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=1)"
-                : "yueku/v9/special/getSpecial(t=7,p=1)",
+            endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=1)",
             count: sorted.count)
         return (sorted.map(Item.playlist), [], next)
     }
@@ -667,23 +638,10 @@ final class DiscoverViewModel: ObservableObject {
         -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
         var next = state
         next.generation = rotating ? state.generation + 1 : state.generation
-        if platform == .sd {
-            // 汽水曲风走官方搜索：刷新真重拉第一批（#123），
-            // 不再 offset 轮换到旧批。
-            // 失败上抛走 load() 的重试/失败提示，不吞成空列表
-            // 静默冒充「暂无内容」（#125）。
-            let songs = try await QishuiCatalogService.search(
-                keyword, limit: 30, offset: 0)
-            next.qishuiOffset = 0
-            next.cycleReset = false
-            LXCatalogService.logSection(.sd, page: "发现", section: "分类歌曲·\(keyword)",
-                endpoint: "/luna/pc/search/track(q=\(keyword),cursor=0)", count: songs.count)
-            return ([], songs, next)
-        }
         // 曲风分类走官方分类数据最新排序（#123）：QQ 按官方
         // 歌单标签走广场 order=2（tagSonglists，标签缺失时
-        // 退回官方搜索），酷狗走官方歌单搜索第一页。首屏
-        // 合并前两页（官方序不变），刷新真重拉第一页。
+        // 退回官方搜索）。首屏合并前两页（官方序不变），
+        // 刷新真重拉第一页。
         if !rotating, state.generation == 0 {
             var merged: [LXPlaylistSummary] = []
             var seen = Set<String>()
@@ -697,7 +655,7 @@ final class DiscoverViewModel: ObservableObject {
                 if batch.count < 30 { break }
             }
             LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
-                endpoint: platform == .tx ? "QQ 分类歌单（标签广场优先，实际路线见目录层日志）" : "酷狗分类歌单（乐库广场分类优先，实际路线见目录层日志）",
+                endpoint: "QQ 分类歌单（标签广场优先，实际路线见目录层日志）",
                 count: merged.count)
             return (merged.map(Item.playlist), [], next)
         }
@@ -707,7 +665,7 @@ final class DiscoverViewModel: ObservableObject {
         next.lxPage = 1
         next.cycleReset = false
         LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
-            endpoint: platform == .tx ? "QQ 分类歌单（标签广场优先，实际路线见目录层日志）" : "酷狗分类歌单（乐库广场分类优先，实际路线见目录层日志）",
+            endpoint: "QQ 分类歌单（标签广场优先，实际路线见目录层日志）",
             count: batch.count)
         return (batch.map(Item.playlist), [], next)
     }
@@ -855,8 +813,7 @@ struct DiscoverView: View {
             async let plaza: Void = model.refresh()
             await home.reload(loggedIn: account.isLoggedIn,
                               mode: settings.homeRecommendationMode,
-                              platform: settings.homeRecommendationPlatform,
-                              qishuiSessionRevision: 0)
+                              platform: settings.homeRecommendationPlatform)
             await plaza
             await loadDynamics(force: true)
         }
@@ -870,8 +827,7 @@ struct DiscoverView: View {
             async let plaza: Void = model.load(category: model.category)
             await home.load(loggedIn: account.isLoggedIn,
                             mode: settings.homeRecommendationMode,
-                            platform: settings.homeRecommendationPlatform,
-                            qishuiSessionRevision: 0)
+                            platform: settings.homeRecommendationPlatform)
             await plaza
             refreshChartCaches()
             refreshFavoriteSnapshots()
@@ -895,7 +851,7 @@ struct DiscoverView: View {
 
     // MARK: - 官方各平台音乐动态
 
-    /// 动态条目：四平台官方新专辑/新歌混合流（#121 定版，
+    /// 动态条目：网易云/QQ 官方新专辑/新歌混合流（#121 定版，
     /// 取代本周热议大卡）。数据全部来自各平台官方接口，
     /// 取不到的平台不出现、不编造。
     private struct MusicDynamicItem: Identifiable {
@@ -917,7 +873,7 @@ struct DiscoverView: View {
         let kind: Kind
         let title: String
         let subtitle: String
-        /// 四平台源头封面均为 String?（AlbumSummary.picUrl /
+        /// 两平台源头封面均为 String?（AlbumSummary.picUrl /
         /// Track.album.picUrl / LXAlbumSummary.coverURL），模型同存
         /// String?，显示与预取时经 String.resizedImageURL 转 URL?。
         let coverURL: String?
@@ -1110,27 +1066,21 @@ struct DiscoverView: View {
         async let netEaseSongsTask: [Track]? = try? await NeteaseAPI.personalizedNewSongs(limit: 8)
         async let qqAlbumsTask = LXCatalogService.newAlbums(platform: .tx, limit: 8)
         async let qqSongsTask = Self.newChartSongs(platform: .tx)
-        async let kgSongsTask = Self.newChartSongs(platform: .kg)
-        async let sdSongsTask = Self.newChartSongs(platform: .sd)
         let netEaseAlbumsResult = await netEaseAlbumsTask
         let netEaseSongsResult = await netEaseSongsTask
         let qqAlbums = await qqAlbumsTask
         let qqSongs = await qqSongsTask
-        let kgSongs = await kgSongsTask
-        let sdSongs = await sdSongsTask
         guard generation == dynamicsGeneration else { return }
         let netEaseAlbums = netEaseAlbumsResult ?? []
         let netEaseSongs = netEaseSongsResult ?? []
         // 网易云任一路抛错且本轮无新条目即算该平台失败
-        // （单路失败不整平台清空）；QQ/酷狗/汽水接口不抛
-        // 错、空即失败（无动态的平台旧条目为空，保留逻辑
-        // 自然不出现）。
+        // （单路失败不整平台清空）；QQ 接口不抛错、空即
+        // 失败（无动态的平台旧条目为空，保留逻辑自然
+        // 不出现）。
         let wyAnySourceFailed = netEaseAlbumsResult == nil || netEaseSongsResult == nil
         let wySucceeded = !wyAnySourceFailed
             || !netEaseAlbums.isEmpty || !netEaseSongs.isEmpty
         let txSucceeded = !qqAlbums.isEmpty || !qqSongs.isEmpty
-        let kgSucceeded = !kgSongs.isEmpty
-        let sdSucceeded = !sdSongs.isEmpty
 
         var wyItems: [MusicDynamicItem] = []
         for index in 0..<max(netEaseAlbums.count, netEaseSongs.count) {
@@ -1176,22 +1126,6 @@ struct DiscoverView: View {
                     track: track, menu: .track(track)))
             }
         }
-        let kgItems = kgSongs.map { track in
-            MusicDynamicItem(
-                id: "kg-song-\(track.playbackKey)", platform: .kg, kind: .song,
-                title: track.name, subtitle: track.artistNames,
-                coverURL: track.album.picUrl, timeText: nil,
-                destination: TrackMenuDestinations.albumDestination(for: track),
-                track: track, menu: .track(track))
-        }
-        let sdItems = sdSongs.map { track in
-            MusicDynamicItem(
-                id: "sd-song-\(track.playbackKey)", platform: .sd, kind: .song,
-                title: track.name, subtitle: track.artistNames,
-                coverURL: track.album.picUrl, timeText: nil,
-                destination: TrackMenuDestinations.albumDestination(for: track),
-                track: track, menu: .track(track))
-        }
         // 逐平台独立落地：本轮失败的平台保留其已有条目，
         // 成功平台用新数据替换；记录保留了旧条目的平台
         // 用于刷新提示。
@@ -1205,13 +1139,11 @@ struct DiscoverView: View {
         }
         let resolvedWY = resolved(wyItems, platform: .wy, succeeded: wySucceeded)
         let resolvedTX = resolved(txItems, platform: .tx, succeeded: txSucceeded)
-        let resolvedKG = resolved(kgItems, platform: .kg, succeeded: kgSucceeded)
-        let resolvedSD = resolved(sdItems, platform: .sd, succeeded: sdSucceeded)
 
-        // 四平台轮转混合：每轮各平台取一条，卡上平台标识
+        // 两平台轮转混合：每轮各平台取一条，卡上平台标识
         // 区分来源。
         var merged: [MusicDynamicItem] = []
-        var queues = [resolvedWY, resolvedTX, resolvedKG, resolvedSD]
+        var queues = [resolvedWY, resolvedTX]
         while merged.count < 24 {
             var progressed = false
             for index in queues.indices where !queues[index].isEmpty {
@@ -1240,7 +1172,7 @@ struct DiscoverView: View {
                             maxPixelSize: 1024)
     }
 
-    /// 官方新歌榜前 8 首（QQ/酷狗/汽水的新歌动态来源，
+    /// 官方新歌榜前 8 首（QQ 的新歌动态来源，
     /// 与推荐页新歌速递同口径）；无新歌榜的平台返回空。
     private static func newChartSongs(platform: LXCatalogPlatform) async -> [Track] {
         let charts = await LXCatalogService.officialToplists(platform: platform)
@@ -1632,7 +1564,7 @@ struct DiscoverView: View {
     @ViewBuilder
     private var plazaContent: some View {
         if !filteredPlazaTracks.isEmpty {
-            // 汽水曲风：没有歌单广场，直接出歌曲列表。
+            // 曲风歌曲结果：没有歌单时直接出歌曲列表。
             // contentGeneration 变化时整块淡入，刷新结果可见；
             // 刷新进行中旧内容原样保留（#123 不整页灰化），
             // 只靠下拉转圈表示进行中。

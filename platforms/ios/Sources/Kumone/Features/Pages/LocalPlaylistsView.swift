@@ -80,14 +80,9 @@ struct ImportedPlaylistCover: View {
         let key = raw.lowercased()
         let aliases: [String: LXCatalogPlatform] = [
             "wy": .wy, "netease": .wy, "网易云": .wy, "网易云音乐": .wy,
-            "kg": .kg, "kugou": .kg, "酷狗": .kg, "酷狗音乐": .kg,
-            "tx": .tx, "qq": .tx, "qq音乐": .tx, "qq 音乐": .tx,
-            "sd": .sd, "qishui": .sd, "汽水": .sd, "汽水音乐": .sd
+            "tx": .tx, "qq": .tx, "qq音乐": .tx, "qq 音乐": .tx
         ]
         if let platform = aliases[key] ?? aliases[raw] { return .catalog(platform) }
-        if raw == LXCatalogPlatform.sd.displayName || key == LXCatalogPlatform.sd.rawValue {
-            return .catalog(.sd)
-        }
         if let platform = LXCatalogPlatform.catalogueCases.first(where: {
             $0.displayName == raw || $0.rawValue == key
         }) {
@@ -97,14 +92,12 @@ struct ImportedPlaylistCover: View {
     }
 }
 
-/// 我喜欢的音乐: one tab per signed-in platform (网易云 / QQ 音乐 / 酷狗 / 汽水) plus 本地. Every tab
+/// 我喜欢的音乐: one tab per signed-in platform (网易云 / QQ 音乐) plus 本地. Every tab
 /// re-fetches its platform's liked list when opened, so all platforms stay in sync automatically.
 struct LikedSongsView: View {
     enum Source: String, CaseIterable, Identifiable {
         case netease = "网易云"
         case qq = "QQ 音乐"
-        case kugou = "酷狗"
-        case qishui = "汽水"
         case local = "本地"
         var id: String { rawValue }
 
@@ -112,8 +105,6 @@ struct LikedSongsView: View {
             switch self {
             case .netease: return .wy
             case .qq: return .tx
-            case .kugou: return .kg
-            case .qishui: return .sd
             case .local: return nil
             }
         }
@@ -126,11 +117,9 @@ struct LikedSongsView: View {
     @EnvironmentObject private var account: AccountStore
     private var player: PlayerService { PlayerService.shared }
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
-    @EnvironmentObject private var kugou: KugouSessionStore
     @Environment(\.openLogin) private var openLogin
 
     @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var qishui = QishuiSessionStore.shared
     @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
     @State private var source: Source?
     @State private var tracksBySource: [Source: [Track]] = [:]
@@ -159,8 +148,6 @@ struct LikedSongsView: View {
         var result: [Source] = []
         if account.isLoggedIn || MeloXNeteaseDirectClient.shared.isLoggedIn { result.append(.netease) }
         if qqMusic.isLoggedIn || qqMusic.cookie != nil { result.append(.qq) }
-        if kugou.isLoggedIn || kugou.cookie != nil { result.append(.kugou) }
-        if qishui.isLoggedIn || qishui.credential != nil { result.append(.qishui) }
         result.append(.local)
         return result
     }
@@ -336,15 +323,13 @@ struct LikedSongsView: View {
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
-        .task(id: "\(current.rawValue)-\(account.likedTrackIDs.count)-\(qqMusic.sessionRevision)-\(kugou.sessionRevision)-\(qishui.sessionRevision)") {
+        .task(id: "\(current.rawValue)-\(account.likedTrackIDs.count)-\(qqMusic.sessionRevision)") {
             await load(force: false)
         }
         .task {
             // 持有凭证但登录态尚未翻转的会话，进页主动刷新
             // （各 store 内单飞），让分区与数据尽快就位。
             if qqMusic.cookie != nil, !qqMusic.isLoggedIn { await qqMusic.refreshProfile() }
-            if kugou.cookie != nil, !kugou.isLoggedIn { await kugou.refreshProfile() }
-            if qishui.credential != nil, !qishui.isLoggedIn { await qishui.refreshProfile() }
         }
         #if os(iOS)
         .fullScreenCover(item: $previewImage) { image in
@@ -557,10 +542,6 @@ struct LikedSongsView: View {
                 fetched = try await neteaseTracks()
             case .qq:
                 fetched = try await qqTracks()
-            case .kugou:
-                fetched = try await kugouTracks()
-            case .qishui:
-                fetched = try await qishuiTracks()
             case .local:
                 fetched = []
             }
@@ -630,63 +611,6 @@ struct LikedSongsView: View {
         #endif
     }
 
-    /// 酷狗's liked songs are the cloud list named 我喜欢.
-    private func kugouTracks() async throws -> [Track] {
-        #if os(iOS)
-        guard let cookie = await kugou.cookieWithDevice() else { throw FetchError.notSignedIn }
-        let likedID: String?
-        var shareID = ""
-        let account = PlaylistAccountFingerprint.cookie(platform: .kg, cookie: cookie)
-        if let entry = await MainActor.run(body: {
-            PlatformPlaylistListCache.shared.entry(platform: .kg, account: account)
-        }) {
-            likedID = entry.summaries.first(where: { $0.name.contains("我喜欢") })?.id
-                ?? entry.summaries.first?.id
-            // LX 摘要 ID 是 `id_<specialid>` 形态，剥前缀即分享 ID。
-            if let likedID {
-                shareID = likedID.hasPrefix("id_") ? String(likedID.dropFirst(3)) : likedID
-            }
-        } else {
-            let lists = try await KugouAPI.shared.userPlaylists(cookie: cookie)
-            let liked = lists.first(where: { $0.name.contains("我喜欢") }) ?? lists.first
-            likedID = liked?.id
-            shareID = liked?.shareSpecialID ?? ""
-        }
-        guard let likedID else { return [] }
-        likedPlaylistIDs[.kugou] = shareID
-        let rows = try await KugouAPI.shared.cloudPlaylistSongs(id: likedID, cookie: cookie)
-        return rows.compactMap { AccountPlaylistsView.kugouTrack($0) }
-        #else
-        return []
-        #endif
-    }
-
-    /// 汽水's liked songs are the account list flagged `isLiked`
-    /// （我喜欢的音乐）; the liked playlist id resolves from the
-    /// shared list cache when available, mirroring QQ/酷狗.
-    private func qishuiTracks() async throws -> [Track] {
-        #if os(iOS)
-        guard let credential = await qishui.restoredCredential() else { throw FetchError.notSignedIn }
-        let account = PlaylistAccountFingerprint.qishui(userId: credential.userId)
-        let liked: (id: String, ownerId: String)?
-        if let entry = await MainActor.run(body: {
-            PlatformPlaylistListCache.shared.entry(platform: .sd, account: account)
-        }), let summary = entry.summaries.first(where: \.isLiked) {
-            liked = (summary.id, summary.ownerId)
-        } else {
-            let lists = try await QishuiCatalogService.myPlaylists(credential: credential)
-            liked = lists.first(where: \.isLiked).map { ($0.id, $0.ownerId) }
-        }
-        guard let liked else { return [] }
-        likedPlaylistIDs[.qishui] = liked.id
-        return try await QishuiCatalogService.playlistDetail(
-            id: liked.id, ownerId: liked.ownerId, limit: 1000,
-            credential: credential, playlistType: 1
-        ).tracks
-        #else
-        return []
-        #endif
-    }
 }
 
 struct ImportPlaylistSheet: View {
@@ -706,7 +630,7 @@ struct ImportPlaylistSheet: View {
                         .font(AppFont.font(.body))
                         .overlay(alignment: .topLeading) {
                             if input.isEmpty {
-                                Text("粘贴任意支持平台的歌单链接，或粘贴包含链接的整段文字。也支持其他音乐软件导出的歌单 JSON；网易云、QQ 和酷狗歌曲会保留原平台标识，并由已选 LX 音源负责播放。")
+                                Text("粘贴任意支持平台的歌单链接，或粘贴包含链接的整段文字。也支持其他音乐软件导出的歌单 JSON；网易云和 QQ 歌曲会保留原平台标识，并由已选 LX 音源负责播放。")
                                     .foregroundStyle(.tertiary)
                                     .padding(.top, 8)
                                     .padding(.trailing, 8)
@@ -714,13 +638,6 @@ struct ImportPlaylistSheet: View {
                                     .allowsHitTesting(false)
                             }
                         }
-                }
-
-                Section("汽水音乐") {
-                    Text("仅支持导入汽水音乐公开歌单。导入会读取完整曲目列表；播放、歌词和音质统一交给你已启用的 LX 音源，不再调用内置汽水播放接口。")
-                        .font(AppFont.font(.footnote))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Section {
@@ -744,7 +661,7 @@ struct ImportPlaylistSheet: View {
                 }
 
                 Section("说明") {
-                    Text("歌单只保存到本机，不会修改原音乐软件。支持网易云、QQ 和酷狗的公开歌单链接，也支持从分享文本中自动识别链接及导入 JSON。在线目录只读取公开信息，实际播放仍使用你自己添加的 LX 音源。")
+                    Text("歌单只保存到本机，不会修改原音乐软件。支持网易云和 QQ 的公开歌单链接，也支持从分享文本中自动识别链接及导入 JSON。在线目录只读取公开信息，实际播放仍使用你自己添加的 LX 音源。")
                         .font(AppFont.font(.footnote))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1026,10 +943,8 @@ struct LocalPlaylistDetailView: View {
         switch source {
         case "netease", "wy":
             return playlist.name.hasSuffix("喜欢的音乐")
-        case "qq", "tx", "kugou", "kg":
+        case "qq", "tx":
             return playlist.name == "我喜欢"
-        case "qishui", "sd":
-            return playlist.name == "我喜欢" || playlist.name.hasSuffix("喜欢的音乐")
         default:
             return false
         }

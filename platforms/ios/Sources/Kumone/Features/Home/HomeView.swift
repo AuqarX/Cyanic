@@ -299,7 +299,7 @@ final class HomeViewModel: ObservableObject {
     /// 部分分区加载失败时的页面提示（整页仍有内容时展示）。
     @Published var lxSectionError: String?
     /// 下拉刷新代次：每次手动刷新递增，各分区据此推进官方
-    /// 分页/窗口/场景轮换；汽水独立分区的视图也靠它重拉。
+    /// 分页/窗口轮换。
     @Published private(set) var refreshGeneration = 0
 
     /// LX 官方排行榜分页区实际展示的榜：已拉到预览的官方榜（最多 6 个）。
@@ -327,7 +327,6 @@ final class HomeViewModel: ObservableObject {
         let loggedIn: Bool
         let mode: HomeRecommendationMode
         let platform: LXCatalogPlatform
-        let qishuiSessionRevision: Int
     }
 
     private var activeRequest: LoadRequest?
@@ -476,8 +475,7 @@ final class HomeViewModel: ObservableObject {
         HomeRecommendationCache.Key(
             loggedIn: request.loggedIn,
             mode: request.mode.rawValue,
-            platform: request.platform.rawValue,
-            qishuiSessionRevision: request.qishuiSessionRevision
+            platform: request.platform.rawValue
         )
     }
 
@@ -562,10 +560,8 @@ final class HomeViewModel: ObservableObject {
     }
 
     func load(loggedIn: Bool, mode: HomeRecommendationMode,
-              platform: LXCatalogPlatform,
-              qishuiSessionRevision: Int = 0) async {
-        let request = LoadRequest(loggedIn: loggedIn, mode: mode, platform: platform,
-                                  qishuiSessionRevision: qishuiSessionRevision)
+              platform: LXCatalogPlatform) async {
+        let request = LoadRequest(loggedIn: loggedIn, mode: mode, platform: platform)
         let requestKey = cacheKey(for: request)
 
         // Apply a source-specific snapshot before starting a request. This is
@@ -798,20 +794,6 @@ final class HomeViewModel: ObservableObject {
                 }
             }
             guard generation == loadGeneration else { return }
-            // 汽水的场景歌单解析失败时，用官方歌曲流补上「推荐歌曲」。
-            if platform == .sd, recommendTracks.isEmpty {
-                let start = Date()
-                let fallback = await QishuiCatalogService.freshRecommendedTracks(
-                    limit: 30, generation: rotation)
-                guard generation == loadGeneration else { return }
-                logLoadTiming("汽水歌曲流补位", since: start, count: fallback.count)
-                if !fallback.isEmpty {
-                    recommendTracks = NotInterestedStore.shared.filterTracks(fallback)
-                    dailyFirstCover = recommendTracks.first?.album.picUrl
-                        ?? contentPlaylists.first?.coverURL
-                }
-                markCoreReadyIfNeeded()
-            }
 
             corePending = false
             let coreHasContent = !recommendTracks.isEmpty
@@ -1084,8 +1066,7 @@ final class HomeViewModel: ObservableObject {
     }
 
     func reload(loggedIn: Bool, mode: HomeRecommendationMode,
-                platform: LXCatalogPlatform,
-                qishuiSessionRevision: Int = 0) async {
+                platform: LXCatalogPlatform) async {
         if let activeRequest {
             recommendationCache.invalidate(cacheKey(for: activeRequest))
         }
@@ -1099,8 +1080,7 @@ final class HomeViewModel: ObservableObject {
         // 下拉刷新不清空页面：旧内容保持上屏，新数据逐区落地
         // 替换（官方换批口径不变）；整轮失败时回滚到这份快照。
         // 请求键变化（切平台后刷新）时旧内容属于旧来源，仍清空。
-        let request = LoadRequest(loggedIn: loggedIn, mode: mode, platform: platform,
-                                  qishuiSessionRevision: qishuiSessionRevision)
+        let request = LoadRequest(loggedIn: loggedIn, mode: mode, platform: platform)
         if activeRequest == request, hasDisplayedContent {
             refreshFallback = makeSnapshot()
         } else {
@@ -1110,8 +1090,7 @@ final class HomeViewModel: ObservableObject {
             state = .idle
         }
         lastLoadedAt = nil
-        await load(loggedIn: loggedIn, mode: mode, platform: platform,
-                   qishuiSessionRevision: qishuiSessionRevision)
+        await load(loggedIn: loggedIn, mode: mode, platform: platform)
     }
 
     private func loadRadarPlaylists(generation: Int) async {
@@ -1314,9 +1293,7 @@ final class HomeViewModel: ObservableObject {
         lxChartPreviews = lxChartPreviews.merging(
             fetched.mapValues { Array($0.prefix(3)) }) { _, new in new }
         LXCatalogService.logSection(platform, page: "推荐", section: "排行榜预览",
-            endpoint: platform == .tx
-                ? "musicToplist.ToplistInfoServer/GetDetail"
-                : platform == .kg ? "mobilecdnbj.kugou.com/api/v3/rank/song" : "/luna/pc/charts/{id}",
+            endpoint: "musicToplist.ToplistInfoServer/GetDetail",
             count: fetched.values.reduce(0) { $0 + min($1.count, 3) })
         if let newSongChart = charts.first(where: { $0.name.contains("新歌") }),
            let tracks = fetched[newSongChart.id], !tracks.isEmpty {
@@ -1351,10 +1328,7 @@ final class HomeViewModel: ObservableObject {
             !NotInterestedStore.shared.isPlaylistFiltered(platform: $0.source, id: $0.id)
         }, lxHotPlaylists)
         LXCatalogService.logSection(platform, page: "推荐", section: "最新歌单",
-            endpoint: platform == .tx
-                ? "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=\(hotPage))"
-                : platform == .kg ? "yueku/v9/special/getSpecial(t=7,p=\(hotPage))"
-                : "/luna/pc/search/playlist(最新,page=\(hotPage))",
+            endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=\(hotPage))",
             count: lxHotPlaylists.count)
         return failures
     }
@@ -1372,8 +1346,8 @@ final class HomeViewModel: ObservableObject {
         guard generation == loadGeneration else { return }
         lxNewAlbums = keptIfEmpty(albums, lxNewAlbums)
         if artists.isEmpty {
-            // 无官方歌手列表接口的平台（汽水）：从本轮
-            // 官方推荐歌曲的歌手派生，数据仍是该平台真实目录。
+            // 官方歌手列表为空时：从本轮官方推荐歌曲的
+            // 歌手派生，数据仍是该平台真实目录。
             artists = Self.derivedArtists(from: recommendTracks, platform: platform)
             LXCatalogService.logSection(platform, page: "推荐", section: "推荐歌手",
                 endpoint: "无官方接口,派生自官方推荐歌曲歌手", count: artists.count)
@@ -1419,7 +1393,7 @@ final class HomeViewModel: ObservableObject {
             for artist in track.artists where !artist.name.isEmpty {
                 guard seen.insert(artist.name).inserted else { continue }
                 result.append(LXCatalogService.LXArtistSummary(
-                    id: platform == .sd && artist.id > 0 ? String(artist.id) : "name:\(artist.name)",
+                    id: "name:\(artist.name)",
                     name: artist.name,
                     avatarURL: artist.picUrl ?? track.album.picUrl,
                     source: platform))
@@ -1668,8 +1642,7 @@ struct HomeView: View {
         if force {
             await model.reload(loggedIn: account.isLoggedIn,
                                mode: settings.homeRecommendationMode,
-                               platform: settings.homeRecommendationPlatform,
-                               qishuiSessionRevision: 0)
+                               platform: settings.homeRecommendationPlatform)
         } else {
             // 冷启动/切回首页时先等首帧上屏再发网络请求：
             // 首帧只渲染骨架与缓存数据，刷新在帧后异步进行。
@@ -1677,8 +1650,7 @@ struct HomeView: View {
             await StartupTiming.waitForFirstFrame()
             await model.load(loggedIn: account.isLoggedIn,
                              mode: settings.homeRecommendationMode,
-                             platform: settings.homeRecommendationPlatform,
-                             qishuiSessionRevision: 0)
+                             platform: settings.homeRecommendationPlatform)
         }
         // 功能卡轮播封面与官方关注歌手是装饰性/分区数据：
         // 后台补齐即可，不阻塞本轮加载完成。
@@ -3295,59 +3267,4 @@ private func echoCoverURLs(from tracks: [Track], limit: Int = 8) -> [URL] {
         if urls.count >= limit { break }
     }
     return urls
-}
-
-/// 汽水推荐页的风格分区：华语精选走官方搜索（刷新时轮换
-/// cursor 取下一批），新歌速递走官方新歌榜（chartName 非空
-/// 时）。task 绑 refreshToken：下拉刷新真重拉官方接口，
-/// 不再因「已有数据」短路而永远停在首屏那批。
-struct QishuiDiscoverySection: View {
-    let keyword: String
-    let title: String
-    var refreshToken: Int = 0
-    var chartName: String?
-    @State private var tracks: [Track] = []
-
-    var body: some View {
-        Group {
-            if !tracks.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .center, spacing: 8) {
-                        Text(title)
-                            .font(AppFont.font(.title2, weight: .semibold))
-                        #if os(iOS)
-                        TrackBatchDownloadButton(tracks: tracks)
-                        #endif
-                    }
-                    .padding(.horizontal, Theme.Layout.contentInset)
-                    TrackListView(tracks: tracks, showsSummary: false, showsBatchDownload: false)
-                        .padding(.horizontal, Theme.Layout.contentInset - 10)
-                }
-                .padding(.top, 10)
-            }
-        }
-        .task(id: "\(keyword)-\(refreshToken)") {
-            let loaded = await loadTracks()
-            // 新数据落地才替换；刷新失败保留旧内容，不闪空。
-            if !loaded.isEmpty { tracks = loaded }
-        }
-    }
-
-    private func loadTracks() async -> [Track] {
-        if let chartName {
-            let charts = await QishuiCatalogService.charts(bypassCache: refreshToken > 0)
-            if let chart = charts.first(where: { $0.name.contains(chartName) }),
-               let detail = try? await QishuiCatalogService.chartTracks(id: chart.id, limit: 20) {
-                LXCatalogService.logSection(.sd, page: "推荐", section: title,
-                    endpoint: "/luna/pc/charts/\(chart.id)(\(chart.name))", count: detail.tracks.count)
-                return detail.tracks
-            }
-        }
-        let offset = (refreshToken % 4) * 20
-        let searched = (try? await QishuiCatalogService.search(
-            keyword, limit: 20, offset: offset)) ?? []
-        LXCatalogService.logSection(.sd, page: "推荐", section: title,
-            endpoint: "/luna/pc/search/track(q=\(keyword),cursor=\(offset))", count: searched.count)
-        return searched
-    }
 }

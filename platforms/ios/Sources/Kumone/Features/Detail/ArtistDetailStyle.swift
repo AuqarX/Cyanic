@@ -297,7 +297,7 @@ extension EnvironmentValues {
 /// 所有歌手详情页共用的背景：由当前歌手照片生成。
 /// 照片模糊铺满整页给页面染色，取色渐变垫底，再压一层深色融合，
 /// Hero 里的清晰照片底部渐隐到这层背景上，没有矩形边界、
-/// 没有固定色背景。网易版与 LX 版（QQ/酷狗/汽水等）
+/// 没有固定色背景。网易版与 LX 版（QQ 等）
 /// 都走这里，入口不同、背景规则一致。
 struct ArtistFusedBackground: View {
     let imageURL: URL?
@@ -1443,8 +1443,8 @@ struct ArtistAllSongsView: View {
     @State private var exhausted = false
     @State private var didSeed = false
     /// 分页偏移独立累计（build126 复核）：按已请求页的
-    /// 原始条数推进，不与去重后的展示计数绑定——酷狗
-    /// 页内重复曲目被去重后 offset 变非整页倍数会重拉
+    /// 原始条数推进，不与去重后的展示计数绑定——页内
+    /// 重复曲目被去重后 offset 变非整页倍数会重拉
     /// 第一页并误判耗尽。
     @State private var nextOffset = 0
 
@@ -1463,7 +1463,7 @@ struct ArtistAllSongsView: View {
                     HStack {
                         // 计数口径（build127）：分页未耗尽显示
                         // 官方总量；耗尽后显示实际加载数
-                        // （酷狗列表含版本行与官方 songcount
+                        // （列表含版本行与官方 songcount
                         // 口径差时以实际为准，不编数）；无
                         // 官方总量显示已加载数。
                         Text(verbatim: exhausted
@@ -1571,7 +1571,7 @@ struct ArtistAllSongsView: View {
         // 判耗尽会第二页误停；rawCount==0 但有曲目时
         // 回退解析条数防死循环。耗尽只认加载器判定
         // （空页/不足页/more=false），不再以 nextOffset
-        // >= total 强制截断（酷狗列表行数可多于官方
+        // >= total 强制截断（列表行数可多于官方
         // songcount，截断会丢版本行尾部）。
         nextOffset += page.rawCount > 0 ? page.rawCount : page.tracks.count
         if let total = page.total { loadedTotal = total }

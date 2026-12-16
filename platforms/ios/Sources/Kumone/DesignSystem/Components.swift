@@ -168,7 +168,7 @@ struct PlayCountBadge: View {
 }
 
 struct VIPBadge: View {
-    /// 1 = 普通 VIP，2 = SVIP（汽水这类「必须会员才能听」的版权歌）。
+    /// 1 = 普通 VIP，2 = SVIP（「必须会员才能听」的版权歌）。
     var level: Int = 1
 
     private var isSVIP: Bool { level >= 2 }

@@ -4,14 +4,12 @@ import WebKit
 
 enum ProviderWebLoginKind: String, Identifiable {
     case qqMusic
-    case kugou
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .qqMusic: return "QQ 音乐"
-        case .kugou: return "酷狗音乐"
         }
     }
 
@@ -21,7 +19,6 @@ enum ProviderWebLoginKind: String, Identifiable {
         // fallback on the live QQ Music entry page; the primary iOS button
         // uses QQMusicQRCodeLoginSheet and does not depend on this route.
         case .qqMusic: return URL(string: "https://y.qq.com/")!
-        case .kugou: return URL(string: "https://m3ws.kugou.com/loginReg.php?act=login")!
         }
     }
 
@@ -29,24 +26,10 @@ enum ProviderWebLoginKind: String, Identifiable {
         let value = domain.lowercased()
         switch self {
         case .qqMusic: return value.contains("qq.com")
-        case .kugou: return value.contains("kugou.com")
         }
     }
 
-    /// Adds the 	oken / userid fields the Kugou client code expects when the web page
-    /// only provided 	 / KugooID.
-    func normalized(_ header: String) -> String {
-        guard self == .kugou else { return header }
-        var values: [String: String] = [:]
-        for item in header.split(separator: ";") {
-            let pair = item.split(separator: "=", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
-            if pair.count == 2 { values[pair[0].lowercased()] = pair[1] }
-        }
-        var result = header
-        if values["token"] == nil, let t = values["t"], t.count >= 24 { result += "; token=\(t)" }
-        if values["userid"] == nil, let id = values["kugooid"] { result += "; userid=\(id)" }
-        return result
-    }
+    func normalized(_ header: String) -> String { header }
 
     func looksLoggedIn(_ header: String) -> Bool {
         let values = header.split(separator: ";").reduce(into: [String: String]()) { result, item in
@@ -65,13 +48,6 @@ enum ProviderWebLoginKind: String, Identifiable {
             let openID = values["psrf_qqopenid"] ?? ""
             return (!uin.isEmpty && uin != "0" && !credential.isEmpty) ||
                 (!credential.isEmpty && !openID.isEmpty)
-        case .kugou:
-            // The web page keeps the login token in the short cookie 	 (next to KugooID).
-            let webToken = (values["t"] ?? "").count >= 24 ? (values["t"] ?? "") : ""
-            let token = values["token"] ?? values["login_token"] ?? values["kugou_token"] ?? values["kg_token"] ?? webToken
-            let identity = values["userid"] ?? values["user_id"] ?? values["kugooid"]
-                ?? values["kugoo_id"] ?? values["kg_mid"] ?? values["mid"] ?? ""
-            return !token.isEmpty && !identity.isEmpty && identity != "0"
         }
     }
 }
@@ -190,8 +166,7 @@ struct ProviderWebLoginSheet: View {
     /// Polls the cookie store for up to `settleSeconds`, merging every
     /// snapshot (later non-empty values win per name, broad-domain
     /// values preferred), and returns early once the QQ ptlogin keys
-    /// (p_skey or skey) are present. For non-QQ providers this is a
-    /// single read.
+    /// (p_skey or skey) are present.
     @MainActor
     private func settledCookieHeader(from store: WKHTTPCookieStore, settleSeconds: Double,
                                      initial: String = "") async -> String {
@@ -204,7 +179,6 @@ struct ProviderWebLoginSheet: View {
             }
             let header = merged.sorted { $0.key < $1.key }
                 .map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
-            if provider != .qqMusic { return header }
             // Nothing to settle for until a music credential exists.
             if !provider.looksLoggedIn(header) { return header }
             if !(merged["p_skey"] ?? "").isEmpty || !(merged["skey"] ?? "").isEmpty {
@@ -288,7 +262,7 @@ private struct ProviderWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        // QQ/Kugou phone-login flows use redirects and local storage
+        // QQ phone-login flows use redirects and local storage
         // before setting the final account cookie. A persistent app-local store
         // is required for those flows to survive the redirect. The actual
         // playback clients still receive only the normalized cookie header.

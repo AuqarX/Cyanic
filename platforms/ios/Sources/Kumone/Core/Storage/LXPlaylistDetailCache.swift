@@ -39,11 +39,6 @@ enum PlaylistAccountFingerprint {
         uid.map { "wy:\($0)" } ?? "wy:anon"
     }
 
-    static func qishui(userId: String?) -> String {
-        let trimmed = userId?.trimmingCharacters(in: .whitespaces) ?? ""
-        return trimmed.isEmpty ? "sd:anon" : "sd:\(trimmed)"
-    }
-
     static func cookie(platform: LXCatalogPlatform, cookie: String?) -> String {
         guard let cookie, !cookie.isEmpty else { return "\(platform.rawValue):anon" }
         var fields: [String: String] = [:]
@@ -56,7 +51,6 @@ enum PlaylistAccountFingerprint {
         let stableKeys: [String]
         switch platform {
         case .tx: stableKeys = ["qqmusic_uin", "uin", "wxuin", "loginuin", "p_uin"]
-        case .kg: stableKeys = ["userid", "user_id", "kugooid"]
         default: stableKeys = ["userid", "user_id", "uin"]
         }
         for key in stableKeys {
@@ -119,7 +113,8 @@ enum PlaylistLoadConcurrency {
 // MARK: - Platform playlist list cache (「我的」 sections)
 
 /// One account playlist as the 「我的」 sections need it, platform
-/// agnostic. `ownerId` / `isLiked` only carry meaning for Qishui.
+/// agnostic. `ownerId` / `isLiked` carry meaning only for
+/// platforms whose playlist rows expose them.
 struct CachedPlaylistSummary: Hashable, Sendable {
     let id: String
     let name: String
@@ -205,7 +200,7 @@ final class PlatformPlaylistListCache {
 ///
 /// A source-owned playlist can take several network requests to resolve. Keep
 /// the last successful detail keyed by platform, source-owned ID and the
-/// signed-in account, so a QQ/Kugou/Qishui ID can never collide with a
+/// signed-in account, so a QQ ID can never collide with a
 /// NetEase ID and one account's private playlist never paints for another.
 @MainActor
 final class LXPlaylistDetailCache {
@@ -292,7 +287,7 @@ final class NeteasePlaylistDetailCache {
     }
 }
 
-// MARK: - Account playlist tracks cache (Kugou / Qishui detail pages)
+// MARK: - Account playlist tracks cache (account detail pages)
 
 /// Session cache for the track lists behind `AccountPlaylistTracksView`.
 /// Callers build the key from platform + account fingerprint +

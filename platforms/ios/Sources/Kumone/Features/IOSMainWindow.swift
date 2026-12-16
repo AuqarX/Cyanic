@@ -9,8 +9,6 @@ public struct IOSMainWindow: View {
     @StateObject private var account = AccountStore.shared
     @StateObject private var settings = SettingsManager.shared
     @StateObject private var qqMusic = QQMusicSessionStore.shared
-    @StateObject private var kugou = KugouSessionStore.shared
-    @StateObject private var qishui = QishuiSessionStore.shared
     @StateObject private var feedback = FeedbackCenter.shared
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
@@ -72,7 +70,6 @@ public struct IOSMainWindow: View {
             .environmentObject(account)
             .environmentObject(settings)
             .environmentObject(qqMusic)
-            .environmentObject(kugou)
             .environmentObject(feedback)
             // MeloX 歌词体系的 @Observable 环境在 App 根注入一份（镜像
             // MeloX 在 App 根注入 AppSettings 的做法）：任何 sheet、
@@ -223,8 +220,7 @@ public struct IOSMainWindow: View {
             await HomeViewModel.shared.load(
                 loggedIn: account.isLoggedIn,
                 mode: settings.homeRecommendationMode,
-                platform: settings.homeRecommendationPlatform,
-                qishuiSessionRevision: 0
+                platform: settings.homeRecommendationPlatform
             )
         }
 
@@ -404,8 +400,6 @@ public struct IOSMainWindow: View {
         switch padHomePlatform {
         case .wy: avatar = account.isLoggedIn ? account.profile?.avatarUrl : nil
         case .tx: avatar = qqMusic.isLoggedIn ? qqMusic.avatarURL : nil
-        case .kg: avatar = kugou.isLoggedIn ? kugou.avatarURL : nil
-        case .sd: avatar = qishui.isLoggedIn ? qishui.avatarURL : nil
         default: avatar = nil
         }
         return avatar?.resizedImageURL(160)
@@ -627,8 +621,6 @@ public struct IOSMainWindow: View {
         switch padHomePlatform {
         case .wy: return "wy-\(account.createdPlaylists.count)-\(account.subscribedPlaylists.count)"
         case .tx: return "tx-\(qqMusic.isLoggedIn)-\(qqMusic.sessionRevision)"
-        case .kg: return "kg-\(kugou.isLoggedIn)-\(kugou.sessionRevision)"
-        case .sd: return "sd-\(qishui.isLoggedIn)-\(qishui.sessionRevision)"
         default: return "none"
         }
     }
@@ -646,31 +638,6 @@ public struct IOSMainWindow: View {
             padPlatformPlaylists = lists.prefix(5).map {
                 PadPlaylistItem(id: "tx-\($0.id)", name: $0.name,
                                 destination: .lxPlaylist(source: .tx, id: $0.id))
-            }
-        case .kg:
-            guard kugou.isLoggedIn,
-                  let cookie = await kugou.cookieWithDevice(),
-                  let lists = try? await KugouAPI.shared.userPlaylists(cookie: cookie) else {
-                guard !Task.isCancelled else { return }
-                padPlatformPlaylists = []
-                return
-            }
-            guard !Task.isCancelled else { return }
-            padPlatformPlaylists = lists.prefix(5).map {
-                PadPlaylistItem(id: "kg-\($0.id)", name: $0.name,
-                                destination: .lxPlaylist(source: .kg, id: $0.id))
-            }
-        case .sd:
-            guard qishui.isLoggedIn, let credential = qishui.credential,
-                  let lists = try? await QishuiCatalogService.myPlaylists(credential: credential) else {
-                guard !Task.isCancelled else { return }
-                padPlatformPlaylists = []
-                return
-            }
-            guard !Task.isCancelled else { return }
-            padPlatformPlaylists = lists.prefix(5).map {
-                PadPlaylistItem(id: "sd-\($0.id)", name: $0.name,
-                                destination: .lxPlaylist(source: .sd, id: $0.id))
             }
         default:
             guard !Task.isCancelled else { return }
@@ -705,9 +672,7 @@ public struct IOSMainWindow: View {
             return .playlist(id)
         }
         switch source {
-        case "kg", "kugou": return .lxPlaylist(source: .kg, id: item.providerID)
         case "tx", "qq", "qqmusic", "qq-music": return .lxPlaylist(source: .tx, id: item.providerID)
-        case "sd", "soda", "qishui": return .lxPlaylist(source: .sd, id: item.providerID)
         default: return nil
         }
     }

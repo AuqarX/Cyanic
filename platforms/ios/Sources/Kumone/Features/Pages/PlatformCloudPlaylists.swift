@@ -5,7 +5,7 @@ import SwiftUI
 /// the formatter is never mutated after creation.
 private let sharedRelativeDateFormatter = RelativeDateTimeFormatter()
 
-/// One account playlist of a platform (QQ 音乐 / 酷狗) that can be
+/// One account playlist of QQ 音乐 that can be
 /// mirrored into the local playlist page, exactly like the NetEase cloud playlists.
 struct CloudPlaylistItem: Identifiable, Sendable {
     let id: String

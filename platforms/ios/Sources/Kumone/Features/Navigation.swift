@@ -81,12 +81,11 @@ enum SidebarItem: Hashable {
     case playlist(Int)
 }
 
-/// 账号云歌单路由（酷狗/汽水走账号云歌单页，QQ 走账号
-/// 歌单页的 LX 取数构造）：视图型 NavigationLink 在 path
-/// 驱动的栈里是匿名 push，后续 value 追加会被插到它下面
-/// （#123 栈序错位根因），故账号歌单也收进 Destination
-/// 统一走 value 导航。shareID 为官方分享 special id
-/// （酷狗），为空时分享回退文本。
+/// 账号云歌单路由（QQ 走账号歌单页的 LX 取数构造）：
+/// 视图型 NavigationLink 在 path 驱动的栈里是匿名 push，
+/// 后续 value 追加会被插到它下面（#123 栈序错位根因），
+/// 故账号歌单也收进 Destination 统一走 value 导航。
+/// shareID 为官方分享 id，为空时分享回退文本。
 struct AccountPlaylistRoute: Hashable {
     let platform: LXCatalogPlatform
     let id: String
@@ -130,7 +129,6 @@ enum Destination: Hashable {
     case listeningRank(LXCatalogPlatform)
     case listeningReport
     case providerProfile(LXCatalogPlatform)
-    case qishuiRecents(tracks: [Track])
     case homePlaylistsAll
     case likedSimilarAll
     case followedArtistsAll(LXCatalogPlatform)
@@ -174,7 +172,7 @@ enum Destination: Hashable {
              .search, .localPlaylists, .neteaseSocial, .neteaseUser,
              .neteaseAccountPlaylists, .accountPlaylists,
              .platformPlaylistsAll, .providerProfile,
-             .qishuiRecents, .homePlaylistsAll, .likedSimilarAll,
+             .homePlaylistsAll, .likedSimilarAll,
              .followedArtistsAll, .artistAllSongs, .artistAlbums,
              .lxArtistAllSongs:
             return nil
@@ -229,19 +227,17 @@ private struct LibraryZoomSourceModifier: ViewModifier {
 struct ProviderProfileStatusView: View {
     let platform: LXCatalogPlatform
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
-    @EnvironmentObject private var kugou: KugouSessionStore
     @State private var loading = false
-    private var isQQ: Bool { platform == .tx }
-    private var loggedIn: Bool { isQQ ? qqMusic.isLoggedIn : kugou.isLoggedIn }
+    private var loggedIn: Bool { qqMusic.isLoggedIn }
 
     var body: some View {
         List {
             if loggedIn {
                 Section("账号资料") {
-                    if let name = isQQ ? qqMusic.profileName : kugou.profileName { Text(name) }
-                    if let count = isQQ ? qqMusic.follows : kugou.follows { Text("关注：\(count)") }
-                    if let count = isQQ ? qqMusic.fans : kugou.fans { Text("粉丝：\(count)") }
-                    if let error = isQQ ? qqMusic.profileError : kugou.profileError {
+                    if let name = qqMusic.profileName { Text(name) }
+                    if let count = qqMusic.follows { Text("关注：\(count)") }
+                    if let count = qqMusic.fans { Text("粉丝：\(count)") }
+                    if let error = qqMusic.profileError {
                         Text(error).foregroundStyle(.secondary)
                     }
                     Button(loading ? "刷新中…" : "刷新真实资料") { Task { await refresh() } }
@@ -264,7 +260,7 @@ struct ProviderProfileStatusView: View {
         guard loggedIn, !loading else { return }
         loading = true
         defer { loading = false }
-        if isQQ { await qqMusic.refreshProfile() } else { await kugou.refreshProfile() }
+        await qqMusic.refreshProfile()
     }
 }
 
@@ -634,12 +630,6 @@ struct AppDestinationsView<Content: View>: View {
             #else
             EmptyView()
             #endif
-        case .qishuiRecents(let tracks):
-            #if os(iOS)
-            AccountPlaylistTracksView(title: "最近播放", platformName: "汽水音乐", load: { tracks })
-            #else
-            EmptyView()
-            #endif
         case .homePlaylistsAll:
             HomePlaylistsAllView()
         case .likedSimilarAll:
@@ -689,7 +679,7 @@ struct AppDestinationsView<Content: View>: View {
                         // 空页或原始行数不足请求页大小；
                         // 不再以解析条数/总量提前截断
                         // （QQ 页大小修复前每页只回 30 条
-                        // 会误停，酷狗行数可多于官方计数）。
+                        // 会误停，原始行数可多于官方计数）。
                         let page = await LXCatalogService.artistSongsPage(
                             source: source, artistID: id, offset: offset, limit: 50)
                         return (page.tracks, page.total,
