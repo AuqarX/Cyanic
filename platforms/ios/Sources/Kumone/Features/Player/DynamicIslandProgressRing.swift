@@ -11,8 +11,8 @@ import UIKit
 /// 效果，文字仍绘制（截图与无岛设备可见）。纯应用内绘制，不改
 /// ActivityKit / 锁屏歌词 Live Activity 逻辑。
 
-/// 环的几何：按设备安全区与屏幕尺寸推导灵动岛位置与大小。
-/// 灵动岛机型（safeAreaInsets.top ≈ 59）岛居中、126×37pt、顶距
+/// 环的几何：按设备安全区与屏幕像素密度推导灵动岛位置与大小。
+/// 灵动岛机型（safeAreaInsets.top 59–62）岛居中、126×37pt、顶距
 /// 约 11pt（iPhone 14 Pro–16 Pro Max 同一档位）；环比岛大一圈使
 /// 弧线完整露在岛外。无岛设备退化为安全区内居中胶囊。横屏返回
 /// nil（岛在侧边，隐藏更稳妥）。
@@ -27,12 +27,27 @@ struct DynamicIslandRingLayout: Equatable {
 
     static func resolve(safeAreaTop: CGFloat,
                         screenSize: CGSize,
+                        pixelScale: CGFloat,
+                        nativeWidth: CGFloat,
                         isPhone: Bool) -> DynamicIslandRingLayout? {
         // 横屏隐藏（含 iPad 横屏双栏）。
         guard screenSize.width <= screenSize.height else { return nil }
 
-        // 灵动岛判定：DI 机型 safeAreaInsets.top ≈ 59，刘海机型
-        // 47–50，无刘海更小，54 为分界。
+        // Display Zoom 缩放：岛的物理像素尺寸恒定，放大显示
+        // 只改变每 pt 的像素数。zoomScale = 当前逻辑宽×像素
+        // 密度/物理像素宽，标准显示恒为 1（16 Pro Max：
+        // 440×3/1320=1），放大显示 <1，几何量乘它后像素
+        // 尺寸不变、仍与岛同比例。#124 曾用 safeAreaTop/59
+        // 推缩放，但 16 Pro Max 的 safeAreaTop=62（非 59），
+        // 标准显示下误放大 62/59≈1.0508 倍，真机量测环
+        // 135.3×43.3pt（规格 129×41），#125 改此推导。
+        let zoomScale: CGFloat = (nativeWidth > 0 && pixelScale > 0)
+            ? screenSize.width * pixelScale / nativeWidth
+            : 1
+
+        // 灵动岛判定：DI 机型 safeAreaInsets.top 59–62（14/15
+        // 系 59、16 系 62），刘海机型 47–50，无刘海更小，
+        // 54 为分界。
         if isPhone, safeAreaTop >= 54 {
             // 几何严格按 QQ 参考图量测（#124 复量，1320×2868
             // @3x、屏宽 440pt）：环外框 129.3×41.0pt、左
@@ -46,34 +61,35 @@ struct DynamicIslandRingLayout: Equatable {
             // 自右侧中段起显形）；两侧描边外缘距岛边
             // 1.5pt、可见线宽约 1.5pt；环底 52.5 对岛底
             // 48，底部间隙 4.5pt、描边完整露出。
-            // Display Zoom 下逻辑点密度变化、岛在点坐标下等比
-            // 放大，safeAreaTop 同比放大：以 safeAreaTop/59 缩放
-            // 全部几何量。标准显示 safeAreaTop=59、scale 恒为
-            // 1；放大显示下环与岛同比放大、比例不变、仍完整
-            // 包岛。#123 的 134×44（岛+8/+7）且描边居中外扩
-            // 2.5pt，真机实测约 143×49pt（图一量测），明显
-            // 大于图二，本轮按外尺寸口径收紧。
-            let scale = safeAreaTop / 59
-            let ringSize = CGSize(width: 129 * scale,
-                                  height: 41 * scale)
-            // 环顶 11.5×scale，中心 = 顶 + 高/2 = 32×scale；
-            // 岛中心 29.5×scale，环中心低 2.5×scale（与图二
-            // 下缘间隙大于上缘一致）。
-            let centerY = 32 * scale
+            // 全部几何量乘 zoomScale（见上）：标准显示
+            // zoomScale=1，渲染值即规格值 129×41/中心 32/
+            // 线宽 2.5；放大显示下像素尺寸不变、与岛同比例。
+            // #123 的 134×44（岛+8/+7）且描边居中外扩 2.5pt，
+            // 真机实测约 143×49pt；#124 收紧到 129×41 但
+            // 缩放误用 safeAreaTop/59，16 Pro Max 上仍放大
+            // 1.0508 倍（实测 135.3×43.3pt），#125 修正。
+            let ringSize = CGSize(width: 129 * zoomScale,
+                                  height: 41 * zoomScale)
+            // 环顶 11.5×zoomScale，中心 = 顶 + 高/2 =
+            // 32×zoomScale；岛中心 29.5×zoomScale，环中心低
+            // 2.5×zoomScale（与图二下缘间隙大于上缘一致）。
+            let centerY = 32 * zoomScale
             return DynamicIslandRingLayout(size: ringSize,
                                            centerY: centerY,
-                                           lineWidth: 2.5 * scale,
+                                           lineWidth: 2.5 * zoomScale,
                                            isIslandMode: true)
         }
 
         // 无灵动岛：安全区内居中胶囊，图标+名字+进度环全
         // 可见；宽高比与图二一致（129:41≈3.15，宽 110
-        // 对应高 110×41/129≈35）。
-        let capsuleSize = CGSize(width: 110, height: 35)
+        // 对应高 110×41/129≈35）。尺寸同乘 zoomScale，
+        // 放大显示下与岛模式同比例（标准显示为 1、不变）。
+        let capsuleSize = CGSize(width: 110 * zoomScale,
+                                 height: 35 * zoomScale)
         let centerY = safeAreaTop + 4 + capsuleSize.height / 2
         return DynamicIslandRingLayout(size: capsuleSize,
                                        centerY: centerY,
-                                       lineWidth: 2.5,
+                                       lineWidth: 2.5 * zoomScale,
                                        isIslandMode: false)
     }
 }

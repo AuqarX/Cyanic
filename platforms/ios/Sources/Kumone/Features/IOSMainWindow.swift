@@ -371,6 +371,8 @@ public struct IOSMainWindow: View {
             screenSize: CGSize(
                 width: geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing,
                 height: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom),
+            pixelScale: UIScreen.main.scale,
+            nativeWidth: UIScreen.main.nativeBounds.width,
             isPhone: UIDevice.current.userInterfaceIdiom == .phone) {
             DynamicIslandProgressRing(layout: layout,
                                       duration: player.duration)
