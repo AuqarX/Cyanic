@@ -892,58 +892,59 @@ struct DiscoverView: View {
                     .buttonStyle(.plain)
                 }
             }
-            if #available(iOS 17.0, macOS 14.0, *) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    chartCardStack.scrollTargetLayout()
+            // 参考图布局（#121 定版）：每榜占屏宽约 86%，
+            // 下一榜在右侧露边；无卡片/玻璃背景，榜名与
+            // 前三名直接排在页面背景上。
+            GeometryReader { geometry in
+                let columnWidth = geometry.size.width * 0.86
+                if #available(iOS 17.0, macOS 14.0, *) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        chartCardStack(columnWidth: columnWidth).scrollTargetLayout()
+                    }
+                    .scrollTargetBehavior(.viewAligned)
+                    .compatScrollClipDisabled()
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        chartCardStack(columnWidth: columnWidth)
+                    }
+                    .compatScrollClipDisabled()
                 }
-                .scrollTargetBehavior(.viewAligned)
-                .compatScrollClipDisabled()
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    chartCardStack
-                }
-                .compatScrollClipDisabled()
             }
+            .frame(height: 248)
         }
     }
 
-    private var chartCardStack: some View {
+    private func chartCardStack(columnWidth: CGFloat) -> some View {
         LazyHStack(alignment: .top, spacing: 12) {
             Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
             if isNetEaseCharts {
                 ForEach(netEaseCharts) { chart in
-                    netEaseChartCard(chart)
+                    netEaseChartCard(chart, width: columnWidth)
                 }
             } else {
                 ForEach(lxCharts) { chart in
-                    lxChartCard(chart)
+                    lxChartCard(chart, width: columnWidth)
                 }
             }
             Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
         }
-        .frame(height: 206)
+        .frame(height: 248)
         .padding(.vertical, 4)
     }
 
     @MainActor
-    private func netEaseChartCard(_ chart: ToplistItem) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func netEaseChartCard(_ chart: ToplistItem, width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             NavigationLink(value: Destination.toplist(chart.id)) {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     Text(chart.name)
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
                     Spacer(minLength: 0)
-                    if let frequency = chart.updateFrequency, !frequency.isEmpty {
-                        Text(frequency)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
                 }
                 .contentShape(Rectangle())
             }
@@ -952,7 +953,7 @@ struct DiscoverView: View {
             ForEach(Array((home.chartPreviews[chart.id] ?? []).prefix(3).enumerated()),
                     id: \.element.playbackKey) { index, track in
                 RankedTrackRow(
-                    track: track, rank: index + 1,
+                    track: track, rank: index + 1, coverSize: 48,
                     isCurrent: track.playbackKey == playback.currentKey,
                     isPlayingCurrent: track.playbackKey == playback.currentKey && playback.isPlaying
                 ) {
@@ -961,28 +962,23 @@ struct DiscoverView: View {
                 .equatable()
             }
         }
-        .padding(12)
-        .frame(width: 232, alignment: .topLeading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(width: width, alignment: .topLeading)
     }
 
-    private func lxChartCard(_ chart: LXPlaylistSummary) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func lxChartCard(_ chart: LXPlaylistSummary, width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             NavigationLink(value: Destination.lxPlaylist(source: chart.source, id: chart.id)) {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     Text(chart.name)
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
                     Spacer(minLength: 0)
-                    if let frequency = chart.description, !frequency.isEmpty {
-                        Text(frequency)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
                 }
                 .contentShape(Rectangle())
             }
@@ -991,7 +987,7 @@ struct DiscoverView: View {
             ForEach(Array((home.lxChartPreviews[chart.id] ?? []).prefix(3).enumerated()),
                     id: \.element.playbackKey) { index, track in
                 RankedTrackRow(
-                    track: track, rank: index + 1,
+                    track: track, rank: index + 1, coverSize: 48,
                     isCurrent: track.playbackKey == playback.currentKey,
                     isPlayingCurrent: track.playbackKey == playback.currentKey && playback.isPlaying
                 ) {
@@ -1000,8 +996,9 @@ struct DiscoverView: View {
                 .equatable()
             }
         }
-        .padding(12)
-        .frame(width: 232, alignment: .topLeading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(width: width, alignment: .topLeading)
     }
 
     private func refreshChartCaches() {
@@ -1028,9 +1025,9 @@ struct DiscoverView: View {
         ImageCache.prefetch(urls: heroURLs, maxPixelSize: 1024)
 
         var rowURLs: [URL] = []
-        rowURLs += home.chartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(128) }
-        rowURLs += home.lxChartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(128) }
-        ImageCache.prefetch(urls: rowURLs, maxPixelSize: 128)
+        rowURLs += home.chartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(256) }
+        rowURLs += home.lxChartPreviews.values.flatMap { $0 }.prefix(9).compactMap { $0.album.picUrl?.resizedImageURL(256) }
+        ImageCache.prefetch(urls: rowURLs, maxPixelSize: 256)
     }
 
     /// 点榜单行：拉全榜歌曲后从所点歌曲开始播（只播 3 首

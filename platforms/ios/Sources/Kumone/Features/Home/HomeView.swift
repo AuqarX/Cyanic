@@ -2820,38 +2820,47 @@ struct RankedTrackRow: View, Equatable {
     }
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Text("\(rank)")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(rank == 1 ? Theme.accent : .secondary)
-                    .frame(width: 16)
-                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128))
-                    .frame(width: coverSize, height: coverSize)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(track.name)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(isCurrent ? Theme.accent : .primary)
-                        .lineLimit(1)
-                    Text(track.artistNames)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+        // 参考图行布局（#121 定版）：封面 → 名次 → 歌名/
+        // 歌手两行 → 行尾播放键。行主体与播放键同为播放
+        // 该行歌曲（队列为该榜曲目），长按菜单挂整行。
+        HStack(spacing: 10) {
+            Button(action: action) {
+                HStack(spacing: 10) {
+                    CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(256), maxPixelSize: 256)
+                        .frame(width: coverSize, height: coverSize)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    Text("\(rank)")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 22)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track.name)
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(isCurrent ? Theme.accent : .primary)
+                            .lineLimit(1)
+                        Text(track.artistNames)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
-                if isCurrent {
-                    Image(systemName: isPlayingCurrent ? "speaker.wave.2.fill" : "pause.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                }
+                .contentShape(Rectangle())
             }
-            .frame(height: coverSize + 12)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
+            Button(action: action) {
+                Image(systemName: isCurrent ? (isPlayingCurrent ? "speaker.wave.2.fill" : "pause.fill") : "play.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(isCurrent ? Theme.accent : .secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
         }
-        .buttonStyle(.plain)
+        .frame(height: coverSize + 12)
         .trackContextMenu(track: track)
-        .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
     }
 }
 
