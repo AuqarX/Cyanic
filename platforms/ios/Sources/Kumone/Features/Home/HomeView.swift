@@ -1989,14 +1989,15 @@ struct HomeView: View {
                 }
                 .buttonStyle(.plain)
             }
-            HorizontalShelfRow(rowHeight: 108) {
+            HorizontalShelfRow(rowHeight: 122) {
                 ForEach(followedEntries) { entry in
                     NavigationLink(value: entry.destination) {
                         ArtistCircleCell(
                             name: entry.name,
                             avatarURL: entry.avatarURL?.resizedImageURL(256),
                             subtitle: entry.subtitle,
-                            zoomSourceID: entry.destination.zoomSourceID
+                            zoomSourceID: entry.destination.zoomSourceID,
+                            avatarSize: 84
                         )
                         .equatable()
                     }
@@ -2724,7 +2725,7 @@ private struct FollowedArtistRow: View, Equatable {
             NavigationLink(value: entry.destination) {
                 HStack(spacing: 12) {
                     CachedAsyncImage(url: entry.avatarURL?.resizedImageURL(256), maxPixelSize: 256)
-                        .frame(width: 52, height: 52)
+                        .frame(width: 84, height: 84)
                         .clipShape(Circle())
                         .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
                         .libraryZoomSource(entry.destination.zoomSourceID)
@@ -2743,13 +2744,13 @@ private struct FollowedArtistRow: View, Equatable {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.tertiary)
                 }
-                .frame(height: 64)
+                .frame(height: 96)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .artistContextMenu(menuModel(entry))
             Divider()
-                .padding(.leading, 64)
+                .padding(.leading, 96)
         }
     }
 }
@@ -2761,18 +2762,22 @@ struct ArtistCircleCell: View, Equatable {
     var avatarURL: URL?
     var subtitle: String?
     var zoomSourceID: String?
+    /// 圆头像边长：默认 72；关注的歌手板块加大一档传 84
+    /// （#121 追加定版），发现页热门歌手保持默认。
+    var avatarSize: CGFloat = 72
 
     static func == (lhs: ArtistCircleCell, rhs: ArtistCircleCell) -> Bool {
         lhs.name == rhs.name
             && lhs.avatarURL == rhs.avatarURL
             && lhs.subtitle == rhs.subtitle
             && lhs.zoomSourceID == rhs.zoomSourceID
+            && lhs.avatarSize == rhs.avatarSize
     }
 
     var body: some View {
         VStack(spacing: 5) {
             CachedAsyncImage(url: avatarURL, maxPixelSize: 256)
-                .frame(width: 72, height: 72)
+                .frame(width: avatarSize, height: avatarSize)
                 .clipShape(Circle())
                 .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
                 .libraryZoomSource(zoomSourceID)
@@ -2787,7 +2792,7 @@ struct ArtistCircleCell: View, Equatable {
                     .lineLimit(1)
             }
         }
-        .frame(width: 84)
+        .frame(width: avatarSize + 12)
         .contentShape(Rectangle())
     }
 }
