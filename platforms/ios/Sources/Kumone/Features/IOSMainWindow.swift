@@ -665,8 +665,10 @@ public struct IOSMainWindow: View {
         case "tx", "qq", "qqmusic", "qq-music": return .lxPlaylist(source: .tx, id: item.providerID)
         case "kg", "kugou": return .lxPlaylist(source: .kg, id: item.providerID)
         case "kw", "kuwo": return .lxPlaylist(source: .kw, id: item.providerID)
-        case "dz", "deezer": return .lxPlaylist(source: .dz, id: item.providerID)
-        case "ytm", "youtube", "youtube-music": return .lxPlaylist(source: .ytm, id: item.providerID)
+        // Legacy dz/ytm playlist bookmarks (build132)
+        // stay listed but no longer open a detail page:
+        // their catalogue clients are gone, while the
+        // bookmarked tracks themselves still play.
         default: return nil
         }
     }
@@ -827,16 +829,25 @@ public struct IOSMainWindow: View {
         .animation(AppAnimation.smooth, value: backgroundStore.image != nil)
     }
 
+    /// 壁纸同步到应用页面的有效值，与设置页合并开关
+    /// 的读取口径一致：动态壁纸启用时以动态的同步值
+    /// 为准，否则以静态壁纸的为准。
+    private var effectiveWallpaperSyncToApp: Bool {
+        dynamicWallpaper.isEnabled
+            ? dynamicWallpaper.syncToApp
+            : backgroundStore.syncToApp
+    }
+
     @ViewBuilder
     private var wallpaperLayer: some View {
-        if dynamicWallpaper.isEnabled, dynamicWallpaper.syncToApp {
+        if dynamicWallpaper.isEnabled, effectiveWallpaperSyncToApp {
             MoumusicDynamicWallpaperView(
                 kind: dynamicWallpaper.kind,
                 speed: dynamicWallpaper.speed,
                 intensity: dynamicWallpaper.intensity
             )
             .overlay(Color.black.opacity(0.08).ignoresSafeArea())
-        } else if backgroundStore.syncToApp, let image = backgroundStore.image(for: resolvedColorScheme) {
+        } else if !dynamicWallpaper.isEnabled, effectiveWallpaperSyncToApp, let image = backgroundStore.image(for: resolvedColorScheme) {
             MoumusicWallpaperView(
                 image: image,
                 blurRadius: backgroundStore.blurRadius,

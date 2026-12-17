@@ -14,7 +14,6 @@ nonisolated enum LyricSource: String, Hashable, Sendable {
     case kugou
     case kuwo
     case lrclib
-    case ytm
 
     var title: String {
         switch self {
@@ -27,7 +26,6 @@ nonisolated enum LyricSource: String, Hashable, Sendable {
         case .kugou: "酷狗音乐"
         case .kuwo: "酷我音乐"
         case .lrclib: "LRCLIB"
-        case .ytm: "YouTube Music"
         }
     }
 }
@@ -99,7 +97,6 @@ nonisolated struct LyricsSongMetadata: Hashable, Sendable {
     let qqSongMid: String?
     let kugouHash: String?
     let kuwoRID: String?
-    let ytmVideoID: String?
 
     init(song: Song) {
         id = song.id
@@ -111,7 +108,6 @@ nonisolated struct LyricsSongMetadata: Hashable, Sendable {
         qqSongMid = song.qqSongMid
         kugouHash = song.kugouHash
         kuwoRID = song.kuwoRID
-        ytmVideoID = song.ytmVideoID
     }
 }
 

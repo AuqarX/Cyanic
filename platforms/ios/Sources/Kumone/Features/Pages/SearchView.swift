@@ -238,6 +238,25 @@ final class SearchViewModel: ObservableObject {
     /// True while a 405 backoff sleep is pending: the loading state
     /// stays up across the wait instead of flashing an empty page.
     private var rateLimitBackoffPending = false
+    /// 405 重试进行中的骨架提示文案（build132）：骨架期
+    /// 显示「搜索繁忙，正在重试…」，用户能分辨在重试
+    /// 还是卡死。nil 表示不在重试等待中。
+    @Published private(set) var retryNotice: String?
+
+    /// Retry caption for the visible tab only: the
+    /// notice belongs to the tab whose chain is in 405
+    /// backoff and must not render on other tabs
+    /// (build132 review P1-2).
+    var retryNoticeForCurrentTab: String? {
+        rateLimitRetryTab == tab ? retryNotice : nil
+    }
+    /// 全程预算（build132）：同一上下文（平台+词+tab）
+    /// 首次 load 起算 30 秒，405 重试与死线共享同一
+    /// 预算，不再每轮重置——骨架最坏约 30 秒必收尾
+    /// （成功落地或如实报错可重试）。手动强制刷新
+    /// 重置预算。
+    private var budgetContextKey: String?
+    private var budgetDeadline: Date = .distantPast
 
     /// One platform+query's full result state. `loadedTabs` inside
     /// gives per-tab granularity: switching back restores every tab
@@ -269,6 +288,9 @@ final class SearchViewModel: ObservableObject {
 
     init(query: String) {
         self.query = query
+        // Stored rawValues of removed sources (am/dz/ytm,
+        // build132) no longer parse and fall back to the
+        // aggregate default.
         if let stored = UserDefaults.standard.string(forKey: "search.platform.v1"),
            let restored = LXCatalogPlatform(rawValue: stored) {
             platform = restored
@@ -419,6 +441,18 @@ final class SearchViewModel: ObservableObject {
         rateLimitRetryCount = 0
         rateLimitRetryTab = nil
         rateLimitBackoffPending = false
+        retryNotice = nil
+        // build132: drop in-flight markers of the old
+        // context. Keeping them stranded the skeleton
+        // forever on a platform round-trip (wy ->
+        // aggregate -> wy while the first wy load was
+        // still in flight): the new load hit the key
+        // guard and returned, hasAttemptedSearch stayed
+        // false, and no later load ever fired. Superseded
+        // loads carry their own token, so clearing here
+        // cannot remove a new load's marker.
+        inFlightKeys.removeAll()
+        budgetContextKey = nil
         isLoading = false
         errorMessage = nil
         playlistsError = nil
@@ -453,9 +487,17 @@ final class SearchViewModel: ObservableObject {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if force, !isRateLimitRetry {
-            // A manual reload starts a fresh 405-retry budget.
+            // A manual reload starts a fresh 405-retry budget
+            // and cancels any pending backoff, so a phantom
+            // retry cannot re-fire after this load succeeds
+            // (build132 review P1-5).
+            rateLimitRetryTask?.cancel()
+            rateLimitRetryTask = nil
+            rateLimitBackoffPending = false
             rateLimitRetryCount = 0
             rateLimitRetryTab = nil
+            budgetContextKey = nil
+            retryNotice = nil
         }
         if !force {
             // Cache fast path: this platform+query+tab was already
@@ -470,10 +512,27 @@ final class SearchViewModel: ObservableObject {
                     gateWaitMS: 0, attempt: 0)
                 return
             }
-            guard !loadedTabs.contains(tab) else { return }
+            guard !loadedTabs.contains(tab) else {
+                // Already loaded: a stale error from another
+                // tab's chain must not render here (build132
+                // review P1-2).
+                errorMessage = nil
+                return
+            }
         }
         let key = "\(platform.rawValue)|\(trimmed)|\(tab.rawValue)"
-        guard inFlightKeys[key] == nil else { return }
+        if inFlightKeys[key] != nil {
+            // build132: another load for this exact context
+            // owns the key. Normally it lands or hits its
+            // deadline; but if it was superseded without
+            // clearing the key, returning here would strand
+            // the skeleton (hasAttemptedSearch false, no
+            // new load ever fires). Wait for the key to
+            // free, then re-run if this context is still
+            // current and still unloaded.
+            scheduleLoadFollowUp(key: key, tab: tab, trimmed: trimmed)
+            return
+        }
         let flightToken = UUID()
         inFlightKeys[key] = flightToken
         defer {
@@ -483,7 +542,30 @@ final class SearchViewModel: ObservableObject {
         let generation = requestGeneration
         hasAttemptedSearch = true
         errorMessage = nil
+        // A fresh (non-retry) load owns the skeleton now;
+        // a stale retry caption from a superseded chain
+        // must not bleed into this tab.
+        if !isRateLimitRetry { retryNotice = nil }
         isLoading = true
+        // Whole-context budget (build132): the first load
+        // of a platform+query+tab context starts a 30s
+        // budget that 405 retries and the deadline share,
+        // instead of every attempt restarting its own
+        // 30s clock (405 gate waits plus 6s/14s backoffs
+        // used to stretch the skeleton to ~40-55s).
+        // An expired budget restarts for a fresh load
+        // (tab round-trip after 30s elsewhere, same-word
+        // resubmit after a 405 terminal): without this
+        // the load would inherit a dead budget and hit
+        // the 1s deadline floor on a healthy network
+        // (build132 review P1-1). Retry loads keep the
+        // running budget.
+        if budgetContextKey != key
+            || (!isRateLimitRetry && budgetDeadline <= Date()) {
+            budgetContextKey = key
+            budgetDeadline = Date().addingTimeInterval(30)
+        }
+        let budgetRemainingMS = max(1_000, Int(budgetDeadline.timeIntervalSinceNow * 1_000))
         // Search deadline (build126): a request chain that never
         // lands (405 gate storm, a queued semaphore waiter, a
         // coalesced send nobody cancels) must not hold the
@@ -492,20 +574,95 @@ final class SearchViewModel: ObservableObject {
         // loading state clears, and the user gets a retryable
         // error instead of an endless skeleton.
         let deadlineTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(30))
+            try? await Task.sleep(for: .milliseconds(budgetRemainingMS))
             guard let self, !Task.isCancelled,
                   generation == self.requestGeneration,
                   self.inFlightKeys[key] == flightToken else { return }
             self.requestGeneration += 1
             self.inFlightKeys[key] = nil
-            self.isLoading = false
+            // The generation bump orphans any pending 405
+            // retry task in every branch (build132 review
+            // round 3): it would wake, fail its generation
+            // guard, and leave rateLimitBackoffPending set,
+            // which then blocks the replacement load's
+            // defer from ever clearing isLoading. Cancel
+            // it here and remember the orphan so the
+            // branches below can re-run the visible tab.
+            let orphanedBackoff = self.rateLimitBackoffPending
+            if orphanedBackoff {
+                self.rateLimitRetryTask?.cancel()
+                self.rateLimitRetryTask = nil
+                self.rateLimitBackoffPending = false
+            }
+            // Clear this tab's whole retry chain, not just
+            // the caption (build132 review round 2): a
+            // stale count of 2 would make the next manual
+            // resubmit's first 405 terminal with no backoff.
+            if self.rateLimitRetryTab == tab {
+                self.retryNotice = nil
+                self.rateLimitRetryCount = 0
+                self.rateLimitRetryTab = nil
+            }
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "搜索", message: "搜索超时",
                 detail: "platform=\(self.platform.rawValue) keyword=\(trimmed) type=\(tab.rawValue)")
-            if self.hasAnyResults {
-                FeedbackCenter.shared.show("搜索超时，已保留当前结果", kind: .failure)
-            } else {
+            // UI side effects belong to this deadline's tab
+            // only (build132 review P1-2): the error view
+            // renders on an empty current tab, so a tab
+            // whose section never landed shows a retryable
+            // error instead of a misleading empty state,
+            // while other tabs never inherit this error.
+            if self.tab == tab {
                 self.errorMessage = "搜索超时，请重试"
+                // Clear the loading state here instead of
+                // deferring to the stuck load's own defer
+                // (build132 review round 3): that load may
+                // be parked in the very await this deadline
+                // exists to escape, and the skeleton would
+                // cover the error page until it returns.
+                self.isLoading = false
+                if self.hasAnyResults {
+                    FeedbackCenter.shared.show("搜索超时，已保留当前结果", kind: .failure)
+                }
+            }
+            if self.inFlightKeys.isEmpty {
+                if orphanedBackoff {
+                    // The visible tab was waiting out a 405
+                    // backoff (its key is already free) and
+                    // its retry task was just orphaned above;
+                    // re-run its load through the follow-up
+                    // path instead of stranding it on a
+                    // misleading empty state (build132
+                    // review rounds 2-3).
+                    let currentTrimmed = self.query
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let currentKey = "\(self.platform.rawValue)|\(currentTrimmed)|\(self.tab.rawValue)"
+                    self.scheduleLoadFollowUp(key: currentKey, tab: self.tab,
+                                              trimmed: currentTrimmed)
+                } else if self.tab != tab {
+                    self.isLoading = false
+                }
+            } else {
+                // The generation bump superseded another
+                // tab's in-flight load; re-run the visible
+                // tab's load instead of stranding it.
+                let currentTrimmed = self.query
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let currentKey = "\(self.platform.rawValue)|\(currentTrimmed)|\(self.tab.rawValue)"
+                if self.inFlightKeys[currentKey] != nil {
+                    self.scheduleLoadFollowUp(key: currentKey, tab: self.tab,
+                                              trimmed: currentTrimmed)
+                } else if orphanedBackoff {
+                    // The visible tab's key is free because
+                    // it was in 405 backoff, not because it
+                    // loaded; its retry was orphaned above,
+                    // so re-run it here too (build132
+                    // review round 3).
+                    self.scheduleLoadFollowUp(key: currentKey, tab: self.tab,
+                                              trimmed: currentTrimmed)
+                } else if self.tab == tab {
+                    self.isLoading = false
+                }
             }
         }
         defer { deadlineTask.cancel() }
@@ -514,8 +671,27 @@ final class SearchViewModel: ObservableObject {
             // without bumping the generation) must not clear the
             // loading state of the load that replaced it; a pending
             // 405 backoff keeps the loading state up across its wait.
-            if generation == requestGeneration, inFlightKeys.count <= 1,
-               !rateLimitBackoffPending { isLoading = false }
+            // When no load remains in flight at all, the loading
+            // state clears even for a superseded load, so a
+            // deadline-bumped chain cannot leave it stuck on
+            // (build132 review P1-2).
+            // (This defer runs before the key-removal
+            // defer above, so count <= 1 means only this
+            // load's own key remains: no replacement load
+            // owns the loading state, whether this load
+            // was superseded by a tab switch, a context
+            // switch, or a deadline generation bump.)
+            // Token check (build132 review round 2): a bare
+            // count <= 1 cannot tell "only my key remains"
+            // from "my key was already removed by the
+            // deadline/context switch and only the
+            // replacement load's key remains" — the latter
+            // must keep the replacement's loading state.
+            if !rateLimitBackoffPending,
+               inFlightKeys.isEmpty
+                   || (inFlightKeys.count == 1 && inFlightKeys[key] == flightToken) {
+                isLoading = false
+            }
         }
 
         func isCurrentRequest() -> Bool {
@@ -552,6 +728,8 @@ final class SearchViewModel: ObservableObject {
                             try await self.loadSongs(trimmed: trimmed, limit: 20, force: force)
                             return nil
                         } catch is CancellationError {
+                            return SearchSectionError(message: "", rateLimited: false, cancelled: true)
+                        } catch let error as URLError where error.code == .cancelled {
                             return SearchSectionError(message: "", rateLimited: false, cancelled: true)
                         } catch {
                             return SearchSectionError(
@@ -614,6 +792,13 @@ final class SearchViewModel: ObservableObject {
                     try await loadSongs(trimmed: trimmed, limit: 50, force: force)
                     guard isCurrentRequest() else { return }
                     let searched = await LXCatalogService.searchArtists(trimmed, platform: platform, limit: 50)
+                    // The true-artist search never throws:
+                    // cancellation comes back as an empty
+                    // result. Without this check the tab is
+                    // marked loaded with only song-derived
+                    // artists and the true results never
+                    // refetch (build132 review round 2).
+                    if Task.isCancelled { throw CancellationError() }
                     guard isCurrentRequest() else { return }
                     if !searched.isEmpty {
                         searchedArtists = searched.map {
@@ -631,6 +816,11 @@ final class SearchViewModel: ObservableObject {
                     // 与单曲派生专辑合并去重，真搜索排前。
                     try await loadSongs(trimmed: trimmed, limit: 50, force: force)
                     guard isCurrentRequest() else { return }
+                    // The try? below would swallow a
+                    // cancellation into "no true albums" and
+                    // still mark the tab loaded (build132
+                    // review round 2).
+                    if Task.isCancelled { throw CancellationError() }
                     if let result = try? await NeteaseAPI.search(trimmed, type: .albums, limit: 100),
                        isCurrentRequest() {
                         if let total = result.albumCount, total > 0 { albumTotal = total }
@@ -644,12 +834,20 @@ final class SearchViewModel: ObservableObject {
                         }
                         rebuildMetadata(from: songs)
                     }
+                    // Cancellation during the try? await
+                    // above lands here as a nil result.
+                    if Task.isCancelled { throw CancellationError() }
                 } else {
                     // 专辑真搜索（#97 全面性）：平台专辑搜索
                     // 结果排前，单曲派生补齐。
                     try await loadSongs(trimmed: trimmed, limit: 50, force: force)
                     guard isCurrentRequest() else { return }
                     let searchedPage = await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
+                    // Same non-throwing contract as the
+                    // artist search: a cancelled true-album
+                    // search must not mark the tab loaded
+                    // (build132 review round 2).
+                    if Task.isCancelled { throw CancellationError() }
                     guard isCurrentRequest() else { return }
                     if let total = searchedPage.total { albumTotal = total }
                     albumPage = 1
@@ -686,6 +884,11 @@ final class SearchViewModel: ObservableObject {
             }
         } catch is CancellationError {
             return
+        } catch let error as URLError where error.code == .cancelled {
+            // URLSession cancellation (tab switch) is not
+            // a search failure and must not write an error
+            // state (build132 review P1-3).
+            return
         } catch {
             lastError = error
         }
@@ -707,6 +910,7 @@ final class SearchViewModel: ObservableObject {
                     // B2）：缺口缓存进快照后综合页回访命中
                     // 快速路径不再重试单曲；保持未加载，
                     // 回访/重提交即重试，与基线语义一致。
+                    retryNotice = nil
                     FeedbackCenter.shared.show(
                         "单曲加载失败：" + pendingSongsFailure.message, kind: .failure)
                 }
@@ -715,6 +919,19 @@ final class SearchViewModel: ObservableObject {
             loadedTabs.insert(tab)
             rateLimitRetryCount = 0
             rateLimitRetryTab = nil
+            retryNotice = nil
+            // A successful landing clears any stale error
+            // another tab's chain wrote while this load was
+            // in flight (build132 review round 2): without
+            // this, a legitimately empty tab renders the
+            // other tab's error page instead of its empty
+            // state. Tab-scoped (round 3): a superseded
+            // tab's late success (coalesced sends survive
+            // tab switches) must not clear the visible
+            // tab's own fresh error.
+            if self.tab == tab {
+                errorMessage = nil
+            }
             storeCurrentSnapshot()
             return
         }
@@ -727,9 +944,56 @@ final class SearchViewModel: ObservableObject {
         if isRateLimitError(lastError) {
             handleRateLimitFailure(tab: tab, generation: generation, error: lastError)
         } else if hasAnyResults {
+            retryNotice = nil
             FeedbackCenter.shared.show("搜索失败：" + lastError.localizedDescription, kind: .failure)
         } else {
-            errorMessage = "搜索失败：" + lastError.localizedDescription
+            retryNotice = nil
+            // Terminal errors belong to this load's tab
+            // only (build132 review round 2): a superseded
+            // chain landing late must not write its error
+            // onto the tab the user is now viewing.
+            if self.tab == tab {
+                errorMessage = "搜索失败：" + lastError.localizedDescription
+            }
+        }
+    }
+
+    /// build132: waits for an in-flight key to free, then
+    /// re-runs the load when the context is still current,
+    /// the tab never loaded, and no error is already on
+    /// screen (an errored owner leaves its retryable error
+    /// state instead of being silently retried). Bounded:
+    /// the owning load lands, is cancelled, or hits its
+    /// 30s budget deadline well inside the wait window.
+    private func scheduleLoadFollowUp(key: String, tab: Tab, trimmed: String) {
+        let scheduledPlatform = platform
+        // Keep the skeleton up across the wait: the
+        // superseded owner's exit may clear isLoading
+        // before the follow-up load starts. Only when no
+        // error is on screen (build132 review round 3):
+        // a deadline that just wrote its error for the
+        // visible tab schedules a follow-up whose guard
+        // will reject it, and raising isLoading here
+        // would strand the skeleton over that error page.
+        if self.tab == tab, errorMessage == nil { isLoading = true }
+        Task { @MainActor [weak self] in
+            for _ in 0..<400 {
+                guard let self, !Task.isCancelled else { return }
+                if self.inFlightKeys[key] == nil { break }
+                if self.tab == tab, self.errorMessage == nil { self.isLoading = true }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard let self, !Task.isCancelled,
+                  self.inFlightKeys[key] == nil,
+                  self.platform == scheduledPlatform,
+                  self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+                  self.tab == tab,
+                  !self.loadedTabs.contains(tab),
+                  self.errorMessage == nil else { return }
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "搜索", message: "搜索跟进重跑",
+                detail: "platform=\(self.platform.rawValue) keyword=\(trimmed) type=\(tab.rawValue)")
+            await self.load(tab: tab)
         }
     }
 
@@ -755,6 +1019,8 @@ final class SearchViewModel: ObservableObject {
             prefetchPlaylistCovers()
         } catch is CancellationError {
             return
+        } catch let error as URLError where error.code == .cancelled {
+            return
         } catch {
             guard generation == requestGeneration else { return }
             playlistsError = "歌单加载失败：" + error.localizedDescription
@@ -770,11 +1036,19 @@ final class SearchViewModel: ObservableObject {
             rateLimitRetryTab = tab
             rateLimitRetryCount = 0
         }
-        if rateLimitRetryCount < 2 {
+        // build132: retries share the context's 30s budget.
+        // With under ~4s left a retry cannot land inside
+        // the budget, so surface the failure now instead
+        // of holding the skeleton through another backoff
+        // plus gate wait.
+        let budgetRemaining = budgetDeadline.timeIntervalSinceNow
+        if rateLimitRetryCount < 2, budgetRemaining > 4 {
             rateLimitRetryCount += 1
-            let delaySeconds = rateLimitRetryCount == 1 ? 6 : 14
+            let delaySeconds = min(rateLimitRetryCount == 1 ? 6 : 14,
+                                   max(1, Int(budgetRemaining) - 3))
             rateLimitBackoffPending = true
             isLoading = true
+            retryNotice = "搜索繁忙，正在重试…"
             SearchRequestLog.log(
                 platform: platform.rawValue,
                 keyword: query.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -788,6 +1062,7 @@ final class SearchViewModel: ObservableObject {
                 guard generation == self.requestGeneration, self.tab == tab else {
                     // The user moved on during the backoff; only clear
                     // the loading state when no replacement load owns it.
+                    self.retryNotice = nil
                     if generation == self.requestGeneration, self.inFlightKeys.isEmpty {
                         self.isLoading = false
                     }
@@ -799,13 +1074,23 @@ final class SearchViewModel: ObservableObject {
         }
         rateLimitRetryCount = 0
         rateLimitRetryTab = nil
+        retryNotice = nil
+        // Keep the server's own wording (操作频繁，请稍候再试).
+        // Always record the error (build132): it renders
+        // only on an empty current tab, so a songs tab that
+        // never landed shows a retryable error instead of
+        // a misleading empty state.
+        var message = "搜索失败：" + error.localizedDescription
+        if !message.contains("稍候") { message += "，稍候重试" }
+        // Tab-scoped like the deadline path (build132
+        // review round 2): a 405 chain for a tab the user
+        // has left must not write its error onto the
+        // visible tab.
+        if self.tab == tab {
+            errorMessage = message
+        }
         if hasAnyResults {
             FeedbackCenter.shared.show("搜索繁忙，已保留当前结果，稍候重试", kind: .info)
-        } else {
-            // Keep the server's own wording (操作频繁，请稍候再试).
-            var message = "搜索失败：" + error.localizedDescription
-            if !message.contains("稍候") { message += "，稍候重试" }
-            errorMessage = message
         }
     }
 
@@ -860,7 +1145,18 @@ final class SearchViewModel: ObservableObject {
         // isCurrentRequest 在此作用域不可见）。
         let generation = requestGeneration
         if platform == .wy {
-            if let result = try? await NeteaseAPI.search(trimmed, type: .artists, limit: 100),
+            // build132: artists + albums run concurrently.
+            // Serially, each could wait out the 405 gate
+            // (up to 12s), holding the combined page's
+            // TaskGroup open long after the songs section
+            // had already failed.
+            let artistsTask: Task<NeteaseAPI.SearchResult?, Never> = Task {
+                try? await NeteaseAPI.search(trimmed, type: .artists, limit: 100)
+            }
+            let albumsTask: Task<NeteaseAPI.SearchResult?, Never> = Task {
+                try? await NeteaseAPI.search(trimmed, type: .albums, limit: 100)
+            }
+            if let result = await artistsTask.value,
                generation == requestGeneration {
                 let summaries: [ArtistSummary] = result.artists ?? []
                 if !summaries.isEmpty {
@@ -871,7 +1167,7 @@ final class SearchViewModel: ObservableObject {
                     }
                 }
             }
-            if let result = try? await NeteaseAPI.search(trimmed, type: .albums, limit: 100),
+            if let result = await albumsTask.value,
                generation == requestGeneration {
                 if let total = result.albumCount, total > 0 { albumTotal = total }
                 let summaries: [AlbumSummary] = result.albums ?? []
@@ -886,7 +1182,16 @@ final class SearchViewModel: ObservableObject {
                 }
             }
         } else {
-            let artists = await LXCatalogService.searchArtists(trimmed, platform: platform, limit: 50)
+            // build132: same concurrency as the NetEase
+            // branch — the two true searches overlap
+            // instead of serializing their latencies.
+            let artistsTask: Task<[LXCatalogService.LXArtistSummary], Never> = Task {
+                await LXCatalogService.searchArtists(trimmed, platform: platform, limit: 50)
+            }
+            let albumsTask: Task<(albums: [LXCatalogService.LXArtistAlbum], total: Int?), Never> = Task {
+                await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
+            }
+            let artists = await artistsTask.value
             guard generation == requestGeneration else { return }
             if !artists.isEmpty {
                 searchedArtists = artists.map {
@@ -895,7 +1200,7 @@ final class SearchViewModel: ObservableObject {
                                  avatarURL: $0.avatarURL, providerID: $0.id)
                 }
             }
-            let albumsPage = await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
+            let albumsPage = await albumsTask.value
             guard generation == requestGeneration else { return }
             if let total = albumsPage.total { albumTotal = total }
             albumPage = 1
@@ -1478,7 +1783,7 @@ struct SearchView: View {
                     .foregroundStyle(.secondary)
             }
             Text(model.platform == .aggregate
-                 ? "默认聚合：七平台合并搜索，原唱优先，结果标注来源平台"
+                 ? "默认聚合：四平台合并搜索，原唱优先，结果标注来源平台"
                  : "当前搜索源：\(model.platform.displayName)")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
@@ -1666,7 +1971,7 @@ struct SearchView: View {
         categoryRow
 
         if !model.hasAttemptedSearch || (model.isLoading && currentEmpty) {
-            SearchSkeletonView(tab: model.tab)
+            SearchSkeletonView(tab: model.tab, caption: model.retryNoticeForCurrentTab)
         } else if let errorMessage = model.errorMessage, currentEmpty {
             searchErrorState(errorMessage)
         } else {
@@ -2730,11 +3035,29 @@ private struct SearchPlaylistRow<Menu: View>: View, Equatable {
     }
 }
 
-/// 加载骨架屏：行与卡的灰色占位，不用转圈。
+/// 加载骨架屏：行与卡的灰色占位，不用转圈。405 重试
+/// 等待中在骨架上方显示重试文案（build132），文案
+/// 不参与 redacted 占位渲染。
 private struct SearchSkeletonView: View {
     let tab: SearchViewModel.Tab
+    var caption: String? = nil
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let caption {
+                Text(caption)
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+            }
+            placeholderRows
+                .redacted(reason: .placeholder)
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityHidden(true)
+    }
+
+    private var placeholderRows: some View {
         VStack(alignment: .leading, spacing: 14) {
             switch tab {
             case .all, .songs:
@@ -2762,10 +3085,6 @@ private struct SearchSkeletonView: View {
                 }
             }
         }
-        .redacted(reason: .placeholder)
-        .padding(.horizontal, Theme.Layout.contentInset)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityHidden(true)
     }
 }
 

@@ -100,16 +100,11 @@ var attempted = 0
 var hasMoreLegs = false
 }
 
-/// Legs participating in this round: the YTM leg
-/// joins only when its reachability probe passes
-/// (30-minute cache in the client). A failed probe
-/// silently closes the leg — it is not counted as a
-/// failure and never slows the other legs.
+/// Legs participating in this round (build132): the
+/// four aggregate sources run unconditionally; the
+/// per-source circuit breaker still gates each leg.
 private static func activeLegs() async -> [LXCatalogPlatform] {
-let legs = LXCatalogPlatform.aggregateLegs
-guard legs.contains(.ytm) else { return legs}
-let reachable = await YouTubeMusicCatalogClient.probeReachable()
-return reachable ? legs : legs.filter { $0 != .ytm}
+LXCatalogPlatform.aggregateLegs
 }
 
 // MARK: - Songs
@@ -141,15 +136,6 @@ return (leg, nil, false)
 await AggregateSourceGate.shared.releaseProbe(leg)
 return (leg, nil, false)
 } catch {
-// Probe race: the leg was admitted while the probe
-// cache was fresh, then the cache expired and the
-// leg-internal probe failed. That is a skipped leg,
-// not a source failure.
-if leg == .ytm, (error as? LXCatalogError) == .unavailable,
-await YouTubeMusicCatalogClient.probeReachable() == false {
-await AggregateSourceGate.shared.releaseProbe(leg)
-return (leg, [], false)
-}
 let limited = NeteaseAPI.isRateLimited(error)
 || (error as? LXCatalogError)?.isRateLimited == true
 await AggregateSourceGate.shared.recordFailure(leg, rateLimited: limited)
@@ -177,36 +163,24 @@ return outcome
 }
 
 /// Dedupe by normalized title + primary artist + duration
-/// proximity (±2s), ISRC as a strong key when present;
-/// the representative is the best-ranked (playable-first)
-/// copy, alternate sources are recorded in metadata.
+/// proximity (±3s); the representative is the
+/// best-ranked (playable-first) copy, alternate sources
+/// are recorded in metadata. (The ISRC strong key was
+/// removed in build132: Deezer was its only writer.)
 static func mergeAndRankSongs(
 perLeg: [(source: LXCatalogPlatform, tracks: [Track])],
 keyword: String
 ) -> [Track] {
 var groups: [[Track]] = []
 var groupIndexByKey: [String: [Int]] = [:]
-var groupIndexByISRC: [String: Int] = [:]
 
 for (_, tracks) in perLeg {
 for track in tracks {
-if let isrc = track.sourceMetadata["isrc"]?
-.trimmingCharacters(in: .whitespacesAndNewlines),
-!isrc.isEmpty,
-let existing = groupIndexByISRC[isrc] {
-groups[existing].append(track)
-continue
-}
 let key = dedupeKey(for: track)
 var placed = false
 for index in groupIndexByKey[key] ?? [] {
 if durationsCompatible(groups[index][0], track) {
 groups[index].append(track)
-if let isrc = track.sourceMetadata["isrc"]?
-.trimmingCharacters(in: .whitespacesAndNewlines),
-!isrc.isEmpty {
-groupIndexByISRC[isrc] = index
-}
 placed = true
 break
 }
@@ -215,11 +189,6 @@ if !placed {
 let index = groups.count
 groups.append([track])
 groupIndexByKey[key, default: []].append(index)
-if let isrc = track.sourceMetadata["isrc"]?
-.trimmingCharacters(in: .whitespacesAndNewlines),
-!isrc.isEmpty {
-groupIndexByISRC[isrc] = index
-}
 }
 }
 }
@@ -257,9 +226,10 @@ return "\(title)|\(artist)"
 
 static func durationsCompatible(_ lhs: Track, _ rhs: Track) -> Bool {
 guard lhs.durationMS > 0, rhs.durationMS > 0 else { return true}
-// ±3s (empirical, 2026-12-17): the same recording is
-// 299s on WY/QQ/KG/KW and 302s on AM/DZ for 发如雪;
-// a ±2s bucket split it into two aggregate rows.
+// ±3s (empirical, 2026-12-17): platforms disagree by
+// up to ~3s on the same recording's duration (299s vs
+// 302s for 发如雪); a ±2s bucket split it into two
+// aggregate rows.
 return abs(lhs.durationMS - rhs.durationMS) <= 3_000
 }
 
@@ -291,22 +261,12 @@ let source = LXCatalogPlatform(
 rawValue: (track.source ?? track.sourceMetadata["source"] ?? "")
 .lowercased())
 if let source {
-if source == .ytm {
-// YTM streams are best-effort (PO-token walls), so
-// its playable bonus stays below the anonymous
-// kg/kw direct streams: a YTM copy must not become
-// the group representative over a reliably playable
-// copy. Official-album rows still outrank preview
-// sources and unlinked YTM uploads.
-score += 15
-if track.sourceMetadata["ytmOfficial"] == "1" {
-score += 12
-} else {
-score -= 8
-}
-} else if source.isPlayableSource { score += 30}
+if source.isPlayableSource { score += 30}
 score += sourcePriority(source)
 }
+// Legacy preview-only rows (removed am/dz sources,
+// build132) still rank below full-track copies when
+// they surface from stored data.
 if track.sourceMetadata["previewOnly"] == "1" { score -= 30}
 if track.durationMS > 0 { score += 5}
 if track.isVIP { score -= 5}
@@ -326,9 +286,6 @@ case .wy: return 6
 case .tx: return 5
 case .kg: return 4
 case .kw: return 3
-case .ytm: return 2
-case .am: return 2
-case .dz: return 1
 case .aggregate: return 0
 }
 }
@@ -466,7 +423,7 @@ static func searchSonglists(keyword: String, page: Int, limit: Int) async -> Pla
 var outcome = PlaylistOutcome()
 var merged: [LXPlaylistSummary] = []
 await withTaskGroup(of: ([LXPlaylistSummary]?, Bool).self) { group in
-for leg in await activeLegs() where leg != .am {
+for leg in await activeLegs() {
 group.addTask {
 guard await AggregateSourceGate.shared.allow(leg) else {
 return (nil, false)

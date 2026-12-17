@@ -57,24 +57,18 @@ struct PlatformGlyph: View {
         case .tx: return "PlatformGlyphTx"
         case .kg: return "PlatformGlyphKg"
         case .kw: return "PlatformGlyphKw"
-        case .am: return "PlatformGlyphAm"
-        case .dz: return "PlatformGlyphDz"
-        case .ytm: return "PlatformGlyphYtm"
         case .aggregate: return nil
         }
     }
 
     /// SF Symbol fallback for platforms without a template
-    /// glyph (aggregate + the build131 search-only sources,
+    /// glyph (aggregate + the search-only sources,
     /// pending user template artwork).
     private var fallbackSymbol: String {
         switch platform {
         case .aggregate: return "square.stack.3d.up.fill"
         case .kg: return "music.quarternote.3"
         case .kw: return "waveform"
-        case .am: return "apple.logo"
-        case .dz: return "antenna.radiowaves.left.and.right"
-        case .ytm: return "play.rectangle.fill"
         case .wy, .tx: return "music.note"
         }
     }

@@ -112,9 +112,10 @@ enum TrackMenuDestinations {
         switch (track.source ?? track.sourceMetadata["source"] ?? "").lowercased() {
         case "kg": return .kg
         case "kw": return .kw
-        case "am": return .am
-        case "dz": return .dz
-        case "ytm": return .ytm
+        // Legacy am/dz/ytm tracks (build132) resolve to
+        // no catalogue platform: their menu destinations
+        // (album/artist/radio) have no source left, while
+        // playback still works through the LX chain.
         default: break
         }
         // 网易云曲目 source 为 nil 且带数字 id；本地文件
@@ -142,13 +143,10 @@ enum TrackMenuDestinations {
             return .lxAlbum(source: platform, id: albumID, name: name,
                             artistName: track.artists.first?.name ?? "",
                             coverURL: track.album.picUrl)
-        case .kg, .kw, .am, .dz, .ytm:
+        case .kg, .kw:
             let name = track.album.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { return nil }
-            let albumID = [track.sourceMetadata["appleCollectionId"],
-                           track.sourceMetadata["deezerAlbumId"],
-                           track.sourceMetadata["ytmAlbumId"],
-                           track.sourceMetadata["albumId"]]
+            let albumID = [track.sourceMetadata["albumId"]]
                 .compactMap { $0 }
                 .first { !$0.isEmpty && $0 != "0" }
             return .lxAlbum(source: platform, id: albumID, name: name,
@@ -167,15 +165,7 @@ enum TrackMenuDestinations {
         switch platform {
         case .wy:
             return artist.id > 0 ? .artist(artist.id) : nil
-        case .ytm:
-            // YTM artist ids are UC channel ids; without
-            // one the numeric id is a local hash, not a
-            // channel id — pass nil so the artist page
-            // resolves by name instead of dead-ending.
-            return .lxArtist(source: platform, name: artist.name,
-                             avatarURL: artist.picUrl,
-                             artistID: artist.providerID)
-        case .tx, .kg, .kw, .am, .dz:
+        case .tx, .kg, .kw:
             return .lxArtist(source: platform, name: artist.name,
                              avatarURL: artist.picUrl,
                              artistID: artist.providerID
@@ -227,7 +217,7 @@ enum TrackRadio {
                 let rhsSame = rhs.artists.contains { seedArtists.contains($0.name) }
                 return lhsSame && !rhsSame
             }
-        case .kg, .kw, .am, .dz, .ytm:
+        case .kg, .kw:
             // No similarity endpoint on the search-only
             // sources: the radio is the seed artist's own
             // catalogue from official search, same-artist

@@ -62,10 +62,6 @@ nonisolated struct Song: Codable, Hashable, Identifiable, Sendable {
     var qqSongMid: String? = nil
     var kugouHash: String? = nil
     var kuwoRID: String? = nil
-    /// YouTube Music video ID for YTM-origin tracks, so
-    /// the YTM plain-text lyric source can fetch directly
-    /// (build131).
-    var ytmVideoID: String? = nil
 
     var artistText: String {
         L10n.joined(
@@ -126,7 +122,6 @@ nonisolated struct Song: Codable, Hashable, Identifiable, Sendable {
         kuwoRID = source == "kw"
             ? (track.sourceMetadata["copyrightId"] ?? track.sourceMetadata["songmid"])
             : nil
-        ytmVideoID = source == "ytm" ? track.sourceMetadata["ytmVideoId"] : nil
     }
 }
 

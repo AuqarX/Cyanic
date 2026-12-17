@@ -106,37 +106,6 @@ enum OfficialShareLinkBuilder {
             case .artist:
                 return URL(string: "https://www.kuwo.cn/singer_detail/\(trimmed)/")
             }
-        case .am:
-            // The catalogue source is the TW storefront;
-            // share links point at the same storefront.
-            guard let numeric = Int(trimmed), numeric > 0 else { return nil }
-            let path: String
-            switch kind {
-            case .track: path = "song"
-            case .playlist: return nil
-            case .album: path = "album"
-            case .artist: path = "artist"
-            }
-            return URL(string: "https://music.apple.com/tw/\(path)/\(numeric)")
-        case .dz:
-            guard let numeric = Int(trimmed), numeric > 0 else { return nil }
-            let path: String
-            switch kind {
-            case .track: path = "track"
-            case .playlist: path = "playlist"
-            case .album: path = "album"
-            case .artist: path = "artist"
-            }
-            return URL(string: "https://www.deezer.com/\(path)/\(numeric)")
-        case .ytm:
-            let path: String
-            switch kind {
-            case .track: path = "watch?v="
-            case .playlist: path = "playlist?list="
-            case .album: path = "browse/"
-            case .artist: path = "channel/"
-            }
-            return URL(string: "https://music.youtube.com/\(path)\(trimmed)")
         case .aggregate:
             return nil
         }
@@ -166,16 +135,9 @@ enum OfficialShareLinkBuilder {
             return url(platform: .kw, kind: .track,
                        id: normalized.sourceMetadata["copyrightId"]
                            ?? normalized.sourceMetadata["songmid"] ?? "")
-        case "am":
-            return url(platform: .am, kind: .track,
-                       id: normalized.sourceMetadata["appleTrackId"] ?? "")
-        case "dz":
-            return url(platform: .dz, kind: .track,
-                       id: normalized.sourceMetadata["deezerTrackId"] ?? "")
-        case "ytm":
-            return url(platform: .ytm, kind: .track,
-                       id: normalized.sourceMetadata["ytmVideoId"] ?? "")
         default:
+            // Legacy am/dz/ytm tracks (build132) share as
+            // plain text via the fallback, like local files.
             return nil
         }
     }

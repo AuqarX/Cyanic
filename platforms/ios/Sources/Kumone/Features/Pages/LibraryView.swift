@@ -920,9 +920,9 @@ struct LibraryView: View {
             case .wy:
                 guard let id = Int(summary.id) else { return [] }
                 return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
-            case .tx, .kg, .kw, .dz, .ytm:
+            case .tx, .kg, .kw:
                 return (try? await LXCatalogService.playlistDetail(source: platform, id: summary.id))?.tracks ?? []
-            case .am, .aggregate:
+            case .aggregate:
                 return []
             }
         case .official(let item):
@@ -930,9 +930,9 @@ struct LibraryView: View {
             case .wy:
                 guard let id = Int(item.id) else { return [] }
                 return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
-            case .tx, .kg, .kw, .dz, .ytm:
+            case .tx, .kg, .kw:
                 return (try? await LXCatalogService.playlistDetail(source: item.source, id: item.id))?.tracks ?? []
-            case .am, .aggregate:
+            case .aggregate:
                 return []
             }
         }
@@ -1038,11 +1038,16 @@ struct LibraryView: View {
         }
 
         for item in favorites.items where item.kind == .playlist {
-            // 已删除平台的收藏不再呈现（与歌手/专辑段同口径，
-            // 数据保留在本地存储、不在此删除）。
-            guard let platform = Self.platform(forSource: item.source) else { continue }
-            let key = "\(platform.rawValue)|\(item.providerID)"
-            let nameKey = "\(platform.rawValue)|name|\(item.name)"
+            // Legacy bookmarks from removed sources stay
+            // listed (build132): platform resolves to nil,
+            // the row has no destination (its catalogue
+            // client is gone) but the long-press menu can
+            // still uncollect it, matching the iPad
+            // sidebar. Tracks inside remain playable via
+            // the LX chain from search/favorites.
+            let platform = Self.platform(forSource: item.source)
+            let key = "\(platform?.rawValue ?? item.source.lowercased())|\(item.providerID)"
+            let nameKey = "\(platform?.rawValue ?? item.source.lowercased())|name|\(item.name)"
             guard !seenKeys.contains(key), !seenKeys.contains(nameKey) else { continue }
             seenKeys.insert(key)
             seenKeys.insert(nameKey)
@@ -1074,10 +1079,9 @@ struct LibraryView: View {
             return .lxPlaylist(source: .kg, id: item.providerID)
         case "kw", "kuwo":
             return .lxPlaylist(source: .kw, id: item.providerID)
-        case "dz", "deezer":
-            return .lxPlaylist(source: .dz, id: item.providerID)
-        case "ytm", "youtube", "youtube-music":
-            return .lxPlaylist(source: .ytm, id: item.providerID)
+        // Legacy dz/ytm playlist bookmarks (build132)
+        // stay listed but no longer open a detail page;
+        // their tracks still play via the LX chain.
         default:
             return nil
         }
@@ -1202,7 +1206,7 @@ struct LibraryView: View {
         case .wy:
             guard let id = entry.artistID.flatMap(Int.init) else { return [] }
             return (try? await NeteaseAPI.artist(id: id))?.hotSongs ?? []
-        case .tx, .kg, .kw, .am, .dz, .ytm, .aggregate:
+        case .tx, .kg, .kw, .aggregate:
             return await searchArtistTracks(entry)
         }
     }
@@ -1286,16 +1290,28 @@ struct LibraryView: View {
         }
 
         for item in favorites.items where item.kind == .artist {
-            guard let platform = Self.platform(forSource: item.source) else { continue }
+            // Legacy bookmarks from removed sources stay
+            // listed (build132): they resolve through the
+            // aggregate artist page by name.
+            let platform = Self.platform(forSource: item.source) ?? .aggregate
             let artistID = item.providerID.hasPrefix("name:") ? nil : item.providerID
-            let key = "\(platform.rawValue)|\(artistID ?? "name:\(item.name)")"
+            // Dedupe key (build132 review round 2):
+            // known platforms normalize to the platform
+            // raw value so favorites still dedupe against
+            // official entries; legacy entries (aggregate
+            // fallback) key on their raw source, so two
+            // legacy artists from different removed
+            // sources with colliding numeric IDs both
+            // stay listed.
+            let key = "\(platform == .aggregate ? item.source.lowercased() : platform.rawValue)|\(artistID ?? "name:\(item.name)")"
             guard seenKeys.insert(key).inserted else { continue }
             let destination: Destination
             if platform == .wy, let id = Int(item.providerID) {
                 destination = .artist(id)
             } else {
                 destination = .lxArtist(source: platform, name: item.name,
-                                        avatarURL: item.coverURL, artistID: artistID)
+                                        avatarURL: item.coverURL,
+                                        artistID: platform == .aggregate ? nil : artistID)
             }
             entries.append(LibraryArtistEntry(
                 id: "favorite|\(item.id)",
@@ -1548,8 +1564,15 @@ struct LibraryView: View {
         if entry.platform == .wy, let id = entry.albumID.flatMap(Int.init) {
             return (try? await NeteaseAPI.album(id: id))?.songs ?? []
         }
+        // Legacy entries resolve through the aggregate
+        // path, whose id matching compares against other
+        // platforms' album IDs: a legacy numeric ID could
+        // collide with an unrelated album (build132
+        // review round 2). Match by name+artist only,
+        // same as the detail page.
         return (try? await LXCatalogService.albumTracks(
-            source: entry.platform, albumID: entry.albumID,
+            source: entry.platform,
+            albumID: entry.platform == .aggregate ? nil : entry.albumID,
             name: entry.name, artistName: entry.artistName)) ?? []
     }
 
@@ -1606,9 +1629,14 @@ struct LibraryView: View {
         }
 
         for item in favorites.items where item.kind == .album {
-            guard let platform = Self.platform(forSource: item.source) else { continue }
+            // Legacy bookmarks from removed sources stay
+            // listed (build132): they open through the
+            // aggregate album path (name+artist matching).
+            let platform = Self.platform(forSource: item.source) ?? .aggregate
             let albumID = item.providerID.hasPrefix("name:") ? nil : item.providerID
-            let key = "\(platform.rawValue)|\(albumID ?? "name:\(item.name)")"
+            // Same dedupe key rule as the artist loop
+            // above (build132 review round 2).
+            let key = "\(platform == .aggregate ? item.source.lowercased() : platform.rawValue)|\(albumID ?? "name:\(item.name)")"
             guard seenKeys.insert(key).inserted else { continue }
             let parts = item.subtitle?.split(separator: "|", maxSplits: 1).map(String.init) ?? []
             let artist = parts.first ?? item.subtitle ?? ""
@@ -1616,7 +1644,9 @@ struct LibraryView: View {
             if platform == .wy, let id = Int(item.providerID) {
                 destination = .album(id)
             } else {
-                destination = .lxAlbum(source: platform, id: albumID, name: item.name,
+                destination = .lxAlbum(source: platform,
+                                       id: platform == .aggregate ? nil : albumID,
+                                       name: item.name,
                                        artistName: artist, coverURL: item.coverURL)
             }
             entries.append(LibraryAlbumEntry(

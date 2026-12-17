@@ -338,9 +338,9 @@ final class PlayerService: ObservableObject {
             return .tx
         case "kg": return .kg
         case "kw": return .kw
-        case "am": return .am
-        case "dz": return .dz
-        case "ytm": return .ytm
+        // Legacy am/dz/ytm seeds (build132): no catalogue
+        // remains to continue from, so auto-play reports
+        // unavailable instead of inventing a route.
         default:
             return nil
         }
@@ -3202,7 +3202,7 @@ final class PlayerService: ObservableObject {
                         let rhsSame = rhs.artists.contains { seedArtists.contains($0.name) }
                         return lhsSame && !rhsSame
                     }
-                case .kg, .kw, .am, .dz, .ytm:
+                case .kg, .kw:
                     // Search-only sources: continue with the
                     // seed artist's catalogue from official
                     // search (no similarity endpoint exists).
@@ -4658,8 +4658,9 @@ final class PlayerService: ObservableObject {
             let hasOfficialAccount = (isNativeNetease && MeloXNeteaseDirectClient.shared.isLoggedIn)
                 || (isQQMusic && QQMusicSessionStore.shared.isLoggedIn)
             let hasLXSource = !LXSourceStore.shared.playbackSources.isEmpty
-            // Search-only sources (kg/kw/am/dz/ytm, build131)
-            // resolve through the script-free direct-link /
+            // Search-only sources (kg/kw, plus legacy
+            // am/dz/ytm stored tracks, build132) resolve
+            // through the script-free direct-link /
             // cross-match / preview chain in
             // LXUserAPIService, so they must not be stopped
             // here for lacking an LX script or an official
