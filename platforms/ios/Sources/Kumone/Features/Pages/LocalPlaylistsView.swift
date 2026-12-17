@@ -300,7 +300,7 @@ struct LikedSongsView: View {
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
                 .refreshable { await load(force: true) }
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "搜索红心歌曲", onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "搜索此歌单") { progress in
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "搜索红心歌曲") { progress in
 
                 ArtistTopBar(
                     searchQuery: $query,
@@ -779,7 +779,7 @@ struct LocalPlaylistDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "搜索此歌单") { progress in
 
                 ArtistTopBar(
                     searchQuery: $playlistQuery,
