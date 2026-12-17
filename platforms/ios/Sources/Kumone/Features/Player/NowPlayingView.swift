@@ -1428,9 +1428,8 @@ struct NowPlayingView: View {
                 lastControlsInteraction = Date()
             }
         } label: {
-            // 与星星同组件同直径（44pt 圆）。
-            PlayerCircleGlyph(glass: false,
-                              fillOpacity: 0.14) {
+            // 与星星同组件同直径（44pt 材质圆）。
+            PlayerCircleGlyph(surface: .material) {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
@@ -1705,19 +1704,28 @@ private struct LyricsTranslationToggleButton: View {
 
 }
 
+/// 播放页圆钮表面：星星与 ••• 用静态材质，省去玻璃的
+/// 折射与交互形变成本；翻译开关保留液态玻璃；plain
+/// 仅供隐藏圆底的星星态。
+private enum PlayerCircleSurface {
+    case glass
+    case material
+    case plain
+}
+
 /// 播放页圆钮共享组件：视觉圆直径恒 44pt（与命中区一致），
-/// 星星 / ••• / 翻译共用同一组件，保证同尺寸同材质
+/// 星星 / ••• / 翻译共用同一组件，保证同尺寸
 ///（#97 真机量测：旧实现星星圆 33pt、••• 玻璃圆实际
 /// 渲染 44pt，两圆不等大）。
 private struct PlayerCircleGlyph<Content: View>: View {
-    /// true 走液态玻璃圆；false 走白色低透明圆底。
-    var glass: Bool = true
+    var surface: PlayerCircleSurface = .glass
     var fillOpacity: Double = 0.14
     @ViewBuilder var content: Content
 
     var body: some View {
         ZStack {
-            if glass {
+            switch surface {
+            case .glass:
                 if #available(iOS 26.0, macOS 26.0, *) {
                     Color.clear
                         .frame(width: 44, height: 44)
@@ -1727,7 +1735,22 @@ private struct PlayerCircleGlyph<Content: View>: View {
                         .frame(width: 44, height: 44)
                         .artistGlass(interactive: true, in: Circle())
                 }
-            } else {
+            case .material:
+                // 直接用系统静态材质，不走壁纸压平入口：
+                // 壁纸同步时圆底仍保留材质承托与边缘。叠一层
+                // 轻微暗色压底，近白封面下白字形也不发飘。
+                Circle()
+                    .fill(Theme.Glass.staticMaterial)
+                    .overlay {
+                        Circle()
+                            .fill(.black.opacity(0.08))
+                    }
+                    .overlay {
+                        Circle()
+                            .strokeBorder(.white.opacity(0.16), lineWidth: 0.8)
+                    }
+                    .frame(width: 44, height: 44)
+            case .plain:
                 Circle()
                     .fill(.white.opacity(fillOpacity))
                     .frame(width: 44, height: 44)
@@ -1887,8 +1910,7 @@ private struct TrackFavoriteStarButton: View {
     @State private var isToggling = false
 
     var onControlsInteraction: (() -> Void)? = nil
-    /// 与 ••• 同款玻璃圆（沉浸头部）或暗色圆底（右上悬浮区）。
-    var glassStyle: Bool = false
+    /// 与 ••• 同款材质圆；关闭时只保留字形与 44pt 命中区。
     var showsBackground: Bool = true
 
     var body: some View {
@@ -1907,7 +1929,7 @@ private struct TrackFavoriteStarButton: View {
                     isToggling = false
                 }
             } label: {
-                PlayerCircleGlyph(glass: glassStyle,
+                PlayerCircleGlyph(surface: showsBackground ? .material : .plain,
                                   fillOpacity: showsBackground ? 0.14 : 0) {
                     starGlyph(liked: liked)
                 }
@@ -2048,8 +2070,7 @@ private struct CompactTrackHeader: View {
 
             if let track = playback.currentTrack {
                 TrackFavoriteStarButton(
-                    onControlsInteraction: onControlsInteraction,
-                    glassStyle: true
+                    onControlsInteraction: onControlsInteraction
                 )
                 Color.clear.frame(width: 5, height: 1)
                 Menu {
@@ -2111,8 +2132,8 @@ private struct CompactTrackHeader: View {
                     .onAppear { menuOpen?.wrappedValue = true }
                     .onDisappear { menuOpen?.wrappedValue = false }
                 } label: {
-                    // 与星星同组件同直径（44pt 液态玻璃圆）。
-                    PlayerCircleGlyph {
+                    // 与星星同组件同直径（44pt 材质圆）；展开菜单仍走系统 Menu。
+                    PlayerCircleGlyph(surface: .material) {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 20, weight: .medium))
                             .foregroundStyle(.white.opacity(0.88))
