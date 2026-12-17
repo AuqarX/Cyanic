@@ -141,7 +141,7 @@ final class SearchViewModel: ObservableObject {
     /// 分区显示小重试条，不拖垮整页。
     @Published private(set) var playlistsError: String?
     @Published var loadedTabs: Set<Tab> = []
-    /// 搜索平台：结果页顶部平台行切换。build131 起
+    /// 搜索平台：搜索页右上角平台胶囊切换。build131 起
     /// 默认聚合（用户定版：聚合为默认搜索源，防止
     /// 找不到原唱）；记住用户上次选择，未选择过时
     /// 默认聚合。综合页单曲在聚合下按原唱优先
@@ -1338,7 +1338,16 @@ struct SearchView: View {
         }
 
         if isTabRoot {
+            #if os(iOS)
+            scroll.tabRootHeader(title: "搜索") { platformBall }
+            #else
+            // 非 iOS 的 tabRootHeader 不渲染尾随控件，
+            // 平台胶囊改挂工具栏，避免 macOS 失去切换入口。
             scroll.tabRootHeader(title: "搜索")
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) { platformBall }
+                }
+            #endif
         } else {
             scroll
                 .navigationTitle("搜索")
@@ -1346,6 +1355,11 @@ struct SearchView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 #endif
                 .toolbar {
+                    #if os(iOS)
+                    ToolbarItem(placement: .topBarTrailing) { platformBall }
+                    #else
+                    ToolbarItem(placement: .primaryAction) { platformBall }
+                    #endif
                     if showsCloseButton {
                         #if os(iOS)
                         ToolbarItem(placement: .topBarTrailing) {
@@ -1380,6 +1394,99 @@ struct SearchView: View {
         } else {
             dismiss()
         }
+    }
+
+    /// 搜索平台切换胶囊：搜索页右上角原生液态玻璃
+    /// 小胶囊，内左侧平台字形 + 平台文字（聚合无字形、
+    /// 只放文字），最右小箭头作展开指示；点按展开系统
+    /// 菜单切换（build131：入口从结果页平台横排改到
+    /// 搜索页右上角，结果页不再有平台切换板块）。
+    /// tab 根页经 tabRootHeader 尾随位渲染（折叠时
+    /// 平滑落到小标题栏行位），push/盖层形态经工具栏
+    /// 尾随位渲染，两形态共用同一实例定义。
+    private var platformBall: some View {
+        Menu {
+            Picker("搜索平台", selection: platformBinding) {
+                ForEach(LXCatalogPlatform.searchCases) { platform in
+                    platformMenuLabel(platform)
+                        .tag(platform)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 5) {
+                if model.platform != .aggregate {
+                    PlatformGlyph(platform: model.platform, size: 15)
+                }
+                Text(model.platform.displayName)
+                    .font(AppFont.font(size: 13, weight: .medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .contentShape(Capsule())
+            .compatGlass(interactive: true, in: Capsule())
+            .animation(.snappy(duration: 0.3), value: model.platform)
+        }
+        .accessibilityLabel("切换搜索平台，当前\(model.platform.displayName)")
+        .accessibilityHint("点按展开平台菜单")
+    }
+
+    /// 平台单选绑定：写入走 switchPlatform（守卫同值、
+    /// 持久化、反馈条），系统 inline Picker 负责选中
+    /// 项的单对号呈现。
+    private var platformBinding: Binding<LXCatalogPlatform> {
+        Binding(
+            get: { model.platform },
+            set: { switchPlatform(to: $0) }
+        )
+    }
+
+    /// 菜单项：图标 + 文字（聚合无字形、纯文字带默认
+    /// 标识）。
+    @ViewBuilder
+    private func platformMenuLabel(_ platform: LXCatalogPlatform) -> some View {
+        if platform == .aggregate {
+            Text("聚合 · 默认")
+        } else {
+            Label {
+                Text(platform.displayName)
+            } icon: {
+                PlatformGlyph(platform: platform, size: 18)
+            }
+        }
+    }
+
+    private func switchPlatform(to platform: LXCatalogPlatform) {
+        guard platform != model.platform else { return }
+        model.setPlatform(platform)
+        FeedbackCenter.shared.show("已切换到\(platform.displayName)", kind: .info)
+    }
+
+    /// 当前搜索源提示行（根页顶部）：聚合时说明默认
+    /// 聚合口径，单平台时只报当前来源；切换走右上角
+    /// 平台胶囊。聚合无字形，与胶囊口径一致不显示
+    /// 图标。
+    private var platformHint: some View {
+        HStack(spacing: 6) {
+            if model.platform != .aggregate {
+                PlatformGlyph(platform: model.platform, size: 14)
+                    .foregroundStyle(.secondary)
+            }
+            Text(model.platform == .aggregate
+                 ? "默认聚合：七平台合并搜索，原唱优先，结果标注来源平台"
+                 : "当前搜索源：\(model.platform.displayName)")
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+        .accessibilityElement(children: .combine)
     }
 
     /// 被 push 形态的顶部自绘搜索条（系统搜索条只在搜索
@@ -1423,6 +1530,7 @@ struct SearchView: View {
         // 两区域整体下移：与上方大标题/搜索条的间距由滚动
         // 容器的 8pt 增至 22pt（8 + 14），区域间距 22→24。
         VStack(alignment: .leading, spacing: 24) {
+            platformHint
             if !history.entries.isEmpty {
                 historySection
             }
@@ -1555,7 +1663,6 @@ struct SearchView: View {
 
     @ViewBuilder
     private var resultsContent: some View {
-        platformRow
         categoryRow
 
         if !model.hasAttemptedSearch || (model.isLoading && currentEmpty) {
@@ -1564,53 +1671,6 @@ struct SearchView: View {
             searchErrorState(errorMessage)
         } else {
             tabContent
-        }
-    }
-
-    private var platformRow: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("音乐平台")
-                .font(AppFont.font(.subheadline, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, Theme.Layout.contentInset)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(LXCatalogPlatform.searchCases) { platform in
-                        Button {
-                            model.setPlatform(platform)
-                        } label: {
-                            HStack(spacing: 6) {
-                                PlatformGlyph(platform: platform, size: 16)
-                                Text(platform == .aggregate ? "聚合 · 默认" : platform.displayName)
-                                    .font(AppFont.font(size: 13,
-                                                  weight: model.platform == platform ? .bold : .medium))
-                            }
-                            .foregroundStyle(model.platform == platform ? .white : .primary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(
-                                model.platform == platform
-                                    ? Theme.accent
-                                    : Color.secondary.opacity(0.12),
-                                in: Capsule()
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .frame(minHeight: 44)
-                        .accessibilityLabel(Text(verbatim: platform.displayName))
-                        .accessibilityAddTraits(model.platform == platform ? .isSelected : [])
-                    }
-                }
-                .padding(.horizontal, Theme.Layout.contentInset)
-            }
-
-            if model.platform == .aggregate {
-                Text("默认聚合：七平台合并搜索，原唱优先，结果标注来源平台")
-                    .font(AppFont.font(.caption))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, Theme.Layout.contentInset)
-            }
         }
     }
 
