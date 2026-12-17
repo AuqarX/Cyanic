@@ -4658,7 +4658,7 @@ final class PlayerService: ObservableObject {
             let hasOfficialAccount = (isNativeNetease && MeloXNeteaseDirectClient.shared.isLoggedIn)
                 || (isQQMusic && QQMusicSessionStore.shared.isLoggedIn)
             let hasLXSource = !LXSourceStore.shared.playbackSources.isEmpty
-            // Search-only sources (kg/kw/am/dz, build131)
+            // Search-only sources (kg/kw/am/dz/ytm, build131)
             // resolve through the script-free direct-link /
             // cross-match / preview chain in
             // LXUserAPIService, so they must not be stopped
@@ -4666,7 +4666,9 @@ final class PlayerService: ObservableObject {
             // account.
             let isSearchSourceTrack = ["kg", "kugou", "kw", "kuwo",
                                        "am", "apple", "applemusic", "apple-music",
-                                       "dz", "deezer"].contains(sourceValue)
+                                       "dz", "deezer",
+                                       "ytm", "youtube", "youtube-music",
+                                       "youtubemusic"].contains(sourceValue)
             // Automatic mode with an enabled LX source goes to the source first (one fast request); the account is
             // only the fallback. Probing the account first cost seconds and often could not deliver the top tiers.
             let thirdPartyFirst = playbackMode == .automatic && hasLXSource
@@ -4715,7 +4717,7 @@ final class PlayerService: ObservableObject {
                 notice("会员歌曲需要会员账号；可在设置里开启「账号模式下用第三方音源播放会员歌曲」")
             }
 
-            // Search-source tracks (kg/kw/am/dz) have no
+            // Search-source tracks (kg/kw/am/dz/ytm) have no
             // account route, so they enter the script-free
             // direct-link / cross-match / preview chain in
             // LXUserAPIService even without an LX script and

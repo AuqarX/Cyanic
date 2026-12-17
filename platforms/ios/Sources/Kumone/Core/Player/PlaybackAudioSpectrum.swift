@@ -355,7 +355,13 @@ nonisolated final class PlaybackAudioSpectrumAnalyzer {
         frameCount: Int
     ) {
         consumePendingRequests()
-        guard sampleRate > 0,
+        // Gate on the shared switch here too, not only in
+        // callers: a draining per-track store keeps its own
+        // stale backdrop flag after observation ends, and
+        // without this check its tap would keep analyzing
+        // (and publishing) until the item is swapped out.
+        guard sharedSpectrum.isEnabled,
+              sampleRate > 0,
               frameCount > 0,
               channelCount > 0 else {
             return

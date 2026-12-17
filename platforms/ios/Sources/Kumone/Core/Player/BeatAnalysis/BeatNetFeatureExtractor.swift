@@ -400,11 +400,20 @@ nonisolated final class BeatNetFeatureExtractor {
                     * originalBinSpacing
             )
         }
-        precondition(filters.count == bandCount)
-        precondition(
-            filterCenterFrequencies.count
-                == bandCount
-        )
+        // The filter math yields exactly `bandCount` bands
+        // (138 original bins -> 136 filters); pad or truncate
+        // instead of trapping so a future constant change
+        // degrades to silent bands rather than a crash.
+        while filters.count < bandCount {
+            filters.append([])
+            filterCenterFrequencies.append(0)
+        }
+        if filters.count > bandCount {
+            filters.removeLast(filters.count - bandCount)
+            filterCenterFrequencies.removeLast(
+                filterCenterFrequencies.count - bandCount
+            )
+        }
         return (
             filters,
             filterCenterFrequencies

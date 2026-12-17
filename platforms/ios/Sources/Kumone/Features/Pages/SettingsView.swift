@@ -128,7 +128,7 @@ struct SettingsView: View {
                 if trimmedQuery.isEmpty {
                     ForEach(Self.sections) { section in
                         settingsSection(section.title) {
-                            ForEach(Array(section.pages.enumerated()), id: \.offset) { index, page in
+                            ForEach(Array(section.pages.enumerated()), id: \.element.id) { index, page in
                                 if index > 0 {
                                     Divider().padding(.leading, 58)
                                 }
@@ -146,7 +146,7 @@ struct SettingsView: View {
                             .padding(.top, 40)
                     } else if !matchedPages.isEmpty {
                         settingsSection("搜索结果") {
-                            ForEach(Array(matchedPages.enumerated()), id: \.offset) { index, page in
+                            ForEach(Array(matchedPages.enumerated()), id: \.element.id) { index, page in
                                 if index > 0 {
                                     Divider().padding(.leading, 58)
                                 }
@@ -772,8 +772,8 @@ struct SettingsView: View {
                 guard !editing else { return }
                 FeedbackCenter.shared.show("\(title)已调整为\(selection.wrappedValue.displayName)", kind: .success)
             })
-                .accessibilityLabel(title)
-                .accessibilityValue(selection.wrappedValue.displayName)
+                .accessibilityLabel(Text(verbatim: title))
+                .accessibilityValue(Text(verbatim: selection.wrappedValue.displayName))
             HStack(spacing: 0) {
                 ForEach(tiers) { tier in
                     Text(tier.shortName)
@@ -1401,7 +1401,7 @@ struct SettingsView: View {
                                 }
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(accent.displayName)
+                        .accessibilityLabel(Text(verbatim: accent.displayName))
                     }
                 }
                 Text("部分界面需重新打开页面后才会应用新颜色。")

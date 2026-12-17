@@ -335,9 +335,9 @@ case.aggregate: return 0
 
 // MARK: - Artists
 
-static func searchArtists(keyword: String, limit: Int) async -> [LXArtistSummary] {
-var merged: [LXArtistSummary] = []
-await withTaskGroup(of: [LXArtistSummary].self) { group in
+static func searchArtists(keyword: String, limit: Int) async -> [LXCatalogService.LXArtistSummary] {
+var merged: [LXCatalogService.LXArtistSummary] = []
+await withTaskGroup(of: [LXCatalogService.LXArtistSummary].self) { group in
 for leg in await activeLegs() {
 group.addTask {
 guard await AggregateSourceGate.shared.allow(leg) else { return []}
@@ -394,9 +394,9 @@ return Array(sorted.prefix(limit))
 
 // MARK: - Albums
 
-static func searchAlbums(keyword: String, page: Int, limit: Int) async -> [LXArtistAlbum] {
-var merged: [LXArtistAlbum] = []
-await withTaskGroup(of: [LXArtistAlbum].self) { group in
+static func searchAlbums(keyword: String, page: Int, limit: Int) async -> [LXCatalogService.LXArtistAlbum] {
+var merged: [LXCatalogService.LXArtistAlbum] = []
+await withTaskGroup(of: [LXCatalogService.LXArtistAlbum].self) { group in
 for leg in await activeLegs() {
 group.addTask {
 guard await AggregateSourceGate.shared.allow(leg) else { return []}
@@ -439,7 +439,7 @@ for await albums in group {
 merged.append(contentsOf: albums)
 }
 }
-var groups: [String: LXArtistAlbum] = [:]
+var groups: [String: LXCatalogService.LXArtistAlbum] = [:]
 for album in merged {
 let key = "\(normalized(album.name))|\(normalized(album.artistName))"
 if let existing = groups[key] {

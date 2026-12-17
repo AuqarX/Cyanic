@@ -2,6 +2,7 @@ import Accelerate
 import AVFoundation
 import Foundation
 import MediaToolbox
+import Synchronization
 
 /// Real-time band levels pulled out of the playing audio.
 ///
@@ -269,8 +270,34 @@ private final class SpectrumStore: @unchecked Sendable {
     /// unconditional post in `adopt` would reset the
     /// envelope while the outgoing track's tap is still
     /// draining into the same analyzer.
-    private(set) var backdropPreparedSampleRate: Double
-    private(set) var backdropPreparedChannelCount: Int
+    ///
+    /// Packed into one atomic (sample-rate bit pattern in
+    /// the low 32 bits is not enough for a Double, so the
+    /// rate rides as whole hertz like the analyzer's own
+    /// pending format; channel count in the high bits):
+    /// written on tap/render threads, read on the main
+    /// actor when a fresh store inherits the format, and a
+    /// torn pair would seed the new store with a mismatched
+    /// format and post a redundant reset mid-track.
+    private let backdropPreparedFormat: Atomic<UInt64>
+
+    var backdropPreparedSampleRate: Double {
+        Double(
+            UInt32(
+                truncatingIfNeeded:
+                    backdropPreparedFormat.load(ordering: .acquiring)
+            )
+        )
+    }
+
+    var backdropPreparedChannelCount: Int {
+        Int(
+            UInt32(
+                truncatingIfNeeded:
+                    backdropPreparedFormat.load(ordering: .acquiring) >> 32
+            )
+        )
+    }
 
     /// Scratch buffers — preallocated because the audio thread must not malloc.
     private let window: UnsafeMutablePointer<Float>
@@ -303,8 +330,12 @@ private final class SpectrumStore: @unchecked Sendable {
     ) {
         let n = Self.fftSize
         self.backdropAnalyzer = backdropAnalyzer
-        self.backdropPreparedSampleRate = backdropPreparedSampleRate
-        self.backdropPreparedChannelCount = backdropPreparedChannelCount
+        self.backdropPreparedFormat = Atomic(
+            Self.packPreparedFormat(
+                sampleRate: backdropPreparedSampleRate,
+                channelCount: backdropPreparedChannelCount
+            )
+        )
         levels = .allocate(capacity: AudioSpectrum.bandCount)
         levels.initialize(repeating: 0, count: AudioSpectrum.bandCount)
         liveFlag = .allocate(capacity: 1)
@@ -367,6 +398,27 @@ private final class SpectrumStore: @unchecked Sendable {
         backdropEnabledFlag.pointee = enabled ? 1 : 0
     }
 
+    private static func packPreparedFormat(
+        sampleRate: Double,
+        channelCount: Int
+    ) -> UInt64 {
+        let rateHz = UInt32(
+            clamping: Int(
+                min(
+                    max(
+                        sampleRate.isFinite
+                            ? sampleRate.rounded()
+                            : 0,
+                        0
+                    ),
+                    Double(UInt32.max)
+                )
+            )
+        )
+        return UInt64(rateHz)
+            | UInt64(UInt32(clamping: channelCount)) << 32
+    }
+
     private func prepareBackdropAnalyzerIfNeeded(
         sampleRate newRate: Double, channelCount newChannelCount: Int
     ) {
@@ -374,8 +426,13 @@ private final class SpectrumStore: @unchecked Sendable {
             || newChannelCount != backdropPreparedChannelCount else {
             return
         }
-        backdropPreparedSampleRate = newRate
-        backdropPreparedChannelCount = newChannelCount
+        backdropPreparedFormat.store(
+            Self.packPreparedFormat(
+                sampleRate: newRate,
+                channelCount: newChannelCount
+            ),
+            ordering: .releasing
+        )
         backdropAnalyzer.requestFormat(
             sampleRate: newRate, channelCount: newChannelCount)
     }
@@ -727,9 +784,14 @@ private final class SpectrumStore: @unchecked Sendable {
             windowLoDB[i] = loDB
 
             var target: Float = 0
-            if hiDB > Self.silenceDB {
+            // `reset()` rewrites the window edges from the
+            // main actor while this runs on the audio thread;
+            // a torn pair could collapse the window, so guard
+            // the division and sanitize the result.
+            if hiDB > Self.silenceDB, hiDB > loDB {
                 target = (db - loDB) / (hiDB - loDB)
                 target = min(max(target, 0), 1)
+                if !target.isFinite { target = 0 }
             }
 
             let previous = levels[i]

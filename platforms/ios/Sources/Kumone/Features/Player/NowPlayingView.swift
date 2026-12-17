@@ -1243,7 +1243,7 @@ struct NowPlayingView: View {
                             Text("暂无歌词")
                                 .foregroundStyle(.white.opacity(0.45))
                         } else {
-                            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                            ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(line.text)
                                         .font(AppFont.font(
@@ -3482,7 +3482,7 @@ private struct CompactSecondaryControls: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
-        .accessibilityLabel(label)
+        .accessibilityLabel(Text(verbatim: label))
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
@@ -3723,7 +3723,7 @@ private struct CompactQueueContent: View {
         }
         .buttonStyle(.pressable)
         .disabled(!isEnabled)
-        .accessibilityLabel(label)
+        .accessibilityLabel(Text(verbatim: label))
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
@@ -4290,7 +4290,7 @@ struct VocalSeparationControl: View {
         .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("人声分离")
-        .accessibilityValue(stageName)
+        .accessibilityValue(Text(verbatim: stageName))
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: apply(steps + 1)
@@ -4389,7 +4389,7 @@ struct VocalSeparationBar: View {
         .overlay { Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("人声分离")
-        .accessibilityValue(stageText)
+        .accessibilityValue(Text(verbatim: stageText))
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: apply(steps + 1)

@@ -266,11 +266,14 @@ actor AutoMixAudioAnalyzer {
     private var stagedSourceURLs: [String: URL] = [:]
     private var stagedSourceOrder: [String] = []
     private var model: MLModel?
-    private let featureExtractor: BeatNetFeatureExtractor
+    /// Nil when the FFT setup could not be created; analysis
+    /// then throws instead of trapping, so a BeatNet setup
+    /// failure degrades to no vignette rather than a crash.
+    private let featureExtractor: BeatNetFeatureExtractor?
     private let stagingDirectory: URL
 
     init() {
-        featureExtractor = try! BeatNetFeatureExtractor()
+        featureExtractor = try? BeatNetFeatureExtractor()
         stagingDirectory =
             FileManager.default.temporaryDirectory
                 .appending(
@@ -428,6 +431,9 @@ actor AutoMixAudioAnalyzer {
             duration: segmentDuration
         )
         try Task.checkCancellation()
+        guard let featureExtractor else {
+            throw AutoMixAnalysisError.invalidModelOutput
+        }
         let features = featureExtractor.extract(from: samples)
         let activations = try predict(features.values)
         let analysis = BeatNetTemporalDecoder.decode(
