@@ -2693,13 +2693,21 @@ extension LXCatalogService {
             return (tracks, total, rawCount)
         case .kg:
             let page = offset / limit + 1
-            let result = (try? await KugouCatalogClient.artistSongs(
-                artistID: id, page: page, limit: limit)) ?? ([], nil, 0)
+            // Explicit labeled type: `??` against an
+            // unlabeled tuple literal otherwise infers
+            // an unlabeled tuple and member access
+            // (result.tracks) fails to compile.
+            let result: (tracks: [Track], total: Int?, rawCount: Int) =
+                (try? await KugouCatalogClient.artistSongs(
+                    artistID: id, page: page, limit: limit))
+                ?? (tracks: [], total: nil, rawCount: 0)
             return (result.tracks, result.total, result.rawCount)
         case .kw:
             let page = offset / limit + 1
-            let result = (try? await KuwoCatalogClient.artistSongs(
-                artistID: id, page: page, limit: limit)) ?? ([], nil, 0)
+            let result: (tracks: [Track], total: Int?, rawCount: Int) =
+                (try? await KuwoCatalogClient.artistSongs(
+                    artistID: id, page: page, limit: limit))
+                ?? (tracks: [], total: nil, rawCount: 0)
             return (result.tracks, result.total, result.rawCount)
         case .am:
             // iTunes lookup is single-shot (≤200 songs):
@@ -2718,7 +2726,8 @@ extension LXCatalogService {
             let page = offset / limit + 1
             let result: (tracks: [Track], total: Int?, rawCount: Int) =
                 (try? await YouTubeMusicCatalogClient.artistSongs(
-                    artistID: id, page: page, limit: limit)) ?? ([], nil, 0)
+                    artistID: id, page: page, limit: limit))
+                ?? (tracks: [], total: nil, rawCount: 0)
             return (result.tracks, nil, result.rawCount)
         case .dz:
             // Deezer /artist/{id}/top total counts the
@@ -2726,8 +2735,10 @@ extension LXCatalogService {
             // catalogue; presenting it as the official
             // song total would misstate. total stays nil.
             let page = offset / limit + 1
-            let result = (try? await DeezerCatalogClient.artistSongs(
-                artistID: id, page: page, limit: limit)) ?? ([], nil, 0)
+            let result: (tracks: [Track], total: Int?, rawCount: Int) =
+                (try? await DeezerCatalogClient.artistSongs(
+                    artistID: id, page: page, limit: limit))
+                ?? (tracks: [], total: nil, rawCount: 0)
             return (result.tracks, nil, result.rawCount)
         case .wy, .aggregate:
             return ([], nil, 0)
