@@ -227,16 +227,3 @@ struct OfficialShareLink<Label: View>: View {
     }
 }
 
-/// 歌曲「分享」菜单项（播放页 ••• 菜单共用）：走官方链接
-/// 构建器；无官方链接时分享「歌名 - 歌手」。复制链接走系统
-/// 分享面板（#136 起菜单内不再单列复制项）。
-struct TrackShareMenuItems: View {
-    let track: Track
-
-    var body: some View {
-        let content = OfficialShareLinkBuilder.trackContent(track)
-        OfficialShareLink(content: content) {
-            Label("分享歌曲", systemImage: "square.and.arrow.up")
-        }
-    }
-}

@@ -111,7 +111,6 @@ struct NowPlayingView: View {
     /// 歌手页呈现（iPhone 全屏播放页内）：点歌手名时在播放页
     /// 之上盖一层歌手页，播放页不收起，返回即回到播放页。
     @State private var artistPresentation: PlayerArtistPresentation?
-    @State private var airPlayRequest = 0
     @State private var showQueueOnMobile = false
     /// 横屏歌词列显隐（F4-02）：横屏默认与旧口径
     /// 一致显示歌词列，功能行歌词键可收起让封面
@@ -1387,10 +1386,7 @@ struct NowPlayingView: View {
         Menu {
             Group {
                 if let track = playback.currentTrack {
-                    nowPlayingLibraryActions(track)
-                    nowPlayingPlaybackActions
-                    nowPlayingLyricsActions
-                    nowPlayingUtilityActions(track)
+                    nowPlayingMoreMenuContent(track)
                 }
             }
             // 菜单展开期间不自动收起控件；关闭后重新计时。
@@ -1410,80 +1406,65 @@ struct NowPlayingView: View {
         }
         .buttonStyle(.pressable)
         .accessibilityLabel("更多播放操作")
-        .accessibilityHint("收藏、歌词样式、歌单和下载")
-        .background {
-            RoutePickerButton(
-                diameter: 1, glyphSize: 1, request: airPlayRequest,
-                tint: .clear, background: .clear
-            )
-            .opacity(0.01)
-        }
+        .accessibilityHint("收藏、分享、加入歌单、歌词和下载")
     }
 
+    /// ••• 菜单布局（#136 定版）：首排三键（收藏/分享/
+    /// 加入歌单），其后按 Section 分组——分享歌词海报；
+    /// 歌词来源/歌词设置；定时关闭/播放相似歌曲；下载歌曲。
+    /// 歌词样式切换与逐字开关在设置页，菜单内不重复设入口。
     @ViewBuilder
-    private func nowPlayingLibraryActions(_ track: Track) -> some View {
+    private func nowPlayingMoreMenuContent(_ track: Track) -> some View {
         let liked = TrackFavoriteAction.isLiked(track)
-        Button {
-            TrackFavoriteAction.toggle(track)
-        } label: {
-            Label(liked ? "取消收藏" : "收藏歌曲", systemImage: liked ? "star.fill" : "star")
-        }
-
-        Button {
-            activeSheet = .addToPlaylist
-        } label: {
-            Label("加入歌单…", systemImage: "music.note.list")
+        ControlGroup {
+            Button {
+                TrackFavoriteAction.toggle(track)
+            } label: {
+                Label(liked ? "已收藏" : "收藏", systemImage: liked ? "star.fill" : "star")
+            }
+            OfficialShareLink(content: OfficialShareLinkBuilder.trackContent(track)) {
+                Label("分享", systemImage: "square.and.arrow.up")
+            }
+            Button {
+                activeSheet = .addToPlaylist
+            } label: {
+                Label("加入歌单", systemImage: "music.note.list")
+            }
         }
 
 #if os(iOS)
-        Button {
-            activeSheet = .lyricPoster
-        } label: {
-            Label("分享歌词海报", systemImage: "text.quote")
+        Section {
+            Button {
+                activeSheet = .lyricPoster
+            } label: {
+                Label("分享歌词海报", systemImage: "text.quote")
+            }
         }
 #endif
-    }
 
-    @ViewBuilder
-    private var nowPlayingPlaybackActions: some View {
-        Button {
-            airPlayRequest += 1
-        } label: {
-            Label("AirPlay", systemImage: "airplayaudio")
+        Section {
+            MeloXLyricsSourceMenu()
+            Button {
+                activeSheet = .lyricsOptions
+            } label: {
+                Label("歌词设置", systemImage: "slider.horizontal.3")
+            }
         }
-    }
 
-    private var lyricsStyleMenu: some View {
-        MeloXLyricsStyleMenu()
-    }
-
-    @ViewBuilder
-    private var nowPlayingLyricsActions: some View {
-        lyricsStyleMenu
-        MeloXLyricsSourceMenu()
-        Button {
-            activeSheet = .lyricsOptions
-        } label: {
-            Label("歌词设置…", systemImage: "slider.horizontal.3")
+        Section {
+            SleepTimerMenu()
+            Button { player.queueSimilarSongs() } label: { Label("播放相似歌曲", systemImage: "wand.and.stars") }
         }
-        Toggle("逐字歌词", isOn: Binding(
-            get: { AppSettings.shared.lyricsWordByWord },
-            set: { AppSettings.shared.lyricsWordByWord = $0 }))
-    }
 
-    @ViewBuilder
-    private func nowPlayingUtilityActions(_ track: Track) -> some View {
 #if os(iOS)
-        Button {
-            activeSheet = .downloads
-        } label: {
-            Label("下载歌曲", systemImage: "arrow.down.circle")
+        Section {
+            Button {
+                activeSheet = .downloads
+            } label: {
+                Label("下载歌曲", systemImage: "arrow.down.circle")
+            }
         }
 #endif
-        Button { player.queueSimilarSongs() } label: { Label("播放相似歌曲", systemImage: "wand.and.stars") }
-        SleepTimerMenu()
-        Divider()
-        TrackShareMenuItems(track: track)
     }
 
     private func leftColumn(artworkSize: CGFloat) -> some View {
@@ -2035,50 +2016,58 @@ private struct CompactTrackHeader: View {
                 Color.clear.frame(width: 5, height: 1)
                 Menu {
                     Group {
+                    // ••• 菜单布局与宽屏菜单同口径（#136 定版）：
+                    // 首排三键 + Section 分组。
                     let liked = TrackFavoriteAction.isLiked(track)
-                    Button {
-                        TrackFavoriteAction.toggle(track)
-                    } label: {
-                        Label(liked ? "取消收藏" : "收藏歌曲", systemImage: liked ? "star.fill" : "star")
-                    }
-
-                    Button {
-                        activeSheet = .addToPlaylist
-                    } label: {
-                        Label("加入歌单…", systemImage: "music.note.list")
+                    ControlGroup {
+                        Button {
+                            TrackFavoriteAction.toggle(track)
+                        } label: {
+                            Label(liked ? "已收藏" : "收藏", systemImage: liked ? "star.fill" : "star")
+                        }
+                        OfficialShareLink(content: OfficialShareLinkBuilder.trackContent(track)) {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                        Button {
+                            activeSheet = .addToPlaylist
+                        } label: {
+                            Label("加入歌单", systemImage: "music.note.list")
+                        }
                     }
 
 #if os(iOS)
-                    Button {
-                        activeSheet = .lyricPoster
-                    } label: {
-                        Label("分享歌词海报", systemImage: "text.quote")
+                    Section {
+                        Button {
+                            activeSheet = .lyricPoster
+                        } label: {
+                            Label("分享歌词海报", systemImage: "text.quote")
+                        }
                     }
 #endif
 
-                    MeloXLyricsStyleMenu()
+                    Section {
+                        MeloXLyricsSourceMenu()
+                        Button {
+                            activeSheet = .lyricsOptions
+                        } label: {
+                            Label("歌词设置", systemImage: "slider.horizontal.3")
+                        }
+                    }
 
-                    MeloXLyricsSourceMenu()
+                    Section {
+                        SleepTimerMenu()
+                        Button { player.queueSimilarSongs() } label: { Label("播放相似歌曲", systemImage: "wand.and.stars") }
+                    }
+
 #if os(iOS)
-                    Button {
-                        activeSheet = .downloads
-                    } label: {
-                        Label("下载", systemImage: "arrow.down.circle")
+                    Section {
+                        Button {
+                            activeSheet = .downloads
+                        } label: {
+                            Label("下载歌曲", systemImage: "arrow.down.circle")
+                        }
                     }
 #endif
-
-                    Button {
-                        activeSheet = .lyricsOptions
-                    } label: {
-                        Label("歌词设置", systemImage: "textformat")
-                    }
-
-                    Button { player.queueSimilarSongs() } label: { Label("播放相似歌曲", systemImage: "wand.and.stars") }
-                SleepTimerMenu()
-
-                    Divider()
-
-                    TrackShareMenuItems(track: track)
                     }
                     .onAppear { menuOpen?.wrappedValue = true }
                     .onDisappear { menuOpen?.wrappedValue = false }

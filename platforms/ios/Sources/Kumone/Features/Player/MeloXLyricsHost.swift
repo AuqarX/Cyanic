@@ -147,28 +147,6 @@ struct FloatingLyricsAlertModifier: ViewModifier {
 }
 #endif
 
-/// MeloX lyric style picker used by every player layout's overflow menu.
-struct MeloXLyricsStyleMenu: View {
-    var body: some View {
-        Menu {
-            ForEach(LyricsStyle.allCases) { style in
-                Button {
-                    withAnimation(AppAnimation.standard) {
-                        AppSettings.shared.lyricsStyle = style
-                    }
-                } label: {
-                    if style == AppSettings.shared.lyricsStyle {
-                        Label(style.title, systemImage: "checkmark")
-                    } else {
-                        Text(style.title)
-                    }
-                }
-            }
-        } label: {
-            Label("歌词样式：\(AppSettings.shared.lyricsStyle.title)", systemImage: "textformat")
-        }
-    }
-}
 
 /// MeloX lyric source picker: choosing a preference reloads the current
 /// track's lyrics through MeloX's source race; the footer names the source
