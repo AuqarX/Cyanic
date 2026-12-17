@@ -235,6 +235,29 @@ enum LXCatalogService {
         guard source != .aggregate else { throw LXCatalogError.unsupported }
         let albumName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !albumName.isEmpty else { throw LXCatalogError.invalidResponse }
+
+        // 官方专辑曲目优先（build128）：有平台专辑 ID 时
+        // 先拉官方完整曲目表（QQ fcg_v8_album_info 的
+        // list、网易云 /v1/album 的 songs），顺序与总数
+        // 均为官方口径；官方路失败再走下方搜索过滤路，
+        // 不因官方接口抖动丢掉整页。
+        if let albumID, !albumID.isEmpty {
+            switch source {
+            case .tx:
+                if let official = await qqAlbumOfficialTracks(albumMid: albumID),
+                   !official.tracks.isEmpty {
+                    return official.tracks
+                }
+            case .wy:
+                if let numericID = Int(albumID),
+                   let detail = try? await NeteaseAPI.album(id: numericID),
+                   !detail.songs.isEmpty {
+                    return detail.songs
+                }
+            case .aggregate:
+                break
+            }
+        }
         let requestLimit = source == .tx ? 50 : 100
         let query = [albumName, artistName.trimmingCharacters(in: .whitespacesAndNewlines)]
             .filter { !$0.isEmpty }
@@ -271,6 +294,68 @@ enum LXCatalogService {
         }
 
         throw LXCatalogError.invalidResponse
+    }
+
+    /// QQ 官方专辑信息（build128，用户下令最小例外）：
+    /// c.y.qq.com fcg_v8_album_info_cp 返回完整曲目表与
+    /// 官方总数 total_song_num。2026-12-17 实测周杰伦
+    /// 三张专辑：十一月的萧邦 12、叶惠美 11、七里香
+    /// 10，list 长度与 total_song_num 一致；GetAlbumList
+    /// 行内 totalNum 恒 0、GetAlbumDetail basicInfo 无
+    /// 曲目数字段，均不可作曲目数。总数取不到返回
+    /// nil，上层不显示假数。
+    static func qqAlbumOfficialTracks(albumMid: String)
+        async -> (tracks: [Track], total: Int)? {
+        let mid = albumMid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !mid.isEmpty else { return nil }
+        var components = URLComponents(
+            string: "https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg")!
+        components.queryItems = [
+            URLQueryItem(name: "albummid", value: mid),
+            URLQueryItem(name: "format", value: "json"),
+        ]
+        guard let url = components.url,
+              let root = try? await fetchObject(
+                url, headers: ["Referer": "https://y.qq.com/"]) as? [String: Any],
+              let data = root["data"] as? [String: Any] else { return nil }
+        let tracks = qqTracks(from: data)
+        let officialTotal = firstInt(data["total_song_num"], data["total"])
+        guard let officialTotal, officialTotal > 0 else { return nil }
+        let total = max(officialTotal, tracks.count)
+        await qqAlbumCountGate.store(mid, total)
+        return (tracks, total)
+    }
+
+    /// 专辑真实曲目总数（build128）：QQ 走官方专辑
+    /// 信息 total_song_num（缓存 + 并发闸门 ≤4）；网易
+    /// 云走官方专辑详情（NeteaseAPI.albumSongCount，
+    /// 自带缓存）。取不到返回 nil，调用方不显示数字，
+    /// 绝不以已加载下限冒充总数。
+    static func albumSongCount(source: LXCatalogPlatform,
+                               albumID: String) async -> Int? {
+        let id = albumID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return nil }
+        switch source {
+        case .tx:
+            // albumMid 为字母数字串；派生兜底的专辑名
+            // 形态 id 直接放弃，不拿名字去打官方接口。
+            guard id.range(of: "^[A-Za-z0-9]+$",
+                           options: .regularExpression) != nil else { return nil }
+            if let cached = await qqAlbumCountGate.cached(id) { return cached }
+            await qqAlbumCountGate.acquire()
+            if let cached = await qqAlbumCountGate.cached(id) {
+                await qqAlbumCountGate.release()
+                return cached
+            }
+            let total = await qqAlbumOfficialTracks(albumMid: id)?.total
+            await qqAlbumCountGate.release()
+            return total
+        case .wy:
+            guard let numericID = Int(id) else { return nil }
+            return await NeteaseAPI.albumSongCount(id: numericID)
+        case .aggregate:
+            return nil
+        }
     }
 
     private static func sourceAlbumIdentifier(_ track: Track,
@@ -1025,6 +1110,38 @@ enum LXCatalogService {
     }
 
     private static let qqTagCache = QQPlaylistTagCache()
+
+    /// 专辑真实曲目数缓存 + 并发闸门（build128）：按
+    /// 专辑 mid 缓存官方总数，进程内有效；同时最多 4 个
+    /// 官方专辑信息请求在飞，其余排队，避免专辑墙一屏
+    /// 几十张卡同时打官方接口。
+    private actor QQAlbumSongCountGate {
+        private var counts: [String: Int] = [:]
+        private var running = 0
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func cached(_ mid: String) -> Int? { counts[mid] }
+
+        func store(_ mid: String, _ value: Int) { counts[mid] = value }
+
+        func acquire() async {
+            if running < 4 {
+                running += 1
+                return
+            }
+            await withCheckedContinuation { waiters.append($0) }
+            running += 1
+        }
+
+        func release() {
+            running -= 1
+            if !waiters.isEmpty {
+                waiters.removeFirst().resume()
+            }
+        }
+    }
+
+    private static let qqAlbumCountGate = QQAlbumSongCountGate()
 
     private static func qqPlaylistTags() async -> [String: Int] {
         if let cached = await qqTagCache.cached(), !cached.isEmpty { return cached }
@@ -1926,8 +2043,10 @@ extension LXCatalogService {
     }
 
     /// 歌手专辑条目（#97 歌手页专辑/EP 与单曲分区、搜索
-    /// 专辑真搜索共用）。songCount 为平台返回的曲目数，
-    /// 取不到为 nil（分区归类时按专辑处理，不编数）。
+    /// 专辑真搜索共用）。songCount 为列表接口返回的曲目
+    /// 数字段，仅供 EP/单曲分区归类参考；卡面显示的
+    /// 曲目数走 albumSongCount 官方解析（build128），
+    /// 不以此字段冒充真实总数。
     struct LXArtistAlbum: Identifiable, Hashable, Sendable {
         let id: String
         let name: String
@@ -2486,12 +2605,10 @@ extension LXCatalogService {
         case .tx:
             official = await qqSingerBrief(mid: artistID)
         case .wy:
-            if let artistID, let id = Int(artistID),
-               let response = try? await NeteaseAPI.artist(id: id),
-               let brief = response.artist.briefDesc?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !brief.isEmpty {
-                official = brief
+            // 官方完整简介（build128）：/artist/introduction
+            // 分节全文优先，取不到时接口内回退 briefDesc。
+            if let artistID, let id = Int(artistID) {
+                official = await NeteaseAPI.artistIntroduction(id: id)
             } else {
                 official = nil
             }
@@ -2511,7 +2628,7 @@ extension LXCatalogService {
     private static func briefEndpoint(_ source: LXCatalogPlatform) -> String {
         switch source {
         case .tx: return "music.musichallSinger.SingerInfoInter/GetSingerDetail"
-        case .wy: return "/api/artist/<id> briefDesc"
+        case .wy: return "/api/artist/introduction"
         case .aggregate: return "-"
         }
     }
@@ -2546,78 +2663,179 @@ extension LXCatalogService {
         return lines.joined(separator: "\n")
     }
 
-    /// QQ singer biography: musicu GetSingerDetail first, then the
-    /// legacy singer-desc XML endpoint.
+    /// QQ singer biography (build128): GetSingerDetail wiki
+    /// XML first (full official wiki: desc + basic info +
+    /// career sections), then the legacy singer-desc XML
+    /// (same wiki payload, GBK-encoded). Flag params must be
+    /// integers: JSON booleans make the endpoint answer
+    /// code 10006 (2026-12-17 live-verified; numeric flags
+    /// return the 71KB wiki payload for Jay Chou).
     private static func qqSingerBrief(mid: String?) async -> String? {
         guard let mid, !mid.isEmpty else { return nil }
         let body = try? JSONSerialization.data(withJSONObject: [
             "comm": ["ct": 24, "cv": 0],
             "req": ["module": "music.musichallSinger.SingerInfoInter",
                     "method": "GetSingerDetail",
-                    "param": ["singer_mids": [mid], "group_singer": true,
-                              "wiki_singer": true, "ex_singer": true,
-                              "pic": true, "photos": false] as [String: Any]],
+                    "param": ["singer_mids": [mid], "group_singer": 1,
+                              "wiki_singer": 1, "ex_singer": 1,
+                              "pic": 1, "photos": 0] as [String: Any]],
         ] as [String: Any])
         if let root = try? await fetchObject(URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!,
                                               method: "POST", body: body,
                                               headers: ["Content-Type": "application/json",
                                                         "Referer": "https://y.qq.com/"]) as? [String: Any],
-           let brief = officialBioText(in: root) {
+           let brief = qqDetailBioText(in: root) {
             return brief
         }
-        // 旧版歌手简介 XML（y.qq.com 歌手页同源数据）。
+        // 旧版歌手简介 XML（y.qq.com 歌手页同源 wiki 数据，
+        // 响应为 GBK 编码，utf8=1 参数不改变实际编码）。
         let encoded = mid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? mid
         if let url = URL(string: "https://c.y.qq.com/splcloud/fcgi-bin/fcg_get_singer_desc.fcg?singermid=\(encoded)&utf8=1&format=xml"),
-           let xml = try? await fetchText(url),
-           let brief = bioText(fromXML: xml) {
+           let xml = try? await fetchSingerDescXML(url),
+           let brief = wikiBioText(fromXML: xml) {
             return brief
         }
         return nil
     }
 
-    /// Finds a biography string inside an official detail payload:
-    /// walks dictionaries for desc/intro/brief-style keys (never
-    /// album/song descriptions), unwraps embedded wiki XML, and
-    /// returns the longest plausible biography text.
-    private static func officialBioText(in value: Any?, depth: Int = 0) -> String? {
-        guard depth <= 6, let value else { return nil }
-        var candidates: [String] = []
-        collectBioCandidates(in: value, depth: depth, into: &candidates)
-        return candidates.max { $0.count < $1.count }
+    /// Extracts the biography from a GetSingerDetail payload:
+    /// the embedded wiki XML (complete) first, then the
+    /// short ex_info desc when no wiki exists.
+    private static func qqDetailBioText(in root: [String: Any]) -> String? {
+        let req = root["req"] as? [String: Any] ?? [:]
+        let data = req["data"] as? [String: Any] ?? [:]
+        let singers = data["singer_list"] as? [[String: Any]] ?? []
+        guard let singer = singers.first else { return nil }
+        if let wiki = singer["wiki"] as? String,
+           let brief = wikiBioText(fromXML: wiki) {
+            return brief
+        }
+        if let exInfo = singer["ex_info"] as? [String: Any],
+           let desc = exInfo["desc"] as? String {
+            return cleanedBioText(desc)
+        }
+        return nil
     }
 
-    private static func collectBioCandidates(in value: Any, depth: Int,
-                                             into candidates: inout [String]) {
-        guard depth <= 6 else { return }
-        if let object = value as? [String: Any] {
-            for (key, child) in object {
-                let lowered = key.lowercased()
-                let isBioKey = ["desc", "intro", "brief", "biograph", "wiki"]
-                    .contains { lowered.contains($0) }
-                    && !["album", "song", "mv", "playlist", "pic", "photo", "url"]
-                        .contains { lowered.contains($0) }
-                if isBioKey, let raw = child as? String,
-                   let cleaned = cleanedBioText(raw) {
-                    candidates.append(cleaned)
-                }
-                collectBioCandidates(in: child, depth: depth + 1, into: &candidates)
-            }
-        } else if let array = value as? [Any] {
-            for child in array {
-                collectBioCandidates(in: child, depth: depth + 1, into: &candidates)
-            }
+    /// Fetches the legacy singer-desc XML, decoding GBK
+    /// payloads the UTF-8-only fetchText would reject.
+    private static func fetchSingerDescXML(_ url: URL) async throws -> String {
+        var request = URLRequest(url: secureURL(url))
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            throw LXCatalogError.invalidResponse
         }
+        if let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        let gb18030 = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(0x0632)))
+        guard let text = String(data: data, encoding: gb18030) else {
+            throw LXCatalogError.invalidResponse
+        }
+        return text
     }
 
-    /// Extracts `<desc>`/`<singer_desc>` text from singer-desc XML.
-    private static func bioText(fromXML xml: String) -> String? {
-        for tag in ["desc", "singer_desc", "introduction", "intro"] {
-            if let captured = firstCapture("<\(tag)>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?</\(tag)>", in: xml),
-               let cleaned = cleanedBioText(captured) {
-                return cleaned
+    /// Composes the complete official wiki biography from
+    /// singer wiki XML: the desc introduction, the basic
+    /// info items and every career/other section, in
+    /// official order and without truncation (a generous
+    /// safety cap only guards pathological payloads).
+    private static func wikiBioText(fromXML xml: String) -> String? {
+        var blocks: [String] = []
+        if let captured = firstCapture(
+            "<desc>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?</desc>", in: xml),
+           let desc = cleanedWikiValue(captured) {
+            blocks.append(desc)
+        }
+        if let basic = firstCapture(
+            "<basic>([\\s\\S]*?)</basic>", in: xml) {
+            let lines: [String] = wikiItems(in: basic).compactMap { item in
+                guard let value = cleanedWikiValue(item.value) else { return nil }
+                let key = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
+                return key.isEmpty ? value : "\(key)：\(value)"
+            }
+            if !lines.isEmpty {
+                blocks.append("基本资料\n" + lines.joined(separator: "\n"))
             }
         }
-        return cleanedBioText(xml)
+        if let other = firstCapture(
+            "<other>([\\s\\S]*?)</other>", in: xml) {
+            for item in wikiItems(in: other) {
+                guard let value = cleanedWikiValue(item.value) else { continue }
+                let key = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
+                blocks.append(key.isEmpty ? value : "\(key)\n\(value)")
+            }
+        }
+        guard !blocks.isEmpty else { return nil }
+        return String(blocks.joined(separator: "\n\n").prefix(30000))
+    }
+
+    /// All `<item><key>…</key><value>…</value></item>`
+    /// pairs inside a wiki section, in document order.
+    private static func wikiItems(in section: String) -> [(key: String, value: String)] {
+        let pattern = "<item>\\s*<key>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?</key>\\s*<value>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?</value>\\s*</item>"
+        guard let expression = try? NSRegularExpression(pattern: pattern) else {
+            return []
+        }
+        let range = NSRange(location: 0, length: section.utf16.count)
+        let items: [(key: String, value: String)] = expression.matches(
+            in: section, range: range
+        ).compactMap { match -> (key: String, value: String)? in
+            guard match.numberOfRanges == 3,
+                  let keyRange = Range(match.range(at: 1), in: section),
+                  let valueRange = Range(match.range(at: 2), in: section) else {
+                return nil
+            }
+            return (key: String(section[keyRange]),
+                    value: String(section[valueRange]))
+        }
+        return items
+    }
+
+    /// Cleans one wiki value: strips markup, decodes
+    /// entities and collapses blank lines. Unlike
+    /// cleanedBioText it keeps short values (basic-info
+    /// entries like a foreign name) and applies no length
+    /// truncation.
+    private static func cleanedWikiValue(_ raw: String) -> String? {
+        var value = raw
+            .replacingOccurrences(of: "<br>", with: "\n")
+            .replacingOccurrences(of: "<br/>", with: "\n")
+            .replacingOccurrences(of: "<br />", with: "\n")
+            .replacingOccurrences(of: "</p>", with: "\n")
+        if let expression = try? NSRegularExpression(pattern: "<[^>]+>") {
+            value = expression.stringByReplacingMatches(
+                in: value, range: NSRange(location: 0, length: value.utf16.count),
+                withTemplate: "")
+        }
+        value = value
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+        var lines: [String] = []
+        var lastWasBlank = true
+        for line in value.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if !lastWasBlank { lines.append("") }
+                lastWasBlank = true
+            } else {
+                lines.append(trimmed)
+                lastWasBlank = false
+            }
+        }
+        while lines.last == "" { lines.removeLast() }
+        let cleaned = lines.joined(separator: "\n")
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     /// Cleans a biography payload: unwraps embedded XML desc tags,

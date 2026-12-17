@@ -316,11 +316,11 @@ final class SearchViewModel: ObservableObject {
         }
 
         var seen = Set<String>()
+        // 不截断：热搜列表按官方返回全量展示（清洗只做
+        // 去空白与去重，去重也保证词条可作列表唯一键）。
         let cleaned = keywords
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && seen.insert($0.localizedLowercase).inserted }
-            .prefix(10)
-            .map { $0 }
         if cleaned.isEmpty {
             hotKeywordsFailedAt[target] = Date()
         } else {
@@ -1427,24 +1427,32 @@ struct SearchView: View {
                     .foregroundStyle(.secondary)
             }
 
-            SearchFlowLayout(maxRows: 4, spacing: 8) {
-                ForEach(Array(model.hotKeywords.enumerated()), id: \.offset) { index, keyword in
+            // 竖排列表：一行一个词条，按官方排名往下排；
+            // 词条经模型清洗已去重，词条本身即稳定唯一键。
+            VStack(spacing: 0) {
+                ForEach(Array(model.hotKeywords.enumerated()), id: \.element) { index, keyword in
                     Button {
                         performSearch(keyword)
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 12) {
                             Text("\(index + 1)")
                                 .font(AppFont.font(size: 13, weight: .bold).monospacedDigit())
                                 .foregroundStyle(index < 3 ? Theme.accent : .secondary)
+                                .frame(width: 24, alignment: .leading)
                             Text(keyword)
                                 .font(AppFont.font(size: 16))
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
+                            Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, 15)
-                        .frame(minHeight: 38)
-                        .background(Color.primary.opacity(0.08), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+
+                    if index < model.hotKeywords.count - 1 {
+                        Divider().padding(.leading, 36)
+                    }
                 }
             }
         }

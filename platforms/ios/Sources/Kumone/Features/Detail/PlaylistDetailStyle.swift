@@ -131,6 +131,10 @@ struct ImmersiveCoverHero: View {
             )
         }
         .contentShape(Rectangle())
+        // build128 滚动视差：上滑时封面慢速上移、缩小
+        // 并淡入固定背景，下拉过冲拉伸；标题与操作行
+        // 不参与变换（只动背景不动控件）。
+        .detailHeroParallax()
     }
 
     @ViewBuilder

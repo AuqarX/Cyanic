@@ -348,7 +348,8 @@ public struct IOSMainWindow: View {
     /// 灵动岛播放进度环（#123）：几何按安全区推导（见
     /// DynamicIslandRingLayout），环不拦截触摸；播放页呈现、
     /// 无当前歌曲、时长未知时不挂载。环内只观察 PlaybackClock，
-    /// tick 不牵连整页重绘。
+    /// tick 不牵连整页重绘；显隐再叠一层播放状态门控（环内
+    /// 读 clock.isPlaying，只在正在播放时显示，暂停隐藏）。
     @ViewBuilder
     private var dynamicIslandRingOverlay: some View {
         if player.currentTrack != nil, player.duration > 0, !player.showNowPlaying {

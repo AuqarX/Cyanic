@@ -202,26 +202,38 @@ struct DynamicIslandProgressRing: View {
     }
 
     var body: some View {
-        ZStack {
-            if !layout.isIslandMode {
-                // 无岛设备胶囊压在内容之上，加一层材质保证可读性；
-                // 灵动岛模式与 QQ 一致不加底（岛外只见弧线）。
-                Capsule().fill(.ultraThinMaterial)
-            }
-            Capsule()
-                .strokeBorder(trackColor, lineWidth: layout.lineWidth)
-            CapsuleProgressShape(fraction: fraction, lineWidth: layout.lineWidth)
-                .stroke(progressColor,
-                        style: StrokeStyle(lineWidth: layout.lineWidth, lineCap: .butt))
-                .animation(.linear(duration: 0.12), value: fraction)
-            HStack(spacing: 5) {
-                icon
-                Text("Cyanic")
-                    .font(AppFont.font(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
+        // 只在歌曲正在播放时显示（用户 2026-12-17 定版）：
+        // 暂停、停止、无歌时隐藏，恢复播放再出现。状态取
+        // clock 的窄口径镜像，与播放状态切换同帧翻转；
+        // 缓冲卡住期间 isPlaying 保持 true，环保持显示、
+        // 进度停住。淡入淡出沿用播放页两端既有的 0.25s
+        // easeInOut，不硬切、不新加动画样式。
+        Group {
+            if clock.isPlaying {
+                ZStack {
+                    if !layout.isIslandMode {
+                        // 无岛设备胶囊压在内容之上，加一层材质保证可读性；
+                        // 灵动岛模式与 QQ 一致不加底（岛外只见弧线）。
+                        Capsule().fill(.ultraThinMaterial)
+                    }
+                    Capsule()
+                        .strokeBorder(trackColor, lineWidth: layout.lineWidth)
+                    CapsuleProgressShape(fraction: fraction, lineWidth: layout.lineWidth)
+                        .stroke(progressColor,
+                                style: StrokeStyle(lineWidth: layout.lineWidth, lineCap: .butt))
+                        .animation(.linear(duration: 0.12), value: fraction)
+                    HStack(spacing: 5) {
+                        icon
+                        Text("Cyanic")
+                            .font(AppFont.font(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .frame(width: layout.size.width, height: layout.size.height)
+                .transition(.opacity)
             }
         }
-        .frame(width: layout.size.width, height: layout.size.height)
+        .animation(.easeInOut(duration: 0.25), value: clock.isPlaying)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

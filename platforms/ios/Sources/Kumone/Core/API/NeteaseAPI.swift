@@ -1525,6 +1525,62 @@ enum NeteaseAPI {
         )
     }
 
+    /// 专辑真实曲目总数缓存（build128，用户下令最小
+    /// 例外）：歌手页专辑卡的 size 取不到（≤0）时以
+    /// 官方专辑详情回填，进程内缓存、并发 ≤4。
+    private actor AlbumSongCountCache {
+        private var counts: [Int: Int] = [:]
+        private var running = 0
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func cached(_ id: Int) -> Int? { counts[id] }
+
+        func store(_ id: Int, _ value: Int) { counts[id] = value }
+
+        func acquire() async {
+            if running < 4 {
+                running += 1
+                return
+            }
+            await withCheckedContinuation { waiters.append($0) }
+            running += 1
+        }
+
+        func release() {
+            running -= 1
+            if !waiters.isEmpty {
+                waiters.removeFirst().resume()
+            }
+        }
+    }
+
+    private static let albumSongCountCache = AlbumSongCountCache()
+
+    /// 专辑真实曲目总数（build128）：官方专辑详情的
+    /// 曲目表长度与 album.size 取大者（两者均为官方
+    /// 口径，正常一致）；拉取失败返回 nil，上层不显
+    /// 示假数。列表接口 size>0 时调用方直接用 size，
+    /// 不必走本函数。
+    static func albumSongCount(id: Int) async -> Int? {
+        guard id > 0 else { return nil }
+        if let cached = await albumSongCountCache.cached(id) { return cached }
+        await albumSongCountCache.acquire()
+        if let cached = await albumSongCountCache.cached(id) {
+            await albumSongCountCache.release()
+            return cached
+        }
+        var resolved: Int?
+        if let detail = try? await album(id: id) {
+            let candidate = max(detail.songs.count, detail.album.size)
+            if candidate > 0 { resolved = candidate }
+        }
+        if let resolved {
+            await albumSongCountCache.store(id, resolved)
+        }
+        await albumSongCountCache.release()
+        return resolved
+    }
+
     static func newAlbums(area: String = "ALL", limit: Int = 30, offset: Int = 0) async throws -> [AlbumSummary] {
         let response: MeloXNewAlbumsResponse = try await client.eapi(
             "/api/album/new",
@@ -1633,6 +1689,48 @@ enum NeteaseAPI {
             hotAlbums: response.hotAlbums.map(MeloXNeteaseAdapter.albumSummary(from:)),
             more: response.more
         )
+    }
+
+    /// 歌手官方完整简介（build128，用户下令最小例外）：
+    /// /artist/introduction 返回分节全文（主要成就/演艺
+    /// 经历等，2026-12-17 实测周杰伦 6 节共 12818 字，
+    /// briefDesc 仅 665 字）。按官方分节顺序拼「节题 +
+    /// 正文」；introduction 为空时回退 briefDesc；两路
+    /// 传输都失败返回 nil，由上层诚实兜底，不编传记。
+    static func artistIntroduction(id: Int) async -> String? {
+        guard id > 0 else { return nil }
+        struct Section: Decodable {
+            let ti: String?
+            let txt: String?
+        }
+        struct Response: Decodable {
+            let briefDesc: String?
+            let introduction: [Section]?
+        }
+        let response: Response?
+        if let eapiResponse: Response = try? await client.eapi(
+            "/api/artist/introduction", data: ["id": id]) {
+            response = eapiResponse
+        } else {
+            response = try? await client.weapi(
+                "/api/artist/introduction", data: ["id": id])
+        }
+        guard let response else { return nil }
+        var blocks: [String] = []
+        for section in response.introduction ?? [] {
+            let body = (section.txt ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            let heading = (section.ti ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            blocks.append(heading.isEmpty ? body : "\(heading)\n\(body)")
+        }
+        if !blocks.isEmpty {
+            return blocks.joined(separator: "\n\n")
+        }
+        let brief = (response.briefDesc ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return brief.isEmpty ? nil : brief
     }
 
     static func subscribeArtist(id: Int, subscribe: Bool) async throws {

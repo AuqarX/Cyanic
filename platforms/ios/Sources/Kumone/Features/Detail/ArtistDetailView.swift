@@ -7,6 +7,12 @@ struct ArtistDetailView: View {
     @State private var hotSongs: [Track] = []
     @State private var albums: [AlbumSummary] = []
     @State private var epsAndSingles: [AlbumSummary] = []
+    /// 专辑分页已请求的原始条数（build128）：完整专辑页
+    /// 以此为续拉偏移，不重复请求已拉页。
+    @State private var albumsRawLoaded = 0
+    /// 官方完整简介（build128）：/artist/introduction 全文，
+    /// 未到时简介 sheet 先用 briefDesc。
+    @State private var fullBrief: String?
     @State private var similar: [ArtistSummary] = []
     @State private var isFollowed = false
     @State private var isUpdatingFollow = false
@@ -130,7 +136,7 @@ struct ArtistDetailView: View {
                     imageURL: artist.picUrl?.resizedImageURL(512),
                     alias: artist.alias.isEmpty ? nil : artist.alias.joined(separator: " / "),
                     detailLine: "\(artist.musicSize) 首歌曲 · \(artist.albumSize) 张专辑",
-                    brief: artist.briefDesc
+                    brief: fullBrief ?? artist.briefDesc
                 )
             }
         }
@@ -223,11 +229,15 @@ struct ArtistDetailView: View {
             }
 
             if !albums.isEmpty {
-                albumSection(title: "专辑", albums: albums)
+                albumSection(title: "专辑", albums: albums,
+                             allAlbums: albums, epOnly: false,
+                             showsAllBar: true)
             }
 
             if !epsAndSingles.isEmpty {
-                albumSection(title: "EP 与单曲", albums: epsAndSingles)
+                albumSection(title: "EP 与单曲", albums: epsAndSingles,
+                             allAlbums: epsAndSingles, epOnly: true,
+                             showsAllBar: true)
             }
 
             if !similar.isEmpty {
@@ -250,10 +260,14 @@ struct ArtistDetailView: View {
                 hotSongsSection(artist, tracks: songs, showsChevron: false)
             }
             if !matchedAlbums.isEmpty {
-                albumSection(title: "专辑", albums: matchedAlbums)
+                albumSection(title: "专辑", albums: matchedAlbums,
+                             allAlbums: albums, epOnly: false,
+                             showsAllBar: false)
             }
             if !matchedEPs.isEmpty {
-                albumSection(title: "EP 与单曲", albums: matchedEPs)
+                albumSection(title: "EP 与单曲", albums: matchedEPs,
+                             allAlbums: epsAndSingles, epOnly: true,
+                             showsAllBar: false)
             }
         }
     }
@@ -345,30 +359,31 @@ struct ArtistDetailView: View {
                     tracks: [],
                     totalCount: artist.musicSize > 0 ? artist.musicSize : nil,
                     backgroundURL: artist.picUrl?.resizedImageURL(512))) {
-                    HStack(spacing: 4) {
-                        Text(verbatim: artist.musicSize > 0
-                             ? "全部 \(artist.musicSize) 首歌曲"
-                             : "全部歌曲")
-                            .font(AppFont.font(size: 15, weight: .medium))
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                        Spacer()
-                    }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .contentShape(Rectangle())
+                    // build128：居中磨砂条，点按行为不变。
+                    DetailAllCountBar(text: artist.musicSize > 0
+                        ? "全部 \(artist.musicSize) 首歌曲"
+                        : "全部歌曲")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
                 }
                 .buttonStyle(.plain)
             }
         }
     }
 
-    private func albumSection(title: String, albums list: [AlbumSummary]) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            ArtistSectionTitle(title: title, destination: .artistAlbums(
-                artistID: artistID, title: title, albums: list,
-                backgroundURL: artist?.picUrl?.resizedImageURL(512)))
+    private func albumSection(title: String, albums list: [AlbumSummary],
+                              allAlbums: [AlbumSummary], epOnly: Bool,
+                              showsAllBar: Bool) -> some View {
+        // 完整专辑页目的地（build128）：种子为本分类全量
+        // 已加载列表，续拉偏移为专辑分页原始条数；标题
+        // 箭头与下方「全部 N 张」条共用同一目的地。
+        let destination = Destination.artistAlbums(
+            artistID: artistID, title: title, albums: allAlbums,
+            totalCount: allAlbums.count, seedRawOffset: albumsRawLoaded,
+            epOnly: epOnly,
+            backgroundURL: artist?.picUrl?.resizedImageURL(512))
+        return VStack(alignment: .leading, spacing: 14) {
+            ArtistSectionTitle(title: title, destination: destination)
             .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -379,6 +394,16 @@ struct ArtistDetailView: View {
                     }
                 }
                 .padding(.horizontal, 16)
+            }
+
+            if showsAllBar {
+                NavigationLink(value: destination) {
+                    DetailAllCountBar(text: epOnly
+                        ? "全部 \(allAlbums.count) 张 EP 与单曲"
+                        : "全部 \(allAlbums.count) 张专辑")
+                        .padding(.horizontal, 16)
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -497,10 +522,14 @@ struct ArtistDetailView: View {
                 albumOffset += result.hotAlbums.count
                 if result.hotAlbums.isEmpty || !(result.more ?? false) { break }
             }
+            albumsRawLoaded = albumOffset
             if !allAlbums.isEmpty {
                 albums = allAlbums.filter { $0.size > 1 }
                 epsAndSingles = allAlbums.filter { $0.size <= 1 }
             }
+            // 官方完整简介（build128）：introduction 全文
+            // 分节拼合，取不到时 sheet 回退 briefDesc。
+            fullBrief = await NeteaseAPI.artistIntroduction(id: artistID)
             if account.isLoggedIn {
                 similar = (try? await NeteaseAPI.similarArtists(id: artistID)) ?? []
             }

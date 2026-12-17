@@ -106,6 +106,16 @@ enum RightPanel {
 @MainActor
 final class PlaybackClock: ObservableObject {
     @Published var progress: TimeInterval = 0
+    /// 播放/暂停状态镜像（灵动岛环显隐用）：由 PlayerService
+    /// 在 isPlaying 变化时同步，只在状态翻转时发布，不随
+    /// tick 高频更新。缓冲卡住期间 isPlaying 保持 true，
+    /// 本值同为 true（环保持显示、进度停住）。
+    @Published private(set) var isPlaying = false
+
+    func setPlaying(_ playing: Bool) {
+        guard isPlaying != playing else { return }
+        isPlaying = playing
+    }
 }
 
 // The lyric engine is MeloX's (Core/Lyrics): PlayerService owns the
@@ -150,6 +160,9 @@ final class PlayerService: ObservableObject {
     @Published private(set) var isPlaying = false {
         didSet {
             guard oldValue != isPlaying else { return }
+            // 同步给高频时钟的窄口径镜像（灵动岛环只观察
+            // clock 判显隐，不订阅本服务的高频发布）。
+            clock.setPlaying(isPlaying)
             updateListeningTime()
             if isPlaying, backendHasItem, let track = currentTrack {
                 beginListeningStart(track: track)

@@ -133,8 +133,9 @@ enum Destination: Hashable {
     case likedSimilarAll
     case followedArtistsAll(LXCatalogPlatform)
     case artistAllSongs(artistID: Int, artistName: String, tracks: [Track], totalCount: Int?, backgroundURL: URL?)
-    case artistAlbums(artistID: Int, title: String, albums: [AlbumSummary], backgroundURL: URL?)
+    case artistAlbums(artistID: Int, title: String, albums: [AlbumSummary], totalCount: Int?, seedRawOffset: Int, epOnly: Bool, backgroundURL: URL?)
     case lxArtistAllSongs(source: LXCatalogPlatform, artistID: String?, tracks: [Track], totalCount: Int?, backgroundURL: URL?)
+    case lxArtistAlbums(source: LXCatalogPlatform, artistID: String?, artistName: String, title: String, albums: [LXCatalogService.LXArtistAlbum], totalCount: Int?, seedRawOffset: Int, epOnly: Bool, backgroundURL: URL?)
 
     /// zoom 转场源 ID：与资料库列表登记的封面源同口径。无对应
     /// 封面源的入口（推荐/搜索等）系统自动回退默认转场。
@@ -174,7 +175,7 @@ enum Destination: Hashable {
              .platformPlaylistsAll, .providerProfile,
              .homePlaylistsAll, .likedSimilarAll,
              .followedArtistsAll, .artistAllSongs, .artistAlbums,
-             .lxArtistAllSongs:
+             .lxArtistAllSongs, .lxArtistAlbums:
             return nil
         }
     }
@@ -659,12 +660,60 @@ struct AppDestinationsView<Content: View>: View {
                     }
                 }
             )
-        case .artistAlbums(let artistID, let title, let albums, let backgroundURL):
+        case .artistAlbums(let artistID, let title, let albums, let totalCount, let seedRawOffset, let epOnly, let backgroundURL):
             ArtistAlbumGridView(
                 title: title,
                 albums: albums,
                 backgroundURL: backgroundURL,
-                artistDestination: .artist(artistID)
+                artistDestination: .artist(artistID),
+                totalCount: totalCount,
+                seedRawOffset: seedRawOffset,
+                pageLoader: { offset in
+                    // 完整专辑页续拉（build128）：官方
+                    // /artist/album 按原始条数推进偏移，
+                    // 本分类（专辑 size>1 / EP 与单曲
+                    // size<=1）过滤后累积，more=false
+                    // 或空页判耗尽。
+                    do {
+                        let result = try await NeteaseAPI.artistAlbums(
+                            id: artistID, limit: 100, offset: offset)
+                        let filtered: [AlbumSummary] = result.hotAlbums.filter {
+                            epOnly ? $0.size <= 1 : $0.size > 1
+                        }
+                        return (filtered, nil,
+                                result.hotAlbums.isEmpty || !(result.more ?? false),
+                                result.hotAlbums.count)
+                    } catch {
+                        return ([], nil, true, 0)
+                    }
+                }
+            )
+        case .lxArtistAlbums(let source, let artistID, let artistName, let title, let albums, let totalCount, let seedRawOffset, let epOnly, let backgroundURL):
+            LXArtistAlbumGridView(
+                title: title,
+                albums: albums,
+                source: source,
+                artistName: artistName,
+                artistID: artistID,
+                backgroundURL: backgroundURL,
+                totalCount: totalCount,
+                seedRawOffset: seedRawOffset,
+                pageLoader: artistID.map { id in
+                    { offset in
+                        // QQ 完整专辑页续拉（build128）：
+                        // GetAlbumList 原始行数推进偏移，
+                        // 不足页/空页判耗尽（build127
+                        // 口径）；分类按 isEPOrSingle 过滤。
+                        let page = await LXCatalogService.artistAlbumsPage(
+                            source: source, artistID: id, offset: offset, limit: 100)
+                        let filtered: [LXCatalogService.LXArtistAlbum] = page.albums.filter {
+                            $0.isEPOrSingle == epOnly
+                        }
+                        return (filtered, nil,
+                                page.rawCount == 0 || page.rawCount < 100,
+                                page.rawCount)
+                    }
+                }
             )
         case .lxArtistAllSongs(let source, let artistID, let tracks, let totalCount, let backgroundURL):
             ArtistAllSongsView(

@@ -276,6 +276,86 @@ private extension View {
     }
 }
 
+// MARK: - Hero scroll parallax (build128)
+
+extension View {
+    /// 详情页头部大图滚动视差（build128，照用户 Apple Music
+    /// 视频量测）：背景层（ArtistFusedBackground）固定不动，
+    /// 头部大图随上滑以慢于内容的速度上移、缩小并淡入背景，
+    /// 下拉过冲时大图拉伸放大。只变换大图层本身，标题、
+    /// 按钮等控件不参与（只动背景不动控件）。
+    func detailHeroParallax() -> some View {
+        modifier(DetailHeroParallaxModifier())
+    }
+}
+
+/// 滚动进度只活在本修饰符内部 @State（#120 性能口径）：
+/// 每帧只重算大图子树（图层变换），页面 body 与曲目列表
+/// 不随滚动帧重算；背景层已 drawingGroup 栅格化，不重绘。
+private struct DetailHeroParallaxModifier: ViewModifier {
+    /// 大图在滚动坐标系中的当前上沿与静止基线之差驱动
+    /// 全部变换；基线在首帧量得（大图静止位置），与页面
+    /// 顶部 inset 补偿无关。
+    @State private var minY: CGFloat?
+    @State private var baseline: CGFloat?
+    @State private var height: CGFloat = 0
+
+    private var delta: CGFloat {
+        guard let minY, let baseline else { return 0 }
+        return minY - baseline
+    }
+
+    /// 上滑淡出进度：滚过约 62% 大图高时完全淡入背景
+    /// （视频中大图在标题折叠完成前已消失）。
+    private var fadeProgress: CGFloat {
+        guard height > 0, delta < 0 else { return 0 }
+        return min(-delta / (height * 0.62), 1)
+    }
+
+    private var scale: CGFloat {
+        if delta > 0 {
+            // 下拉过冲：大图拉伸放大（视频 f024/f030），
+            // 过冲量封顶防失控。
+            return 1 + min(delta / max(height, 1), 0.55) * 0.9
+        }
+        return 1 - 0.16 * fadeProgress
+    }
+
+    private var offsetY: CGFloat {
+        // 视差补偿：大图上移速度约为内容 58%，
+        // 补偿量封顶避免大图与标题区脱节重叠。
+        guard delta < 0 else { return 0 }
+        return min(-delta * 0.42, height * 0.30)
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            // 先量后变换：几何量测挂在变换之前，
+            // 量得的恒为布局帧，不被自身缩放/偏移污染。
+            content
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .scrollView(axis: .vertical))
+                } action: { frame in
+                    if baseline == nil { baseline = frame.minY }
+                    if abs((minY ?? frame.minY) - frame.minY) > 0.5 {
+                        minY = frame.minY
+                    }
+                    if abs(height - frame.height) > 0.5 {
+                        height = frame.height
+                    }
+                }
+                .scaleEffect(scale, anchor: UnitPoint(x: 0.5, y: 0.32))
+                .offset(y: offsetY)
+                .opacity(1 - fadeProgress)
+                .allowsHitTesting(fadeProgress < 0.5)
+        } else {
+            // 旧系统无滚动几何量测：大图保持原样随内容滚动。
+            content
+        }
+    }
+}
+
 // MARK: - Detail ink (immersive background foreground)
 
 /// 沉浸背景上的前景色：浅色封面为黑、深色封面为白，
@@ -555,6 +635,11 @@ struct ArtistHeroView: View {
                 )
             }
             .contentShape(Rectangle())
+            // build128 滚动视差：只变换照片层，上滑缩小
+            // 淡入固定背景、下拉过冲拉伸；大名与三圆钮
+            // 在外层 ZStack，不随照片变换（只动背景
+            // 不动控件）。
+            .detailHeroParallax()
         }
         .buttonStyle(.plain)
         .accessibilityLabel("查看艺人封面")
@@ -698,6 +783,32 @@ struct ArtistSectionTitle: View {
     }
 }
 
+/// 「全部 N 首歌曲 / 全部 N 张专辑」入口条（build128）：
+/// 居中文字 + 磨砂胶囊背景，文字色走 detailInk（随详情页
+/// 背景明暗自适应，与迷你栏同源亮度口径），材质自带
+/// 背景取色、亮暗封面下都可读。点按行为由调用方
+/// NavigationLink 决定，本组件只呈现。
+struct DetailAllCountBar: View {
+    @Environment(\.detailInk) private var ink
+
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(verbatim: text)
+                .font(AppFont.font(size: 15, weight: .medium))
+            Image(systemName: "chevron.right")
+                .font(.system(size: 12, weight: .semibold))
+        }
+        .foregroundStyle(ink)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 11)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(ink.opacity(0.14), lineWidth: 0.8))
+        .contentShape(Capsule())
+    }
+}
+
 // MARK: - Latest release card
 
 struct ArtistLatestReleaseCard: View {
@@ -706,6 +817,14 @@ struct ArtistLatestReleaseCard: View {
     let album: AlbumSummary
     /// 长按菜单「前往艺人」目标（歌手页传入；未知时不给）。
     var artistDestination: Destination? = nil
+
+    /// 真实曲目总数（build128）：size 取不到时以官方
+    /// 专辑详情回填，失败不显示。
+    @State private var resolvedCount: Int?
+
+    private var displayCount: Int? {
+        album.size > 0 ? album.size : resolvedCount
+    }
 
     var body: some View {
         NavigationLink(value: Destination.album(album.id)) {
@@ -732,8 +851,8 @@ struct ArtistLatestReleaseCard: View {
                         .foregroundColor(ink)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                    if album.size > 0 {
-                        Text("\(album.size) 首歌曲")
+                    if let count = displayCount {
+                        Text("\(count) 首歌曲")
                             .font(AppFont.font(size: 12))
                             .foregroundColor(ink.opacity(0.62))
                     }
@@ -753,6 +872,10 @@ struct ArtistLatestReleaseCard: View {
         }
         .buttonStyle(.interactiveCard)
         .collectionContextMenu(.netEaseAlbum(album, artistDestination: artistDestination))
+        .task(id: album.id) {
+            guard album.size <= 0 else { return }
+            resolvedCount = await NeteaseAPI.albumSongCount(id: album.id)
+        }
     }
 }
 
@@ -765,6 +888,14 @@ struct ArtistAlbumShelfCard: View {
     var size: CGFloat = 152
     /// 长按菜单「前往艺人」目标（歌手页传入；未知时不给）。
     var artistDestination: Destination? = nil
+
+    /// 真实曲目总数（build128）：列表 size>0 直接用；
+    /// size 取不到时以官方专辑详情回填，失败不显示。
+    @State private var resolvedCount: Int?
+
+    private var displayCount: Int? {
+        album.size > 0 ? album.size : resolvedCount
+    }
 
     var body: some View {
         NavigationLink(value: Destination.album(album.id)) {
@@ -788,12 +919,21 @@ struct ArtistAlbumShelfCard: View {
                         .font(AppFont.font(size: 12))
                         .foregroundColor(ink.opacity(0.58))
                 }
+                if let count = displayCount {
+                    Text("\(count) 首歌曲")
+                        .font(AppFont.font(size: 12))
+                        .foregroundColor(ink.opacity(0.58))
+                }
             }
             .frame(width: size, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.interactiveCard)
         .collectionContextMenu(.netEaseAlbum(album, artistDestination: artistDestination))
+        .task(id: album.id) {
+            guard album.size <= 0 else { return }
+            resolvedCount = await NeteaseAPI.albumSongCount(id: album.id)
+        }
     }
 }
 
@@ -1590,21 +1730,63 @@ struct ArtistAlbumGridView: View {
     let albums: [AlbumSummary]
     var backgroundURL: URL?
     var artistDestination: Destination? = nil
+    /// 本分类官方计数（build128）：歌手页分页拉全后的
+    /// 分类计数；nil 时按已加载数呈现。
+    var totalCount: Int? = nil
+    /// 种子已请求的原始偏移（build128）：续拉从此推进，
+    /// 不重复请求种子页。
+    var seedRawOffset: Int = 0
+    /// 分页加载器（build128）：入参原始偏移，返回本
+    /// 分类下一页、官方总量（分类总量平台不单给时
+    /// nil）、是否耗尽与原始行数；nil 时静态全量。
+    var pageLoader: ((Int) async -> (albums: [AlbumSummary], total: Int?, exhausted: Bool, rawCount: Int))? = nil
+
+    @State private var allAlbums: [AlbumSummary] = []
+    @State private var loadedTotal: Int?
+    @State private var isLoadingMore = false
+    @State private var exhausted = false
+    @State private var didSeed = false
+    @State private var nextOffset = 0
 
     private let columns = [GridItem(.adaptive(minimum: 152), spacing: 18)]
+
+    private var displayAlbums: [AlbumSummary] { didSeed ? allAlbums : albums }
+    private var displayTotal: Int? { loadedTotal ?? totalCount }
 
     var body: some View {
         ZStack {
             ScrollView {
-                LazyVGrid(columns: columns, spacing: 22) {
-                    ForEach(albums) { album in
-                        ArtistAlbumShelfCard(album: album, artistDestination: artistDestination)
+                LazyVStack(spacing: 0) {
+                    HStack {
+                        // 计数口径同全部歌曲页：耗尽后显示
+                        // 实际加载数，未耗尽显示官方计数，
+                        // 无官方计数显示已加载数。
+                        Text(verbatim: exhausted
+                             ? "共 \(displayAlbums.count) 张"
+                             : (displayTotal.map { "共 \($0) 张" }
+                                ?? "已加载 \(displayAlbums.count) 张"))
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
+                        Spacer()
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
+
+                    LazyVGrid(columns: columns, spacing: 22) {
+                        ForEach(displayAlbums) { album in
+                            ArtistAlbumShelfCard(album: album, artistDestination: artistDestination)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .frame(maxWidth: .infinity)
+
+                    if pageLoader != nil {
+                        loadMoreSentinel
+                    }
+                    PlayerClearanceSpacer()
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 16)
-                .frame(maxWidth: .infinity)
-                PlayerClearanceSpacer()
             }
             .background { ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight) }
         }
@@ -1614,5 +1796,69 @@ struct ArtistAlbumGridView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .task {
+            guard !didSeed else { return }
+            allAlbums = albums
+            loadedTotal = totalCount
+            nextOffset = seedRawOffset
+            didSeed = true
+            if pageLoader == nil {
+                exhausted = true
+            } else if let totalCount, albums.count >= totalCount {
+                exhausted = true
+            }
+            if pageLoader != nil, allAlbums.isEmpty, !exhausted {
+                await loadMore()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var loadMoreSentinel: some View {
+        if isLoadingMore {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("正在加载更多专辑…")
+                    .font(AppFont.font(.footnote))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+        } else if displayAlbums.isEmpty, exhausted {
+            VStack(spacing: 10) {
+                Text("专辑加载失败")
+                    .font(AppFont.font(.subheadline))
+                    .foregroundStyle(.secondary)
+                Button("重新加载") {
+                    exhausted = false
+                    nextOffset = 0
+                    Task { await loadMore() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+        } else if !exhausted {
+            Color.clear
+                .frame(height: 1)
+                .onAppear { Task { await loadMore() } }
+        }
+    }
+
+    private func loadMore() async {
+        guard let pageLoader, !isLoadingMore, !exhausted else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        let page = await pageLoader(nextOffset)
+        // 偏移按原始行数推进（build127 口径）：分类
+        // 过滤丢弃的行不造成跳页或重复页。
+        nextOffset += page.rawCount > 0 ? page.rawCount : page.albums.count
+        if let total = page.total { loadedTotal = total }
+        var seen = Set(allAlbums.map(\.id))
+        let fresh = page.albums.filter { seen.insert($0.id).inserted }
+        allAlbums.append(contentsOf: fresh)
+        if page.exhausted || page.rawCount == 0 {
+            exhausted = true
+        }
     }
 }

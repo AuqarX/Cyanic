@@ -192,7 +192,10 @@ struct AlbumDetailView: View {
         if album.publishTime > 0 {
             parts.append(Formatters.date(fromMS: album.publishTime))
         }
-        parts.append("\(tracks.count) 首")
+        // 官方真实总数（build128）：详情曲目表与官方
+        // size 正常一致，取大者防任一侧截断冒充总数。
+        let songTotal = album.size > 0 ? max(album.size, tracks.count) : tracks.count
+        parts.append("\(songTotal) 首")
         if !tracks.isEmpty {
             parts.append(totalDuration)
         }

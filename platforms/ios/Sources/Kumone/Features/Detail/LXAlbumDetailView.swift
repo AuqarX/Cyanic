@@ -3,6 +3,10 @@ import SwiftUI
 @MainActor
 private final class LXAlbumDetailViewModel: ObservableObject {
     @Published private(set) var tracks: [Track] = []
+    /// 官方真实曲目总数（build128）：与曲目表并行
+    /// 解析（同源缓存），页内计数优先用它；取不到
+    /// 时回退已加载曲目数。
+    @Published private(set) var officialTotal: Int?
     @Published private(set) var isLoading = false
     @Published private(set) var hasLoaded = false
     @Published private(set) var errorMessage: String?
@@ -28,6 +32,13 @@ private final class LXAlbumDetailViewModel: ObservableObject {
         } catch {
             tracks = []
             errorMessage = "暂时无法读取此平台的专辑歌曲"
+        }
+
+        // 曲目走官方路时总数已写入缓存，此处命中即回；
+        // 走搜索兜底路时再单独解析官方总数。
+        if let albumID, !albumID.isEmpty {
+            officialTotal = await LXCatalogService.albumSongCount(
+                source: source, albumID: albumID)
         }
     }
 }
@@ -215,7 +226,11 @@ struct LXAlbumDetailView: View {
 
     private var metadataLine: String {
         if model.hasLoaded, !model.tracks.isEmpty {
-            return "\(source.displayName) · \(model.tracks.count) 首"
+            // 官方总数优先（build128）：曲目表走官方路
+            // 时两者一致；搜索兜底路曲目可能不全，
+            // 计数仍报官方真实总数。
+            let count = model.officialTotal ?? model.tracks.count
+            return "\(source.displayName) · \(count) 首"
         }
         return source.displayName
     }

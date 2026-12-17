@@ -17,6 +17,9 @@ private final class LXArtistDetailViewModel: ObservableObject {
     /// 分（>1 专辑、≤1 EP 与单曲，曲目数未知归专辑）。
     @Published private(set) var albums: [LXCatalogService.LXArtistAlbum] = []
     @Published private(set) var albumsLoaded = false
+    /// 专辑分页已请求的原始行数（build128）：完整专辑
+    /// 页以此为续拉偏移；派生兜底时为 0（无官方分页）。
+    @Published private(set) var albumsRawLoaded = 0
     @Published private(set) var isLoading = false
     @Published private(set) var hasLoaded = false
     @Published private(set) var errorMessage: String?
@@ -50,6 +53,7 @@ private final class LXArtistDetailViewModel: ObservableObject {
         totalSongs = nil
         totalAlbums = nil
         albumsDerived = false
+        albumsRawLoaded = 0
         pagingSource = nil
         pagingArtistID = nil
         defer {
@@ -148,6 +152,7 @@ private final class LXArtistDetailViewModel: ObservableObject {
                 if let total = totalAlbums, offset >= total { break }
                 if totalAlbums == nil, page.rawCount < 100 { break }
             }
+            albumsRawLoaded = offset
         }
         if !official.isEmpty {
             albums = official
@@ -589,47 +594,45 @@ struct LXArtistDetailView: View {
     }
 
     private func albumShelf(title: String, albums: [LXCatalogService.LXArtistAlbum]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ArtistSectionTitle(title: title)
+        // 完整专辑页目的地（build128）：标题箭头与下方
+        // 「全部 N 张」条共用；页内搜索时不给目的地
+        // （过滤态不冒充全量入口）。派生兜底时种子即
+        // 全部、完整页静态呈现不续拉。
+        let epOnly = title != "专辑"
+        let allAlbums: [LXCatalogService.LXArtistAlbum] = epOnly
+            ? model.epsAndSingles : model.fullAlbums
+        let destination: Destination? = isSearching ? nil : .lxArtistAlbums(
+            source: source,
+            artistID: model.albumsDerived ? nil : model.pagingArtistID,
+            artistName: artistName,
+            title: title,
+            albums: allAlbums,
+            totalCount: allAlbums.count,
+            seedRawOffset: model.albumsRawLoaded,
+            epOnly: epOnly,
+            backgroundURL: resolvedImageURL)
+        return VStack(alignment: .leading, spacing: 10) {
+            ArtistSectionTitle(title: title, destination: destination)
                 .padding(.horizontal, 16)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(albums) { album in
-                        NavigationLink(value: Destination.lxAlbum(
-                            source: source, id: album.id, name: album.name,
-                            artistName: album.artistName.isEmpty ? artistName : album.artistName,
-                            coverURL: album.coverURL)) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                CachedAsyncImage(url: album.coverURL?.resizedImageURL(384)) {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(.quaternary.opacity(0.35))
-                                }
-                                .frame(width: 140, height: 140)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                Text(album.name)
-                                    .font(AppFont.font(size: 13, weight: .medium))
-                                    .lineLimit(1)
-                                if let count = album.songCount {
-                                    Text("\(count) 首")
-                                        .font(AppFont.font(size: 12))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .frame(width: 140)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .collectionContextMenu(.lxAlbum(
-                            source: source, id: album.id, name: album.name,
-                            artistName: album.artistName.isEmpty ? artistName : album.artistName,
-                            coverURL: album.coverURL,
-                            artistDestination: .lxArtist(
-                                source: source, name: artistName,
-                                avatarURL: nil, artistID: artistID)))
+                        LXAlbumShelfCard(album: album, source: source,
+                                         artistName: artistName,
+                                         artistID: artistID)
                     }
                 }
                 .padding(.horizontal, 16)
+            }
+
+            if let destination {
+                NavigationLink(value: destination) {
+                    DetailAllCountBar(text: epOnly
+                        ? "全部 \(allAlbums.count) 张 EP 与单曲"
+                        : "全部 \(allAlbums.count) 张专辑")
+                        .padding(.horizontal, 16)
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -690,21 +693,204 @@ struct LXArtistDetailView: View {
                 // N 为官方总量；官方总量未到时按已加载数
                 // 呈现并在全量页继续分页拉取。
                 NavigationLink(value: allSongsDestination) {
-                    HStack(spacing: 4) {
-                        Text(verbatim: model.totalSongs.map { "全部 \($0) 首歌曲" }
-                             ?? "全部歌曲")
-                            .font(AppFont.font(size: 15, weight: .medium))
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                        Spacer()
-                    }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .contentShape(Rectangle())
+                    // build128：居中磨砂条，点按行为不变。
+                    DetailAllCountBar(text: model.totalSongs.map { "全部 \($0) 首歌曲" }
+                        ?? "全部歌曲")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
                 }
                 .buttonStyle(.plain)
             }
+        }
+    }
+}
+
+// MARK: - LX album shelf card & full albums grid (build128)
+
+/// LX 专辑横滑卡（build128 从 albumShelf 内联抽出，
+/// 完整专辑页网格共用同一卡面与长按菜单）。
+struct LXAlbumShelfCard: View {
+    let album: LXCatalogService.LXArtistAlbum
+    let source: LXCatalogPlatform
+    let artistName: String
+    var artistID: String? = nil
+
+    /// 官方真实曲目总数（build128）：卡面先出，数字
+    /// 解析到再填；解析失败不显示（album.songCount
+    /// 是列表字段/派生下限，不作显示口径）。
+    @State private var resolvedCount: Int?
+
+    var body: some View {
+        NavigationLink(value: Destination.lxAlbum(
+            source: source, id: album.id, name: album.name,
+            artistName: album.artistName.isEmpty ? artistName : album.artistName,
+            coverURL: album.coverURL)) {
+            VStack(alignment: .leading, spacing: 6) {
+                CachedAsyncImage(url: album.coverURL?.resizedImageURL(384)) {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(.quaternary.opacity(0.35))
+                }
+                .frame(width: 140, height: 140)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                Text(album.name)
+                    .font(AppFont.font(size: 13, weight: .medium))
+                    .lineLimit(1)
+                if let count = resolvedCount {
+                    Text("\(count) 首")
+                        .font(AppFont.font(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(width: 140)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .task(id: album.id) {
+            resolvedCount = await LXCatalogService.albumSongCount(
+                source: source, albumID: album.id)
+        }
+        .collectionContextMenu(.lxAlbum(
+            source: source, id: album.id, name: album.name,
+            artistName: album.artistName.isEmpty ? artistName : album.artistName,
+            coverURL: album.coverURL,
+            artistDestination: .lxArtist(
+                source: source, name: artistName,
+                avatarURL: nil, artistID: artistID)))
+    }
+}
+
+/// LX 完整专辑页（build128）：与网易云完整专辑页同
+/// 形态（沉浸背景 + 网格 + 计数行），分页按原始行数
+/// 推进、官方总量耗尽口径同 build127；派生兜底时
+/// pageLoader 为 nil、静态呈现种子全量。
+struct LXArtistAlbumGridView: View {
+    @State private var immersiveIsLight = false
+    let title: String
+    let albums: [LXCatalogService.LXArtistAlbum]
+    let source: LXCatalogPlatform
+    let artistName: String
+    var artistID: String? = nil
+    var backgroundURL: URL?
+    var totalCount: Int? = nil
+    var seedRawOffset: Int = 0
+    var pageLoader: ((Int) async -> (albums: [LXCatalogService.LXArtistAlbum], total: Int?, exhausted: Bool, rawCount: Int))? = nil
+
+    @State private var allAlbums: [LXCatalogService.LXArtistAlbum] = []
+    @State private var loadedTotal: Int?
+    @State private var isLoadingMore = false
+    @State private var exhausted = false
+    @State private var didSeed = false
+    @State private var nextOffset = 0
+
+    private let columns = [GridItem(.adaptive(minimum: 140), spacing: 16)]
+
+    private var displayAlbums: [LXCatalogService.LXArtistAlbum] { didSeed ? allAlbums : albums }
+    private var displayTotal: Int? { loadedTotal ?? totalCount }
+
+    var body: some View {
+        ZStack {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    HStack {
+                        Text(verbatim: exhausted
+                             ? "共 \(displayAlbums.count) 张"
+                             : (displayTotal.map { "共 \($0) 张" }
+                                ?? "已加载 \(displayAlbums.count) 张"))
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
+
+                    LazyVGrid(columns: columns, spacing: 20) {
+                        ForEach(displayAlbums) { album in
+                            LXAlbumShelfCard(album: album, source: source,
+                                             artistName: artistName,
+                                             artistID: artistID)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .frame(maxWidth: .infinity)
+
+                    if pageLoader != nil {
+                        loadMoreSentinel
+                    }
+                    PlayerClearanceSpacer()
+                }
+            }
+            .background { ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight) }
+        }
+        .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
+        .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .navigationTitle(title)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .task {
+            guard !didSeed else { return }
+            allAlbums = albums
+            loadedTotal = totalCount
+            nextOffset = seedRawOffset
+            didSeed = true
+            if pageLoader == nil {
+                exhausted = true
+            } else if let totalCount, albums.count >= totalCount {
+                exhausted = true
+            }
+            if pageLoader != nil, allAlbums.isEmpty, !exhausted {
+                await loadMore()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var loadMoreSentinel: some View {
+        if isLoadingMore {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("正在加载更多专辑…")
+                    .font(AppFont.font(.footnote))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+        } else if displayAlbums.isEmpty, exhausted {
+            VStack(spacing: 10) {
+                Text("专辑加载失败")
+                    .font(AppFont.font(.subheadline))
+                    .foregroundStyle(.secondary)
+                Button("重新加载") {
+                    exhausted = false
+                    nextOffset = 0
+                    Task { await loadMore() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+        } else if !exhausted {
+            Color.clear
+                .frame(height: 1)
+                .onAppear { Task { await loadMore() } }
+        }
+    }
+
+    private func loadMore() async {
+        guard let pageLoader, !isLoadingMore, !exhausted else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        let page = await pageLoader(nextOffset)
+        nextOffset += page.rawCount > 0 ? page.rawCount : page.albums.count
+        if let total = page.total { loadedTotal = total }
+        var seen = Set(allAlbums.map(\.id))
+        let fresh = page.albums.filter { seen.insert($0.id).inserted }
+        allAlbums.append(contentsOf: fresh)
+        if page.exhausted || page.rawCount == 0 {
+            exhausted = true
         }
     }
 }
