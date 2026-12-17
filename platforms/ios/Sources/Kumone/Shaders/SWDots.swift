@@ -198,6 +198,7 @@ struct SWDots: View {
 
 @available(iOS 17.0, *)
 private struct SWDotsRenderer: View {
+    @Environment(\.scenePhase) private var scenePhase
     let style: SWDotsStyle
     let tint: Color
     let background: Color
@@ -214,7 +215,7 @@ private struct SWDotsRenderer: View {
     @State private var start: Date = .now
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: scenePhase != .active)) { ctx in
             let elapsed = Float(ctx.date.timeIntervalSince(start))
             background
                 .colorEffect(

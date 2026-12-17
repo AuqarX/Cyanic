@@ -21,6 +21,13 @@ final class PendingFavoriteSyncStore: ObservableObject {
         var subtitle: String?
         var liked: Bool
         var updatedAt: Date
+        /// Retry backoff state (energy governance): consecutive
+        /// official-sync failures and the earliest time the
+        /// queued retry may run again. Optional so entries
+        /// persisted before backoff existed still decode. A
+        /// fresh user intent (upsert) resets both.
+        var attemptCount: Int? = nil
+        var nextRetryAt: Date? = nil
 
         var entityKey: String { "\(kind)|\(source)|\(providerID)" }
     }
@@ -61,6 +68,19 @@ final class PendingFavoriteSyncStore: ObservableObject {
     private var batchingClearDepth = 0
     private var pendingClears: [(key: String, liked: Bool)] = []
 
+    /// Retry throttling (energy governance): a failing
+    /// official endpoint must not be hammered by every
+    /// foreground/login trigger. Failures back off per entry
+    /// (1 min doubling to a 30 min cap) and one retry round
+    /// attempts at most 20 entries, oldest first; the rest
+    /// wait for the next trigger. User-initiated syncNow
+    /// bypasses the due filter.
+    private static let retryBatchLimit = 20
+    private static let retryBackoffBase: TimeInterval = 60
+    private static let retryBackoffCap: TimeInterval = 30 * 60
+    private var pendingBackoffs: [(key: String, liked: Bool, updatedAt: Date,
+                                    attemptCount: Int, nextRetryAt: Date)] = []
+
     private var persistTask: Task<Void, Never>?
 
     private init() {
@@ -79,11 +99,11 @@ final class PendingFavoriteSyncStore: ObservableObject {
         QQMusicSessionStore.shared.$isLoggedIn
             .removeDuplicates()
             .filter { $0 }
-            .sink { _ in Task { await PendingFavoriteSyncStore.shared.retry(platform: .tx) } }
+            .sink { _ in Task { await PendingFavoriteSyncStore.shared.retry(platform: .tx, ignoreBackoff: true) } }
             .store(in: &cancellables)
         AccountStore.shared.$profile
             .compactMap { $0 }
-            .sink { _ in Task { await PendingFavoriteSyncStore.shared.retry(platform: .wy) } }
+            .sink { _ in Task { await PendingFavoriteSyncStore.shared.retry(platform: .wy, ignoreBackoff: true) } }
             .store(in: &cancellables)
     }
 
@@ -222,6 +242,7 @@ final class PendingFavoriteSyncStore: ObservableObject {
             return (true, nil)
         } catch {
             if error is CancellationError { return (false, nil) }
+            markRetryBackoff(entry)
             DiagnosticLogStore.shared.append(
                 level: .error, category: "收藏同步",
                 message: "官方同步失败，保留队列",
@@ -260,6 +281,49 @@ final class PendingFavoriteSyncStore: ObservableObject {
         if entries.count != before { persist() }
     }
 
+    /// Records a failed attempt on the stored entry (only
+    /// when the intent was not replaced mid-sync): the next
+    /// queued retry waits out the backoff instead of
+    /// re-hammering a failing endpoint on every trigger.
+    /// Batched like clears during a retry round.
+    private func markRetryBackoff(_ entry: Entry) {
+        let attempts = (entry.attemptCount ?? 0) + 1
+        let delay = min(Self.retryBackoffBase * pow(2, Double(attempts - 1)),
+                        Self.retryBackoffCap)
+        let nextRetryAt = Date().addingTimeInterval(delay)
+        if batchingClearDepth > 0 {
+            pendingBackoffs.append((entry.entityKey, entry.liked, entry.updatedAt,
+                                    attempts, nextRetryAt))
+            return
+        }
+        applyBackoff(key: entry.entityKey, liked: entry.liked,
+                     updatedAt: entry.updatedAt,
+                     attemptCount: attempts, nextRetryAt: nextRetryAt)
+        persist()
+    }
+
+    private func applyBackoff(key: String, liked: Bool, updatedAt: Date,
+                              attemptCount: Int, nextRetryAt: Date) {
+        guard let index = entries.firstIndex(where: { $0.entityKey == key }),
+              entries[index].liked == liked,
+              entries[index].updatedAt == updatedAt else { return }
+        entries[index].attemptCount = attemptCount
+        entries[index].nextRetryAt = nextRetryAt
+    }
+
+    private func applyPendingBackoffs() {
+        guard !pendingBackoffs.isEmpty else { return }
+        let backoffs = pendingBackoffs
+        pendingBackoffs.removeAll()
+        for backoff in backoffs {
+            applyBackoff(key: backoff.key, liked: backoff.liked,
+                         updatedAt: backoff.updatedAt,
+                         attemptCount: backoff.attemptCount,
+                         nextRetryAt: backoff.nextRetryAt)
+        }
+        persist()
+    }
+
     /// 官方镜像是否已与意图一致（曲目看云端索引，实体看
     /// 官方状态回读；读不到状态时返回 false 走写入验证）。
     private func officialStateMatches(_ entry: Entry) async -> Bool {
@@ -293,7 +357,12 @@ final class PendingFavoriteSyncStore: ObservableObject {
         }
     }
 
-    func retry(platform: LXCatalogPlatform, reconcile: Bool = true) async {
+    /// `ignoreBackoff` is for login flips: a fresh login is
+    /// exactly the event that can unblock entries whose
+    /// failures were auth-shaped, so they retry immediately
+    /// instead of waiting out the failure backoff.
+    func retry(platform: LXCatalogPlatform, reconcile: Bool = true,
+               ignoreBackoff: Bool = false) async {
         guard platform != .aggregate else { return }
         guard OfficialCollectionsService.isLoggedIn(platform) else { return }
         guard !retryingPlatforms.contains(platform) else { return }
@@ -322,16 +391,37 @@ final class PendingFavoriteSyncStore: ObservableObject {
                                   liked: true, updatedAt: Date()))
             }
         }
+        // Energy throttle: entries still inside their failure
+        // backoff are skipped, and one round attempts at most
+        // `retryBatchLimit` entries (oldest first) so a long
+        // queue against a failing endpoint cannot turn one
+        // foreground trigger into hundreds of requests.
+        let now = Date()
+        let dueWork = ignoreBackoff
+            ? work
+            : work.filter { ($0.nextRetryAt ?? .distantPast) <= now }
+        let backoffSkipped = work.count - dueWork.count
+        let orderedWork = dueWork.sorted { $0.updatedAt < $1.updatedAt }
+        let batchWork = Array(orderedWork.prefix(Self.retryBatchLimit))
+        let batchSkipped = orderedWork.count - batchWork.count
+        if backoffSkipped > 0 || batchSkipped > 0 {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "收藏同步",
+                message: "待同步重试节流（\(platform.rawValue)）",
+                detail: "本轮尝试 \(batchWork.count) 条，退避中跳过 \(backoffSkipped) 条，超批量上限顺延 \(batchSkipped) 条")
+        }
+
         // 批量清除（build130）：整轮重试只在结束时
         // 发布一次 entries 变化，资料库派生缓存不再
         // 被逐条清除触发全量重算。
         batchingClearDepth += 1
-        for entry in work {
+        for entry in batchWork {
             _ = await performSync(entry)
         }
         batchingClearDepth -= 1
         if batchingClearDepth == 0 {
             applyPendingClears()
+            applyPendingBackoffs()
         }
     }
 }

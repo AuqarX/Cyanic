@@ -253,6 +253,15 @@ struct LXAlbumDetailView: View {
                     playAll(shuffled: true)
                 }
             },
+            ArtistMenuItem(id: "playNext", title: "下一首播放",
+                           systemImage: "text.line.first.and.arrowtriangle.forward") {
+                if model.tracks.isEmpty {
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
+                } else {
+                    player.playNext(model.tracks, source: .none,
+                                    context: .recents, collectionTitle: albumName)
+                }
+            },
             ArtistMenuItem(
                 id: "favorite",
                 title: isFavorite ? "取消收藏" : "收藏专辑",

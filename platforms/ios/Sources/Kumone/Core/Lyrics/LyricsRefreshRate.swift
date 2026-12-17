@@ -39,6 +39,31 @@ enum LyricsRefreshRate: Int, CaseIterable, Identifiable {
             0.85 / Double(rawValue)
         }
     }
+
+    func capped(at cap: LyricsRefreshRate) -> LyricsRefreshRate {
+        rawValue <= cap.rawValue ? self : cap
+    }
+
+    /// The rate lyric timelines actually run at: the user's
+    /// setting is the ceiling, Low Power Mode and a critical
+    /// thermal state pull it to 30 FPS, a serious thermal
+    /// state caps it at 60. Injected as
+    /// `effectiveLyricsRefreshRate` by MeloXLyricsHost;
+    /// without that injection every SwiftUI lyric timeline
+    /// silently ran at the 120 FPS environment default.
+    static func effective(
+        user: LyricsRefreshRate,
+        lowPower: Bool,
+        thermalState: ProcessInfo.ThermalState
+    ) -> LyricsRefreshRate {
+        if lowPower || thermalState == .critical {
+            return lowPowerValue
+        }
+        if thermalState == .serious {
+            return user.capped(at: .fps60)
+        }
+        return user
+    }
 }
 
 private struct EffectiveLyricsRefreshRateKey: EnvironmentKey {

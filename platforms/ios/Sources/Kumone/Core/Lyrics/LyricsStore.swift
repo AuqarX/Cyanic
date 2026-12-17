@@ -17,20 +17,46 @@ final class LyricsStore {
     @ObservationIgnored
     private var loadGeneration = 0
 
+    @ObservationIgnored
+    private var currentSong: Song?
+
     init(service: LyricsService) {
         self.service = service
     }
 
     func load(for song: Song?) async {
+        await load(for: song, preservingExisting: false)
+    }
+
+    /// Re-runs the full lyric race for the playing track when
+    /// its background load deferred supplemental sources. The
+    /// currently shown (own-platform) lyrics stay on screen
+    /// until the completed ranking publishes, so the upgrade
+    /// never blanks the lyric view.
+    func refreshDeferredLyricsIfNeeded() {
+        guard service.lastLoadDeferredSupplemental,
+              let song = currentSong else { return }
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.currentSong == song,
+                  self.service.lastLoadDeferredSupplemental else { return }
+            await self.load(for: song, preservingExisting: true)
+        }
+    }
+
+    private func load(for song: Song?, preservingExisting: Bool) async {
         loadGeneration += 1
         let generation = loadGeneration
 
+        currentSong = song
         songID = song?.id
-        lyrics = []
-        plainText = nil
-        source = nil
+        if !preservingExisting {
+            lyrics = []
+            plainText = nil
+            source = nil
+        }
         errorMessage = nil
-        isLoading = song != nil
+        isLoading = song != nil && !preservingExisting
 
         guard let song else { return }
 

@@ -4,6 +4,7 @@ import SwiftUI
 
 struct NowPlayingFlowingLightBackground: View {
     private static let standardRenderDimension: CGFloat = 420
+    private static let seriousRenderDimension: CGFloat = 336
     private static let lowPowerRenderDimension: CGFloat = 280
 
     @Environment(PlayerStore.self) private var player
@@ -140,9 +141,9 @@ struct NowPlayingFlowingLightBackground: View {
             return 0.85 / 15.0
         }
         if allowsBeatEffects || renderQuality == .high {
-            return 0.85 / 30.0
+            return 0.85 / 24.0
         }
-        return 0.85 / 20.0
+        return 0.85 / 15.0
     }
 
     private var resolvedRenderPixelLimit: CGFloat? {
@@ -151,10 +152,20 @@ struct NowPlayingFlowingLightBackground: View {
             if isLowPowerModeEnabled || thermalState == .critical {
                 return Self.lowPowerRenderDimension
             }
+            if thermalState == .serious {
+                return Self.seriousRenderDimension
+            }
             return Self.standardRenderDimension
         case .high:
+            if isLowPowerModeEnabled || thermalState == .critical
+                || thermalState == .serious {
+                return Self.standardRenderDimension
+            }
             return nil
         case .standard:
+            if isLowPowerModeEnabled || thermalState == .critical {
+                return Self.lowPowerRenderDimension
+            }
             return Self.standardRenderDimension
         case .low:
             return Self.lowPowerRenderDimension

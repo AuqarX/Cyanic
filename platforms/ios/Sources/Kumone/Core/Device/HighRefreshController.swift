@@ -25,6 +25,8 @@ final class HighRefreshController: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(self, selector: #selector(suspend), name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(suspend), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(apply), name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(apply), name: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(apply), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
     }
 
     @objc private func suspend() {
@@ -35,7 +37,11 @@ final class HighRefreshController: NSObject, ObservableObject {
     @objc func apply() {
         link?.invalidate()
         link = nil
-        guard isForced, UIApplication.shared.applicationState == .active else { return }
+        // Forcing 120 Hz fights Low Power Mode and a critical
+        // thermal state; the link re-applies when either ends.
+        guard isForced, UIApplication.shared.applicationState == .active,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              ProcessInfo.processInfo.thermalState != .critical else { return }
         let proxy = DisplayLinkProxy()
         let newLink = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick))
         newLink.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)

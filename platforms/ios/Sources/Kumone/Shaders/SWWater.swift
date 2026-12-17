@@ -135,13 +135,14 @@ struct SWWater<Content: View>: View {
 
 @available(iOS 17.0, *)
 private struct SWWaterRenderer<Content: View>: View {
+    @Environment(\.scenePhase) private var scenePhase
     let initial: SWWater<Content>
     let content: Content
 
     @State private var start: Date = .now
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: scenePhase != .active)) { ctx in
             let elapsed = Float(ctx.date.timeIntervalSince(start))
             // `maxSampleOffset` covers the largest UV shift our distortion
             // can produce — caustic max ~0.02 of the layer + waves up to

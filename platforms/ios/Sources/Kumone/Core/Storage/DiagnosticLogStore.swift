@@ -90,6 +90,13 @@ final class DiagnosticLogStore: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(300))
                 guard !Task.isCancelled else { return }
+                #if os(iOS)
+                // Background: skip the directory walk entirely;
+                // the next foreground sample covers the gap.
+                if UIApplication.shared.applicationState == .background {
+                    continue
+                }
+                #endif
                 self.recordStorageSnapshot(reason: "采样")
             }
         }

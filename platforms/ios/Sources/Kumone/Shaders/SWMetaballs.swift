@@ -146,6 +146,7 @@ struct SWMetaballs: View {
 
 @available(iOS 17.0, *)
 private struct SWMetaballsRenderer: View {
+    @Environment(\.scenePhase) private var scenePhase
     let style: SWMetaballsStyle
     let colors: [Color]
     let background: Color
@@ -157,7 +158,7 @@ private struct SWMetaballsRenderer: View {
     @State private var start: Date = .now
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: scenePhase != .active)) { ctx in
             let elapsed = Float(ctx.date.timeIntervalSince(start))
             // Pack colors into 8 fixed slots; pad with `.clear` so unused
             // slots don't contribute (they're never indexed when

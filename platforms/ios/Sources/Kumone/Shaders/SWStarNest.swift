@@ -133,6 +133,7 @@ struct SWStarNest: View {
 
 @available(iOS 17.0, *)
 private struct SWStarNestRenderer: View {
+    @Environment(\.scenePhase) private var scenePhase
     let zoom: Float
     let speed: Float
     let brightness: Float
@@ -147,7 +148,7 @@ private struct SWStarNestRenderer: View {
     @State private var start: Date = .now
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: scenePhase != .active)) { ctx in
             let elapsed = Float(ctx.date.timeIntervalSince(start))
             // Black is the natural first-frame base for a deep-space nebula —
             // the shader fills it before the first frame is visible.

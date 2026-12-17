@@ -192,10 +192,18 @@ struct QueuePanel: View {
     @ViewBuilder
     private func queueRow(entry: QueueEntry) -> some View {
         let isCurrent = entry.position == playback.currentQueuePosition
+        // 「下一首播放」走移动语义（#135）：待播行把
+        // 该出现位置提到下一首；当前行、已播行与已经
+        // 是下一首的行隐藏该项。
+        let playNextAction: TrackPlayNextAction =
+            entry.position > playback.currentQueuePosition + 1
+            ? .move(position: entry.position)
+            : .hidden
         QueueRow(
             track: entry.track, isCurrent: isCurrent,
             isPlayingCurrent: isCurrent && playback.isPlaying,
             canRemove: entry.position > playback.currentQueuePosition,
+            playNextAction: playNextAction,
             onJump: { player.jumpToQueuePosition(entry.position) },
             onRemove: { player.removeUpcoming(atPosition: entry.position) }
         )
@@ -236,6 +244,10 @@ private struct QueueRow: View, Equatable {
     let isPlayingCurrent: Bool
     /// 已播段行不可移除（#125 全量队列）：不显示移除钮。
     var canRemove: Bool = true
+    /// 「下一首播放」动作形态（#135）：待播行 move，
+    /// 当前/已播/已是下一首的行 hidden。参与 == 比较：
+    /// 位置随队列变化时菜单动作须同步刷新。
+    var playNextAction: TrackPlayNextAction = .hidden
     let onJump: () -> Void
     let onRemove: () -> Void
 
@@ -250,6 +262,7 @@ private struct QueueRow: View, Equatable {
             && lhs.isCurrent == rhs.isCurrent
             && lhs.isPlayingCurrent == rhs.isPlayingCurrent
             && lhs.canRemove == rhs.canRemove
+            && lhs.playNextAction == rhs.playNextAction
     }
 
     @State private var isHovering = false
@@ -298,6 +311,7 @@ private struct QueueRow: View, Equatable {
         // 面板是浮层、无导航栈承接：前往专辑/艺人走
         // openDestination 关面板后 push 到当前 tab 栈。
         .trackContextMenu(track: track,
+                          playNextAction: playNextAction,
                           onNavigate: { PlayerService.shared.openDestination($0) }) {
             if !isCurrent {
                 Button(role: .destructive) {

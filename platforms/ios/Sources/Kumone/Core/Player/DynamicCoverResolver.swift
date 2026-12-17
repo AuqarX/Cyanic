@@ -151,12 +151,17 @@ enum DynamicCoverResolver {
     /// screen always receives both shapes — a missing 3x4 would
     /// keep it out of the immersive presentation entirely. Empty
     /// only when both paths fail or the work is cancelled.
-    /// - Parameter cacheOnly: background mode. Only variants
-    ///   already materialized on disk are delivered — no provider
-    ///   queries, no downloads, no video exports, no synthetic
-    ///   renders. A miss returns empty and the caller defers
-    ///   generation to the foreground (the last-30-seconds
-    ///   prefetch usually makes the handoff a cache hit anyway).
+    /// - Parameter cacheOnly: background mode for the *real*
+    ///   cover path only: provider queries, downloads and video
+    ///   exports are deferred to the foreground, and real variants
+    ///   are delivered from cache files alone. The synthetic
+    ///   fallback is exempt — it is local work (lease a cached
+    ///   loop, or render one at utility priority from the cover
+    ///   image the caller already holds), and the lock screen is
+    ///   exactly where it is consumed. Deferring synthetic
+    ///   renders to the foreground left every background track
+    ///   change to a no-real-cover song without its breathing
+    ///   cover until the app was reopened.
     static func artworks(for track: Track, fallbackImage: UIImage,
                          lowResolution: Bool, cacheOnly: Bool = false) async -> Resolution {
         let started = Date()
@@ -178,9 +183,15 @@ enum DynamicCoverResolver {
         }
         let specs = variantSpecs(lowResolution: lowResolution)
         let missing = specs.filter { merged[$0.infoKey] == nil }
-        if !missing.isEmpty, !cacheOnly {
+        // Synthetic fill runs in the background too (see the
+        // cacheOnly note above): a cached loop leases instantly,
+        // a miss renders locally at utility priority and is
+        // cancelled by the next track change. Only the real
+        // cover's network work stays foreground-only.
+        if !missing.isEmpty {
             let synthetic = await syntheticArtworks(for: fallbackImage, key: track.playbackKey,
-                                                    specs: missing, lowResolution: lowResolution)
+                                                    specs: missing, lowResolution: lowResolution,
+                                                    serializeVariants: cacheOnly)
             for (key, artwork) in synthetic { merged[key] = artwork }
         }
         let totalMs = Int(Date().timeIntervalSince(started) * 1000)
@@ -195,14 +206,25 @@ enum DynamicCoverResolver {
     /// utility priority so switching to it delivers instantly. Only
     /// the newest prefetch runs — starting one cancels the previous
     /// — and a prefetch never publishes anything by itself.
-    static func prefetch(for track: Track, fallbackImage: UIImage, lowResolution: Bool) {
+    static func prefetch(for track: Track, fallbackImage: UIImage, lowResolution: Bool,
+                         cacheOnly: Bool = false) {
         let key = "\(track.playbackKey)|\(lowResolution)"
         let box = PreviewBox(image: fallbackImage)
         Task {
             await prefetchCoordinator.start(key: key) {
                 let started = Date()
+                // Background prefetches stay cache-only like the
+                // current-track path: provider queries, downloads
+                // and video exports wait for the foreground
+                // (resumePendingDynamicArtwork), so the track-end
+                // window no longer stacks a full cover generation
+                // on top of the handoff preparation. The synthetic
+                // fill still renders locally, keyed by image
+                // content, so the lock screen keeps its breathing
+                // cover at the switch.
                 _ = await artworks(for: track, fallbackImage: box.image,
-                                   lowResolution: lowResolution)
+                                   lowResolution: lowResolution,
+                                   cacheOnly: cacheOnly)
                 if !Task.isCancelled {
                     let ms = Int(Date().timeIntervalSince(started) * 1000)
                     logDiag("动态封面预取完成", detail: "歌曲：\(track.name)，耗时 \(ms)ms，切换时直接交付缓存")
@@ -310,20 +332,41 @@ enum DynamicCoverResolver {
         // re-querying the provider. Only a full hit short-circuits;
         // anything missing falls through to live resolution, which
         // still reuses whichever variant files are valid.
+        var cachedFloor: [PreparedVariant] = []
         if sourceKey == "wy" || sourceKey == "tx",
            let cached = cachedVariantItems(for: track, sourceKey: sourceKey,
-                                           specs: specs, lowResolution: lowResolution),
-           let prepared = await prepareFromCache(items: cached, trackName: track.name,
-                                                 fallbackPreview: fallbackPreview) {
-            let ms = Int(Date().timeIntervalSince(started) * 1000)
-            return (prepared, "解析缓存命中（跳过网络查询），缓存交付 \(ms)ms")
+                                           specs: specs, lowResolution: lowResolution) {
+            let prepared = await prepareFromCache(items: cached, trackName: track.name,
+                                                  fallbackPreview: fallbackPreview,
+                                                  cacheOnly: cacheOnly)
+            if prepared.count == cached.count {
+                let ms = Int(Date().timeIntervalSince(started) * 1000)
+                return (prepared, "解析缓存命中（跳过网络查询），缓存交付 \(ms)ms")
+            }
+            // Partial cache hit: in the background the cached
+            // shape is delivered now and the synthetic fallback
+            // fills the missing one (live resolution stays
+            // deferred); in the foreground fall through so the
+            // missing shape is resolved for real instead of being
+            // masked by the partial hit — but keep the cached
+            // variants as a floor: if live resolution then fails
+            // outright (provider error, cooldown, empty sources),
+            // the validated cached shape is delivered rather than
+            // being replaced by synthetic loops on both shapes.
+            if cacheOnly, !prepared.isEmpty {
+                let ms = Int(Date().timeIntervalSince(started) * 1000)
+                return (prepared, "解析缓存部分命中（\(prepared.count)/\(cached.count)），缺失变体由合成兜底，缓存交付 \(ms)ms")
+            }
+            cachedFloor = prepared
         }
         // Background cache-only mode stops here: live resolution
         // (provider queries + downloads + exports) is deferred to
         // the foreground instead of heating the phone behind the
-        // lock screen.
+        // lock screen. The synthetic fallback in `artworks` still
+        // runs, so a miss here no longer means a static lock
+        // screen.
         if cacheOnly {
-            return ([], "后台仅缓存模式未命中，动态封面延后到前台生成")
+            return ([], "后台仅缓存模式未命中真封面，合成兜底接管")
         }
         let sources: [VariantSource]
         switch sourceKey {
@@ -337,12 +380,23 @@ enum DynamicCoverResolver {
         }
         let resolveMs = Int(Date().timeIntervalSince(started) * 1000)
         guard !sources.isEmpty, !Task.isCancelled else {
+            if !cachedFloor.isEmpty {
+                return (cachedFloor, "解析 \(resolveMs)ms（无可用真封面源，交付缓存真变体 \(cachedFloor.count) 个）")
+            }
             return ([], "解析 \(resolveMs)ms（无可用真封面源）")
         }
         let outcome = await prepareVariants(sources: sources, trackName: track.name,
                                             fallbackPreview: fallbackPreview,
                                             lowResolution: lowResolution)
-        return (outcome.variants, "解析 \(resolveMs)ms，\(outcome.timingText)")
+        // Live results win per shape; any shape live resolution
+        // could not produce keeps its validated cached variant
+        // instead of dropping to synthetic.
+        var merged = outcome.variants
+        let liveNames = Set(merged.map(\.specName))
+        for variant in cachedFloor where !liveNames.contains(variant.specName) {
+            merged.append(variant)
+        }
+        return (merged, "解析 \(resolveMs)ms，\(outcome.timingText)")
     }
 
     // MARK: - Source descriptor cache
@@ -474,12 +528,16 @@ enum DynamicCoverResolver {
     }
 
     /// Delivers variants purely from cache files named by a source
-    /// descriptor. Returns nil unless every requested variant has
-    /// a valid file, so a partial hit never suppresses live
-    /// resolution of the missing shape.
+    /// descriptor. Returns every variant with a valid file (a
+    /// partial list when only some shapes are cached): the caller
+    /// decides whether a partial hit may short-circuit — in the
+    /// foreground it must not suppress live resolution of the
+    /// missing shape, in the background the cached shape is
+    /// delivered and the synthetic fallback fills the rest.
     private static func prepareFromCache(items: [(spec: VariantSpec, cacheKey: String, label: String)],
                                          trackName: String,
-                                         fallbackPreview: UIImage) async -> [PreparedVariant]? {
+                                         fallbackPreview: UIImage,
+                                         cacheOnly: Bool) async -> [PreparedVariant] {
         let directory = cacheDirectory
         let validity = await withTaskGroup(of: (Int, Bool).self, returning: [Int: Bool].self) { group in
             for (index, item) in items.enumerated() {
@@ -491,19 +549,33 @@ enum DynamicCoverResolver {
             for await (index, valid) in group { map[index] = valid }
             return map
         }
-        guard items.indices.allSatisfy({ validity[$0] == true }), !Task.isCancelled else { return nil }
+        guard !Task.isCancelled else { return [] }
         var results: [PreparedVariant] = []
-        for item in items {
+        var publishLogs: [(spec: VariantSpec, label: String, fileURL: URL)] = []
+        for (index, item) in items.enumerated() where validity[index] == true {
             let fileURL = directory.appendingPathComponent("\(item.cacheKey).mp4")
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
             clearFailureCooldown(item.cacheKey)
+            // A preview that cannot be produced drops only this
+            // variant (synthetic fill covers it), never the whole
+            // cached delivery.
             guard let preview = await previewImage(for: fileURL, spec: item.spec,
-                                                   fallback: fallbackPreview) else { return nil }
-            logVariantPublished(trackName: trackName, spec: item.spec,
-                                label: item.label, fileURL: fileURL, report: nil)
+                                                   fallback: fallbackPreview) else { continue }
+            publishLogs.append((item.spec, item.label, fileURL))
             results.append(PreparedVariant(infoKey: item.spec.infoKey, specName: item.spec.name,
                                            fileURL: fileURL, artworkID: item.cacheKey,
                                            preview: preview))
+        }
+        // Log "published" only when this delivery is final (full
+        // hit, or background partial delivery). A foreground
+        // partial hit falls through to live resolution, which
+        // logs its own publications — logging here too would
+        // double-report shapes that may never be published.
+        if cacheOnly || results.count == items.count {
+            for entry in publishLogs {
+                logVariantPublished(trackName: trackName, spec: entry.spec,
+                                    label: entry.label, fileURL: entry.fileURL, report: nil)
+            }
         }
         return results
     }
@@ -2129,29 +2201,47 @@ enum DynamicCoverResolver {
     /// preview-to-video crossfade has no visible jump.
     private static func syntheticArtworks(for image: UIImage, key: String,
                                           specs: [VariantSpec],
-                                          lowResolution: Bool) async -> [String: MPMediaItemAnimatedArtwork] {
+                                          lowResolution: Bool,
+                                          serializeVariants: Bool = false) async -> [String: MPMediaItemAnimatedArtwork] {
         guard !specs.isEmpty, !Task.isCancelled, let cgImage = uprightCGImage(image),
               let pixels = UIImage(cgImage: cgImage).pngData() else { return [:] }
         // The normalized image content distinguishes a placeholder from its replacement.
         let contentID = sha256Hex(pixels)
-        let resourceID = "\(syntheticRenderVersion)-\(sha256Hex(Data(key.utf8)))-\(contentID)-\(lowResolution ? "lo" : "hi")"
+        // The loop is a pure function of the image content, size
+        // and resolution tier — keying by content alone lets
+        // every track of the same album reuse one render instead
+        // of re-encoding 144 frames per track in the background.
+        let resourceID = "\(syntheticRenderVersion)-\(contentID)-\(lowResolution ? "lo" : "hi")"
         guard !Task.isCancelled else { return [:] }
         let source = RenderSource(image: cgImage)
         // Render the requested variants concurrently; a variant
         // whose lease comes back nil gets one retry, because a
         // missing shape (above all 3x4) keeps the lock screen out
-        // of the immersive presentation.
+        // of the immersive presentation. In the background the
+        // two encodes run one at a time instead: same total
+        // energy, half the peak CPU/heat burst at track change.
         var leases: [String: VideoLease] = [:]
-        await withTaskGroup(of: (String, VideoLease?).self) { group in
+        if serializeVariants {
             for spec in specs {
-                group.addTask {
-                    (spec.name, await cache.syntheticVideo(source: source, size: spec.size,
-                                                           identifier: "\(resourceID)-\(spec.name)",
-                                                           lowResolution: lowResolution))
+                guard !Task.isCancelled else { break }
+                if let lease = await cache.syntheticVideo(source: source, size: spec.size,
+                                                          identifier: "\(resourceID)-\(spec.name)",
+                                                          lowResolution: lowResolution) {
+                    leases[spec.name] = lease
                 }
             }
-            for await (name, lease) in group {
-                if let lease { leases[name] = lease }
+        } else {
+            await withTaskGroup(of: (String, VideoLease?).self) { group in
+                for spec in specs {
+                    group.addTask {
+                        (spec.name, await cache.syntheticVideo(source: source, size: spec.size,
+                                                               identifier: "\(resourceID)-\(spec.name)",
+                                                               lowResolution: lowResolution))
+                    }
+                }
+                for await (name, lease) in group {
+                    if let lease { leases[name] = lease }
+                }
             }
         }
         for spec in specs where leases[spec.name] == nil {

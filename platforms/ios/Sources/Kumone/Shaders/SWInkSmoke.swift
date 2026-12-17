@@ -131,6 +131,7 @@ struct SWInkSmoke: View {
 
 @available(iOS 17.0, *)
 private struct SWInkSmokeRenderer: View {
+    @Environment(\.scenePhase) private var scenePhase
     let ink1: Color
     let ink2: Color
     let ink3: Color
@@ -144,7 +145,7 @@ private struct SWInkSmokeRenderer: View {
     @State private var start: Date = .now
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: scenePhase != .active)) { ctx in
             let elapsed = Float(ctx.date.timeIntervalSince(start))
             // The base layer is `ink1` — the shader overwrites every pixel,
             // so the choice is cosmetic, but `ink1` keeps the first frame

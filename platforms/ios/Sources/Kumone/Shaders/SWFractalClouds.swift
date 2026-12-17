@@ -132,6 +132,7 @@ struct SWFractalClouds: View {
 
 @available(iOS 17.0, *)
 private struct SWFractalCloudsRenderer: View {
+    @Environment(\.scenePhase) private var scenePhase
     let skyColor: Color
     let cloudColor: Color
     let warmTint: Color
@@ -146,7 +147,7 @@ private struct SWFractalCloudsRenderer: View {
     @State private var start: Date = .now
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: scenePhase != .active)) { ctx in
             let elapsed = Float(ctx.date.timeIntervalSince(start))
             // The base layer is the cloud color — the shader fully overwrites
             // every pixel, so the choice is cosmetic, but using cloudColor

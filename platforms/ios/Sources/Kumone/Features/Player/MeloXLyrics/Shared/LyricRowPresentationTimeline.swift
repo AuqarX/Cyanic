@@ -10,6 +10,8 @@ struct LyricRowPresentationTimeline<
 >: View {
     @Environment(\.effectiveLyricsRefreshRate)
     private var effectiveLyricsRefreshRate
+    @Environment(\.scenePhase)
+    private var scenePhase
 
     let lyricID: LyricLine.ID
     let focusedLyricID: LyricLine.ID?
@@ -53,6 +55,7 @@ struct LyricRowPresentationTimeline<
                     effectiveLyricsRefreshRate.timelineMinimumInterval,
                 paused: (!movementPhase.isAnimated && !animatesFocus)
                     || !isActive
+                    || scenePhase != .active
             )
         ) { context in
             let movementOffset =

@@ -246,7 +246,7 @@ final class EngineAudioPlayer {
                     duration = prepared.duration
                     sourceSampleRate = prepared.sampleRate
                     sourceChannels = prepared.channels
-                    let graphRate = min(max(sourceSampleRate, 8_000), 192_000)
+                    let graphRate = min(max(sourceSampleRate, 8_000), 48_000)
                     try configureGraph(sampleRate: graphRate)
                     guard generation == loadGeneration else { return }
                     installSpectrumTap()
@@ -292,10 +292,14 @@ final class EngineAudioPlayer {
             duration = assetDuration.isFinite ? max(assetDuration, 0) : 0
             sourceSampleRate = basic.mSampleRate
             sourceChannels = max(Int(basic.mChannelsPerFrame), 1)
-            // The graph runs at the source rate (capped at 192 kHz, the
-            // practical output ceiling); the converter resamples anything
-            // above it and downmixes multichannel sources to stereo.
-            let graphRate = min(max(sourceSampleRate, 8_000), 192_000)
+            // The graph runs at the source rate capped at 48 kHz:
+            // the output hardware resamples to its own rate anyway,
+            // and EQ/balance/vocal processing is inaudibly different
+            // in the 48 kHz domain, while a 192 kHz graph renders
+            // four times the frames for the whole track. The
+            // converter resamples anything above the cap and
+            // downmixes multichannel sources to stereo.
+            let graphRate = min(max(sourceSampleRate, 8_000), 48_000)
             try configureGraph(sampleRate: graphRate)
             guard generation == loadGeneration else { return }
             installSpectrumTap()
@@ -574,7 +578,7 @@ final class EngineAudioPlayer {
         graphSampleRate = 0  // force a full reconnect below
         activeReader?.cancelReading()
         do {
-            try configureGraph(sampleRate: min(max(sourceSampleRate, 8_000), 192_000))
+            try configureGraph(sampleRate: min(max(sourceSampleRate, 8_000), 48_000))
         } catch {
             fail(generation, "引擎重建失败（\(reason)）：\(error.localizedDescription)")
             return

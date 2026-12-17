@@ -335,9 +335,23 @@ struct TrackCreditsSheet: View {
 
 // MARK: 单曲菜单
 
+/// 单曲菜单「下一首播放」的动作形态（#135）：
+/// - insert：普通单曲行——新插入一份到当前曲之后
+///   一位（重复曲目不移动已有出现位置）；
+/// - move：播放队列内的待播行——把该出现位置移到
+///   下一首（对齐 Apple Music 的队列内移动口径）；
+/// - hidden：队列当前行/已播行/已经是下一首的行
+///   不显示该项（移动无意义）。
+enum TrackPlayNextAction: Equatable {
+    case insert
+    case move(position: Int)
+    case hidden
+}
+
 /// 单曲统一菜单（参考图二，用户 10:33 修正顶部只剩
-/// 加入喜好项目/分享两键）：加入播放列表（往后排听）
-/// + 制作电台 + 前往专辑
+/// 加入喜好项目/分享两键）：下一首播放（#135，
+/// Play Next，紧贴当前曲之后）+ 加入播放列表
+/// （往后排听）+ 制作电台 + 前往专辑
 /// （副标题专辑名）/前往艺人/检视制作人员名单 + 页面
 /// 专属附加项（下载/删除/复制等）+ 减少建议。••• 与
 /// 长按共用本构建，内容恒一致。
@@ -346,6 +360,9 @@ struct TrackMenuContent<Extra: View>: View {
     /// 收藏状态 provider：菜单呈现时现读（O(1) 快照）。
     var isFavorite: @MainActor () -> Bool
     var onToggleFavorite: @MainActor () -> Void
+    /// 「下一首播放」动作形态：默认插入；队列行传
+    /// move/hidden（见 TrackPlayNextAction）。
+    var playNextAction: TrackPlayNextAction = .insert
     /// 「加入播放列表」：往后排听——把这首歌排进播放
     /// 队列尾部稍后听（用户 2026-12-16 10:33 修正语义，
     /// 不是选歌单加入）。
@@ -371,6 +388,27 @@ struct TrackMenuContent<Extra: View>: View {
             }
         }
         Divider()
+        // 「下一首播放」在「加入播放列表」之前（#135，
+        // 对齐 Apple Music 的 Play Next / Play Last
+        // 相邻且 Play Next 在前）。图标用首行插入字形
+        // text.line.first.and.arrowtriangle.forward，
+        // 与播放页 ••• 既有同项一致。
+        switch playNextAction {
+        case .insert:
+            Button {
+                PlayerService.shared.playNext([track])
+            } label: {
+                Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+            }
+        case .move(let position):
+            Button {
+                PlayerService.shared.moveToPlayNext(atPosition: position)
+            } label: {
+                Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+            }
+        case .hidden:
+            EmptyView()
+        }
         Button {
             onAddToPlaylist()
         } label: {
@@ -451,6 +489,9 @@ struct TrackContextMenuModifier<Extra: View>: ViewModifier {
     /// 页面快照与回调。
     var isFavorite: (@MainActor () -> Bool)? = nil
     var onToggleFavorite: (@MainActor () -> Void)? = nil
+    /// 「下一首播放」动作形态：队列行传 move/hidden，
+    /// 其余行默认 insert（#135）。
+    var playNextAction: TrackPlayNextAction = .insert
     /// 无导航栈承接面（播放器队列等浮层）传回调走宿主呈现。
     var onNavigate: ((Destination) -> Void)? = nil
     @ViewBuilder var extraItems: () -> Extra
@@ -467,6 +508,7 @@ struct TrackContextMenuModifier<Extra: View>: ViewModifier {
                     track: track,
                     isFavorite: isFavorite ?? { TrackFavoriteAction.isLiked(track) },
                     onToggleFavorite: onToggleFavorite ?? { TrackFavoriteAction.toggle(track) },
+                    playNextAction: playNextAction,
                     onAddToPlaylist: { PlayerService.shared.addToQueue([track]) },
                     onShowCredits: { showCredits = true },
                     onDownload: downloadAction,
@@ -503,14 +545,18 @@ struct TrackContextMenuModifier<Extra: View>: ViewModifier {
 }
 
 extension View {
-    /// 单曲统一长按菜单。默认动作：加入播放列表走
-    /// PlayerService.addToQueue（队列尾部排听），收藏走
-    /// 本地优先的 TrackFavoriteAction，状态现读
+    /// 单曲统一长按菜单。默认动作：下一首播放走
+    /// PlayerService.playNext（当前曲之后一位插入，
+    /// #135；队列行经 playNextAction 改走移动/隐藏），
+    /// 加入播放列表走 PlayerService.addToQueue
+    /// （队列尾部排听），收藏走本地优先的
+    /// TrackFavoriteAction，状态现读
     /// TrackFavoriteAction 的 O(1) 快照。
     func trackContextMenu<Extra: View>(
         track: Track,
         isFavorite: (@MainActor () -> Bool)? = nil,
         onToggleFavorite: (@MainActor () -> Void)? = nil,
+        playNextAction: TrackPlayNextAction = .insert,
         onNavigate: ((Destination) -> Void)? = nil,
         @ViewBuilder extraItems: @escaping () -> Extra
     ) -> some View {
@@ -518,6 +564,7 @@ extension View {
             track: track,
             isFavorite: isFavorite,
             onToggleFavorite: onToggleFavorite,
+            playNextAction: playNextAction,
             onNavigate: onNavigate,
             extraItems: extraItems))
     }
@@ -557,7 +604,8 @@ struct CollectionMenuModel {
 
 /// 专辑/歌单统一菜单（参考图一，用户 10:33 修正顶部
 /// 只剩加入喜好项目/分享两键）：播放/
-/// 随机播放 + 加入播放列表 + 前往艺人 + 页面专属附加
+/// 随机播放 + 下一首播放（#135，整组插队）+
+/// 加入播放列表 + 前往艺人 + 页面专属附加
 /// 项 + 减少建议。播放/随机走详情页同款完整队列。
 struct CollectionMenuContent<Extra: View>: View {
     let model: CollectionMenuModel
@@ -590,6 +638,15 @@ struct CollectionMenuContent<Extra: View>: View {
             Label("随机播放", systemImage: "shuffle")
         }
         Divider()
+        // 「下一首播放」在「加入播放列表」之前（#135，
+        // 对齐 Apple Music 专辑/歌单菜单的 Play Next /
+        // Play Last 相邻口径；官方支持整张专辑/歌单
+        // Play Next，组内顺序保持）。
+        Button {
+            playNext()
+        } label: {
+            Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+        }
         Button {
             addToPlaylist()
         } label: {
@@ -623,6 +680,24 @@ struct CollectionMenuContent<Extra: View>: View {
                 tracks: tracks, source: model.playSource,
                 startAtIndex: shuffled ? nil : 0,
                 context: model.playContext, shuffleOrder: shuffled)
+        }
+    }
+
+    /// 「下一首播放」：整组插队——全部曲目按原顺序
+    /// 成块插到当前曲之后一位起播（#135，对齐
+    /// Apple Music 整张专辑/歌单 Play Next）。队列
+    /// 为空时 playNext 整批成队列并开始播放；操作后
+    /// 反馈条提示下一首播放与集合名、首数。
+    private func playNext() {
+        Task { @MainActor in
+            let tracks = await model.fetchTracks()
+            guard !tracks.isEmpty else {
+                FeedbackCenter.shared.show(model.emptyTracksMessage, kind: .failure)
+                return
+            }
+            PlayerService.shared.playNext(
+                tracks, source: model.playSource,
+                context: model.playContext, collectionTitle: model.title)
         }
     }
 

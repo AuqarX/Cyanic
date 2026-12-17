@@ -95,6 +95,7 @@ struct SWSimplexNoise: View {
 
 @available(iOS 17.0, *)
 private struct SWSimplexNoiseRenderer: View {
+    @Environment(\.scenePhase) private var scenePhase
     let colors: [Color]
     let scale: Float
     let stepsPerColor: Float
@@ -107,7 +108,7 @@ private struct SWSimplexNoiseRenderer: View {
         let slots = paddedSlots(colors)
         let colorsCount = Float(max(min(colors.count, 10), 1))
 
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: scenePhase != .active)) { ctx in
             let elapsed = Float(ctx.date.timeIntervalSince(start)) * speed
             // Base layer must be opaque — `Color.clear` skips rendering
             // and the shader never gets called. Use the first palette

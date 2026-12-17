@@ -158,6 +158,9 @@ struct SettingsView: View {
                 if isRestoreRowVisible {
                     restoreSection
                 }
+                // 内容末尾版本号：六分区与恢复默认之后、悬浮
+                // 搜索条之上（底部 88 留白避让搜索条）。
+                settingsVersionFooter
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -449,6 +452,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                settingsVersionFooter
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -536,14 +540,36 @@ struct SettingsView: View {
         #endif
     }
 
-    /// Plain marketing version only (e.g. "1.0.0") — the
-    /// build number stays internal and is never appended
-    /// in parentheses.
+    /// Plain marketing version only (e.g. "1.0.0"), shown on
+    /// the About page. The settings-home footer line uses
+    /// `appVersionWithBuild` below, which appends the build
+    /// number in parentheses by design.
     private var appVersion: String {
         let info = Bundle.main.infoDictionary ?? [:]
         let short = (info["CFBundleShortVersionString"] as? String ?? "1.0.0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return short.isEmpty ? "1.0.0" : short
+    }
+
+    /// Marketing version with build number (e.g. "1.0.0 (3)")
+    /// for the settings-home footer line, read from the bundle
+    /// so it always matches the installed package. The About
+    /// page keeps the plain `appVersion` above.
+    private var appVersionWithBuild: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let build = (info["CFBundleVersion"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return build.isEmpty ? appVersion : "\(appVersion) (\(build))"
+    }
+
+    /// 设置内容末尾的版本号行：居中弱化小字，与设置页既有
+    /// 弱化文案同风格，深浅色随 secondary 自适应。
+    private var settingsVersionFooter: some View {
+        Text(verbatim: "Cyanic v\(appVersionWithBuild)")
+            .font(AppFont.font(.footnote))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .accessibilityLabel(Text(verbatim: "Cyanic 版本 \(appVersionWithBuild)"))
     }
 
     // MARK: - 1. 播放器

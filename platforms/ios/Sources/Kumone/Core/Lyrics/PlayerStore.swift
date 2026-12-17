@@ -10,6 +10,9 @@
 import Combine
 import Foundation
 import Observation
+#if os(iOS)
+import UIKit
+#endif
 
 @MainActor
 @Observable
@@ -36,6 +39,10 @@ final class PlayerStore {
     private var analyzedBeatSongKey: String?
     @ObservationIgnored
     private var beatTrackKey: String?
+    @ObservationIgnored
+    private var beatTask: Task<PlaybackBeatTimeline?, Error>?
+    @ObservationIgnored
+    private var beatBackgroundObserver: NSObjectProtocol?
 
     @ObservationIgnored
     private let service: PlayerService
@@ -147,6 +154,13 @@ final class PlayerStore {
         return min(clamped, limit)
     }
 
+    /// Engine playback rate, read at synchronize time so the
+    /// lyric surface projects between host samples at the real
+    /// rate instead of assuming 1×. Computed passthrough: the
+    /// surface re-reads it on every update, and progress
+    /// publications drive those updates.
+    var playbackRate: Double { Double(service.playbackRate) }
+
     func seek(to seconds: TimeInterval) {
         service.seek(to: seconds)
     }
@@ -182,6 +196,21 @@ final class PlayerStore {
     /// song is discarded. No track or no resolved source URL
     /// leaves the timeline nil, silently.
     func analyzeCurrentSongBeats() async {
+        #if os(iOS)
+        // The vignette is a foreground visual: never start (or
+        // keep running) a whole-track decode + CoreML pass in
+        // the background. The view task re-triggers analysis
+        // on return to the foreground.
+        // `.inactive` (Control Center, incoming call banner)
+        // still counts as foreground: starting there is
+        // harmless and avoids a skipped analysis that the
+        // return to `.active` would not re-trigger.
+        guard UIApplication.shared.applicationState != .background else {
+            EnergyDiagnostics.shared.noteBeatAnalysisSkipped()
+            return
+        }
+        registerBeatBackgroundCancellation()
+        #endif
         guard let song = currentSong,
               !song.isPodcastProgram,
               let songKey = service.currentTrack?.playbackKey,
@@ -216,11 +245,46 @@ final class PlayerStore {
         }
 
         do {
-            let timeline = try await BeatAnalysisService.shared.analyze(
-                songKey: songKey,
-                sourceURL: sourceURL,
-                duration: analysisDuration
-            )
+            EnergyDiagnostics.shared.noteBeatAnalysisStarted()
+            // Prefer an already-cached file as the decode source:
+            // analyzing a streamed track must not download it a
+            // second time when the music cache holds it.
+            #if os(iOS)
+            let analysisURL = await MusicCacheManager.shared
+                .anyCachedFileURL(playbackKey: songKey) ?? sourceURL
+            #else
+            let analysisURL = sourceURL
+            #endif
+            let task = Task {
+                try await BeatAnalysisService.shared.analyze(
+                    songKey: songKey,
+                    sourceURL: analysisURL,
+                    duration: analysisDuration
+                )
+            }
+            beatTask = task
+            let timeline: PlaybackBeatTimeline?
+            do {
+                timeline = try await task.value
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // The analyzer throws on decode failure (it
+                // never returns nil): a cached file that
+                // passes the size check but fails to decode
+                // gets one retry against the original stream
+                // URL before the vignette gives up.
+                guard analysisURL != sourceURL else { throw error }
+                let retryTask = Task {
+                    try await BeatAnalysisService.shared.analyze(
+                        songKey: songKey,
+                        sourceURL: sourceURL,
+                        duration: analysisDuration
+                    )
+                }
+                beatTask = retryTask
+                timeline = try await retryTask.value
+            }
             try Task.checkCancellation()
             guard generation == beatAnalysisGeneration,
                   service.currentTrack?.playbackKey == songKey,
@@ -251,10 +315,36 @@ final class PlayerStore {
 
     private func resetBeatAnalysis() {
         beatAnalysisGeneration += 1
+        beatTask?.cancel()
+        beatTask = nil
         isAnalyzingBeats = false
         analyzedBeatSongKey = nil
         currentBeatTimeline = nil
     }
+
+    #if os(iOS)
+    /// Cancels an in-flight analysis the moment the app leaves
+    /// the foreground; the analyzer checks cancellation between
+    /// segments, so the decode/inference burst stops within
+    /// one 32-second segment instead of running to completion
+    /// behind the lock screen.
+    private func registerBeatBackgroundCancellation() {
+        guard beatBackgroundObserver == nil else { return }
+        beatBackgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isAnalyzingBeats else { return }
+                EnergyDiagnostics.shared.noteBeatAnalysisSkipped()
+                self.beatAnalysisGeneration += 1
+                self.beatTask?.cancel()
+                self.beatTask = nil
+                self.isAnalyzingBeats = false
+            }
+        }
+    }
+    #endif
 
     // MARK: - System-lyrics preference application
     //

@@ -15,7 +15,18 @@ final class PlaybackSnapshot: ObservableObject {
     @Published private(set) var currentKey: String?
     @Published private(set) var currentTrack: Track?
     @Published private(set) var isPlaying = false
+    /// 缓冲态镜像（迷你栏用）：只在翻转时发布，避免
+    /// 迷你栏为读 isBuffering 而观察 PlayerService 全量
+    /// 发布（progress 约 2Hz、歌词行发布都会陪跑）。
+    @Published private(set) var isBuffering = false
     @Published private(set) var showNowPlaying = false
+    /// 根视图门控用（灵动岛环/搜索武装/待导航）：三者
+    /// 均为低频变化，镜像进快照后根视图不再观察
+    /// PlayerService 全量发布（progress 约 2Hz 与歌词行
+    /// 发布不再触发根 body 重算）。
+    @Published private(set) var duration: TimeInterval = 0
+    @Published private(set) var userPlayBeganToken = 0
+    @Published private(set) var pendingDestination: Destination?
     @Published private(set) var servedQuality: String?
     @Published private(set) var shuffleEnabled = false
     @Published private(set) var repeatMode: RepeatMode = .off
@@ -43,7 +54,11 @@ final class PlaybackSnapshot: ObservableObject {
         currentTrack = player.currentTrack
         currentKey = player.currentTrack?.playbackKey
         isPlaying = player.isPlaying
+        isBuffering = player.isBuffering
         showNowPlaying = player.showNowPlaying
+        duration = player.duration
+        userPlayBeganToken = player.userPlayBeganToken
+        pendingDestination = player.pendingDestination
         servedQuality = player.servedQuality
         shuffleEnabled = player.shuffleEnabled
         repeatMode = player.repeatMode
@@ -76,6 +91,31 @@ final class PlaybackSnapshot: ObservableObject {
             .removeDuplicates()
             .sink { [weak self] showing in
                 Task { @MainActor [weak self] in self?.showNowPlaying = showing }
+            }
+            .store(in: &cancellables)
+        player.$isBuffering
+            .removeDuplicates()
+            .sink { [weak self] buffering in
+                Task { @MainActor [weak self] in self?.isBuffering = buffering }
+            }
+            .store(in: &cancellables)
+        player.$duration
+            .removeDuplicates()
+            .sink { [weak self] duration in
+                Task { @MainActor [weak self] in self?.duration = duration }
+            }
+            .store(in: &cancellables)
+        player.$userPlayBeganToken
+            .sink { [weak self] token in
+                Task { @MainActor [weak self] in self?.userPlayBeganToken = token }
+            }
+            .store(in: &cancellables)
+        player.$pendingDestination
+            .sink { [weak self] destination in
+                Task { @MainActor [weak self] in
+                    guard let self, self.pendingDestination != destination else { return }
+                    self.pendingDestination = destination
+                }
             }
             .store(in: &cancellables)
         player.$servedQuality

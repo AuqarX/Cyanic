@@ -18,6 +18,22 @@ struct MeloXLyricsHost: View {
     var onInterfaceInteraction: (() -> Void)? = nil
 
     @State private var highlightedLyricID: LyricLine.ID?
+    @State private var isLowPowerModeEnabled =
+        ProcessInfo.processInfo.isLowPowerModeEnabled
+    @State private var thermalState =
+        ProcessInfo.processInfo.thermalState
+
+    /// User refresh-rate setting capped by power/thermal
+    /// state. This injection is what makes the setting (and
+    /// Low Power Mode) reach the SwiftUI lyric timelines at
+    /// all; without it they ran at the 120 FPS default.
+    private var effectiveRefreshRate: LyricsRefreshRate {
+        LyricsRefreshRate.effective(
+            user: AppSettings.shared.lyricsRefreshRate,
+            lowPower: isLowPowerModeEnabled,
+            thermalState: thermalState
+        )
+    }
 
     var body: some View {
         Group {
@@ -51,6 +67,22 @@ struct MeloXLyricsHost: View {
         .environment(player.lyricsStore)
         .environment(player.meloPlayerStore)
         .environment(AppSettings.shared)
+        .environment(\.effectiveLyricsRefreshRate, effectiveRefreshRate)
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: Notification.Name.NSProcessInfoPowerStateDidChange
+            )
+        ) { _ in
+            isLowPowerModeEnabled =
+                ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: ProcessInfo.thermalStateDidChangeNotification
+            )
+        ) { _ in
+            thermalState = ProcessInfo.processInfo.thermalState
+        }
     }
 }
 

@@ -11,6 +11,8 @@ public struct VinylTurntableView: View {
     public var onNextTrack: (() -> Void)?
     public var onPreviousTrack: (() -> Void)?
 
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var rotationState = RecordRotationState()
     @State private var dragOffset: CGFloat = 0
     @State private var isDragging = false
@@ -30,7 +32,13 @@ public struct VinylTurntableView: View {
         let armHeight = size * 0.68
 
         ZStack(alignment: .top) {
-            TimelineView(.animation(paused: !isPlaying || isDragging || isTransitioningTrack)) { timeline in
+            TimelineView(
+                .animation(
+                    minimumInterval: 1.0 / 60.0,
+                    paused: !isPlaying || isDragging || isTransitioningTrack
+                        || scenePhase != .active
+                )
+            ) { timeline in
                 VinylRecordView(artworkImage: artworkImage, size: size)
                     .rotationEffect(.degrees(rotationState.currentAngle(at: timeline.date)))
             }
@@ -52,6 +60,16 @@ public struct VinylTurntableView: View {
         }
         .onChange(of: isPlaying) { playing in
             if playing { rotationState.start() } else { rotationState.stop() }
+        }
+        .onChange(of: scenePhase) { phase in
+            // Freeze the rotation clock off-screen so the
+            // record resumes from the same angle instead of
+            // jumping by the background duration.
+            if phase == .active {
+                if isPlaying { rotationState.start() }
+            } else {
+                rotationState.stop()
+            }
         }
         .onChange(of: trackId) { _ in
             isTransitioningTrack = true

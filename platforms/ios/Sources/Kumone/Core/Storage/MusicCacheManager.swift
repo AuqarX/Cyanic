@@ -1,6 +1,8 @@
 #if os(iOS)
 import AVFoundation
 import Foundation
+import Network
+import UIKit
 
 /// Persistent cache for streamed audio (build131 存储空间改造).
 ///
@@ -17,6 +19,31 @@ import Foundation
 /// currently playing is never evicted by a trim.
 actor MusicCacheManager {
     static let shared = MusicCacheManager()
+
+    /// Path cost for the cache-download gate: a second full
+    /// download of the playing track is only worth its radio
+    /// time on an unmetered path (or in the foreground, where
+    /// the user can see the trade). Updated by NWPathMonitor.
+    private var pathIsExpensive = false
+    private var pathIsConstrained = false
+    private let pathMonitor = NWPathMonitor()
+    private var pathMonitorStarted = false
+
+    private func startPathMonitorIfNeeded() {
+        guard !pathMonitorStarted else { return }
+        pathMonitorStarted = true
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let expensive = path.isExpensive
+            let constrained = path.isConstrained
+            Task { await self?.applyPathCost(expensive: expensive, constrained: constrained) }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "cyanic.musicCache.path"))
+    }
+
+    private func applyPathCost(expensive: Bool, constrained: Bool) {
+        pathIsExpensive = expensive
+        pathIsConstrained = constrained
+    }
 
     // MARK: - Limit options
 
@@ -217,6 +244,21 @@ actor MusicCacheManager {
         return entry
     }
 
+    /// Any validated cached file for the track, regardless of
+    /// tier. Beat analysis uses it as its decode source so a
+    /// cached track never pays a second whole-file download.
+    func anyCachedFileURL(playbackKey: String) -> URL? {
+        ensureLoaded()
+        for entry in entries.values where entry.playbackKey == playbackKey {
+            let url = Self.cacheDirectory.appendingPathComponent(entry.fileName)
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            if size > 0, Int64(size) == entry.byteCount {
+                return url
+            }
+        }
+        return nil
+    }
+
     nonisolated func fileURL(for entry: Entry) -> URL {
         Self.cacheDirectory.appendingPathComponent(entry.fileName)
     }
@@ -266,12 +308,37 @@ actor MusicCacheManager {
         inFlight.insert(id)
         defer { inFlight.remove(id) }
         let startGeneration = generation
+        // Start path monitoring now so the first path update
+        // lands during the buffer-building sleep below,
+        // instead of racing the energy gate after it.
+        startPathMonitorIfNeeded()
 
         // Let the streaming player build its buffer first and
         // fetch at low priority, so caching never competes
         // with first-play bandwidth on weak networks.
         try? await Task.sleep(for: .seconds(5))
         guard generation == startGeneration, effectiveLimitBytes() > 0 else { return }
+        // Energy gate: the cache fetch is a second full download
+        // of the playing track. In Low Power Mode it never runs;
+        // on a metered/constrained path it waits for a
+        // foreground play instead of doubling the radio time
+        // of every background track. A skipped track simply
+        // caches on a later unmetered play.
+        startPathMonitorIfNeeded()
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            EnergyDiagnostics.shared.noteCacheDownloadSkipped()
+            return
+        }
+        if pathIsExpensive || pathIsConstrained {
+            let inBackground = await MainActor.run {
+                UIApplication.shared.applicationState == .background
+            }
+            if inBackground {
+                EnergyDiagnostics.shared.noteCacheDownloadSkipped()
+                return
+            }
+        }
+        EnergyDiagnostics.shared.noteCacheDownloadStarted()
         let downloaded: (URL, URLResponse)
         do {
             downloaded = try await Self.downloadLowPriority(from: streamURL)

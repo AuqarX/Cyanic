@@ -4,6 +4,7 @@ import Combine
 import Foundation
 import JavaScriptCore
 import Security
+import UIKit
 
 /// iOS counterpart of LX Mobile's QuickJS bridge.  The provider script stays
 /// user supplied; this class only implements the LX 2.0 host protocol.
@@ -305,8 +306,19 @@ final class LXUserAPIService: ObservableObject {
     /// falls back to the official route instead of waiting on.
     private static let foregroundResolveBudget: TimeInterval = 12
     /// Pre-resolves run while a song plays, so they may use more
-    /// of the ladder before giving up.
+    /// of the ladder before giving up. In the background the
+    /// speculative race is capped sooner: a miss still falls
+    /// back to the foreground budget at the track boundary,
+    /// while a long multi-source race keeps the radio and JS
+    /// engines awake for a track that may never be reached.
     private static let preResolveBudget: TimeInterval = 25
+    private static let backgroundPreResolveBudget: TimeInterval = 16
+
+    private static var currentPreResolveBudget: TimeInterval {
+        UIApplication.shared.applicationState == .background
+            ? backgroundPreResolveBudget
+            : preResolveBudget
+    }
     private static let downloadResolveBudget: TimeInterval = 20
     /// Cross-platform catalogue matching budget, overlapped with
     /// the own-platform race phase.
@@ -1180,7 +1192,7 @@ final class LXUserAPIService: ObservableObject {
         let budget: TimeInterval
         switch origin {
         case .foreground: budget = Self.foregroundResolveBudget
-        case .preResolve: budget = Self.preResolveBudget
+        case .preResolve: budget = Self.currentPreResolveBudget
         case .download: budget = Self.downloadResolveBudget
         }
         let task = Task<ResolvedURL, Error> { @MainActor [weak self] in
@@ -1241,7 +1253,7 @@ final class LXUserAPIService: ObservableObject {
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "LX 解析提速",
                     message: "《\(normalized.name)》预解析开始",
-                    detail: "档位：\(Self.normalizedQuality(Self.requestedToken(for: quality)))　预算：\(Int(Self.preResolveBudget)) 秒"
+                    detail: "档位：\(Self.normalizedQuality(Self.requestedToken(for: quality)))　预算：\(Int(Self.currentPreResolveBudget)) 秒"
                 )
                 Task { @MainActor [weak self] in
                     guard let self else { return }

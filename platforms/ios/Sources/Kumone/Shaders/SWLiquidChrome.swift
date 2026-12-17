@@ -135,6 +135,7 @@ struct SWLiquidChrome: View {
 
 @available(iOS 17.0, *)
 private struct SWLiquidChromeRenderer: View {
+    @Environment(\.scenePhase) private var scenePhase
     let shadow: Color
     let silver: Color
     let highlight: Color
@@ -150,7 +151,7 @@ private struct SWLiquidChromeRenderer: View {
     @State private var start: Date = .now
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: scenePhase != .active)) { ctx in
             let elapsed = Float(ctx.date.timeIntervalSince(start))
             // First-frame base color before the shader runs — using `silver`
             // (mid-tone metallic) avoids a black flash on initial layout.

@@ -929,7 +929,13 @@ struct TrackListView: View {
             let rowKeys = cacheHit ? cachedRowKeys : visibleTracks.map(\.playbackKey)
             let albumZoomOffsets = cacheHit ? cachedAlbumZoomOffsets
                 : (registersAlbumZoomSources ? Self.firstAlbumRowOffsets(visibleTracks) : [])
-            ForEach(Array(visibleTracks.enumerated()), id: \.element.playbackKey) { index, track in
+            // 行身份直接用缓存 rowKeys：旧写法
+            // Array(enumerated()) 每帧复制数组且 id 闭包
+            // 对每行重算 playbackKey（字典查找+字符串
+            // 分配）；下标集合 + 缓存键 O(1) 取身份，
+            // 身份字符串与顺序与旧写法完全一致。
+            ForEach(visibleTracks.indices, id: { rowKeys[$0] }) { index in
+                let track = visibleTracks[index]
                 // playbackKey 每行只算一次（构造含字典查找与
                 // 字符串分配），选择键、收藏判定与行 == 共用。
                 let rowKey = rowKeys[index]

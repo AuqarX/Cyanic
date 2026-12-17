@@ -561,6 +561,16 @@ struct PlaylistDetailView: View {
                     playAll(shuffled: true)
                 }
             },
+            ArtistMenuItem(id: "playNext", title: "下一首播放",
+                           systemImage: "text.line.first.and.arrowtriangle.forward") {
+                if playable.isEmpty {
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
+                } else if let detail = model.detail {
+                    player.playNext(playable, source: .playlist(playlistID),
+                                    context: .playlist(id: playlistID, name: detail.name),
+                                    collectionTitle: detail.name)
+                }
+            },
             ArtistMenuItem(
                 id: "favorite",
                 title: isFavorite ? "取消收藏" : "收藏歌单",

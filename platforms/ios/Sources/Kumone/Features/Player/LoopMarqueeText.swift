@@ -106,7 +106,10 @@ struct LoopMarqueeText: View {
                 .frame(width: width, alignment: centered ? .center : .leading)
         } else {
             TimelineView(
-                .animation(paused: frozen || scenePhase != .active)
+                .animation(
+                    minimumInterval: 0.85 / 30.0,
+                    paused: frozen || scenePhase != .active
+                )
             ) { timeline in
                 let elapsed = elapsedBase
                     + (frozen ? 0 : timeline.date.timeIntervalSince(anchorDate))

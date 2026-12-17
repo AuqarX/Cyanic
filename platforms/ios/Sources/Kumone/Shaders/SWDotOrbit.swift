@@ -100,12 +100,13 @@ struct SWDotOrbit: View {
 
 @available(iOS 17.0, *)
 private struct SWDotOrbitRenderer: View {
+    @Environment(\.scenePhase) private var scenePhase
     let initial: SWDotOrbit
 
     @State private var start: Date = .now
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: scenePhase != .active)) { ctx in
             let elapsed = Float(ctx.date.timeIntervalSince(start))
             let slots = paddedSlots(initial.colors)
             let colorsCount = Float(max(min(initial.colors.count, 10), 1))

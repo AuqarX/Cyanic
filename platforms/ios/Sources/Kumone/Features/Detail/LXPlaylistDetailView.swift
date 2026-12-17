@@ -500,6 +500,15 @@ struct LXPlaylistDetailView: View {
                 }
                 playAll(detail, shuffled: true)
             },
+            ArtistMenuItem(id: "playNext", title: "下一首播放",
+                           systemImage: "text.line.first.and.arrowtriangle.forward") {
+                guard let detail = model.detail, !detail.tracks.isEmpty else {
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
+                    return
+                }
+                player.playNext(detail.tracks, source: .none,
+                                context: .recents, collectionTitle: detail.name)
+            },
             ArtistMenuItem(
                 id: "favorite",
                 title: isFavorite ? "取消收藏" : "收藏歌单",

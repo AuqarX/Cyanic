@@ -323,12 +323,11 @@ actor AutoMixAudioAnalyzer {
             return cached
         }
 
-        if !request.sourceURL.isFileURL {
-            _ = try await stagedSourceURL(
-                for: request
-            )
-            try Task.checkCancellation()
-        }
+        // No upfront staging download: decodeSamples already
+        // tries decoding straight from the source URL and only
+        // stages a full download when direct decoding fails.
+        // Staging unconditionally made every analyzed track pay
+        // a second whole-file download on top of playback.
 
         let windowDuration =
             BeatNetFeatureExtractor.windowDuration

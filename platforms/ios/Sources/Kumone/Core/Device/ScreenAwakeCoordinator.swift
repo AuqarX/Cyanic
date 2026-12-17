@@ -13,16 +13,20 @@ final class ScreenAwakeCoordinator {
     private var activeRequests: Set<UUID> = []
 
     func setKeepsScreenAwake(_ keepsScreenAwake: Bool, for requestID: UUID) {
-        let requestChanged: Bool
-
         if keepsScreenAwake {
-            requestChanged = activeRequests.insert(requestID).inserted
+            activeRequests.insert(requestID)
         } else {
-            requestChanged = activeRequests.remove(requestID) != nil
+            activeRequests.remove(requestID)
         }
 
-        guard requestChanged else { return }
-        UIApplication.shared.isIdleTimerDisabled = !activeRequests.isEmpty
+        // Low Power Mode releases the idle timer even while a
+        // request is active: keeping the display lit is the
+        // single largest foreground drain, and the request
+        // re-applies automatically when Low Power Mode ends
+        // (the modifier re-sends on the power-state change).
+        UIApplication.shared.isIdleTimerDisabled =
+            !activeRequests.isEmpty
+            && !ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 }
 
@@ -55,6 +59,13 @@ private struct KeepsScreenAwakeModifier: ViewModifier {
                 updateRequest()
             }
             .onChange(of: scenePhase) { _, _ in
+                updateRequest()
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: Notification.Name.NSProcessInfoPowerStateDidChange
+                )
+            ) { _ in
                 updateRequest()
             }
     }

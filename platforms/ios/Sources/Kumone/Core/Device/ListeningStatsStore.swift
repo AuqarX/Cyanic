@@ -1,6 +1,7 @@
 #if os(iOS)
 import Combine
 import Foundation
+import UIKit
 
 /// 累计听歌时长与播放次数（资料卡片「听歌时长」、心跳上报共用）。
 @MainActor
@@ -21,6 +22,12 @@ final class ListeningStatsStore: ObservableObject {
     private var segmentStart: TimeInterval?
     private var bag = Set<AnyCancellable>()
     private var flushTimer: Timer?
+    /// Seconds accumulated since the last defaults write +
+    /// publish. Background flushes only accumulate; the write
+    /// (and the @Published churn) happens at most once a
+    /// minute in the background and always on pause.
+    private var pendingSeconds: Double = 0
+    private var lastPersistAt: TimeInterval = 0
 
     private init() {
         totalSeconds = UserDefaults.standard.double(forKey: durationKey)
@@ -115,10 +122,22 @@ final class ListeningStatsStore: ObservableObject {
         guard let start = segmentStart else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let delta = max(0, now - start)
-        totalSeconds += delta
-        addToday(delta)
-        defaults.set(totalSeconds, forKey: durationKey)
         segmentStart = continueSegment ? now : nil
+        pendingSeconds += delta
+        // Background: accumulate silently and persist at most
+        // once a minute (240 → 60 main-runloop writes an hour,
+        // no @Published churn while nobody can see the card).
+        // Pause and foreground flushes persist immediately.
+        let inBackground = UIApplication.shared.applicationState == .background
+        if continueSegment, inBackground, now - lastPersistAt < 60 {
+            return
+        }
+        lastPersistAt = now
+        let accumulated = pendingSeconds
+        pendingSeconds = 0
+        totalSeconds += accumulated
+        addToday(accumulated)
+        defaults.set(totalSeconds, forKey: durationKey)
     }
 
     /// 例如「12小时34分」「45分钟」「30秒」

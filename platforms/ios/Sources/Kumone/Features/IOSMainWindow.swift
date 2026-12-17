@@ -5,7 +5,16 @@ import UIKit
 
 #if os(iOS)
 public struct IOSMainWindow: View {
-    @StateObject private var player = PlayerService.shared
+    // 根视图只观察轻量快照：原 @StateObject 观察
+    // PlayerService 时，其 42 个 @Published 任一变化
+    // （progress 约 2Hz、每句歌词高亮、音质字段）都
+    // 触发根 body 重算（TabView 结构+环 overlay+
+    // accessory 门控陪跑）。快照只在切歌/播放状态/
+    // 时长/导航等低频变化时发布；PlayerService 本体
+    // 仍经 environmentObject 注入子页，动作与稳定
+    // 对象引用走计算属性直达单例。
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    private var player: PlayerService { PlayerService.shared }
     @StateObject private var account = AccountStore.shared
     @StateObject private var settings = SettingsManager.shared
     @StateObject private var qqMusic = QQMusicSessionStore.shared
@@ -36,6 +45,16 @@ public struct IOSMainWindow: View {
     /// tab environment can't invert it (#31).
     private var resolvedColorScheme: ColorScheme {
         settings.appearance.colorScheme ?? systemColorScheme
+    }
+
+    /// 播放页呈现绑定：读走快照（低频发布），写回
+    /// PlayerService 单一事实源（快照 sink 随即镜像，
+    /// 与原 $player.showNowPlaying 语义一致）。
+    private var showNowPlayingBinding: Binding<Bool> {
+        Binding(
+            get: { playback.showNowPlaying },
+            set: { PlayerService.shared.showNowPlaying = $0 }
+        )
     }
 
     @State private var selectedTab: IOSTab = .home
@@ -133,7 +152,7 @@ public struct IOSMainWindow: View {
             // 搜索内点播武装：用户主动点播（自动切歌不递增
             // token）且当前在搜索 tab 时武装，迷你栏随即在
             // 搜索页出现；其余 tab 不受武装影响、恒显示。
-            .onChange(of: player.userPlayBeganToken) { _ in
+            .onChange(of: playback.userPlayBeganToken) { _ in
                 if selectedTab == .search {
                     searchPlaybackArmed = true
                 }
@@ -157,7 +176,7 @@ public struct IOSMainWindow: View {
                 player.showNowPlaying = true
                 player.floatingLyricsController.completeRestoration(success: true)
             }
-            .onChange(of: player.pendingDestination) { destination in
+            .onChange(of: playback.pendingDestination) { destination in
                 guard let destination else { return }
                 padShelfActive = false
                 push(destination)
@@ -300,7 +319,7 @@ public struct IOSMainWindow: View {
             }
         }
         // iPad 不盖全屏播放页：任何「打开正在播放」都回到右侧常驻唱片架。
-        .onChange(of: player.showNowPlaying) { show in
+        .onChange(of: playback.showNowPlaying) { show in
             guard show else { return }
             padShelfActive = true
             player.showNowPlaying = false
@@ -341,7 +360,7 @@ public struct IOSMainWindow: View {
     /// 读 clock.isPlaying，只在正在播放时显示，暂停隐藏）。
     @ViewBuilder
     private var dynamicIslandRingOverlay: some View {
-        if player.currentTrack != nil, player.duration > 0, !player.showNowPlaying {
+        if playback.currentTrack != nil, playback.duration > 0, !playback.showNowPlaying {
             // GeometryReader 不加 ignoresSafeArea：加了之后
             // safeAreaInsets 归零、灵动岛判定失效。改为读
             // insets 后用安全区相对坐标定位（环中心在安全区
@@ -350,7 +369,7 @@ public struct IOSMainWindow: View {
                 dynamicIslandRing(geo: geo)
             }
             // 播放页 zoom 形变两端环淡入淡出，不硬切。
-            .animation(.easeInOut(duration: 0.25), value: player.showNowPlaying)
+            .animation(.easeInOut(duration: 0.25), value: playback.showNowPlaying)
         }
     }
 
@@ -365,10 +384,10 @@ public struct IOSMainWindow: View {
             nativeWidth: UIScreen.main.nativeBounds.width,
             isPhone: UIDevice.current.userInterfaceIdiom == .phone) {
             DynamicIslandProgressRing(layout: layout,
-                                      duration: player.duration)
+                                      duration: playback.duration)
                 // 切歌换 identity：新歌进度从头画，不从上一首
                 // 的进度倒扫回来。
-                .id(player.currentTrack?.playbackKey)
+                .id(playback.currentKey)
                 .transition(.opacity)
                 .position(x: geo.size.width / 2,
                           y: layout.centerY - geo.safeAreaInsets.top)
@@ -571,7 +590,7 @@ public struct IOSMainWindow: View {
                 }
                 // iPad 分栏没有底部 dock，侧栏这条迷你播放器就是
                 // 迷你条本体：有当前歌曲时常驻显示。
-                if player.hasCurrentTrack {
+                if playback.hasCurrentTrack {
                     // 侧栏宽 232，用系统原生迷你栏（封面+歌
                     // 名歌手+播放/下一首；侧栏不在 accessory
                     // 内、placement 为 nil，恒展开布局）。
@@ -588,7 +607,7 @@ public struct IOSMainWindow: View {
             }
             .padding(.bottom, 12)
             .animation(.spring(response: 0.38, dampingFraction: 0.9),
-                       value: player.hasCurrentTrack)
+                       value: playback.hasCurrentTrack)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(PadSidebarPalette.panel,
@@ -802,7 +821,7 @@ public struct IOSMainWindow: View {
         // 页真全屏、隐藏状态栏（#103 布局基准口径）。
         // iPad 双栏嵌入不经此呈现（常驻唱片架）。
         appContent
-            .fullScreenCover(isPresented: $player.showNowPlaying) {
+            .fullScreenCover(isPresented: showNowPlayingBinding) {
                 nowPlayingPresentation()
                     .presentationBackground(.clear)
                     .presentationContentInteraction(.resizes)
@@ -860,7 +879,7 @@ public struct IOSMainWindow: View {
 
     private func nowPlayingPresentation() -> some View {
         IOSNowPlayingPresentation(
-            isPresented: $player.showNowPlaying,
+            isPresented: showNowPlayingBinding,
             mode: settings.nowPlayingMode,
             onGestureLog: { detail in
                 logWindowBarEvent("播放页手势", detail: detail)
@@ -908,7 +927,7 @@ public struct IOSMainWindow: View {
     /// 日志可导出。状态串当前隔离域拼好，落盘只捕获
     /// String。
     private func logWindowBarEvent(_ message: String, detail: String? = nil) {
-        let state = "showing=\(player.showNowPlaying) tab=\(String(describing: selectedTab))"
+        let state = "showing=\(playback.showNowPlaying) tab=\(String(describing: selectedTab))"
         let fullDetail = detail.map { "\($0) | \(state)" } ?? state
         Task { @MainActor in
             DiagnosticLogStore.shared.append(
@@ -939,7 +958,7 @@ public struct IOSMainWindow: View {
     @available(iOS 26.0, *)
     @ViewBuilder
     private var tabViewWithMiniPlayer: some View {
-        if player.hasCurrentTrack {
+        if playback.hasCurrentTrack {
             if #available(iOS 26.1, *) {
                 tabs
                     .tabViewBottomAccessory(

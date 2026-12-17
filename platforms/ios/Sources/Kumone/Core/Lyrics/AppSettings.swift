@@ -125,6 +125,10 @@ final class AppSettings {
     static let defaultPlayerBackgroundSaturation = 1.0
     static let playerBackgroundSaturationRange = 0.4...1.2
     static let defaultShrinksPausedArtwork = true
+    // #135: MelismaKit is the default Apple Music lyrics renderer.
+    // Users who never touched the toggle have no stored value and
+    // follow this default; an explicitly stored false is respected.
+    static let defaultUsesMelismaRenderer = true
 
     private enum Key {
         static let appleMusicLyricsInterfaceAutoHideDelay =
@@ -250,6 +254,7 @@ final class AppSettings {
             "systemNowPlayingLyricsSubtitleFormat"
         static let systemNowPlayingLyricsTitleFormat =
             "systemNowPlayingLyricsTitleFormat"
+        static let usesMelismaRenderer = "lyrics.useMelisma"
     }
 
     var systemFavoriteCommandEnabled: Bool {
@@ -385,7 +390,7 @@ final class AppSettings {
 
 
     var usesMelismaRenderer: Bool {
-        didSet { defaults.set(usesMelismaRenderer, forKey: "lyrics.useMelisma") }
+        didSet { defaults.set(usesMelismaRenderer, forKey: Key.usesMelismaRenderer) }
     }
 
     var lyricsStyle: LyricsStyle {
@@ -992,7 +997,15 @@ final class AppSettings {
         lyricsLiveActivityScrollPause = defaults.object(
             forKey: Key.lyricsLiveActivityScrollPause
         ) as? Double ?? Self.defaultLyricsLiveActivityScrollPause
-        usesMelismaRenderer = defaults.bool(forKey: "lyrics.useMelisma")
+        // #135 migration: object(forKey:) distinguishes "never set"
+        // (nil, follows the new default) from an explicit toggle-off
+        // (stored false, respected). No register(defaults:) feeds
+        // this key, so nil reliably means the user never chose.
+        // The init assignment does not fire didSet, so an unset key
+        // stays unset and this stays idempotent across launches.
+        usesMelismaRenderer = defaults.object(
+            forKey: Key.usesMelismaRenderer
+        ) as? Bool ?? Self.defaultUsesMelismaRenderer
         // Retired style raw values fall back to .appleMusic via the
         // nil-coalescing below.
         let storedLyricsStyle = defaults.string(forKey: Key.lyricsStyle) ?? ""
@@ -1415,7 +1428,7 @@ final class AppSettings {
             Self.defaultLyricsLiveActivityScrollSpeed
         lyricsLiveActivityScrollPause =
             Self.defaultLyricsLiveActivityScrollPause
-        usesMelismaRenderer = false
+        usesMelismaRenderer = Self.defaultUsesMelismaRenderer
         lyricsStyle = .appleMusic
         lyricsInterlude.reset()
         appleMusicLyricsInterfaceAutoHideDelay =

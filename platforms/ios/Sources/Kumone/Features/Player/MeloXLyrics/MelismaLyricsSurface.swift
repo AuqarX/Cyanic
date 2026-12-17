@@ -4,6 +4,8 @@ import MelismaKit
 struct MelismaLyricsSurface {
     @Environment(\.self) private var environment
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.effectiveLyricsRefreshRate) private var effectiveLyricsRefreshRate
     let lines: [LyricLine]
     let player: PlayerStore
     let settings: AppSettings
@@ -25,6 +27,26 @@ struct MelismaLyricsSurface {
         var reduceMotion = false
         var player: PlayerStore?
         var hasLineTapHandler = false
+        // Transition blur gate (Coda's LyricBlurGate, host-side):
+        // while the player page is expanding/collapsing, a track
+        // change installs a new document, or the app is not
+        // active, depth blur and glow are shed and the frame cap
+        // drops to 60 so the transition never stacks the lyric
+        // surface's heaviest passes on the zoom animation. The
+        // gate expires on a timer and restores through the 0.12 s
+        // blur transition, so recovery fades instead of popping.
+        weak var lyricsView: LyricsView?
+        var gateUntil: Date?
+        var gateTask: Task<Void, Never>?
+        var restoreConfiguration: LyricsConfiguration?
+        var wasGated = false
+        /// End of the post-gate window during which the short
+        /// 0.12 s blur transition stays written: Melisma reads
+        /// `blurTransition` per frame, so a single restored
+        /// frame would hand the fade back to the 0.40 s steady
+        /// value almost immediately.
+        var restoreBlurUntil: Date?
+        var lastScenePhase: ScenePhase = .active
         // onLineTap 闭包在双端引用这两项（macOS 恒为默认 false/nil），
         // 故不放进 iOS 条件编译块。
         var isInterfaceHidden = false
@@ -51,6 +73,20 @@ struct MelismaLyricsSurface {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
+    /// Melisma frame cap from the effective lyric rate
+    /// (0 = native ProMotion at 120), with a critical
+    /// thermal state pulling the Metal surface to 15 FPS.
+    /// Low Power and serious-thermal caps already ride in
+    /// through `effectiveRate`.
+    private static func energyCappedFPSCap(
+        effectiveRate: LyricsRefreshRate
+    ) -> Int {
+        if ProcessInfo.processInfo.thermalState == .critical {
+            return 15
+        }
+        return effectiveRate == .fps120 ? 0 : effectiveRate.rawValue
+    }
+
     #if os(iOS)
     private static func melismaFontWeight(for weight: LyricsFontWeight) -> MelismaKit.LyricsFontWeight {
         switch weight {
@@ -64,11 +100,54 @@ struct MelismaLyricsSurface {
     }
     #endif
 
+    /// Arms the transition blur gate for `duration` seconds and
+    /// schedules the restore. Repeated arming extends the gate;
+    /// the restore applies the latest stored ungated
+    /// configuration through the short blur transition.
+    @MainActor private func armTransitionGate(_ state: Coordinator, duration: TimeInterval) {
+        let until = Date().addingTimeInterval(duration)
+        if let existing = state.gateUntil, existing > until { return }
+        state.gateUntil = until
+        state.gateTask?.cancel()
+        state.gateTask = Task { @MainActor [weak state] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled, let state,
+                  let until = state.gateUntil, Date() >= until,
+                  let view = state.lyricsView,
+                  var restore = state.restoreConfiguration else { return }
+            state.gateUntil = nil
+            state.wasGated = false
+            state.restoreBlurUntil = Date().addingTimeInterval(0.12)
+            restore.effects.blurTransition = 0.12
+            if view.configuration != restore { view.configuration = restore }
+        }
+    }
+
     @MainActor private func update(_ view: LyricsView, state: Coordinator) {
         let becameVisible = active && !view.automaticDisplayUpdates
         if active != view.automaticDisplayUpdates { view.automaticDisplayUpdates = active }
         guard active else { return }
-        if becameVisible { view.prepareWakeEntryAnimation() }
+        state.lyricsView = view
+        if becameVisible {
+            view.prepareWakeEntryAnimation()
+            // Player-page expand transition: shed blur/glow
+            // until the zoom settles.
+            armTransitionGate(state, duration: 0.55)
+        }
+        if scenePhase != state.lastScenePhase {
+            let returning = scenePhase == .active
+            state.lastScenePhase = scenePhase
+            if returning { armTransitionGate(state, duration: 0.3) }
+        }
+        let linesChanged = !state.hasSameLines(as: lines)
+        if linesChanged {
+            // Track-change document install: the first frames
+            // re-layout every row; keep heavy effects off until
+            // the new document settles.
+            armTransitionGate(state, duration: 0.4)
+        }
+        if let until = state.gateUntil, Date() >= until { state.gateUntil = nil }
+        let gated = scenePhase != .active || state.gateUntil != nil
         if view.reduceMotionOverride != reduceMotion { view.reduceMotionOverride = reduceMotion }
         // 翻译/罗马音开关由 Cyanic 设置单一事实源驱动，关闭 1.x
         // 内置菜单的副行开关项，避免菜单切换后被宿主配置覆盖回旧值。
@@ -115,8 +194,18 @@ struct MelismaLyricsSurface {
         // 1.x 默认 focusOffset 64pt 会把焦点行再上移；0.5.2 只有
         // alignPosition，归零以保持原焦点几何。
         config.layout.focusOffset = 0
+        // Spring cadence cross-checked against Coda/MeloX
+        // (gap 0.20–0.75 s → period 0.48–0.75 s, damping ratio
+        // 0.90→0.78): Melisma's dynamic cadence uses the same
+        // gap window and scales duration 0.82–1.20×, so base
+        // 0.50 s lands at period 0.51–0.75 s. Bounce 0.55 maps
+        // to damping ratio ≈0.81 at the slow end and ≈0.93 at
+        // the fast end (cadence damping scale 1.00–1.15),
+        // bracketing Coda's range; the previous 0.34 sat at
+        // 0.83–0.96, visibly deader on slow lines.
         config.motion.springDuration = 0.50
-        config.motion.springBounce = 0.34
+        config.motion.springBounce = 0.55
+        config.motion.dynamicSpringDuration = true
         // Lower overall intensity slightly for `.plusLighter` additive blending
         // and recess non-focused rows to match Apple Music's depth hierarchy.
         config.appearance.contentOpacity = 0.88
@@ -163,7 +252,12 @@ struct MelismaLyricsSurface {
         config.behavior.interaction.browseResumeDelay = settings.lyricsAutoFollow ? settings.lyricsFollowDelay : nil
         config.behavior.outro.autoHide = false
         // fps120 走设备原生 ProMotion（1.x fpsCap 0 = 跟随原生刷新率）。
-        config.performance.fpsCap = settings.lyricsRefreshRate == .fps120 ? 0 : settings.lyricsRefreshRate.rawValue
+        // The effective rate already folds in the user's setting
+        // plus Low Power / serious-thermal caps; a critical
+        // thermal state pulls the Metal surface to 15 FPS.
+        config.performance.fpsCap = Self.energyCappedFPSCap(
+            effectiveRate: effectiveLyricsRefreshRate
+        )
         var palette = LyricsPalette()
         palette.mainActive = ink(1)
         #if os(iOS)
@@ -181,10 +275,36 @@ struct MelismaLyricsSurface {
         palette.backgroundKaraoke = ink(0.9)
         palette.emphasisGlow = ink(1)
         config.appearance.palette = palette
+        // Transition blur gate: keep the ungated configuration
+        // for the timer restore, then shed the heavy passes
+        // while gated. Blur fades through the 0.12 s transition
+        // in both directions (Coda's restore timing), glow is
+        // scaled down rather than cut, and the frame cap drops
+        // to 60 for the transition's duration.
+        state.restoreConfiguration = config
+        if gated {
+            config.effects.isBlurEnabled = false
+            config.effects.blurTransition = 0.12
+            config.effects.glowExposure = min(6, max(0, config.effects.glowExposure * 0.35))
+            config.performance.fpsCap = config.performance.fpsCap == 0
+                ? 60 : min(config.performance.fpsCap, 60)
+        } else {
+            if state.wasGated {
+                state.restoreBlurUntil = Date().addingTimeInterval(0.12)
+            }
+            if let restoreUntil = state.restoreBlurUntil {
+                if Date() < restoreUntil {
+                    config.effects.blurTransition = 0.12
+                } else {
+                    state.restoreBlurUntil = nil
+                }
+            }
+        }
+        state.wasGated = gated
         if view.configuration != config { view.configuration = config }
         // The renderer interpolates between the player's published clock samples.
         _ = player.progress
-        let changed = !state.hasSameLines(as: lines)
+        let changed = linesChanged
         if changed { state.hasWordTiming = lines.contains(where: \.isSyllableSynced) }
         let advance = settings.effectiveLyricsAdvanceTime(hasSyllableSyncedLyrics: state.hasWordTiming)
         state.advance = advance
@@ -251,6 +371,7 @@ struct MelismaLyricsSurface {
                     _ = view.synchronize(
                         time: targetTime,
                         playing: wasPlaying,
+                        rate: player.playbackRate,
                         seek: true,
                         motion: state.reduceMotion ? .immediate : .cascade
                     )
@@ -272,7 +393,7 @@ struct MelismaLyricsSurface {
             view.install(document: LyricsDocument(lines: lines, duration: duration),
                          mediaDuration: duration > 0 ? duration : nil, time: time, playing: playing)
             if !playing && !view.bounds.isEmpty {
-                _ = view.synchronize(time: time, playing: false, seek: true, motion: .immediate)
+                _ = view.synchronize(time: time, playing: false, rate: player.playbackRate, seek: true, motion: .immediate)
                 view.render(at: CACurrentMediaTime())
             }
         } else {
@@ -283,7 +404,7 @@ struct MelismaLyricsSurface {
             }
             let seek = becameVisible || state.seekRevision != player.seekRevision
             let lyricTap = !becameVisible && seek && state.lyricTapRevision == player.seekRevision
-            _ = view.synchronize(time: time, playing: playing, seek: seek, motion: lyricTap && !reduceMotion ? .cascade : .immediate)
+            _ = view.synchronize(time: time, playing: playing, rate: player.playbackRate, seek: seek, motion: lyricTap && !reduceMotion ? .cascade : .immediate)
             if seek && !playing && !view.bounds.isEmpty {
                 view.render(at: CACurrentMediaTime())
             }
@@ -296,12 +417,18 @@ struct MelismaLyricsSurface {
 extension MelismaLyricsSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> LyricsView { LyricsView(frame: .zero) }
     func updateUIView(_ view: LyricsView, context: Context) { update(view, state: context.coordinator) }
-    static func dismantleUIView(_ view: LyricsView, coordinator: Coordinator) { view.releaseRenderingResources() }
+    static func dismantleUIView(_ view: LyricsView, coordinator: Coordinator) {
+        coordinator.gateTask?.cancel()
+        view.releaseRenderingResources()
+    }
 }
 #else
 extension MelismaLyricsSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> LyricsView { LyricsView(frame: .zero) }
     func updateNSView(_ view: LyricsView, context: Context) { update(view, state: context.coordinator) }
-    static func dismantleNSView(_ view: LyricsView, coordinator: Coordinator) { view.releaseRenderingResources() }
+    static func dismantleNSView(_ view: LyricsView, coordinator: Coordinator) {
+        coordinator.gateTask?.cancel()
+        view.releaseRenderingResources()
+    }
 }
 #endif

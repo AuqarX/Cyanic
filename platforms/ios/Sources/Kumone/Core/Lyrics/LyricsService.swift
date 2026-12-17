@@ -1,4 +1,7 @@
 import Foundation
+#if os(iOS)
+import UIKit
+#endif
 
 @MainActor
 final class LyricsService {
@@ -42,6 +45,31 @@ final class LyricsService {
     private var cache: [CacheKey: ResolvedLyrics] = [:]
     private var cacheOrder: [CacheKey] = []
 
+    /// True when the most recent automatic load ran in the
+    /// background and deferred supplemental lyric sources
+    /// (cross-platform and aggregate lookups) because the
+    /// track's own platform already supplied lyrics. The
+    /// store re-runs the load on return to the foreground so
+    /// the deferred quality upgrade still lands for the
+    /// playing track.
+    private(set) var lastLoadDeferredSupplemental = false
+
+    private enum OwnLyricSource {
+        case netease
+        case qq
+        case kugou
+        case kuwo
+        case none
+    }
+
+    private var isInBackground: Bool {
+        #if os(iOS)
+        UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
+    }
+
     init(
         settings: AppSettings,
         neteaseLyrics: @escaping @Sendable (Int) async throws -> NeteaseLyricPayload,
@@ -72,6 +100,7 @@ final class LyricsService {
     ) async throws -> ResolvedLyrics {
         // Echo integration seam: MeloX's local-music-library lyrics
         // branch is removed; Echo has no local music library lyrics.
+        lastLoadDeferredSupplemental = false
         let preference = settings.lyricsSourcePreference
         // Build131: the AMLL database is also indexed by QQ
         // songmid, so QQ-origin tracks use it even without a
@@ -84,6 +113,22 @@ final class LyricsService {
             .qqMusic,
             enabledInAuto: settings.lyricsQQMusicSourceEnabled
         )
+        // The track's own platform, mirroring the own-first
+        // fetch order below. Background deferral keys off it:
+        // supplemental sources only run behind the lock screen
+        // when this source produced nothing.
+        let ownSource: OwnLyricSource
+        if song.qqSongID != nil, usesQQMusic {
+            ownSource = .qq
+        } else if song.kugouHash != nil {
+            ownSource = .kugou
+        } else if song.kuwoRID != nil {
+            ownSource = .kuwo
+        } else if song.id > 0 {
+            ownSource = .netease
+        } else {
+            ownSource = .none
+        }
         let cacheKey = CacheKey(
             song: song,
             preference: preference,
@@ -199,6 +244,42 @@ final class LyricsService {
                     )
                 }
                 try Task.checkCancellation()
+            }
+
+            // Background energy gate: when the track's own
+            // platform already supplied lyrics, the remaining
+            // cross-platform and aggregate lookups (each a
+            // search plus a lyric fetch on the radio) are
+            // deferred to the next foreground load instead of
+            // racing behind the lock screen for a quality
+            // upgrade nobody can see. AMLL still runs: it is a
+            // single exact-ID lookup and carries the word
+            // timings the lock screen and Live Activity show.
+            // When the own source produced nothing, every
+            // supplemental source still runs so lock-screen
+            // lyrics never regress.
+            // Payload existence is not enough to defer: an
+            // official pure-music flag or a placeholder-only
+            // payload carries no substantive lines, and
+            // deferring on it would let the pure-music verdict
+            // land without cross-source verification. Defer
+            // only when the own source alone already resolves
+            // to substantive, non-pure-music lyrics (the
+            // verdict gate stays closed for this probe, so
+            // pure-music evidence resolves to nil here).
+            let ownResolved = await resolveOffMain(
+                sources, preference: .automatic, song: song
+            )
+            let ownHasSubstantiveLyrics = ownResolved != nil
+                && !(ownResolved?.isPureMusic ?? false)
+            let deferredSupplemental = isInBackground && ownHasSubstantiveLyrics
+            lastLoadDeferredSupplemental = deferredSupplemental
+            if deferredSupplemental {
+                if ownSource != .netease { neteaseOutcome = .skipped }
+                if ownSource != .qq { qqOutcome = .skipped }
+                if ownSource != .kugou { kugouOutcome = .skipped }
+                if ownSource != .kuwo { kuwoOutcome = .skipped }
+                lrclibOutcome = .skipped
             }
 
             // Wait for every remaining source before re-running
@@ -447,8 +528,14 @@ final class LyricsService {
         // Cache only confirmed verdicts: a pure-music result
         // reaches `latest` solely through the gated path, so
         // storing it is safe; failure-derived emptiness throws
-        // above and is never cached.
-        store(latest, for: cacheKey)
+        // above and is never cached. A background load that
+        // deferred supplemental sources is not stored either:
+        // the foreground refresh must re-run the full race
+        // instead of treating the own-platform result as the
+        // confirmed final ranking.
+        if !lastLoadDeferredSupplemental {
+            store(latest, for: cacheKey)
+        }
         return latest
     }
 

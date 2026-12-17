@@ -177,6 +177,8 @@ struct AppleMusicLyricInterludeView: View {
     private var accessibilityReduceMotion
     @Environment(\.effectiveLyricsRefreshRate)
     private var effectiveLyricsRefreshRate
+    @Environment(\.scenePhase)
+    private var scenePhase
     @Environment(PlayerStore.self) private var player
 
     let interlude: LyricInterlude
@@ -220,6 +222,7 @@ struct AppleMusicLyricInterludeView: View {
                         minimumInterval:
                             effectiveLyricsRefreshRate.timelineMinimumInterval,
                         paused: !player.isPlaying || !isAnimationActive
+                            || scenePhase != .active
                     )
                 ) { timeline in
                     dots(

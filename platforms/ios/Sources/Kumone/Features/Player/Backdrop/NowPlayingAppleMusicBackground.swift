@@ -5,6 +5,7 @@ import SwiftUI
 
 struct NowPlayingAppleMusicBackground: View {
     private static let standardRenderDimension: CGFloat = 480
+    private static let seriousRenderDimension: CGFloat = 384
     private static let lowPowerRenderDimension: CGFloat = 320
     private static let pinchTransitionDuration: TimeInterval = 0.4
 
@@ -193,15 +194,29 @@ struct NowPlayingAppleMusicBackground: View {
     }
 
     private var resolvedRenderPixelLimit: CGFloat? {
+        // Pixel ceilings under power/thermal pressure: the
+        // high tier previously rendered full-screen pixels
+        // even in Low Power Mode, and automatic/serious only
+        // lowered the frame rate.
         switch renderQuality {
         case .automatic:
             if isLowPowerModeEnabled || thermalState == .critical {
                 return Self.lowPowerRenderDimension
             }
+            if thermalState == .serious {
+                return Self.seriousRenderDimension
+            }
             return Self.standardRenderDimension
         case .high:
+            if isLowPowerModeEnabled || thermalState == .critical
+                || thermalState == .serious {
+                return Self.standardRenderDimension
+            }
             return nil
         case .standard:
+            if isLowPowerModeEnabled || thermalState == .critical {
+                return Self.lowPowerRenderDimension
+            }
             return Self.standardRenderDimension
         case .low:
             return Self.lowPowerRenderDimension

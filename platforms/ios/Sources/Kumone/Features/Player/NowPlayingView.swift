@@ -64,6 +64,14 @@ struct NowPlayingView: View {
         let songKey: String?
         let isPlaybackReady: Bool
         let isEnabled: Bool
+        /// Analysis is foreground-only; folding the scene
+        /// phase in re-runs the task on return from the
+        /// background so a background-skipped or
+        /// background-cancelled analysis still lands.
+        /// `.inactive` stays in the same identity so a
+        /// transient Control Center pull does not cancel
+        /// an in-flight analysis.
+        let isInBackground: Bool
     }
 
     @EnvironmentObject private var player: PlayerService
@@ -304,6 +312,16 @@ struct NowPlayingView: View {
             // 切歌后控件短暂显示，再按计时收起。
             noteControlsInteraction()
         }
+        .onChange(of: scenePhase) { phase in
+            // 后台直接停环（不再 5 秒醒来空转）；回前台
+            // 按一次交互重启，控件先露面再计时收起。
+            if phase == .active {
+                noteControlsInteraction()
+            } else {
+                controlsAutoHideTask?.cancel()
+                controlsAutoHideTask = nil
+            }
+        }
         .onDisappear {
             ShelfOrientation.unlock()
             controlsAutoHideTask?.cancel()
@@ -479,7 +497,8 @@ struct NowPlayingView: View {
             songKey: player.currentTrack?.playbackKey,
             isPlaybackReady: !player.isBuffering,
             isEnabled: appSettings.playerBackgroundStyle == .flowingLight
-                && appSettings.playerBackgroundBeatEffectsEnabled
+                && appSettings.playerBackgroundBeatEffectsEnabled,
+            isInBackground: scenePhase == .background
         )
     }
 
@@ -490,6 +509,7 @@ struct NowPlayingView: View {
             player.meloPlayerStore.clearCurrentSongBeatAnalysis()
             return
         }
+        guard !taskID.isInBackground else { return }
         guard taskID.isPlaybackReady, taskID.songKey != nil else {
             return
         }
@@ -1033,16 +1053,18 @@ struct NowPlayingView: View {
     private func startControlsAutoHideLoop() {
         #if os(iOS)
         controlsAutoHideTask?.cancel()
+        controlsAutoHideTask = nil
+        // 后台不启动本环：scenePhase 回到 active 时由
+        // onChange 重启，省去后台每 5 秒醒来空转的唤醒。
+        guard scenePhase == .active else { return }
         // 事件驱动而非 250 ms 轮询：睡到隐藏期限再判定；
         // 隐藏后长睡，交互时 noteControlsInteraction 重启
-        // 本环。播放页呈现在后台时不再 4 Hz 空转唤醒。
+        // 本环。
         controlsAutoHideTask = Task { @MainActor in
             while !Task.isCancelled {
-                // 后台不判定隐藏（页面不可见）：长睡等回前台，
-                // 回前台后按交互时间重新判定。
                 if scenePhase != .active {
-                    try? await Task.sleep(for: .seconds(5))
-                    continue
+                    controlsAutoHideTask = nil
+                    return
                 }
                 if controlsAutoHideBlocked {
                     lastControlsInteraction = Date()
@@ -3912,6 +3934,17 @@ private struct CompactQueueRow: View {
 
     @EnvironmentObject private var player: PlayerService
 
+    /// 「下一首播放」走移动语义（#135）：待播行把该
+    /// 出现位置提到下一首；当前行（无位置）、已播行
+    /// 与已经是下一首的行隐藏该项。位置在菜单呈现
+    /// 时现读，moveToPlayNext 执行时再守卫一次。
+    private var playNextAction: TrackPlayNextAction {
+        guard let position, position > player.currentIndex + 1 else {
+            return .hidden
+        }
+        return .move(position: position)
+    }
+
     var body: some View {
         Button {
             guard !isCurrent, let position else { return }
@@ -3946,7 +3979,8 @@ private struct CompactQueueRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .trackContextMenu(track: track, onNavigate: onNavigate) {
+        .trackContextMenu(track: track, playNextAction: playNextAction,
+                          onNavigate: onNavigate) {
             if let position {
                 Button(role: .destructive) {
                     player.removeUpcoming(atPosition: position)

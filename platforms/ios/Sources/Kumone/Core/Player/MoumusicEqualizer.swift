@@ -116,7 +116,12 @@ final class MoumusicEqualizer: ObservableObject {
     /// fader at zero `process` early-returns, so there is nothing to protect
     /// by routing playback through the processing chain.
     var isAudiblyProcessing: Bool {
-        isEnabled || abs(balance) > 0.001 || vocalSteps != 0
+        // EQ 开着但曲线平坦（全段 0dB、前级 0dB）时引擎链的
+        // EQ 节点本就 bypass，听感与直通无异；不据此切到
+        // 自解码引擎链，留在 AVPlayer 系统路径省电。任一
+        // 增益离开 0 即翻转（postProcessingFlipIfNeeded 的
+        // wasActive 在变更前捕获，翻转判定不受影响）。
+        (isEnabled && !isFlat) || abs(balance) > 0.001 || vocalSteps != 0
     }
 
     private func postProcessingFlipIfNeeded(wasActive: Bool) {
@@ -218,6 +223,7 @@ final class MoumusicEqualizer: ObservableObject {
         guard bandGains.indices.contains(index) else { return }
         let normalized = Self.normalizedGain(gain)
         guard bandGains[index] != normalized else { return }
+        let wasActive = isAudiblyProcessing
         var updated = bandGains
         updated[index] = normalized
         bandGains = updated
@@ -227,11 +233,13 @@ final class MoumusicEqualizer: ObservableObject {
         rebuildCoefficientsLocked(using: updated)
         lock.unlock()
         schedulePersist()
+        postProcessingFlipIfNeeded(wasActive: wasActive)
     }
 
     func setPreampGain(_ gain: Double) {
         let normalized = Self.normalizedGain(gain)
         guard preampGain != normalized else { return }
+        let wasActive = isAudiblyProcessing
         preampGain = normalized
         selectedPreset = .custom
         selectedCustomPresetName = nil
@@ -240,10 +248,12 @@ final class MoumusicEqualizer: ObservableObject {
         processingFlat = bandGains.allSatisfy { $0 == 0 } && processingPreampLinear == 1
         lock.unlock()
         schedulePersist()
+        postProcessingFlipIfNeeded(wasActive: wasActive)
     }
 
     func applyPreset(_ preset: MoumusicEqualizerPreset) {
         guard let gains = preset.gains else { return }
+        let wasActive = isAudiblyProcessing
         let normalized = Self.normalizedGains(gains)
         bandGains = normalized
         selectedPreset = preset
@@ -254,9 +264,11 @@ final class MoumusicEqualizer: ObservableObject {
         rebuildCoefficientsLocked(using: normalized)
         lock.unlock()
         persistNow()
+        postProcessingFlipIfNeeded(wasActive: wasActive)
     }
 
     func applyCustomPreset(_ preset: MoumusicEqualizerCustomPreset) {
+        let wasActive = isAudiblyProcessing
         let normalized = Self.normalizedGains(preset.gains)
         bandGains = normalized
         selectedPreset = .custom
@@ -267,6 +279,7 @@ final class MoumusicEqualizer: ObservableObject {
         rebuildCoefficientsLocked(using: normalized)
         lock.unlock()
         persistNow()
+        postProcessingFlipIfNeeded(wasActive: wasActive)
     }
 
     @discardableResult

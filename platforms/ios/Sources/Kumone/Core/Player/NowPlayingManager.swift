@@ -328,12 +328,12 @@ final class NowPlayingManager {
         // variants first, synthetic loops filling any variant the
         // real cover could not produce. Revalidate generation /
         // track / switches before publishing. In the background
-        // the resolver runs cache-only: a handoff whose variants
-        // the last-30-seconds prefetch already materialized still
-        // delivers instantly, but a miss defers all generation
-        // (queries, downloads, exports, synthetic renders) to the
-        // foreground instead of heating the phone behind the lock
-        // screen.
+        // the resolver's real-cover path runs cache-only (queries,
+        // downloads and exports defer to the foreground instead
+        // of heating the phone behind the lock screen), but the
+        // synthetic fallback still leases or renders locally —
+        // the lock screen is its only consumer, so deferring it
+        // left background track changes without a dynamic cover.
         let appInForeground: Bool = {
             #if os(iOS)
             UIApplication.shared.applicationState == .active
@@ -394,15 +394,30 @@ final class NowPlayingManager {
             ].joined(separator: "\n")
         )
         if artworks.isEmpty {
-            // A background cache miss is not a failure: remember
-            // the track so the foreground return generates its
+            // A background miss is not a failure: remember the
+            // track so the foreground return generates its
             // dynamic cover then (resumePendingDynamicArtwork).
-            if !appInForeground {
+            // Re-read the app state: if the user already returned
+            // during the resolve, retry once in the foreground
+            // instead of parking a pending entry that only the
+            // next foreground transition would consume.
+            let foregroundNow: Bool = {
+                #if os(iOS)
+                UIApplication.shared.applicationState == .active
+                #else
+                true
+                #endif
+            }()
+            if !foregroundNow {
                 pendingDynamicArtwork = (track: track, image: image, generation: generation)
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "后台治理",
-                    message: "动态封面后台未命中缓存，已延后到前台生成",
+                    message: "动态封面后台未生成，已延后到前台生成",
                     detail: "歌曲：\(track.name)，锁屏先用静态呈现")
+            } else if !appInForeground {
+                artworkTask = Task { [weak self] in
+                    await self?.applyAnimatedArtwork(image: image, track: track, generation: generation)
+                }
             }
             // Dynamic generation failed outright: keep the
             // immersive presentation via the static immersive
@@ -414,15 +429,41 @@ final class NowPlayingManager {
             } else {
                 publishNowPlayingInfo()
             }
+            // Keep the prefetch chain alive even when this track
+            // could not be delivered: the next track's cover is
+            // warmed during this one's last 30 seconds regardless.
+            scheduleNextTrackPrefetch()
             return
         }
         deliveredArtworkSignature = artworkSignature(for: track)
         publishNowPlayingInfo()
-        // Partial cache delivery in the background (a variant
-        // missing): the delivered shape shows now, the missing
-        // one is generated on the foreground return.
-        if !appInForeground, needsRetry {
+        // Re-read the app state at delivery time: a resolve that
+        // started in the background may finish after the user
+        // returned to the foreground, and the pending decision
+        // must follow the state now, not the captured one.
+        let foregroundNow: Bool = {
+            #if os(iOS)
+            UIApplication.shared.applicationState == .active
+            #else
+            true
+            #endif
+        }()
+        // The real-cover path was deferred (background cache-only
+        // resolve) whenever this delivery carries fewer real
+        // variants than supported shapes — synthetic fill makes
+        // the lock screen whole, but the real shapes still owe
+        // an upgrade. In the background that upgrade is pending
+        // for the foreground return; if the app already returned
+        // during the resolve, re-apply once now (the re-run sees
+        // the foreground and resolves for real, so it cannot
+        // loop).
+        let realIncomplete = resolved.realVariantNames.count < keys.count
+        if !foregroundNow, writtenKeys.count < keys.count || realIncomplete {
             pendingDynamicArtwork = (track: track, image: image, generation: generation)
+        } else if foregroundNow, !appInForeground, realIncomplete {
+            artworkTask = Task { [weak self] in
+                await self?.applyAnimatedArtwork(image: image, track: track, generation: generation)
+            }
         }
         scheduleNextTrackPrefetch()
     }
@@ -483,9 +524,15 @@ final class NowPlayingManager {
             }
             guard !Task.isCancelled,
                   self.artworkGeneration == generation else { return }
+            #if os(iOS)
+            let inBackground = UIApplication.shared.applicationState == .background
+            #else
+            let inBackground = false
+            #endif
             DynamicCoverResolver.prefetch(for: next,
                                           fallbackImage: fetched ?? Self.placeholderArtwork(for: next),
-                                          lowResolution: lowResolution)
+                                          lowResolution: lowResolution,
+                                          cacheOnly: inBackground)
         }
     }
 
@@ -599,6 +646,13 @@ final class NowPlayingManager {
         let value = lyric?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard value != currentLyric else { return }
         currentLyric = value
+        // With system lyrics off the assembled title/artist rows
+        // never change per line, so publishing would rewrite the
+        // whole Now Playing dictionary every line for nothing.
+        // The line is still stored above; flipping the switch
+        // republishes through refreshLockScreenMetadata.
+        guard AppSettings.shared.systemNowPlayingLyricsEnabled else { return }
+        EnergyDiagnostics.shared.noteLyricPublish()
         applyTitleArtist()
         publishNowPlayingInfo()
     }

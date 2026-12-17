@@ -225,6 +225,16 @@ struct AlbumDetailView: View {
                 }
                 playAll(album, shuffled: true)
             },
+            ArtistMenuItem(id: "playNext", title: "下一首播放",
+                           systemImage: "text.line.first.and.arrowtriangle.forward") {
+                guard let album, !tracks.isEmpty else {
+                    FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
+                    return
+                }
+                player.playNext(tracks, source: .album(albumID),
+                                context: .album(id: albumID, name: album.name),
+                                collectionTitle: album.name)
+            },
             ArtistMenuItem(
                 id: "favorite",
                 title: isFavorite ? "取消收藏" : "收藏专辑",

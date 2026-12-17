@@ -99,6 +99,7 @@ struct SWNeuroNoise: View {
 
 @available(iOS 17.0, *)
 private struct SWNeuroNoiseRenderer: View {
+    @Environment(\.scenePhase) private var scenePhase
     let colorFront: Color
     let colorMid: Color
     let colorBack: Color
@@ -110,7 +111,7 @@ private struct SWNeuroNoiseRenderer: View {
     @State private var start: Date = .now
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: scenePhase != .active)) { ctx in
             let elapsed = Float(ctx.date.timeIntervalSince(start))
             // Base layer is `colorBack` so the first frame looks right
             // before TimelineView starts ticking.

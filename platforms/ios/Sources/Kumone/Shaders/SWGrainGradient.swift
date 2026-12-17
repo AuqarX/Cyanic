@@ -116,6 +116,7 @@ struct SWGrainGradient: View {
 
 @available(iOS 17.0, *)
 private struct SWGrainGradientRenderer: View {
+    @Environment(\.scenePhase) private var scenePhase
     let color1: Color
     let color2: Color
     let color3: Color
@@ -127,7 +128,7 @@ private struct SWGrainGradientRenderer: View {
     @State private var start: Date = .now
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.85 / 30.0, paused: scenePhase != .active)) { ctx in
             let elapsed = Float(ctx.date.timeIntervalSince(start))
             // Base layer is `color1` so the first frame matches the gradient
             // tone before the shader runs — avoids any black flash.

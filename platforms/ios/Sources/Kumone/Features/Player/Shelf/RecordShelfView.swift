@@ -32,7 +32,8 @@ struct RecordShelfView: UIViewRepresentable {
         view.backgroundColor = .clear
         view.isOpaque = false
         view.allowsCameraControl = false
-        view.antialiasingMode = .multisampling4X
+        view.antialiasingMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+            ? .none : .multisampling4X
         view.preferredFramesPerSecond = 0
         view.rendersContinuously = false
         view.isPlaying = false
@@ -200,6 +201,37 @@ struct RecordShelfView: UIViewRepresentable {
             if needsVisualUpdate { wake() }
         }
 
+        /// Energy profile for the 3D shelf: Low Power Mode
+        /// drops MSAA and caps the display link at 60 FPS, a
+        /// serious thermal state caps at 60, critical at 30.
+        /// The full 90 FPS + 4× MSAA profile returns when the
+        /// pressure ends.
+        private static func energyFrameRateRange() -> CAFrameRateRange {
+            let processInfo = ProcessInfo.processInfo
+            if processInfo.thermalState == .critical {
+                return CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+            }
+            if processInfo.isLowPowerModeEnabled
+                || processInfo.thermalState == .serious {
+                return CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            }
+            return CAFrameRateRange(minimum: 60, maximum: 120, preferred: 90)
+        }
+
+        @objc private func applyEnergyProfile() {
+            let processInfo = ProcessInfo.processInfo
+            sceneView?.antialiasingMode =
+                processInfo.isLowPowerModeEnabled
+                ? .none : .multisampling4X
+            // Cap SceneKit's own render loop too, not just
+            // the driving display link (0 = native rate).
+            sceneView?.preferredFramesPerSecond =
+                processInfo.thermalState == .critical ? 30
+                : (processInfo.isLowPowerModeEnabled
+                    || processInfo.thermalState == .serious) ? 60 : 0
+            displayLink?.preferredFrameRateRange = Self.energyFrameRateRange()
+        }
+
         private func start() {
             guard displayLink == nil, sceneView != nil,
                   UIApplication.shared.applicationState == .active else { return }
@@ -207,7 +239,7 @@ struct RecordShelfView: UIViewRepresentable {
             sceneView?.rendersContinuously = true
             sceneView?.isPlaying = true
             let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 90)
+            link.preferredFrameRateRange = Self.energyFrameRateRange()
             link.add(to: .main, forMode: .common)
             displayLink = link
             idleFrames = 0
@@ -412,7 +444,12 @@ struct RecordShelfView: UIViewRepresentable {
                                    name: UIApplication.didEnterBackgroundNotification, object: nil)
                 center.addObserver(self, selector: #selector(resumeRendering),
                                    name: UIApplication.didBecomeActiveNotification, object: nil)
+                center.addObserver(self, selector: #selector(applyEnergyProfile),
+                                   name: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil)
+                center.addObserver(self, selector: #selector(applyEnergyProfile),
+                                   name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
             }
+            applyEnergyProfile()
             if needsVisualUpdate { wake() }
             let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
             view.addGestureRecognizer(tap)
