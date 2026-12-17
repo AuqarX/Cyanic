@@ -2560,6 +2560,10 @@ extension HomeSectionHeader where Trailing == EmptyView {
     init(title: LocalizedStringKey) {
         self.init(title: title) { EmptyView() }
     }
+
+    init(title: LocalizedStringKey, platforms: [LXCatalogPlatform]) {
+        self.init(title: title, platforms: platforms) { EmptyView() }
+    }
 }
 
 /// 两页横滑排：LazyHStack 真懒加载、行高固定（审计 #6），
