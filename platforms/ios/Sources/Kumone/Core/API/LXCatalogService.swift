@@ -1248,7 +1248,7 @@ enum LXCatalogService {
         // 官方总量在 data.meta.sum。
         let meta = payloadData["meta"] as? [String: Any]
         let total = int(meta?["sum"])
-        let playlists = items.compactMap { item in
+        let playlists: [LXPlaylistSummary] = items.compactMap { item -> LXPlaylistSummary? in
             guard let id = text(item["dissid"]), !id.isEmpty else { return nil }
             let creator = (item["creator"] as? [String: Any])?["name"]
             return LXPlaylistSummary(id: id,
@@ -1281,7 +1281,7 @@ enum LXCatalogService {
             "Referer": "https://y.qq.com/portal/search.html",
         ]) as? [String: Any]
         let items = dictionaryArray(root, keys: ["list", "playlist", "songlist", "data"])
-        let playlists = items.compactMap { item in
+        let playlists: [LXPlaylistSummary] = items.compactMap { item -> LXPlaylistSummary? in
             guard let id = text(item["dissid"]) else { return nil }
             return LXPlaylistSummary(id: id,
                                       name: firstText(item["dissname"], item["name"], item["title"]) ?? "",
