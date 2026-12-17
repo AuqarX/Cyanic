@@ -1386,6 +1386,7 @@ nonisolated enum L10n {
         "ui.settings.lyrics.appearance.maximum_blur": "最大模糊",
         "ui.settings.lyrics.appearance.melisma.description": "MelismaKit 是独立于 MeloX 开发的第三方开源歌词渲染库。",
         "ui.settings.lyrics.appearance.minimum_lrc_gap": "LRC 最短推断空档",
+        "ui.lyrics.copy": "复制歌词",
         "ui.settings.lyrics.appearance.motion_preset": "呈现方案",
         "ui.settings.lyrics.appearance.paragraph_spacing": "段落间距",
         "ui.settings.lyrics.appearance.section.apple_music_focus": "Apple Music 焦点",

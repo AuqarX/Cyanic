@@ -10,7 +10,7 @@ let package = Package(
         .library(name: "KumoneCore", targets: ["KumoneCore"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/kmgcc/melismakit.git", exact: "0.5.2"),
+        .package(url: "https://github.com/kmgcc/melismakit.git", exact: "1.1.1"),
     ],
     targets: [
         .target(
