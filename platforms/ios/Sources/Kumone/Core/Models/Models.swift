@@ -183,7 +183,7 @@ struct PlaylistSummary: Decodable, Hashable, Identifiable {
 
 /// LX catalogue playlist. Unlike a NetEase playlist, its identifier is a
 /// source-owned string and must travel with the platform that returned it.
-struct LXPlaylistSummary: Hashable, Identifiable {
+struct LXPlaylistSummary: Hashable, Identifiable, Sendable {
     let id: String
     let name: String
     let coverURL: String?
@@ -192,9 +192,21 @@ struct LXPlaylistSummary: Hashable, Identifiable {
     let description: String?
     let author: String?
     let source: LXCatalogPlatform
+    /// 广场客户端排序用的创建/更新时间（秒级时间戳，
+    /// build131）：接口实际返回才填（网易云 updateTime、
+    /// QQ modify_time/create_time、榜单 updateTime），
+    /// 取不到恒 0、最新排序回退接口原始顺序，不编时间。
+    var sortTime: Int = 0
+
+    /// Cross-platform view identity (build131 review):
+    /// bare platform ids collide across sources in
+    /// aggregate lists (wy 123456 vs dz 123456), so
+    /// aggregate ForEach keys use source|id. `id`
+    /// itself stays the platform playlist id.
+    var compositeKey: String { "\(source.rawValue)|\(id)" }
 }
 
-struct LXPlaylistDetail: Hashable {
+struct LXPlaylistDetail: Hashable, Sendable {
     let id: String
     let name: String
     let coverURL: String?

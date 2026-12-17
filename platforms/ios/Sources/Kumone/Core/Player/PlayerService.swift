@@ -4661,12 +4661,21 @@ final class PlayerService: ObservableObject {
             // here for lacking an LX script or an official
             // account.
             let isSearchSourceTrack = ["kg", "kugou", "kw", "kuwo",
-                                       "am", "dz"].contains(sourceValue)
+                                       "am", "apple", "applemusic", "apple-music",
+                                       "dz", "deezer"].contains(sourceValue)
             // Automatic mode with an enabled LX source goes to the source first (one fast request); the account is
             // only the fallback. Probing the account first cost seconds and often could not deliver the top tiers.
             let thirdPartyFirst = playbackMode == .automatic && hasLXSource
+            // Non-official modes also pass without an LX
+            // script or account (build131 review P1-A
+            // residual): aggregate representatives are
+            // usually wy/tx, and resolveMusicURL's tail
+            // (anonymous Kugou/Kuwo cross-match, then a
+            // labelled preview) can still play them.
+            // Official mode keeps the login prompt.
             guard hasLXSource || isSearchSourceTrack
-                || (playbackMode != .thirdParty && hasOfficialAccount) else {
+                || playbackMode != .official
+                || hasOfficialAccount else {
                 return .noSourceAvailable
             }
             // 自动模式：账号只能给出比所选音质低的档位（例如非会员选了环绕声 / 母带，只拿到 320k）时，
@@ -4697,11 +4706,19 @@ final class PlayerService: ObservableObject {
                 && UserDefaults.standard.bool(forKey: "moumusic.vipThirdPartyFallback")
             if vipFallbackAllowed {
                 notice("当前账号不是会员，正在使用第三方音源播放会员歌曲")
-            } else if resolvedURL == nil, playbackMode == .official, isVIPSong, !accountIsVIP {
+            } else if resolvedURL == nil, playbackMode == .official, isVIPSong, !accountIsVIP,
+                      !isSearchSourceTrack {
                 notice("会员歌曲需要会员账号；可在设置里开启「账号模式下用第三方音源播放会员歌曲」")
             }
 
-            if resolvedURL == nil, playbackMode != .official || vipFallbackAllowed, hasLXSource {
+            // Search-source tracks (kg/kw/am/dz) have no
+            // account route, so they enter the script-free
+            // direct-link / cross-match / preview chain in
+            // LXUserAPIService even without an LX script and
+            // even in official mode (build131 review P1-A).
+            if resolvedURL == nil,
+               (playbackMode != .official || vipFallbackAllowed || isSearchSourceTrack),
+               (hasLXSource || isSearchSourceTrack || playbackMode != .official) {
             do {
                 var resolved: LXUserAPIService.ResolvedURL?
                 var lastError: Error?

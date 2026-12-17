@@ -659,6 +659,9 @@ public struct IOSMainWindow: View {
         }
         switch source {
         case "tx", "qq", "qqmusic", "qq-music": return .lxPlaylist(source: .tx, id: item.providerID)
+        case "kg", "kugou": return .lxPlaylist(source: .kg, id: item.providerID)
+        case "kw", "kuwo": return .lxPlaylist(source: .kw, id: item.providerID)
+        case "dz", "deezer": return .lxPlaylist(source: .dz, id: item.providerID)
         default: return nil
         }
     }

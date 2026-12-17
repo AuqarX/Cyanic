@@ -1061,6 +1061,12 @@ struct MyProfileView: View {
             return Int(item.providerID).map { Destination.playlist($0) }
         case "tx", "qq", "qqmusic", "qq-music":
             return .lxPlaylist(source: .tx, id: item.providerID)
+        case "kg", "kugou":
+            return .lxPlaylist(source: .kg, id: item.providerID)
+        case "kw", "kuwo":
+            return .lxPlaylist(source: .kw, id: item.providerID)
+        case "dz", "deezer":
+            return .lxPlaylist(source: .dz, id: item.providerID)
         default:
             return nil
         }
@@ -1208,9 +1214,9 @@ struct MyProfileView: View {
             case .wy:
                 guard let id = Int(summary.id) else { return [] }
                 return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
-            case .tx:
-                return (try? await LXCatalogService.playlistDetail(source: .tx, id: summary.id))?.tracks ?? []
-            case .aggregate:
+            case .tx, .kg, .kw, .dz:
+                return (try? await LXCatalogService.playlistDetail(source: platform, id: summary.id))?.tracks ?? []
+            case .am, .aggregate:
                 return []
             }
         case .official(let item):
@@ -1218,9 +1224,9 @@ struct MyProfileView: View {
             case .wy:
                 guard let id = Int(item.id) else { return [] }
                 return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
-            case .tx:
-                return (try? await LXCatalogService.playlistDetail(source: .tx, id: item.id))?.tracks ?? []
-            case .aggregate:
+            case .tx, .kg, .kw, .dz:
+                return (try? await LXCatalogService.playlistDetail(source: item.source, id: item.id))?.tracks ?? []
+            case .am, .aggregate:
                 return []
             }
         }

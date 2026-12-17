@@ -5,14 +5,57 @@ import CoreFoundation
 /// LX Music's catalogue side. Search, songlists and hot words come from the
 /// selected catalogue platform; an imported User API script is kept for
 /// playback, lyrics and artwork resolution.
-enum LXCatalogPlatform: String, CaseIterable, Identifiable {
+enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
     case aggregate
     case tx
     case wy
+    /// Search-only aggregate sources (build131): Kugou, Kuwo,
+    /// Apple Music and Deezer join search + playback resolution
+    /// only. They are not account platforms: no login, no
+    /// library sync, and they never appear in the catalogue
+    /// platform switchers (home / explore / library / profile).
+    case kg
+    case kw
+    case am
+    case dz
 
-    /// Catalogue adapters that are actually supported by the app UI.
+    /// Full catalogue platforms with account surfaces. The
+    /// search-only sources stay out so home, explore, library
+    /// and profile platform switching keeps its wy/tx scope.
     static var catalogueCases: [LXCatalogPlatform] {
-        allCases.filter { $0 != .aggregate }
+        [.tx, .wy]
+    }
+
+    /// Search-page sources in display order: aggregate first
+    /// (the default), then the full platforms, then the
+    /// search-only sources.
+    static var searchCases: [LXCatalogPlatform] {
+        [.aggregate, .wy, .tx, .kg, .kw, .am, .dz]
+    }
+
+    /// Sources the aggregate search fans out to.
+    static var aggregateLegs: [LXCatalogPlatform] {
+        [.wy, .tx, .kg, .kw, .am, .dz]
+    }
+
+    /// True for the search-only sources (no account surface).
+    var isSearchOnly: Bool {
+        switch self {
+        case .kg, .kw, .am, .dz: return true
+        case .aggregate, .tx, .wy: return false
+        }
+    }
+
+    /// True when this source can stream full tracks itself
+    /// (official account chain, anonymous direct link or LX
+    /// script resolution). Apple Music / Deezer only carry
+    /// 30-second previews, so aggregate ranking prefers
+    /// playable sources for the same recording.
+    var isPlayableSource: Bool {
+        switch self {
+        case .wy, .tx, .kg, .kw: return true
+        case .aggregate, .am, .dz: return false
+        }
     }
 
     var id: String { rawValue }
@@ -21,6 +64,10 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable {
         case .aggregate: return "聚合"
         case .tx: return "QQ 音乐"
         case .wy: return "网易云音乐"
+        case .kg: return "酷狗音乐"
+        case .kw: return "酷我音乐"
+        case .am: return "Apple Music"
+        case .dz: return "Deezer"
         }
     }
     var sourceID: String? {
@@ -28,6 +75,10 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable {
         case .aggregate: return nil
         case .tx: return "tx"
         case .wy: return "wy"
+        case .kg: return "kg"
+        case .kw: return "kw"
+        case .am: return "am"
+        case .dz: return "dz"
         }
     }
 
@@ -40,6 +91,10 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable {
         case "wy", "163", "netease", "neteasecloudmusic", "netease-cloud-music", "cloudmusic":
             return "网易云"
         case "tx", "qq", "qqmusic", "qq-music": return "QQ 音乐"
+        case "kg", "kugou": return "酷狗"
+        case "kw", "kuwo": return "酷我"
+        case "am", "apple", "applemusic", "apple-music": return "Apple Music"
+        case "dz", "deezer": return "Deezer"
         case "": return "未知"
         default: return rawValue ?? "未知"
         }
@@ -89,58 +144,31 @@ enum LXCatalogService {
     /// 取不到为 nil，上层显示已加载数不编总数。
     static func searchWithTotal(_ keyword: String, platform: LXCatalogPlatform,
                                 page: Int = 1, limit: Int = 30)
-        async throws -> (tracks: [Track], total: Int?) {
+        async throws -> (tracks: [Track], total: Int?, hasMore: Bool) {
         let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !keyword.isEmpty else { return ([], nil) }
+        guard !keyword.isEmpty else { return ([], nil, false) }
 
         if platform == .aggregate {
+            // build131: six-leg aggregate (wy/tx/kg/kw/am/dz)
+            // with per-leg timeout, circuit breaking,
+            // cross-source dedupe and original-first ranking
+            // in AggregateSearchService. The empty-result
+            // contract is unchanged: an empty aggregate is a
+            // real "no matches" only when no leg hard-failed;
+            // a NetEase 405 stays recognizable for UI backoff.
             let aggregateStartedAt = ContinuousClock.now
-            let results = await withTaskGroup(of: AggregateSearchOutcome.self,
-                                              returning: (tracks: [[Track]], failures: Int, rateLimited: Bool).self) { group in
-                for item in LXCatalogPlatform.catalogueCases where item != .aggregate {
-                    group.addTask {
-                        do {
-                            return .success(try await search(keyword, platform: item, page: page, limit: limit))
-                        } catch {
-                            return .failure(rateLimited: NeteaseAPI.isRateLimited(error))
-                        }
-                    }
-                }
-                var all: [[Track]] = []
-                var failures = 0
-                var rateLimited = false
-                for await outcome in group {
-                    switch outcome {
-                    case .success(let tracks):
-                        all.append(tracks)
-                    case .failure(let limited):
-                        failures += 1
-                        rateLimited = rateLimited || limited
-                    }
-                }
-                return (all, failures, rateLimited)
-            }
-            var seen = Set<String>()
-            let merged = results.tracks.flatMap { $0 }.filter {
-                let key = "\($0.name.lowercased())|\($0.artistNames.lowercased())"
-                return seen.insert(key).inserted
-            }
+            let outcome = await AggregateSearchService.searchSongs(
+                keyword: keyword, page: page, limit: limit)
             SearchRequestLog.log(
                 platform: "aggregate", keyword: keyword, type: "songs",
                 elapsedMS: SearchRequestLog.milliseconds(aggregateStartedAt.duration(to: ContinuousClock.now)),
-                outcome: merged.isEmpty && results.failures > 0
-                    ? (results.rateLimited ? "405" : "unavailable") : "200",
+                outcome: outcome.tracks.isEmpty && outcome.failures > 0
+                    ? (outcome.rateLimited ? "405" : "unavailable") : "200",
                 cacheState: "miss", gateWaitMS: 0, attempt: 0)
-            // An empty aggregate result is only a real "no matches" result
-            // when every adapter completed successfully. Do not turn a
-            // transient NetEase/network failure into a misleading empty page.
-            // A NetEase 405 among the failures stays recognizable so the
-            // search UI backs off instead of treating it as a plain outage;
-            // partial results from other platforms still return normally.
-            if merged.isEmpty, results.failures > 0 {
-                throw results.rateLimited ? LXCatalogError.rateLimited : LXCatalogError.unavailable
+            if outcome.tracks.isEmpty, outcome.failures > 0 {
+                throw outcome.rateLimited ? LXCatalogError.rateLimited : LXCatalogError.unavailable
             }
-            return (merged, nil)
+            return (outcome.tracks, nil, outcome.hasMoreLegs)
         }
 
         // QQ's mobile endpoint rejects large pages; keep the page cap
@@ -161,7 +189,9 @@ enum LXCatalogService {
                                                        page: page, limit: requestLimit)
             logSearchAttempt(platform: platform, keyword: keyword, type: "songs",
                              startedAt: attemptStartedAt, outcome: "200", attempt: 0)
-            return result
+            let hasMore = result.total.map { page * requestLimit < $0 }
+                ?? (result.tracks.count >= requestLimit)
+            return (result.tracks, result.total, hasMore)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -170,15 +200,6 @@ enum LXCatalogService {
                              outcome: SearchRequestLog.outcomeCode(for: error), attempt: 0)
             throw error
         }
-    }
-
-    /// Per-platform outcome of one aggregate search leg. Carries only
-    /// whether the failure was a rate limit, which is all the
-    /// aggregate throw decision needs (and keeps the task-group
-    /// element `Sendable`).
-    private enum AggregateSearchOutcome: Sendable {
-        case success([Track])
-        case failure(rateLimited: Bool)
     }
 
     /// NetEase legs already log inside `NeteaseAPI.search` (with gate
@@ -203,6 +224,22 @@ enum LXCatalogService {
                                                      limit: limit, offset: max(0, page - 1) * limit)
             return ((result.songs ?? []).map { $0.withSource("wy") },
                     (result.songCount ?? 0) > 0 ? result.songCount : nil)
+        case .kg:
+            return try await KugouCatalogClient.searchSongs(
+                keyword: keyword, page: page, limit: limit)
+        case .kw:
+            return try await KuwoCatalogClient.searchSongs(
+                keyword: keyword, page: page, limit: limit)
+        case .am:
+            // iTunes Search has no offset: page 1 is the
+            // whole (≤200) result set, later pages are empty
+            // so aggregate pagination exhausts honestly.
+            guard page <= 1 else { return ([], nil) }
+            return try await AppleMusicCatalogClient.searchSongs(
+                keyword: keyword, limit: limit)
+        case .dz:
+            return try await DeezerCatalogClient.searchSongs(
+                keyword: keyword, page: page, limit: limit)
         case .aggregate: throw LXCatalogError.unsupported
         }
     }
@@ -254,6 +291,18 @@ enum LXCatalogService {
                    !detail.songs.isEmpty {
                     return detail.songs
                 }
+            case .kg:
+                let tracks = (try? await KugouCatalogClient.albumTracks(albumID: albumID)) ?? []
+                if !tracks.isEmpty { return tracks }
+            case .kw:
+                let tracks = (try? await KuwoCatalogClient.albumTracks(albumID: albumID)) ?? []
+                if !tracks.isEmpty { return tracks }
+            case .am:
+                let tracks = (try? await AppleMusicCatalogClient.albumTracks(albumID: albumID)) ?? []
+                if !tracks.isEmpty { return tracks }
+            case .dz:
+                let tracks = (try? await DeezerCatalogClient.albumTracks(albumID: albumID)) ?? []
+                if !tracks.isEmpty { return tracks }
             case .aggregate:
                 break
             }
@@ -353,6 +402,23 @@ enum LXCatalogService {
         case .wy:
             guard let numericID = Int(id) else { return nil }
             return await NeteaseAPI.albumSongCount(id: numericID)
+        case .kg, .kw, .am, .dz:
+            // No cheap official count endpoint: the count is
+            // the official track list length (one lookup),
+            // cached per album. A failed lookup stays nil so
+            // cards never show a fabricated number.
+            if let cached = await searchAlbumCountCache.cached(source, id) { return cached }
+            let tracks: [Track]
+            switch source {
+            case .kg: tracks = (try? await KugouCatalogClient.albumTracks(albumID: id)) ?? []
+            case .kw: tracks = (try? await KuwoCatalogClient.albumTracks(albumID: id)) ?? []
+            case .am: tracks = (try? await AppleMusicCatalogClient.albumTracks(albumID: id)) ?? []
+            case .dz: tracks = (try? await DeezerCatalogClient.albumTracks(albumID: id)) ?? []
+            case .aggregate, .tx, .wy: tracks = []
+            }
+            guard !tracks.isEmpty else { return nil }
+            await searchAlbumCountCache.store(source, id, tracks.count)
+            return tracks.count
         case .aggregate:
             return nil
         }
@@ -363,6 +429,12 @@ enum LXCatalogService {
         switch source {
         case .tx:
             return firstText(track.sourceMetadata["albumMid"], track.sourceMetadata["albumId"])
+        case .kg, .kw:
+            return track.sourceMetadata["albumId"]
+        case .am:
+            return track.sourceMetadata["appleCollectionId"]
+        case .dz:
+            return track.sourceMetadata["deezerAlbumId"]
         case .wy, .aggregate:
             return track.album.id > 0 ? String(track.album.id) : nil
         }
@@ -615,7 +687,7 @@ enum LXCatalogService {
             set("320k", file?["size_320mp3"] ?? file?["size_320"] ?? item["size_320mp3"])
             set("flac", file?["size_flac"] ?? file?["size_lossless"] ?? item["size_flac"])
             set("flac24bit", file?["size_hires"] ?? file?["size_flac24"] ?? item["size_hires"])
-        case .wy, .aggregate: break
+        case .wy, .kg, .kw, .am, .dz, .aggregate: break
         }
     }
 
@@ -684,6 +756,32 @@ enum LXCatalogService {
 
     private static func firstInt(_ values: Any?...) -> Int? {
         values.compactMap(int).first
+    }
+
+    /// 广场客户端排序时间键（build131）：取第一个
+    /// 正时间值——秒级时间戳（QQ 广场 modify_time/
+    /// create_time/commit_time）或日期串（QQ 搜索
+    /// modifytime/createtime、榜单 updateTime，
+    /// yyyy-MM-dd[ HH:mm:ss]，按 Asia/Shanghai
+    /// 解析只作相对排序）；全取不到回 0，上层
+    /// 最新排序回退接口原始顺序，不编时间。
+    private static func playlistSortTime(_ values: Any?...) -> Int {
+        for value in values {
+            if let stamp = int(value), stamp > 0 { return stamp }
+            guard let raw = text(value)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { continue }
+            if let stamp = Int(raw), stamp > 0 { return stamp }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+            for format in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"] {
+                formatter.dateFormat = format
+                if let date = formatter.date(from: raw) {
+                    return Int(date.timeIntervalSince1970)
+                }
+            }
+        }
+        return 0
     }
 
     private static func seconds(_ value: Any?) -> Int {
@@ -785,6 +883,10 @@ enum LXCatalogService {
         switch platform {
         case .wy: category = "网易云推荐"
         case .tx: category = "QQ 音乐"
+        case .kg: category = "酷狗"
+        case .kw: category = "酷我"
+        case .am: category = "Apple Music"
+        case .dz: category = "Deezer"
         case .aggregate: category = "推荐"
         }
         Task { @MainActor in
@@ -804,6 +906,10 @@ enum LXCatalogService {
         switch platform {
         case .wy: category = "网易云推荐"
         case .tx: category = "QQ 音乐"
+        case .kg: category = "酷狗"
+        case .kw: category = "酷我"
+        case .am: category = "Apple Music"
+        case .dz: category = "Deezer"
         case .aggregate: category = "推荐"
         }
         let dataKeys = (root["data"] as? [String: Any])?.keys.sorted().joined(separator: ",")
@@ -915,7 +1021,7 @@ enum LXCatalogService {
         switch platform {
         case .wy: return "/api/personalized/playlist"
         case .tx: return "playlist.PlayListPlazaServer/get_playlist_by_tag"
-        case .aggregate: return "-"
+        case .kg, .kw, .am, .dz, .aggregate: return "-"
         }
     }
 
@@ -944,6 +1050,25 @@ enum LXCatalogService {
         switch source {
         case "tx", "qq", "qqmusic": return try await nativeQQLyrics(for: track)
         case "wy", "netease", "163": return try await nativeNeteaseLyrics(for: track)
+        case "kg", "kugou":
+            // KRC word-timed lyrics converted to the YRC
+            // shape the lyric pipeline already parses.
+            let result = try await KugouCatalogClient.lyricKRC(
+                hash: track.sourceMetadata["hash"] ?? "",
+                durationMS: track.durationMS)
+            guard result.wordLyric != nil || result.lineLyric != nil else {
+                throw LXCatalogError.invalidResponse
+            }
+            return NativeLyrics(lyric: result.lineLyric ?? "", tlyric: nil,
+                                rlyric: nil, lxlyric: result.wordLyric)
+        case "kw", "kuwo":
+            guard let line = try await KuwoCatalogClient.lyricLine(
+                rid: track.sourceMetadata["copyrightId"]
+                    ?? track.sourceMetadata["songmid"] ?? ""),
+                  !line.isEmpty else {
+                throw LXCatalogError.invalidResponse
+            }
+            return NativeLyrics(lyric: line, tlyric: nil, rlyric: nil, lxlyric: nil)
         default: throw LXCatalogError.unsupported
         }
     }
@@ -1018,12 +1143,14 @@ enum LXCatalogService {
                 LXPlaylistSummary(id: String($0.id), name: $0.name, coverURL: $0.coverURL,
                                   playCount: $0.playCount, trackCount: $0.trackCount,
                                   description: $0.copywriter, author: $0.creator?.nickname,
-                                  source: .wy)
+                                  source: .wy, sortTime: $0.updateTime)
             }
             return safePage > 1
                 ? rotatedWindow(mapped, start: (safePage - 1) * 12, take: limit)
                 : mapped
-        case .aggregate:
+        case .kg, .kw, .am, .dz, .aggregate:
+            // Search-only sources have no recommendation
+            // surface; home/explore never select them.
             throw LXCatalogError.unsupported
         }
     }
@@ -1050,7 +1177,7 @@ enum LXCatalogService {
                 : result
         case .wy:
             return try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
-        case .aggregate:
+        case .kg, .kw, .am, .dz, .aggregate:
             throw LXCatalogError.unsupported
         }
     }
@@ -1095,7 +1222,8 @@ enum LXCatalogService {
                                       coverURL: normalizedImageURL(firstText(item["cover_url_medium"], item["cover_url"], item["logo"])),
                                      playCount: int(item["access_num"]) ?? 0,
                                      trackCount: (item["song_ids"] as? [Any])?.count ?? 0,
-                                     description: firstText(item["desc"], item["description"]), author: creator, source: .tx)
+                                     description: firstText(item["desc"], item["description"]), author: creator, source: .tx,
+                                     sortTime: playlistSortTime(item["modify_time"], item["create_time"], item["commit_time"]))
         }
     }
 
@@ -1142,6 +1270,24 @@ enum LXCatalogService {
     }
 
     private static let qqAlbumCountGate = QQAlbumSongCountGate()
+
+    /// Album track-count cache for the search-only sources
+    /// (build131): counts come from the official track list
+    /// length, cached per source+album for the process.
+    private actor SearchAlbumCountCache {
+        private var counts: [String: Int] = [:]
+
+        func cached(_ source: LXCatalogPlatform, _ id: String) -> Int? {
+            counts["\(source.rawValue)|\(id)"]
+        }
+
+        func store(_ source: LXCatalogPlatform, _ id: String, _ value: Int) {
+            if counts.count > 500 { counts.removeAll() }
+            counts["\(source.rawValue)|\(id)"] = value
+        }
+    }
+
+    private static let searchAlbumCountCache = SearchAlbumCountCache()
 
     private static func qqPlaylistTags() async -> [String: Int] {
         if let cached = await qqTagCache.cached(), !cached.isEmpty { return cached }
@@ -1203,15 +1349,30 @@ enum LXCatalogService {
     static func tagSonglists(platform: LXCatalogPlatform, category: String,
                              page: Int = 1, limit: Int = 30,
                              preferNewest: Bool = false) async throws -> [LXPlaylistSummary] {
+        try await tagSonglistsWithRoute(
+            platform: platform, category: category, page: page,
+            limit: limit, preferNewest: preferNewest).playlists
+    }
+
+    /// Tag songlists with route disclosure (build131
+    /// review P1-15): the QQ keyword-search fallback has
+    /// no official sort parameter, so it returns the
+    /// search base order and flags `searchFallback`;
+    /// Explore then client-sorts the whole loaded set
+    /// instead of each page independently.
+    static func tagSonglistsWithRoute(platform: LXCatalogPlatform, category: String,
+                                      page: Int = 1, limit: Int = 30,
+                                      preferNewest: Bool = false)
+        async throws -> (playlists: [LXPlaylistSummary], searchFallback: Bool) {
         let effectivePage = page
         guard platform == .tx else {
-            return try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
+            return (try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit), false)
         }
         let plazaOrder = preferNewest ? 2 : 5
         if category == "全部" || category == "热门" {
             let plaza = try await recommendedQQSonglists(limit: limit, order: plazaOrder, page: effectivePage, tagID: 10000000)
-            if !plaza.isEmpty { return plaza }
-            return try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
+            if !plaza.isEmpty { return (plaza, false) }
+            return (try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit), true)
         }
         let tags = await qqPlaylistTags()
         // 界面分类名与 QQ 标签树命名不一致（#125 实测官方
@@ -1236,14 +1397,17 @@ enum LXCatalogService {
                 logSection(.tx, page: "发现", section: "分类歌单·\(category)",
                            endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(id=\(tagID),order=\(plazaOrder))",
                            count: plaza.count)
-                return plaza
+                return (plaza, false)
             }
         }
         let searched = try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
         logSection(.tx, page: "发现", section: "分类歌单·\(category)",
                    endpoint: "music.search.SearchCgiService/DoSearchForQQMusicDesktop(search_type=3)",
                    count: searched.count)
-        return searched
+        // 搜索回退路无官方排序参数：回基础序并标记
+        // searchFallback，Explore 对已加载全集客户端
+        // 排序（分页游标按基础序推进）。
+        return (searched, true)
     }
 
     /// LX Search has two catalogue types: music and songlists. Songlists are
@@ -1257,52 +1421,25 @@ enum LXCatalogService {
     /// playlistCount、QQ meta.sum/soso totalnum；取不到 nil。
     static func searchSonglistsWithTotal(_ keyword: String, platform: LXCatalogPlatform,
                                          page: Int = 1, limit: Int = 30)
-        async throws -> (playlists: [LXPlaylistSummary], total: Int?) {
+        async throws -> (playlists: [LXPlaylistSummary], total: Int?, hasMore: Bool) {
         if platform == .aggregate {
+            // build131: five-leg aggregate (Apple Music has
+            // no public playlist search) via
+            // AggregateSearchService; the empty-result
+            // contract matches aggregate song search.
             let aggregateStartedAt = ContinuousClock.now
-            let results = await withTaskGroup(of: AggregateSonglistOutcome.self,
-                                              returning: (lists: [[LXPlaylistSummary]], failures: Int, rateLimited: Bool).self) { group in
-                for item in LXCatalogPlatform.catalogueCases where item != .aggregate {
-                    group.addTask {
-                        do {
-                            return .success(try await searchSonglists(keyword, platform: item, page: page, limit: limit))
-                        } catch {
-                            return .failure(rateLimited: NeteaseAPI.isRateLimited(error))
-                        }
-                    }
-                }
-                var all: [[LXPlaylistSummary]] = []
-                var failures = 0
-                var rateLimited = false
-                for await outcome in group {
-                    switch outcome {
-                    case .success(let lists):
-                        all.append(lists)
-                    case .failure(let limited):
-                        failures += 1
-                        rateLimited = rateLimited || limited
-                    }
-                }
-                return (all, failures, rateLimited)
-            }
-            var seen = Set<String>()
-            let merged = results.lists.flatMap { $0 }.filter {
-                let author = $0.author?.lowercased() ?? ""
-                return seen.insert("\($0.name.lowercased())|\(author)").inserted
-            }
+            let outcome = await AggregateSearchService.searchSonglists(
+                keyword: keyword, page: page, limit: limit)
             SearchRequestLog.log(
                 platform: "aggregate", keyword: keyword, type: "playlists",
                 elapsedMS: SearchRequestLog.milliseconds(aggregateStartedAt.duration(to: ContinuousClock.now)),
-                outcome: merged.isEmpty && results.failures > 0
-                    ? (results.rateLimited ? "405" : "unavailable") : "200",
+                outcome: outcome.playlists.isEmpty && outcome.failures > 0
+                    ? (outcome.rateLimited ? "405" : "unavailable") : "200",
                 cacheState: "miss", gateWaitMS: 0, attempt: 0)
-            // Same rule as aggregate song search: an all-failed empty
-            // result is an error, and a NetEase 405 among the failures
-            // stays recognizable for the UI's backoff.
-            if merged.isEmpty, results.failures > 0 {
-                throw results.rateLimited ? LXCatalogError.rateLimited : LXCatalogError.unavailable
+            if outcome.playlists.isEmpty, outcome.failures > 0 {
+                throw outcome.rateLimited ? LXCatalogError.rateLimited : LXCatalogError.unavailable
             }
-            return (merged, nil)
+            return (outcome.playlists, nil, outcome.hasMoreLegs)
         }
 
         let startedAt = ContinuousClock.now
@@ -1316,13 +1453,28 @@ enum LXCatalogService {
                 result = ((searchResult.playlists ?? []).map {
                     LXPlaylistSummary(id: String($0.id), name: $0.name, coverURL: $0.coverURL,
                                       playCount: $0.playCount, trackCount: $0.trackCount,
-                                      description: $0.copywriter, author: $0.creator?.nickname, source: .wy)
+                                      description: $0.copywriter, author: $0.creator?.nickname, source: .wy,
+                                      sortTime: $0.updateTime)
                 }, (searchResult.playlistCount ?? 0) > 0 ? searchResult.playlistCount : nil)
+            case .kg:
+                result = try await KugouCatalogClient.searchSonglists(
+                    keyword: keyword, page: page, limit: limit)
+            case .kw:
+                result = try await KuwoCatalogClient.searchSonglists(
+                    keyword: keyword, page: page, limit: limit)
+            case .dz:
+                result = try await DeezerCatalogClient.searchSonglists(
+                    keyword: keyword, page: page, limit: limit)
+            case .am:
+                // iTunes Search has no public playlist entity.
+                result = ([], nil)
             case .aggregate: throw LXCatalogError.unsupported
             }
             logSearchAttempt(platform: platform, keyword: keyword, type: "playlists",
                              startedAt: startedAt, outcome: "200", attempt: 0)
-            return result
+            let hasMore = result.total.map { page * limit < $0 }
+                ?? (result.playlists.count >= limit)
+            return (result.playlists, result.total, hasMore)
         } catch {
             logSearchAttempt(platform: platform, keyword: keyword, type: "playlists",
                              startedAt: startedAt,
@@ -1331,9 +1483,14 @@ enum LXCatalogService {
         }
     }
 
-    private enum AggregateSonglistOutcome: Sendable {
-        case success([LXPlaylistSummary])
-        case failure(rateLimited: Bool)
+    /// Single-source songlist search for aggregate legs;
+    /// the aggregate case itself returns empty so legs can
+    /// never recurse into the aggregate path.
+    static func searchSonglistsSingleSource(_ keyword: String, platform: LXCatalogPlatform,
+                                            page: Int, limit: Int)
+        async throws -> (playlists: [LXPlaylistSummary], total: Int?, hasMore: Bool) {
+        guard platform != .aggregate else { return ([], nil, false) }
+        return try await searchSonglistsWithTotal(keyword, platform: platform, page: page, limit: limit)
     }
 
     /// QQ's songlist search through the same gateway the web player uses (search_type 3).
@@ -1374,7 +1531,8 @@ enum LXCatalogService {
                                      playCount: int(item["listennum"]) ?? 0,
                                      trackCount: int(item["song_count"]) ?? 0,
                                      description: firstText(item["introduction"], item["desc"]),
-                                     author: firstText(creator, item["nickname"]), source: .tx)
+                                     author: firstText(creator, item["nickname"]), source: .tx,
+                                     sortTime: playlistSortTime(item["modifytime"], item["createtime"]))
         }
         return (playlists, (total ?? 0) > 0 ? total : nil)
     }
@@ -1406,7 +1564,8 @@ enum LXCatalogService {
                                      playCount: int(item["listennum"]) ?? 0,
                                      trackCount: int(item["song_count"]) ?? 0,
                                      description: firstText(item["introduction"], item["desc"], item["description"]),
-                                     author: firstText(item["creator"], item["nickname"]), source: .tx)
+                                     author: firstText(item["creator"], item["nickname"]), source: .tx,
+                                     sortTime: playlistSortTime(item["modifytime"], item["createtime"]))
         }
         // soso 回退路官方总量在 data.totalnum。
         let data = root?["data"] as? [String: Any]
@@ -1817,6 +1976,11 @@ enum LXCatalogService {
         case .wy:
             let result = try await NeteaseAPI.searchDefaultKeyword()
             return result.map { [$0] } ?? []
+        case .kg, .kw, .am, .dz:
+            // Search-only sources expose no hot-keyword
+            // endpoint in this build; the hot section keeps
+            // its NetEase/QQ switcher scope.
+            return []
         case .aggregate: throw LXCatalogError.unsupported
         }
     }
@@ -1856,7 +2020,13 @@ enum LXCatalogService {
                                     coverURL: normalizedImageURL(text(cd?["logo"])), description: text(cd?["desc"]),
                                     author: text(cd?["nickname"]), playCount: int(cd?["visitnum"]) ?? 0,
                                     tracks: tracks, source: .tx)
-        case .aggregate: throw LXCatalogError.unsupported
+        case .kg:
+            return try await KugouCatalogClient.playlistTracks(id: id)
+        case .kw:
+            return try await KuwoCatalogClient.playlistTracks(id: id)
+        case .dz:
+            return try await DeezerCatalogClient.playlistTracks(id: id)
+        case .am, .aggregate: throw LXCatalogError.unsupported
         }
     }
 
@@ -1910,7 +2080,10 @@ enum LXCatalogService {
                !singerMid.isEmpty {
                 metadata["singerMid"] = singerMid
             }
-        case .aggregate, .wy:
+        case .aggregate, .wy, .kg, .kw, .am, .dz:
+            // Search-only clients build Track values
+            // themselves; this dictionary normalizer only
+            // serves the QQ account-playlist shapes.
             return nil
         }
 
@@ -1965,7 +2138,7 @@ extension LXCatalogService {
         switch platform {
         case .wy: return "/api/toplist"
         case .tx: return "musicToplist.ToplistInfoServer/GetAll"
-        case .aggregate: return "-"
+        case .kg, .kw, .am, .dz, .aggregate: return "-"
         }
     }
 
@@ -1992,9 +2165,10 @@ extension LXCatalogService {
                 return LXPlaylistSummary(id: "top:\(id)", name: title,
                                          coverURL: normalizedImageURL(firstText(item["headPicUrl"], item["frontPicUrl"])),
                                          playCount: int(item["listenNum"]) ?? 0, trackCount: 0,
-                                         description: text(item["updateTips"]), author: nil, source: .tx)
+                                         description: text(item["updateTips"]), author: nil, source: .tx,
+                                         sortTime: playlistSortTime(item["updateTime"]))
             }
-        case .aggregate:
+        case .kg, .kw, .am, .dz, .aggregate:
             return []
         }
     }
@@ -2020,7 +2194,7 @@ extension LXCatalogService {
                                     coverURL: normalizedImageURL(firstText(inner?["headPicUrl"], inner?["frontPicUrl"], data?["headPicUrl"])),
                                     description: firstText(inner?["intro"], inner?["titleDetail"]), author: nil,
                                     playCount: int(inner?["listenNum"]) ?? 0, tracks: tracks, source: .tx)
-        case .wy, .aggregate:
+        case .wy, .kg, .kw, .am, .dz, .aggregate:
             throw LXCatalogError.unsupported
         }
     }
@@ -2100,6 +2274,18 @@ extension LXCatalogService {
             } else {
                 resolved = nil
             }
+        case .kg, .kw, .am, .dz:
+            // Search-only sources resolve through their own
+            // artist search with the same exact-name rule.
+            let artists = await searchArtistsSingleSource(trimmed, platform: source, limit: 20).artists
+            let candidates = artists.map { (id: $0.id, name: $0.name) }
+            if let id = pickArtistCandidate(candidates, target: trimmed) {
+                resolved = (id, "\(source.displayName)歌手搜索")
+            } else if let id = await songSearchArtistID(source: source, name: trimmed) {
+                resolved = (id, "\(source.displayName)歌曲搜索歌手ID")
+            } else {
+                resolved = nil
+            }
         case .aggregate:
             resolved = nil
         }
@@ -2112,7 +2298,9 @@ extension LXCatalogService {
     /// Normalized comparison key for singer names (case/diacritic/
     /// whitespace insensitive), shared by every resolution route.
     private static func normalizedArtistName(_ value: String) -> String {
-        value
+        let simplified = value.applyingTransform(
+            StringTransform(rawValue: "Hant-Hans"), reverse: false) ?? value
+        return simplified
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
             .filter { !$0.isWhitespace }
     }
@@ -2176,15 +2364,32 @@ extension LXCatalogService {
 
     /// 歌手真搜索（搜索歌手分类页）：QQ search_type=1；
     /// 网易云由 SearchView 走 NeteaseAPI type=100。返回空表示平台
-    /// 未命中或解析失败，上层以单曲派生兜底。
+    /// 未命中或解析失败，上层以单曲派生兜底。聚合走
+    /// AggregateSearchService 六源合并（build131）。
     static func searchArtists(_ keyword: String, platform: LXCatalogPlatform,
                               limit: Int = 50) async -> [LXArtistSummary] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        if platform == .aggregate {
+            return await AggregateSearchService.searchArtists(keyword: trimmed, limit: limit)
+        }
+        return await searchArtistsSingleSource(trimmed, platform: platform, limit: limit).artists
+    }
+
+    /// Single-source artist search for aggregate legs.
+    /// `success` distinguishes a hard failure (network /
+    /// parse envelope missing) from a legitimately empty
+    /// result so the aggregate circuit breaker can count
+    /// failures (build131 review P1-10).
+    static func searchArtistsSingleSource(_ keyword: String, platform: LXCatalogPlatform,
+                                          limit: Int = 50)
+        async -> (artists: [LXArtistSummary], success: Bool) {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ([], true) }
         switch platform {
         case .tx:
             guard let body = await qqDesktopSearchBody(keyword: trimmed, searchType: 1,
-                                                       limit: limit) else { return [] }
+                                                       limit: limit) else { return ([], false) }
             let singer = body["singer"] as? [String: Any] ?? [:]
             var rows: [[String: Any]] = []
             rows += singer["list"] as? [[String: Any]] ?? []
@@ -2212,9 +2417,35 @@ extension LXCatalogService {
             }
             logSection(.tx, page: "搜索", section: "歌手真搜索",
                        endpoint: "musicu search_type=1", count: output.count)
-            return output
-        case .wy, .aggregate:
-            return []
+            return (output, true)
+        case .wy:
+            // Aggregate legs need NetEase artists here; the
+            // single-platform NetEase search page still uses
+            // its own NeteaseAPI route in SearchView.
+            guard let result = try? await NeteaseAPI.search(
+                trimmed, type: .artists, limit: limit) else { return ([], false) }
+            return ((result.artists ?? []).map {
+                LXArtistSummary(id: String($0.id), name: $0.name,
+                                avatarURL: $0.picUrl, source: .wy)
+            }, true)
+        case .kg:
+            do {
+                return (try await KugouCatalogClient.searchArtists(keyword: trimmed, limit: limit), true)
+            } catch { return ([], false) }
+        case .kw:
+            do {
+                return (try await KuwoCatalogClient.searchArtists(keyword: trimmed, limit: limit), true)
+            } catch { return ([], false) }
+        case .am:
+            do {
+                return (try await AppleMusicCatalogClient.searchArtists(keyword: trimmed, limit: limit), true)
+            } catch { return ([], false) }
+        case .dz:
+            do {
+                return (try await DeezerCatalogClient.searchArtists(keyword: trimmed, limit: limit), true)
+            } catch { return ([], false) }
+        case .aggregate:
+            return ([], true)
         }
     }
 
@@ -2226,16 +2457,35 @@ extension LXCatalogService {
     }
 
     /// 专辑搜索 + 官方总量（build127）：QQ meta.sum；
-    /// 取不到为 nil。
+    /// 取不到为 nil。聚合走六源合并（build131），总量
+    /// 无跨源官方口径、如实 nil（上层显示已加载数）。
     static func searchAlbumsWithTotal(_ keyword: String, platform: LXCatalogPlatform,
-                                      limit: Int = 50)
+                                      page: Int = 1, limit: Int = 50)
         async -> (albums: [LXArtistAlbum], total: Int?) {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ([], nil) }
+        if platform == .aggregate {
+            let albums = await AggregateSearchService.searchAlbums(
+                keyword: trimmed, page: page, limit: limit)
+            return (albums, nil)
+        }
+        let single = await searchAlbumsSingleSource(trimmed, platform: platform, page: page, limit: limit)
+        return (single.albums, single.total)
+    }
+
+    /// Single-source album search for aggregate legs.
+    /// `success` distinguishes hard failures from legit
+    /// empty results for the aggregate circuit breaker.
+    static func searchAlbumsSingleSource(_ keyword: String, platform: LXCatalogPlatform,
+                                         page: Int, limit: Int)
+        async -> (albums: [LXArtistAlbum], total: Int?, success: Bool) {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ([], nil, true) }
         switch platform {
         case .tx:
             guard let result = await qqDesktopSearchBodyWithTotal(keyword: trimmed, searchType: 2,
-                                                                  limit: limit) else { return ([], nil) }
+                                                                  page: page,
+                                                                  limit: limit) else { return ([], nil, false) }
             let body = result.body
             let album = body["album"] as? [String: Any] ?? [:]
             var rows: [[String: Any]] = []
@@ -2249,9 +2499,49 @@ extension LXCatalogService {
             }
             logSection(.tx, page: "搜索", section: "专辑真搜索",
                        endpoint: "musicu search_type=2 total=\(result.total.map(String.init) ?? "-")", count: output.count)
-            return (output, result.total)
-        case .wy, .aggregate:
-            return ([], nil)
+            return (output, result.total, true)
+        case .wy:
+            // Aggregate legs need NetEase albums here; the
+            // single-platform NetEase search page keeps its
+            // own NeteaseAPI route in SearchView.
+            guard let result = try? await NeteaseAPI.search(
+                trimmed, type: .albums, limit: limit,
+                offset: max(0, page - 1) * limit) else { return ([], nil, false) }
+            let albums = (result.albums ?? []).map { album in
+                LXArtistAlbum(id: String(album.id), name: album.name,
+                              coverURL: album.picUrl,
+                              songCount: album.size > 0 ? album.size : nil,
+                              artistName: album.artistName,
+                              source: .wy)
+            }
+            return (albums, (result.albumCount ?? 0) > 0 ? result.albumCount : nil, true)
+        case .kg:
+            do {
+                let result = try await KugouCatalogClient.searchAlbums(
+                    keyword: trimmed, page: page, limit: limit)
+                return (result.albums, result.total, true)
+            } catch { return ([], nil, false) }
+        case .kw:
+            do {
+                let result = try await KuwoCatalogClient.searchAlbums(
+                    keyword: trimmed, page: page, limit: limit)
+                return (result.albums, result.total, true)
+            } catch { return ([], nil, false) }
+        case .am:
+            guard page <= 1 else { return ([], nil, true) }
+            do {
+                let result = try await AppleMusicCatalogClient.searchAlbums(
+                    keyword: trimmed, limit: limit)
+                return (result.albums, result.total, true)
+            } catch { return ([], nil, false) }
+        case .dz:
+            do {
+                let result = try await DeezerCatalogClient.searchAlbums(
+                    keyword: trimmed, page: page, limit: limit)
+                return (result.albums, result.total, true)
+            } catch { return ([], nil, false) }
+        case .aggregate:
+            return ([], nil, true)
         }
     }
 
@@ -2294,6 +2584,9 @@ extension LXCatalogService {
             logSection(.tx, page: "歌手页", section: "热门歌曲",
                        endpoint: endpoint, count: tracks.count)
             return tracks
+        case .kg, .kw, .am, .dz:
+            return await artistSongsPage(source: source, artistID: id,
+                                         offset: 0, limit: limit).tracks
         case .wy, .aggregate:
             return []
         }
@@ -2349,6 +2642,35 @@ extension LXCatalogService {
                        endpoint: "\(endpoint) begin=\(offset) total=\(total.map(String.init) ?? "-") raw=\(rawCount)",
                        count: tracks.count)
             return (tracks, total, rawCount)
+        case .kg:
+            let page = offset / limit + 1
+            let result = (try? await KugouCatalogClient.artistSongs(
+                artistID: id, page: page, limit: limit)) ?? ([], nil, 0)
+            return (result.tracks, result.total, result.rawCount)
+        case .kw:
+            let page = offset / limit + 1
+            let result = (try? await KuwoCatalogClient.artistSongs(
+                artistID: id, page: page, limit: limit)) ?? ([], nil, 0)
+            return (result.tracks, result.total, result.rawCount)
+        case .am:
+            // iTunes lookup is single-shot (≤200 songs):
+            // offset 0 returns the whole list, later
+            // offsets exhaust. The 200 cap is not an
+            // official total, so total stays nil and the
+            // header shows the loaded count honestly.
+            guard offset == 0 else { return ([], nil, 0) }
+            let tracks = (try? await AppleMusicCatalogClient.artistSongs(
+                artistID: id, limit: max(limit, 200))) ?? []
+            return (tracks, nil, tracks.count)
+        case .dz:
+            // Deezer /artist/{id}/top total counts the
+            // top-tracks list, not the artist's whole
+            // catalogue; presenting it as the official
+            // song total would misstate. total stays nil.
+            let page = offset / limit + 1
+            let result = (try? await DeezerCatalogClient.artistSongs(
+                artistID: id, page: page, limit: limit)) ?? ([], nil, 0)
+            return (result.tracks, nil, result.rawCount)
         case .wy, .aggregate:
             return ([], nil, 0)
         }
@@ -2439,6 +2761,26 @@ extension LXCatalogService {
                        endpoint: "\(endpoint) begin=\(offset) total=\(total.map(String.init) ?? "-") raw=\(rawCount)",
                        count: output.count)
             return (output, total, rawCount)
+        case .kg:
+            let page = offset / limit + 1
+            let result = await KugouCatalogClient.artistAlbums(
+                artistID: id, page: page, limit: limit)
+            return (result.albums, result.total, result.rawCount)
+        case .kw:
+            let page = offset / limit + 1
+            let result = await KuwoCatalogClient.artistAlbums(
+                artistID: id, page: page, limit: limit)
+            return (result.albums, result.total, result.rawCount)
+        case .am:
+            guard offset == 0 else { return ([], nil, 0) }
+            let albums = await AppleMusicCatalogClient.artistAlbums(
+                artistID: id, limit: max(limit, 200))
+            return (albums, nil, albums.count)
+        case .dz:
+            let page = offset / limit + 1
+            let result = await DeezerCatalogClient.artistAlbums(
+                artistID: id, page: page, limit: limit)
+            return (result.albums, result.total, result.rawCount)
         case .wy, .aggregate:
             return ([], nil, 0)
         }
@@ -2482,6 +2824,7 @@ extension LXCatalogService {
 
     /// 同上并带官方总量 data.meta.sum（build127）。
     private static func qqDesktopSearchBodyWithTotal(keyword: String, searchType: Int,
+                                                     page: Int = 1,
                                                      limit: Int)
         async -> (body: [String: Any], total: Int?)? {
         let payload: [String: Any] = [
@@ -2489,7 +2832,7 @@ extension LXCatalogService {
             "req": ["module": "music.search.SearchCgiService",
                     "method": "DoSearchForQQMusicDesktop",
                     "param": ["query": keyword, "search_type": searchType,
-                              "num_per_page": min(limit, 100), "page_num": 1] as [String: Any]],
+                              "num_per_page": min(limit, 100), "page_num": max(1, page)] as [String: Any]],
         ]
         guard let body = try? JSONSerialization.data(withJSONObject: payload),
               let root = try? await fetchObject(
@@ -2612,7 +2955,10 @@ extension LXCatalogService {
             } else {
                 official = nil
             }
-        case .aggregate:
+        case .kg, .kw, .am, .dz, .aggregate:
+            // Search-only sources carry no biography
+            // endpoint; the honest basic-info fallback
+            // below covers them without inventing text.
             official = nil
         }
         if let official, !official.isEmpty {
@@ -2629,7 +2975,7 @@ extension LXCatalogService {
         switch source {
         case .tx: return "music.musichallSinger.SingerInfoInter/GetSingerDetail"
         case .wy: return "/api/artist/introduction"
-        case .aggregate: return "-"
+        case .kg, .kw, .am, .dz, .aggregate: return "-"
         }
     }
 

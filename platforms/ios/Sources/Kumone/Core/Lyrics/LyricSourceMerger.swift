@@ -1,9 +1,22 @@
 import Foundation
 
+/// Kugou lyric payload (build131): KRC word timings
+/// converted to YRC text, plus the plain line LRC.
+nonisolated struct KugouLyricPayload: Sendable {
+    let wordLyric: String?
+    let lineLyric: String?
+}
+
 nonisolated struct LyricSourceCollection: Sendable {
     var amllTTML: String?
+    /// AMLL raw-fallback word timings as YRC text (build131).
+    var amllYRC: String?
     var netease: NeteaseLyricPayload?
     var qqMusic: QQLyricPayload?
+    /// Built-in aggregate sources (build131).
+    var kugou: KugouLyricPayload?
+    var kuwoLine: String?
+    var lrclibSynced: String?
     /// Pure-music verdict gate (build130): the service sets
     /// this only after every attempted source has settled
     /// without lyrics and none of them hard-failed (network /
@@ -77,6 +90,10 @@ nonisolated enum LyricSourceMerger {
             return resolved
         }
 
+        if let resolved = resolveKugouVerbatim(sources) {
+            return resolved
+        }
+
         if let netease = sources.netease,
            let lrc = normalized(netease.lrc) {
             let lines = LyricParser.parse(
@@ -99,21 +116,123 @@ nonisolated enum LyricSourceMerger {
             return resolved
         }
 
+        if let resolved = resolveKugouLine(sources) {
+            return resolved
+        }
+
+        if let resolved = resolveKuwoLine(sources) {
+            return resolved
+        }
+
+        if let resolved = resolveLRCLIB(sources) {
+            return resolved
+        }
+
         return resolvePureMusic(sources)
     }
 
     private static func resolveAMLL(
         _ sources: LyricSourceCollection
     ) -> ResolvedLyrics? {
-        guard let ttml = normalized(sources.amllTTML) else { return nil }
-        let lines = TTMLLyricParser.parse(ttml)
-        guard hasSubstantiveLines(lines) else { return nil }
+        if let ttml = normalized(sources.amllTTML) {
+            let lines = TTMLLyricParser.parse(ttml)
+            if hasSubstantiveLines(lines) {
+                return ResolvedLyrics(
+                    source: .amll,
+                    quality: .amllTTML,
+                    lines: lines,
+                    isPureMusic: sources.netease?.isPureMusic == true
+                )
+            }
+        }
+        // Raw-fallback word timings (repository .lys
+        // converted to YRC): same word-timed tier, verified
+        // to carry syllables before it may claim verbatim.
+        guard let yrc = normalized(sources.amllYRC) else { return nil }
+        let lines = LyricParser.parse(yrc: yrc, lrc: "")
+        guard hasSubstantiveLines(lines), hasVerbatimSyllables(lines) else { return nil }
         return ResolvedLyrics(
             source: .amll,
             quality: .amllTTML,
             lines: lines,
             isPureMusic: sources.netease?.isPureMusic == true
         )
+    }
+
+    /// Kugou KRC word timings (build131). The payload only
+    /// counts as verbatim when the parsed lines really
+    /// carry syllable timings — a line-shaped KRC must not
+    /// outrank genuine word-timed sources.
+    private static func resolveKugouVerbatim(
+        _ sources: LyricSourceCollection
+    ) -> ResolvedLyrics? {
+        guard let word = normalized(sources.kugou?.wordLyric) else { return nil }
+        let lines = LyricParser.parse(
+            yrc: word,
+            lrc: sources.kugou?.lineLyric ?? ""
+        )
+        guard hasSubstantiveLines(lines), hasVerbatimSyllables(lines) else { return nil }
+        return ResolvedLyrics(
+            source: .kugou,
+            quality: .kugouVerbatim,
+            lines: lines,
+            isPureMusic: sources.netease?.isPureMusic == true
+        )
+    }
+
+    private static func resolveKugouLine(
+        _ sources: LyricSourceCollection
+    ) -> ResolvedLyrics? {
+        guard let lrc = normalized(sources.kugou?.lineLyric) else { return nil }
+        let lines = LyricParser.parse(yrc: "", lrc: lrc)
+        guard hasSubstantiveLines(lines) else { return nil }
+        return ResolvedLyrics(
+            source: .kugou,
+            quality: .kuwoLineSynchronized,
+            lines: lines,
+            isPureMusic: sources.netease?.isPureMusic == true
+        )
+    }
+
+    private static func resolveKuwoLine(
+        _ sources: LyricSourceCollection
+    ) -> ResolvedLyrics? {
+        guard let lrc = normalized(sources.kuwoLine) else { return nil }
+        let lines = LyricParser.parse(yrc: "", lrc: lrc)
+        guard hasSubstantiveLines(lines) else { return nil }
+        return ResolvedLyrics(
+            source: .kuwo,
+            quality: .kuwoLineSynchronized,
+            lines: lines,
+            isPureMusic: sources.netease?.isPureMusic == true
+        )
+    }
+
+    private static func resolveLRCLIB(
+        _ sources: LyricSourceCollection
+    ) -> ResolvedLyrics? {
+        guard let lrc = normalized(sources.lrclibSynced) else { return nil }
+        let lines = LyricParser.parse(yrc: "", lrc: lrc)
+        guard hasSubstantiveLines(lines) else { return nil }
+        return ResolvedLyrics(
+            source: .lrclib,
+            quality: .lrclibLineSynchronized,
+            lines: lines,
+            isPureMusic: sources.netease?.isPureMusic == true
+        )
+    }
+
+    /// True word-timing evidence: at least one substantive
+    /// line carries syllable timings (build131真逐字判定;
+    /// placeholder/credit lines never count).
+    private static func hasVerbatimSyllables(_ lines: [LyricLine]) -> Bool {
+        lines.contains { line in
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, !isPlaceholderLine(text), !isCreditLine(text) else {
+                return false
+            }
+            return !line.syllables.isEmpty
+        }
     }
 
     private static func resolveNetease(

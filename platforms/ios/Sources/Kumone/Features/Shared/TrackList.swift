@@ -162,6 +162,20 @@ struct TrackRow: View, Equatable {
         track.isVIP
     }
 
+    /// Search rows label their source platform (build131
+    /// aggregate results mix platforms in one list) and
+    /// mark preview-only tracks so a 30-second preview is
+    /// never mistaken for the full song.
+    private var searchSourcePlatform: LXCatalogPlatform? {
+        guard style == .search else { return nil }
+        let raw = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
+        return LXCatalogPlatform(rawValue: raw)
+    }
+
+    private var showsPreviewBadge: Bool {
+        style == .search && track.sourceMetadata["previewOnly"] == "1"
+    }
+
     private var hidesLeadingIndex: Bool {
         if style == .artist { return true }
         if style == .search { return true }
@@ -227,6 +241,22 @@ struct TrackRow: View, Equatable {
                     }
                     if showsVIPBadge {
                         VIPBadge(level: track.vipLevel)
+                    }
+                    if showsPreviewBadge {
+                        Text("试听")
+                            .font(AppFont.font(size: 8.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .stroke(Color.secondary.opacity(0.5), lineWidth: 0.5))
+                            .accessibilityLabel("仅 30 秒试听")
+                    }
+                    if let searchSourcePlatform {
+                        PlatformGlyph(platform: searchSourcePlatform, size: 13)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel(Text(verbatim: searchSourcePlatform.displayName))
                     }
                 }
                 Text(style == .artist && !track.album.name.isEmpty ? track.album.name : track.artistNames)

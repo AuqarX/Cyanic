@@ -69,6 +69,65 @@ enum OfficialShareLinkBuilder {
                 guard trimmed.contains(where: \.isLetter) else { return nil }
                 return URL(string: "https://y.qq.com/n/ryqq/singer/\(trimmed)")
             }
+        case .kg:
+            // Kugou web pages (verified shapes): the track
+            // page keys on the file hash, playlists on the
+            // special id.
+            switch kind {
+            case .track:
+                guard trimmed.count >= 16, trimmed.allSatisfy(\.isHexDigit) else { return nil }
+                return URL(string: "https://www.kugou.com/song/#hash=\(trimmed.uppercased())")
+            case .playlist:
+                // Catalogue playlist ids arrive as
+                // "id_12345"; the public page keys on the
+                // bare numeric special id.
+                let specialID = trimmed.hasPrefix("id_")
+                    ? String(trimmed.dropFirst(3)) : trimmed
+                guard !specialID.isEmpty else { return nil }
+                return URL(string: "https://www.kugou.com/yy/special/single/\(specialID).html")
+            case .album:
+                return URL(string: "https://www.kugou.com/album/info/\(trimmed)")
+            case .artist:
+                return URL(string: "https://www.kugou.com/singer/info/\(trimmed)")
+            }
+        case .kw:
+            // Trailing slash is load-bearing (verified
+            // 2026-12-17 with real IDs): without it the
+            // song/singer pages answer 500 from some
+            // egresses; with it they 302 to the mobile
+            // official pages (200, title present).
+            switch kind {
+            case .track:
+                return URL(string: "https://www.kuwo.cn/play_detail/\(trimmed)/")
+            case .playlist:
+                return URL(string: "https://www.kuwo.cn/playlist_detail/\(trimmed)/")
+            case .album:
+                return URL(string: "https://www.kuwo.cn/album_detail/\(trimmed)/")
+            case .artist:
+                return URL(string: "https://www.kuwo.cn/singer_detail/\(trimmed)/")
+            }
+        case .am:
+            // The catalogue source is the TW storefront;
+            // share links point at the same storefront.
+            guard let numeric = Int(trimmed), numeric > 0 else { return nil }
+            let path: String
+            switch kind {
+            case .track: path = "song"
+            case .playlist: return nil
+            case .album: path = "album"
+            case .artist: path = "artist"
+            }
+            return URL(string: "https://music.apple.com/tw/\(path)/\(numeric)")
+        case .dz:
+            guard let numeric = Int(trimmed), numeric > 0 else { return nil }
+            let path: String
+            switch kind {
+            case .track: path = "track"
+            case .playlist: path = "playlist"
+            case .album: path = "album"
+            case .artist: path = "artist"
+            }
+            return URL(string: "https://www.deezer.com/\(path)/\(numeric)")
         case .aggregate:
             return nil
         }
@@ -91,6 +150,19 @@ enum OfficialShareLinkBuilder {
                 return nil
             }
             return url(platform: .tx, kind: .track, id: mid)
+        case "kg":
+            return url(platform: .kg, kind: .track,
+                       id: normalized.sourceMetadata["hash"] ?? "")
+        case "kw":
+            return url(platform: .kw, kind: .track,
+                       id: normalized.sourceMetadata["copyrightId"]
+                           ?? normalized.sourceMetadata["songmid"] ?? "")
+        case "am":
+            return url(platform: .am, kind: .track,
+                       id: normalized.sourceMetadata["appleTrackId"] ?? "")
+        case "dz":
+            return url(platform: .dz, kind: .track,
+                       id: normalized.sourceMetadata["deezerTrackId"] ?? "")
         default:
             return nil
         }

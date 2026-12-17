@@ -106,6 +106,16 @@ enum TrackMenuDestinations {
         if let platform = OfficialCollectionsService.trackPlatform(track) {
             return platform
         }
+        // Search-only sources (build131) resolve here for
+        // menu destinations; official-account semantics in
+        // trackPlatform stay wy/tx-only.
+        switch (track.source ?? track.sourceMetadata["source"] ?? "").lowercased() {
+        case "kg": return .kg
+        case "kw": return .kw
+        case "am": return .am
+        case "dz": return .dz
+        default: break
+        }
         // 网易云曲目 source 为 nil 且带数字 id；本地文件
         // 带 local 来源标记，不在此列。
         if track.source == nil, track.id > 0 {
@@ -131,6 +141,17 @@ enum TrackMenuDestinations {
             return .lxAlbum(source: platform, id: albumID, name: name,
                             artistName: track.artists.first?.name ?? "",
                             coverURL: track.album.picUrl)
+        case .kg, .kw, .am, .dz:
+            let name = track.album.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            let albumID = [track.sourceMetadata["appleCollectionId"],
+                           track.sourceMetadata["deezerAlbumId"],
+                           track.sourceMetadata["albumId"]]
+                .compactMap { $0 }
+                .first { !$0.isEmpty && $0 != "0" }
+            return .lxAlbum(source: platform, id: albumID, name: name,
+                            artistName: track.artists.first?.name ?? "",
+                            coverURL: track.album.picUrl)
         case .aggregate:
             return nil
         }
@@ -144,7 +165,7 @@ enum TrackMenuDestinations {
         switch platform {
         case .wy:
             return artist.id > 0 ? .artist(artist.id) : nil
-        case .tx:
+        case .tx, .kg, .kw, .am, .dz:
             return .lxArtist(source: platform, name: artist.name,
                              avatarURL: artist.picUrl,
                              artistID: artist.providerID
@@ -196,6 +217,16 @@ enum TrackRadio {
                 let rhsSame = rhs.artists.contains { seedArtists.contains($0.name) }
                 return lhsSame && !rhsSame
             }
+        case .kg, .kw, .am, .dz:
+            // No similarity endpoint on the search-only
+            // sources: the radio is the seed artist's own
+            // catalogue from official search, same-artist
+            // rows first (real directory data, not invented
+            // similarity).
+            let artistName = seed.artists.first?.name ?? ""
+            guard !artistName.isEmpty else { return [] }
+            fetched = (try? await LXCatalogService.search(
+                artistName, platform: platform, page: 1, limit: 30)) ?? []
         case .aggregate:
             return []
         }

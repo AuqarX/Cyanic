@@ -40,7 +40,7 @@ struct PlatformGlyph: View {
             } else {
                 // 聚合不是真实平台品牌，保持原有系统图标；
                 // 颜色同样走前景色语义，不再写死强调色。
-                Image(systemName: "square.stack.3d.up.fill")
+                Image(systemName: fallbackSymbol)
                     .resizable()
                     .scaledToFit()
                     .frame(width: size, height: size)
@@ -55,7 +55,21 @@ struct PlatformGlyph: View {
         switch platform {
         case .wy: return "PlatformGlyphWy"
         case .tx: return "PlatformGlyphTx"
-        case .aggregate: return nil
+        case .kg, .kw, .am, .dz, .aggregate: return nil
+        }
+    }
+
+    /// SF Symbol fallback for platforms without a template
+    /// glyph (aggregate + the build131 search-only sources,
+    /// pending user template artwork).
+    private var fallbackSymbol: String {
+        switch platform {
+        case .aggregate: return "square.stack.3d.up.fill"
+        case .kg: return "music.quarternote.3"
+        case .kw: return "waveform"
+        case .am: return "apple.logo"
+        case .dz: return "antenna.radiowaves.left.and.right"
+        case .wy, .tx: return "music.note"
         }
     }
 }

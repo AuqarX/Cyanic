@@ -131,7 +131,7 @@ final class CloudFavoriteStore: ObservableObject {
             // 不吞成通用回读失败。
             collected = try await collectQQKeys()
             readSucceeded = true
-        case .aggregate:
+        case .kg, .kw, .am, .dz, .aggregate:
             return
         }
         guard readSucceeded else {

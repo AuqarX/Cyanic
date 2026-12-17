@@ -141,10 +141,12 @@ final class SearchViewModel: ObservableObject {
     /// 分区显示小重试条，不拖垮整页。
     @Published private(set) var playlistsError: String?
     @Published var loadedTabs: Set<Tab> = []
-    /// 搜索平台：结果页顶部平台行切换（网易云/QQ），
-    /// 默认网易云——综合页单曲按该平台官方顺序取
-    /// 前 8，聚合口径无法满足，故不再默认聚合。
-    @Published var platform: LXCatalogPlatform = .wy
+    /// 搜索平台：结果页顶部平台行切换。build131 起
+    /// 默认聚合（用户定版：聚合为默认搜索源，防止
+    /// 找不到原唱）；记住用户上次选择，未选择过时
+    /// 默认聚合。综合页单曲在聚合下按原唱优先
+    /// 排序取前列，单平台下保持官方顺序。
+    @Published var platform: LXCatalogPlatform = .aggregate
     /// 热搜词当前平台（根页「热搜词」前平台标识切换）。
     @Published var hotPlatform: LXCatalogPlatform = .wy
     @Published private(set) var hotKeywords: [String] = []
@@ -197,6 +199,11 @@ final class SearchViewModel: ObservableObject {
     }
     private var songPage = 1
     private var playlistPage = 1
+    /// 真专辑搜索分页（build131 review P1-9）：专辑
+    /// 分类页触底随单曲续拉同步拉下一页真专辑，
+    /// 聚合专辑不再恒停在第一页。
+    private var albumPage = 1
+    private var albumsExhausted = false
     /// 上次已防抖的关键词：切分类/切平台而词未变时跳过
     /// 防抖立即加载（#97 提速，405 治理只约束新关键词）。
     private var lastDebouncedQuery: String?
@@ -245,6 +252,8 @@ final class SearchViewModel: ObservableObject {
         var loadedPlaylistLimit: Int
         var songPage: Int
         var playlistPage: Int
+        var albumPage: Int
+        var albumsExhausted: Bool
         var songsExhausted: Bool
         var playlistsExhausted: Bool
         var songTotal: Int?
@@ -260,6 +269,10 @@ final class SearchViewModel: ObservableObject {
 
     init(query: String) {
         self.query = query
+        if let stored = UserDefaults.standard.string(forKey: "search.platform.v1"),
+           let restored = LXCatalogPlatform(rawValue: stored) {
+            platform = restored
+        }
     }
 
     private func cacheKey(platform: LXCatalogPlatform, query: String) -> String {
@@ -282,6 +295,7 @@ final class SearchViewModel: ObservableObject {
         guard newPlatform != platform else { return }
         storeCurrentSnapshot()
         platform = newPlatform
+        UserDefaults.standard.set(newPlatform.rawValue, forKey: "search.platform.v1")
         switchContext()
     }
 
@@ -342,6 +356,7 @@ final class SearchViewModel: ObservableObject {
             loadedSongLimit: loadedSongLimit,
             loadedPlaylistLimit: loadedPlaylistLimit,
             songPage: songPage, playlistPage: playlistPage,
+            albumPage: albumPage, albumsExhausted: albumsExhausted,
             songsExhausted: songsExhausted,
             playlistsExhausted: playlistsExhausted,
             songTotal: songTotal,
@@ -382,6 +397,8 @@ final class SearchViewModel: ObservableObject {
         loadedPlaylistLimit = snapshot.loadedPlaylistLimit
         songPage = snapshot.songPage
         playlistPage = snapshot.playlistPage
+        albumPage = snapshot.albumPage
+        albumsExhausted = snapshot.albumsExhausted
         songsExhausted = snapshot.songsExhausted
         playlistsExhausted = snapshot.playlistsExhausted
         songTotal = snapshot.songTotal
@@ -413,6 +430,8 @@ final class SearchViewModel: ObservableObject {
             loadedPlaylistLimit = 0
             songPage = 1
             playlistPage = 1
+            albumPage = 1
+            albumsExhausted = false
             songsExhausted = false
             playlistsExhausted = false
             songTotal = nil
@@ -633,6 +652,8 @@ final class SearchViewModel: ObservableObject {
                     let searchedPage = await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
                     guard isCurrentRequest() else { return }
                     if let total = searchedPage.total { albumTotal = total }
+                    albumPage = 1
+                    albumsExhausted = searchedPage.albums.count < 50
                     let searched = searchedPage.albums
                     if !searched.isEmpty {
                         searchedAlbums = searched.map {
@@ -657,7 +678,7 @@ final class SearchViewModel: ObservableObject {
                     playlists = result
                     loadedPlaylistLimit = 50
                     playlistPage = 1
-                    playlistsExhausted = result.count < 50
+                    playlistsExhausted = !page.hasMore
                 }
                 playlistsError = nil
                 prefetchPlaylistCovers()
@@ -728,7 +749,7 @@ final class SearchViewModel: ObservableObject {
             if 30 >= loadedPlaylistLimit || playlists.isEmpty {
                 playlists = result
                 loadedPlaylistLimit = max(loadedPlaylistLimit, 30)
-                playlistsExhausted = result.count < 30
+                playlistsExhausted = !page.hasMore
             }
             playlistsError = nil
             prefetchPlaylistCovers()
@@ -818,7 +839,7 @@ final class SearchViewModel: ObservableObject {
         if let fetchedTotal { songTotal = fetchedTotal }
         loadedSongLimit = effectiveLimit
         songPage = 1
-        songsExhausted = result.count < effectiveLimit
+        songsExhausted = !page.hasMore
         rebuildMetadata(from: result)
         if effectiveLimit >= 50 { loadedTabs.insert(.songs) }
         SearchTimingLog.log(platform: platform, keyword: trimmed,
@@ -877,6 +898,8 @@ final class SearchViewModel: ObservableObject {
             let albumsPage = await LXCatalogService.searchAlbumsWithTotal(trimmed, platform: platform, limit: 50)
             guard generation == requestGeneration else { return }
             if let total = albumsPage.total { albumTotal = total }
+            albumPage = 1
+            albumsExhausted = albumsPage.albums.count < 50
             let albums = albumsPage.albums
             if !albums.isEmpty {
                 searchedAlbums = albums.map {
@@ -910,12 +933,55 @@ final class SearchViewModel: ObservableObject {
             let fetchedTotal = page.total
             guard generation == requestGeneration else { return }
             if let fetchedTotal { songTotal = fetchedTotal }
-            var seen = Set(songs.map(\.playbackKey))
-            let fresh = result.filter { seen.insert($0.playbackKey).inserted }
+            // Cross-page dedupe by recording identity
+            // (build131 review P1-9): an aggregate page
+            // may re-represent the same recording via a
+            // different source (different playbackKey),
+            // so aggregate rows also dedupe on the
+            // normalized title|artist key with duration
+            // compatibility.
+            var seenKeys = Set(songs.map(\.playbackKey))
+            var seenRecordings: [(key: String, track: Track)] =
+                songs.map { (AggregateSearchService.dedupeKey(for: $0), $0) }
+            let fresh = result.filter { candidate in
+                guard seenKeys.insert(candidate.playbackKey).inserted else { return false }
+                if platform == .aggregate {
+                    let key = AggregateSearchService.dedupeKey(for: candidate)
+                    let duplicate = seenRecordings.contains { entry in
+                        entry.key == key
+                            && AggregateSearchService.durationsCompatible(entry.track, candidate)
+                    }
+                    if duplicate { return false }
+                    seenRecordings.append((key, candidate))
+                }
+                return true
+            }
             songs += fresh
             songPage = nextPage
             loadedSongLimit = songs.count
-            songsExhausted = (result.count < 50) || fresh.isEmpty
+            songsExhausted = !page.hasMore
+            // 真专辑同步续拉下一页（聚合专辑分页透传，
+            // 单平台同样受益）：新专辑按 id 去重并入
+            // searchedAlbums，rebuildMetadata 保留排前。
+            if platform != .wy, !albumsExhausted {
+                let nextAlbumPage = albumPage + 1
+                let albumsPage = await LXCatalogService.searchAlbumsWithTotal(
+                    trimmed, platform: platform, page: nextAlbumPage, limit: 50)
+                guard generation == requestGeneration else { return }
+                if let total = albumsPage.total { albumTotal = total }
+                albumPage = nextAlbumPage
+                albumsExhausted = albumsPage.albums.count < 50
+                var albumIDs = Set(searchedAlbums.map { $0.id })
+                let freshAlbums = albumsPage.albums.compactMap { album -> AlbumResult? in
+                    let result = AlbumResult(
+                        id: "\(album.source.rawValue)-\(album.id)", name: album.name,
+                        artistName: album.artistName, coverURL: album.coverURL,
+                        neteaseID: nil, source: album.source,
+                        sourceID: album.id)
+                    return albumIDs.insert(result.id).inserted ? result : nil
+                }
+                searchedAlbums += freshAlbums
+            }
             rebuildMetadata(from: songs)
             storeCurrentSnapshot()
             prefetchSongCovers()
@@ -976,7 +1042,7 @@ final class SearchViewModel: ObservableObject {
             playlists += fresh
             playlistPage = nextPage
             loadedPlaylistLimit = playlists.count
-            playlistsExhausted = (result.count < 50) || fresh.isEmpty
+            playlistsExhausted = !page.hasMore
             storeCurrentSnapshot()
             prefetchPlaylistCovers()
         } catch is CancellationError {
@@ -1510,13 +1576,13 @@ struct SearchView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    ForEach(LXCatalogPlatform.switcherCases) { platform in
+                    ForEach(LXCatalogPlatform.searchCases) { platform in
                         Button {
                             model.setPlatform(platform)
                         } label: {
                             HStack(spacing: 6) {
                                 PlatformGlyph(platform: platform, size: 16)
-                                Text(platform.displayName)
+                                Text(platform == .aggregate ? "聚合 · 默认" : platform.displayName)
                                     .font(AppFont.font(size: 13,
                                                   weight: model.platform == platform ? .bold : .medium))
                             }
@@ -1532,11 +1598,18 @@ struct SearchView: View {
                         }
                         .buttonStyle(.plain)
                         .frame(minHeight: 44)
-                        .accessibilityLabel(platform.displayName)
+                        .accessibilityLabel(Text(verbatim: platform.displayName))
                         .accessibilityAddTraits(model.platform == platform ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
+            }
+
+            if model.platform == .aggregate {
+                Text("默认聚合：多平台合并搜索，原唱优先，结果标注来源平台")
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, Theme.Layout.contentInset)
             }
         }
     }
@@ -1858,7 +1931,7 @@ struct SearchView: View {
     }
 
     private func playlistCards(_ items: some Collection<LXPlaylistSummary>) -> some View {
-        ForEach(Array(items)) { playlist in
+        ForEach(Array(items), id: \.compositeKey) { playlist in
             SearchPlaylistCard(
                 playlist: playlist,
                 destination: .lxPlaylist(source: playlist.source, id: playlist.id),
@@ -1910,7 +1983,7 @@ struct SearchView: View {
 
     private func playlistRows(_ items: [LXPlaylistSummary]) -> some View {
         LazyVStack(spacing: 0) {
-            ForEach(items) { playlist in
+            ForEach(items, id: \.compositeKey) { playlist in
                 SearchPlaylistRow(
                     playlist: playlist,
                     destination: .lxPlaylist(source: playlist.source, id: playlist.id),
@@ -1919,7 +1992,7 @@ struct SearchView: View {
                     playlistMenuItems(playlist)
                 }
                 .equatable()
-                if playlist.id != items.last?.id {
+                if playlist.compositeKey != items.last?.compositeKey {
                     Divider().padding(.leading, 62)
                 }
             }

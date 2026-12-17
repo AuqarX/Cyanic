@@ -10,6 +10,10 @@ nonisolated enum LyricSource: String, Hashable, Sendable {
     /// scripts/catalogues) when MeloX's own sources
     /// find nothing. Not a MeloX case.
     case echoPlatform
+    /// Built-in aggregate sources (build131).
+    case kugou
+    case kuwo
+    case lrclib
 
     var title: String {
         switch self {
@@ -19,6 +23,9 @@ nonisolated enum LyricSource: String, Hashable, Sendable {
         case .local: L10n.string("ui.lyrics.source.local")
         case .custom: L10n.string("ui.lyrics.source.custom")
         case .echoPlatform: "平台歌词"
+        case .kugou: "酷狗音乐"
+        case .kuwo: "酷我音乐"
+        case .lrclib: "LRCLIB"
         }
     }
 }
@@ -62,14 +69,17 @@ nonisolated struct ResolvedLyrics: Hashable, Sendable {
 }
 
 nonisolated enum LyricQuality: Int, Hashable, Sendable {
-    case fallback
-    case qqMusicLineSynchronized
-    case neteaseLineSynchronized
-    case qqMusicVerbatim
-    case neteaseVerbatim
-    case amllTTML
-    case localSynchronized
-    case customSynchronized
+    case fallback = 0
+    case lrclibLineSynchronized = 1
+    case kuwoLineSynchronized = 2
+    case qqMusicLineSynchronized = 3
+    case neteaseLineSynchronized = 4
+    case kugouVerbatim = 5
+    case qqMusicVerbatim = 6
+    case neteaseVerbatim = 7
+    case amllTTML = 8
+    case localSynchronized = 9
+    case customSynchronized = 10
 }
 
 nonisolated struct LyricsSongMetadata: Hashable, Sendable {
@@ -83,6 +93,10 @@ nonisolated struct LyricsSongMetadata: Hashable, Sendable {
     /// by metadata (build130: search misses were a false
     /// pure-music path for QQ songs NetEase does not carry).
     let qqSongID: Int64?
+    /// Build131 aggregate lyric identifiers (see Song).
+    let qqSongMid: String?
+    let kugouHash: String?
+    let kuwoRID: String?
 
     init(song: Song) {
         id = song.id
@@ -91,6 +105,9 @@ nonisolated struct LyricsSongMetadata: Hashable, Sendable {
         artist = song.artists.map(\.name).joined(separator: ",")
         durationSeconds = max(song.durationMS / 1_000, 0)
         qqSongID = song.qqSongID
+        qqSongMid = song.qqSongMid
+        kugouHash = song.kugouHash
+        kuwoRID = song.kuwoRID
     }
 }
 

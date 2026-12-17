@@ -4,6 +4,7 @@ import Foundation
 final class LyricsService {
     private enum FetchEvent: Sendable {
         case amll(String)
+        case amllYRC(String)
         case amllEmpty
         case amllFailed
         case netease(NeteaseLyricPayload)
@@ -12,6 +13,15 @@ final class LyricsService {
         case qqMusic(QQLyricPayload)
         case qqEmpty
         case qqFailed
+        case kugou(KugouLyricPayload)
+        case kugouEmpty
+        case kugouFailed
+        case kuwo(String)
+        case kuwoEmpty
+        case kuwoFailed
+        case lrclib(String)
+        case lrclibEmpty
+        case lrclibFailed
     }
 
     private struct CacheKey: Hashable {
@@ -63,7 +73,10 @@ final class LyricsService {
         // Echo integration seam: MeloX's local-music-library lyrics
         // branch is removed; Echo has no local music library lyrics.
         let preference = settings.lyricsSourcePreference
-        let usesAMLL = song.id > 0 && preference.usesSource(
+        // Build131: the AMLL database is also indexed by QQ
+        // songmid, so QQ-origin tracks use it even without a
+        // resolved NetEase ID.
+        let usesAMLL = (song.id > 0 || song.qqSongMid != nil) && preference.usesSource(
             .amll,
             enabledInAuto: settings.lyricsAMLLSourceEnabled
         )
@@ -98,6 +111,12 @@ final class LyricsService {
         var neteaseOutcome: SourceOutcome = song.id > 0 ? .failed : .skipped
         var amllOutcome: SourceOutcome = usesAMLL ? .failed : .skipped
         var qqOutcome: SourceOutcome = usesQQMusic ? .failed : .skipped
+        // Built-in aggregate sources (build131) join the
+        // automatic race; explicit single-source
+        // preferences keep their single-source semantics.
+        var kugouOutcome: SourceOutcome = preference == .automatic ? .failed : .skipped
+        var kuwoOutcome: SourceOutcome = preference == .automatic ? .failed : .skipped
+        var lrclibOutcome: SourceOutcome = preference == .automatic ? .failed : .skipped
 
         // Fetch helpers classify outcomes instead of collapsing
         // every failure to nil: the pure-music verdict may only
@@ -105,11 +124,21 @@ final class LyricsService {
         let fetchNetease: @Sendable () async -> (NeteaseLyricPayload?, SourceOutcome) = {
             await Self.fetchNetease(songID: song.id, using: neteaseLyrics)
         }
-        let fetchAMLL: @Sendable () async -> (String?, SourceOutcome) = {
-            await Self.fetchAMLL(songID: song.id, using: amllClient)
+        let fetchAMLL: @Sendable () async -> (ttml: String?, yrc: String?, outcome: SourceOutcome) = {
+            await Self.fetchAMLL(song: song, using: amllClient)
         }
         let fetchQQ: @Sendable () async -> (QQLyricPayload?, SourceOutcome) = {
             await Self.fetchQQ(song: song, using: qqMusicClient)
+        }
+        let fetchKugou: @Sendable () async -> (KugouLyricPayload?, SourceOutcome) = {
+            await Self.fetchKugou(song: song)
+        }
+        let fetchKuwo: @Sendable () async -> (String?, SourceOutcome) = {
+            await Self.fetchKuwo(song: song)
+        }
+        let lrclibClient = LRCLIBLyricsClient()
+        let fetchLRCLIB: @Sendable () async -> (String?, SourceOutcome) = {
+            await Self.fetchLRCLIB(song: song, using: lrclibClient)
         }
 
         if preference == .automatic {
@@ -124,6 +153,32 @@ final class LyricsService {
                     sources.qqMusic = payload
                     publish(
                         await resolveOffMain(sources, preference: .qqMusic, song: song),
+                        into: &latest,
+                        onUpdate: onUpdate
+                    )
+                }
+                try Task.checkCancellation()
+            } else if song.kugouHash != nil {
+                // Kugou-origin track: its own KRC first
+                // (build131), same own-platform rule as QQ.
+                let (payload, outcome) = await fetchKugou()
+                kugouOutcome = outcome
+                if let payload {
+                    sources.kugou = payload
+                    publish(
+                        await resolveOffMain(sources, preference: .automatic, song: song),
+                        into: &latest,
+                        onUpdate: onUpdate
+                    )
+                }
+                try Task.checkCancellation()
+            } else if song.kuwoRID != nil {
+                let (line, outcome) = await fetchKuwo()
+                kuwoOutcome = outcome
+                if let line {
+                    sources.kuwoLine = line
+                    publish(
+                        await resolveOffMain(sources, preference: .automatic, song: song),
                         into: &latest,
                         onUpdate: onUpdate
                     )
@@ -154,7 +209,10 @@ final class LyricsService {
                 && neteaseOutcome == .failed
             let needsQQ = usesQQMusic && sources.qqMusic == nil
                 && qqOutcome == .failed
-            if usesAMLL || needsNetease || needsQQ {
+            let needsKugou = sources.kugou == nil && kugouOutcome == .failed
+            let needsKuwo = sources.kuwoLine == nil && kuwoOutcome == .failed
+            let needsLRCLIB = sources.lrclibSynced == nil && lrclibOutcome == .failed
+            if usesAMLL || needsNetease || needsQQ || needsKugou || needsKuwo || needsLRCLIB {
                 await withTaskGroup(of: FetchEvent?.self) { group in
                     if needsNetease {
                         group.addTask {
@@ -167,11 +225,10 @@ final class LyricsService {
                     }
                     if usesAMLL {
                         group.addTask {
-                            let (ttml, outcome) = await fetchAMLL()
-                            guard let ttml else {
-                                return outcome == .empty ? .amllEmpty : .amllFailed
-                            }
-                            return .amll(ttml)
+                            let result = await fetchAMLL()
+                            if let ttml = result.ttml { return .amll(ttml) }
+                            if let yrc = result.yrc { return .amllYRC(yrc) }
+                            return result.outcome == .empty ? .amllEmpty : .amllFailed
                         }
                     }
                     if needsQQ {
@@ -181,6 +238,33 @@ final class LyricsService {
                                 return outcome == .empty ? .qqEmpty : .qqFailed
                             }
                             return .qqMusic(payload)
+                        }
+                    }
+                    if needsKugou {
+                        group.addTask {
+                            let (payload, outcome) = await fetchKugou()
+                            guard let payload else {
+                                return outcome == .empty ? .kugouEmpty : .kugouFailed
+                            }
+                            return .kugou(payload)
+                        }
+                    }
+                    if needsKuwo {
+                        group.addTask {
+                            let (line, outcome) = await fetchKuwo()
+                            guard let line else {
+                                return outcome == .empty ? .kuwoEmpty : .kuwoFailed
+                            }
+                            return .kuwo(line)
+                        }
+                    }
+                    if needsLRCLIB {
+                        group.addTask {
+                            let (synced, outcome) = await fetchLRCLIB()
+                            guard let synced else {
+                                return outcome == .empty ? .lrclibEmpty : .lrclibFailed
+                            }
+                            return .lrclib(synced)
                         }
                     }
 
@@ -197,6 +281,9 @@ final class LyricsService {
                         case .amll(let ttml):
                             sources.amllTTML = ttml
                             amllOutcome = .responded
+                        case .amllYRC(let yrc):
+                            sources.amllYRC = yrc
+                            amllOutcome = .responded
                         case .amllEmpty:
                             amllOutcome = .empty
                         case .amllFailed:
@@ -208,6 +295,27 @@ final class LyricsService {
                             qqOutcome = .empty
                         case .qqFailed:
                             qqOutcome = .failed
+                        case .kugou(let payload):
+                            sources.kugou = payload
+                            kugouOutcome = .responded
+                        case .kugouEmpty:
+                            kugouOutcome = .empty
+                        case .kugouFailed:
+                            kugouOutcome = .failed
+                        case .kuwo(let line):
+                            sources.kuwoLine = line
+                            kuwoOutcome = .responded
+                        case .kuwoEmpty:
+                            kuwoOutcome = .empty
+                        case .kuwoFailed:
+                            kuwoOutcome = .failed
+                        case .lrclib(let synced):
+                            sources.lrclibSynced = synced
+                            lrclibOutcome = .responded
+                        case .lrclibEmpty:
+                            lrclibOutcome = .empty
+                        case .lrclibFailed:
+                            lrclibOutcome = .failed
                         }
                     }
                 }
@@ -218,6 +326,9 @@ final class LyricsService {
                 netease: neteaseOutcome,
                 amll: amllOutcome,
                 qq: qqOutcome,
+                kugou: kugouOutcome,
+                kuwo: kuwoOutcome,
+                lrclib: lrclibOutcome,
                 payload: sources.netease
             )
             publish(
@@ -236,11 +347,10 @@ final class LyricsService {
                 }
                 if usesAMLL {
                     group.addTask {
-                        let (ttml, outcome) = await fetchAMLL()
-                        guard let ttml else {
-                            return outcome == .empty ? .amllEmpty : .amllFailed
-                        }
-                        return .amll(ttml)
+                        let result = await fetchAMLL()
+                        if let ttml = result.ttml { return .amll(ttml) }
+                        if let yrc = result.yrc { return .amllYRC(yrc) }
+                        return result.outcome == .empty ? .amllEmpty : .amllFailed
                     }
                 }
                 if usesQQMusic {
@@ -268,11 +378,21 @@ final class LyricsService {
                     case .amll(let ttml):
                         sources.amllTTML = ttml
                         amllOutcome = .responded
+                    case .amllYRC(let yrc):
+                        sources.amllYRC = yrc
+                        amllOutcome = .responded
                     case .amllEmpty:
                         amllOutcome = .empty
                         continue
                     case .amllFailed:
                         amllOutcome = .failed
+                        continue
+                    case .kugou, .kugouEmpty, .kugouFailed,
+                         .kuwo, .kuwoEmpty, .kuwoFailed,
+                         .lrclib, .lrclibEmpty, .lrclibFailed:
+                        // Aggregate sources only join the
+                        // automatic race; explicit preferences
+                        // never emit these events.
                         continue
                     case .qqMusic(let payload):
                         sources.qqMusic = payload
@@ -301,6 +421,9 @@ final class LyricsService {
                 netease: neteaseOutcome,
                 amll: amllOutcome,
                 qq: qqOutcome,
+                kugou: kugouOutcome,
+                kuwo: kuwoOutcome,
+                lrclib: lrclibOutcome,
                 payload: sources.netease
             )
             publish(
@@ -317,6 +440,9 @@ final class LyricsService {
             neteaseOutcome: neteaseOutcome,
             amllOutcome: amllOutcome,
             qqOutcome: qqOutcome,
+            kugouOutcome: kugouOutcome,
+            kuwoOutcome: kuwoOutcome,
+            lrclibOutcome: lrclibOutcome,
             resolved: latest
         )
         guard let latest else { throw LyricSourceError.noLyrics }
@@ -340,17 +466,174 @@ final class LyricsService {
         }
     }
 
+    /// AMLL fetch (build131): NetEase-ID TTML, then
+    /// QQ-songmid TTML, then the GitHub-raw `.lys`
+    /// fallbacks converted to YRC. The outcome is `.empty`
+    /// only when every attempted route answered "no
+    /// entry"; any hard failure without a hit stays
+    /// `.failed` so the pure-music gate remains honest.
     private nonisolated static func fetchAMLL(
-        songID: Int,
+        song: LyricsSongMetadata,
         using amllClient: AMLLLyricsClient
+    ) async -> (ttml: String?, yrc: String?, outcome: SourceOutcome) {
+        var sawFailure = false
+        if song.id > 0 {
+            do {
+                return (try await amllClient.lyrics(songID: song.id), nil, .responded)
+            } catch LyricSourceError.noLyrics {
+            } catch {
+                sawFailure = true
+            }
+        }
+        if let mid = song.qqSongMid, !mid.isEmpty {
+            do {
+                return (try await amllClient.lyrics(qqSongMid: mid), nil, .responded)
+            } catch LyricSourceError.noLyrics {
+            } catch {
+                sawFailure = true
+            }
+        }
+        if song.id > 0 {
+            do {
+                return (nil, try await amllClient.lyricsYRC(index: "ncm-lyrics", key: String(song.id)), .responded)
+            } catch LyricSourceError.noLyrics {
+            } catch {
+                sawFailure = true
+            }
+        }
+        if let mid = song.qqSongMid, !mid.isEmpty {
+            do {
+                return (nil, try await amllClient.lyricsYRC(index: "qq-lyrics", key: mid), .responded)
+            } catch LyricSourceError.noLyrics {
+            } catch {
+                sawFailure = true
+            }
+        }
+        return (nil, nil, sawFailure ? .failed : .empty)
+    }
+
+    /// Kugou KRC fetch (build131): by hash for Kugou-origin
+    /// tracks, otherwise search + matcher first (a search
+    /// throw is a hard failure; a searched-but-no-lyric
+    /// result is `.empty`).
+    private nonisolated static func fetchKugou(
+        song: LyricsSongMetadata
+    ) async -> (KugouLyricPayload?, SourceOutcome) {
+        do {
+            var hash = song.kugouHash ?? ""
+            if hash.isEmpty {
+                let keyword = "\(song.artist) \(song.title)"
+                let candidates = try await KugouCatalogClient.searchSongs(
+                    keyword: keyword, page: 1, limit: 12).tracks
+                guard let matched = aggregateLyricMatch(song: song, candidates: candidates),
+                      let matchedHash = matched.sourceMetadata["hash"],
+                      !matchedHash.isEmpty else {
+                    return (nil, .empty)
+                }
+                hash = matchedHash
+            }
+            let result = try await KugouCatalogClient.lyricKRC(
+                hash: hash, durationMS: song.durationSeconds * 1000)
+            let payload = KugouLyricPayload(
+                wordLyric: result.wordLyric,
+                lineLyric: result.lineLyric)
+            guard payload.wordLyric != nil || payload.lineLyric != nil else {
+                return (nil, .empty)
+            }
+            return (payload, .responded)
+        } catch is CancellationError {
+            return (nil, .failed)
+        } catch {
+            return (nil, .failed)
+        }
+    }
+
+    /// Kuwo line-lyric fetch (build131): by rid for
+    /// Kuwo-origin tracks, otherwise search + matcher.
+    private nonisolated static func fetchKuwo(
+        song: LyricsSongMetadata
     ) async -> (String?, SourceOutcome) {
         do {
-            return (try await amllClient.lyrics(songID: songID), .responded)
+            var rid = song.kuwoRID ?? ""
+            if rid.isEmpty {
+                let keyword = "\(song.artist) \(song.title)"
+                let candidates = try await KuwoCatalogClient.searchSongs(
+                    keyword: keyword, page: 1, limit: 12).tracks
+                guard let matched = aggregateLyricMatch(song: song, candidates: candidates),
+                      let matchedRID = matched.sourceMetadata["copyrightId"]
+                        ?? matched.sourceMetadata["songmid"],
+                      !matchedRID.isEmpty else {
+                    return (nil, .empty)
+                }
+                rid = matchedRID
+            }
+            guard let line = try await KuwoCatalogClient.lyricLine(rid: rid),
+                  !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return (nil, .empty)
+            }
+            return (line, .responded)
+        } catch is CancellationError {
+            return (nil, .failed)
+        } catch {
+            return (nil, .failed)
+        }
+    }
+
+    private nonisolated static func fetchLRCLIB(
+        song: LyricsSongMetadata,
+        using client: LRCLIBLyricsClient
+    ) async -> (String?, SourceOutcome) {
+        do {
+            return (try await client.syncedLyrics(for: song), .responded)
         } catch LyricSourceError.noLyrics {
             return (nil, .empty)
         } catch {
             return (nil, .failed)
         }
+    }
+
+    /// Aggregate lyric matcher (build131, #130 rules):
+    /// normalized title agreement, artist compatibility,
+    /// duration within ±3s when both sides know it, and
+    /// accompaniment / piano / cover variants rejected
+    /// unless the playing track is itself such a variant.
+    private nonisolated static func aggregateLyricMatch(
+        song: LyricsSongMetadata, candidates: [Track]
+    ) -> Track? {
+        let titleKey = AggregateSearchService.normalized(song.title)
+        let artistKeys = song.artist
+            .split(separator: ",")
+            .map { AggregateSearchService.normalized(String($0)) }
+            .filter { !$0.isEmpty }
+        let variantMarkers = ["伴奏", "钢琴版", "钢琴演奏", "演奏版", "翻唱",
+                              "instrumental", "karaoke", "off vocal"]
+        let songIsVariant = variantMarkers.contains {
+            song.title.lowercased().contains($0)
+        }
+        var best: (track: Track, score: Int)?
+        for candidate in candidates {
+            guard AggregateSearchService.normalized(candidate.name) == titleKey else { continue }
+            if !songIsVariant,
+               variantMarkers.contains(where: { candidate.name.lowercased().contains($0) }) {
+                continue
+            }
+            let candidateArtists = candidate.artists.map {
+                AggregateSearchService.normalized($0.name)
+            }
+            guard artistKeys.isEmpty
+                || candidateArtists.contains(where: { artistKeys.contains($0) })
+            else { continue }
+            var score = 0
+            if song.durationSeconds > 0, candidate.durationMS > 0 {
+                let diff = abs(candidate.durationMS / 1000 - song.durationSeconds)
+                guard diff <= 3 else { continue }
+                score += 10 - diff
+            }
+            if best == nil || score > best!.score {
+                best = (candidate, score)
+            }
+        }
+        return best?.track
     }
 
     private nonisolated static func fetchQQ(
@@ -374,9 +657,13 @@ final class LyricsService {
         netease: SourceOutcome,
         amll: SourceOutcome,
         qq: SourceOutcome,
+        kugou: SourceOutcome,
+        kuwo: SourceOutcome,
+        lrclib: SourceOutcome,
         payload: NeteaseLyricPayload?
     ) -> Bool {
         netease != .failed && amll != .failed && qq != .failed
+            && kugou != .failed && kuwo != .failed && lrclib != .failed
     }
 
     private func logVerdict(
@@ -385,6 +672,9 @@ final class LyricsService {
         neteaseOutcome: SourceOutcome,
         amllOutcome: SourceOutcome,
         qqOutcome: SourceOutcome,
+        kugouOutcome: SourceOutcome,
+        kuwoOutcome: SourceOutcome,
+        lrclibOutcome: SourceOutcome,
         resolved: ResolvedLyrics?
     ) {
         func describe(_ outcome: SourceOutcome) -> String {
@@ -423,11 +713,15 @@ final class LyricsService {
         } else {
             verdict = "无歌词"
         }
+        var kugouDetail = describe(kugouOutcome)
+        if let payload = sources.kugou {
+            kugouDetail += "(\(payload.wordLyric != nil ? "逐字" : "逐行"))"
+        }
         DiagnosticLogStore.shared.append(
             level: .info,
             category: "歌词",
             message: "歌词判定",
-            detail: "\(song.title) · \(song.artist) · 网易云 \(neteaseDetail) · AMLL \(describe(amllOutcome)) · QQ \(qqDetail) · 判定：\(verdict)"
+            detail: "\(song.title) · \(song.artist) · 网易云 \(neteaseDetail) · AMLL \(describe(amllOutcome)) · QQ \(qqDetail) · 酷狗 \(kugouDetail) · 酷我 \(describe(kuwoOutcome)) · LRCLIB \(describe(lrclibOutcome)) · 判定：\(verdict)"
         )
     }
 

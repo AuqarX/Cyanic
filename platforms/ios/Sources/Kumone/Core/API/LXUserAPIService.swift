@@ -775,10 +775,26 @@ final class LXUserAPIService: ObservableObject {
             return try await resolveMusicURLAcrossSources(for: track, quality: quality, excludingURLs: excludingURLs)
         }
         if sourceMode == .official {
-            guard hasAuthenticatedAccount(for: track) else {
-                throw LXError.sourceUnavailable("请先登录对应平台账号，并选择该平台歌曲")
+            let platform = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? ""
+            if !["kg", "kw", "am", "dz"].contains(platform) {
+                guard hasAuthenticatedAccount(for: track) else {
+                    throw LXError.sourceUnavailable("请先登录对应平台账号，并选择该平台歌曲")
+                }
+                return try await resolveOfficialMusicURL(for: track, quality: quality)
             }
-            return try await resolveOfficialMusicURL(for: track, quality: quality)
+            // build131: search-only sources have no account
+            // route; fall through to the direct-link /
+            // cross-match / preview chain below even in
+            // official mode.
+        }
+
+        // build131: search-only sources with an anonymous
+        // full-track stream (Kugou direct link, Kuwo
+        // placeholder-verified link) resolve before the LX
+        // race — the track's own playable source first.
+        if let direct = await resolveSearchSourceDirectURL(
+            for: track, quality: quality, excludingURLs: excludingURLs) {
+            return direct
         }
 
         // Automatic mode follows the same rule as the player and download
@@ -796,8 +812,117 @@ final class LXUserAPIService: ObservableObject {
                let official = try? await resolveOfficialMusicURL(for: track, quality: quality) {
                 return official
             }
+            // build131 tail of the chain: cross-platform
+            // match onto an anonymous/official stream, then
+            // a clearly labelled 30-second preview. Only
+            // when both miss does the original error surface
+            // as the honest unplayable result.
+            if let matched = await resolveCrossPlatformFallback(
+                for: track, quality: quality, excludingURLs: excludingURLs) {
+                return matched
+            }
+            if let preview = await resolvePreviewFallback(
+                for: track, excludingURLs: excludingURLs) {
+                return preview
+            }
             throw error
         }
+    }
+
+    /// Anonymous full-track stream for search-only sources
+    /// (build131): Kugou's direct link and Kuwo's
+    /// placeholder-verified link. Returns nil for every
+    /// other platform and whenever the source has no
+    /// playable answer (VIP wall, placeholder, network).
+    private func resolveSearchSourceDirectURL(
+        for track: Track, quality: String, excludingURLs: Set<String>
+    ) async -> ResolvedURL? {
+        let platform = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? ""
+        let direct: (url: URL, quality: String)?
+        switch platform {
+        case "kg":
+            direct = await KugouCatalogClient.playURL(
+                hash: track.sourceMetadata["hash"] ?? "",
+                albumID: track.sourceMetadata["albumId"],
+                albumAudioID: track.sourceMetadata["albumAudioID"],
+                hashFlac: track.sourceMetadata["hashflac"],
+                quality: quality)
+        case "kw":
+            direct = await KuwoCatalogClient.playURL(
+                rid: track.sourceMetadata["copyrightId"]
+                    ?? track.sourceMetadata["songmid"] ?? "",
+                durationMS: track.durationMS)
+        default:
+            return nil
+        }
+        guard let direct, !excludingURLs.contains(direct.url.absoluteString) else { return nil }
+        DiagnosticLogStore.shared.append(
+            level: .info, category: platform == "kg" ? "酷狗" : "酷我",
+            message: "匿名直链取流 → \(direct.quality)",
+            detail: "《\(track.name)》请求档=\(quality) 返回档=\(direct.quality)")
+        return ResolvedURL(url: direct.url, quality: direct.quality, platform: platform)
+    }
+
+    /// Cross-platform tail (build131): match the same
+    /// recording on another platform (the #130 matcher
+    /// rules) and stream it from there — anonymous Kugou /
+    /// Kuwo first, then a signed-in NetEase / QQ account.
+    private func resolveCrossPlatformFallback(
+        for track: Track, quality: String, excludingURLs: Set<String>
+    ) async -> ResolvedURL? {
+        let own = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? ""
+        for candidate in [LXCatalogPlatform.kg, .kw, .wy, .tx]
+        where candidate.rawValue != own {
+            guard let matched = await LXCatalogService.matchingTrack(track, on: candidate.rawValue) else {
+                continue
+            }
+            if candidate == .kg || candidate == .kw {
+                if let direct = await resolveSearchSourceDirectURL(
+                    for: matched, quality: quality, excludingURLs: excludingURLs) {
+                    return direct
+                }
+                continue
+            }
+            guard hasAuthenticatedAccount(for: matched),
+                  let official = try? await resolveOfficialMusicURL(for: matched, quality: quality),
+                  !excludingURLs.contains(official.url.absoluteString) else {
+                continue
+            }
+            return ResolvedURL(url: official.url, quality: official.quality,
+                               platform: candidate.rawValue,
+                               providerLabel: official.providerLabel,
+                               measuredQuality: official.measuredQuality)
+        }
+        return nil
+    }
+
+    /// Last resort (build131): the 30-second preview,
+    /// labelled as such (quality "preview" renders as
+    /// 试听 in the player). The track's own preview wins;
+    /// otherwise a cross-platform Apple Music / Deezer
+    /// match supplies one.
+    private func resolvePreviewFallback(
+        for track: Track, excludingURLs: Set<String>
+    ) async -> ResolvedURL? {
+        func previewURL(from candidate: Track) -> URL? {
+            guard let raw = candidate.sourceMetadata["previewURL"],
+                  let url = URL(string: raw),
+                  !excludingURLs.contains(url.absoluteString) else { return nil }
+            return url
+        }
+        if let url = previewURL(from: track) {
+            return ResolvedURL(url: url, quality: "preview",
+                               platform: canonicalPlatform(track.source ?? track.sourceMetadata["source"]),
+                               providerLabel: "preview")
+        }
+        for candidate in [LXCatalogPlatform.am, .dz] {
+            guard let matched = await LXCatalogService.matchingTrack(track, on: candidate.rawValue),
+                  let url = previewURL(from: matched) else { continue }
+            return ResolvedURL(url: url, quality: "preview",
+                               platform: candidate.rawValue,
+                               providerLabel: "preview")
+        }
+        return nil
     }
 
     /// Download resolution follows the imported LX sources only, for
@@ -2907,6 +3032,10 @@ final class LXUserAPIService: ObservableObject {
         case "wy", "163", "netease", "neteasecloudmusic", "netease-cloud-music", "cloudmusic":
             return "wy"
         case "tx", "qq", "qqmusic", "qq-music": return "tx"
+        case "kg", "kugou": return "kg"
+        case "kw", "kuwo": return "kw"
+        case "am", "apple", "applemusic", "apple-music": return "am"
+        case "dz", "deezer": return "dz"
         default: return value
         }
     }
@@ -2915,7 +3044,7 @@ final class LXUserAPIService: ObservableObject {
     /// script may declare additional platforms; those entries
     /// are ignored (never sent a request, never presented as
     /// usable) instead of failing the script's init.
-    private static let supportedScriptPlatforms: Set<String> = ["wy", "tx"]
+    private static let supportedScriptPlatforms: Set<String> = ["wy", "tx", "kg", "kw"]
 
     private func isSupportedScriptPlatform(_ key: String) -> Bool {
         guard let canonical = canonicalPlatform(key) else { return false }
@@ -3305,6 +3434,30 @@ final class LXUserAPIService: ObservableObject {
                 ? track.sourceMetadata["strMediaMid"]!
                 : (track.sourceMetadata["media_mid"] ?? "")
             info["albumMid"] = track.sourceMetadata["albumMid"] ?? ""
+        case "kg":
+            // LX Kugou musicInfo keys on the file hash.
+            let hash = track.sourceMetadata["hash"] ?? ""
+            if !hash.isEmpty {
+                info["hash"] = hash
+                info["songmid"] = hash
+                info["id"] = hash
+            }
+            if let hash320 = track.sourceMetadata["hash320"] { info["hash320"] = hash320 }
+            if let hashflac = track.sourceMetadata["hashflac"] { info["hashflac"] = hashflac }
+            if let albumAudioID = track.sourceMetadata["albumAudioID"],
+               !albumAudioID.isEmpty { info["albumAudioID"] = albumAudioID }
+            info["albumId"] = track.sourceMetadata["albumId"] ?? albumID
+        case "kw":
+            // LX Kuwo musicInfo keys on the rid, with the
+            // copyright id alongside.
+            let rid = track.sourceMetadata["copyrightId"]
+                ?? track.sourceMetadata["songmid"] ?? ""
+            if !rid.isEmpty {
+                info["songmid"] = rid
+                info["id"] = rid
+            }
+            info["copyrightId"] = rid
+            info["albumId"] = track.sourceMetadata["albumId"] ?? albumID
         default:
             break
         }

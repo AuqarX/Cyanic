@@ -124,7 +124,12 @@ enum NeteaseTrackMatcher {
     }
 
     private static func normalizedTitle(_ value: String) -> String {
-        var title = value.folding(
+        // Traditional→Simplified first (build131 review
+        // P1-7): Apple Music TW titles are Traditional
+        // (髮如雪) and must match Simplified targets.
+        let simplified = value.applyingTransform(
+            StringTransform(rawValue: "Hant-Hans"), reverse: false) ?? value
+        var title = simplified.folding(
             options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive],
             locale: .current
         )
