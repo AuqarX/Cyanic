@@ -267,8 +267,28 @@ struct MelismaLyricsSurface {
         // the fast end (cadence damping scale 1.00–1.15),
         // bracketing Coda's range; the previous 0.34 sat at
         // 0.83–0.96, visibly deader on slow lines.
-        config.motion.springDuration = 0.50
-        config.motion.springBounce = 0.55
+        // F4-09：自定义动画预设下把 MeloX 滑杆映射到
+        // Melisma 弹簧（默认滑杆值恰好回到调校值
+        // 0.50/0.55，非自定义预设保持调校值不变）：
+        // 落定时间按比例缩放 springDuration；回弹
+        // 开关关→0，开→按比例缩放 springBounce 并
+        // 钳制。级联延迟类参数 MelismaKit 无对应
+        // 接口，设置页已标注仅作用于内置渲染器。
+        if profile == nil {
+            let durationRatio = settings.lyricsFocusCascadeDuration
+                / AppSettings.defaultLyricsFocusCascadeDuration
+            config.motion.springDuration = min(1.2, max(0.2, 0.50 * durationRatio))
+            if settings.lyricsFocusCascadeBounceEnabled {
+                let bounceRatio = settings.lyricsFocusCascadeBounce
+                    / AppSettings.defaultLyricsFocusCascadeBounce
+                config.motion.springBounce = min(0.9, max(0, 0.55 * bounceRatio))
+            } else {
+                config.motion.springBounce = 0
+            }
+        } else {
+            config.motion.springDuration = 0.50
+            config.motion.springBounce = 0.55
+        }
         config.motion.dynamicSpringDuration = true
         // Lower overall intensity slightly for `.plusLighter` additive blending
         // and recess non-focused rows to match Apple Music's depth hierarchy.

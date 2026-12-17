@@ -2,27 +2,85 @@
 
 // MARK: - Skeletons
 
+/// 骨架流光相位（0..<1，1.5 秒一周期）：由
+/// SkeletonTimelineScope 的单一 TimelineView 驱动
+/// 并经环境下发，同屏全部骨架共享一条时间线、
+/// 流光同步，不再每块骨架各带一个 30fps
+/// TimelineView（#137 P5/A23）。
+private struct SkeletonPhaseKey: EnvironmentKey {
+    static let defaultValue: Double? = nil
+}
+
+extension EnvironmentValues {
+    var skeletonPhase: Double? {
+        get { self[SkeletonPhaseKey.self] }
+        set { self[SkeletonPhaseKey.self] = newValue }
+    }
+}
+
+/// 骨架时间线作用域：子树内只建一条 TimelineView。
+/// 已有外层作用域时直接透传（嵌套不重复建线）；
+/// 场景非活跃（后台/非活跃）或开启「减弱动态
+/// 效果」时停帧，骨架静止呈现。离屏骨架随懒加载
+/// 容器回收自然停帧。
+struct SkeletonTimelineScope<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    @Environment(\.skeletonPhase) private var inheritedPhase
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if inheritedPhase != nil {
+            content()
+        } else {
+            TimelineView(.animation(
+                minimumInterval: 1 / 30,
+                paused: scenePhase != .active || reduceMotion
+            )) { context in
+                content()
+                    .environment(\.skeletonPhase, Self.phase(at: context.date))
+            }
+        }
+    }
+
+    private static func phase(at date: Date) -> Double {
+        date.timeIntervalSinceReferenceDate
+            .truncatingRemainder(dividingBy: 1.5) / 1.5
+    }
+}
+
 struct SkeletonView: View {
     var cornerRadius: CGFloat = Theme.Radius.standard
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30)) { context in
-            let phase = context.date.timeIntervalSinceReferenceDate
-                .truncatingRemainder(dividingBy: 1.5) / 1.5
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(.quaternary.opacity(0.5))
-                .overlay(
-                    GeometryReader { geo in
-                        LinearGradient(
-                            colors: [.clear, .primary.opacity(0.08), .clear],
-                            startPoint: .leading, endPoint: .trailing
-                        )
-                        .frame(width: geo.size.width * 0.6)
-                        .offset(x: (geo.size.width * 1.6) * phase - geo.size.width * 0.6)
-                    }
-                )
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        SkeletonTimelineScope {
+            SkeletonShimmer(cornerRadius: cornerRadius)
         }
+    }
+}
+
+/// 骨架流光本体：只读环境相位渲染，不自带时间线。
+private struct SkeletonShimmer: View {
+    var cornerRadius: CGFloat
+
+    @Environment(\.skeletonPhase) private var phase
+
+    var body: some View {
+        let currentPhase = phase ?? 0
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(.quaternary.opacity(0.5))
+            .overlay(
+                GeometryReader { geo in
+                    LinearGradient(
+                        colors: [.clear, .primary.opacity(0.08), .clear],
+                        startPoint: .leading, endPoint: .trailing
+                    )
+                    .frame(width: geo.size.width * 0.6)
+                    .offset(x: (geo.size.width * 1.6) * currentPhase - geo.size.width * 0.6)
+                }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
 
@@ -30,21 +88,25 @@ struct SkeletonCardView: View {
     var size: CGFloat = Theme.Layout.cardSize
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            SkeletonView().frame(width: size, height: size)
-            SkeletonView(cornerRadius: 4).frame(width: size * 0.8, height: 12)
-            SkeletonView(cornerRadius: 4).frame(width: size * 0.5, height: 10)
+        SkeletonTimelineScope {
+            VStack(alignment: .leading, spacing: 8) {
+                SkeletonView().frame(width: size, height: size)
+                SkeletonView(cornerRadius: 4).frame(width: size * 0.8, height: 12)
+                SkeletonView(cornerRadius: 4).frame(width: size * 0.5, height: 10)
+            }
         }
     }
 }
 
 struct SkeletonShelf: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            SkeletonView(cornerRadius: 4).frame(width: 120, height: 20)
-            HStack(spacing: 16) {
-                ForEach(0..<6, id: \.self) { _ in
-                    SkeletonCardView()
+        SkeletonTimelineScope {
+            VStack(alignment: .leading, spacing: 14) {
+                SkeletonView(cornerRadius: 4).frame(width: 120, height: 20)
+                HStack(spacing: 16) {
+                    ForEach(0..<6, id: \.self) { _ in
+                        SkeletonCardView()
+                    }
                 }
             }
         }

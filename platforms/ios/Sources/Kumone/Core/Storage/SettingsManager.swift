@@ -592,6 +592,21 @@ final class SettingsManager: ObservableObject {
         }
         // 简洁模式的封面/歌词切换偏好随样式删除一并清理。
         defaults.removeObject(forKey: "nowPlaying.minimalShowsLyrics")
+        // 自定义封面功能已删除（2026-12-17）：存量索引与
+        // 视频声音开关一并清理，封面文件目录后台删除；
+        // 删除后封面恒走官方/合成口径，旧数据不再被读取。
+        // 每次启动执行均幂等（键与目录不存在时为空操作），
+        // 旧备份恢复写入的存量键也会在下次启动被清掉。
+        defaults.removeObject(forKey: "moumusic.customCover.entries.v1")
+        defaults.removeObject(forKey: "moumusic.customCover.videoSound")
+        Task.detached(priority: .utility) {
+            let base = FileManager.default.urls(
+                for: .applicationSupportDirectory, in: .userDomainMask).first
+            if let base {
+                try? FileManager.default.removeItem(
+                    at: base.appendingPathComponent("CustomCovers", isDirectory: true))
+            }
+        }
         lockScreenImmersiveArtwork = defaults.object(forKey: Keys.lockScreenImmersiveArtwork) as? Bool ?? true
         lockScreenAnimatedArtworkAutoPlay = defaults.object(forKey: Keys.lockScreenAnimatedAutoPlay) as? Bool ?? true
         lockScreenAnimatedArtworkLowResolution = defaults.object(forKey: Keys.lockScreenAnimatedLowResolution) as? Bool ?? false

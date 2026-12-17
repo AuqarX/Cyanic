@@ -47,22 +47,36 @@ private final class FullScreenPopPanGestureRecognizer: UIPanGestureRecognizer {}
 private enum FullScreenPopGesture {
     private static var coordinatorKey: UInt8 = 0
 
+    /// 系统 interactive pop 的转场处理选择器（私有接口）。
+    private static let transitionSelector = Selector(("handleNavigationTransition:"))
+
     static func install(on navigationController: UINavigationController) {
         let recognizers = navigationController.view.gestureRecognizers ?? []
-        guard !recognizers.contains(where: { $0 is FullScreenPopPanGestureRecognizer }) else { return }
+        if recognizers.contains(where: { $0 is FullScreenPopPanGestureRecognizer }) {
+            // 已安装：SwiftUI 可能重新启用系统边缘手势，
+            // 每次巡检都重申禁用，防双驱动转场（G12）。
+            navigationController.interactivePopGestureRecognizer?.isEnabled = false
+            return
+        }
 
         // 取系统 interactive pop 的转场处理目标，让全屏 pan 驱动同一条
-        // 系统转场。取不到就保持系统边缘手势原样，不做任何改动。
+        // 系统转场。私有接口失效（targets 取不到、目标不响应
+        // 选择器）时回退系统边缘手势：明确启用它且不安装
+        // 全屏 pan，侧滑返回退化为系统左边缘手势而非失效（G12）。
         guard let systemPop = navigationController.interactivePopGestureRecognizer,
               let targets = systemPop.value(forKey: "targets") as? [NSObject],
-              let target = targets.first?.value(forKey: "target") else { return }
+              let target = targets.first?.value(forKey: "target") as? NSObject,
+              target.responds(to: transitionSelector) else {
+            navigationController.interactivePopGestureRecognizer?.isEnabled = true
+            return
+        }
 
         let coordinator = Coordinator(navigationController: navigationController)
         objc_setAssociatedObject(navigationController, &coordinatorKey, coordinator, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
 
         let pan = FullScreenPopPanGestureRecognizer(
             target: target,
-            action: Selector(("handleNavigationTransition:"))
+            action: transitionSelector
         )
         pan.delegate = coordinator
         pan.maximumNumberOfTouches = 1
@@ -95,9 +109,16 @@ private enum FullScreenPopGesture {
             guard navigationController.viewControllers.count > 1,
                   navigationController.transitionCoordinator == nil else { return false }
 
-            // 横向意图明确才接管：向右且横向速度占主导，竖滑留给滚动。
+            // 横向意图明确才接管：向右且横向占主导，竖滑留给滚动。
+            // 快速拖动看速度；慢速拖动瞬时速度可能接近 0，
+            // 退而看已累积位移的方向（G12：慢速侧滑不被
+            // 滚动先接管）。两路都要求向右。
             let velocity = pan.velocity(in: navigationController.view)
-            guard velocity.x > 0, abs(velocity.x) > abs(velocity.y) else { return false }
+            let translation = pan.translation(in: navigationController.view)
+            let velocityDominant = velocity.x > 0 && abs(velocity.x) > abs(velocity.y)
+            let translationDominant = translation.x > 4
+                && abs(translation.x) > abs(translation.y)
+            guard velocityDominant || translationDominant else { return false }
 
             let location = pan.location(in: navigationController.view)
             guard let hitView = navigationController.view.hitTest(location, with: nil) else { return false }

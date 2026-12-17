@@ -306,7 +306,32 @@ struct PlaylistDetailView: View {
     }
 
     private var isOwnPlaylist: Bool {
-        model.detail?.creator?.userId == account.profile?.userId
+        // #137 C16：creator 与 profile 任一缺失时
+        // 不判自有——旧写法 nil == nil 为真，未登录
+        // 打开 creator 缺失的歌单会误给删歌入口。
+        guard let creatorID = model.detail?.creator?.userId,
+              let profileID = account.profile?.userId else { return false }
+        return creatorID == profileID
+    }
+
+    /// 创建者行导航目标（#137 C16）：点创建者进
+    /// 其用户页（详情按 uid 拉取，种子只带名/头像）；
+    /// 我喜欢歌单与 creator 缺失时不可点。
+    private var creatorDestination: Destination? {
+        guard !isLikedPlaylist, let creator = model.detail?.creator,
+              creator.userId > 0 else { return nil }
+        return .neteaseUser(UserProfile(
+            userId: creator.userId,
+            nickname: creator.nickname,
+            avatarUrl: creator.avatarUrl,
+            backgroundUrl: nil,
+            signature: nil,
+            vipType: 0,
+            level: 0,
+            follows: 0,
+            followeds: 0,
+            listenSongs: 0,
+            playlistBeSubscribedCount: 0))
     }
 
     /// 官方「我喜欢的音乐」：入口显式标记，或详情 specialType==5
@@ -423,7 +448,11 @@ struct PlaylistDetailView: View {
             ImagePreviewViewer(image: image)
         }
         .sheet(isPresented: $showBatchDownload) {
-            DownloadOptionsSheet(tracks: model.filteredTracks)
+            DownloadOptionsSheet(
+                tracks: model.filteredTracks,
+                scopeNote: trimmedFilter.isEmpty
+                    ? nil
+                    : "已按页内搜索筛选，仅下载当前 \(model.filteredTracks.count) 首（歌单共 \(model.tracks.count) 首）")
         }
         #endif
     }
@@ -448,6 +477,7 @@ struct PlaylistDetailView: View {
                     title: isLikedPlaylist ? String(localized: "我喜欢的音乐") : detail.name,
                     creatorName: isLikedPlaylist ? nil : detail.creator?.nickname,
                     creatorAvatarURL: isLikedPlaylist ? nil : detail.creator?.avatarUrl?.resizedImageURL(96),
+                    creatorDestination: creatorDestination,
                     metadataLine: metadataLine(detail),
                     onTapCover: { openCover(detail) }
                 )
@@ -576,6 +606,7 @@ struct PlaylistDetailView: View {
                 id: "favorite",
                 title: isFavorite ? "取消收藏" : "收藏歌单",
                 systemImage: isFavorite ? "star.fill" : "star",
+                isEnabled: !isUpdatingSubscription,
                 showsDividerBefore: true
             ) {
                 if let detail = model.detail { toggleFavorite(detail) }
@@ -589,7 +620,15 @@ struct PlaylistDetailView: View {
         }
 
         #if os(iOS)
-        items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle") {
+        // #137 C16：批量下载作用于过滤后曲目，页内
+        // 搜索生效时菜单标题明示筛选计数，不再静默
+        // 只下子集。
+        items.append(ArtistMenuItem(
+            id: "batchDownload",
+            title: trimmedFilter.isEmpty
+                ? "批量下载"
+                : "批量下载（已筛选 \(model.filteredTracks.count) 首）",
+            systemImage: "arrow.down.circle") {
             if model.filteredTracks.isEmpty {
                 FeedbackCenter.shared.show(String(localized: "暂无可下载歌曲"), kind: .failure)
             } else {
@@ -644,6 +683,14 @@ struct PlaylistDetailView: View {
         guard !isUpdatingSubscription else {
             FeedbackCenter.shared.show(String(localized: "正在更新收藏状态"), kind: .info)
             return
+        }
+        // 防连点守卫接线（#137 B4）：置忙并在短窗口后
+        // 清除，菜单收藏项 isEnabled 已随之禁用，窗口内
+        // 连点不重复 toggle。
+        isUpdatingSubscription = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600))
+            isUpdatingSubscription = false
         }
         let target = !isFavorite
         model.detail?.subscribed = target

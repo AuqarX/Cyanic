@@ -6,6 +6,7 @@ struct FMView: View {
     // 快照，播放进度/歌词发布不触发本页 body 重算；
     // 播放动作走 PlayerService.shared。
     @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openLogin) private var openLogin
@@ -25,7 +26,7 @@ struct FMView: View {
     }
 
     private var track: Track? {
-        playback.isFMMode ? playback.currentTrack : nil
+        chrome.isFMMode ? playback.currentTrack : nil
     }
 
     // MARK: - Backdrop
@@ -56,8 +57,8 @@ struct FMView: View {
             Spacer()
 
             coverArt
-                .scaleEffect(playback.isPlaying && playback.isFMMode ? 1 : 0.94)
-                .animation(AppAnimation.bouncy, value: playback.isPlaying && playback.isFMMode)
+                .scaleEffect(playback.isPlaying && chrome.isFMMode ? 1 : 0.94)
+                .animation(AppAnimation.bouncy, value: playback.isPlaying && chrome.isFMMode)
 
             VStack(spacing: 6) {
                 HStack(spacing: 8) {
@@ -79,7 +80,7 @@ struct FMView: View {
             }
             .frame(maxWidth: 420)
 
-            if playback.isFMMode {
+            if chrome.isFMMode {
                 controls
             } else {
                 Button {

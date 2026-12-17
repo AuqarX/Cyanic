@@ -4,10 +4,15 @@ import SwiftUI
 /// MeloX 歌词设置页脚手架：MeloX 原生 Form 分组在 Echo 中以
 /// settingsGroupCard 同款卡片等价呈现（见 MeloXSettingsCard），
 /// 容器度量对齐 MeloX 设置主页（SettingsView / SettingsHomeComponents）：
-/// 分区间距 32、水平边距 16、顶部 14、底部留白 88，二级页标题
+/// 分区间距 32、水平边距 16、顶部 14、底部留白随搜索条有无取 88/24，二级页标题
 /// inline、系统返回（无右上关闭钮，与 MeloX 二级页一致）。
 struct MeloXSettingsScaffold<Content: View>: View {
     let title: LocalizedStringKey
+    /// F6-02：三张 MeloX 根页（歌词/系统歌词/悬浮
+    /// 歌词）传入搜索词绑定，底部常驻与通用二级页
+    /// 同款的悬浮搜索条，88pt 底距转为搜索条避让
+    /// （不再是死白）；未传的深层子页底距收为 24。
+    var searchQuery: Binding<String>? = nil
     @ViewBuilder var content: () -> Content
 
     var body: some View {
@@ -17,7 +22,7 @@ struct MeloXSettingsScaffold<Content: View>: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
-            .padding(.bottom, 88)
+            .padding(.bottom, searchQuery == nil ? 24 : 88)
         }
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)
@@ -26,8 +31,33 @@ struct MeloXSettingsScaffold<Content: View>: View {
                 .ignoresSafeArea()
         )
         .tint(Theme.accent)
+        .overlay(alignment: .bottom) {
+            if let searchQuery {
+                SettingsFloatingSearchBar(query: searchQuery)
+            }
+        }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// F6-02：MeloX 根页搜索过滤——关键词串（已解析的
+/// 本地化标题/控件名拼接）包含查询词即命中，空
+/// 查询恒命中，与通用二级页的组级过滤同口径。
+func meloXSettingsMatches(query: String, keywords: String) -> Bool {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return true }
+    return keywords.lowercased().contains(trimmed.lowercased())
+}
+
+/// 搜索无命中时的空文案，与通用二级页同文案同样式。
+struct MeloXSettingsNoMatchText: View {
+    var body: some View {
+        Text("没有找到匹配的设置项")
+            .font(AppFont.font(.subheadline))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 40)
     }
 }
 

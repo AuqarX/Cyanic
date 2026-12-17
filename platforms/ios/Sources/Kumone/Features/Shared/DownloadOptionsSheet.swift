@@ -3,14 +3,18 @@ import SwiftUI
 
 struct DownloadOptionsSheet: View {
     let tracks: [Track]
+    /// 作用范围说明（#137 C16）：批量下载只覆盖
+    /// 页内搜索过滤后子集时明示，避免误以为下全单。
+    var scopeNote: String? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedQuality: AudioQuality
     @State private var available: [AudioQuality] = []
     @State private var isLoading = true
 
-    init(tracks: [Track]) {
+    init(tracks: [Track], scopeNote: String? = nil) {
         self.tracks = tracks
+        self.scopeNote = scopeNote
         _selectedQuality = State(initialValue: SettingsManager.shared.audioQuality)
     }
 
@@ -22,6 +26,11 @@ struct DownloadOptionsSheet: View {
                         .lineLimit(2)
                     if tracks.count == 1 {
                         Text(tracks[0].artistNames)
+                            .font(AppFont.font(.footnote))
+                            .foregroundStyle(.secondary)
+                    }
+                    if let scopeNote {
+                        Text(scopeNote)
                             .font(AppFont.font(.footnote))
                             .foregroundStyle(.secondary)
                     }

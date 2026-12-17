@@ -11,6 +11,17 @@ struct LyricsAnimationSettingsView: View {
         @Bindable var appleMusicLyrics = settings.appleMusicLyrics
 
         MeloXSettingsScaffold(title: "ui.settings.lyrics.animation.title") {
+            // F4-09：Melisma 渲染时的参数适用范围明示
+            // （落定时间/回弹已映射到 Melisma 弹簧，
+            // 级联延迟类滑杆仅作用于内置渲染器）。
+            if settings.usesMelismaRenderer {
+                MeloXSettingsCard(
+                    footerText: "当前使用 MelismaKit 渲染：「落定时间」与「回弹」已映射到 Melisma 弹簧动画；级联延迟、追赶、缩放回弹与焦点变色类滑杆仅作用于内置渲染器，Melisma 下调整不生效。"
+                ) {
+                    Label("MelismaKit 动画参数", systemImage: "sparkles")
+                }
+            }
+
             MeloXSettingsCard(
                 title: "ui.settings.lyrics.animation.section.performance",
                 footerText: L10n.string("ui.settings.lyrics.animation.performance.footer")

@@ -187,19 +187,118 @@ struct ErrorStateView: View {
     let message: String
     let retry: () -> Void
 
+    @State private var showsDiagnostics = false
+
+    /// 人话映射（#137 A23）：原始报错（NSError 英文文案、
+    /// HTTP 状态码、解码错误等技术文本）不直显给用户，
+    /// 按类别映射成人话；已是中文短句的业务文案原样
+    /// 显示。原始文案收进「诊断信息」折叠区保留，
+    /// 反馈问题时可展开复制。
+    private var presentation: (text: String, diagnostics: String?) {
+        Self.friendlyPresentation(for: message)
+    }
+
+    static func friendlyPresentation(for raw: String) -> (text: String, diagnostics: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return ("出了点小问题，请稍后再试", nil)
+        }
+        if isAlreadyFriendly(trimmed) {
+            return (trimmed, nil)
+        }
+        return (friendlyText(for: trimmed), trimmed)
+    }
+
+    /// 已是人话的判据：含中文、不带技术标记、长度适中。
+    /// 业务层自写的中文提示（如「歌单不存在」）走此路
+    /// 原样呈现，不被映射吞掉。
+    private static func isAlreadyFriendly(_ text: String) -> Bool {
+        let hasCJK = text.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(Int(scalar.value))
+        }
+        guard hasCJK, text.count <= 60 else { return false }
+        let technicalMarkers = [
+            "Error Domain", "Code=", "NSURLError", "DecodingError",
+            "HTTP ", "http://", "https://", "The operation",
+            "The request", "The data", "A server", "cannot be",
+        ]
+        return !technicalMarkers.contains { text.contains($0) }
+    }
+
+    private static func friendlyText(for raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("timed out") || lower.contains("timeout")
+            || lower.contains("-1001") || raw.contains("超时") {
+            return "网络响应有点慢，请稍后再试"
+        }
+        if lower.contains("not connected") || lower.contains("offline")
+            || lower.contains("-1009") || lower.contains("-1005")
+            || lower.contains("-1004") || lower.contains("-1003")
+            || lower.contains("network connection was lost")
+            || lower.contains("could not connect") || lower.contains("cannot connect")
+            || lower.contains("could not be found")
+            || raw.contains("无网络") || raw.contains("断网") {
+            return "网络好像断开了，请检查连接后重试"
+        }
+        if lower.contains("401") || lower.contains("403")
+            || lower.contains("unauthorized") || lower.contains("forbidden")
+            || raw.contains("登录") && (raw.contains("失效") || raw.contains("过期")) {
+            return "登录状态可能已失效，请重新登录后再试"
+        }
+        if lower.contains("404") || lower.contains("not found") {
+            return "暂时找不到这份内容"
+        }
+        if lower.contains("429") || raw.contains("405")
+            || lower.contains("too many") || raw.contains("繁忙") {
+            return "请求有点频繁，请稍等一会儿再试"
+        }
+        if lower.contains("500") || lower.contains("502")
+            || lower.contains("503") || lower.contains("504")
+            || lower.contains("server error") {
+            return "服务暂时繁忙，请稍后再试"
+        }
+        if lower.contains("decoding") || lower.contains("data couldn")
+            || lower.contains("couldn't be read")
+            || lower.contains("invalid") && lower.contains("response") {
+            return "内容读取出了点问题，请稍后再试"
+        }
+        if lower.contains("cancelled") || lower.contains("canceled") {
+            return "加载已中断，请重试"
+        }
+        return "出了点小问题，请稍后再试"
+    }
+
     var body: some View {
         VStack(spacing: 12) {
             Image(systemName: "wifi.exclamationmark")
                 .font(.system(size: 40))
                 .foregroundStyle(.tertiary)
             Text("加载失败").font(AppFont.font(.headline))
-            Text(message)
+            Text(presentation.text)
                 .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             Button("重试", action: retry)
                 .buttonStyle(.borderedProminent)
                 .tint(Theme.accent)
+            if let diagnostics = presentation.diagnostics {
+                DisclosureGroup(isExpanded: $showsDiagnostics) {
+                    Text(diagnostics)
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 6)
+                } label: {
+                    Text("诊断信息")
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: 320)
+                .padding(.top, 4)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(40)
@@ -218,13 +317,18 @@ struct EmptyStateView: View {
                 .foregroundStyle(.tertiary)
             Text(title)
                 .font(AppFont.font(.headline))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             if let subtitle {
                 Text(subtitle)
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, 24)
     }
 }
 

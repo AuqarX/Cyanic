@@ -2,6 +2,11 @@ import SwiftUI
 
 struct ArtistDetailView: View {
     let artistID: Int
+    /// 种子名/头像（#137 C9）：入口卡片携带，进页
+    /// 首帧即有 Hero（照片走已驻留种子图），官方
+    /// 数据到达后无缝替换；无种子时保持原转圈态。
+    var seedName: String? = nil
+    var seedAvatarURL: URL? = nil
 
     @State private var artist: ArtistSummary?
     @State private var hotSongs: [Track] = []
@@ -111,12 +116,16 @@ struct ArtistDetailView: View {
             // ignoresSafeArea）与滚动区帧（detailFullBleedScroll）
             // 延伸到屏幕边缘，顶栏与内容留在安全区内。
             ZStack(alignment: .top) {
-                ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
+                // #137 C9：官方头像未到时背景先用种子
+                // 头像取色，zoom 首帧背景即歌手色调。
+                ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512) ?? seedAvatarURL, isLight: $immersiveIsLight)
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 26) {
                         if let artist {
                             content(artist, pageWidth: geometry.size.width)
+                        } else if isLoading, let seedName, !seedName.isEmpty {
+                            seedContent(name: seedName, pageWidth: geometry.size.width)
                         } else if isLoading {
                             loadingState
                         } else if let errorMessage {
@@ -135,20 +144,22 @@ struct ArtistDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, heroTitleTop: (isCompact ? 580 : 560) - 160, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "在歌手页中搜索") { progress in
+                // #137 C2：不再传写死 heroTitleTop 常量，
+                // 折叠锚点由形变修饰符实测上报。
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "在歌手页中搜索") { progress in
 
                 ArtistTopBar(
                     searchQuery: $searchQuery,
                     searchExpanded: $searchExpanded,
                     pageWidth: geometry.size.width,
-                    title: artist?.name ?? "",
+                    title: artist?.name ?? seedName ?? "",
                     collapseProgress: progress,
                     showsActions: artist != nil,
                     shareContent: OfficialShareLinkBuilder.artistContent(
                         platform: .wy,
                         id: String(artistID),
-                        name: artist?.name ?? "网易云音乐",
-                        coverURL: artist?.picUrl?.resizedImageURL(512)
+                        name: artist?.name ?? seedName ?? "网易云音乐",
+                        coverURL: artist?.picUrl?.resizedImageURL(512) ?? seedAvatarURL
                     ),
                     menuItems: menuItems,
                     onBack: { dismiss() }
@@ -263,7 +274,7 @@ struct ArtistDetailView: View {
         } else {
             if let latestRelease {
                 ArtistLatestReleaseCard(album: latestRelease,
-                                        artistDestination: .artist(artistID))
+                                        artistDestination: .artist(artistID, seedName: artist.name, seedAvatarURL: artist.picUrl?.resizedImageURL(512)))
                     .padding(.horizontal, 16)
             }
 
@@ -354,6 +365,43 @@ struct ArtistDetailView: View {
         }
     }
 
+    /// 种子 Hero（#137 C9）：官方数据未到时以入口
+    /// 携带的名/头像先行呈现与正式 Hero 同几何的
+    /// 头图（照片走种子图同帧上屏），下方给载入
+    /// 指示；数据到达后整体换正式内容，Hero 几何
+    /// 一致不跳版。按钮行保持正式形态但禁用，
+    /// 不给假数据（副信息/计数一律不编）。
+    @ViewBuilder
+    private func seedContent(name: String, pageWidth: CGFloat) -> some View {
+        ArtistHeroView(
+            imageURL: seedAvatarURL,
+            width: isCompact ? pageWidth : min(920, max(0, pageWidth - Theme.Layout.contentInset * 2)),
+            name: name,
+            buttons: [
+                ArtistHeroButton(id: "info", systemImage: "info", isDisabled: true, accessibilityLabel: "艺人简介") {},
+                ArtistHeroButton(id: "play", systemImage: "play.fill", isProminent: true,
+                                 isDisabled: true, accessibilityLabel: "播放热门歌曲") {},
+                ArtistHeroButton(id: "follow", systemImage: "star",
+                                 isDisabled: true, accessibilityLabel: "关注歌手") {}
+            ],
+            isCompact: isCompact,
+            onTapPhoto: nil
+        )
+        .padding(.horizontal, isCompact ? 0 : Theme.Layout.contentInset)
+        .padding(.top, isCompact ? 0 : 16)
+        .frame(maxWidth: .infinity)
+
+        HStack(spacing: 8) {
+            ProgressView()
+                .tint(ink)
+            Text("正在载入歌手")
+                .font(AppFont.font(size: 14, weight: .medium))
+                .foregroundColor(ink.opacity(0.72))
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+    }
+
     private func hero(_ artist: ArtistSummary, pageWidth: CGFloat) -> some View {
         ArtistHeroView(
             imageURL: artist.picUrl?.resizedImageURL(1024),
@@ -403,9 +451,19 @@ struct ArtistDetailView: View {
                 .padding(.horizontal, 16)
 
             LazyVStack(spacing: 0) {
-                ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
+                // #137 C4：行身份与高亮按出现序——同曲
+                // 重复出现时身份不碰撞、高亮只落在正
+                // 在播的那一处（队列同源时按出现序，
+                // 跨列表回退首个出现）。
+                let rowIDs = occurrenceRowIDs(for: tracks)
+                let rowOrdinals = occurrenceOrdinals(for: tracks)
+                let currentOrdinal = currentOccurrenceOrdinal(queue: queue)
+                ForEach(tracks.indices, id: { rowIDs[$0] }) { index in
+                    let track = tracks[index]
                     let rowKey = track.playbackKey
+                    let rowOrdinal = rowOrdinals[index]
                     let isCurrent = rowKey == playback.currentKey
+                        && rowOrdinal == currentOrdinal
                     TrackRow(
                         track: track, playbackKey: rowKey, index: index + 1, style: .artist,
                         isCurrent: isCurrent,
@@ -418,15 +476,12 @@ struct ArtistDetailView: View {
                         // 队列恒为分区完整列表（搜索态为全部
                         // 歌曲全量）：页内搜索只是视图过滤，
                         // 点中过滤行按出现次序映射回队列的
-                        // 对应位置。
-                        let ordinal = tracks[0...index].filter {
-                            $0.playbackKey == track.playbackKey
-                        }.count
+                        // 对应位置（#137 C4 与行身份同序）。
                         player.play(tracks: queue,
                                     source: .artist(artistID),
                                     startAtIndex: queueOccurrenceIndex(
                                         queue: queue, key: track.playbackKey,
-                                        ordinal: ordinal),
+                                        ordinal: rowOrdinal),
                                     context: .artist(id: artistID, name: artist.name))
                     }
                     .equatable()
@@ -478,7 +533,7 @@ struct ArtistDetailView: View {
                 HStack(alignment: .top, spacing: 16) {
                     ForEach(list) { album in
                         ArtistAlbumShelfCard(album: album,
-                                             artistDestination: .artist(artistID))
+                                             artistDestination: .artist(artistID, seedName: artist?.name, seedAvatarURL: artist?.picUrl?.resizedImageURL(512)))
                     }
                 }
                 .padding(.horizontal, 16)
@@ -504,13 +559,13 @@ struct ArtistDetailView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 16) {
                     ForEach(similar) { sim in
-                        NavigationLink(value: Destination.artist(sim.id)) {
+                        NavigationLink(value: Destination.artist(sim.id, seedName: sim.name, seedAvatarURL: sim.picUrl?.resizedImageURL(512))) {
                             VStack(spacing: 8) {
                                 CachedAsyncImage(url: sim.picUrl?.resizedImageURL(256))
                                     .frame(width: 88, height: 88)
                                     .clipShape(Circle())
                                     .overlay(Circle().strokeBorder(ink.opacity(0.12), lineWidth: 0.8))
-                                    .libraryZoomSource(Destination.artist(sim.id).zoomSourceID)
+                                    .libraryZoomSource(Destination.artist(sim.id, seedName: nil, seedAvatarURL: nil).zoomSourceID)
                                 Text(sim.name)
                                     .font(AppFont.font(size: 13, weight: .medium))
                                     .foregroundColor(ink)
@@ -523,7 +578,7 @@ struct ArtistDetailView: View {
                         .artistContextMenu(ArtistMenuModel(
                             name: sim.name,
                             avatarURL: sim.picUrl?.resizedImageURL(256),
-                            destination: .artist(sim.id),
+                            destination: .artist(sim.id, seedName: sim.name, seedAvatarURL: sim.picUrl?.resizedImageURL(512)),
                             platform: .wy,
                             artistID: String(sim.id),
                             isFollowed: {
@@ -663,6 +718,11 @@ struct ArtistDetailView: View {
             // 60 张，专辑/EP 合计 >60 的歌手被截断；
             // 按 more 逐页拉取、专辑 id 去重，拉到
             // more=false 或空页为止（上限 20 页）。
+            // #137 C8：逐页增量落地——每页到达即按
+            // 官方 subType 分类赋值（C7），多产歌手
+            // 不再等 20 页拉完才整块弹出专辑区；
+            // albumsRawLoaded 同步推进，完整专辑页
+            // 续拉偏移恒与已落地原始条数一致。
             var allAlbums: [AlbumSummary] = []
             var seenAlbumIDs = Set<Int>()
             var albumOffset = 0
@@ -673,14 +733,12 @@ struct ArtistDetailView: View {
                     allAlbums.append(album)
                 }
                 albumOffset += result.hotAlbums.count
+                albumsRawLoaded = albumOffset
+                albums = allAlbums.filter { !$0.isEPOrSingle }
+                epsAndSingles = allAlbums.filter { $0.isEPOrSingle }
                 if result.hotAlbums.isEmpty || !(result.more ?? false) { break }
             }
-            albumsRawLoaded = albumOffset
             albumsLoaded = true
-            if !allAlbums.isEmpty {
-                albums = allAlbums.filter { $0.size > 1 }
-                epsAndSingles = allAlbums.filter { $0.size <= 1 }
-            }
             // 官方完整简介（build128）：introduction 全文
             // 分节拼合，取不到时 sheet 回退 briefDesc。
             fullBrief = await NeteaseAPI.artistIntroduction(id: artistID)

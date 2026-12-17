@@ -538,10 +538,10 @@ struct SettingsView: View {
         #endif
     }
 
-    /// Plain marketing version only (e.g. "1.0.0"), shown on
-    /// the About page. The settings-home footer line uses
-    /// `appVersionWithBuild` below, which appends the build
-    /// number in parentheses by design.
+    /// Plain marketing version only (e.g. "1.0.0"). Both
+    /// version surfaces (settings-home footer and About
+    /// page) display `appVersionWithBuild` below so the
+    /// two read identically (F6-04).
     private var appVersion: String {
         let info = Bundle.main.infoDictionary ?? [:]
         let short = (info["CFBundleShortVersionString"] as? String ?? "1.0.0")
@@ -549,10 +549,10 @@ struct SettingsView: View {
         return short.isEmpty ? "1.0.0" : short
     }
 
-    /// Marketing version with build number (e.g. "1.0.0 (3)")
-    /// for the settings-home footer line, read from the bundle
-    /// so it always matches the installed package. The About
-    /// page keeps the plain `appVersion` above.
+    /// Marketing version with build number (e.g. "1.0.0 (3)"),
+    /// read from the bundle so it always matches the
+    /// installed package. The build part is the package's
+    /// own build number (CFBundleVersion), unchanged.
     private var appVersionWithBuild: String {
         let info = Bundle.main.infoDictionary ?? [:]
         let build = (info["CFBundleVersion"] as? String ?? "")
@@ -962,16 +962,29 @@ struct SettingsView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    /// 壁纸同步到播放页的有效值，与播放页 backdrop
+    /// 判定同口径（动态启用时以动态同步值为准）。
+    private var wallpaperSyncToPlayerEffective: Bool {
+        dynamicWallpaper.isEnabled
+            ? dynamicWallpaper.syncToPlayer
+            : backgroundStore.syncToPlayer
+    }
+
     @MainActor
     private var playerBackgroundFooter: String {
+        let base: String
         switch appSettings.playerBackgroundStyle {
         case .appleMusicBackdrop:
-            L10n.string("ui.settings.player_appearance.background.apple_music.footer")
+            base = L10n.string("ui.settings.player_appearance.background.apple_music.footer")
         case .flowingLight:
-            L10n.string("ui.settings.player_appearance.background.flowing_light.footer")
+            base = L10n.string("ui.settings.player_appearance.background.flowing_light.footer")
         case .blurredArtwork:
-            L10n.string("ui.settings.player_appearance.background.blurred_artwork.footer")
+            base = L10n.string("ui.settings.player_appearance.background.blurred_artwork.footer")
         }
+        // F4-19：壁纸同步开启时播放页优先显示壁纸，
+        // 本组背景设置暂不生效，脚注明示避免静默失效。
+        guard wallpaperSyncToPlayerEffective else { return base }
+        return base + "\n壁纸同步到播放页已开启：播放页优先显示壁纸，本页背景设置暂不生效；关闭壁纸同步后自动恢复。"
     }
 
     /// 背景数值滑杆行：形态照壁纸显示强度行（标题 + Slider +
@@ -1475,7 +1488,7 @@ struct SettingsView: View {
                     }
                     .ignoresSafeArea()
                 }
-                Text("支持导入 ttf 或 otf。导入后全软件文字立即生效（Apple Music 歌词样式除外）；单曲行序号数字保持 OPPO Sans。")
+                Text("支持导入 ttf 或 otf。导入后全软件文字立即生效（Apple Music 歌词样式除外）；四个标签页的大标题保持系统字体、单曲行序号数字保持 OPPO Sans，不随导入字体变化。")
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                 // OPPO Sans 授权要求显著声明（build126）：
@@ -1492,7 +1505,7 @@ struct SettingsView: View {
 
     private var aboutGroup: some View {
         settingsGroupCard("关于 Cyanic") {
-            LabeledContent("版本", value: appVersion)
+            LabeledContent("版本", value: appVersionWithBuild)
 #if os(iOS)
             NavigationLink {
                 DiagnosticLogView()
@@ -1541,6 +1554,15 @@ struct SettingsView: View {
         settings.autoPauseOnRouteChange = true
         settings.resumePlaybackPosition = true
         settings.vocalSeparationEnabled = false
+        // F6-01 补齐四类：自动过渡（默认关 / 6 秒）、
+        // 我的页沉浸背景（默认开）、iCloud 自动备份
+        // （默认开）；均衡器在下方 iOS 块内与 balance
+        // 同处重置。player/backupStore 的 didSet 负责
+        // 落盘，批量反馈抑制已开启不会逐项弹条。
+        player.crossfadeEnabled = false
+        player.crossfadeDuration = 6
+        settings.profileImmersiveBackground = true
+        backupStore.automaticICloudBackup = true
         settings.objectWillChange.send()
 
 #if os(iOS)
@@ -1562,6 +1584,11 @@ struct SettingsView: View {
         fadeEnabled = true
 
         highRefresh.isForced = false
+        // F6-01：reset() 回平坦曲线（十段增益/前级归零、
+        // 预设回默认），再关启用开关；自定义预设属用户
+        // 数据保留不删，仅生效增益与启用状态重置。
+        equalizer.reset()
+        equalizer.setEnabled(false)
         equalizer.setBalance(0)
 
         dynamicWallpaper.isEnabled = false
@@ -1998,7 +2025,8 @@ struct SettingsView: View {
 /// 内容在其下滚动（主页与二级页底部留白避让）。输入即过滤：
 /// 主页跨分区命中页面行，二级页按组过滤本页；点「取消」
 /// 清空并收起键盘。
-private struct SettingsFloatingSearchBar: View {
+/// 内部可见（F6-02）：MeloX 设置脚手架复用同一搜索条。
+struct SettingsFloatingSearchBar: View {
     @Binding var query: String
     @FocusState private var isFocused: Bool
 

@@ -17,6 +17,20 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
 
     @State private var showsNotificationPermissionAlert =
         false
+    @State private var searchQuery = ""
+
+    private func cardMatches(_ keywords: String) -> Bool {
+        meloXSettingsMatches(query: searchQuery, keywords: keywords)
+    }
+
+    private var anyCardMatches: Bool {
+        cardMatches(L10n.string("ui.settings.system_favorite.enabled"))
+            || cardMatches("锁屏 沉浸 封面 动态效果 低分辨率")
+            || cardMatches(L10n.string("ui.settings.system_lyrics.now_playing.section") + " " + L10n.string("ui.settings.system_lyrics.enabled"))
+            || cardMatches(L10n.string("ui.settings.lyrics_notification.title"))
+            || cardMatches(L10n.string("ui.settings.live_activity.section") + " " + L10n.string("ui.settings.live_activity.enabled_experimental"))
+            || cardMatches(L10n.string("ui.settings.lyrics_format.section"))
+    }
 
     @ViewBuilder var lockScreenAppearance: () -> LockScreenAppearance
 
@@ -27,7 +41,11 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
     var body: some View {
         @Bindable var settings = settings
 
-        MeloXSettingsScaffold(title: "ui.settings.catalog.system_lyrics.title") {
+        MeloXSettingsScaffold(title: "ui.settings.catalog.system_lyrics.title", searchQuery: $searchQuery) {
+            if !anyCardMatches {
+                MeloXSettingsNoMatchText()
+            }
+            if cardMatches(L10n.string("ui.settings.system_favorite.enabled")) {
             MeloXSettingsCard(
                 footerText: L10n.string("ui.settings.system_favorite.footer")
             ) {
@@ -37,9 +55,13 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                         name: L10n.string("ui.settings.system_favorite.enabled")
                     )
             }
+            }
 
-            lockScreenAppearance()
+            if cardMatches("锁屏 沉浸 封面 动态效果 低分辨率") {
+                lockScreenAppearance()
+            }
 
+            if cardMatches(L10n.string("ui.settings.system_lyrics.now_playing.section") + " " + L10n.string("ui.settings.system_lyrics.enabled")) {
             MeloXSettingsCard(
                 title: "ui.settings.system_lyrics.now_playing.section",
                 footerText: L10n.string("ui.settings.system_lyrics.now_playing.footer")
@@ -74,6 +96,9 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                 }
             }
 
+            }
+
+            if cardMatches(L10n.string("ui.settings.lyrics_notification.title")) {
             MeloXSettingsCard(
                 title: "ui.settings.lyrics_notification.title",
                 footerText: L10n.string("ui.settings.lyrics_notification.summary")
@@ -112,6 +137,9 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                 }
             }
 
+            }
+
+            if cardMatches(L10n.string("ui.settings.live_activity.section") + " " + L10n.string("ui.settings.live_activity.enabled_experimental")) {
             MeloXSettingsCard(
                 title: "ui.settings.live_activity.section"
             ) {
@@ -147,12 +175,16 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                 }
             }
 
+            }
+
+            if cardMatches(L10n.string("ui.settings.lyrics_format.section")) {
             MeloXSettingsCard(
                 title: "ui.settings.lyrics_format.section"
             ) {
                 Text("ui.settings.lyrics_format.footer")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
             }
 
         }

@@ -12,8 +12,8 @@ import Foundation
 ///   for replay).
 /// - 下载的资源：the `Downloads` directory plus its manifest.
 /// - 自定义资源：user-imported visual resources — static
-///   wallpapers, the water-wallpaper image, per-song custom
-///   covers, the profile card background, and the imported font.
+///   wallpapers, the water-wallpaper image, the profile card
+///   background, and the imported font.
 /// - 必要文件：everything else, computed as the container total
 ///   minus the four categories above, so the rows always sum to
 ///   the headline number. The app bundle is included here.
@@ -52,7 +52,6 @@ actor StorageSpaceManager {
             case wallpaperLight
             case wallpaperDark
             case waterWallpaper
-            case customCovers
             case profileCard
             case importedFont
         }
@@ -181,10 +180,6 @@ actor StorageSpaceManager {
         let water = size(of: support
             .appendingPathComponent("DynamicWallpaper", isDirectory: true)
             .appendingPathComponent("water.jpg"))
-        let coversDir = support.appendingPathComponent("CustomCovers", isDirectory: true)
-        let covers = size(of: coversDir)
-        let coverCount = (try? FileManager.default.contentsOfDirectory(
-            at: coversDir, includingPropertiesForKeys: nil))?.count ?? 0
         var profile: Int64 = 0
         if let children = try? FileManager.default.contentsOfDirectory(
             at: echoSupport, includingPropertiesForKeys: nil) {
@@ -201,9 +196,6 @@ actor StorageSpaceManager {
                                detail: "应用与播放页的自定义背景（深色）", byteCount: dark),
             CustomResourceItem(kind: .waterWallpaper, title: "水面壁纸图片",
                                detail: "动态壁纸「水面」使用的图片", byteCount: water),
-            CustomResourceItem(kind: .customCovers, title: "自定义歌曲封面",
-                               detail: coverCount > 0 ? "已为歌曲设置 \(coverCount) 张自定义封面" : "为歌曲单独设置的封面图片",
-                               byteCount: covers),
             CustomResourceItem(kind: .profileCard, title: "资料卡背景",
                                detail: "个人资料卡的背景图片", byteCount: profile),
             CustomResourceItem(kind: .importedFont, title: "导入字体",

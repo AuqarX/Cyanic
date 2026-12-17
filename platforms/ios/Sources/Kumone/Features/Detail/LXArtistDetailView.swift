@@ -627,7 +627,8 @@ struct LXArtistDetailView: View {
                     .padding(.bottom, Theme.Layout.contentInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, heroTitleTop: (isCompact ? 580 : 560) - 160, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "在歌手页中搜索") { progress in
+                // #137 C2：锚点由形变实测上报，不再传常量。
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "在歌手页中搜索") { progress in
 
                 ArtistTopBar(
                     searchQuery: $searchQuery,
@@ -943,9 +944,18 @@ struct LXArtistDetailView: View {
             .padding(.horizontal, 16)
 
             LazyVStack(spacing: 0) {
-                ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
+                // #137 C4：行身份与高亮按出现序，与
+                // 网易歌手页同口径。
+                let rowIDs = occurrenceRowIDs(for: tracks)
+                let rowOrdinals = occurrenceOrdinals(for: tracks)
+                let currentOrdinal = currentOccurrenceOrdinal(
+                    queue: isSearching ? model.searchCorpus : model.tracks)
+                ForEach(tracks.indices, id: { rowIDs[$0] }) { index in
+                    let track = tracks[index]
                     let rowKey = track.playbackKey
+                    let rowOrdinal = rowOrdinals[index]
                     let isCurrent = rowKey == playback.currentKey
+                        && rowOrdinal == currentOrdinal
                     TrackRow(
                         track: track, playbackKey: rowKey, index: index + 1, style: .artist,
                         isCurrent: isCurrent,
@@ -960,14 +970,11 @@ struct LXArtistDetailView: View {
                         // 只是视图过滤，点中过滤行按出现
                         // 次序映射回队列的对应位置。
                         let queue = isSearching ? model.searchCorpus : model.tracks
-                        let ordinal = tracks[0...index].filter {
-                            $0.playbackKey == track.playbackKey
-                        }.count
                         player.play(tracks: queue,
                                     source: .none,
                                     startAtIndex: queueOccurrenceIndex(
                                         queue: queue, key: track.playbackKey,
-                                        ordinal: ordinal))
+                                        ordinal: rowOrdinal))
                     }
                     .equatable()
                     if index < tracks.count - 1 {

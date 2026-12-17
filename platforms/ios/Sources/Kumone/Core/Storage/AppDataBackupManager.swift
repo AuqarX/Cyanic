@@ -330,7 +330,11 @@ final class AppDataBackupManager: ObservableObject {
              "moumusic.backup.lastICloudDate",
              "moumusic.backup.payload.v1",
              "moumusic.background.data.v1",
-             "moumusic.background.path.v1":
+             "moumusic.background.path.v1",
+             // 自定义封面功能已删除（2026-12-17）：旧备份
+             // 含此二键时恢复跳过，不复活已删功能的存量数据。
+             "moumusic.customCover.entries.v1",
+             "moumusic.customCover.videoSound":
             return true
         default:
             return false

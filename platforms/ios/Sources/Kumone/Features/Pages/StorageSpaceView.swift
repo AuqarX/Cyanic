@@ -258,7 +258,7 @@ struct StorageSpaceView: View {
         storageRow(
             title: "自定义资源",
             sizeText: sizeText(snapshot?.customBytes),
-            description: "自定义背景、歌曲封面、资料卡图片与导入字体等你导入的资源，删除后对应效果会恢复默认。",
+            description: "自定义背景、资料卡图片与导入字体等你导入的资源，删除后对应效果会恢复默认。",
             explanation: nil
         ) {
             NavigationLink {
@@ -639,8 +639,6 @@ struct CustomResourcesView: View {
             return "删除后该外观下的自定义背景将恢复默认。"
         case .waterWallpaper:
             return "删除后水面壁纸将恢复默认渐变。"
-        case .customCovers:
-            return "删除后所有歌曲将恢复默认封面。"
         case .profileCard:
             return "删除后资料卡头像与背景将恢复默认。"
         case .importedFont:
@@ -661,8 +659,6 @@ struct CustomResourcesView: View {
             BackgroundImageStore.shared.clear(dark: true)
         case .waterWallpaper:
             DynamicWallpaperStore.shared.removeWaterImage()
-        case .customCovers:
-            CustomSongCoverStore.shared.removeAll()
         case .profileCard:
             ProfileAppearanceStore.clearAllStoresImages()
         case .importedFont:

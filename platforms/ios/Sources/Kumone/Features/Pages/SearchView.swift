@@ -150,6 +150,11 @@ final class SearchViewModel: ObservableObject {
     /// 热搜词当前平台（根页「热搜词」前平台标识切换）。
     @Published var hotPlatform: LXCatalogPlatform = .wy
     @Published private(set) var hotKeywords: [String] = []
+    /// 热搜区状态（#137 B5）：加载中给占位、失败给
+    /// 重试入口，不再整区静默消失。初值 loading=true
+    /// 使首帧即占位，首轮拉取落地后落定。
+    @Published private(set) var hotKeywordsLoading = true
+    @Published private(set) var hotKeywordsFailed = false
     private var requestGeneration = 0
     /// Song-result depth already fetched for the current query+platform,
     /// so the artist/album tabs can reuse it instead of re-searching.
@@ -321,30 +326,64 @@ final class SearchViewModel: ObservableObject {
         switchContext()
     }
 
-    /// 切换热搜平台并加载该平台热搜词（按平台缓存，
-    /// 拉不到时整区隐藏、60 秒内不重发）。
+    /// 切换热搜平台并加载该平台热搜词（按平台缓存；
+    /// 拉取失败呈现失败态给重试入口，自动重发仍受
+    /// 60 秒冷却约束，手动重试不受冷却限制）。
     func setHotPlatform(_ newPlatform: LXCatalogPlatform) {
         hotPlatform = newPlatform
         if let cached = hotKeywordsCache[newPlatform] {
             hotKeywords = cached
+            hotKeywordsLoading = false
+            hotKeywordsFailed = false
             return
         }
         hotKeywords = []
+        if let failedAt = hotKeywordsFailedAt[newPlatform],
+           Date().timeIntervalSince(failedAt) < 60 {
+            hotKeywordsLoading = false
+            hotKeywordsFailed = true
+            return
+        }
+        hotKeywordsFailed = false
+        hotKeywordsLoading = true
         Task { await loadHotKeywords(platform: newPlatform) }
     }
 
-    func loadHotKeywords(platform target: LXCatalogPlatform) async {
+    /// 热搜失败态手动重试：清冷却立即重发（#137 B5）。
+    func retryHotKeywords() {
+        hotKeywordsFailedAt[hotPlatform] = nil
+        hotKeywordsFailed = false
+        hotKeywordsLoading = true
+        Task { await loadHotKeywords(platform: hotPlatform, force: true) }
+    }
+
+    func loadHotKeywords(platform target: LXCatalogPlatform, force: Bool = false) async {
         if let cached = hotKeywordsCache[target] {
-            if hotPlatform == target { hotKeywords = cached }
+            if hotPlatform == target {
+                hotKeywords = cached
+                hotKeywordsLoading = false
+                hotKeywordsFailed = false
+            }
             return
         }
         guard !hotKeywordsLoadingPlatforms.contains(target) else { return }
-        if let failedAt = hotKeywordsFailedAt[target],
+        if !force, let failedAt = hotKeywordsFailedAt[target],
            Date().timeIntervalSince(failedAt) < 60 {
+            if hotPlatform == target {
+                hotKeywordsLoading = false
+                hotKeywordsFailed = true
+            }
             return
         }
         hotKeywordsLoadingPlatforms.insert(target)
-        defer { hotKeywordsLoadingPlatforms.remove(target) }
+        if hotPlatform == target {
+            hotKeywordsLoading = true
+            hotKeywordsFailed = false
+        }
+        defer {
+            hotKeywordsLoadingPlatforms.remove(target)
+            if hotPlatform == target { hotKeywordsLoading = false }
+        }
         var keywords = (try? await LXCatalogService.hotKeywords(platform: target)) ?? []
         if target == .wy, keywords.count < 6 {
             let hotSongs = (try? await NeteaseAPI.hotSongs(limit: 12)) ?? []
@@ -359,10 +398,14 @@ final class SearchViewModel: ObservableObject {
             .filter { !$0.isEmpty && seen.insert($0.localizedLowercase).inserted }
         if cleaned.isEmpty {
             hotKeywordsFailedAt[target] = Date()
+            if hotPlatform == target { hotKeywordsFailed = true }
         } else {
             hotKeywordsCache[target] = cleaned
             hotKeywordsFailedAt[target] = nil
-            if hotPlatform == target { hotKeywords = cleaned }
+            if hotPlatform == target {
+                hotKeywords = cleaned
+                hotKeywordsFailed = false
+            }
         }
     }
 
@@ -1375,6 +1418,18 @@ final class SearchViewModel: ObservableObject {
         ImageCache.prefetch(urls: urls, maxPixelSize: 384)
     }
 
+    /// 歌手/专辑首屏封面预取（#137）：与单曲/歌单
+    /// 同口径，综合页横滑卡与分类页首屏直接命中。
+    private func prefetchArtistCovers() {
+        let urls = artists.prefix(16).compactMap { $0.avatarURL?.resizedImageURL(384) }
+        ImageCache.prefetch(urls: urls, maxPixelSize: 384)
+    }
+
+    private func prefetchAlbumCovers() {
+        let urls = albums.prefix(16).compactMap { $0.coverURL?.resizedImageURL(384) }
+        ImageCache.prefetch(urls: urls, maxPixelSize: 384)
+    }
+
     private func isRateLimitError(_ error: Error) -> Bool {
         // 分区失败已在子任务内捕获限流标志（build126
         // 复核 B1）：HTTP 405 的文本「网络错误 (405)」
@@ -1475,6 +1530,8 @@ final class SearchViewModel: ObservableObject {
             }
             return seenAlbumIDs.insert(derived.id).inserted
         }
+        prefetchArtistCovers()
+        prefetchAlbumCovers()
     }
 
     // Artist cards use the artwork carried by the search payload
@@ -1839,10 +1896,18 @@ struct SearchView: View {
             if !history.entries.isEmpty {
                 historySection
             }
+            // 热搜区三态（#137 B5）：有词显示词表，
+            // 加载中占位防整区弹出挤动，失败给重试
+            // 入口，不再静默消失。
             if !model.hotKeywords.isEmpty {
                 hotSection
+            } else if model.hotKeywordsLoading {
+                hotLoadingSection
+            } else if model.hotKeywordsFailed {
+                hotFailedSection
             }
-            if history.entries.isEmpty, model.hotKeywords.isEmpty {
+            if history.entries.isEmpty, model.hotKeywords.isEmpty,
+               !model.hotKeywordsLoading, !model.hotKeywordsFailed {
                 EmptyStateView(icon: "magnifyingglass", title: "搜索歌曲、歌手、专辑或歌单")
                     .frame(minHeight: 300)
             }
@@ -1887,9 +1952,11 @@ struct SearchView: View {
         .padding(.horizontal, Theme.Layout.contentInset)
     }
 
-    private var hotSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+    /// 热搜区标题行（平台切换菜单 + 热搜词）：词表、
+    /// 加载占位、失败态三态共用，状态切换时标题
+    /// 位置不动（#137 B5）。
+    private var hotSectionHeader: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
                 // 平台标识在「热搜词」字样前面，点击切换
                 // 相应平台的热搜词。
                 Menu {
@@ -1930,7 +1997,12 @@ struct SearchView: View {
                 Text(model.hotPlatform.displayName)
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
-            }
+        }
+    }
+
+    private var hotSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            hotSectionHeader
 
             // 竖排列表：一行一个词条，按官方排名往下排；
             // 词条经模型清洗已去重，词条本身即稳定唯一键。
@@ -1962,6 +2034,46 @@ struct SearchView: View {
             }
         }
         .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    /// 热搜加载占位（#137 B5）：标题行 + 六行词条
+    /// 骨架预留高度，词表落地时原地替换、不整区
+    /// 弹出挤动历史区与下方空态。
+    private var hotLoadingSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            hotSectionHeader
+            VStack(spacing: 0) {
+                ForEach(0..<6, id: \.self) { index in
+                    HStack(spacing: 12) {
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(.quaternary)
+                            .frame(width: 18, height: 13)
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(.quaternary)
+                            .frame(width: index.isMultiple(of: 2) ? 150 : 110, height: 16)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(minHeight: 44)
+                    if index < 5 {
+                        Divider().padding(.leading, 36)
+                    }
+                }
+            }
+            .accessibilityHidden(true)
+        }
+        .padding(.horizontal, Theme.Layout.contentInset)
+    }
+
+    /// 热搜失败态（#137 B5）：保留标题行与平台
+    /// 切换，失败说明 + 重试入口，不静默消失。
+    private var hotFailedSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            hotSectionHeader
+                .padding(.horizontal, Theme.Layout.contentInset)
+            sectionRetryBar(message: "热搜词加载失败，请检查网络后重试") {
+                model.retryHotKeywords()
+            }
+        }
     }
 
     // MARK: - Results page
@@ -2253,7 +2365,8 @@ struct SearchView: View {
     // MARK: - Cards
 
     private func artistCards(_ items: some Collection<SearchViewModel.ArtistResult>) -> some View {
-        ForEach(Array(items)) { artist in
+        let allItems = Array(items)
+        return ForEach(Array(allItems.enumerated()), id: \.element.id) { index, artist in
             SearchArtistCard(
                 artist: artist,
                 destination: artistDestination(artist),
@@ -2262,19 +2375,48 @@ struct SearchView: View {
                 artistMenuItems(artist)
             }
             .equatable()
+            .onAppear { prefetchArtistWindow(from: index, in: allItems, maxPixelSize: 384) }
         }
+    }
+
+    /// 滚动窗口预取（#137）：当前格之后 16 张封面
+    /// 提前进缓存，快速滚动不闪块；内存已驻留的
+    /// 封面在预取内直接跳过。
+    private func prefetchArtistWindow(
+        from index: Int, in items: [SearchViewModel.ArtistResult], maxPixelSize: Int
+    ) {
+        let window = items.dropFirst(index + 1).prefix(16)
+        let urls = window.compactMap { $0.avatarURL?.resizedImageURL(maxPixelSize) }
+        ImageCache.prefetch(urls: urls, maxPixelSize: maxPixelSize)
+    }
+
+    private func prefetchAlbumWindow(
+        from index: Int, in items: [SearchViewModel.AlbumResult], maxPixelSize: Int
+    ) {
+        let window = items.dropFirst(index + 1).prefix(16)
+        let urls = window.compactMap { $0.coverURL?.resizedImageURL(maxPixelSize) }
+        ImageCache.prefetch(urls: urls, maxPixelSize: maxPixelSize)
+    }
+
+    private func prefetchPlaylistWindow(
+        from index: Int, in items: [LXPlaylistSummary], maxPixelSize: Int
+    ) {
+        let window = items.dropFirst(index + 1).prefix(16)
+        let urls = window.compactMap { $0.coverURL?.resizedImageURL(maxPixelSize) }
+        ImageCache.prefetch(urls: urls, maxPixelSize: maxPixelSize)
     }
 
     private func artistDestination(_ artist: SearchViewModel.ArtistResult) -> Destination {
         if let neteaseID = artist.neteaseID {
-            return .artist(neteaseID)
+            return .artist(neteaseID, seedName: artist.name, seedAvatarURL: artist.avatarURL?.resizedImageURL(512))
         }
         return .lxArtist(source: artist.source, name: artist.name,
                          avatarURL: artist.avatarURL, artistID: artist.providerID)
     }
 
     private func albumCards(_ items: some Collection<SearchViewModel.AlbumResult>) -> some View {
-        ForEach(Array(items)) { album in
+        let allItems = Array(items)
+        return ForEach(Array(allItems.enumerated()), id: \.element.id) { index, album in
             SearchAlbumCard(
                 album: album,
                 destination: albumDestination(album),
@@ -2283,6 +2425,7 @@ struct SearchView: View {
                 albumMenuItems(album)
             }
             .equatable()
+            .onAppear { prefetchAlbumWindow(from: index, in: allItems, maxPixelSize: 384) }
         }
     }
 
@@ -2296,7 +2439,8 @@ struct SearchView: View {
     }
 
     private func playlistCards(_ items: some Collection<LXPlaylistSummary>) -> some View {
-        ForEach(Array(items), id: \.compositeKey) { playlist in
+        let allItems = Array(items)
+        return ForEach(Array(allItems.enumerated()), id: \.element.compositeKey) { index, playlist in
             SearchPlaylistCard(
                 playlist: playlist,
                 destination: .lxPlaylist(source: playlist.source, id: playlist.id),
@@ -2305,6 +2449,7 @@ struct SearchView: View {
                 playlistMenuItems(playlist)
             }
             .equatable()
+            .onAppear { prefetchPlaylistWindow(from: index, in: allItems, maxPixelSize: 384) }
         }
     }
 
@@ -2312,7 +2457,7 @@ struct SearchView: View {
 
     private func artistRows(_ items: [SearchViewModel.ArtistResult]) -> some View {
         LazyVStack(spacing: 0) {
-            ForEach(items) { artist in
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, artist in
                 SearchArtistRow(
                     artist: artist,
                     destination: artistDestination(artist),
@@ -2321,6 +2466,7 @@ struct SearchView: View {
                     artistMenuItems(artist)
                 }
                 .equatable()
+                .onAppear { prefetchArtistWindow(from: index, in: items, maxPixelSize: 160) }
                 if artist.id != items.last?.id {
                     Divider().padding(.leading, 62)
                 }
@@ -2330,7 +2476,7 @@ struct SearchView: View {
 
     private func albumRows(_ items: [SearchViewModel.AlbumResult]) -> some View {
         LazyVStack(spacing: 0) {
-            ForEach(items) { album in
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, album in
                 SearchAlbumRow(
                     album: album,
                     destination: albumDestination(album),
@@ -2339,6 +2485,7 @@ struct SearchView: View {
                     albumMenuItems(album)
                 }
                 .equatable()
+                .onAppear { prefetchAlbumWindow(from: index, in: items, maxPixelSize: 160) }
                 if album.id != items.last?.id {
                     Divider().padding(.leading, 62)
                 }
@@ -2348,7 +2495,7 @@ struct SearchView: View {
 
     private func playlistRows(_ items: [LXPlaylistSummary]) -> some View {
         LazyVStack(spacing: 0) {
-            ForEach(items, id: \.compositeKey) { playlist in
+            ForEach(Array(items.enumerated()), id: \.element.compositeKey) { index, playlist in
                 SearchPlaylistRow(
                     playlist: playlist,
                     destination: .lxPlaylist(source: playlist.source, id: playlist.id),
@@ -2357,6 +2504,7 @@ struct SearchView: View {
                     playlistMenuItems(playlist)
                 }
                 .equatable()
+                .onAppear { prefetchPlaylistWindow(from: index, in: items, maxPixelSize: 160) }
                 if playlist.compositeKey != items.last?.compositeKey {
                     Divider().padding(.leading, 62)
                 }
@@ -2438,7 +2586,7 @@ struct SearchView: View {
             toggleCollect: { toggleAlbumCollect(album) },
             fetchTracks: { await fetchAlbumTracks(album) },
             playContext: .recents,
-            artistDestination: album.artistNeteaseID.map { Destination.artist($0) }
+            artistDestination: album.artistNeteaseID.map { Destination.artist($0, seedName: album.artistName.isEmpty ? nil : album.artistName, seedAvatarURL: nil) }
                 ?? (album.source != .wy && !album.artistName.isEmpty
                     ? .lxArtist(source: album.source, name: album.artistName,
                                 avatarURL: nil, artistID: nil)
@@ -2508,6 +2656,13 @@ struct SearchView: View {
             FeedbackCenter.shared.show("正在更新关注状态", kind: .info)
             return
         }
+        // 防连点守卫接线（#137 B4）：写入键并在短窗口后
+        // 清除，窗口内连点只提示不重复 toggle。
+        collectBusyKeys.insert(key)
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600))
+            collectBusyKeys.remove(key)
+        }
         let target = !isArtistFollowed(artist)
         // 本地优先：本地意图立即生效，官方同步失败进待同步
         // 队列（无平台歌手 ID 时只做本地 name 键关注）。
@@ -2565,6 +2720,11 @@ struct SearchView: View {
             FeedbackCenter.shared.show("正在更新收藏状态", kind: .info)
             return
         }
+        collectBusyKeys.insert(key)
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600))
+            collectBusyKeys.remove(key)
+        }
         let target = !isAlbumCollected(album)
         // 本地优先：本地意图立即生效；官方专辑接口只有
         // 网易云/QQ，其余平台只做本地收藏。
@@ -2606,6 +2766,11 @@ struct SearchView: View {
         guard !collectBusyKeys.contains(key) else {
             FeedbackCenter.shared.show("正在更新收藏状态", kind: .info)
             return
+        }
+        collectBusyKeys.insert(key)
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600))
+            collectBusyKeys.remove(key)
         }
         let target = !isPlaylistCollected(playlist)
         // 本地优先：本地意图立即生效，官方同步失败进待同步队列。
@@ -2789,6 +2954,16 @@ private struct SearchArtistCard<Menu: View>: View, Equatable {
                 }
                 .frame(width: 128, height: 128)
                 .overlay(Circle().stroke(.white.opacity(0.16), lineWidth: 1))
+                // 来源平台字形（#137 B2）：聚合结果同名歌手
+                // 跨平台可辨，角标口径同资料库专辑格。
+                .overlay(alignment: .bottomTrailing) {
+                    PlatformGlyph(platform: artist.source, size: 14)
+                        .foregroundStyle(.primary)
+                        .padding(5)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .padding(4)
+                        .accessibilityLabel(Text(verbatim: artist.source.displayName))
+                }
                 .libraryZoomSource(destination.zoomSourceID)
                 Text(artist.name)
                     .font(AppFont.font(size: 13, weight: .medium))
@@ -2832,6 +3007,16 @@ private struct SearchAlbumCard<Menu: View>: View, Equatable {
                 subtitle: album.artistName,
                 zoomSourceID: destination.zoomSourceID
             )
+            // 来源平台字形（#137 B2）：与资料库专辑格同
+            // 口径的封面角标，聚合结果跨平台可辨。
+            .overlay(alignment: .topTrailing) {
+                PlatformGlyph(platform: album.source, size: 16)
+                    .foregroundStyle(.primary)
+                    .padding(5)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .padding(6)
+                    .accessibilityLabel(Text(verbatim: album.source.displayName))
+            }
         }
         .buttonStyle(.plain)
         .contextMenu { menu() } preview: {
@@ -2917,6 +3102,11 @@ private struct SearchArtistRow<Menu: View>: View, Equatable {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
+                // 来源平台字形（#137 B2）：与资料库歌手行
+                // 同口径的行尾标识。
+                PlatformGlyph(platform: artist.source, size: 18)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(Text(verbatim: artist.source.displayName))
             }
             .padding(.vertical, 7)
             .contentShape(Rectangle())
@@ -2968,6 +3158,9 @@ private struct SearchAlbumRow<Menu: View>: View, Equatable {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
+                PlatformGlyph(platform: album.source, size: 18)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(Text(verbatim: album.source.displayName))
             }
             .padding(.vertical, 7)
             .contentShape(Rectangle())
@@ -3020,6 +3213,11 @@ private struct SearchPlaylistRow<Menu: View>: View, Equatable {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
+                // 歌单行同补来源字形（#137 B2 同类补齐）：
+                // 歌单卡已有平台名副标题，行形态此前无标识。
+                PlatformGlyph(platform: playlist.source, size: 18)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(Text(verbatim: playlist.source.displayName))
             }
             .padding(.vertical, 7)
             .contentShape(Rectangle())
@@ -3063,23 +3261,43 @@ private struct SearchSkeletonView: View {
             case .all, .songs:
                 ForEach(0..<6, id: \.self) { _ in SearchSkeletonRow() }
             case .artists:
-                HStack(spacing: 14) {
+                // 与真实歌手卡同几何（#137 B8）：
+                // SearchArtistCard 圆 128、名 13pt、
+                // 卡宽 140、间距 10，网格同走
+                // CardGrid(minWidth: 140)，落地不跳。
+                CardGrid(minWidth: 140) {
                     ForEach(0..<4, id: \.self) { _ in
-                        VStack(spacing: 8) {
-                            Circle().fill(.quaternary).frame(width: 96, height: 96)
+                        VStack(spacing: 10) {
+                            Circle().fill(.quaternary).frame(width: 128, height: 128)
                             RoundedRectangle(cornerRadius: 4).fill(.quaternary)
-                                .frame(width: 64, height: 12)
+                                .frame(width: 80, height: 16)
                         }
+                        .frame(width: 140)
                     }
                 }
             case .albums, .playlists:
-                HStack(spacing: 14) {
-                    ForEach(0..<3, id: \.self) { _ in
+                // 与真实封面卡同几何（#137 B8）：
+                // CoverCardBody 在 CardGrid 两列下封面
+                // 随列宽（440pt 机型约 188pt）、标题
+                // 块 34、副标题 14、间距 8，骨架逐项
+                // 镜像，落地不跳。
+                CardGrid {
+                    ForEach(0..<4, id: \.self) { _ in
                         VStack(alignment: .leading, spacing: 8) {
-                            RoundedRectangle(cornerRadius: 10).fill(.quaternary)
-                                .frame(width: 140, height: 140)
+                            RoundedRectangle(cornerRadius: Theme.Radius.standard,
+                                             style: .continuous)
+                                .fill(.quaternary)
+                                .aspectRatio(1, contentMode: .fit)
+                            VStack(alignment: .leading, spacing: 4) {
+                                RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                                    .frame(height: 13)
+                                RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                                    .frame(width: 90, height: 13)
+                            }
+                            .frame(height: 34, alignment: .top)
                             RoundedRectangle(cornerRadius: 4).fill(.quaternary)
-                                .frame(width: 100, height: 12)
+                                .frame(width: 70, height: 11)
+                                .frame(height: 14, alignment: .top)
                         }
                     }
                 }
@@ -3201,7 +3419,7 @@ private struct SearchArtistInfoSheet: View {
 /// 重新解析当前歌曲。
 struct QualityPreferenceMenu<LabelContent: View>: View {
     @EnvironmentObject private var settings: SettingsManager
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
 
     /// 播放页传 true：选档后当前歌曲立即按新档位重新取流。
@@ -3217,7 +3435,7 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
             // the checkmark what was selected; this line says why
             // they differ instead of leaving a transient toast as
             // the only explanation.
-            if appliesToCurrentTrack, let notice = playback.qualityPlaybackNotice {
+            if appliesToCurrentTrack, let notice = chrome.qualityPlaybackNotice {
                 Section {
                     Label(notice, systemImage: "waveform")
                 }
@@ -3259,17 +3477,17 @@ struct QualityPreferenceMenu<LabelContent: View>: View {
     /// Comparing by LX type keeps the legacy 320k alias (.higher)
     /// on the same stop as .exhigh.
     private func isSelected(_ tier: AudioQuality) -> Bool {
-        if appliesToCurrentTrack, let override = playback.trackQualityOverride {
+        if appliesToCurrentTrack, let override = chrome.trackQualityOverride {
             if settings.alwaysHighestQuality, override == .master { return false }
             return override.lxType == tier.lxType
         }
         guard !settings.alwaysHighestQuality else { return false }
-        let actual = appliesToCurrentTrack ? playback.currentQuality : settings.effectiveAudioQuality
+        let actual = appliesToCurrentTrack ? chrome.currentQuality : settings.effectiveAudioQuality
         return actual.lxType == tier.lxType
     }
 
     private var isAlwaysHighestSelected: Bool {
-        if appliesToCurrentTrack, let override = playback.trackQualityOverride,
+        if appliesToCurrentTrack, let override = chrome.trackQualityOverride,
            override != .master {
             return false
         }

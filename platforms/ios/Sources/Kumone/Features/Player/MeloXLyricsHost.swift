@@ -9,7 +9,7 @@ import SwiftUI
 /// 输入（版式/界面显隐/底栏高/焦点偏移），父视图
 /// 因 chrome 变化重跑时输入不变即跳过本层 body。
 /// 层内动态量全部自观察、不靠父视图传递：当前曲与
-/// 网易云解析 id 读 PlaybackSnapshot，歌词数组读
+/// 网易云解析 id 读控件面快照，歌词数组读
 /// @Observable 的 LyricsStore，高亮行走本视图 @State
 /// 同步器，歌词设置经 @Observable 在本页与
 /// NowPlayingLyricsPage 的 body 内直读登记依赖
@@ -35,6 +35,7 @@ struct MeloXLyricsHost: View, Equatable {
     }
 
     @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
 
     @State private var highlightedLyricID: LyricLine.ID?
@@ -59,7 +60,7 @@ struct MeloXLyricsHost: View, Equatable {
         Group {
             if let track = playback.currentTrack {
                 NowPlayingLyricsPage(
-                    song: Song(track: track, neteaseID: playback.resolvedNeteaseLyricID),
+                    song: Song(track: track, neteaseID: chrome.resolvedNeteaseLyricID),
                     lyrics: player.lyricsStore.lyrics,
                     errorMessage: player.lyricsStore.errorMessage,
                     highlightedLyricID: highlightedLyricID,

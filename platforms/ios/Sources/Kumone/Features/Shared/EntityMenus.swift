@@ -164,7 +164,7 @@ enum TrackMenuDestinations {
               !artist.name.isEmpty else { return nil }
         switch platform {
         case .wy:
-            return artist.id > 0 ? .artist(artist.id) : nil
+            return artist.id > 0 ? .artist(artist.id, seedName: artist.name, seedAvatarURL: artist.picUrl?.resizedImageURL(512)) : nil
         case .tx, .kg, .kw:
             return .lxArtist(source: platform, name: artist.name,
                              avatarURL: artist.picUrl,

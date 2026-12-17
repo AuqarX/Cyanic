@@ -1,17 +1,68 @@
 ﻿import CryptoKit
 import Foundation
 import SwiftUI
-#if os(iOS)
 import ImageIO
-#endif
+
+/// 主色提取结果（占位底色用）：8x8 降采样平均色。
+struct DominantColorRGB: Sendable {
+    var red: Double
+    var green: Double
+    var blue: Double
+}
+
+/// 主色存储：按归一缓存键保存，锁保护、容量封顶。
+/// 封面解码时顺带提取，图片内存被淘汰后占位仍能
+/// 以主色打底，不再闪灰块。
+final class DominantColorStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: DominantColorRGB] = [:]
+
+    func color(forKey key: String) -> DominantColorRGB? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[key]
+    }
+
+    func store(_ color: DominantColorRGB, forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if storage.count >= 1024 { storage.removeAll(keepingCapacity: true) }
+        storage[key] = color
+    }
+}
+
+/// 缓存键备忘：归一化 + MD5 按 URL 全串备忘，行
+/// 渲染期同步查缓存不重复付字符串处理。
+final class CacheKeyMemo: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: String] = [:]
+
+    func value(for urlString: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[urlString]
+    }
+
+    func store(_ key: String, for urlString: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if storage.count >= 2048 { storage.removeAll(keepingCapacity: true) }
+        storage[urlString] = key
+    }
+}
 
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
     static let shared = ImageCache()
 
     private nonisolated(unsafe) let memory = NSCache<NSString, PlatformImage>()
+    private nonisolated(unsafe) let colorStore = DominantColorStore()
+    private nonisolated(unsafe) let keyMemo = CacheKeyMemo()
     private let diskURL: URL
-    private var inflight: [String: Task<PlatformImage?, Never>] = [:]
+    private var inflight: [String: Task<(image: PlatformImage?, fetchedLongEdge: Int?, storedLongEdge: Int), Never>] = [:]
+    /// 已确认原图即小于请求档的键：磁盘数据就是最大
+    /// 分辨率，不再为凑档位重复拉网络（会话内有效）。
+    private var maxedDiskKeys: Set<String> = []
     /// 磁盘层预算（build130 长时退化治理）：此前磁盘
     /// 缓存只进不出、无上限，长时使用目录无限增长。
     /// 上限 300MB，超限按修改时间从旧到新淘汰；
@@ -98,55 +149,184 @@ actor ImageCache {
 
     /// 按显示尺寸分档解码（性能治理，审计 #5）：内存缓存键
     /// 带尺寸档，48pt 行封面不再解出 1024px 位图挤爆
-    /// 64MB 缓存；磁盘层仍存原始数据一份，各档从同一份
-    /// 数据降采样。maxPixelSize 为 nil 时从 URL 的尺寸
+    /// 64MB 缓存。磁盘键归一（#137）：同封面多尺寸
+    /// URL 归一到同一条目，磁盘只保留一份最高分辨率
+    /// 数据，各档从同一份降采样，不再多尺寸重复下载
+    /// 与重复条目。磁盘数据分辨率不足请求档时走网络
+    /// 升级（拉请求尺寸并在分辨率更高时覆盖落盘），
+    /// 小图数据不冒充大图档位长期糊图；原图本身即
+    /// 小于请求档时标记已达最大分辨率，后续直接用
+    /// 磁盘数据。maxPixelSize 为 nil 时从 URL 的尺寸
     /// 参数推导（resizedImageURL 的 param=/WxH 形态），
     /// 推导不出按 1024 档（播放页大图口径）。
     func image(for url: URL, maxPixelSize: Int? = nil) async -> PlatformImage? {
         let bucket = Self.bucket(maxPixelSize: maxPixelSize, url: url)
-        let diskKey = Self.cacheKey(for: url)
+        let diskKey = Self.cacheKey(for: url, memo: keyMemo)
         let key = Self.memoryKey(diskKey: diskKey, bucket: bucket)
         if let cached = memory.object(forKey: key as NSString) {
             return cached
         }
         if let existing = inflight[key] {
-            return await existing.value
+            return await existing.value.image
         }
         // Detached: disk reads and bitmap decoding must not serialise on this actor, and the
         // image is decoded here so scrolling never pays for decompression on the main thread.
-        let task = Task.detached(priority: .userInitiated) { [diskURL] () -> PlatformImage? in
+        let acceptStored = maxedDiskKeys.contains(diskKey)
+        let legacyKey = Self.legacyCacheKey(for: url)
+        let task = Task.detached(priority: .userInitiated) { [diskURL, colorStore] () -> (image: PlatformImage?, fetchedLongEdge: Int?, storedLongEdge: Int) in
             let fileURL = diskURL.appendingPathComponent(diskKey)
-            if let data = try? Data(contentsOf: fileURL),
-               let image = Self.decoded(data: data, maxPixelSize: bucket) {
-                // LRU 近似（build130 复核 P3-14）：磁盘
-                // 命中时把修改时间刷到现在（仅当已
-                // 超过一天，避免每次读都写元数据），
-                // 按修改时间淘汰时常读旧图不被误杀。
-                if let modified = (try? fileURL.resourceValues(
-                    forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                   Date().timeIntervalSince(modified) > 86_400 {
-                    try? FileManager.default.setAttributes(
-                        [.modificationDate: Date()], ofItemAtPath: fileURL.path)
+            var storedData: Data?
+            var storedLongEdge = 0
+            if let data = try? Data(contentsOf: fileURL) {
+                storedData = data
+                storedLongEdge = Self.pixelLongEdge(of: data) ?? 0
+                if acceptStored || storedLongEdge >= bucket || storedLongEdge == 0,
+                   let image = Self.decoded(data: data, maxPixelSize: bucket) {
+                    Self.touchDiskFile(fileURL)
+                    Self.storeDominantColor(of: image, diskKey: diskKey, store: colorStore)
+                    return (image, nil, storedLongEdge)
                 }
-                return image
             }
-            guard let (data, response) = try? await URLSession.shared.data(from: url),
-                  (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-                  let image = Self.decoded(data: data, maxPixelSize: bucket) else { return nil }
-            try? data.write(to: fileURL, options: .atomic)
-            return image
+            // 旧版全 URL 键遗留文件：分辨率足够则迁移到
+            // 归一键直接使用，不让升级首启冷缓存。
+            var legacyData: Data?
+            var legacyLongEdge = 0
+            let legacyURL = diskURL.appendingPathComponent(legacyKey)
+            if legacyKey != diskKey, let data = try? Data(contentsOf: legacyURL) {
+                legacyData = data
+                legacyLongEdge = Self.pixelLongEdge(of: data) ?? 0
+                if legacyLongEdge >= bucket || legacyLongEdge == 0,
+                   let image = Self.decoded(data: data, maxPixelSize: bucket) {
+                    try? data.write(to: fileURL, options: .atomic)
+                    try? FileManager.default.removeItem(at: legacyURL)
+                    Self.storeDominantColor(of: image, diskKey: diskKey, store: colorStore)
+                    return (image, nil, legacyLongEdge)
+                }
+            }
+            let fallbackLongEdge = max(storedLongEdge, legacyLongEdge)
+            if let (data, response) = try? await URLSession.shared.data(from: url),
+               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
+               let image = Self.decoded(data: data, maxPixelSize: bucket) {
+                let fetchedLongEdge = Self.pixelLongEdge(of: data) ?? 0
+                // 只在新数据分辨率更高时落盘覆盖：归一键
+                // 下磁盘只保留一份最高分辨率数据。
+                if fetchedLongEdge > fallbackLongEdge {
+                    try? data.write(to: fileURL, options: .atomic)
+                    if legacyKey != diskKey {
+                        try? FileManager.default.removeItem(at: legacyURL)
+                    }
+                }
+                Self.storeDominantColor(of: image, diskKey: diskKey, store: colorStore)
+                return (image, fetchedLongEdge, fallbackLongEdge)
+            }
+            // 网络失败：退回磁盘小图数据（糊图好过无图）。
+            if let storedData, let image = Self.decoded(data: storedData, maxPixelSize: bucket) {
+                Self.storeDominantColor(of: image, diskKey: diskKey, store: colorStore)
+                return (image, nil, storedLongEdge)
+            }
+            if let legacyData, let image = Self.decoded(data: legacyData, maxPixelSize: bucket) {
+                Self.storeDominantColor(of: image, diskKey: diskKey, store: colorStore)
+                return (image, nil, legacyLongEdge)
+            }
+            return (nil, nil, fallbackLongEdge)
         }
         inflight[key] = task
         let result = await task.value
         inflight[key] = nil
-        if let result {
-            memory.setObject(result, forKey: key as NSString,
-                             cost: Self.pixelCost(of: result))
+        // 拉到的原图不比磁盘已有更大：标记已达最大
+        // 分辨率，后续请求直接用磁盘数据，不再为凑
+        // 档位重复拉网络。
+        if let fetched = result.fetchedLongEdge, fetched <= result.storedLongEdge {
+            maxedDiskKeys.insert(diskKey)
+        }
+        if let image = result.image {
+            memory.setObject(image, forKey: key as NSString,
+                             cost: Self.pixelCost(of: image))
             // 磁盘修剪计数（build130）：磁盘命中也计
             // 数只会让检查略提前，修剪本身幂等。
             noteDiskWrite()
+            return image
         }
-        return result
+        return nil
+    }
+
+    /// LRU 近似（build130 复核 P3-14）：磁盘命中时把
+    /// 修改时间刷到现在（仅当已超过一天，避免每次
+    /// 读都写元数据），按修改时间淘汰时常读旧图
+    /// 不被误杀。
+    private nonisolated static func touchDiskFile(_ fileURL: URL) {
+        if let modified = (try? fileURL.resourceValues(
+            forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+           Date().timeIntervalSince(modified) > 86_400 {
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date()], ofItemAtPath: fileURL.path)
+        }
+    }
+
+    /// 图片数据长边像素（只读文件头，不解码位图）：
+    /// 归一键下判断磁盘数据分辨率是否够请求档。
+    private nonisolated static func pixelLongEdge(of data: Data) -> Int? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as NSDictionary?,
+              let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
+              let height = properties[kCGImagePropertyPixelHeight] as? NSNumber else { return nil }
+        return max(width.intValue, height.intValue)
+    }
+
+    /// 主色提取（#137）：已提取过直接跳过；新解码图
+    /// 降采样到 8x8 取平均色，成本可忽略。
+    private nonisolated static func storeDominantColor(
+        of image: PlatformImage, diskKey: String, store: DominantColorStore
+    ) {
+        guard store.color(forKey: diskKey) == nil,
+              let color = dominantColor(of: image) else { return }
+        store.store(color, forKey: diskKey)
+    }
+
+    private nonisolated static func dominantColor(of image: PlatformImage) -> DominantColorRGB? {
+        #if os(iOS)
+        guard let cgImage = image.cgImage else { return nil }
+        #else
+        var rect = CGRect(x: 0, y: 0, width: image.size.width, height: image.size.height)
+        guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return nil }
+        #endif
+        let width = 8
+        let height = 8
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        guard let context = CGContext(
+            data: &pixels, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var red = 0.0
+        var green = 0.0
+        var blue = 0.0
+        var count = 0.0
+        for index in stride(from: 0, to: pixels.count, by: 4) {
+            let alpha = Double(pixels[index + 3]) / 255
+            guard alpha > 0.05 else { continue }
+            // 预乘 alpha 还原（封面多为不透明图，alpha 为 1 时即原值）。
+            red += min(Double(pixels[index]) / 255 / alpha, 1)
+            green += min(Double(pixels[index + 1]) / 255 / alpha, 1)
+            blue += min(Double(pixels[index + 2]) / 255 / alpha, 1)
+            count += 1
+        }
+        guard count > 0 else { return nil }
+        return DominantColorRGB(red: red / count, green: green / count, blue: blue / count)
+    }
+
+    /// 占位主色（内存）：解码时顺带提取，未提取过
+    /// 返回 nil（占位走中性底色）。
+    nonisolated func cachedDominantColor(for url: URL) -> Color? {
+        guard let rgb = colorStore.color(forKey: Self.cacheKey(for: url, memo: keyMemo)) else { return nil }
+        return Color(red: rgb.red, green: rgb.green, blue: rgb.blue)
+    }
+
+    /// 视图加载身份键：归一键 + 解码档。同封面换
+    /// 尺寸 URL 但同档时身份不变，视图不重跑加载。
+    nonisolated func identityKey(for url: URL, maxPixelSize: Int? = nil) -> String {
+        let bucket = Self.bucket(maxPixelSize: maxPixelSize, url: url)
+        return Self.memoryKey(diskKey: Self.cacheKey(for: url, memo: keyMemo), bucket: bucket)
     }
 
     private nonisolated static func pixelCost(of image: PlatformImage) -> Int {
@@ -200,14 +380,24 @@ actor ImageCache {
     /// floods the connection pool.
     nonisolated static func prefetch(urls: [URL], maxPixelSize: Int? = nil) {
         guard !urls.isEmpty else { return }
+        // 内存已驻留与批内重复（同封面多尺寸归一后
+        // 同身份）直接跳过，滚动窗口高频调用不堆积
+        // 无效任务。
+        var seen = Set<String>()
+        let pending = urls.filter { url in
+            let identity = shared.identityKey(for: url, maxPixelSize: maxPixelSize)
+            guard seen.insert(identity).inserted else { return false }
+            return shared.cachedImage(for: url, maxPixelSize: maxPixelSize) == nil
+        }
+        guard !pending.isEmpty else { return }
         Task.detached(priority: .utility) {
             await withTaskGroup(of: Void.self) { group in
-                var iterator = urls.makeIterator()
+                var iterator = pending.makeIterator()
                 func enqueueNext() {
                     guard let url = iterator.next() else { return }
                     group.addTask { _ = await shared.image(for: url, maxPixelSize: maxPixelSize) }
                 }
-                for _ in 0..<min(4, urls.count) { enqueueNext() }
+                for _ in 0..<min(4, pending.count) { enqueueNext() }
                 for await _ in group { enqueueNext() }
             }
         }
@@ -218,7 +408,7 @@ actor ImageCache {
     /// `image(for:)` for disk/network loads.
     nonisolated func cachedImage(for url: URL, maxPixelSize: Int? = nil) -> PlatformImage? {
         let bucket = Self.bucket(maxPixelSize: maxPixelSize, url: url)
-        let key = Self.memoryKey(diskKey: Self.cacheKey(for: url), bucket: bucket)
+        let key = Self.memoryKey(diskKey: Self.cacheKey(for: url, memo: keyMemo), bucket: bucket)
         return memory.object(forKey: key as NSString)
     }
 
@@ -228,21 +418,11 @@ actor ImageCache {
     /// 只查内存、不触发加载。
     nonisolated func cachedImageVariant(for url: URL?) -> PlatformImage? {
         guard let url else { return nil }
-        // 内存键为 MD5(全串)@bucket：卡片以 384 声明 URL +
-        // maxPixelSize 480 加载，驻留键是 @480，只按 URL 声明
-        // 尺寸推导 bucket 必 miss——变体 × 档位小矩阵探查。
-        let base = url.absoluteString
-        var candidates = [url]
-        for size in [384, 256, 512, 160, 96] {
-            if let variant = base.resizedImageURL(size), variant != url {
-                candidates.append(variant)
-            }
-        }
-        for candidate in candidates {
-            for bucketSize in [480, 384, 256, 512, 160, 96] {
-                if let hit = cachedImage(for: candidate, maxPixelSize: bucketSize) {
-                    return hit
-                }
+        // 归一键后同封面各尺寸同键：只需按档位探查
+        // 内存驻留档位，大档优先（zoom 首帧更清晰）。
+        for bucketSize in [1024, 768, 512, 480, 384, 256, 160, 128, 96] {
+            if let hit = cachedImage(for: url, maxPixelSize: bucketSize) {
+                return hit
             }
         }
         return nil
@@ -255,6 +435,7 @@ actor ImageCache {
         memory.removeAllObjects()
         inflight.values.forEach { $0.cancel() }
         inflight.removeAll()
+        maxedDiskKeys.removeAll()
         // AppCacheManager may remove the now-empty disk directory while it
         // clears temporary files. Recreate it so the next image request can
         // write through the disk tier without waiting for a process restart.
@@ -289,9 +470,90 @@ actor ImageCache {
         #endif
     }
 
-    private nonisolated static func cacheKey(for url: URL) -> String {
+    /// 归一缓存键（#137）：同封面不同尺寸 URL 归一到
+    /// 同一磁盘条目。去掉尺寸参数（网易云 param=WxH、
+    /// 通用 w/h/width/height/size 数字参数）、QQ 路径
+    /// 尺寸令牌（R300x300M）与整段 WxH 尺寸段；其余
+    /// 路径与参数原样保留，图片身份不变。结果按 URL
+    /// 全串备忘，行渲染期同步查缓存零重复处理。
+    private nonisolated static func cacheKey(for url: URL, memo: CacheKeyMemo) -> String {
+        if let cached = memo.value(for: url.absoluteString) { return cached }
+        let digest = Insecure.MD5.hash(data: Data(normalizedKeyString(for: url).utf8))
+        let key = digest.map { String(format: "%02x", $0) }.joined()
+        memo.store(key, for: url.absoluteString)
+        return key
+    }
+
+    /// 旧版键（全 URL MD5）：只供遗留磁盘文件迁移读取。
+    private nonisolated static func legacyCacheKey(for url: URL) -> String {
         let digest = Insecure.MD5.hash(data: Data(url.absoluteString.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func normalizedKeyString(for url: URL) -> String {
+        let absolute = url.absoluteString
+        var main = absolute
+        var fragment = ""
+        if let hashIndex = absolute.firstIndex(of: "#") {
+            main = String(absolute[..<hashIndex])
+            fragment = String(absolute[hashIndex...])
+        }
+        var base = main
+        var queryItems: [String] = []
+        if let queryIndex = main.firstIndex(of: "?") {
+            base = String(main[..<queryIndex])
+            let query = main[main.index(after: queryIndex)...]
+            queryItems = query.split(separator: "&", omittingEmptySubsequences: true)
+                .map(String.init)
+                .filter { !isSizeQueryItem($0) }
+        }
+        let path = normalizedPath(base)
+        if queryItems.isEmpty {
+            return path + fragment
+        }
+        return path + "?" + queryItems.joined(separator: "&") + fragment
+    }
+
+    private nonisolated static func isSizeQueryItem(_ item: String) -> Bool {
+        guard let equals = item.firstIndex(of: "=") else { return false }
+        let name = item[..<equals]
+        let value = item[item.index(after: equals)...]
+        if name == "param" {
+            let parts = value.split(separator: "y")
+            return parts.count == 2
+                && parts.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isNumber } }
+        }
+        if name == "w" || name == "h" || name == "width" || name == "height" || name == "size" {
+            return !value.isEmpty && value.allSatisfy { $0.isNumber }
+        }
+        return false
+    }
+
+    private nonisolated static func normalizedPath(_ base: String) -> String {
+        var result = base.replacingOccurrences(
+            of: "R[0-9]+x[0-9]+M", with: "RM", options: .regularExpression)
+        result = result.split(separator: "/", omittingEmptySubsequences: false)
+            .map { segment -> String in
+                let text = String(segment)
+                if isSizeToken(text) { return "WxH" }
+                if let dot = text.firstIndex(of: ".") {
+                    let stem = text[..<dot]
+                    if isSizeToken(String(stem)) {
+                        return "WxH" + String(text[dot...])
+                    }
+                }
+                return text
+            }
+            .joined(separator: "/")
+        return result
+    }
+
+    private nonisolated static func isSizeToken(_ text: String) -> Bool {
+        let parts = text.split(separator: "x")
+        guard parts.count == 2 else { return false }
+        return parts.allSatisfy { part in
+            (2...4).contains(part.count) && part.allSatisfy { $0.isNumber }
+        }
     }
 }
 
@@ -309,7 +571,7 @@ struct CachedAsyncImage<Placeholder: View>: View {
     @State private var loadedKey: String?
 
     private var loadKey: String {
-        "\(url?.absoluteString ?? "")#\(maxPixelSize ?? 0)"
+        url.map { ImageCache.shared.identityKey(for: $0, maxPixelSize: maxPixelSize) } ?? ""
     }
     /// 内存命中不播淡入（审计 #5c）：快速滚动时大量并发
     /// 淡入动画叠加是帧成本；只有网络/磁盘新解码才淡入。
@@ -323,9 +585,15 @@ struct CachedAsyncImage<Placeholder: View>: View {
         self.placeholder = placeholder
         // Seed from the in-memory cache so a re-created view (for example the
         // iOS 26 tab accessory after a tab switch) shows artwork immediately.
-        let seeded = url.flatMap { ImageCache.shared.cachedImage(for: $0, maxPixelSize: maxPixelSize) }
+        // Exact bucket first; any resident bucket seeds as a stand-in and
+        // the task below upgrades it to the exact bucket without a
+        // placeholder flash.
+        let exact = url.flatMap { ImageCache.shared.cachedImage(for: $0, maxPixelSize: maxPixelSize) }
+        let seeded = exact ?? url.flatMap { ImageCache.shared.cachedImageVariant(for: $0) }
         _image = State(initialValue: seeded)
-        _loadedKey = State(initialValue: seeded == nil ? nil : "\(url?.absoluteString ?? "")#\(maxPixelSize ?? 0)")
+        _loadedKey = State(initialValue: exact == nil
+            ? nil
+            : url.map { ImageCache.shared.identityKey(for: $0, maxPixelSize: maxPixelSize) })
     }
 
     var body: some View {
@@ -355,9 +623,15 @@ struct CachedAsyncImage<Placeholder: View>: View {
                 loadedKey = loadKey
                 return
             }
+            // Stand-in from another bucket while the exact bucket decodes:
+            // size swaps and zoom first frames never flash the placeholder.
+            if image == nil, let variant = ImageCache.shared.cachedImageVariant(for: url) {
+                revealAnimated = false
+                image = variant
+            }
             if let cached = await ImageCache.shared.image(for: url, maxPixelSize: maxPixelSize) {
                 guard !Task.isCancelled else { return }
-                revealAnimated = true
+                revealAnimated = image == nil
                 image = cached
                 loadedKey = loadKey
             }
@@ -371,7 +645,14 @@ extension CachedAsyncImage where Placeholder == AnyView {
         self.init(url: url, animated: animated, maxPixelSize: maxPixelSize) {
             AnyView(
                 ZStack {
-                    Rectangle().fill(.quaternary.opacity(0.5))
+                    // 主色占位（#137）：提取过主色的封面
+                    // 以柔和主色打底，滚动中不闪灰块；
+                    // 未提取时走原中性底色。
+                    if let color = url.flatMap({ ImageCache.shared.cachedDominantColor(for: $0) }) {
+                        Rectangle().fill(color.opacity(0.45))
+                    } else {
+                        Rectangle().fill(.quaternary.opacity(0.5))
+                    }
                     Image(systemName: "music.note")
                         .font(.system(size: 20, weight: .medium))
                         .foregroundStyle(.quaternary)

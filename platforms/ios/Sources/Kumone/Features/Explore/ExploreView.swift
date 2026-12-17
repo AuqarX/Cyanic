@@ -1381,6 +1381,7 @@ struct DiscoverView: View {
     /// 与真实板块等高的占位（#123）：标题用真实文案，内容区
     /// 骨架高度与真实板块一致，数据落地原地替换不跳动。
     private func shelfPlaceholder(title: LocalizedStringKey, contentHeight: CGFloat) -> some View {
+        SkeletonTimelineScope {
         VStack(alignment: .leading, spacing: 4) {
             HomeSectionHeader(title: title, platforms: [home.activePlatform])
             SkeletonView(cornerRadius: Theme.Radius.standard)
@@ -1388,9 +1389,11 @@ struct DiscoverView: View {
                 .padding(.horizontal, Theme.Layout.contentInset)
                 .padding(.vertical, 4)
         }
+        }
     }
 
     private var chartsPlaceholder: some View {
+        SkeletonTimelineScope {
         VStack(alignment: .leading, spacing: 4) {
             HomeSectionHeader(title: "排行榜", platforms: [home.activePlatform])
             SkeletonView(cornerRadius: Theme.Radius.standard)
@@ -1398,9 +1401,11 @@ struct DiscoverView: View {
                 .padding(.horizontal, Theme.Layout.contentInset)
                 .padding(.vertical, 4)
         }
+        }
     }
 
     private var plazaPlaceholder: some View {
+        SkeletonTimelineScope {
         VStack(alignment: .leading, spacing: 12) {
             HomeSectionHeader(title: "歌单广场", platforms: [model.platform])
             // build130：占位与新分类玻璃横条同形（整条
@@ -1416,6 +1421,7 @@ struct DiscoverView: View {
             SkeletonView(cornerRadius: Theme.Radius.standard)
                 .frame(height: 200)
                 .padding(.horizontal, Theme.Layout.contentInset)
+        }
         }
     }
 
@@ -1486,12 +1492,15 @@ struct DiscoverView: View {
         // 滚动帧重算）。
         .tabRootHeader(title: "发现")
         .refreshable {
+            // 三路并行（#137 A8）：广场/主页/动态同时启动，
+            // 转圈时长取三者最长而非串行之和。
             async let plaza: Void = model.refresh()
+            async let dynamics: Void = loadDynamics(force: true)
             await home.reload(loggedIn: account.isLoggedIn,
                               mode: settings.homeRecommendationMode,
                               platform: settings.homeRecommendationPlatform)
             await plaza
-            await loadDynamics(force: true)
+            await dynamics
         }
         .task(id: "\(settings.homeRecommendationMode.rawValue)-\(settings.homeRecommendationPlatform.rawValue)") {
             // 首帧只渲染占位，下一帧挂载重板块（#123）：
@@ -1599,7 +1608,7 @@ struct DiscoverView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .aspectRatio(1.77, contentMode: .fit)
                 .containerRelativeFrame(.horizontal) { length, _ in
-                    min(max(length - Theme.Layout.contentInset * 2 - 20, 0), 560)
+                    min(max(length - Theme.Layout.contentInset * 2 - 44, 0), 560)
                 }
                 .padding(.leading, Theme.Layout.contentInset)
                 .padding(.vertical, 4)
@@ -1610,7 +1619,7 @@ struct DiscoverView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .aspectRatio(1.77, contentMode: .fit)
                     .containerRelativeFrame(.horizontal) { length, _ in
-                        min(max(length - Theme.Layout.contentInset * 2 - 20, 0), 560)
+                        min(max(length - Theme.Layout.contentInset * 2 - 44, 0), 560)
                     }
                     .padding(.leading, Theme.Layout.contentInset)
                     .padding(.vertical, 4)
@@ -1626,8 +1635,9 @@ struct DiscoverView: View {
     private var dynamicsRail: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 12) {
-                ForEach(filteredDynamics) { item in
+                ForEach(Array(filteredDynamics.enumerated()), id: \.element.id) { index, item in
                     dynamicCard(item)
+                        .onAppear { prefetchDynamicsWindow(from: index) }
                 }
             }
             .scrollTargetLayout()
@@ -1638,20 +1648,32 @@ struct DiscoverView: View {
         .compatScrollClipDisabled()
     }
 
+    /// 动态横幅窗口预取（#137）：横幅近一屏一卡，
+    /// 当前卡之后 4 张提前进缓存，横滑不闪块。
+    private func prefetchDynamicsWindow(from index: Int) {
+        let window = filteredDynamics.dropFirst(index + 1).prefix(4)
+        let urls = window.compactMap { $0.coverURL?.resizedImageURL(1024) }
+        ImageCache.prefetch(urls: urls, maxPixelSize: 1024)
+    }
+
     @ViewBuilder
     private func dynamicCard(_ item: MusicDynamicItem) -> some View {
         let body = DynamicCardBody(item: item)
         Group {
-            if let destination = item.destination {
-                NavigationLink(value: destination) { body }
-                    .buttonStyle(.plain)
-            } else if let track = item.track {
+            // 点按去向与卡面类型标一致（#137 A10）：新歌
+            // 卡直接播放、新专辑卡进专辑页。此前单曲卡
+            // 带专辑 destination 几乎恒走导航，少数才播放。
+            if item.kind == .song, let track = item.track {
                 Button {
                     player.play(tracks: filteredDynamics.compactMap(\.track),
                                 source: .none, startAt: track, context: nil)
                 } label: { body }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text(verbatim: "播放 \(item.title)"))
+            } else if let destination = item.destination {
+                NavigationLink(value: destination) { body }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: "专辑 \(item.title)"))
             }
         }
         .modifier(DynamicCardMenu(item: item))
@@ -1719,6 +1741,18 @@ struct DiscoverView: View {
                         .background(.black.opacity(0.35), in: Circle())
                         .padding(10)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    // 新歌卡点按即播放（#137 A10）：右下播放
+                    // 徽标明示去向，与新专辑卡的导航去向区分。
+                    if item.kind == .song {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(8)
+                            .background(.black.opacity(0.35), in: Circle())
+                            .padding(10)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                            .accessibilityHidden(true)
+                    }
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .clipped()
@@ -1732,8 +1766,11 @@ struct DiscoverView: View {
             }
             .aspectRatio(1.77, contentMode: .fit)
             .containerRelativeFrame(.horizontal) { length, _ in
-                // length 已扣除轨的 contentMargins，再留 20pt 给下一卡露边。
-                min(max(length - 20, 0), 560)
+                // length 已扣除轨的 contentMargins，再留 44pt
+                // 给下一卡露边（#137 A10：扣除 12pt 卡间距
+                // 后下一卡露约 32pt，横滑可发现；此前留
+                // 20pt 只露约 8pt）。
+                min(max(length - 44, 0), 560)
             }
         }
     }
@@ -2091,19 +2128,40 @@ struct DiscoverView: View {
             HomeSectionHeader(title: "新歌首发", platforms: [home.activePlatform])
             HorizontalShelfRow(rowHeight: 196) {
                 if isNetEaseCharts {
-                    ForEach(filteredNewAlbums) { album in
+                    ForEach(Array(filteredNewAlbums.enumerated()), id: \.element.id) { index, album in
                         netEaseAlbumCard(album)
+                            .onAppear { prefetchNewReleaseWindow(from: index) }
                     }
                 } else if !filteredLXNewAlbums.isEmpty {
-                    ForEach(filteredLXNewAlbums) { album in
+                    ForEach(Array(filteredLXNewAlbums.enumerated()), id: \.element.id) { index, album in
                         lxAlbumCard(album)
+                            .onAppear { prefetchNewReleaseWindow(from: index) }
                     }
                 } else {
-                    ForEach(filteredLXNewSongs, id: \.playbackKey) { track in
+                    ForEach(Array(filteredLXNewSongs.enumerated()), id: \.element.playbackKey) { index, track in
                         lxNewSongCard(track)
+                            .onAppear { prefetchNewReleaseWindow(from: index) }
                     }
                 }
             }
+        }
+    }
+
+    /// 新歌首发窗口预取（#137）：当前卡之后 12 张
+    /// 封面提前进缓存，横滑不闪块。
+    private func prefetchNewReleaseWindow(from index: Int) {
+        if isNetEaseCharts {
+            let urls = filteredNewAlbums.dropFirst(index + 1).prefix(12)
+                .compactMap { $0.picUrl?.resizedImageURL(480) }
+            ImageCache.prefetch(urls: urls, maxPixelSize: 480)
+        } else if !filteredLXNewAlbums.isEmpty {
+            let urls = filteredLXNewAlbums.dropFirst(index + 1).prefix(12)
+                .compactMap { $0.coverURL?.resizedImageURL(480) }
+            ImageCache.prefetch(urls: urls, maxPixelSize: 480)
+        } else {
+            let urls = filteredLXNewSongs.dropFirst(index + 1).prefix(12)
+                .compactMap { $0.album.picUrl?.resizedImageURL(480) }
+            ImageCache.prefetch(urls: urls, maxPixelSize: 480)
         }
     }
 
@@ -2299,8 +2357,8 @@ struct DiscoverView: View {
                     .collectionContextMenu(plazaMenuModel(item))
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                     .onAppear {
+                        prefetchPlazaCovers(from: index)
                         if index >= filteredPlazaItems.count - 8 {
-                            prefetchPlazaCovers(from: index)
                             model.loadMore()
                         }
                     }
@@ -2371,15 +2429,16 @@ struct DiscoverView: View {
 
     private func prefetchPlazaCovers() {
         // 首屏两屏量（build130）：网格双列，一屏约
-        // 8 张，预取 24 张覆盖首屏加下一屏。
-        ImageCache.prefetch(urls: model.items.prefix(24).compactMap(\.coverURL), maxPixelSize: 512)
+        // 8 张，预取 24 张覆盖首屏加下一屏。按展示
+        // 口径（过滤后）取，与网格下标同源。
+        ImageCache.prefetch(urls: filteredPlazaItems.prefix(24).compactMap(\.coverURL), maxPixelSize: 512)
     }
 
-    /// 下一屏封面预加载（build130）：滑到尾部预取
-    /// 区时把后续 16 张封面提前进缓存（图片管线
-    /// 自带并发上限与在途合并），快速下滑不白块。
+    /// 滚动窗口预取（#137）：每格出现时把后续 24 张
+    /// 封面提前进缓存（图片管线自带并发上限、在途
+    /// 合并与内存跳过），中段快速下滑也不白块。
     private func prefetchPlazaCovers(from index: Int) {
-        let upcoming = model.items.dropFirst(index).prefix(16)
+        let upcoming = filteredPlazaItems.dropFirst(index + 1).prefix(24)
         ImageCache.prefetch(urls: upcoming.compactMap(\.coverURL), maxPixelSize: 512)
     }
 
@@ -2394,21 +2453,22 @@ struct DiscoverView: View {
             HomeSectionHeader(title: "热门歌手", platforms: [home.activePlatform])
             HorizontalShelfRow(rowHeight: 108) {
                 if isNetEaseCharts {
-                    ForEach(home.topArtists) { artist in
-                        NavigationLink(value: Destination.artist(artist.id)) {
+                    ForEach(Array(home.topArtists.enumerated()), id: \.element.id) { index, artist in
+                        NavigationLink(value: Destination.artist(artist.id, seedName: artist.name, seedAvatarURL: artist.picUrl?.resizedImageURL(512))) {
                             ArtistCircleCell(
                                 name: artist.name,
                                 avatarURL: artist.picUrl?.resizedImageURL(256),
                                 subtitle: artist.musicSize > 0 ? "\(artist.musicSize) 首歌曲" : nil,
-                                zoomSourceID: Destination.artist(artist.id).zoomSourceID
+                                zoomSourceID: Destination.artist(artist.id, seedName: nil, seedAvatarURL: nil).zoomSourceID
                             )
                             .equatable()
                         }
                         .buttonStyle(.plain)
                         .artistContextMenu(netEaseArtistMenuModel(artist))
+                        .onAppear { prefetchHotArtistWindow(from: index) }
                     }
                 } else {
-                    ForEach(home.lxHotArtists) { artist in
+                    ForEach(Array(home.lxHotArtists.enumerated()), id: \.element.id) { index, artist in
                         let destination = Destination.lxArtist(
                             source: artist.source, name: artist.name,
                             avatarURL: artist.avatarURL,
@@ -2424,9 +2484,24 @@ struct DiscoverView: View {
                         }
                         .buttonStyle(.plain)
                         .artistContextMenu(lxArtistMenuModel(artist, destination: destination))
+                        .onAppear { prefetchHotArtistWindow(from: index) }
                     }
                 }
             }
+        }
+    }
+
+    /// 热门歌手窗口预取（#137）：当前格之后 12 个
+    /// 头像提前进缓存，横滑不闪块。
+    private func prefetchHotArtistWindow(from index: Int) {
+        if isNetEaseCharts {
+            let urls = home.topArtists.dropFirst(index + 1).prefix(12)
+                .compactMap { $0.picUrl?.resizedImageURL(256) }
+            ImageCache.prefetch(urls: urls, maxPixelSize: 256)
+        } else {
+            let urls = home.lxHotArtists.dropFirst(index + 1).prefix(12)
+                .compactMap { $0.avatarURL?.resizedImageURL(256) }
+            ImageCache.prefetch(urls: urls, maxPixelSize: 256)
         }
     }
 
@@ -2446,7 +2521,7 @@ struct DiscoverView: View {
         ArtistMenuModel(
             name: artist.name,
             avatarURL: artist.picUrl?.resizedImageURL(256),
-            destination: .artist(artist.id),
+            destination: .artist(artist.id, seedName: artist.name, seedAvatarURL: artist.picUrl?.resizedImageURL(512)),
             platform: .wy,
             artistID: String(artist.id),
             isFollowed: {
@@ -2611,12 +2686,37 @@ private struct ToplistCard: View {
 
 struct ToplistsView: View {
     @State private var toplists: [ToplistItem] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var hasLoaded = false
 
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                ToplistGrid(toplists: toplists)
-                    .padding(Theme.Layout.contentInset)
+                // 加载/错误/空态兜底（#137 A11）：接口
+                // 失败不再整页空白，错误态给重试入口。
+                if !toplists.isEmpty {
+                    ToplistGrid(toplists: toplists)
+                        .padding(Theme.Layout.contentInset)
+                } else if isLoading || !hasLoaded {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在加载排行榜…")
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 300)
+                } else if let errorMessage {
+                    ErrorStateView(message: errorMessage) {
+                        Task { await loadToplists() }
+                    }
+                    .frame(minHeight: 300)
+                } else {
+                    EmptyStateView(icon: "chart.bar",
+                                   title: "暂无排行榜",
+                                   subtitle: "下拉刷新，或稍后再来看看")
+                        .frame(minHeight: 300)
+                }
                 PlayerClearanceSpacer()
             }
         }
@@ -2625,9 +2725,30 @@ struct ToplistsView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .task {
-            if toplists.isEmpty {
-                toplists = (try? await NeteaseAPI.toplists()) ?? []
+            if !hasLoaded {
+                await loadToplists()
             }
         }
+        .refreshable { await loadToplists() }
+    }
+
+    @MainActor
+    private func loadToplists() async {
+        isLoading = true
+        errorMessage = nil
+        do {
+            toplists = try await NeteaseAPI.toplists()
+        } catch is CancellationError {
+            isLoading = false
+            return
+        } catch {
+            if Task.isCancelled {
+                isLoading = false
+                return
+            }
+            errorMessage = error.localizedDescription
+        }
+        hasLoaded = true
+        isLoading = false
     }
 }

@@ -35,7 +35,7 @@ extension EnvironmentValues {
 }
 
 struct PlayerChromeModifier: ViewModifier {
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     let detailWidth: CGFloat
 
     func body(content: Content) -> some View {
@@ -47,12 +47,12 @@ struct PlayerChromeModifier: ViewModifier {
             .overlay(alignment: .trailing) {
                 rightPanel
             }
-            .animation(AppAnimation.standard, value: playback.activePanel)
+            .animation(AppAnimation.standard, value: chrome.activePanel)
     }
 
     @ViewBuilder
     private var rightPanel: some View {
-        if let panel = playback.activePanel {
+        if let panel = chrome.activePanel {
             Group {
                 switch panel {
                 case .lyrics:
@@ -104,7 +104,10 @@ enum Destination: Hashable {
     case album(Int)
     case lxAlbum(source: LXCatalogPlatform, id: String?, name: String,
                  artistName: String, coverURL: String?)
-    case artist(Int)
+    /// 种子名/头像（#137 C9）：入口卡片携带，歌手页
+    /// 首帧即有 Hero；种子为 nil 时歌手页保持转圈
+    /// 态。zoom 源 ID 只认 id，种子不影响转场登记。
+    case artist(Int, seedName: String?, seedAvatarURL: URL?)
     case lxArtist(source: LXCatalogPlatform, name: String, avatarURL: String?, artistID: String?)
     case daily
     case accountSync
@@ -149,7 +152,7 @@ enum Destination: Hashable {
             return "album|wy|\(id)"
         case .lxAlbum(let source, let id, let name, _, _):
             return "album|\(source.rawValue)|\(id ?? "name|\(name)")"
-        case .artist(let id):
+        case .artist(let id, _, _):
             return "artist|wy|\(id)"
         case .lxArtist(let source, let name, _, let artistID):
             return "artist|\(source.rawValue)|\(artistID ?? "name|\(name)")"
@@ -551,8 +554,8 @@ struct AppDestinationsView<Content: View>: View {
             LXAlbumDetailView(source: source, albumID: id, albumName: name,
                               artistName: artistName, coverURL: coverURL)
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
-        case .artist(let id):
-            ArtistDetailView(artistID: id)
+        case .artist(let id, let seedName, let seedAvatarURL):
+            ArtistDetailView(artistID: id, seedName: seedName, seedAvatarURL: seedAvatarURL)
                 .libraryZoomTransition(destination.zoomSourceID, in: libraryZoomNamespace)
         case .lxArtist(let source, let name, let avatarURL, let artistID):
             LXArtistDetailView(source: source, artistName: name, avatarURL: avatarURL,
@@ -665,20 +668,20 @@ struct AppDestinationsView<Content: View>: View {
                 title: title,
                 albums: albums,
                 backgroundURL: backgroundURL,
-                artistDestination: .artist(artistID),
+                artistDestination: .artist(artistID, seedName: nil, seedAvatarURL: backgroundURL),
                 totalCount: totalCount,
                 seedRawOffset: seedRawOffset,
                 pageLoader: { offset in
                     // 完整专辑页续拉（build128）：官方
                     // /artist/album 按原始条数推进偏移，
-                    // 本分类（专辑 size>1 / EP 与单曲
-                    // size<=1）过滤后累积，more=false
-                    // 或空页判耗尽。
+                    // 本分类（#137 C7：官方 subType 分类
+                    // isEPOrSingle，与歌手页同源）过滤后
+                    // 累积，more=false 或空页判耗尽。
                     do {
                         let result = try await NeteaseAPI.artistAlbums(
                             id: artistID, limit: 100, offset: offset)
                         let filtered: [AlbumSummary] = result.hotAlbums.filter {
-                            epOnly ? $0.size <= 1 : $0.size > 1
+                            epOnly ? $0.isEPOrSingle : !$0.isEPOrSingle
                         }
                         return (filtered, nil,
                                 result.hotAlbums.isEmpty || !(result.more ?? false),

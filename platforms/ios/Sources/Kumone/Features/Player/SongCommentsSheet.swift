@@ -16,6 +16,11 @@ struct SongCommentsSheet: View {
     @Environment(\.openLogin) private var openLogin
     @State private var hotComments: [DisplayComment] = []
     @State private var latestComments: [DisplayComment] = []
+    /// 两段各自的加载失败标记（#137 F4-11）：一段
+    /// 失败不拖垮另一段，选中段失败时明确提示
+    /// 并给重试，不回退另一段数据冒充。
+    @State private var hotLoadFailed = false
+    @State private var latestLoadFailed = false
     @State private var sort: Sort = .hot
     @State private var isLoading = true
     @State private var error: String?
@@ -30,10 +35,31 @@ struct SongCommentsSheet: View {
     @State private var showWebComment = false
     @State private var needsWebComment = false
 
+    /// 当前选中段的评论（#137 F4-11）：选中段为空
+    /// 就如实为空，不再静默回退另一段数据造成
+    /// 标签与内容脱钩；空段在界面明确提示。
     private var visibleComments: [DisplayComment] {
-        let selected = sort == .hot ? hotComments : latestComments
-        if !selected.isEmpty { return selected }
-        return sort == .hot ? latestComments : hotComments
+        sort == .hot ? hotComments : latestComments
+    }
+
+    private var visibleLoadFailed: Bool {
+        sort == .hot ? hotLoadFailed : latestLoadFailed
+    }
+
+    private var otherSegmentHasComments: Bool {
+        sort == .hot ? !latestComments.isEmpty : !hotComments.isEmpty
+    }
+
+    private var emptySegmentTitle: String {
+        if hotComments.isEmpty, latestComments.isEmpty { return "暂无评论" }
+        return sort == .hot ? "暂无热门评论" : "暂无最新评论"
+    }
+
+    private var emptySegmentDetail: String {
+        if otherSegmentHasComments {
+            return "另一排序下有评论，可切换上方分段查看"
+        }
+        return "这首歌还没有评论"
     }
 
     var body: some View {
@@ -43,16 +69,18 @@ struct SongCommentsSheet: View {
                     ProgressView("正在加载评论")
                 } else if let error {
                     VStack(spacing: 14) {
-                        emptyState(title: "评论加载失败", detail: error, icon: "wifi.exclamationmark")
+                        emptyState(title: "评论加载失败",
+                                   detail: ErrorStateView.friendlyPresentation(for: error).text,
+                                   icon: "wifi.exclamationmark")
                         Button("重新加载") { retryToken += 1 }
                             .buttonStyle(.borderedProminent)
                     }
-                } else if visibleComments.isEmpty {
-                    emptyState(title: "暂无评论", detail: nil, icon: "text.bubble")
                 } else {
                     VStack(spacing: 0) {
                         // 系统液态玻璃分段滑块（与资料库/搜索分类同款）：
                         // 可点选可拖动、松手吸附，两段等宽。
+                        // 加载成功后恒显示：选中段为空/失败
+                        // 时用户仍可切换另一段（#137 F4-11）。
                         Picker("评论排序", selection: $sort) {
                             ForEach(Sort.allCases) { item in
                                 Text(item.title).tag(item)
@@ -70,6 +98,19 @@ struct SongCommentsSheet: View {
                                 .padding(.horizontal)
                         }
 
+                        if visibleLoadFailed {
+                            VStack(spacing: 14) {
+                                emptyState(title: sort == .hot ? "热门评论加载失败" : "最新评论加载失败",
+                                           detail: "请检查网络后重试",
+                                           icon: "wifi.exclamationmark")
+                                Button("重新加载") { retryToken += 1 }
+                                    .buttonStyle(.borderedProminent)
+                            }
+                        } else if visibleComments.isEmpty {
+                            emptyState(title: emptySegmentTitle,
+                                       detail: emptySegmentDetail,
+                                       icon: "text.bubble")
+                        } else {
                         List(visibleComments) { comment in
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(alignment: .firstTextBaseline) {
@@ -99,6 +140,7 @@ struct SongCommentsSheet: View {
                         .listStyle(.plain)
                         .scrollContentBackground(.hidden)
                         .animation(.easeInOut(duration: 0.2), value: sort)
+                        }
                     }
                 }
             }
@@ -207,7 +249,7 @@ struct SongCommentsSheet: View {
 
     private func refreshComments() async {
         await loadComments()
-        if error != nil {
+        if error != nil || hotLoadFailed || latestLoadFailed {
             FeedbackCenter.shared.show("评论刷新失败", kind: .failure)
         } else {
             FeedbackCenter.shared.show("已刷新", kind: .success)
@@ -219,6 +261,8 @@ struct SongCommentsSheet: View {
         error = nil
         hotComments = []
         latestComments = []
+        hotLoadFailed = false
+        latestLoadFailed = false
         metadataNotice = nil
         postStatusIsError = false
         needsWebComment = false
@@ -230,13 +274,40 @@ struct SongCommentsSheet: View {
             let neteaseID = try await resolveNeteaseSongID(sourceIsNetease: sourceIsNetease)
             neteaseSongID = neteaseID
 
-            // 一次拉取同时带热门与最新两组，切换分段只换展示不重拉。
-            let response = try await NeteaseAPI.comments(
-                for: neteaseID,
-                order: .hot
-            )
-            hotComments = uniqueComments((response.topComments + response.hotComments).map(DisplayComment.init))
-            latestComments = uniqueComments(response.comments.map(DisplayComment.init))
+            // 热门/最新各走各的请求（#137 F4-11）：
+            // 热门段取 orderType=1 响应的置顶+热门
+            // （口径与改前一致），最新段取 orderType=2
+            // 响应的 comments。此前只发 orderType=1
+            // 并把其 comments 标作最新——MeloX 原
+            // 实现不带 orderType 时 comments 为最新
+            // 序，但带 orderType=1 后是否仍为时间序
+            // 未经接口实测；分开请求后每段排序只由
+            // 自身 orderType 决定，不再跨段借数据。
+            // 两段并发拉取，切换分段只换展示不重拉；
+            // 一段失败只标记该段，两段全失败才整页报错。
+            async let hotResponse = NeteaseAPI.comments(for: neteaseID, order: .hot)
+            async let latestResponse = NeteaseAPI.comments(for: neteaseID, order: .latest)
+            var hotError: Error?
+            var latestError: Error?
+            do {
+                let response = try await hotResponse
+                hotComments = uniqueComments((response.topComments + response.hotComments).map(DisplayComment.init))
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                hotError = error
+            }
+            do {
+                let response = try await latestResponse
+                latestComments = uniqueComments(response.comments.map(DisplayComment.init))
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                latestError = error
+            }
+            if let hotError, latestError != nil {
+                throw hotError
+            }
+            hotLoadFailed = hotError != nil
+            latestLoadFailed = latestError != nil
             if !sourceIsNetease {
                 metadataNotice = "当前歌曲来自 \(LXCatalogPlatform.displayName(for: source))；评论和发表评论均使用网易云。"
             }

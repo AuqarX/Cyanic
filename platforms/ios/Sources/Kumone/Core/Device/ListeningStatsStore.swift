@@ -95,7 +95,53 @@ final class ListeningStatsStore: ObservableObject {
             .dropFirst()
             .sink { [weak self] _ in self?.countPlay() }
             .store(in: &bag)
+        // 后台节流（#137 P5）：刷盘 Timer 间隔随场景
+        // 切换——前台 15 秒、后台 60 秒，后台不再每
+        // 15 秒唤醒主运行循环。进后台先强制落盘一
+        // 次（防挂起/被杀丢累计），回前台立即落盘
+        // 刷新卡片数字再恢复 15 秒。
+        NotificationCenter.default.publisher(
+            for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.sceneBackgrounded() }
+            }
+            .store(in: &bag)
+        NotificationCenter.default.publisher(
+            for: UIApplication.willEnterForegroundNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.sceneForegrounded() }
+            }
+            .store(in: &bag)
         playingChanged(player.isPlaying)
+    }
+
+    private func sceneBackgrounded() {
+        guard segmentStart != nil else { return }
+        flush(continueSegment: true, forcePersist: true)
+        scheduleFlushTimer(interval: 60)
+    }
+
+    private func sceneForegrounded() {
+        guard segmentStart != nil else { return }
+        flush(continueSegment: true, forcePersist: true)
+        // willEnterForeground 时 applicationState 仍为
+        // 后台态，间隔按目标场景显式给，不现读状态。
+        scheduleFlushTimer(interval: 15)
+    }
+
+    /// 刷盘 Timer：前台 15 秒、后台 60 秒；容差为
+    /// 间隔的 20%，允许系统合并唤醒。累计按
+    /// segmentStart 时间差结算，间隔变化不影响
+    /// 计时精度。
+    private func scheduleFlushTimer(interval: TimeInterval? = nil) {
+        flushTimer?.invalidate()
+        let inBackground = UIApplication.shared.applicationState == .background
+        let interval: TimeInterval = interval ?? (inBackground ? 60 : 15)
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.flush(continueSegment: true) }
+        }
+        timer.tolerance = interval * 0.2
+        flushTimer = timer
     }
 
     private func countPlay() {
@@ -107,10 +153,7 @@ final class ListeningStatsStore: ObservableObject {
         if playing {
             guard segmentStart == nil else { return }
             segmentStart = ProcessInfo.processInfo.systemUptime
-            flushTimer?.invalidate()
-            flushTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.flush(continueSegment: true) }
-            }
+            scheduleFlushTimer()
         } else {
             flush(continueSegment: false)
             flushTimer?.invalidate()
@@ -118,7 +161,7 @@ final class ListeningStatsStore: ObservableObject {
         }
     }
 
-    private func flush(continueSegment: Bool) {
+    private func flush(continueSegment: Bool, forcePersist: Bool = false) {
         guard let start = segmentStart else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let delta = max(0, now - start)
@@ -127,9 +170,10 @@ final class ListeningStatsStore: ObservableObject {
         // Background: accumulate silently and persist at most
         // once a minute (240 → 60 main-runloop writes an hour,
         // no @Published churn while nobody can see the card).
-        // Pause and foreground flushes persist immediately.
+        // Pause, foreground and scene-transition flushes
+        // persist immediately.
         let inBackground = UIApplication.shared.applicationState == .background
-        if continueSegment, inBackground, now - lastPersistAt < 60 {
+        if continueSegment, inBackground, !forcePersist, now - lastPersistAt < 60 {
             return
         }
         lastPersistAt = now

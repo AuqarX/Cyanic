@@ -358,39 +358,42 @@ private struct MiniPlayerBarContent: View, Equatable {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder
+    /// F5-05：缓冲期保留暂停入口——按钮恒可点，
+    /// 缓冲指示以小转圈徽标与暂停/播放字形并存，
+    /// 不再整键替换为不可点的 ProgressView。
     private var playPauseButton: some View {
-        if isBuffering {
-            ProgressView()
-                .tint(ink)
-                .controlSize(.small)
-                .frame(width: playButtonWidth, height: controlButtonHeight)
-                .accessibilityLabel(Text(verbatim: L10n.string("ui.common.play")))
-        } else {
-            Button { guardedTap(onTogglePlayPause) } label: {
-                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                    .font(controlGlyphFont)
-                    .foregroundStyle(ink)
-                    .contentTransition(
-                        reduceMotion
-                            ? .identity
-                            : .symbolEffect(
-                                .replace.downUp.wholeSymbol,
-                                options: .speed(1.6)
-                            )
-                    )
-                    .frame(width: playButtonWidth, height: controlButtonHeight)
-                    .contentShape(.circle)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(
-                Text(
-                    verbatim: L10n.string(
-                        isPlaying ? "ui.player.pause" : "ui.common.play"
-                    )
+        Button { guardedTap(onTogglePlayPause) } label: {
+            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                .font(controlGlyphFont)
+                .foregroundStyle(ink)
+                .contentTransition(
+                    reduceMotion
+                        ? .identity
+                        : .symbolEffect(
+                            .replace.downUp.wholeSymbol,
+                            options: .speed(1.6)
+                        )
                 )
-            )
+                .frame(width: playButtonWidth, height: controlButtonHeight)
+                .contentShape(.circle)
+                .overlay(alignment: .topTrailing) {
+                    if isBuffering {
+                        ProgressView()
+                            .tint(ink)
+                            .controlSize(.mini)
+                            .offset(x: 4, y: 2)
+                            .accessibilityHidden(true)
+                    }
+                }
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            Text(
+                verbatim: isBuffering
+                    ? L10n.string(isPlaying ? "ui.player.pause" : "ui.common.play") + "，正在缓冲"
+                    : L10n.string(isPlaying ? "ui.player.pause" : "ui.common.play")
+            )
+        )
     }
 
     private var nextButton: some View {

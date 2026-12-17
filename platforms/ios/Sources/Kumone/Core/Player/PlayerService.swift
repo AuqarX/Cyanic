@@ -63,6 +63,15 @@ struct PlayContext: Codable, Hashable, Sendable {
     /// Zero for the fixed entry points, which have no id of their own.
     let id: Int
     let name: String
+    /// 平台与平台内 ID（#137 C10）：LX（QQ 等）歌单/
+    /// 专辑的 id 是字符串且与网易云数值 id 不同域，
+    /// 旧口径只能落 .recents 误归属。nil 表示网易云
+    /// 旧口径（按 id 走网易云接口重载）；非空时重载
+    /// 走 LXCatalogService 对应平台。album 另需
+    /// artistName 供官方曲目解析兜底匹配。
+    var platform: String? = nil
+    var providerID: String? = nil
+    var artistName: String? = nil
 
     static func playlist(id: Int, name: String) -> PlayContext {
         .init(kind: .playlist, id: id, name: name)
@@ -76,6 +85,21 @@ struct PlayContext: Codable, Hashable, Sendable {
         .init(kind: .artist, id: id, name: name)
     }
 
+    /// LX 歌单上下文（#137 C10）：与网易版同为
+    /// .playlist 归属，最近播放按平台+ID 重载。
+    static func lxPlaylist(platform: LXCatalogPlatform, id: String, name: String) -> PlayContext {
+        .init(kind: .playlist, id: Int(id) ?? 0, name: name,
+              platform: platform.rawValue, providerID: id)
+    }
+
+    /// LX 专辑上下文（#137 C10）：与网易版同为
+    /// .album 归属；id 可缺失（聚合遗留条目），
+    /// 重载时按专辑名+歌手名走官方曲目解析。
+    static func lxAlbum(platform: LXCatalogPlatform, id: String?, name: String, artistName: String) -> PlayContext {
+        .init(kind: .album, id: id.flatMap(Int.init) ?? 0, name: name,
+              platform: platform.rawValue, providerID: id, artistName: artistName)
+    }
+
     static var daily: PlayContext { .init(kind: .daily, id: 0, name: String(localized: "每日推荐")) }
     static var cloud: PlayContext { .init(kind: .cloud, id: 0, name: String(localized: "音乐云盘")) }
     static var recents: PlayContext { .init(kind: .recents, id: 0, name: String(localized: "最近播放")) }
@@ -83,14 +107,21 @@ struct PlayContext: Codable, Hashable, Sendable {
     static var fm: PlayContext { .init(kind: .fm, id: 0, name: String(localized: "私人漫游")) }
 
     /// Identity is the place, not its current title — a renamed playlist is
-    /// still the same entry in the recents list.
+    /// still the same entry in the recents list. LX places
+    /// (#137 C10) are identified by platform + provider
+    /// id: a QQ playlist and a NetEase playlist sharing
+    /// a numeric id are different places.
     static func == (lhs: PlayContext, rhs: PlayContext) -> Bool {
         lhs.kind == rhs.kind && lhs.id == rhs.id
+            && lhs.platform == rhs.platform
+            && lhs.providerID == rhs.providerID
     }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(kind)
         hasher.combine(id)
+        hasher.combine(platform)
+        hasher.combine(providerID)
     }
 }
 
@@ -449,7 +480,7 @@ final class PlayerService: ObservableObject {
         switch source {
         case "", "wy", "163", "netease", "neteasecloudmusic", "cloudmusic":
             return artist.id > 0
-                ? .artist(artist.id)
+                ? .artist(artist.id, seedName: artist.name, seedAvatarURL: artist.picUrl?.resizedImageURL(512))
                 : .lxArtist(source: .wy, name: artist.name, avatarURL: artist.picUrl,
                             artistID: artist.providerID)
         default:
@@ -1561,10 +1592,13 @@ final class PlayerService: ObservableObject {
     /// sweep run offset until the next seek. Projection
     /// accumulates only while playing, so pauses freeze both
     /// sides and never manufacture drift.
+    // 检查点按播放时钟（accumulatedPlaying）推进
+    // （F4-13）：暂停期投影与引擎同冻结，墙钟推进
+    // 会白白烧掉检查点，恢复后的偏移无人复核。
     private var seekVerification: (trackKey: String, anchorPosition: TimeInterval,
                                    accumulatedPlaying: TimeInterval, lastSampleDate: Date,
                                    wasPlaying: Bool,
-                                   wallElapsed: TimeInterval, checkpoints: [TimeInterval])?
+                                   checkpoints: [TimeInterval])?
     private var lyricSamplingTask: Task<Void, Never>?
     /// Double guard with `resolveGeneration` for lyric loads: a superseded
     /// request may not publish even within the same track generation.
@@ -1594,7 +1628,7 @@ final class PlayerService: ObservableObject {
         seekVerification = (trackKey: trackKey, anchorPosition: landed,
                             accumulatedPlaying: 0, lastSampleDate: Date(),
                             wasPlaying: isPlaying,
-                            wallElapsed: 0, checkpoints: [0.4, 1.2, 3.0])
+                            checkpoints: [0.4, 1.2, 3.0])
         // Wake the sampler now so the first checkpoint is not
         // left to whatever sleep the loop was in (the hold's
         // 100 ms polling usually covers this, but landing paths
@@ -1614,7 +1648,6 @@ final class PlayerService: ObservableObject {
         let now = Date()
         let delta = max(0, now.timeIntervalSince(verification.lastSampleDate))
         verification.lastSampleDate = now
-        verification.wallElapsed += delta
         // Credit the interval by the state it was spent in (the
         // previous sample's), not the state at its end: a
         // pause→resume inside one long sampler sleep must not
@@ -1626,8 +1659,10 @@ final class PlayerService: ObservableObject {
         verification.wasPlaying = isPlaying
         let projected = verification.anchorPosition + verification.accumulatedPlaying
         let drift = enginePosition - projected
+        // F4-13：检查点与投影同走播放时钟，暂停期
+        // 不消耗检查点，恢复播放后继续复核。
         while let checkpoint = verification.checkpoints.first,
-              verification.wallElapsed >= checkpoint {
+              verification.accumulatedPlaying >= checkpoint {
             verification.checkpoints.removeFirst()
             if abs(drift) > 0.12 {
                 lyricSeekRevision &+= 1
@@ -1642,7 +1677,11 @@ final class PlayerService: ObservableObject {
         }
         seekVerification = verification.checkpoints.isEmpty ? nil : verification
         guard let next = verification.checkpoints.first else { return nil }
-        return max(0.05, next - verification.wallElapsed)
+        // 暂停期播放时钟不走：不安排检查点唤醒，靠
+        // 采样环 5 秒背靠背与恢复播放时的同步重启
+        // （resumeWithFade → refreshLyricsSync）续查。
+        guard isPlaying else { return nil }
+        return max(0.05, (next - verification.accumulatedPlaying) / max(Double(playbackRate), 0.5))
     }
 
     /// Re-anchors lyric surfaces at the engine position and forces the
@@ -1702,7 +1741,7 @@ final class PlayerService: ObservableObject {
         // 暂停/无歌词时 5 秒背靠背即可：播放、seek、换歌、
         // 歌词加载都会同步刷新并重启采样环，长睡不延迟
         // 任何可见更新（此前 1 秒空转）。seek 复核检查点
-        // 仍按时唤醒，暂停期间的检查点不被长睡吞掉。
+        // 按播放时钟推进（F4-13），暂停期不消耗、恢复后由同步重启续查。
         guard isPlaying, !lyricsStore.lyrics.isEmpty else {
             return verificationWake.map { min(5, $0) } ?? 5
         }
@@ -6327,6 +6366,28 @@ final class PlayerService: ObservableObject {
     // internal avoids a second playback pipeline while leaving the method out
     // of the public package API.
     func resolve(_ context: PlayContext) async throws -> (tracks: [Track], source: PlaySource)? {
+        // #137 C10：LX 上下文按平台重载（调用既有
+        // LXCatalogService，不动各平台接口实现）；
+        // source 保持 .none——PlaySource 的数值 id
+        // 只服务网易云听歌上报，LX 曲目不冒充。
+        if let platformRaw = context.platform,
+           let platform = LXCatalogPlatform(rawValue: platformRaw),
+           platform != .wy {
+            switch context.kind {
+            case .playlist:
+                guard let providerID = context.providerID else { return nil }
+                let detail = try await LXCatalogService.playlistDetail(
+                    source: platform, id: providerID)
+                return (detail.tracks, .none)
+            case .album:
+                let tracks = try await LXCatalogService.albumTracks(
+                    source: platform, albumID: context.providerID,
+                    name: context.name, artistName: context.artistName ?? "")
+                return (tracks, .none)
+            default:
+                return nil
+            }
+        }
         switch context.kind {
         case .fm:
             return nil

@@ -389,7 +389,11 @@ struct LXPlaylistDetailView: View {
             ImagePreviewViewer(image: image)
         }
         .sheet(isPresented: $showBatchDownload) {
-            DownloadOptionsSheet(tracks: filteredTracks)
+            DownloadOptionsSheet(
+                tracks: filteredTracks,
+                scopeNote: filter.trimmingCharacters(in: .whitespaces).isEmpty
+                    ? nil
+                    : "已按页内搜索筛选，仅下载当前 \(filteredTracks.count) 首（歌单共 \(model.detail?.tracks.count ?? filteredTracks.count) 首）")
         }
         #endif
     }
@@ -469,6 +473,9 @@ struct LXPlaylistDetailView: View {
                     tracks: filteredTracks,
                     queueTracks: detail.tracks,
                     style: .playlist,
+                    // #137 C10：点播上下文对齐网易版
+                    // （.playlist 归属），不再落 .recents。
+                    context: .lxPlaylist(platform: source, id: playlistID, name: detail.name),
                     showsSummary: false,
                     showsBatchDownload: false,
                     progressiveBatchSize: 80
@@ -508,7 +515,8 @@ struct LXPlaylistDetailView: View {
                     return
                 }
                 player.playNext(detail.tracks, source: .none,
-                                context: .recents, collectionTitle: detail.name)
+                                context: .lxPlaylist(platform: source, id: playlistID, name: detail.name),
+                                collectionTitle: detail.name)
             },
             ArtistMenuItem(
                 id: "favorite",
@@ -522,7 +530,13 @@ struct LXPlaylistDetailView: View {
         ]
 
         #if os(iOS)
-        items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle") {
+        // #137 C16 同类：过滤生效时明示下载范围。
+        items.append(ArtistMenuItem(
+            id: "batchDownload",
+            title: filter.trimmingCharacters(in: .whitespaces).isEmpty
+                ? "批量下载"
+                : "批量下载（已筛选 \(filteredTracks.count) 首）",
+            systemImage: "arrow.down.circle") {
             if filteredTracks.isEmpty {
                 FeedbackCenter.shared.show(String(localized: "暂无可下载歌曲"), kind: .failure)
             } else {
@@ -555,7 +569,8 @@ struct LXPlaylistDetailView: View {
     private func playAll(_ detail: LXPlaylistDetail, shuffled: Bool) {
         guard !detail.tracks.isEmpty else { return }
         player.play(tracks: detail.tracks,
-                    source: .none, startAtIndex: nil, context: .recents,
+                    source: .none, startAtIndex: nil,
+                    context: .lxPlaylist(platform: source, id: playlistID, name: detail.name),
                     shuffleOrder: shuffled)
     }
 
@@ -586,6 +601,14 @@ struct LXPlaylistDetailView: View {
         guard !collectBusy else {
             FeedbackCenter.shared.show(String(localized: "正在更新收藏状态"), kind: .info)
             return
+        }
+        // 防连点守卫接线（#137 B4）：置忙并在短窗口后
+        // 清除，菜单收藏项 isEnabled 已随 collectBusy
+        // 禁用，窗口内连点不重复 toggle。
+        collectBusy = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600))
+            collectBusy = false
         }
         let target = !isFavorite
         officialCollected = target

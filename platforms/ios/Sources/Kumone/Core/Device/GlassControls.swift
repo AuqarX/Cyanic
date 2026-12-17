@@ -15,12 +15,14 @@ struct GlassButton: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 if let systemName {
+                    // SF Symbol 字形保留系统字体（图标豁免）；
+                    // 文字走 AppFont（G4），不再整行套 .system。
                     Image(systemName: systemName)
+                        .font(.system(size: 15, weight: .semibold))
                 }
                 Text(LocalizedStringKey(title))
                     .font(AppFont.font(size: 15, weight: .semibold))
             }
-            .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(prominent ? Color.white : Color.primary)
             .padding(.horizontal, 20)
             .padding(.vertical, 12)

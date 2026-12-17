@@ -6,11 +6,25 @@ import SwiftUI
 struct FloatingLyricsSettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(FloatingLyricsController.self) private var floatingLyrics
+    @State private var searchQuery = ""
+
+    private func cardMatches(_ keywords: String) -> Bool {
+        meloXSettingsMatches(query: searchQuery, keywords: keywords)
+    }
+
+    private var anyCardMatches: Bool {
+        cardMatches(L10n.string("ui.common.display") + " " + L10n.string("ui.settings.floating_lyrics.pip") + " " + L10n.string("ui.settings.floating_lyrics.text_size"))
+            || cardMatches(L10n.string("ui.settings.floating_lyrics.usage.section"))
+    }
 
     var body: some View {
         @Bindable var preferences = settings.floatingLyrics
 
-        MeloXSettingsScaffold(title: "ui.settings.catalog.floating.title") {
+        MeloXSettingsScaffold(title: "ui.settings.catalog.floating.title", searchQuery: $searchQuery) {
+            if !anyCardMatches {
+                MeloXSettingsNoMatchText()
+            }
+            if cardMatches(L10n.string("ui.common.display") + " " + L10n.string("ui.settings.floating_lyrics.pip") + " " + L10n.string("ui.settings.floating_lyrics.text_size")) {
             MeloXSettingsCard(
                 title: "ui.common.display",
                 footerText: L10n.string("ui.settings.floating_lyrics.display.footer")
@@ -60,6 +74,9 @@ struct FloatingLyricsSettingsView: View {
                 }
             }
 
+            }
+
+            if cardMatches(L10n.string("ui.settings.floating_lyrics.usage.section")) {
             MeloXSettingsCard(
                 title: "ui.settings.floating_lyrics.usage.section"
             ) {
@@ -68,6 +85,7 @@ struct FloatingLyricsSettingsView: View {
                     systemImage: "pip"
                 )
                 .fixedSize(horizontal: false, vertical: true)
+            }
             }
         }
     }

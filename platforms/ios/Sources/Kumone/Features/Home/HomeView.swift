@@ -2,15 +2,15 @@ import Combine
 import Observation
 import SwiftUI
 
-/// 轻量播放快照（#120 建、#120 全量推广，审计 #2）：只含
-/// 列表型页面真正需要的播放字段，仅在切歌、播放状态、音质、
-/// 队列、模式与最近播放变化时发布。PlayerService 的
-/// progress（约 2Hz）与歌词高亮发布不再触发任何列表页整页
-/// 重算；各页的播放动作直接调 PlayerService.shared，不观察
-/// 其全量发布。播放页（#136 拆分后）与迷你栏同样只
-/// 观察本快照：进度读数收进 PlaybackClock 子视图，
-/// 歌词行发布只重算歌词层，播放动作直调
-/// PlayerService.shared。
+/// 轻量播放快照核心面（#120 建、#137 按消费面续拆）：
+/// 只含列表型页面与迷你栏真正需要的字段（当前曲、
+/// 播放/缓冲状态、播放页呈现、当前行音质徽标）。
+/// PlayerService 的 progress（约 2Hz）与歌词高亮发布
+/// 不再触发任何列表页整页重算；队列、播放页控件与
+/// 最近播放字段已拆到各自的快照（见下方三类），
+/// 切歌与队列编辑不再陪跑无关观察者。各页的播放
+/// 动作直接调 PlayerService.shared，不观察其全量
+/// 发布。
 @MainActor
 final class PlaybackSnapshot: ObservableObject {
     static let shared = PlaybackSnapshot()
@@ -23,58 +23,14 @@ final class PlaybackSnapshot: ObservableObject {
     /// 发布（progress 约 2Hz、歌词行发布都会陪跑）。
     @Published private(set) var isBuffering = false
     @Published private(set) var showNowPlaying = false
-    /// 根视图门控用（灵动岛环/搜索武装/待导航）：三者
-    /// 均为低频变化，镜像进快照后根视图不再观察
-    /// PlayerService 全量发布（progress 约 2Hz 与歌词行
-    /// 发布不再触发根 body 重算）。
-    @Published private(set) var duration: TimeInterval = 0
-    @Published private(set) var userPlayBeganToken = 0
-    @Published private(set) var pendingDestination: Destination?
+    /// 当前曲实播音质（列表当前行徽标用）：只在音质
+    /// 落定变化时发布。
     @Published private(set) var servedQuality: String?
-    @Published private(set) var shuffleEnabled = false
-    @Published private(set) var repeatMode: RepeatMode = .off
-    @Published private(set) var isFMMode = false
-    @Published private(set) var recentTracks: [Track] = []
-    /// 最近播放的歌手名（按最近出现顺序去重）：关注歌手排序用。
-    @Published private(set) var recentArtistNames: [String] = []
-    @Published private(set) var trackQualityOverride: AudioQuality?
-    @Published private(set) var currentQuality: AudioQuality = .standard
-    @Published private(set) var qualityPlaybackNotice: String?
-    @Published private(set) var activePanel: RightPanel?
-    @Published private(set) var upcomingEntries: [QueueEntry] = []
-    /// 完整队列（含已播段）与当前生效序位置：队列面板
-    /// 全量渲染、定位当前行用（#125 不限量）。
-    @Published private(set) var queueEntries: [QueueEntry] = []
-    @Published private(set) var currentQueuePosition: Int = -1
-    /// 音质胶囊文案镜像（播放页 Scrubber 用）：派生自
-    /// servedQuality/servedQualityTrackKey/currentTrack，
-    /// 在 refreshQualityDerived 内同步，只在文案变化
-    /// 时发布。
-    @Published private(set) var servedQualityBadgeText = "检测中"
-    /// 播放模式镜像（播放页队列胶囊/模式菜单/队列
-    /// 徽标用）：与 shuffleEnabled/repeatMode 同口径，
-    /// 只在翻转时发布。
-    @Published private(set) var autoPlayEnabled = false
-    @Published private(set) var crossfadeEnabled = false
-    /// 自动续播可用性（派生：FM 态与队列尾曲平台
-    /// 决定），在队列/当前曲/FM 刷新时重算，只在
-    /// 变化时发布。
-    @Published private(set) var autoPlayAvailable = false
-    /// 音量镜像（macOS 音量条用；iOS 走系统
-    /// MPVolumeView，不读本值）。
-    @Published private(set) var volume: Float = 1
-    /// 歌词网易云解析 id 镜像（歌词宿主构造 Song
-    /// 用）：随切歌后的解析落地更新，只在变化时发布。
-    @Published private(set) var resolvedNeteaseLyricID: Int?
-    /// 歌词列门控镜像（播放页横屏/宽屏版式用）：有
-    /// 歌词或加载中为真。LyricsStore 为 @Observable
-    /// 无 Combine 发布者，经 withObservationTracking
-    /// 续订，只在门控翻转时发布。
-    @Published private(set) var lyricsGateOpen = false
 
     var hasCurrentTrack: Bool { currentTrack != nil }
 
     private var cancellables: Set<AnyCancellable> = []
+    private var currentTrackRefreshTask: Task<Void, Never>?
 
     private init() {
         let player = PlayerService.shared
@@ -84,42 +40,17 @@ final class PlaybackSnapshot: ObservableObject {
         isPlaying = player.isPlaying
         isBuffering = player.isBuffering
         showNowPlaying = player.showNowPlaying
-        duration = player.duration
-        userPlayBeganToken = player.userPlayBeganToken
-        pendingDestination = player.pendingDestination
         servedQuality = player.servedQuality
-        shuffleEnabled = player.shuffleEnabled
-        repeatMode = player.repeatMode
-        isFMMode = player.isFMMode
-        recentTracks = player.recentTracks
-        trackQualityOverride = player.trackQualityOverride
-        activePanel = player.activePanel
-        upcomingEntries = player.upcomingEntries
-        queueEntries = player.queueEntries
-        currentQueuePosition = player.currentIndex
-        servedQualityBadgeText = player.servedQualityBadgeText
-        autoPlayEnabled = player.autoPlayEnabled
-        crossfadeEnabled = player.crossfadeEnabled
-        autoPlayAvailable = player.autoPlayAvailable
-        volume = player.volume
-        resolvedNeteaseLyricID = player.resolvedNeteaseLyricID
-        lyricsGateOpen = !player.lyricsStore.lyrics.isEmpty || player.lyricsStore.isLoading
-        refreshQualityDerived()
-        refreshRecentArtistNames()
 
         player.$currentTrack
             .sink { [weak self] _ in
-                Task { @MainActor [weak self] in self?.refreshCurrentTrack() }
+                Task { @MainActor [weak self] in self?.scheduleCurrentTrackRefresh() }
             }
             .store(in: &cancellables)
         player.$isPlaying
             .removeDuplicates()
             .sink { [weak self] playing in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.isPlaying = playing
-                    self.refreshQualityDerived()
-                }
+                Task { @MainActor [weak self] in self?.isPlaying = playing }
             }
             .store(in: &cancellables)
         player.$showNowPlaying
@@ -134,6 +65,175 @@ final class PlaybackSnapshot: ObservableObject {
                 Task { @MainActor [weak self] in self?.isBuffering = buffering }
             }
             .store(in: &cancellables)
+        player.$servedQuality
+            .removeDuplicates()
+            .sink { [weak self] quality in
+                Task { @MainActor [weak self] in self?.servedQuality = quality }
+            }
+            .store(in: &cancellables)
+    }
+
+    /// 切歌连发多次 currentTrack 赋值时合并为一次刷新
+    /// （取消上一未执行任务），刷新时现读播放器终态。
+    private func scheduleCurrentTrackRefresh() {
+        currentTrackRefreshTask?.cancel()
+        currentTrackRefreshTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            self?.refreshCurrentTrack()
+        }
+    }
+
+    private func refreshCurrentTrack() {
+        let track = PlayerService.shared.currentTrack
+        let key = track?.playbackKey
+        if key != currentKey {
+            currentKey = key
+            currentTrack = track
+        } else if track != currentTrack {
+            currentTrack = track
+        }
+    }
+}
+
+/// 队列面快照（#137 续拆）：完整队列与当前生效序
+/// 位置只供队列面板消费。队列数组随切歌、加歌与
+/// 排序高频变化，独立发布后列表页与迷你栏不再陪跑
+/// 队列刷新。原 upcomingEntries 镜像全仓无消费方，
+/// 已删除（PlayerService.upcomingEntries 计算属性
+/// 保留供播放器内部使用）。
+@MainActor
+final class PlaybackQueueSnapshot: ObservableObject {
+    static let shared = PlaybackQueueSnapshot()
+
+    /// 完整队列（含已播段）：队列面板全量渲染用
+    /// （#125 不限量）。
+    @Published private(set) var queueEntries: [QueueEntry] = []
+    @Published private(set) var currentQueuePosition: Int = -1
+
+    private var cancellables: Set<AnyCancellable> = []
+    private var queueRefreshTask: Task<Void, Never>?
+
+    private init() {
+        let player = PlayerService.shared
+        queueEntries = player.queueEntries
+        currentQueuePosition = player.currentIndex
+
+        // 队列三元组任一变化都刷新（位置+曲目序）。
+        // 一次加歌连发多次赋值时合并为一次刷新
+        // （取消上一未执行任务），不再排多个 O(n)
+        // 任务在主线程叠加。
+        Publishers.Merge3(
+            player.$queue.map { _ in () },
+            player.$effectiveOrder.map { _ in () },
+            player.$currentIndex.map { _ in () }
+        )
+        .sink { [weak self] _ in
+            Task { @MainActor [weak self] in self?.scheduleQueueRefresh() }
+        }
+        .store(in: &cancellables)
+    }
+
+    private func scheduleQueueRefresh() {
+        queueRefreshTask?.cancel()
+        queueRefreshTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            self?.refreshQueue()
+        }
+    }
+
+    /// 队列条目等价判定（build130）：位置 + playbackKey
+    /// （含歌名/歌手名）+ 封面 URL，覆盖行内可见
+    /// 字段；不再逐项深比较 Track 全字段（含
+    /// sourceMetadata 字典），千首队列单次刷新从
+    /// 数千次深比较降为字符串短路比较。
+    private static func queueEntriesEqual(_ lhs: [QueueEntry], _ rhs: [QueueEntry]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy { pair in
+            pair.0.position == pair.1.position
+                && pair.0.track.playbackKey == pair.1.track.playbackKey
+                && pair.0.track.album.picUrl == pair.1.track.album.picUrl
+        }
+    }
+
+    private func refreshQueue() {
+        let player = PlayerService.shared
+        let all = player.queueEntries
+        if !Self.queueEntriesEqual(all, queueEntries) {
+            queueEntries = all
+        }
+        if currentQueuePosition != player.currentIndex {
+            currentQueuePosition = player.currentIndex
+        }
+    }
+}
+
+/// 播放页控件面快照（#137 续拆）：时长、模式、音质
+/// 派生、面板与歌词门控等只供播放页、根视图门控
+/// 与少数控件消费的字段。派生量（音质档/提示/徽标/
+/// 自动续播可用性）由单一合并刷新重算：切歌时多路
+/// 输入连发只重算一次，不再逐 sink 各跑一遍。
+@MainActor
+final class PlaybackChromeSnapshot: ObservableObject {
+    static let shared = PlaybackChromeSnapshot()
+
+    /// 根视图门控用（灵动岛环/搜索武装/待导航）：三者
+    /// 均为低频变化，镜像后根视图不观察
+    /// PlayerService 全量发布。
+    @Published private(set) var duration: TimeInterval = 0
+    @Published private(set) var userPlayBeganToken = 0
+    @Published private(set) var pendingDestination: Destination?
+    @Published private(set) var shuffleEnabled = false
+    @Published private(set) var repeatMode: RepeatMode = .off
+    @Published private(set) var isFMMode = false
+    @Published private(set) var trackQualityOverride: AudioQuality?
+    @Published private(set) var currentQuality: AudioQuality = .standard
+    @Published private(set) var qualityPlaybackNotice: String?
+    @Published private(set) var activePanel: RightPanel?
+    /// 音质胶囊文案镜像（播放页 Scrubber 用）：派生自
+    /// servedQuality/servedQualityTrackKey/currentTrack，
+    /// 在派生刷新内同步，只在文案变化时发布。
+    @Published private(set) var servedQualityBadgeText = "检测中"
+    /// 播放模式镜像（播放页队列胶囊/模式菜单/队列
+    /// 徽标用）：只在翻转时发布。
+    @Published private(set) var autoPlayEnabled = false
+    @Published private(set) var crossfadeEnabled = false
+    /// 自动续播可用性（派生：FM 态与队列尾曲平台
+    /// 决定），在派生刷新内重算，只在变化时发布。
+    @Published private(set) var autoPlayAvailable = false
+    /// 音量镜像（macOS 音量条用；iOS 走系统
+    /// MPVolumeView，不读本值）。
+    @Published private(set) var volume: Float = 1
+    /// 歌词网易云解析 id 镜像（歌词宿主构造 Song
+    /// 用）：随切歌后的解析落地更新，只在变化时发布。
+    @Published private(set) var resolvedNeteaseLyricID: Int?
+    /// 歌词列门控镜像（播放页横屏/宽屏版式用）：有
+    /// 歌词或加载中为真。LyricsStore 为 @Observable
+    /// 无 Combine 发布者，经 withObservationTracking
+    /// 续订，只在门控翻转时发布。
+    @Published private(set) var lyricsGateOpen = false
+
+    private var cancellables: Set<AnyCancellable> = []
+    private var derivedRefreshTask: Task<Void, Never>?
+
+    private init() {
+        let player = PlayerService.shared
+        duration = player.duration
+        userPlayBeganToken = player.userPlayBeganToken
+        pendingDestination = player.pendingDestination
+        shuffleEnabled = player.shuffleEnabled
+        repeatMode = player.repeatMode
+        isFMMode = player.isFMMode
+        trackQualityOverride = player.trackQualityOverride
+        activePanel = player.activePanel
+        servedQualityBadgeText = player.servedQualityBadgeText
+        autoPlayEnabled = player.autoPlayEnabled
+        crossfadeEnabled = player.crossfadeEnabled
+        autoPlayAvailable = player.autoPlayAvailable
+        volume = player.volume
+        resolvedNeteaseLyricID = player.resolvedNeteaseLyricID
+        lyricsGateOpen = !player.lyricsStore.lyrics.isEmpty || player.lyricsStore.isLoading
+        refreshDerived()
+
         player.$duration
             .removeDuplicates()
             .sink { [weak self] duration in
@@ -150,16 +250,6 @@ final class PlaybackSnapshot: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.pendingDestination != destination else { return }
                     self.pendingDestination = destination
-                }
-            }
-            .store(in: &cancellables)
-        player.$servedQuality
-            .removeDuplicates()
-            .sink { [weak self] quality in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.servedQuality = quality
-                    self.refreshQualityDerived()
                 }
             }
             .store(in: &cancellables)
@@ -181,7 +271,7 @@ final class PlaybackSnapshot: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isFMMode = fm
-                    self.refreshAutoPlayAvailable()
+                    self.scheduleDerivedRefresh()
                 }
             }
             .store(in: &cancellables)
@@ -209,20 +299,6 @@ final class PlaybackSnapshot: ObservableObject {
                 Task { @MainActor [weak self] in self?.resolvedNeteaseLyricID = lyricID }
             }
             .store(in: &cancellables)
-        player.$recentTracks
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let tracks = PlayerService.shared.recentTracks
-                    // 全等比较（非仅 key）：同 key 元数据更新
-                    // （封面/歌手名补全）也要刷新。
-                    if tracks != self.recentTracks {
-                        self.recentTracks = tracks
-                    }
-                    self.refreshRecentArtistNames()
-                }
-            }
-            .store(in: &cancellables)
         player.$activePanel
             .sink { [weak self] panel in
                 Task { @MainActor [weak self] in
@@ -231,96 +307,63 @@ final class PlaybackSnapshot: ObservableObject {
                 }
             }
             .store(in: &cancellables)
-        // 队列三元组任一变化都刷新即将播放（位置+曲目序）。
-        // build130：一次加歌连发多次赋值时合并为一次
-        // 刷新（取消上一未执行任务），不再排多个 O(n)
-        // 任务在主线程叠加。
-        Publishers.Merge3(
-            player.$queue.map { _ in () },
-            player.$effectiveOrder.map { _ in () },
-            player.$currentIndex.map { _ in () }
-        )
-        .sink { [weak self] _ in
-            Task { @MainActor [weak self] in self?.scheduleUpcomingRefresh() }
-        }
-        .store(in: &cancellables)
-        // 音质派生量（当前所选档/菜单提示）的全部输入。
-        // 五路输入的发布者上游类型各异（String?/AudioQuality?/Bool 等），
-        // MergeMany 要求同型发布者，逐路擦除为 AnyPublisher<Void, Never>。
+        // 派生量（音质档/菜单提示/徽标/自动续播可用性）
+        // 的全部输入：切歌、播放状态、实播音质、五路
+        // 音质输入、队列三元组与设置变化都汇入同一
+        // 合并刷新，连发只重算一次。五路音质输入的
+        // 发布者上游类型各异，MergeMany 要求同型
+        // 发布者，逐路擦除为 AnyPublisher<Void, Never>。
         Publishers.MergeMany([
+            player.$currentTrack.map { _ in () }.eraseToAnyPublisher(),
+            player.$isPlaying.map { _ in () }.eraseToAnyPublisher(),
+            player.$servedQuality.map { _ in () }.eraseToAnyPublisher(),
             player.$servedQualityTrackKey.map { _ in () }.eraseToAnyPublisher(),
             player.$qualitySelectionTier.map { _ in () }.eraseToAnyPublisher(),
             player.$requestedQualityTier.map { _ in () }.eraseToAnyPublisher(),
             player.$qualityCappedForProcessing.map { _ in () }.eraseToAnyPublisher(),
             player.$trackQualityOverride.map { _ in () }.eraseToAnyPublisher(),
+            player.$queue.map { _ in () }.eraseToAnyPublisher(),
+            player.$effectiveOrder.map { _ in () }.eraseToAnyPublisher(),
+            player.$currentIndex.map { _ in () }.eraseToAnyPublisher(),
         ])
         .sink { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refreshQualityDerived() }
+            Task { @MainActor [weak self] in self?.scheduleDerivedRefresh() }
         }
         .store(in: &cancellables)
         SettingsManager.shared.objectWillChange
             .sink { [weak self] _ in
-                Task { @MainActor [weak self] in self?.refreshQualityDerived() }
+                Task { @MainActor [weak self] in self?.scheduleDerivedRefresh() }
             }
             .store(in: &cancellables)
         observeLyricsGate()
     }
 
-    private func refreshCurrentTrack() {
-        let track = PlayerService.shared.currentTrack
-        let key = track?.playbackKey
-        if key != currentKey {
-            currentKey = key
-            currentTrack = track
-        } else if track != currentTrack {
-            currentTrack = track
-        }
-        refreshQualityDerived()
-        refreshAutoPlayAvailable()
-    }
-
-    private var upcomingRefreshTask: Task<Void, Never>?
-
-    private func scheduleUpcomingRefresh() {
-        upcomingRefreshTask?.cancel()
-        upcomingRefreshTask = Task { @MainActor [weak self] in
+    private func scheduleDerivedRefresh() {
+        derivedRefreshTask?.cancel()
+        derivedRefreshTask = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }
-            self?.refreshUpcomingEntries()
+            self?.refreshDerived()
         }
     }
 
-    /// 队列条目等价判定（build130）：位置 + playbackKey
-    /// （含歌名/歌手名）+ 封面 URL，覆盖行内可见
-    /// 字段；不再逐项深比较 Track 全字段（含
-    /// sourceMetadata 字典），千首队列单次刷新从
-    /// 数千次深比较降为字符串短路比较。
-    private static func queueEntriesEqual(_ lhs: [QueueEntry], _ rhs: [QueueEntry]) -> Bool {
-        guard lhs.count == rhs.count else { return false }
-        return zip(lhs, rhs).allSatisfy { pair in
-            pair.0.position == pair.1.position
-                && pair.0.track.playbackKey == pair.1.track.playbackKey
-                && pair.0.track.album.picUrl == pair.1.track.album.picUrl
-        }
-    }
-
-    private func refreshUpcomingEntries() {
+    private func refreshDerived() {
         let player = PlayerService.shared
-        let entries = player.upcomingEntries
-        if !Self.queueEntriesEqual(entries, upcomingEntries) {
-            upcomingEntries = entries
+        if trackQualityOverride != player.trackQualityOverride {
+            trackQualityOverride = player.trackQualityOverride
         }
-        let all = player.queueEntries
-        if !Self.queueEntriesEqual(all, queueEntries) {
-            queueEntries = all
+        let quality = player.currentQuality
+        if currentQuality != quality {
+            currentQuality = quality
         }
-        if currentQueuePosition != player.currentIndex {
-            currentQueuePosition = player.currentIndex
+        let notice = player.qualityPlaybackNotice
+        if qualityPlaybackNotice != notice {
+            qualityPlaybackNotice = notice
         }
-        refreshAutoPlayAvailable()
-    }
-
-    private func refreshAutoPlayAvailable() {
-        let available = PlayerService.shared.autoPlayAvailable
+        let badge = player.servedQualityBadgeText
+        if servedQualityBadgeText != badge {
+            servedQualityBadgeText = badge
+        }
+        let available = player.autoPlayAvailable
         if autoPlayAvailable != available {
             autoPlayAvailable = available
         }
@@ -351,24 +394,39 @@ final class PlaybackSnapshot: ObservableObject {
             }
         }
     }
+}
 
-    private func refreshQualityDerived() {
-        let player = PlayerService.shared
-        if trackQualityOverride != player.trackQualityOverride {
-            trackQualityOverride = player.trackQualityOverride
-        }
-        let quality = player.currentQuality
-        if currentQuality != quality {
-            currentQuality = quality
-        }
-        let notice = player.qualityPlaybackNotice
-        if qualityPlaybackNotice != notice {
-            qualityPlaybackNotice = notice
-        }
-        let badge = player.servedQualityBadgeText
-        if servedQualityBadgeText != badge {
-            servedQualityBadgeText = badge
-        }
+/// 最近播放面快照（#137 续拆）：最近播放数组随
+/// 每次起播变化，只供最近播放页与关注歌手排序
+/// 消费，独立发布后不再陪跑其他观察者。
+@MainActor
+final class PlaybackRecentSnapshot: ObservableObject {
+    static let shared = PlaybackRecentSnapshot()
+
+    @Published private(set) var recentTracks: [Track] = []
+    /// 最近播放的歌手名（按最近出现顺序去重）：关注歌手排序用。
+    @Published private(set) var recentArtistNames: [String] = []
+
+    private var cancellables: Set<AnyCancellable> = []
+
+    private init() {
+        recentTracks = PlayerService.shared.recentTracks
+        refreshRecentArtistNames()
+
+        PlayerService.shared.$recentTracks
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let tracks = PlayerService.shared.recentTracks
+                    // 全等比较（非仅 key）：同 key 元数据更新
+                    // （封面/歌手名补全）也要刷新。
+                    if tracks != self.recentTracks {
+                        self.recentTracks = tracks
+                    }
+                    self.refreshRecentArtistNames()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     private func refreshRecentArtistNames() {
@@ -384,6 +442,7 @@ final class PlaybackSnapshot: ObservableObject {
         }
     }
 }
+
 
 @MainActor
 final class HomeViewModel: ObservableObject {
@@ -1699,6 +1758,9 @@ struct HomeView: View {
     /// 播放状态只观察轻量快照（审计 #2）：progress/歌词
     /// 发布不触发本页重算；播放动作直接调 PlayerService.shared。
     @ObservedObject private var playback = PlaybackSnapshot.shared
+    /// 最近播放面独立观察（#137 续拆）：起播引发的
+    /// 最近播放变化只刷新关注歌手排序，不陪跑整页。
+    @ObservedObject private var recent = PlaybackRecentSnapshot.shared
     @ObservedObject private var favorites = FavoritesStore.shared
     /// 「减少建议」记录：标记后推荐区即时过滤（生成时
     /// 过滤在 HomeViewModel 落地处，展示层再过滤一层
@@ -1766,10 +1828,15 @@ struct HomeView: View {
         }
         .refreshable {
             await loadCurrentHome(force: true)
+            // 转圈待补充区落地再停（#137 A22）：核心分区
+            // 先行上屏，补充区（榜单预览/每日封面/雷达/
+            // 红心相似）全部落地后转圈才结束，不再转圈
+            // 停后分区跳变。
+            await model.awaitDeferredExtras()
         }
         .onChange(of: favorites.items) { _, _ in refreshFollowedEntries() }
         .onChange(of: officialFollowedArtists) { _, _ in refreshFollowedEntries() }
-        .onChange(of: playback.recentArtistNames) { _, _ in refreshFollowedEntries() }
+        .onChange(of: recent.recentArtistNames) { _, _ in refreshFollowedEntries() }
         .onChange(of: model.activePlatform) { _, _ in
             // 切平台后关注板块回到 pending：官方关注落地前
             // 以等高占位顶位，不先收起后插入跳动。
@@ -1982,6 +2049,7 @@ struct HomeView: View {
     }
 
     private var likedSectionPlaceholder: some View {
+        SkeletonTimelineScope {
         VStack(alignment: .leading, spacing: 4) {
             HomeSectionHeader(title: "根据你喜爱的歌曲推荐", platforms: [model.activePlatform])
             SkeletonView(cornerRadius: Theme.Radius.standard)
@@ -1989,9 +2057,11 @@ struct HomeView: View {
                 .padding(.horizontal, Theme.Layout.contentInset)
             Color.clear.frame(height: 8)
         }
+        }
     }
 
     private var playlistsSectionPlaceholder: some View {
+        SkeletonTimelineScope {
         VStack(alignment: .leading, spacing: 4) {
             HomeSectionHeader(title: "推荐歌单", platforms: [model.activePlatform])
             HStack(spacing: 12) {
@@ -2011,9 +2081,11 @@ struct HomeView: View {
             .padding(.horizontal, Theme.Layout.contentInset)
             .padding(.vertical, 4)
         }
+        }
     }
 
     private var followedSectionPlaceholder: some View {
+        SkeletonTimelineScope {
         VStack(alignment: .leading, spacing: 4) {
             HomeSectionHeader(title: "关注的歌手", platforms: [model.activePlatform])
             HStack(spacing: 12) {
@@ -2030,6 +2102,7 @@ struct HomeView: View {
             .clipped()
             .padding(.horizontal, Theme.Layout.contentInset)
             .padding(.vertical, 4)
+        }
         }
     }
 
@@ -2309,7 +2382,26 @@ struct HomeView: View {
                     }
                 }
             }
+            .onAppear { prefetchHomePlaylistCovers() }
         }
+    }
+
+    /// 推荐歌单货架封面预取（#137）：货架至多 16 张，
+    /// 出现时整架预热（内存命中自动跳过），横滑不闪块。
+    private func prefetchHomePlaylistCovers() {
+        var urls: [URL] = []
+        urls += filteredRadarPlaylists.compactMap { $0.coverURL?.resizedImageURL(480) }
+        urls += filteredRecommendPlaylists.prefix(16).compactMap { $0.coverURL?.resizedImageURL(480) }
+        urls += lxShelfPlaylists.compactMap { $0.coverURL?.resizedImageURL(480) }
+        ImageCache.prefetch(urls: urls, maxPixelSize: 480)
+    }
+
+    /// 关注歌手头像窗口预取（#137）：当前格之后 16 个
+    /// 头像提前进缓存，横滑到下一屏不闪块。
+    private func prefetchFollowedAvatars(from index: Int) {
+        let window = followedEntries.dropFirst(index + 1).prefix(16)
+        let urls = window.compactMap { $0.avatarURL?.resizedImageURL(256) }
+        ImageCache.prefetch(urls: urls, maxPixelSize: 256)
     }
 
     // MARK: - 关注的歌手
@@ -2325,7 +2417,7 @@ struct HomeView: View {
                 .buttonStyle(.plain)
             }
             HorizontalShelfRow(rowHeight: 122) {
-                ForEach(followedEntries) { entry in
+                ForEach(Array(followedEntries.enumerated()), id: \.element.id) { index, entry in
                     NavigationLink(value: entry.destination) {
                         ArtistCircleCell(
                             name: entry.name,
@@ -2338,6 +2430,7 @@ struct HomeView: View {
                     }
                     .buttonStyle(.plain)
                     .artistContextMenu(followedArtistMenuModel(entry))
+                    .onAppear { prefetchFollowedAvatars(from: index) }
                 }
             }
         }
@@ -2374,7 +2467,7 @@ struct HomeView: View {
             platform: model.activePlatform,
             official: officialFollowedArtists,
             favoriteItems: favorites.items,
-            recentNames: playback.recentArtistNames)
+            recentNames: recent.recentArtistNames)
     }
 
 #if os(macOS)
@@ -2438,7 +2531,8 @@ struct HomeView: View {
         let rowWidth = max(contentWidth - gap, 0)
         let heartbeatWidth = min(max(rowWidth * 0.42, 136), 164)
         let rowHeight = min(max(rowWidth * 0.40, 136), 156)
-        return VStack(alignment: .leading, spacing: 0) {
+        return SkeletonTimelineScope {
+        VStack(alignment: .leading, spacing: 0) {
             VStack(spacing: gap) {
                 SkeletonView(cornerRadius: Theme.Radius.large)
                     .frame(height: rowHeight + 40)
@@ -2464,6 +2558,7 @@ struct HomeView: View {
                 .padding(.top, 14)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
@@ -2497,7 +2592,7 @@ struct FollowedArtistEntry: Identifiable {
                 avatarURL: artist.avatarURL,
                 subtitle: platform.displayName,
                 destination: artist.source == .wy && Int(artist.id) != nil
-                    ? .artist(Int(artist.id) ?? 0)
+                    ? .artist(Int(artist.id) ?? 0, seedName: artist.name, seedAvatarURL: artist.avatarURL?.resizedImageURL(512))
                     : .lxArtist(source: artist.source, name: artist.name,
                                 avatarURL: artist.avatarURL, artistID: artist.id)))
         }
@@ -2511,7 +2606,7 @@ struct FollowedArtistEntry: Identifiable {
                 avatarURL: item.coverURL,
                 subtitle: "本地收藏",
                 destination: platform == .wy && Int(item.providerID) != nil
-                    ? .artist(Int(item.providerID) ?? 0)
+                    ? .artist(Int(item.providerID) ?? 0, seedName: item.name, seedAvatarURL: item.coverURL?.resizedImageURL(512))
                     : .lxArtist(source: platform, name: item.name,
                                 avatarURL: item.coverURL, artistID: artistID)))
         }
@@ -2534,7 +2629,7 @@ struct FollowedArtistEntry: Identifiable {
                           reload: @escaping () async -> Void) -> ArtistMenuModel {
         let artistID: String?
         switch entry.destination {
-        case .artist(let id):
+        case .artist(let id, _, _):
             artistID = String(id)
         case .lxArtist(_, _, _, let id):
             artistID = id
@@ -2803,6 +2898,21 @@ struct LikedSimilarPagerSection: View {
     @State private var currentPage: Int? = 0
     /// 分组结果缓存：曲目变化时重算，不在 body 内现算。
     @State private var pages: [[Track]] = []
+    /// 上一轮已渲染的曲目键序：页码重置只认集合实质
+    /// 变化（#137 A3），后台小更新不踢回第一页。
+    @State private var renderedKeys: [String] = []
+
+    /// 首帧缓存未落地时直接按当前曲目分组渲染，分页区
+    /// 不先空白一帧（#137 A3）；缓存落地后以缓存为准。
+    private var displayPages: [[Track]] {
+        pages.isEmpty ? Self.chunked(tracks) : pages
+    }
+
+    private static func chunked(_ tracks: [Track]) -> [[Track]] {
+        stride(from: 0, to: tracks.count, by: 3).map { start in
+            Array(tracks[start..<min(start + 3, tracks.count)])
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -2818,9 +2928,9 @@ struct LikedSimilarPagerSection: View {
                 .accessibilityLabel(Text(verbatim: "查看全部推荐歌曲"))
             }
             pager
-            if pages.count > 1 {
+            if displayPages.count > 1 {
                 HStack(spacing: 5) {
-                    ForEach(pages.indices, id: \.self) { index in
+                    ForEach(displayPages.indices, id: \.self) { index in
                         Circle()
                             .fill(index == (currentPage ?? 0) ? Color.primary : Color.secondary.opacity(0.35))
                             .frame(width: 6, height: 6)
@@ -2831,9 +2941,34 @@ struct LikedSimilarPagerSection: View {
             }
         }
         .task(id: tracks.map(\.playbackKey)) {
-            pages = stride(from: 0, to: tracks.count, by: 3).map { start in
-                Array(tracks[start..<min(start + 3, tracks.count)])
-            }
+            reconcilePages()
+        }
+    }
+
+    /// 曲目变化时对齐分页与页码（#137 A3）：当前页锚点
+    /// 曲目仍在新集合时跟随锚点落页；锚点消失但集合
+    /// 重叠过半（后台小更新）时钳制页码不回第一页；
+    /// 重叠不足半（刷新换批等实质变化）才重置第一页。
+    private func reconcilePages() {
+        let newKeys = tracks.map(\.playbackKey)
+        let newPages = Self.chunked(tracks)
+        let oldKeys = renderedKeys
+        let page = currentPage ?? 0
+        let anchorKey = pages.indices.contains(page) ? pages[page].first?.playbackKey : nil
+        pages = newPages
+        renderedKeys = newKeys
+        guard !oldKeys.isEmpty, !newPages.isEmpty else {
+            currentPage = 0
+            return
+        }
+        if let anchorKey, let anchorIndex = newKeys.firstIndex(of: anchorKey) {
+            currentPage = anchorIndex / 3
+            return
+        }
+        let overlap = Set(oldKeys).intersection(Set(newKeys)).count
+        if overlap * 2 >= oldKeys.count {
+            currentPage = min(page, newPages.count - 1)
+        } else {
             currentPage = 0
         }
     }
@@ -2860,7 +2995,7 @@ struct LikedSimilarPagerSection: View {
 
     private func pageStack(pageWidth: CGFloat) -> some View {
         LazyHStack(alignment: .top, spacing: 12) {
-            ForEach(Array(pages.enumerated()), id: \.offset) { index, pageTracks in
+            ForEach(Array(displayPages.enumerated()), id: \.offset) { index, pageTracks in
                 VStack(spacing: 0) {
                     ForEach(pageTracks, id: \.playbackKey) { track in
                         LikedSimilarTrackRow(
@@ -2888,6 +3023,8 @@ struct LikedSimilarAllView: View {
     @StateObject private var model = HomeViewModel.shared
     @ObservedObject private var playback = PlaybackSnapshot.shared
     @ObservedObject private var notInterested = NotInterestedStore.shared
+    @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
 
     private var tracks: [Track] {
         notInterested.filterTracks(
@@ -2896,20 +3033,53 @@ struct LikedSimilarAllView: View {
                 : model.likedSimilarTracks)
     }
 
+    /// 相似推荐属补充区：核心区或补充区任一未落地
+    /// 都算加载中，不先闪空态（#137 A4）。idle 为
+    /// 首页尚未启动加载，同样按加载中呈现。
+    private var isLoading: Bool {
+        model.state == .idle || model.state == .loading
+            || model.corePending || model.deferredPending
+    }
+
+    private var errorMessage: String? {
+        if case .error(let message) = model.state { return message }
+        return model.lxSectionError
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                ForEach(tracks, id: \.playbackKey) { track in
-                    LikedSimilarTrackRow(
-                        track: track,
-                        reason: model.likedSimilarSeedNames[track.playbackKey],
-                        isCurrent: track.playbackKey == playback.currentKey,
-                        isPlayingCurrent: track.playbackKey == playback.currentKey && playback.isPlaying
-                    ) {
-                        PlayerService.shared.play(tracks: tracks, source: .none,
-                                                  startAt: track, context: nil)
+                if !tracks.isEmpty {
+                    ForEach(tracks, id: \.playbackKey) { track in
+                        LikedSimilarTrackRow(
+                            track: track,
+                            reason: model.likedSimilarSeedNames[track.playbackKey],
+                            isCurrent: track.playbackKey == playback.currentKey,
+                            isPlayingCurrent: track.playbackKey == playback.currentKey && playback.isPlaying
+                        ) {
+                            PlayerService.shared.play(tracks: tracks, source: .none,
+                                                      startAt: track, context: nil)
+                        }
+                        .equatable()
                     }
-                    .equatable()
+                } else if isLoading {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在为你挑选歌曲…")
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 300)
+                } else if let errorMessage {
+                    ErrorStateView(message: errorMessage) {
+                        Task { await reloadHome() }
+                    }
+                    .frame(minHeight: 300)
+                } else {
+                    EmptyStateView(icon: "heart.text.square",
+                                   title: "暂无推荐歌曲",
+                                   subtitle: "多听几首喜欢的歌，这里会根据你的喜好推荐相似歌曲")
+                        .frame(minHeight: 300)
                 }
                 PlayerClearanceSpacer()
             }
@@ -2918,6 +3088,14 @@ struct LikedSimilarAllView: View {
         }
         .navigationTitle("根据你喜爱的歌曲推荐")
         .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await reloadHome() }
+    }
+
+    @MainActor
+    private func reloadHome() async {
+        await model.reload(loggedIn: account.isLoggedIn,
+                           mode: settings.homeRecommendationMode,
+                           platform: settings.homeRecommendationPlatform)
     }
 }
 
@@ -3041,9 +3219,23 @@ struct LXPlaylistCard: View, Equatable {
 struct HomePlaylistsAllView: View {
     @StateObject private var model = HomeViewModel.shared
     @ObservedObject private var notInterested = NotInterestedStore.shared
+    @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
 
     private var isNetEaseHome: Bool {
         model.activeMode == .netease || model.activePlatform == .wy
+    }
+
+    private var visibleRadarPlaylists: [HomeViewModel.RadarPlaylist] {
+        model.radarPlaylists.filter {
+            !notInterested.isPlaylistFiltered(platform: .wy, id: String($0.id))
+        }
+    }
+
+    private var visibleRecommendPlaylists: [PlaylistSummary] {
+        model.recommendPlaylists.filter {
+            !notInterested.isPlaylistFiltered(platform: .wy, id: String($0.id))
+        }
     }
 
     private var lxPlaylists: [LXPlaylistSummary] {
@@ -3055,28 +3247,63 @@ struct HomePlaylistsAllView: View {
             }
     }
 
+    private var hasPlaylists: Bool {
+        if isNetEaseHome {
+            return !visibleRadarPlaylists.isEmpty || !visibleRecommendPlaylists.isEmpty
+        }
+        return !lxPlaylists.isEmpty
+    }
+
+    /// 推荐歌单属核心区：核心未落地前不闪空态
+    /// （#137 A4）。idle 为首页尚未启动加载，
+    /// 同样按加载中呈现。
+    private var isLoading: Bool {
+        model.state == .idle || model.state == .loading || model.corePending
+    }
+
+    private var errorMessage: String? {
+        if case .error(let message) = model.state { return message }
+        return model.lxSectionError
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
-                if isNetEaseHome {
-                    CardGrid {
-                        ForEach(model.radarPlaylists.filter {
-                            !notInterested.isPlaylistFiltered(platform: .wy, id: String($0.id))
-                        }) { radar in
-                            RadarPlaylistCard(radar: radar).equatable()
+                if hasPlaylists {
+                    if isNetEaseHome {
+                        CardGrid {
+                            ForEach(visibleRadarPlaylists) { radar in
+                                RadarPlaylistCard(radar: radar).equatable()
+                            }
+                            ForEach(visibleRecommendPlaylists) { playlist in
+                                NetEasePlaylistCard(playlist: playlist).equatable()
+                            }
                         }
-                        ForEach(model.recommendPlaylists.filter {
-                            !notInterested.isPlaylistFiltered(platform: .wy, id: String($0.id))
-                        }) { playlist in
-                            NetEasePlaylistCard(playlist: playlist).equatable()
+                    } else {
+                        CardGrid {
+                            ForEach(lxPlaylists) { playlist in
+                                LXPlaylistCard(playlist: playlist).equatable()
+                            }
                         }
                     }
+                } else if isLoading {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在加载推荐歌单…")
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 300)
+                } else if let errorMessage {
+                    ErrorStateView(message: errorMessage) {
+                        Task { await reloadHome() }
+                    }
+                    .frame(minHeight: 300)
                 } else {
-                    CardGrid {
-                        ForEach(lxPlaylists) { playlist in
-                            LXPlaylistCard(playlist: playlist).equatable()
-                        }
-                    }
+                    EmptyStateView(icon: "square.stack",
+                                   title: "暂无推荐歌单",
+                                   subtitle: "下拉刷新，或稍后再来看看")
+                        .frame(minHeight: 300)
                 }
                 PlayerClearanceSpacer()
             }
@@ -3085,6 +3312,14 @@ struct HomePlaylistsAllView: View {
         }
         .navigationTitle("推荐歌单")
         .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await reloadHome() }
+    }
+
+    @MainActor
+    private func reloadHome() async {
+        await model.reload(loggedIn: account.isLoggedIn,
+                           mode: settings.homeRecommendationMode,
+                           platform: settings.homeRecommendationPlatform)
     }
 }
 
@@ -3099,26 +3334,23 @@ struct FollowedArtistsAllView: View {
     let platform: LXCatalogPlatform
 
     @State private var officialFollowedArtists: [OfficialCollectionsService.ArtistItem] = []
+    /// 派生缓存（#137 A5）：合并/排序只在输入变化
+    /// 时重算，body 直接读缓存（与推荐页关注板块
+    /// refreshFollowedEntries 同口径）。
+    @State private var cachedEntries: [FollowedArtistEntry] = []
+    /// 官方关注是否已落地：未落地前空列表显示
+    /// 加载态，不先闪「暂无关注的歌手」。
+    @State private var settled = false
+    @State private var loadFailed = false
     @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var playback = PlaybackSnapshot.shared
-
-    private var entries: [FollowedArtistEntry] {
-        FollowedArtistEntry.merged(
-            platform: platform,
-            official: officialFollowedArtists,
-            favoriteItems: favorites.items,
-            recentNames: playback.recentArtistNames)
-    }
+    @ObservedObject private var recent = PlaybackRecentSnapshot.shared
+    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                if entries.isEmpty {
-                    EmptyStateView(icon: "person.crop.circle",
-                                   title: "暂无关注的歌手")
-                        .frame(minHeight: 260)
-                } else {
-                    ForEach(entries) { entry in
+                if !cachedEntries.isEmpty {
+                    ForEach(cachedEntries) { entry in
                         FollowedArtistRow(entry: entry, menuModel: { entry in
                             FollowedArtistEntry.menuModel(entry: entry, platform: platform) {
                                 await loadOfficial()
@@ -3126,6 +3358,24 @@ struct FollowedArtistsAllView: View {
                         })
                         .equatable()
                     }
+                } else if !settled {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在加载关注的歌手…")
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 300)
+                } else if loadFailed {
+                    ErrorStateView(message: "关注歌手读取失败，请检查网络后重试") {
+                        Task { await loadOfficial() }
+                    }
+                    .frame(minHeight: 300)
+                } else {
+                    EmptyStateView(icon: "person.crop.circle",
+                                   title: "暂无关注的歌手",
+                                   subtitle: "关注歌手后会显示在这里")
+                        .frame(minHeight: 300)
                 }
                 PlayerClearanceSpacer()
             }
@@ -3135,17 +3385,39 @@ struct FollowedArtistsAllView: View {
         .navigationTitle("关注的歌手")
         .navigationBarTitleDisplayMode(.inline)
         .task { await loadOfficial() }
+        .onChange(of: favorites.items) { _, _ in refreshEntries() }
+        .onChange(of: recent.recentArtistNames) { _, _ in refreshEntries() }
+        .onChange(of: pendingSync.entries.map { "\($0.entityKey)|\($0.liked)" }) { _, _ in
+            refreshEntries()
+        }
+    }
+
+    @MainActor
+    private func refreshEntries() {
+        cachedEntries = FollowedArtistEntry.merged(
+            platform: platform,
+            official: officialFollowedArtists,
+            favoriteItems: favorites.items,
+            recentNames: recent.recentArtistNames)
     }
 
     private func loadOfficial() async {
+        loadFailed = false
+        if cachedEntries.isEmpty { settled = false }
+        refreshEntries()
         guard OfficialCollectionsService.hasOfficialAccount(platform),
               OfficialCollectionsService.isLoggedIn(platform) else {
             if !officialFollowedArtists.isEmpty { officialFollowedArtists = [] }
+            refreshEntries()
+            settled = true
             return
         }
         let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
         guard !Task.isCancelled else { return }
+        loadFailed = loaded == nil
         officialFollowedArtists = loaded?.artists ?? []
+        refreshEntries()
+        settled = true
     }
 }
 

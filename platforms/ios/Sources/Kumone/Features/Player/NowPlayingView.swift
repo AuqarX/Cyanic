@@ -76,8 +76,10 @@ struct NowPlayingView: View {
     /// body 重算。播放动作与事件时刻的实时读数（任务
     /// 内校验、sheet 构建、拖动后读数）直调
     /// PlayerService.shared；凡参与 body 布局/显隐
-    /// 判定的读数一律走 playback 镜像。
+    /// 判定的读数一律走快照镜像（核心面 playback +
+    /// 控件面 chrome，#137 续拆）。
     @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     @EnvironmentObject private var settings: SettingsManager
     private var player: PlayerService { PlayerService.shared }
     /// 播放器外观设置（背景样式/常亮/暂停缩小，#131）走 MeloX
@@ -86,13 +88,6 @@ struct NowPlayingView: View {
     @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
-    @ObservedObject private var customCovers = CustomSongCoverStore.shared
-    private var customCoverView: AnyView? {
-        if let entry = customCovers.entry(for: playback.currentTrack) {
-            return AnyView(CustomCoverMedia(entry: entry))
-        }
-        return nil
-    }
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
@@ -126,6 +121,12 @@ struct NowPlayingView: View {
     /// 封顶下沉计算用的实测高度（封面组/控件簇/标题行）：
     /// 控件收起后其高度偏好消失，合并时保留最后一次实测值。
     @State private var playerMeasuredHeights: [PlayerHeightSlot: CGFloat] = [:]
+    /// 跑马灯形变冻结（F4-16）：呈现 zoom 与歌名行
+    /// 形变（队列/歌词开合）期间冻结跑马灯，形变
+    /// 引起的 ViewThatFits 分支翻转不重启停留计时；
+    /// 形变结束自冻结处恢复。
+    @State private var marqueeMorphFrozen = true
+    @State private var marqueeFreezeTask: Task<Void, Never>?
     @State private var lastControlsInteraction = Date()
     @State private var controlsAutoHideTask: Task<Void, Never>?
     @State private var moreMenuOpen = false
@@ -258,6 +259,17 @@ struct NowPlayingView: View {
         .task(id: playback.currentKey) {
             await loadArtwork()
         }
+        // F4-16 形变冻结跨平台接线（呈现/队列/歌词
+        // 开合），与 iOS 控件计时互不依赖。
+        .onAppear {
+            freezeMarqueeBriefly(milliseconds: 650)
+        }
+        .onChange(of: showQueueOnMobile) { _ in
+            freezeMarqueeBriefly(milliseconds: 500)
+        }
+        .onChange(of: showLyricsOnMobile) { _ in
+            freezeMarqueeBriefly(milliseconds: 500)
+        }
         .task(id: beatAnalysisTaskID) {
             await loadBeatTimeline()
         }
@@ -284,6 +296,8 @@ struct NowPlayingView: View {
         .onDisappear {
             controlsAutoHideTask?.cancel()
             controlsAutoHideTask = nil
+            marqueeFreezeTask?.cancel()
+            marqueeFreezeTask = nil
         }
         #endif
         #if os(macOS)
@@ -393,8 +407,8 @@ struct NowPlayingView: View {
     @ViewBuilder
     private func playerArtistRoot(for destination: Destination) -> some View {
         switch destination {
-        case .artist(let id):
-            ArtistDetailView(artistID: id)
+        case .artist(let id, let seedName, let seedAvatarURL):
+            ArtistDetailView(artistID: id, seedName: seedName, seedAvatarURL: seedAvatarURL)
         case .lxArtist(let source, let name, let avatarURL, let artistID):
             LXArtistDetailView(source: source, artistName: name, avatarURL: avatarURL,
                                artistID: artistID)
@@ -419,7 +433,7 @@ struct NowPlayingView: View {
         // 快照门控镜像（有歌词或加载中）：版式判定
         // 不再直读 LyricsStore，歌词数组本身的更新
         // 只失效歌词层。
-        playback.lyricsGateOpen
+        chrome.lyricsGateOpen
     }
 
     /// 屏幕常亮（#131）：按 AppSettings 的 PlayerScreenAwakeMode
@@ -883,6 +897,19 @@ struct NowPlayingView: View {
         return false
     }
 
+        /// F4-16：形变窗内冻结跑马灯，窗后自冻结处
+    /// 恢复（LoopMarqueeText 的 frozen 语义）；重复
+    /// 触发只顺延解冻，不重启停留计时。
+    private func freezeMarqueeBriefly(milliseconds: Int) {
+        marqueeMorphFrozen = true
+        marqueeFreezeTask?.cancel()
+        marqueeFreezeTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(milliseconds))
+            guard !Task.isCancelled else { return }
+            marqueeMorphFrozen = false
+        }
+    }
+
     private func startControlsAutoHideLoop() {
         #if os(iOS)
         controlsAutoHideTask?.cancel()
@@ -1056,7 +1083,8 @@ struct NowPlayingView: View {
                                 sheetOpen: $headerSheetOpen,
                                 controlsHidden: controlsHidden,
                                 onControlsInteraction: { noteControlsInteraction() },
-                                morphNamespace: headerMorphNamespace
+                                morphNamespace: headerMorphNamespace,
+                                marqueeFrozen: marqueeMorphFrozen
                             )
                             .contentShape(Rectangle())
                             .padding(.top, 18)
@@ -1074,6 +1102,7 @@ struct NowPlayingView: View {
                             controlsHidden: controlsHidden,
                             onControlsInteraction: { noteControlsInteraction() },
                             morphNamespace: headerMorphNamespace,
+                            marqueeFrozen: marqueeMorphFrozen,
                             onArtworkTap: {
                                 if controlsHidden {
                                     noteControlsInteraction()
@@ -1173,9 +1202,7 @@ struct NowPlayingView: View {
 
     private func immersiveArtworkSurface(isExpanded: Bool) -> some View {
         Group {
-            if let customCoverView {
-                customCoverView
-            } else if let artworkImage {
+            if let artworkImage {
                 Image(platformImage: artworkImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -1296,9 +1323,7 @@ struct NowPlayingView: View {
 
     private func artworkView(size: CGFloat) -> some View {
         Group {
-            if let customCoverView {
-                customCoverView
-            } else if let artworkImage {
+            if let artworkImage {
                 Image(platformImage: artworkImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -1329,10 +1354,12 @@ struct NowPlayingView: View {
                 vipLevel: playback.currentTrack?.vipLevel ?? 0,
                 titleSize: 21,
                 centered: false,
-                resetToken: playback.currentKey
+                resetToken: playback.currentKey,
+                marqueeFrozen: marqueeMorphFrozen
             )
             PlayerArtistLink(font: AppFont.font(size: 13.5), opacity: 0.65,
-                             uiFont: AppFont.uiFont(size: 13.5), centered: false)
+                             uiFont: AppFont.uiFont(size: 13.5), centered: false,
+                             marqueeFrozen: marqueeMorphFrozen)
         }
         .frame(maxWidth: 400, alignment: .leading)
     }
@@ -1347,10 +1374,12 @@ struct NowPlayingView: View {
                 vipLevel: playback.currentTrack?.vipLevel ?? 0,
                 titleSize: 21,
                 centered: false,
-                resetToken: playback.currentKey
+                resetToken: playback.currentKey,
+                marqueeFrozen: marqueeMorphFrozen
             )
             PlayerArtistLink(font: AppFont.font(size: 13.5), opacity: 0.65,
-                             uiFont: AppFont.uiFont(size: 13.5), centered: false)
+                             uiFont: AppFont.uiFont(size: 13.5), centered: false,
+                             marqueeFrozen: marqueeMorphFrozen)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         // contentShape 让标题/歌手旁边的空白也算头部区域。
@@ -1367,10 +1396,12 @@ struct NowPlayingView: View {
                 vipLevel: playback.currentTrack?.vipLevel ?? 0,
                 titleSize: 20,
                 centered: false,
-                resetToken: playback.currentKey
+                resetToken: playback.currentKey,
+                marqueeFrozen: marqueeMorphFrozen
             )
             PlayerArtistLink(font: AppFont.font(size: 13.5), opacity: 0.65,
-                             uiFont: AppFont.uiFont(size: 13.5))
+                             uiFont: AppFont.uiFont(size: 13.5),
+                             marqueeFrozen: marqueeMorphFrozen)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
@@ -1489,7 +1520,7 @@ struct NowPlayingView: View {
         // Keep the bottom row focused on transport. Shuffle, repeat, AirPlay,
         // lyrics and collection actions live in the top-right overflow menu.
         HStack(spacing: 0) {
-            if playback.isFMMode {
+            if chrome.isFMMode {
                 circleButton(icon: "trash", size: 18) {
                     player.fmTrash()
                 }
@@ -1943,6 +1974,9 @@ private struct CompactTrackHeader: View {
     var onControlsInteraction: (() -> Void)? = nil
     /// 大封面态与队列/歌词态之间歌名行的连续形变命名空间。
     var morphNamespace: Namespace.ID? = nil
+    /// 跑马灯形变冻结（F4-16，宿主形变窗驱动）。
+    /// 声明序与调用点参数序一致（成员初始化器要求）。
+    var marqueeFrozen: Bool = false
     /// 歌词/队列态点小封面返回大封面页（官方同款）；大封面
     /// 态小封面槽被歌名行盖住，不传即不响应。
     var onArtworkTap: (() -> Void)? = nil
@@ -1993,12 +2027,14 @@ private struct CompactTrackHeader: View {
                         vipLevel: playback.currentTrack?.vipLevel ?? 0,
                         titleSize: showsExpandedArtwork ? 20 : 18,
                         centered: false,
-                        resetToken: playback.currentKey
+                        resetToken: playback.currentKey,
+                        marqueeFrozen: marqueeFrozen
                     )
                     PlayerArtistLink(
                         font: AppFont.font(size: showsExpandedArtwork ? 17 : 15),
                         opacity: 0.6,
-                        uiFont: AppFont.uiFont(size: showsExpandedArtwork ? 17 : 15)
+                        uiFont: AppFont.uiFont(size: showsExpandedArtwork ? 17 : 15),
+                        marqueeFrozen: marqueeFrozen
                     )
                 }
                 .frame(width: textWidth, alignment: .leading)
@@ -2143,17 +2179,18 @@ private struct CompactTrackHeader: View {
 
 private struct CompactTransportControls: View {
     @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
 
     var body: some View {
         // 官方同款：三键居中成簇（间距 48），上一首/下
         // 一首字形 34、播放字形 54。
         HStack(spacing: 48) {
-            Button(action: playback.isFMMode ? PlayerService.shared.fmTrash : PlayerService.shared.previous) {
-                Image(systemName: playback.isFMMode ? "trash" : "backward.fill")
+            Button(action: chrome.isFMMode ? PlayerService.shared.fmTrash : PlayerService.shared.previous) {
+                Image(systemName: chrome.isFMMode ? "trash" : "backward.fill")
                     .font(.system(size: 34, weight: .semibold))
                     .frame(width: 56, height: 64)
             }
-            .accessibilityLabel(playback.isFMMode ? "不喜欢" : "上一首")
+            .accessibilityLabel(chrome.isFMMode ? "不喜欢" : "上一首")
 
             Button(action: PlayerService.shared.togglePlayPause) {
                 Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
@@ -2204,7 +2241,7 @@ private struct CompactVolumeControl: View {
         .accessibilityLabel("系统音量")
     }
 #else
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     @State private var isDragging = false
 
     var body: some View {
@@ -2216,7 +2253,7 @@ private struct CompactVolumeControl: View {
             // the drag, so the volume slider did nothing (#37).
             GeometryReader { geo in
                 let width = geo.size.width
-                let fraction = min(max(CGFloat(playback.volume), 0), 1)
+                let fraction = min(max(CGFloat(chrome.volume), 0), 1)
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.28))
                     Capsule().fill(.white.opacity(0.78))
@@ -2242,7 +2279,7 @@ private struct CompactVolumeControl: View {
             .frame(height: 32)
             .accessibilityElement()
             .accessibilityLabel("音量")
-            .accessibilityValue("\(Int((playback.volume * 100).rounded()))%")
+            .accessibilityValue("\(Int((chrome.volume * 100).rounded()))%")
             .accessibilityAdjustableAction(adjustVolume)
             Image(systemName: "speaker.wave.3.fill")
                 .font(.system(size: 16))
@@ -2405,7 +2442,7 @@ private struct MPSystemVolumeSlider: UIViewRepresentable {
 /// 无圆形/玻璃底，只显示主体；激活态点亮主题色。
 /// AirPlay 已移音量行右端。
 private struct CompactSecondaryControls: View {
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
 
     let showsLyrics: Bool
     let showsQueue: Bool
@@ -2483,9 +2520,9 @@ private struct CompactSecondaryControls: View {
 
     private var badgeSymbol: String? {
         QueueModeBadge.symbol(
-            shuffleEnabled: playback.shuffleEnabled,
-            repeatMode: playback.repeatMode,
-            autoPlayEnabled: playback.autoPlayEnabled
+            shuffleEnabled: chrome.shuffleEnabled,
+            repeatMode: chrome.repeatMode,
+            autoPlayEnabled: chrome.autoPlayEnabled
         )
     }
 
@@ -2548,6 +2585,12 @@ private struct ModeBanner: Equatable {
 
 private struct CompactQueueContent: View {
     @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
+    @ObservedObject private var queue = PlaybackQueueSnapshot.shared
+    // F4-18：队列行红心指示与单曲行同源（本地收藏
+    // + 云端镜像显示口径），父视图观察、行收快照值。
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.openPlayerDestinationAction) private var openDestinationAction
 
@@ -2564,33 +2607,33 @@ private struct CompactQueueContent: View {
             // 约 88pt、两端与头部封面对齐）。
             HStack(spacing: 13) {
                 modeButton(
-                    label: playback.shuffleEnabled ? "关闭随机播放" : "随机播放",
-                    isActive: playback.shuffleEnabled,
+                    label: chrome.shuffleEnabled ? "关闭随机播放" : "随机播放",
+                    isActive: chrome.shuffleEnabled,
                     action: toggleShuffleWithBanner
                 ) {
                     Image(systemName: "shuffle")
                 }
                 modeButton(
                     label: repeatLabel,
-                    isActive: playback.repeatMode != .off,
+                    isActive: chrome.repeatMode != .off,
                     action: cycleRepeatWithBanner
                 ) {
-                    Image(systemName: playback.repeatMode == .one ? "repeat.1" : "repeat")
+                    Image(systemName: chrome.repeatMode == .one ? "repeat.1" : "repeat")
                 }
                 modeButton(
-                    label: playback.autoPlayEnabled ? "关闭自动续播" : "自动续播",
-                    isActive: playback.autoPlayEnabled,
-                    isEnabled: playback.autoPlayAvailable,
+                    label: chrome.autoPlayEnabled ? "关闭自动续播" : "自动续播",
+                    isActive: chrome.autoPlayEnabled,
+                    isEnabled: chrome.autoPlayAvailable,
                     action: toggleAutoPlayWithBanner
                 ) {
                     Image(systemName: "infinity")
                 }
                 modeButton(
-                    label: playback.crossfadeEnabled ? "关闭自动过渡" : "自动过渡",
-                    isActive: playback.crossfadeEnabled,
+                    label: chrome.crossfadeEnabled ? "关闭自动过渡" : "自动过渡",
+                    isActive: chrome.crossfadeEnabled,
                     action: toggleTransitionWithBanner
                 ) {
-                    AutoTransitionGlyph(height: 17, onLight: playback.crossfadeEnabled)
+                    AutoTransitionGlyph(height: 17, onLight: chrome.crossfadeEnabled)
                 }
             }
 
@@ -2599,12 +2642,12 @@ private struct CompactQueueContent: View {
                     .font(AppFont.font(.title3, weight: .bold))
                     .foregroundStyle(.white)
                 Spacer()
-                Text("\(playback.queueEntries.count) 首")
+                Text("\(queue.queueEntries.count) 首")
                     .font(AppFont.font(.caption).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.46))
             }
 
-            if playback.queueEntries.isEmpty && playback.currentTrack == nil {
+            if queue.queueEntries.isEmpty && playback.currentTrack == nil {
                 VStack(spacing: 8) {
                     Image(systemName: "list.bullet")
                         .font(.system(size: 28, weight: .light))
@@ -2620,7 +2663,7 @@ private struct CompactQueueContent: View {
                     // 定位当前行，之后自由滚动不回弹锁定；
                     // 切歌不强制拉回（用户翻看中不打扰）。
                     List {
-                        ForEach(playback.queueEntries) { entry in
+                        ForEach(queue.queueEntries) { entry in
                             queueRow(entry: entry)
                         }
                         // 长按拖动调整待播段顺序（已播段不可拖）。
@@ -2644,10 +2687,22 @@ private struct CompactQueueContent: View {
                             endPoint: .bottom
                         )
                     )
-                    // 打开队列时一次性定位到当前行（官方行为），
-                    // 不再保留手动「定位当前」控件。
-                    .onAppear {
-                        proxy.scrollTo("queue-current", anchor: .top)
+                    // 打开队列时定位到当前行（官方行为），
+                    // 不再保留手动「定位当前」控件。锚点
+                    // 与 Panels QueuePanel 统一为 .center
+                    // （F4-06：.top 使已播段不可见）；大
+                    // 队列下目标行可能尚未物化，首帧后
+                    // 两次重试定位，任务随视图消失取消，
+                    // 用户开始滚动后不再打扰（重试窗仅
+                    // 打开后约 0.5 秒）。
+                    .task {
+                        proxy.scrollTo("queue-current", anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(150))
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo("queue-current", anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo("queue-current", anchor: .center)
                     }
                 }
             }
@@ -2670,7 +2725,7 @@ private struct CompactQueueContent: View {
     }
 
     private var repeatLabel: String {
-        switch playback.repeatMode {
+        switch chrome.repeatMode {
         case .off: return "开启列表循环"
         case .all: return "切换为单曲循环"
         case .one: return "关闭循环播放"
@@ -2683,22 +2738,29 @@ private struct CompactQueueContent: View {
     /// 闭包内条件分支与修饰符链叠加加重类型推断负担。
     @ViewBuilder
     private func queueRow(entry: QueueEntry) -> some View {
-        if entry.position == playback.currentQueuePosition {
+        // F4-18：红心口径与 TrackRow 一致（本地收藏
+        // 或云端镜像显示命中）。
+        let isFavorite = favorites.contains(entry.track)
+            || cloudFavorites.displayContains(entry.track)
+        if entry.position == queue.currentQueuePosition {
             CompactQueueRow(
                 track: entry.track, isCurrent: true,
-                currentQueuePosition: playback.currentQueuePosition,
+                currentQueuePosition: queue.currentQueuePosition,
                 isPlayingCurrent: playback.isPlaying,
+                isFavorite: isFavorite,
                 onNavigate: openDestinationAction
             )
             .equatable()
             .id("queue-current")
-            .padding(.vertical, 3)
+            // F4-18：当前行不再多加纵向 padding，
+            // 与普通行同高，切歌不行高跳动。
             .modifier(QueueRowChrome())
         } else {
             CompactQueueRow(
                 track: entry.track, position: entry.position,
-                currentQueuePosition: playback.currentQueuePosition,
+                currentQueuePosition: queue.currentQueuePosition,
                 isPlayingCurrent: false,
+                isFavorite: isFavorite,
                 onNavigate: openDestinationAction
             )
             .equatable()
@@ -2711,7 +2773,7 @@ private struct CompactQueueContent: View {
                     QueueDragPreview(track: entry.track)
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    if entry.position > playback.currentQueuePosition {
+                    if entry.position > queue.currentQueuePosition {
                         Button(role: .destructive) {
                             player.removeUpcoming(atPosition: entry.position)
                         } label: {
@@ -2941,6 +3003,9 @@ private struct CompactQueueRow: View, Equatable {
     var currentQueuePosition: Int = -1
     /// 当前行声波动画开关（快照 isPlaying 值）。
     var isPlayingCurrent: Bool = false
+    /// 已收藏指示（F4-18）：父视图按 TrackRow 同
+    /// 口径解析后以值传入。
+    var isFavorite: Bool = false
     /// 菜单前往专辑/艺人：播放页内无导航栈，回调宿主
     /// 在播放页之上呈现详情（与歌手名点按同口径）。
     var onNavigate: ((Destination) -> Void)? = nil
@@ -2956,6 +3021,7 @@ private struct CompactQueueRow: View, Equatable {
             && lhs.canRemove == rhs.canRemove
             && lhs.playNextAction == rhs.playNextAction
             && lhs.isPlayingCurrent == rhs.isPlayingCurrent
+            && lhs.isFavorite == rhs.isFavorite
     }
 
     /// F4-04：与执行端 removeUpcoming 守卫一致——仅
@@ -3003,6 +3069,16 @@ private struct CompactQueueRow: View, Equatable {
                 }
 
                 Spacer(minLength: 4)
+
+                // F4-18：已收藏红心，与全软件单曲行
+                // ••• 左红心同口径（红心在尾随簇最左，
+                // 当前行声波在其右）。
+                if isFavorite {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("已收藏")
+                }
 
                 if isCurrent {
                     PlayingIndicator(animating: isPlayingCurrent)
@@ -3090,7 +3166,7 @@ private struct QueueDragPreview: View {
 /// PlayerService.shared。几何与改前逐项一致：
 /// 轨道命中框 32、胶囊行 44、时间行上移 10。
 struct NowPlayingScrubber: View {
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     let onShowQuality: (() -> Void)?
 
     @State private var isDragging = false
@@ -3103,7 +3179,7 @@ struct NowPlayingScrubber: View {
     var body: some View {
         VStack(spacing: 6) {
             ScrubberTrackView(
-                duration: playback.duration,
+                duration: chrome.duration,
                 isDragging: $isDragging,
                 dragProgress: $dragProgress
             )
@@ -3145,7 +3221,7 @@ struct NowPlayingScrubber: View {
                 Spacer()
             }
             ScrubberTimesView(
-                duration: playback.duration,
+                duration: chrome.duration,
                 isDragging: isDragging,
                 dragProgress: dragProgress
             )
@@ -3160,7 +3236,7 @@ struct NowPlayingScrubber: View {
         // 化），解析未落定时为检测中；PlayerService
         // 内部以曲目 key 守卫，上一首的迟到结果不会
         // 漏进来。
-        playback.servedQualityBadgeText
+        chrome.servedQualityBadgeText
     }
 }
 
@@ -3174,6 +3250,11 @@ private struct ScrubberTrackView: View {
     @Binding var dragProgress: Double
 
     @State private var isHovering = false
+    /// 本轮拖动是否已判定为横向 scrub（F4-20）：竖向
+    /// 主导的拖动不接管、不 seek，把下滑收回让给系统
+    /// zoom 的 .resizes 交互。
+    @State private var scrubEngaged = false
+    @State private var scrubRejected = false
 
     private var fraction: Double {
         guard duration > 0 else { return 0 }
@@ -3187,6 +3268,13 @@ private struct ScrubberTrackView: View {
 
     private var thumbDiameter: CGFloat {
         isDragging ? 24 : (isHovering ? 18 : 16)
+    }
+
+    /// VoiceOver 进度读数：「已播放 / 总时长」。
+    private var accessibilityProgressText: String {
+        let elapsed = isDragging ? dragProgress : clock.progress
+        let clamped = duration > 0 ? min(max(elapsed, 0), duration) : max(elapsed, 0)
+        return "\(Formatters.duration(clamped)) / \(Formatters.duration(duration))"
     }
 
     var body: some View {
@@ -3211,26 +3299,73 @@ private struct ScrubberTrackView: View {
                     .fill(.white)
                     .frame(width: thumbDiameter, height: thumbDiameter)
                     .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
-                    .offset(x: width * fraction - thumbDiameter / 2,
+                    // F4-20：拇指中心钳制在轨道内，两端
+                    // 不溢出轨道（旧 offset 在 0/1 处各
+                    // 溢出半个拇指）。
+                    .offset(x: min(max(width * fraction - thumbDiameter / 2, 0),
+                                   max(width - thumbDiameter, 0)),
                             y: 10 - thumbDiameter / 2)
                     .opacity(isHovering || isDragging ? 1 : 0)
             }
             .frame(maxHeight: .infinity, alignment: .top)
             .contentShape(Rectangle())
             .gesture(
+                // F4-20 手势仲裁：起手先看方向——竖向
+                // 主导（下滑收回意图）整轮不接管 scrub、
+                // 不 seek、不置 isScrubbing，把收回让给
+                // 系统 zoom 的 .resizes 交互；横向位移
+                // 达 6pt 才进入拖动；位移不足 6pt 的
+                // 松手按点按轨道定位处理。
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        guard duration > 0 else { return }
+                        guard duration > 0, !scrubRejected else { return }
+                        if !scrubEngaged {
+                            let dx = abs(value.translation.width)
+                            let dy = abs(value.translation.height)
+                            if dy > 8, dy > dx * 1.5 {
+                                scrubRejected = true
+                                return
+                            }
+                            guard dx >= 6 else { return }
+                            scrubEngaged = true
+                        }
                         isDragging = true
                         PlayerService.shared.isScrubbing = true
                         dragProgress = min(max(value.location.x / width, 0), 1) * duration
                         PlayerService.shared.updateScrubPreview(dragProgress)
                     }
-                    .onEnded { _ in
-                        isDragging = false
-                        PlayerService.shared.seek(to: dragProgress)
+                    .onEnded { value in
+                        let engaged = scrubEngaged
+                        let rejected = scrubRejected
+                        scrubEngaged = false
+                        scrubRejected = false
+                        guard duration > 0, !rejected else { return }
+                        if engaged {
+                            isDragging = false
+                            PlayerService.shared.seek(to: dragProgress)
+                        } else if abs(value.translation.width) < 6,
+                                  abs(value.translation.height) < 6 {
+                            // 点按轨道：直接定位到点按处。
+                            let target = min(max(value.location.x / width, 0), 1) * duration
+                            PlayerService.shared.seek(to: target)
+                        }
                     }
             )
+            // G13：VoiceOver 可调进度（上下滑动 ±10 秒）。
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("播放进度")
+            .accessibilityValue(Text(verbatim: accessibilityProgressText))
+            .accessibilityAdjustableAction { direction in
+                guard duration > 0 else { return }
+                let base = isDragging ? dragProgress : clock.progress
+                let target: TimeInterval
+                switch direction {
+                case .increment: target = min(base + 10, duration)
+                case .decrement: target = max(base - 10, 0)
+                @unknown default: return
+                }
+                PlayerService.shared.seek(to: target)
+            }
         }
         .frame(height: 32)
         .onHover { hovering in
@@ -3243,6 +3378,8 @@ private struct ScrubberTrackView: View {
                 isDragging = false
                 PlayerService.shared.seek(to: dragProgress)
             }
+            scrubEngaged = false
+            scrubRejected = false
         }
     }
 }
@@ -3428,6 +3565,8 @@ private struct PlayerTitleRow: View {
     var centered = false
     /// 跑马灯重置令牌（当前曲 playbackKey，快照值）。
     var resetToken: String? = nil
+    /// 形变期冻结跑马灯（F4-16）。
+    var marqueeFrozen: Bool = false
 
     private var isVIP: Bool { vipLevel > 0 }
 
@@ -3456,7 +3595,7 @@ private struct PlayerTitleRow: View {
                     font: AppFont.font(size: titleSize, weight: .bold),
                     uiFont: AppFont.uiFont(size: titleSize, weight: .bold),
                     color: .white,
-                    frozen: false,
+                    frozen: marqueeFrozen,
                     resetToken: resetToken
                 )
                 .layoutPriority(0)
@@ -3514,6 +3653,8 @@ struct PlayerArtistLink: View {
     /// 指定歌手行对应的曲目；不传时用当前播放曲目。
     var track: Track? = nil
     var centered = false
+    /// 形变期冻结跑马灯（F4-16）。
+    var marqueeFrozen: Bool = false
 
     private func open(_ artist: ArtistRef, for track: Track) {
         if let openPlayerArtistAction {
@@ -3536,7 +3677,7 @@ struct PlayerArtistLink: View {
                 uiFont: uiFont,
                 color: .white.opacity(opacity),
                 centered: centered,
-                frozen: false,
+                frozen: marqueeFrozen,
                 resetToken: track.playbackKey
             )
             .contentShape(Rectangle())

@@ -14,6 +14,10 @@ public struct IOSMainWindow: View {
     // 仍经 environmentObject 注入子页，动作与稳定
     // 对象引用走计算属性直达单例。
     @ObservedObject private var playback = PlaybackSnapshot.shared
+    /// 控件面快照（#137 续拆）：灵动岛环时长、搜索
+    /// 武装 token 与待导航只观察控件面，队列与最近
+    /// 播放变化不再触发根 body 重算。
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     @StateObject private var account = AccountStore.shared
     @StateObject private var settings = SettingsManager.shared
@@ -123,13 +127,13 @@ public struct IOSMainWindow: View {
                 profilePath = NavigationPath()
             })
             .task {
+                // 冷启动错峰（#137 P6）：首帧必需项同步
+                // 先行，其余按档位延后到首帧后/空闲，
+                // 头 3 秒滑动不与启动任务抢主线程。
+                // 档位明细见 startWarmUpTiers。
                 AppFontStore.shared
-                AppDataBackupManager.shared.startAutomaticBackup()
                 ListeningStatsStore.shared.attach(player)
-                HighRefreshController.shared.apply()
-                MetricKitDiagnostics.shared.start()
-                warmUpAfterFirstFrame()
-                Task { await CloudFavoriteStore.shared.refreshIfNeeded() }
+                startWarmUpTiers()
                 #if DEBUG
                 await DebugHarness.runIfRequested()
                 #endif
@@ -152,7 +156,7 @@ public struct IOSMainWindow: View {
             // 搜索内点播武装：用户主动点播（自动切歌不递增
             // token）且当前在搜索 tab 时武装，迷你栏随即在
             // 搜索页出现；其余 tab 不受武装影响、恒显示。
-            .onChange(of: playback.userPlayBeganToken) { _ in
+            .onChange(of: chrome.userPlayBeganToken) { _ in
                 if selectedTab == .search {
                     searchPlaybackArmed = true
                 }
@@ -176,7 +180,7 @@ public struct IOSMainWindow: View {
                 player.showNowPlaying = true
                 player.floatingLyricsController.completeRestoration(success: true)
             }
-            .onChange(of: playback.pendingDestination) { destination in
+            .onChange(of: chrome.pendingDestination) { destination in
                 guard let destination else { return }
                 padPlayerActive = false
                 push(destination)
@@ -196,7 +200,6 @@ public struct IOSMainWindow: View {
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsSheetView()
             }
-            .task { QualitySupport.normalizeSelection() }
             // 灵动岛播放进度环（#123）：挂主界面根层、四 tab
             // 之上；播放页全屏呈现时隐藏（播放页有自己的进度
             // 条），设置 sheet 与搜索全屏等模态由系统呈现层盖
@@ -209,14 +212,30 @@ public struct IOSMainWindow: View {
             }
     }
 
-    /// 冷启动预热：主界面首帧出现后在根视图的 task 里异步执行，
-    /// 不再有闪屏门控，冷启动直接渲染主界面。原启动协调器的
-    /// 初始化全部保留——播放器运行时（音频会话等）同步启动，
-    /// 账号会话恢复、会话刷新、首页预加载、音源
-    /// 检查与搜索默认词预热各自在独立的后台任务里跑，彼此
-    /// 独立、失败互不影响，与原预加载任务一一对应。原协调器
-    /// 的在线探活只服务于闪屏文案，随闪屏一并删除；服务器
-    private func warmUpAfterFirstFrame() {
+    /// 冷启动错峰（#137 P6）：原启动 6 项 + warmUp
+    /// 五路并发改为分档启动，功能可用性时序语义
+    /// 不变（每项仍在冷启动窗口内完成，只是先后
+    /// 错开，互不抢主线程与连接池）：
+    /// - 0 档（首帧必需，同步先行）：AppFontStore
+    ///   字体注册（首帧文字）、ListeningStatsStore
+    ///   订阅（不错过续播起播）、播放器运行时
+    ///   （音频会话与续播恢复）。
+    /// - 1 档（首帧后立即）：账号会话恢复；首页
+    ///   加载延后 200ms（会话恢复先行，登录态更
+    ///   新，首页磁盘快照已先行上屏不闪骨架）；
+    ///   120Hz 强制刷新 300ms（首帧按默认刷新率
+    ///   呈现，强制链接随后接管）；音质选择归一
+    ///   400ms（用户改音质前必落地）。
+    /// - 2 档（空闲延后）：会话刷新 800ms、云端
+    ///   收藏同步 1000ms、LX 音源检查与自动备份
+    ///   1200ms（备份内部仍先等本地库解码再判
+    ///   恢复，顺序不变）、搜索默认词预热与
+    ///   MetricKit 订阅 1800ms（预热与诊断交付
+    ///   均不依赖启动瞬间）。
+    /// 各任务彼此独立、失败互不影响，与原预加载
+    /// 任务一一对应。原协调器的在线探活只服务于
+    /// 闪屏文案，随闪屏一并删除。
+    private func startWarmUpTiers() {
         guard !didWarmUp else { return }
         didWarmUp = true
 
@@ -230,10 +249,7 @@ public struct IOSMainWindow: View {
         }
 
         Task { @MainActor in
-            await MusicSessionRefreshCoordinator.shared.refreshIfNeeded()
-        }
-
-        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(200))
             await HomeViewModel.shared.load(
                 loggedIn: account.isLoggedIn,
                 mode: settings.homeRecommendationMode,
@@ -242,11 +258,43 @@ public struct IOSMainWindow: View {
         }
 
         Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            HighRefreshController.shared.apply()
+        }
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            QualitySupport.normalizeSelection()
+        }
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(800))
+            await MusicSessionRefreshCoordinator.shared.refreshIfNeeded()
+        }
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1000))
+            await CloudFavoriteStore.shared.refreshIfNeeded()
+        }
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1200))
             _ = await LXUserAPIService.shared.checkSelectedSource()
         }
 
         Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1200))
+            AppDataBackupManager.shared.startAutomaticBackup()
+        }
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1800))
             _ = try? await NeteaseAPI.searchDefaultKeyword()
+        }
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1800))
+            MetricKitDiagnostics.shared.start()
         }
     }
 
@@ -360,7 +408,7 @@ public struct IOSMainWindow: View {
     /// 读 clock.isPlaying，只在正在播放时显示，暂停隐藏）。
     @ViewBuilder
     private var dynamicIslandRingOverlay: some View {
-        if playback.currentTrack != nil, playback.duration > 0, !playback.showNowPlaying {
+        if playback.currentTrack != nil, chrome.duration > 0, !playback.showNowPlaying {
             // GeometryReader 不加 ignoresSafeArea：加了之后
             // safeAreaInsets 归零、灵动岛判定失效。改为读
             // insets 后用安全区相对坐标定位（环中心在安全区
@@ -384,7 +432,7 @@ public struct IOSMainWindow: View {
             nativeWidth: UIScreen.main.nativeBounds.width,
             isPhone: UIDevice.current.userInterfaceIdiom == .phone) {
             DynamicIslandProgressRing(layout: layout,
-                                      duration: playback.duration)
+                                      duration: chrome.duration)
                 // 切歌换 identity：新歌进度从头画，不从上一首
                 // 的进度倒扫回来。
                 .id(playback.currentKey)

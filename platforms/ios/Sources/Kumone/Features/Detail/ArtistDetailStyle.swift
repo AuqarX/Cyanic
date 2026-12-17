@@ -193,6 +193,41 @@ extension View {
     }
 }
 
+/// 英雄标题静止顶边实测值（#137 C2）：形变修饰符在
+/// 静止位量得标题顶边的全局 Y 后经 preference 上报，
+/// 折叠宿主以它为进度锚，替代歌手页写死常量
+/// （照片高 - 160）——标题顶边随名字行数/别名行
+/// 浮动 38–88pt，常量锚会让宿主进度与形变脱节。
+struct DetailHeroTitleRestingTopKey: PreferenceKey {
+    static var defaultValue: CGFloat? { nil }
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+        if let next = nextValue() { value = next }
+    }
+}
+
+/// 顶栏折叠标题中心实测值（#137 C1）：折叠标题在
+/// 返回钮与右侧胶囊间的自由空间内居中，其中心与
+/// 屏幕中心差约 43pt；顶栏量出自身标题的全局中心
+/// 上报，宿主经环境注入滚动内容，英雄标题形变以
+/// 同一实测中心为落点，两标题同心交叉淡化。
+struct DetailCollapsedTitleCenterKey: PreferenceKey {
+    static var defaultValue: CGPoint? { nil }
+    static func reduce(value: inout CGPoint?, nextValue: () -> CGPoint?) {
+        if let next = nextValue() { value = next }
+    }
+}
+
+private struct DetailCollapsedTitleCenterEnvironmentKey: EnvironmentKey {
+    static let defaultValue: CGPoint? = nil
+}
+
+extension EnvironmentValues {
+    var detailCollapsedTitleCenter: CGPoint? {
+        get { self[DetailCollapsedTitleCenterEnvironmentKey.self] }
+        set { self[DetailCollapsedTitleCenterEnvironmentKey.self] = newValue }
+    }
+}
+
 private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
     let pageWidth: CGFloat
     let safeAreaTop: CGFloat
@@ -200,10 +235,10 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
     /// 英雄标题顶边的静止屏幕位置（build129 联动时序）：
     /// 折叠进度以它为锚——标题顶边滚到 175pt 时进度
     /// 起、190pt 内渐完，与标题形变修饰符同式，交叉
-    /// 淡化同心同位、任意位置不重影。nil 时按封面页
-    /// 口径取 min(pageWidth, 560) + 2（封面高 + 标题
-    /// 上边距）；歌手页照片高 580/560、标题在照片
-    /// 底部，须显式传入（照片高 - 160）。
+    /// 淡化同心同位、任意位置不重影。优先级：显式
+    /// 传入 > 形变修饰符实测上报（#137 C2）> 封面页
+    /// 兜底 min(pageWidth, 560) + 2（封面高 + 标题
+    /// 上边距，实测到位前的首帧用）。
     let heroTitleTop: CGFloat?
     /// 下拉露搜索（build129，新参考视频量测）：过冲
     /// 超过 30pt 后顶栏下方露出搜索条、90pt 时全露，
@@ -218,6 +253,12 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
     @State private var progress: CGFloat = 0
     /// 下拉过冲量（pt，正值），驱动搜索条露出。
     @State private var overscroll: CGFloat = 0
+    /// 英雄标题静止顶边实测值（#137 C2）：形变修饰符
+    /// 上报，变化时才写状态，不随滚动帧抖动。
+    @State private var measuredHeroTitleTop: CGFloat?
+    /// 折叠标题中心实测值（#137 C1）：顶栏上报后经
+    /// 环境注入滚动内容，形变以它为落点。
+    @State private var collapsedTitleCenter: CGPoint?
     @Environment(\.detailTopBarInset) private var statusBarInset
     @Environment(\.detailInk) private var ink
 
@@ -229,7 +270,11 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        scrollTracked(content)
+        // 实测 preference 的接收点挂在 overlay 外层：
+        // 折叠标题中心由 overlay 内的顶栏上报，
+        // preference 只向祖先传播，挂在 overlay 内侧
+        // 收不到（#137 C1）。
+        scrollTracked(content.environment(\.detailCollapsedTitleCenter, collapsedTitleCenter))
             .overlay(alignment: .top) {
                 // 按全局坐标定位，不依赖 overlay 的安全区
                 // 语义：overlay 内容实际落点比滚动区帧上沿
@@ -261,6 +306,20 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
                             .offset(y: -geometry.frame(in: .global).minY)
                     }
                 }
+            }
+            .onPreferenceChange(DetailHeroTitleRestingTopKey.self) { value in
+                guard let value else { return }
+                if abs((measuredHeroTitleTop ?? value) - value) > 0.5 {
+                    measuredHeroTitleTop = value
+                }
+            }
+            .onPreferenceChange(DetailCollapsedTitleCenterKey.self) { value in
+                guard let value else { return }
+                if let current = collapsedTitleCenter,
+                   abs(current.x - value.x) <= 0.5, abs(current.y - value.y) <= 0.5 {
+                    return
+                }
+                collapsedTitleCenter = value
             }
     }
 
@@ -310,7 +369,10 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
                 // 造成双标题重影（#128 真机量测：滚动
                 // 293pt 时折叠标题已显、英雄标题仍全
                 // 不透明）。
-                let titleTop = heroTitleTop ?? (min(pageWidth, 560) + 2)
+                // #137 C2：锚点优先用形变修饰符实测的
+                // 静止顶边（随名字行数/别名浮动），
+                // 显式传入次之，封面页公式兜底首帧。
+                let titleTop = heroTitleTop ?? measuredHeroTitleTop ?? (min(pageWidth, 560) + 2)
                 let start = titleTop - 175
                 let value = min(max((offset - start) / 190, 0), 1)
                 if abs(progress - value) > 0.005 {
@@ -576,15 +638,26 @@ private struct DetailHeroTitleMorphModifier: ViewModifier {
     let targetScale: CGFloat
 
     @Environment(\.detailTopBarInset) private var statusBarInset
+    /// 折叠标题中心实测值（#137 C1）：宿主注入，
+    /// 形变横向落点与纵向中心都以它为准，与折叠
+    /// 标题同源实测、真正同心；未到位时回退旧公式。
+    @Environment(\.detailCollapsedTitleCenter) private var collapsedTitleCenter
     @State private var baselineScrollMinY: CGFloat?
     @State private var baselineGlobalMinY: CGFloat = 0
+    @State private var baselineGlobalMidX: CGFloat = 0
     @State private var baselineWidth: CGFloat = 0
     @State private var scrollMinY: CGFloat?
     @State private var height: CGFloat = 0
+    /// 滚动偏移（与宿主同式）：静止位（≤0.5）时
+    /// 重测基线——别名行迟到插入会把标题顶边顶移
+    /// 约 30pt，旧基线只认宽度变化会把版式位移
+    /// 误读成滚动（#137 C2）。
+    @State private var scrollOffset: CGFloat = 0
 
     private struct FrameSample: Equatable {
         var scrollMinY: CGFloat
         var globalMinY: CGFloat
+        var globalMidX: CGFloat
         var width: CGFloat
         var height: CGFloat
     }
@@ -605,33 +678,63 @@ private struct DetailHeroTitleMorphModifier: ViewModifier {
     /// 交叉淡化：与宿主进度同式，45% 后开始、100% 完成。
     private var crossfade: CGFloat { smooth(((175 - screenTop) / 190 - 0.45) / 0.55) }
 
-    /// 顶栏标题中心（屏幕坐标）：状态栏顶 +6 锚定、
-    /// 栏高 44 的中心，与折叠标题落点同心。
-    private var navCenterY: CGFloat { (statusBarInset ?? 59) + 28 }
+    /// 顶栏标题中心（屏幕坐标）：优先折叠标题实测
+    /// 中心（#137 C1）；未实测时回退状态栏顶 +6
+    /// 锚定、栏高 44 的中心公式。
+    private var navCenterY: CGFloat { collapsedTitleCenter?.y ?? (statusBarInset ?? 59) + 28 }
 
     private var offsetY: CGFloat {
         let centerY = screenTop + height / 2
         return (navCenterY - centerY) * travel
     }
 
+    /// 横向落点（#137 C1）：英雄标题静止中心在屏幕
+    /// 中心，折叠标题中心在返回钮与 132pt 胶囊间
+    /// 自由空间（402pt 机型左移约 43pt）；形变行程
+    /// 内把标题中心连续移到折叠标题实测中心，
+    /// 交叉淡化全程同心，不再横跳/双影。
+    private var offsetX: CGFloat {
+        guard let targetX = collapsedTitleCenter?.x, baselineScrollMinY != nil else { return 0 }
+        return (targetX - baselineGlobalMidX) * travel
+    }
+
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
             content
+                .onScrollGeometryChange(for: CGFloat.self, of: { geometry in
+                    geometry.contentOffset.y + geometry.contentInsets.top
+                }) { _, offset in
+                    if abs(scrollOffset - offset) > 0.5 {
+                        scrollOffset = offset
+                    }
+                }
                 .onGeometryChange(for: FrameSample.self) { proxy in
                     FrameSample(
                         scrollMinY: proxy.frame(in: .scrollView(axis: .vertical)).minY,
                         globalMinY: proxy.frame(in: .global).minY,
+                        globalMidX: proxy.frame(in: .global).midX,
                         width: proxy.size.width,
                         height: proxy.size.height)
                 } action: { sample in
-                    if baselineScrollMinY == nil || abs(sample.width - baselineWidth) > 1 {
+                    if scrollOffset <= 0.5 {
+                        // 静止位重测基线（#137 C2）：zoom
+                        // 转场落定、别名/副信息迟到插入
+                        // 后的真实静止几何在此刷新，宿主
+                        // 锚点随 preference 同步。
                         baselineScrollMinY = sample.scrollMinY
                         baselineGlobalMinY = sample.globalMinY
+                        baselineGlobalMidX = sample.globalMidX
+                        baselineWidth = sample.width
+                    } else if baselineScrollMinY == nil || abs(sample.width - baselineWidth) > 1 {
+                        baselineScrollMinY = sample.scrollMinY
+                        baselineGlobalMinY = sample.globalMinY
+                        baselineGlobalMidX = sample.globalMidX
                         baselineWidth = sample.width
                     } else if let baseline = baselineScrollMinY,
                               abs(sample.scrollMinY - baseline) < 0.5 {
                         baselineGlobalMinY = sample.globalMinY
+                        baselineGlobalMidX = sample.globalMidX
                     }
                     if abs((scrollMinY ?? sample.scrollMinY) - sample.scrollMinY) > 0.5 {
                         scrollMinY = sample.scrollMinY
@@ -640,8 +743,10 @@ private struct DetailHeroTitleMorphModifier: ViewModifier {
                         height = sample.height
                     }
                 }
+                .preference(key: DetailHeroTitleRestingTopKey.self,
+                            value: baselineScrollMinY == nil ? nil : baselineGlobalMinY)
                 .scaleEffect(1 - (1 - targetScale) * travel, anchor: .center)
-                .offset(y: offsetY)
+                .offset(x: offsetX, y: offsetY)
                 .opacity(1 - crossfade)
                 .allowsHitTesting(crossfade < 0.4)
         } else {
@@ -899,6 +1004,28 @@ struct ArtistHeroView: View {
     @Environment(\.detailInk) private var ink
     @Environment(\.colorScheme) private var colorScheme
 
+    /// 42pt 单行自然行高与大名实测高度（#137 C3）：
+    /// minimumScaleFactor 0.6 使长名实际字号小于
+    /// 42pt，形变 targetScale 须按实际字号标定，
+    /// 否则交叉淡化末端字号跳变。实际缩放比由
+    /// 「实测高 / 自然行高」反推行数与缩放（缩放
+    /// 恒 ∈ [0.6, 1]，两候选至多一个落入区间）。
+    @State private var naturalLineHeight: CGFloat = 0
+    @State private var nameHeight: CGFloat = 0
+
+    private var nameEffectiveScale: CGFloat {
+        guard naturalLineHeight > 0, nameHeight > 0 else { return 1 }
+        let ratio = nameHeight / naturalLineHeight
+        let scale = ratio <= 1.1 ? ratio : ratio / 2
+        return min(max(scale, 0.6), 1)
+    }
+
+    /// 形变终点缩放：15pt 折叠标题字号除以实际
+    /// 字号（42 × 实际缩放比）。
+    private var nameMorphTargetScale: CGFloat {
+        15 / (42 * nameEffectiveScale)
+    }
+
     /// 突出播放钮前景：永远与钮面色（ink）反着来，
     /// 浅底黑钮白图标、深底白钮黑图标，不出现同色不可读。
     private var onInk: Color { colorScheme == .light ? .white : .black }
@@ -914,7 +1041,8 @@ struct ArtistHeroView: View {
             photo
             VStack(spacing: 8) {
                 // build129 联动时序：大名连续形变收进
-                // 顶栏标题位（42→15pt，缩放比 0.357），
+                // 顶栏标题位（实际字号→15pt，#137 C3
+                // 按 minimumScaleFactor 实际缩放标定），
                 // 副信息在形变开始前淡出（240→175pt），
                 // 三圆钮稍晚淡出（300→215pt），都在
                 // 进入顶栏区前消失；分组只为分别挂
@@ -924,7 +1052,30 @@ struct ArtistHeroView: View {
                     .lineLimit(2)
                     .minimumScaleFactor(0.6)
                     .multilineTextAlignment(.center)
-                    .detailHeroTitleMorph(targetScale: 0.357)
+                    // #137 C3：量实测高反推实际缩放比，
+                    // 形变终点按实际字号标定（长名不再
+                    // 在交叉淡化末端跳字号）。
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { newHeight in
+                        if abs(nameHeight - newHeight) > 0.5 {
+                            nameHeight = newHeight
+                        }
+                    }
+                    .background {
+                        Text(verbatim: "Ag")
+                            .font(AppFont.font(size: 42, weight: .black))
+                            .fixedSize()
+                            .hidden()
+                            .onGeometryChange(for: CGFloat.self) { proxy in
+                                proxy.size.height
+                            } action: { newHeight in
+                                if abs(naturalLineHeight - newHeight) > 0.5 {
+                                    naturalLineHeight = newHeight
+                                }
+                            }
+                    }
+                    .detailHeroTitleMorph(targetScale: nameMorphTargetScale)
                 if (subtitle?.isEmpty == false) || (detailLine?.isEmpty == false) {
                     VStack(spacing: 8) {
                         if let subtitle, !subtitle.isEmpty {
@@ -1525,6 +1676,17 @@ struct ArtistTopBar: View {
             .lineSpacing(1)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 8)
+            // #137 C1：上报自身全局中心，英雄标题形变
+            // 以此为落点（自由空间中心与屏幕中心差
+            // 约 43pt，双中心在此合一）。
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: DetailCollapsedTitleCenterKey.self,
+                        value: CGPoint(x: proxy.frame(in: .global).midX,
+                                       y: proxy.frame(in: .global).midY))
+                }
+            }
             .opacity(searchExpanded ? 0 : eased)
             .allowsHitTesting(false)
             .accessibilityHidden(collapseProgress < 0.5)
@@ -2014,9 +2176,18 @@ struct ArtistAllSongsView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
-                    ForEach(Array(displayTracks.enumerated()), id: \.element.playbackKey) { index, track in
+                    // #137 C4：行身份/高亮/点播起点全部
+                    // 按出现序（点播改 startAtIndex 直达
+                    // 被点那一处，不再恒落首个出现）。
+                    let rowIDs = occurrenceRowIDs(for: displayTracks)
+                    let rowOrdinals = occurrenceOrdinals(for: displayTracks)
+                    let currentOrdinal = currentOccurrenceOrdinal(queue: displayTracks)
+                    ForEach(displayTracks.indices, id: { rowIDs[$0] }) { index in
+                        let track = displayTracks[index]
                         let rowKey = track.playbackKey
+                        let rowOrdinal = rowOrdinals[index]
                         let isCurrent = rowKey == playback.currentKey
+                            && rowOrdinal == currentOrdinal
                         TrackRow(
                             track: track, playbackKey: rowKey, index: index + 1, style: .artist,
                             isCurrent: isCurrent,
@@ -2026,7 +2197,7 @@ struct ArtistAllSongsView: View {
                             isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                             onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                         ) {
-                            player.play(tracks: displayTracks, source: source, startAt: track, context: context)
+                            player.play(tracks: displayTracks, source: source, startAtIndex: index, context: context)
                         }
                         .equatable()
                         if index < displayTracks.count - 1 {

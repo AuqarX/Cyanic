@@ -755,6 +755,60 @@ func queueOccurrenceIndex(queue: [Track], key: String, ordinal: Int) -> Int? {
     return queue.firstIndex { $0.playbackKey == key } ?? 0
 }
 
+/// 行出现序标识（#137 C4）：playbackKey + 本列表内
+/// 出现序。同歌单同曲重复出现时旧身份（纯
+/// playbackKey）碰撞，行状态/菜单/选择态串扰；
+/// 出现序只在本列表内计数，跨源 playbackKey
+/// 口径不变。
+func occurrenceRowIDs(for tracks: [Track]) -> [String] {
+    var counts: [String: Int] = [:]
+    return tracks.map { track in
+        let key = track.playbackKey
+        let ordinal = (counts[key] ?? 0) + 1
+        counts[key] = ordinal
+        return "\(key)#\(ordinal)"
+    }
+}
+
+/// 每行出现序（1 起，#137 C4）：与 occurrenceRowIDs
+/// 同一遍计数，高亮与点播映射直接查表，不逐行
+/// 回扫前缀（千首列表逐行 filter 是 O(n²)）。
+func occurrenceOrdinals(for tracks: [Track]) -> [Int] {
+    var counts: [String: Int] = [:]
+    return tracks.map { track in
+        let key = track.playbackKey
+        let ordinal = (counts[key] ?? 0) + 1
+        counts[key] = ordinal
+        return ordinal
+    }
+}
+
+/// 当前播放曲在给定队列中的出现序（1 起，#137 C4）：
+/// 队列与播放队列同源（同长且首/中/末探针键一致）
+/// 时按生效序当前位的原始下标数出现序，高亮落在
+/// 真正正在播的那一处；跨列表播放时回退首个出现，
+/// 只高亮一处，不再同曲多处同亮。无当前曲返回 nil。
+@MainActor
+func currentOccurrenceOrdinal(queue: [Track]) -> Int? {
+    guard let currentKey = PlaybackSnapshot.shared.currentKey else { return nil }
+    let player = PlayerService.shared
+    let playingQueue = player.queue
+    guard playingQueue.count == queue.count, !queue.isEmpty,
+          player.effectiveOrder.indices.contains(player.currentIndex) else {
+        return 1
+    }
+    let probes = [0, queue.count / 2, queue.count - 1]
+    guard probes.allSatisfy({ playingQueue[$0].playbackKey == queue[$0].playbackKey }) else {
+        return 1
+    }
+    let originalIndex = player.effectiveOrder[player.currentIndex]
+    guard queue.indices.contains(originalIndex),
+          queue[originalIndex].playbackKey == currentKey else {
+        return 1
+    }
+    return queue[0...originalIndex].filter { $0.playbackKey == currentKey }.count
+}
+
 struct TrackListView: View {
     let tracks: [Track]
     /// The full, unfiltered context list the playback queue is
@@ -804,30 +858,79 @@ struct TrackListView: View {
     @State private var visibleCount = 0
 
     /// 派生缓存（build130 长时退化治理）：行 playbackKey
-    /// 数组与专辑 zoom 首行集合原在 body 每次求值时
-    /// 全量重算（千首列表每次发布都付 O(n) 字符串
-    /// 构造与扫描）；改为按列表签名缓存，签名不变
-    /// 时 body 只做数组引用。签名含首/中/末三处
-    /// key 与条数，元数据补全替换整表时签名随之
-    /// 变化、缓存刷新。
+    /// 数组、出现序标识、可播出现序与专辑 zoom 首行
+    /// 集合原在 body 每次求值时全量重算（千首列表
+    /// 每次发布都付 O(n) 字符串构造与扫描）；改为按
+    /// 列表签名缓存，签名不变时 body 只做数组引用。
+    /// 签名为全量键哈希（#137 D 组）：逐曲混入
+    /// playbackKey 的全部构成字段、专辑 id 与可播
+    /// 标志，中段任意位置替换或可播性翻转都会改变
+    /// 签名，不再有五处探针的误判命中；构成字段
+    /// 直接入哈希，不构造 playbackKey 字符串，千首
+    /// 列表单次签名仍是无分配的字段扫描。
     @State private var cachedRowKeys: [String] = []
+    /// 行出现序标识与可播出现序（#137 C4）：与
+    /// cachedRowKeys 同签名缓存，行身份与当前曲
+    /// 高亮都按出现序走。
+    @State private var cachedRowIDs: [String] = []
+    @State private var cachedPlayableOrdinals: [Int] = []
     @State private var cachedAlbumZoomOffsets: Set<Int> = []
-    @State private var cachedDerivedSignature = ""
+    @State private var cachedDerivedSignature = Int.min
 
-    private func derivedSignature(for visibleTracks: [Track]) -> String {
-        guard !visibleTracks.isEmpty else {
-            return "0||||\(registersAlbumZoomSources)"
+    private func derivedSignature(for visibleTracks: [Track]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(visibleTracks.count)
+        hasher.combine(registersAlbumZoomSources)
+        for track in visibleTracks {
+            // playbackKey 构成：来源（source 优先于
+            // sourceMetadata["source"]）、平台曲目 id
+            // （songmid/songId/hash/copyrightId 优先于
+            // 数字 id）、歌名、歌手名序。逐项原样混入：
+            // 任一构成变化必改签名；仅大小写差异的
+            // 来源变化会多刷新一次缓存（误判未命中，
+            // 不影响正确性）。出现序标识只由 key 序
+            // 决定，同被覆盖。
+            hasher.combine(track.source)
+            hasher.combine(track.sourceMetadata["source"])
+            hasher.combine(track.id)
+            hasher.combine(track.sourceMetadata["songmid"])
+            hasher.combine(track.sourceMetadata["songId"])
+            hasher.combine(track.sourceMetadata["hash"])
+            hasher.combine(track.sourceMetadata["copyrightId"])
+            hasher.combine(track.name)
+            hasher.combine(track.artists.count)
+            for artist in track.artists {
+                hasher.combine(artist.name)
+            }
+            // zoom 首行集合的决定项：专辑 id 序。
+            hasher.combine(track.album.id)
+            // 可播出现序的决定项：逐曲可播标志（LX
+            // 音源选择、解锁开关、账号态与 privilege
+            // 变化都会经此改签名，出现序不滞后）。
+            hasher.combine(playability(of: track) == .playable)
         }
-        let count = visibleTracks.count
-        let probes = [0, count / 4, count / 2, (3 * count) / 4, count - 1]
-            .map { visibleTracks[$0].playbackKey }
-            .joined(separator: "|")
-        return "\(count)|\(probes)|\(registersAlbumZoomSources)"
+        return hasher.finalize()
+    }
+
+    /// 可播出现序（#137 C4）：每行是同 key 可播出现
+    /// 中的第几处（不可播行为 0），与播放队列的
+    /// 出现序同口径，供当前曲高亮定位。
+    private func playableOrdinals(for visibleTracks: [Track]) -> [Int] {
+        var counts: [String: Int] = [:]
+        return visibleTracks.map { track in
+            guard playability(of: track) == .playable else { return 0 }
+            let key = track.playbackKey
+            let ordinal = (counts[key] ?? 0) + 1
+            counts[key] = ordinal
+            return ordinal
+        }
     }
 
     private func refreshDerivedCache() {
         let visibleTracks = displayedTracks
         cachedRowKeys = visibleTracks.map(\.playbackKey)
+        cachedRowIDs = occurrenceRowIDs(for: visibleTracks)
+        cachedPlayableOrdinals = playableOrdinals(for: visibleTracks)
         cachedAlbumZoomOffsets = registersAlbumZoomSources
             ? Self.firstAlbumRowOffsets(visibleTracks) : []
         cachedDerivedSignature = derivedSignature(for: visibleTracks)
@@ -926,15 +1029,22 @@ struct TrackListView: View {
             let signature = derivedSignature(for: visibleTracks)
             let cacheHit = signature == cachedDerivedSignature
                 && cachedRowKeys.count == visibleTracks.count
+                && cachedRowIDs.count == visibleTracks.count
+                && cachedPlayableOrdinals.count == visibleTracks.count
             let rowKeys = cacheHit ? cachedRowKeys : visibleTracks.map(\.playbackKey)
+            let rowIDs = cacheHit ? cachedRowIDs : occurrenceRowIDs(for: visibleTracks)
+            let rowPlayableOrdinals = cacheHit ? cachedPlayableOrdinals
+                : playableOrdinals(for: visibleTracks)
             let albumZoomOffsets = cacheHit ? cachedAlbumZoomOffsets
                 : (registersAlbumZoomSources ? Self.firstAlbumRowOffsets(visibleTracks) : [])
-            // 行身份直接用缓存 rowKeys：旧写法
-            // Array(enumerated()) 每帧复制数组且 id 闭包
-            // 对每行重算 playbackKey（字典查找+字符串
-            // 分配）；下标集合 + 缓存键 O(1) 取身份，
-            // 身份字符串与顺序与旧写法完全一致。
-            ForEach(visibleTracks.indices, id: { rowKeys[$0] }) { index in
+            // 当前曲出现序（#137 C4）：高亮只落在真正
+            // 正在播的那一处出现，重复曲目不再多处同亮。
+            let currentOrdinal = currentOccurrenceOrdinal(queue: playableQueueTracks)
+            // 行身份用出现序标识（#137 C4）：旧写法以
+            // 纯 playbackKey 为 id，同曲重复出现时身份
+            // 碰撞、行状态串扰；下标集合 + 缓存标识
+            // O(1) 取身份，不重算 playbackKey。
+            ForEach(visibleTracks.indices, id: { rowIDs[$0] }) { index in
                 let track = visibleTracks[index]
                 // playbackKey 每行只算一次（构造含字典查找与
                 // 字符串分配），选择键、收藏判定与行 == 共用。
@@ -969,9 +1079,13 @@ struct TrackListView: View {
                         style: style,
                         playability: playability(of: track),
                         removableFromPlaylistID: removableFromPlaylistID,
-                        isCurrent: rowKey == currentKey,
-                        isPlayingCurrent: rowKey == currentKey && playingCurrent,
-                        servedQuality: rowKey == currentKey ? currentServedQuality : nil,
+                        isCurrent: rowKey == currentKey
+                            && rowPlayableOrdinals[index] == currentOrdinal,
+                        isPlayingCurrent: rowKey == currentKey
+                            && rowPlayableOrdinals[index] == currentOrdinal && playingCurrent,
+                        servedQuality: rowKey == currentKey
+                            && rowPlayableOrdinals[index] == currentOrdinal
+                            ? currentServedQuality : nil,
                         isLocallyFavorite: localFavoriteKeys?.contains(rowKey) ?? favorites.contains(key: rowKey),
                         isCloudFavorite: cloudFavoriteKeys?.contains(rowKey) ?? cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                         onRemoved: onRemoved.map { callback in { callback(track) } },
@@ -985,6 +1099,12 @@ struct TrackListView: View {
                                     context: context)
                     }
                     .equatable()
+                }
+                .onAppear {
+                    // 滚动窗口预取（#137）：本行之后 24 行
+                    // 封面提前进缓存，快速滚动不现场解码；
+                    // 内存已驻留的封面在预取内直接跳过。
+                    prefetchCovers(from: index + 1, count: 24)
                 }
                 if style == .playlist || style == .search, index < visibleTracks.count - 1 {
                     Divider()

@@ -149,6 +149,10 @@ struct LyricsPanel: View {
 
 struct QueuePanel: View {
     @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var queue = PlaybackQueueSnapshot.shared
+    // F4-18：队列行红心与播放页队列同源同口径。
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
     private var player: PlayerService { PlayerService.shared }
 
     var body: some View {
@@ -161,13 +165,22 @@ struct QueuePanel: View {
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
                         LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(playback.queueEntries) { entry in
+                            ForEach(queue.queueEntries) { entry in
                                 queueRow(entry: entry)
                             }
                         }
                         .padding(10)
                     }
-                    .onAppear {
+                    // F4-06：锚点与播放页队列统一 .center；
+                    // 大队列目标未物化时首帧后两次重试
+                    // （约 0.5 秒窗），任务随面板消失取消。
+                    .task {
+                        proxy.scrollTo("queue-panel-current", anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(150))
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo("queue-panel-current", anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard !Task.isCancelled else { return }
                         proxy.scrollTo("queue-panel-current", anchor: .center)
                     }
                 }
@@ -191,18 +204,20 @@ struct QueuePanel: View {
     /// 不在 LazyVStack 内容闭包内写局部声明。
     @ViewBuilder
     private func queueRow(entry: QueueEntry) -> some View {
-        let isCurrent = entry.position == playback.currentQueuePosition
+        let isCurrent = entry.position == queue.currentQueuePosition
         // 「下一首播放」走移动语义（#135）：待播行把
         // 该出现位置提到下一首；当前行、已播行与已经
         // 是下一首的行隐藏该项。
         let playNextAction: TrackPlayNextAction =
-            entry.position > playback.currentQueuePosition + 1
+            entry.position > queue.currentQueuePosition + 1
             ? .move(position: entry.position)
             : .hidden
         QueueRow(
             track: entry.track, isCurrent: isCurrent,
             isPlayingCurrent: isCurrent && playback.isPlaying,
-            canRemove: entry.position > playback.currentQueuePosition,
+            isFavorite: favorites.contains(entry.track)
+                || cloudFavorites.displayContains(entry.track),
+            canRemove: entry.position > queue.currentQueuePosition,
             playNextAction: playNextAction,
             onJump: { player.jumpToQueuePosition(entry.position) },
             onRemove: { player.removeUpcoming(atPosition: entry.position) }
@@ -215,7 +230,7 @@ struct QueuePanel: View {
         HStack {
             Text("播放队列")
                 .font(AppFont.font(.headline))
-            Text("\(playback.queueEntries.count) 首")
+            Text("\(queue.queueEntries.count) 首")
                 .font(AppFont.font(size: 11))
                 .foregroundStyle(.tertiary)
             Spacer()
@@ -242,6 +257,8 @@ private struct QueueRow: View, Equatable {
     /// Snapshot inputs: the row no longer observes PlayerService, so a
     /// lyric-line publish does not re-render the whole queue.
     let isPlayingCurrent: Bool
+    /// 已收藏指示（F4-18）：与播放页队列同口径。
+    var isFavorite: Bool = false
     /// 已播段行不可移除（#125 全量队列）：不显示移除钮。
     var canRemove: Bool = true
     /// 「下一首播放」动作形态（#135）：待播行 move，
@@ -261,6 +278,7 @@ private struct QueueRow: View, Equatable {
             && lhs.track.durationMS == rhs.track.durationMS
             && lhs.isCurrent == rhs.isCurrent
             && lhs.isPlayingCurrent == rhs.isPlayingCurrent
+            && lhs.isFavorite == rhs.isFavorite
             && lhs.canRemove == rhs.canRemove
             && lhs.playNextAction == rhs.playNextAction
     }
@@ -290,6 +308,14 @@ private struct QueueRow: View, Equatable {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
+                // F4-18：已收藏红心在尾随簇最左，
+                // 与播放页队列、全软件单曲行同口径。
+                if isFavorite {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("已收藏")
+                }
                 if isCurrent {
                     PlayingIndicator(animating: isPlayingCurrent)
                 } else if isHovering, canRemove {

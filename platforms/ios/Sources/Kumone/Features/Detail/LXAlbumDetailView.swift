@@ -156,7 +156,11 @@ struct LXAlbumDetailView: View {
             ImagePreviewViewer(image: image)
         }
         .sheet(isPresented: $showBatchDownload) {
-            DownloadOptionsSheet(tracks: filteredTracks)
+            DownloadOptionsSheet(
+                tracks: filteredTracks,
+                scopeNote: filter.trimmingCharacters(in: .whitespaces).isEmpty
+                    ? nil
+                    : "已按页内搜索筛选，仅下载当前 \(filteredTracks.count) 首（专辑共 \(model.tracks.count) 首）")
         }
         #endif
     }
@@ -216,6 +220,9 @@ struct LXAlbumDetailView: View {
                         tracks: filteredTracks,
                         queueTracks: model.tracks,
                         style: .playlist,
+                        // #137 C10：点播上下文对齐网易版
+                        // （.album 归属），不再落 .recents。
+                        context: .lxAlbum(platform: source, id: albumID, name: albumName, artistName: artistName),
                         showsSummary: false,
                         showsBatchDownload: false
                     )
@@ -260,7 +267,8 @@ struct LXAlbumDetailView: View {
                     FeedbackCenter.shared.show(String(localized: "暂无可播放歌曲"), kind: .failure)
                 } else {
                     player.playNext(model.tracks, source: .none,
-                                    context: .recents, collectionTitle: albumName)
+                                    context: .lxAlbum(platform: source, id: albumID, name: albumName, artistName: artistName),
+                                    collectionTitle: albumName)
                 }
             },
             ArtistMenuItem(
@@ -274,7 +282,13 @@ struct LXAlbumDetailView: View {
         ]
 
         #if os(iOS)
-        items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle") {
+        // #137 C16 同类：过滤生效时明示下载范围。
+        items.append(ArtistMenuItem(
+            id: "batchDownload",
+            title: filter.trimmingCharacters(in: .whitespaces).isEmpty
+                ? "批量下载"
+                : "批量下载（已筛选 \(filteredTracks.count) 首）",
+            systemImage: "arrow.down.circle") {
             if filteredTracks.isEmpty {
                 FeedbackCenter.shared.show(String(localized: "暂无可下载歌曲"), kind: .failure)
             } else {
@@ -309,7 +323,8 @@ struct LXAlbumDetailView: View {
     private func playAll(shuffled: Bool) {
         guard !model.tracks.isEmpty else { return }
         player.play(tracks: model.tracks,
-                    source: .none, startAtIndex: nil, context: .recents,
+                    source: .none, startAtIndex: nil,
+                    context: .lxAlbum(platform: source, id: albumID, name: albumName, artistName: artistName),
                     shuffleOrder: shuffled)
     }
 

@@ -354,6 +354,22 @@ struct AlbumSummary: Decodable, Hashable, Identifiable {
             ?? (try? c.decode([String].self, forKey: .alias)) ?? []
     }
 
+    /// EP/单曲分类（#137 C7）：以官方 subType 为准
+    /// （网易云取值如「录音室版」「现场版」「EP」
+    /// 「Single」「合辑」）；旧启发式 size<=1 把
+    /// size=0（未知）误入 EP、2–3 首真 EP 误入
+    /// 专辑。subType 缺失时才回退曲目数：1–3 首
+    /// 归 EP/单曲，0（未知）归专辑不误报。
+    var isEPOrSingle: Bool {
+        if let subType {
+            let normalized = subType.trimmingCharacters(in: .whitespaces).lowercased()
+            if !normalized.isEmpty {
+                return normalized.contains("ep") || normalized.contains("single")
+            }
+        }
+        return (1...3).contains(size)
+    }
+
     var publishYear: String {
         guard publishTime > 0 else { return "" }
         let date = Date(timeIntervalSince1970: TimeInterval(publishTime) / 1000)

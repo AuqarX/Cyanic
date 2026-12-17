@@ -289,11 +289,11 @@ struct LogFileDetailView: View {
     private func lineRow(index: Int, highlight: String? = nil) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Text("\(index + 1)")
-                .font(.system(size: 10, design: .monospaced))
+                .font(AppFont.font(size: 10, design: .monospaced))
                 .foregroundStyle(.tertiary)
                 .frame(width: 44, alignment: .trailing)
             Text(attributedLine(lines[index], highlight: highlight))
-                .font(.system(size: 11, design: .monospaced))
+                .font(AppFont.font(size: 11, design: .monospaced))
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -376,7 +376,7 @@ struct LogEntryDetailView: View {
                 .foregroundStyle(.secondary)
                 Divider()
                 Text(fullText)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(AppFont.font(size: 12, design: .monospaced))
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }

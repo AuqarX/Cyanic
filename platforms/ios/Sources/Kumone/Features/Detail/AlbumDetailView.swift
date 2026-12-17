@@ -107,7 +107,11 @@ struct AlbumDetailView: View {
             ImagePreviewViewer(image: image)
         }
         .sheet(isPresented: $showBatchDownload) {
-            DownloadOptionsSheet(tracks: filteredTracks)
+            DownloadOptionsSheet(
+                tracks: filteredTracks,
+                scopeNote: filter.trimmingCharacters(in: .whitespaces).isEmpty
+                    ? nil
+                    : "已按页内搜索筛选，仅下载当前 \(filteredTracks.count) 首（专辑共 \(tracks.count) 首）")
         }
         #endif
     }
@@ -121,8 +125,8 @@ struct AlbumDetailView: View {
             pageWidth: pageWidth,
             title: album.name,
             creatorName: album.artist?.name,
-            creatorDestination: album.artist.map { Destination.artist($0.id) },
-            creatorZoomID: album.artist.map { Destination.artist($0.id).zoomSourceID } ?? nil,
+            creatorDestination: album.artist.map { Destination.artist($0.id, seedName: $0.name, seedAvatarURL: $0.picUrl?.resizedImageURL(512)) },
+            creatorZoomID: album.artist.map { Destination.artist($0.id, seedName: nil, seedAvatarURL: nil).zoomSourceID } ?? nil,
             metadataLine: metadataLine(album),
             onTapCover: { openCover(album) }
         )
@@ -176,7 +180,7 @@ struct AlbumDetailView: View {
                         ForEach(otherAlbums) { item in
                             ArtistAlbumShelfCard(
                                 album: item,
-                                artistDestination: album.artist.map { Destination.artist($0.id) })
+                                artistDestination: album.artist.map { Destination.artist($0.id, seedName: $0.name, seedAvatarURL: $0.picUrl?.resizedImageURL(512)) })
                         }
                     }
                     .padding(.horizontal, 16)
@@ -246,21 +250,19 @@ struct AlbumDetailView: View {
             }
         ]
 
-        items.append(ArtistMenuItem(
-            id: "subscribe",
-            title: isFavorite ? "取消收藏" : "收藏专辑",
-            systemImage: isFavorite ? "checkmark" : "plus"
-        ) {
-            if let album { toggleFavorite(album) }
-        })
-
         if let artist = album?.artist {
             items.append(ArtistMenuItem(id: "artist", title: "去歌手", systemImage: "music.mic",
-                                        destination: .artist(artist.id)) {})
+                                        destination: .artist(artist.id, seedName: artist.name, seedAvatarURL: artist.picUrl?.resizedImageURL(512))) {})
         }
 
         #if os(iOS)
-        items.append(ArtistMenuItem(id: "batchDownload", title: "批量下载", systemImage: "arrow.down.circle") {
+        // #137 C16 同类：过滤生效时明示下载范围。
+        items.append(ArtistMenuItem(
+            id: "batchDownload",
+            title: filter.trimmingCharacters(in: .whitespaces).isEmpty
+                ? "批量下载"
+                : "批量下载（已筛选 \(filteredTracks.count) 首）",
+            systemImage: "arrow.down.circle") {
             if filteredTracks.isEmpty {
                 FeedbackCenter.shared.show(String(localized: "暂无可下载歌曲"), kind: .failure)
             } else {

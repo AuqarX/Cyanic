@@ -27,7 +27,8 @@ struct MyProfileView: View {
 
     @ObservedObject private var favorites = FavoritesStore.shared
     @ObservedObject private var localStore = LocalPlaylistStore.shared
-    @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var recent = PlaybackRecentSnapshot.shared
+    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
     @Environment(\.openLogin) private var openLogin
     /// 沉浸背景明暗（ArtworkPalette 按封面真实平均亮度判定）：
     /// 驱动整页前景色自适应（colorScheme 环境翻转），
@@ -43,6 +44,18 @@ struct MyProfileView: View {
     /// 推荐页一致）。
     @State private var officialCollections: OfficialCollectionsService.Collections?
     @State private var railsSettled = false
+    /// 横滑派生缓存（#137 A20）：合并/排序/去重只在
+    /// 输入变化时重算，body 直接读缓存（与资料库
+    /// refreshDerivedCaches 同口径）。刷新点见
+    /// refreshRailCaches 调用处与 body 的 onChange。
+    @State private var cachedPlaylistEntries: [ProfilePlaylistEntry] = []
+    @State private var cachedArtistEntries: [FollowedArtistEntry] = []
+    /// 横滑数据所属平台：切平台才清官方收藏重拉，
+    /// 同平台刷新保留旧数据上屏不闪空。
+    @State private var railsPlatform: LXCatalogPlatform?
+    /// 网易云歌单格计数是否已落地：未落地显示「—」，
+    /// 不拿空数组的 0 冒充真实歌单数（#137 A20）。
+    @State private var neteasePlaylistsSettled = false
     /// 听歌报告卡（网易云官方周播放记录聚合）。
     @State private var reportTopArtists: [(name: String, count: Int)] = []
     @State private var reportWeekMinutes: Double?
@@ -75,6 +88,10 @@ struct MyProfileView: View {
             profileHeaderCapsule
         }
         .scrollIndicators(.hidden)
+        // 下拉刷新（#137 A18）：报告、四格计数与两条
+        // 横滑同批重拉；别处收藏后切回本页也能手动
+        // 刷到最新，不再只靠 task id 的登录态变化。
+        .refreshable { await refreshProfilePage() }
         // 全屏沉浸背景（#123）：封面融合背景铺满整页（含
         // 状态栏下），与详情页同语言；背景层自成子树观察
         // 播放快照，切歌只重绘背景层。前景自适应走
@@ -97,8 +114,26 @@ struct MyProfileView: View {
                         : (colorScheme == .light ? .black : .white))
         .animation(.easeInOut(duration: 0.35), value: immersiveIsLight)
         .animation(.easeInOut(duration: 0.35), value: immersiveEnabled)
-        .task(id: "\(activeProfilePlatform.rawValue)-\(isLoggedIn(activeProfilePlatform))") {
+        // task id 纳入网易云 uid（#137 A19）：冷启动时
+        // profile 未就绪先不 settled 报告空态，uid
+        // 落地后 id 变化自动重跑，报告不再误报。
+        .task(id: "\(activeProfilePlatform.rawValue)-\(isLoggedIn(activeProfilePlatform))-\(account.profile?.userId ?? 0)") {
             await loadRails()
+        }
+        // 横滑派生缓存的输入变化刷新点（#137 A20）：
+        // 收藏/本地歌单/云端歌单/待同步意图/最近播放
+        // 任一变化只重算派生数组，body 不再全量合并。
+        .onChange(of: favorites.items) { _, _ in refreshRailCaches() }
+        .onChange(of: favorites.tracks.count) { _, _ in refreshRailCaches() }
+        .onChange(of: favorites.tracks.first?.playbackKey) { _, _ in refreshRailCaches() }
+        .onChange(of: localStore.playlists) { _, _ in refreshRailCaches() }
+        .onChange(of: account.userPlaylists.map { "\($0.id)|\($0.trackCount)|\($0.updateTime)" }) { _, _ in
+            refreshRailCaches()
+        }
+        .onChange(of: cloudSummaries) { _, _ in refreshRailCaches() }
+        .onChange(of: recent.recentArtistNames) { _, _ in refreshRailCaches() }
+        .onChange(of: pendingSync.entries.map { "\($0.entityKey)|\($0.liked)" }) { _, _ in
+            refreshRailCaches()
         }
         .fullScreenCover(item: $previewImage) { image in
             ImagePreviewViewer(image: image)
@@ -300,6 +335,15 @@ struct MyProfileView: View {
         artistsRail
     }
 
+    /// 网易云社交页目标：仅已登录且 uid 真实就绪时
+    /// 给出，未就绪返回 nil 使四格不跳转（#137 A20）。
+    private func neteaseSocialDestination(kind: NeteaseAPI.SocialKind) -> Destination? {
+        guard account.isLoggedIn, let uid = account.profile?.userId, uid > 0 else {
+            return nil
+        }
+        return .neteaseSocial(uid: uid, kind: kind)
+    }
+
     private var neteaseProfile: some View {
         accountCard(
             name: account.profile?.nickname,
@@ -315,22 +359,33 @@ struct MyProfileView: View {
                 : "登录后同步歌单和收藏",
             signature: account.profile?.signature,
             stats: [
+                // 四格入口门控（#137 A20）：未登录或 uid
+                // 未就绪时不给跳转目标，尤其不跳 uid=0
+                // 的社交页；点按改走登录引导（见
+                // cardStatCell）。歌单格计数未落地时
+                // 显示「—」，不拿空数组的 0 冒充。
                 CardStat(slot: HeaderSlot(label: "关注", value: account.profile?.follows),
-                         destination: .neteaseSocial(uid: account.profile?.userId ?? 0, kind: .follows)),
+                         destination: neteaseSocialDestination(kind: .follows)),
                 CardStat(slot: HeaderSlot(label: "歌单",
-                                          value: account.isLoggedIn ? account.userPlaylists.count : nil),
-                         destination: .neteaseAccountPlaylists),
+                                          value: account.isLoggedIn && neteasePlaylistsSettled
+                                            ? account.userPlaylists.count : nil),
+                         destination: account.isLoggedIn ? .neteaseAccountPlaylists : nil),
                 CardStat(slot: HeaderSlot(label: "粉丝", value: account.profile?.followeds),
-                         destination: .neteaseSocial(uid: account.profile?.userId ?? 0, kind: .fans)),
+                         destination: neteaseSocialDestination(kind: .fans)),
                 CardStat(slot: HeaderSlot(label: "听歌", value: account.profile?.listenSongs),
-                         destination: .listeningRank(.wy)),
+                         destination: account.isLoggedIn ? .listeningRank(.wy) : nil),
             ],
             avatarAction: { previewAvatar() },
             login: { openLogin() }
         )
-        .task {
-            guard account.isLoggedIn else { return }
+        .task(id: account.isLoggedIn) {
+            guard account.isLoggedIn else {
+                neteasePlaylistsSettled = false
+                return
+            }
             await account.refreshLibrary()
+            guard !Task.isCancelled else { return }
+            neteasePlaylistsSettled = true
         }
     }
 
@@ -451,7 +506,7 @@ struct MyProfileView: View {
 
             HStack(spacing: 0) {
                 ForEach(Array(stats.enumerated()), id: \.offset) { _, stat in
-                    cardStatCell(stat)
+                    cardStatCell(stat, loggedIn: loggedIn, login: login)
                 }
             }
         }
@@ -462,13 +517,20 @@ struct MyProfileView: View {
     }
 
     @ViewBuilder
-    private func cardStatCell(_ stat: CardStat) -> some View {
+    private func cardStatCell(_ stat: CardStat, loggedIn: Bool,
+                              login: @escaping () -> Void) -> some View {
         let cell = headerSlot(stat.slot)
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
-        if let destination = stat.destination {
+        if let destination = stat.destination, loggedIn {
             NavigationLink(value: destination) { cell }
                 .buttonStyle(.plain)
+        } else if !loggedIn {
+            // 未登录门控（#137 A20）：四格不跳任何
+            // 账号页，点按走现行登录流程作引导。
+            Button(action: login) { cell }
+                .buttonStyle(.plain)
+                .accessibilityHint("点按登录")
         } else {
             cell
         }
@@ -755,7 +817,9 @@ struct MyProfileView: View {
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             }
-        } else if reportFailed {
+        } else if reportFailed, reportTopArtists.isEmpty {
+            // 刷新失败但已有旧报告时保留旧数据上屏，
+            // 不拿失败文案顶掉可读内容（#137 A18）。
             Text("本周报告暂时无法读取，点按查看本机听歌报告")
                 .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
@@ -807,14 +871,19 @@ struct MyProfileView: View {
     /// 网易云官方周播放记录聚合：Top 歌手按播放次数合计
     /// （以第一位歌手归属），时长为次数×曲长估算。
     @MainActor
-    private func loadReport() async {
-        reportSettled = false
+    private func loadReport(preserveVisible: Bool = false) async {
+        if !preserveVisible || !reportSettled {
+            reportSettled = false
+        }
         reportFailed = false
-        guard activeProfilePlatform == .wy, account.isLoggedIn,
-              let uid = account.profile?.userId else {
+        guard activeProfilePlatform == .wy, account.isLoggedIn else {
             reportSettled = true
             return
         }
+        // 时序门控（#137 A19）：已登录但 profile.uid
+        // 未就绪时不 settled 空态，保持加载态；
+        // uid 落地后 task id 变化自动重跑本函数。
+        guard let uid = account.profile?.userId, uid > 0 else { return }
         do {
             let records = try await NeteaseAPI.playRecords(uid: uid, week: true)
             guard activeProfilePlatform == .wy else { return }
@@ -872,7 +941,7 @@ struct MyProfileView: View {
     }
 
     private var playlistsRail: some View {
-        let entries = profilePlaylistEntries
+        let entries = cachedPlaylistEntries
         return VStack(alignment: .leading, spacing: 4) {
             HomeSectionHeader(title: "我的歌单") {
                 Button {
@@ -924,7 +993,7 @@ struct MyProfileView: View {
     /// 官方 updateTime 降序，其余保持官方顺序，接口无
     /// 更新时间不编造）→ 官方收藏歌单（去重）→ 本地
     /// 歌单 → 本地收藏歌单（去重），取前 10 张。
-    private var profilePlaylistEntries: [ProfilePlaylistEntry] {
+    private func computeProfilePlaylistEntries() -> [ProfilePlaylistEntry] {
         let platform = activeProfilePlatform
         var entries: [ProfilePlaylistEntry] = []
         var seen = Set<String>()
@@ -1239,7 +1308,7 @@ struct MyProfileView: View {
     /// 播放歌手排序、大头像 84；「查看全部」进专属
     /// 歌手列表页。
     private var artistsRail: some View {
-        let entries = followedArtistEntries
+        let entries = cachedArtistEntries
         return VStack(alignment: .leading, spacing: 4) {
             HomeSectionHeader(title: "收藏歌手") {
                 NavigationLink(value: Destination.followedArtistsAll(activeProfilePlatform)) {
@@ -1280,32 +1349,70 @@ struct MyProfileView: View {
         }
     }
 
-    private var followedArtistEntries: [FollowedArtistEntry] {
+    private func computeFollowedArtistEntries() -> [FollowedArtistEntry] {
         FollowedArtistEntry.merged(
             platform: activeProfilePlatform,
             official: officialCollections?.artists ?? [],
             favoriteItems: favorites.items,
-            recentNames: playback.recentArtistNames)
+            recentNames: recent.recentArtistNames)
+    }
+
+    /// 横滑派生缓存重算（#137 A20）：只在输入变化
+    /// 与加载落地时调用，body 求值直接读缓存数组。
+    @MainActor
+    private func refreshRailCaches() {
+        cachedPlaylistEntries = computeProfilePlaylistEntries()
+        cachedArtistEntries = computeFollowedArtistEntries()
+    }
+
+    /// 下拉刷新（#137 A18）：四格计数、听歌报告与
+    /// 两条横滑同批重拉；同平台刷新保留旧数据
+    /// 上屏，新数据落地原地替换。
+    @MainActor
+    private func refreshProfilePage() async {
+        let platform = activeProfilePlatform
+        if platform == .wy, account.isLoggedIn {
+            await account.refreshLibrary()
+            guard activeProfilePlatform == platform else { return }
+            neteasePlaylistsSettled = true
+        }
+        if platform == .tx {
+            await loadHeaderCounts(.tx)
+        }
+        await loadRails(preserveVisible: true)
     }
 
     /// 横滑数据加载：官方收藏（歌单+歌手同批）与报告
     /// 并行；切平台由 platformHome 的 id 重建触发重跑，
     /// 代次守卫防旧平台结果回写。
     @MainActor
-    private func loadRails() async {
+    private func loadRails(preserveVisible: Bool = false) async {
         let platform = activeProfilePlatform
-        railsSettled = false
-        officialCollections = nil
-        async let report: Void = loadReport()
+        let samePlatform = railsPlatform == platform
+        railsPlatform = platform
+        if !samePlatform {
+            // 切平台才清旧平台官方收藏，避免串平台
+            // 显示；同平台刷新保留旧数据上屏。
+            officialCollections = nil
+            railsSettled = false
+        }
+        refreshRailCaches()
+        async let report: Void = loadReport(
+            preserveVisible: preserveVisible || (samePlatform && reportSettled))
         if OfficialCollectionsService.hasOfficialAccount(platform),
            OfficialCollectionsService.isLoggedIn(platform) {
             let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
             guard activeProfilePlatform == platform else { return }
-            officialCollections = loaded
+            if let loaded {
+                officialCollections = loaded
+            } else if !samePlatform {
+                officialCollections = nil
+            }
         }
         _ = await report
         guard activeProfilePlatform == platform else { return }
         railsSettled = true
+        refreshRailCaches()
     }
 
 }
