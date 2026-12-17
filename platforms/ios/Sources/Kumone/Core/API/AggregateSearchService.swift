@@ -22,10 +22,10 @@ private var states: [LXCatalogPlatform: State] = [:]
 /// until its deadline; the first caller after the
 /// deadline becomes the half-open probe.
 func allow(_ source: LXCatalogPlatform) -> Bool {
-var state = states[source]?? State()
+var state = states[source] ?? State()
 if let openUntil = state.openUntil {
 guard Date() >= openUntil else { return false}
-guard!state.probing else { return false}
+guard !state.probing else { return false}
 state.probing = true
 states[source] = state
 return true
@@ -42,7 +42,7 @@ states[source] = State()
 /// only through gate rejections still surfaces
 /// rateLimited for UI backoff).
 func wasRateLimited(_ source: LXCatalogPlatform) -> Bool {
-states[source]?.rateLimitedOpen?? false
+states[source]?.rateLimitedOpen ?? false
 }
 
 /// Releases a half-open probe whose leg was cancelled
@@ -50,13 +50,13 @@ states[source]?.rateLimitedOpen?? false
 /// this the probe flag stuck true and the source
 /// stayed open forever.
 func releaseProbe(_ source: LXCatalogPlatform) {
-var state = states[source]?? State()
+var state = states[source] ?? State()
 state.probing = false
 states[source] = state
 }
 
 func recordFailure(_ source: LXCatalogPlatform, rateLimited: Bool) {
-var state = states[source]?? State()
+var state = states[source] ?? State()
 state.probing = false
 if rateLimited {
 state.openUntil = Date().addingTimeInterval(30)
@@ -127,7 +127,7 @@ let limited = await AggregateSourceGate.shared.wasRateLimited(leg)
 return (leg, nil, limited)
 }
 do {
-let budget: Double = leg ==.wy? 15: 4
+let budget: Double = leg == .wy ? 15 : 4
 let result = try await withTimeout(budget) {
 try await LXCatalogService.searchWithTotal(
 keyword, platform: leg, page: page, limit: limit)
@@ -137,7 +137,7 @@ return (leg, result.tracks, false)
 } catch is CancellationError {
 await AggregateSourceGate.shared.releaseProbe(leg)
 return (leg, nil, false)
-} catch let error as URLError where error.code ==.cancelled {
+} catch let error as URLError where error.code == .cancelled {
 await AggregateSourceGate.shared.releaseProbe(leg)
 return (leg, nil, false)
 } catch {
@@ -169,7 +169,7 @@ outcome.rateLimited = outcome.rateLimited || limited
 }
 
 outcome.hasMoreLegs = perLeg.contains { leg, tracks in
-tracks.count >= min(limit, leg ==.tx? 50: limit)
+tracks.count >= min(limit, leg == .tx ? 50 : limit)
 }
 outcome.tracks = Array(
 mergeAndRankSongs(perLeg: perLeg, keyword: keyword).prefix(limit))
@@ -191,7 +191,7 @@ var groupIndexByISRC: [String: Int] = [:]
 for (_, tracks) in perLeg {
 for track in tracks {
 if let isrc = track.sourceMetadata["isrc"]?
-.trimmingCharacters(in:.whitespacesAndNewlines),
+.trimmingCharacters(in: .whitespacesAndNewlines),
 !isrc.isEmpty,
 let existing = groupIndexByISRC[isrc] {
 groups[existing].append(track)
@@ -199,11 +199,11 @@ continue
 }
 let key = dedupeKey(for: track)
 var placed = false
-for index in groupIndexByKey[key]?? [] {
+for index in groupIndexByKey[key] ?? [] {
 if durationsCompatible(groups[index][0], track) {
 groups[index].append(track)
 if let isrc = track.sourceMetadata["isrc"]?
-.trimmingCharacters(in:.whitespacesAndNewlines),
+.trimmingCharacters(in: .whitespacesAndNewlines),
 !isrc.isEmpty {
 groupIndexByISRC[isrc] = index
 }
@@ -211,12 +211,12 @@ placed = true
 break
 }
 }
-if!placed {
+if !placed {
 let index = groups.count
 groups.append([track])
 groupIndexByKey[key, default: []].append(index)
 if let isrc = track.sourceMetadata["isrc"]?
-.trimmingCharacters(in:.whitespacesAndNewlines),
+.trimmingCharacters(in: .whitespacesAndNewlines),
 !isrc.isEmpty {
 groupIndexByISRC[isrc] = index
 }
@@ -237,7 +237,7 @@ songScore($0, keyword: keyword) > songScore($1, keyword: keyword)
 }
 var best = ranked[0]
 let sources = Array(Set(group.compactMap { track -> String? in
-track.source?? track.sourceMetadata["source"]
+track.source ?? track.sourceMetadata["source"]
 })).sorted()
 if sources.count > 1 {
 best.sourceMetadata["aggregate.sources"] = sources.joined(separator: ",")
@@ -251,7 +251,7 @@ return rankedRepresentatives.sorted { $0.score > $1.score }.map(\.track)
 
 static func dedupeKey(for track: Track) -> String {
 let title = normalized(track.name)
-let artist = normalized(track.artists.first?.name?? track.artistNames)
+let artist = normalized(track.artists.first?.name ?? track.artistNames)
 return "\(title)|\(artist)"
 }
 
@@ -272,10 +272,10 @@ let title = normalized(track.name)
 let artists = track.artists.map { normalized($0.name)}
 var score = 0
 
-if!query.isEmpty {
+if !query.isEmpty {
 if title == query { score += 120}
 else if title.contains(query) { score += 70}
-else if query.contains(title),!title.isEmpty { score += 45}
+else if query.contains(title), !title.isEmpty { score += 45}
 if artists.contains(query) { score += 110}
 else if artists.contains(where: {!$0.isEmpty && query.contains($0)}) { score += 60}
 let tokens = keyword.split(whereSeparator: { $0.isWhitespace})
@@ -288,7 +288,7 @@ if artists.contains(where: { $0.contains(token)}) { score += 18}
 }
 
 let source = LXCatalogPlatform(
-rawValue: (track.source?? track.sourceMetadata["source"]?? "")
+rawValue: (track.source ?? track.sourceMetadata["source"] ?? "")
 .lowercased())
 if let source {
 if source == .ytm {
@@ -322,14 +322,14 @@ return score
 
 private static func sourcePriority(_ source: LXCatalogPlatform) -> Int {
 switch source {
-case.wy: return 6
-case.tx: return 5
-case.kg: return 4
-case.kw: return 3
-case.ytm: return 2
-case.am: return 2
-case.dz: return 1
-case.aggregate: return 0
+case .wy: return 6
+case .tx: return 5
+case .kg: return 4
+case .kw: return 3
+case .ytm: return 2
+case .am: return 2
+case .dz: return 1
+case .aggregate: return 0
 }
 }
 
@@ -341,7 +341,7 @@ await withTaskGroup(of: [LXCatalogService.LXArtistSummary].self) { group in
 for leg in await activeLegs() {
 group.addTask {
 guard await AggregateSourceGate.shared.allow(leg) else { return []}
-let budget: Double = leg ==.wy? 15: 4
+let budget: Double = leg == .wy ? 15 : 4
 do {
 let result = try await withTimeout(budget) {
 await LXCatalogService.searchArtistsSingleSource(
@@ -363,7 +363,7 @@ return []
 } catch is CancellationError {
 await AggregateSourceGate.shared.releaseProbe(leg)
 return []
-} catch let error as URLError where error.code ==.cancelled {
+} catch let error as URLError where error.code == .cancelled {
 await AggregateSourceGate.shared.releaseProbe(leg)
 return []
 } catch {
@@ -386,7 +386,7 @@ let query = normalized(keyword)
 let sorted = unique.sorted { lhs, rhs in
 let lhsExact = normalized(lhs.name) == query
 let rhsExact = normalized(rhs.name) == query
-if lhsExact!= rhsExact { return lhsExact}
+if lhsExact != rhsExact { return lhsExact}
 return sourcePriority(lhs.source) > sourcePriority(rhs.source)
 }
 return Array(sorted.prefix(limit))
@@ -400,7 +400,7 @@ await withTaskGroup(of: [LXCatalogService.LXArtistAlbum].self) { group in
 for leg in await activeLegs() {
 group.addTask {
 guard await AggregateSourceGate.shared.allow(leg) else { return []}
-let budget: Double = leg ==.wy? 15: 4
+let budget: Double = leg == .wy ? 15 : 4
 do {
 let result = try await withTimeout(budget) {
 await LXCatalogService.searchAlbumsSingleSource(
@@ -422,7 +422,7 @@ return []
 } catch is CancellationError {
 await AggregateSourceGate.shared.releaseProbe(leg)
 return []
-} catch let error as URLError where error.code ==.cancelled {
+} catch let error as URLError where error.code == .cancelled {
 await AggregateSourceGate.shared.releaseProbe(leg)
 return []
 } catch {
@@ -454,7 +454,7 @@ let query = normalized(keyword)
 let sorted = groups.values.sorted { lhs, rhs in
 let lhsExact = normalized(lhs.name) == query
 let rhsExact = normalized(rhs.name) == query
-if lhsExact!= rhsExact { return lhsExact}
+if lhsExact != rhsExact { return lhsExact}
 return sourcePriority(lhs.source) > sourcePriority(rhs.source)
 }
 return Array(sorted.prefix(limit))
@@ -472,7 +472,7 @@ guard await AggregateSourceGate.shared.allow(leg) else {
 return (nil, false)
 }
 do {
-let budget: Double = leg ==.wy? 15: 4
+let budget: Double = leg == .wy ? 15 : 4
 let result = try await withTimeout(budget) {
 try await LXCatalogService.searchSonglistsSingleSource(
 keyword, platform: leg, page: page, limit: limit)
@@ -482,7 +482,7 @@ return (result.playlists, false)
 } catch is CancellationError {
 await AggregateSourceGate.shared.releaseProbe(leg)
 return (nil, false)
-} catch let error as URLError where error.code ==.cancelled {
+} catch let error as URLError where error.code == .cancelled {
 await AggregateSourceGate.shared.releaseProbe(leg)
 return (nil, false)
 } catch {
@@ -506,12 +506,12 @@ outcome.rateLimited = outcome.rateLimited || limited
 }
 var seen = Set<String>()
 let deduped = merged.filter {
-seen.insert("\(normalized($0.name))|\(normalized($0.author?? ""))").inserted
+seen.insert("\(normalized($0.name))|\(normalized($0.author ?? ""))").inserted
 }.sorted { lhs, rhs in
 let query = normalized(keyword)
 let lhsExact = normalized(lhs.name) == query
 let rhsExact = normalized(rhs.name) == query
-if lhsExact!= rhsExact { return lhsExact}
+if lhsExact != rhsExact { return lhsExact}
 return lhs.playCount > rhs.playCount
 }
 outcome.playlists = Array(deduped.prefix(limit))
@@ -549,7 +549,7 @@ continue
 if depth == 0 { stripped.append(character)}
 }
 return stripped
-.folding(options: [.diacriticInsensitive], locale:.current)
+.folding(options: [.diacriticInsensitive], locale: .current)
 .filter { $0.isLetter || $0.isNumber}
 }
 
@@ -562,7 +562,7 @@ operation: @escaping @Sendable () async throws -> T
 try await withThrowingTaskGroup(of: T.self) { group in
 group.addTask { try await operation()}
 group.addTask {
-try await Task.sleep(for:.seconds(seconds))
+try await Task.sleep(for: .seconds(seconds))
 throw LXCatalogError.unavailable
 }
 guard let result = try await group.next() else {

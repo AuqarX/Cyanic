@@ -95,8 +95,8 @@ guard await probeReachable() else { throw LXCatalogError.unavailable}
 /// page>1 如实回空页；无官方 total（恒 nil）。
 static func searchSongs(keyword: String, page: Int, limit: Int)
 async throws -> (tracks: [Track], total: Int?) {
-let keyword = keyword.trimmingCharacters(in:.whitespacesAndNewlines)
-guard!keyword.isEmpty else { return ([], nil)}
+let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !keyword.isEmpty else { return ([], nil)}
 guard page <= 1 else { return ([], nil)}
 try await requireReachable()
 let root = try await postJSON(
@@ -109,8 +109,8 @@ return (Array(tracks.prefix(max(limit, 1))), nil)
 
 static func searchArtists(keyword: String, limit: Int)
 async throws -> [LXCatalogService.LXArtistSummary] {
-let keyword = keyword.trimmingCharacters(in:.whitespacesAndNewlines)
-guard!keyword.isEmpty else { return []}
+let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !keyword.isEmpty else { return []}
 try await requireReachable()
 let root = try await postJSON(
 path: "search",
@@ -123,18 +123,18 @@ guard let browseID = browseID(in: row, pageType: "MUSIC_PAGE_TYPE_ARTIST")
 browseID.hasPrefix("UC"),
 seen.insert(browseID).inserted else { continue}
 let name = columnText(row, index: 0)
-guard!name.isEmpty else { continue}
+guard !name.isEmpty else { continue}
 output.append(LXCatalogService.LXArtistSummary(
 id: browseID, name: name,
-avatarURL: thumbnailURL(in: row), source:.ytm))
+avatarURL: thumbnailURL(in: row), source: .ytm))
 }
 return Array(output.prefix(max(limit, 1)))
 }
 
 static func searchAlbums(keyword: String, page: Int, limit: Int)
 async throws -> (albums: [LXCatalogService.LXArtistAlbum], total: Int?) {
-let keyword = keyword.trimmingCharacters(in:.whitespacesAndNewlines)
-guard!keyword.isEmpty else { return ([], nil)}
+let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !keyword.isEmpty else { return ([], nil)}
 guard page <= 1 else { return ([], nil)}
 try await requireReachable()
 let root = try await postJSON(
@@ -146,18 +146,18 @@ for row in listRows(in: root) {
 guard let albumID = browseID(in: row, pageType: "MUSIC_PAGE_TYPE_ALBUM"),
 seen.insert(albumID).inserted else { continue}
 let name = columnText(row, index: 0)
-guard!name.isEmpty else { continue}
+guard !name.isEmpty else { continue}
 // 第二列形如「专辑 • 周杰倫 • 2004年」。
 let detail = columnText(row, index: 1)
 let parts = detail.split(separator: "•").map {
-$0.trimmingCharacters(in:.whitespaces)
+$0.trimmingCharacters(in: .whitespaces)
 }
 output.append(LXCatalogService.LXArtistAlbum(
 id: albumID, name: name,
 coverURL: thumbnailURL(in: row),
 songCount: nil,
-artistName: parts.count > 1? parts[1]: "",
-source:.ytm,
+artistName: parts.count > 1 ? parts[1] : "",
+source: .ytm,
 typeText: parts.first))
 }
 return (Array(output.prefix(max(limit, 1))), nil)
@@ -165,8 +165,8 @@ return (Array(output.prefix(max(limit, 1))), nil)
 
 static func searchSonglists(keyword: String, page: Int, limit: Int)
 async throws -> (playlists: [LXPlaylistSummary], total: Int?) {
-let keyword = keyword.trimmingCharacters(in:.whitespacesAndNewlines)
-guard!keyword.isEmpty else { return ([], nil)}
+let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !keyword.isEmpty else { return ([], nil)}
 guard page <= 1 else { return ([], nil)}
 try await requireReachable()
 let root = try await postJSON(
@@ -179,22 +179,22 @@ guard let rawID = browseID(in: row, pageType: "MUSIC_PAGE_TYPE_PLAYLIST")
 ?? browseID(in: row, pageType: nil),
 rawID.hasPrefix("VL") || rawID.hasPrefix("PL") || rawID.hasPrefix("OLAK"),
 seen.insert(rawID).inserted else { continue}
-let playlistID = rawID.hasPrefix("VL")? String(rawID.dropFirst(2)): rawID
+let playlistID = rawID.hasPrefix("VL") ? String(rawID.dropFirst(2)) : rawID
 let name = columnText(row, index: 0)
-guard!name.isEmpty else { continue}
+guard !name.isEmpty else { continue}
 // 第二列形如「Steve L • 1406万次观看」。
 let detail = columnText(row, index: 1)
 let parts = detail.split(separator: "•").map {
-$0.trimmingCharacters(in:.whitespaces)
+$0.trimmingCharacters(in: .whitespaces)
 }
 output.append(LXPlaylistSummary(
 id: playlistID, name: name,
 coverURL: thumbnailURL(in: row),
-playCount: parts.count > 1? parseCount(parts[1]): 0,
+playCount: parts.count > 1 ? parseCount(parts[1]) : 0,
 trackCount: 0,
 description: nil,
 author: parts.first,
-source:.ytm))
+source: .ytm))
 }
 return (Array(output.prefix(max(limit, 1))), nil)
 }
@@ -205,7 +205,7 @@ return (Array(output.prefix(max(limit, 1))), nil)
 /// page>1 回空页，total 恒 nil（无官方全量总数）。
 static func artistSongs(artistID: String, page: Int, limit: Int)
 async throws -> (tracks: [Track], total: Int?, rawCount: Int) {
-let artistID = artistID.trimmingCharacters(in:.whitespacesAndNewlines)
+let artistID = artistID.trimmingCharacters(in: .whitespacesAndNewlines)
 guard artistID.hasPrefix("UC") else { throw LXCatalogError.invalidResponse}
 guard page <= 1 else { return ([], nil, 0)}
 try await requireReachable()
@@ -219,7 +219,7 @@ return (Array(tracks.prefix(max(limit, 1))), nil, rows.count)
 /// carousel）。单页口径，total 恒 nil。
 static func artistAlbums(artistID: String, page: Int, limit: Int)
 async -> (albums: [LXCatalogService.LXArtistAlbum], total: Int?, rawCount: Int) {
-let artistID = artistID.trimmingCharacters(in:.whitespacesAndNewlines)
+let artistID = artistID.trimmingCharacters(in: .whitespacesAndNewlines)
 guard artistID.hasPrefix("UC"), page <= 1 else { return ([], nil, 0)}
 guard await probeReachable() else { return ([], nil, 0)}
 guard let root = try? await browse(browseID: artistID) else { return ([], nil, 0)}
@@ -231,22 +231,22 @@ let header = shelf["header"] as? [String: Any]
 let basic = header?["musicCarouselShelfBasicHeaderRenderer"] as? [String: Any]
 let title = runsText(basic?["title"] as? [String: Any])
 guard title.contains("专辑") || title.contains("单曲") else { continue}
-for item in shelf["contents"] as? [[String: Any]]?? [] {
+for item in shelf["contents"] as? [[String: Any]] ?? [] {
 guard let twoRow = item["musicTwoRowItemRenderer"] as? [String: Any],
 let albumID = browseID(in: twoRow, pageType: "MUSIC_PAGE_TYPE_ALBUM"),
 seen.insert(albumID).inserted else { continue}
 let name = runsText(twoRow["title"] as? [String: Any])
-guard!name.isEmpty else { continue}
+guard !name.isEmpty else { continue}
 let subtitle = runsText(twoRow["subtitle"] as? [String: Any])
 let parts = subtitle.split(separator: "•").map {
-$0.trimmingCharacters(in:.whitespaces)
+$0.trimmingCharacters(in: .whitespaces)
 }
 output.append(LXCatalogService.LXArtistAlbum(
 id: albumID, name: name,
 coverURL: thumbnailURL(in: twoRow),
 songCount: nil,
 artistName: artistName,
-source:.ytm,
+source: .ytm,
 typeText: parts.first))
 }
 }
@@ -256,7 +256,7 @@ return (Array(output.prefix(max(limit, 1))), nil, output.count)
 /// 专辑曲目（browse MPREb_）。行内歌手列常为空，
 /// 歌手名取专辑头副标题，取不到留空不编造。
 static func albumTracks(albumID: String) async throws -> [Track] {
-let albumID = albumID.trimmingCharacters(in:.whitespacesAndNewlines)
+let albumID = albumID.trimmingCharacters(in: .whitespacesAndNewlines)
 guard albumID.hasPrefix("MPREb_") else { throw LXCatalogError.invalidResponse}
 try await requireReachable()
 let root = try await browse(browseID: albumID)
@@ -268,7 +268,7 @@ picUrl: header.coverURL)
 var tracks: [Track] = []
 for row in listRows(in: root) {
 guard var track = track(from: row, fallbackAlbum: fallback) else { continue}
-if track.artists.first?.name.isEmpty == true,!header.artistName.isEmpty {
+if track.artists.first?.name.isEmpty == true, !header.artistName.isEmpty {
 track = Track(
 id: track.id, name: track.name,
 artists: [ArtistRef(
@@ -286,10 +286,10 @@ return tracks
 /// Official MV 等标记）不进曲目表，避免把视频行
 /// 当歌曲排队；其余带 videoId 的行照收。
 static func playlistTracks(id: String) async throws -> LXPlaylistDetail {
-let playlistID = id.trimmingCharacters(in:.whitespacesAndNewlines)
-guard!playlistID.isEmpty else { throw LXCatalogError.invalidResponse}
+let playlistID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !playlistID.isEmpty else { throw LXCatalogError.invalidResponse}
 try await requireReachable()
-let browseID = playlistID.hasPrefix("VL")? playlistID: "VL" + playlistID
+let browseID = playlistID.hasPrefix("VL") ? playlistID : "VL" + playlistID
 let root = try await browse(browseID: browseID)
 let header = headerInfo(in: root)
 var tracks: [Track] = []
@@ -300,13 +300,13 @@ tracks.append(track)
 }
 return LXPlaylistDetail(
 id: playlistID,
-name: header.title.isEmpty? "YouTube Music 歌单": header.title,
+name: header.title.isEmpty ? "YouTube Music 歌单" : header.title,
 coverURL: header.coverURL,
 description: header.description,
-author: header.artistName.isEmpty? nil: header.artistName,
+author: header.artistName.isEmpty ? nil : header.artistName,
 playCount: header.playCount,
 tracks: tracks,
-source:.ytm)
+source: .ytm)
 }
 
 // MARK: - Playback
@@ -317,7 +317,7 @@ source:.ytm)
 /// / UNPLAYABLE / 无直链一律回 nil，由上层回退跨
 /// 平台匹配；不重试轰炸。
 static func playURL(videoId: String) async -> (url: URL, quality: String)? {
-let videoId = videoId.trimmingCharacters(in:.whitespacesAndNewlines)
+let videoId = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
 guard videoId.count == 11 else { return nil}
 guard await probeReachable() else { return nil}
 for client in [webRemixClient, androidMusicClient] {
@@ -340,7 +340,7 @@ mime.hasPrefix("audio/mp4"),
 let rawURL = format["url"] as? String,
 let url = URL(string: rawURL) else { continue}
 let bitrate = (format["averageBitrate"] as? Int)
-?? (format["bitrate"] as? Int)?? 0
+?? (format["bitrate"] as? Int) ?? 0
 // Formats without bitrate metadata are skipped:
 // the quality badge must reflect a measured tier,
 // never an invented one.
@@ -372,7 +372,7 @@ default: return "128k"
 /// 回 nil（明确无歌词）；网络/解析失败抛错（硬失败，
 /// 不得读作纯音乐）。
 static func lyricsText(videoId: String) async throws -> String? {
-let videoId = videoId.trimmingCharacters(in:.whitespacesAndNewlines)
+let videoId = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
 guard videoId.count == 11 else { throw LXCatalogError.invalidResponse}
 try await requireReachable()
 var nextPayload = basePayload(client: webRemixClient)
@@ -383,8 +383,8 @@ guard let lyricsBrowseID = lyricsBrowseID(in: next) else { return nil}
 let root = try await browse(browseID: lyricsBrowseID)
 for shelf in renderers(in: root, key: "musicDescriptionShelfRenderer") {
 let text = runsText(shelf["description"] as? [String: Any])
-.trimmingCharacters(in:.whitespacesAndNewlines)
-if!text.isEmpty { return text}
+.trimmingCharacters(in: .whitespacesAndNewlines)
+if !text.isEmpty { return text}
 }
 return nil
 }
@@ -407,21 +407,21 @@ private static func track(from row: [String: Any],
 fallbackAlbum: AlbumRef?) -> Track? {
 guard let videoID = videoID(in: row) else { return nil}
 let name = columnText(row, index: 0)
-guard!name.isEmpty else { return nil}
+guard !name.isEmpty else { return nil}
 let artistBrowseID = browseID(in: row, pageType: "MUSIC_PAGE_TYPE_ARTIST")
 let albumBrowseID = browseID(in: row, pageType: "MUSIC_PAGE_TYPE_ALBUM")
 // 第二列 runs 形如 [歌手, " • ", 专辑, " • ", 时长]；
 // 专辑页行第二列常为空，时长在 fixedColumns。
 let detailRuns = columnRuns(row, index: 1)
 let artistName = detailRuns.first(where: {
-browseID(inRun: $0) == artistBrowseID && artistBrowseID!= nil
-}).map { ($0["text"] as? String)?? ""}?? firstRunText(detailRuns)
+browseID(inRun: $0) == artistBrowseID && artistBrowseID != nil
+}).map { ($0["text"] as? String) ?? ""} ?? firstRunText(detailRuns)
 let albumName = detailRuns.first(where: {
-browseID(inRun: $0) == albumBrowseID && albumBrowseID!= nil
-}).map { ($0["text"] as? String)?? ""}?? ""
+browseID(inRun: $0) == albumBrowseID && albumBrowseID != nil
+}).map { ($0["text"] as? String) ?? ""} ?? ""
 let durationMS = durationMS(in: row)
 let artist = ArtistRef(
-id: artistBrowseID.map(stableNumericID)?? 0,
+id: artistBrowseID.map(stableNumericID) ?? 0,
 name: artistName,
 picUrl: nil,
 providerID: artistBrowseID)
@@ -445,7 +445,7 @@ if let artistBrowseID { metadata["ytmArtistId"] = artistBrowseID}
 if let albumBrowseID { metadata["ytmAlbumId"] = albumBrowseID}
 // 带专辑关联（MPREb）的行是官方发行曲目；无专辑
 // 关联的多为用户上传/视频行，聚合评分据此加减分。
-if albumBrowseID!= nil || fallbackAlbum!= nil {
+if albumBrowseID != nil || fallbackAlbum != nil {
 metadata["ytmOfficial"] = "1"
 }
 return Track(
@@ -525,8 +525,8 @@ columnRuns(row, index: index).compactMap { $0["text"] as? String}.joined()
 
 private static func firstRunText(_ runs: [[String: Any]]) -> String {
 for run in runs {
-let text = (run["text"] as? String)?? ""
-if!text.trimmingCharacters(in:.whitespaces).isEmpty,
+let text = (run["text"] as? String) ?? ""
+if !text.trimmingCharacters(in: .whitespaces).isEmpty,
 !text.contains("•") {
 return text
 }
@@ -598,14 +598,14 @@ return 0
 }
 
 private static func parseDuration(_ text: String) -> Int? {
-let trimmed = text.trimmingCharacters(in:.whitespaces)
+let trimmed = text.trimmingCharacters(in: .whitespaces)
 let parts = trimmed.split(separator: ":")
 guard parts.count == 2 || parts.count == 3,
-parts.allSatisfy({ $0.allSatisfy(\.isNumber) &&!$0.isEmpty}) else { return nil}
+parts.allSatisfy({ $0.allSatisfy(\.isNumber) && !$0.isEmpty}) else { return nil}
 let numbers = parts.compactMap { Int($0)}
 guard numbers.count == parts.count else { return nil}
 let seconds = numbers.reduce(0) { $0 * 60 + $1}
-return seconds > 0? seconds * 1000: nil
+return seconds > 0 ? seconds * 1000 : nil
 }
 
 /// 「1.1亿」「1406万」「6205万」等中文计数 → Int。
@@ -614,7 +614,7 @@ var value = text
 for marker in ["播放次数：", "播放次数:", "次观看", "次播放"] {
 value = value.replacingOccurrences(of: marker, with: "")
 }
-value = value.trimmingCharacters(in:.whitespaces)
+value = value.trimmingCharacters(in: .whitespaces)
 var multiplier = 1.0
 if value.hasSuffix("亿") {
 multiplier = 100_000_000
@@ -633,14 +633,14 @@ walk(row) { dict in
 guard found == nil,
 let thumbs = dict["thumbnails"] as? [[String: Any]],
 let last = thumbs.last,
-let url = last["url"] as? String,!url.isEmpty else { return}
+let url = last["url"] as? String, !url.isEmpty else { return}
 found = url
 }
 guard let found else { return nil}
 // 120px 缩略图升到 544px（googleusercontent 尺寸参数）。
 return found.replacingOccurrences(
 of: #"=w\d+-h\d+"#, with: "=w544-h544",
-options:.regularExpression)
+options: .regularExpression)
 }
 
 private struct HeaderInfo {
@@ -659,13 +659,13 @@ let headers = renderers(in: root, key: "musicResponsiveHeaderRenderer")
 guard let header = headers.first else { return info}
 info.title = runsText(header["title"] as? [String: Any])
 info.coverURL = thumbnailURL(in: header)
-let subtitleRuns = (header["subtitle"] as? [String: Any])?["runs"] as? [[String: Any]]?? []
+let subtitleRuns = (header["subtitle"] as? [String: Any])?["runs"] as? [[String: Any]] ?? []
 for run in subtitleRuns {
 if pageType(inRun: run) == "MUSIC_PAGE_TYPE_ARTIST" {
-info.artistName = (run["text"] as? String)?? ""
+info.artistName = (run["text"] as? String) ?? ""
 info.artistID = browseID(inRun: run)
 }
-let text = (run["text"] as? String)?? ""
+let text = (run["text"] as? String) ?? ""
 if text.contains("次观看") || text.contains("播放") {
 info.playCount = parseCount(text)
 }
@@ -675,7 +675,7 @@ info.artistName = runsText(header["straplineTextOne"] as? [String: Any])
 info.artistID = browseID(in: header, pageType: "MUSIC_PAGE_TYPE_ARTIST")
 }
 let description = runsText(header["description"] as? [String: Any])
-info.description = description.isEmpty? nil: description
+info.description = description.isEmpty ? nil : description
 return info
 }
 
@@ -739,7 +739,7 @@ data = body
 throw error
 } catch is CancellationError {
 throw CancellationError()
-} catch let error as URLError where error.code ==.cancelled {
+} catch let error as URLError where error.code == .cancelled {
 throw CancellationError()
 } catch {
 throw LXCatalogError.unavailable
@@ -749,7 +749,7 @@ throw LXCatalogError.invalidResponse
 }
 // 地区/登录墙以 error 信封返回：按腿失败处理，
 // 不弹窗（熔断由聚合层统一计数）。
-if root["error"]!= nil { throw LXCatalogError.unavailable}
+if root["error"] != nil { throw LXCatalogError.unavailable}
 return root
 }
 }

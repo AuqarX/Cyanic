@@ -153,8 +153,8 @@ private static let titleAliases: [String: String] = [
 /// 空）。直查 total 取官方值（Deezer 封顶 300），别名
 /// 路线 total 为 nil。
 static func searchSongs(keyword: String, page: Int, limit: Int) async throws -> (tracks: [Track], total: Int?) {
-let keyword = keyword.trimmingCharacters(in:.whitespacesAndNewlines)
-guard!keyword.isEmpty else { return ([], nil)}
+let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !keyword.isEmpty else { return ([], nil)}
 let safeLimit = clampedLimit(limit)
 let index = max(page - 1, 0) * safeLimit
 let direct: DZPage<DZTrack> = try await fetch(path: "/search", query: [
@@ -162,7 +162,7 @@ URLQueryItem(name: "q", value: keyword),
 URLQueryItem(name: "index", value: String(index)),
 URLQueryItem(name: "limit", value: String(safeLimit)),
 ])
-if!direct.data.isEmpty {
+if !direct.data.isEmpty {
 return (tracks(from: direct.data), direct.total)
 }
 guard page <= 1, let alias = matchArtistAlias(in: keyword) else {
@@ -175,21 +175,21 @@ return (aliasTracks, nil)
 /// 歌手搜索。关键词命中别名表时先解析为英文名再查
 /// `/search/artist`。失败静默返回空数组。
 static func searchArtists(keyword: String, limit: Int) async throws -> [LXCatalogService.LXArtistSummary] {
-let keyword = keyword.trimmingCharacters(in:.whitespacesAndNewlines)
-guard!keyword.isEmpty else { return []}
-let query = matchArtistAlias(in: keyword)?.english?? keyword
+let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !keyword.isEmpty else { return []}
+let query = matchArtistAlias(in: keyword)?.english ?? keyword
 do {
 let page: DZPage<DZArtist> = try await fetch(path: "/search/artist", query: [
 URLQueryItem(name: "q", value: query),
 URLQueryItem(name: "limit", value: String(clampedLimit(limit))),
 ])
 let mapped: [LXCatalogService.LXArtistSummary] = page.data.compactMap { artist -> LXCatalogService.LXArtistSummary? in
-guard!artist.name.isEmpty else { return nil}
+guard !artist.name.isEmpty else { return nil}
 return LXCatalogService.LXArtistSummary(
 id: String(artist.id),
 name: artist.name,
-avatarURL: artist.pictureMedium?? artist.pictureBig,
-source:.dz)
+avatarURL: artist.pictureMedium ?? artist.pictureBig,
+source: .dz)
 }
 return mapped
 } catch is CancellationError {
@@ -202,8 +202,8 @@ throw LXCatalogError.unavailable
 /// 专辑搜索（`/search/album`，index 分页）。关键词中的
 /// 中文歌手名先按别名表替换为英文名。失败静默返回空。
 static func searchAlbums(keyword: String, page: Int, limit: Int) async throws -> (albums: [LXCatalogService.LXArtistAlbum], total: Int?) {
-let keyword = keyword.trimmingCharacters(in:.whitespacesAndNewlines)
-guard!keyword.isEmpty else { return ([], nil)}
+let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !keyword.isEmpty else { return ([], nil)}
 let safeLimit = clampedLimit(limit)
 let index = max(page - 1, 0) * safeLimit
 do {
@@ -224,8 +224,8 @@ throw LXCatalogError.unavailable
 /// 无 description，恒为 nil；playCount 取 fans（Deezer
 /// 无播放量字段，fans 为其热度计数，不编造播放量）。
 static func searchSonglists(keyword: String, page: Int, limit: Int) async throws -> (playlists: [LXPlaylistSummary], total: Int?) {
-let keyword = keyword.trimmingCharacters(in:.whitespacesAndNewlines)
-guard!keyword.isEmpty else { return ([], nil)}
+let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+guard !keyword.isEmpty else { return ([], nil)}
 let safeLimit = clampedLimit(limit)
 let index = max(page - 1, 0) * safeLimit
 let result: DZPage<DZPlaylist> = try await fetch(path: "/search/playlist", query: [
@@ -234,16 +234,16 @@ URLQueryItem(name: "index", value: String(index)),
 URLQueryItem(name: "limit", value: String(safeLimit)),
 ])
 let mapped: [LXPlaylistSummary] = result.data.compactMap { playlist -> LXPlaylistSummary? in
-guard!playlist.title.isEmpty else { return nil}
+guard !playlist.title.isEmpty else { return nil}
 return LXPlaylistSummary(
 id: String(playlist.id),
 name: playlist.title,
-coverURL: playlist.pictureMedium?? playlist.pictureBig,
-playCount: playlist.fans?? 0,
-trackCount: playlist.nbTracks?? 0,
+coverURL: playlist.pictureMedium ?? playlist.pictureBig,
+playCount: playlist.fans ?? 0,
+trackCount: playlist.nbTracks ?? 0,
 description: nil,
-author: playlist.user?.name?? playlist.creator?.name,
-source:.dz)
+author: playlist.user?.name ?? playlist.creator?.name,
+source: .dz)
 }
 return (mapped, result.total)
 }
@@ -253,8 +253,8 @@ return (mapped, result.total)
 /// 歌手热门曲目（`/artist/{id}/top`，index 分页）。
 /// rawCount 为本页原始条数，供上层判耗尽。
 static func artistSongs(artistID: String, page: Int, limit: Int) async throws -> (tracks: [Track], total: Int?, rawCount: Int) {
-let artistID = artistID.trimmingCharacters(in:.whitespacesAndNewlines)
-guard Int(artistID)!= nil else { throw LXCatalogError.invalidResponse}
+let artistID = artistID.trimmingCharacters(in: .whitespacesAndNewlines)
+guard Int(artistID) != nil else { throw LXCatalogError.invalidResponse}
 let safeLimit = clampedLimit(limit)
 let index = max(page - 1, 0) * safeLimit
 let result: DZPage<DZTrack> = try await fetch(path: "/artist/\(artistID)/top", query: [
@@ -268,8 +268,8 @@ return (tracks(from: result.data), result.total, result.data.count)
 /// 专辑不带 artist 与 nb_tracks：歌手名补拉歌手详情，
 /// songCount 取不到恒为 nil。失败静默返回空。
 static func artistAlbums(artistID: String, page: Int, limit: Int) async -> (albums: [LXCatalogService.LXArtistAlbum], total: Int?, rawCount: Int) {
-let artistID = artistID.trimmingCharacters(in:.whitespacesAndNewlines)
-guard Int(artistID)!= nil else { return ([], nil, 0)}
+let artistID = artistID.trimmingCharacters(in: .whitespacesAndNewlines)
+guard Int(artistID) != nil else { return ([], nil, 0)}
 let safeLimit = clampedLimit(limit)
 let index = max(page - 1, 0) * safeLimit
 do {
@@ -291,13 +291,13 @@ return ([], nil, 0)
 /// 该端点曲目不带 album，专辑名/封面/歌手补拉专辑详情，
 /// 补拉失败时专辑名留空不编造。
 static func albumTracks(albumID: String) async throws -> [Track] {
-let albumID = albumID.trimmingCharacters(in:.whitespacesAndNewlines)
+let albumID = albumID.trimmingCharacters(in: .whitespacesAndNewlines)
 guard let albumNumericID = Int(albumID) else { throw LXCatalogError.invalidResponse}
 let detail: DZAlbumDetail? = try? await fetch(path: "/album/\(albumID)", query: [])
 let fallbackAlbum = AlbumRef(
 id: albumNumericID,
-name: detail?.title?? "",
-picUrl: detail?.coverMedium?? detail?.coverBig)
+name: detail?.title ?? "",
+picUrl: detail?.coverMedium ?? detail?.coverBig)
 var output: [Track] = []
 var index = 0
 while output.count < 1000 {
@@ -317,8 +317,8 @@ return output
 /// 歌单详情（`/playlist/{id}` + `/playlist/{id}/tracks`
 /// 分页拉全，上限 2000 首）。playCount 取 fans。
 static func playlistTracks(id: String) async throws -> LXPlaylistDetail {
-let id = id.trimmingCharacters(in:.whitespacesAndNewlines)
-guard Int(id)!= nil else { throw LXCatalogError.invalidResponse}
+let id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+guard Int(id) != nil else { throw LXCatalogError.invalidResponse}
 let detail: DZPlaylistDetail = try await fetch(path: "/playlist/\(id)", query: [])
 var output: [Track] = []
 var index = 0
@@ -333,16 +333,16 @@ index += result.data.count
 if let total = result.total, index >= total { break}
 if result.data.count < 100 { break}
 }
-let description = detail.description?.trimmingCharacters(in:.whitespacesAndNewlines)
+let description = detail.description?.trimmingCharacters(in: .whitespacesAndNewlines)
 return LXPlaylistDetail(
 id: String(detail.id),
 name: detail.title,
-coverURL: detail.pictureMedium?? detail.pictureBig,
-description: (description?.isEmpty == false)? description: nil,
+coverURL: detail.pictureMedium ?? detail.pictureBig,
+description: (description?.isEmpty == false) ? description : nil,
 author: detail.creator?.name,
-playCount: detail.fans?? 0,
+playCount: detail.fans ?? 0,
 tracks: output,
-source:.dz)
+source: .dz)
 }
 
 // MARK: - Alias route
@@ -391,7 +391,7 @@ URLQueryItem(name: "limit", value: "100"),
 ])
 let remainder = keywordRemainder(keyword: keyword, alias: alias)
 let all = tracks(from: top.data)
-guard!remainder.isEmpty else {
+guard !remainder.isEmpty else {
 return Array(all.prefix(limit))
 }
 let filtered: [Track] = all.filter { track -> Bool in
@@ -405,15 +405,15 @@ let target = normalized(englishName)
 let exact: DZArtist? = artists.first { artist -> Bool in
 normalized(artist.name) == target
 }
-return exact?? artists.first
+return exact ?? artists.first
 }
 
 /// 去掉关键词中的歌手名（中文与英文形），余下为歌名部分。
 private static func keywordRemainder(keyword: String, alias: ArtistAliasMatch) -> String {
 var remainder = keyword.replacingOccurrences(of: alias.chinese, with: " ")
 remainder = remainder.replacingOccurrences(
-of: alias.english, with: " ", options:.caseInsensitive)
-return remainder.trimmingCharacters(in:.whitespacesAndNewlines)
+of: alias.english, with: " ", options: .caseInsensitive)
+return remainder.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 /// 歌名匹配：归一化后双向包含，或中英歌名映射命中
@@ -421,9 +421,9 @@ return remainder.trimmingCharacters(in:.whitespacesAndNewlines)
 private static func titleMatches(trackTitle: String, remainder: String) -> Bool {
 let title = normalized(trackTitle)
 let query = normalized(remainder)
-guard!title.isEmpty,!query.isEmpty else { return false}
+guard !title.isEmpty, !query.isEmpty else { return false}
 if title.contains(query) || query.contains(title) { return true}
-if let english = titleAliases[remainder]?? titleAliases[query] {
+if let english = titleAliases[remainder] ?? titleAliases[query] {
 let mapped = normalized(english)
 return title == mapped || title.contains(mapped)
 }
@@ -433,7 +433,7 @@ return false
 /// 归一化：小写并去掉空白与常见标点/括号内容分隔符。
 private static func normalized(_ text: String) -> String {
 let stripped: String = text.lowercased().filter { character -> Bool in
-!character.isWhitespace &&!"·.,'\"-_()（）[]《》/\\|".contains(character)
+!character.isWhitespace && !"·.,'\"-_()（）[]《》/\\|".contains(character)
 }
 return stripped
 }
@@ -442,10 +442,10 @@ return stripped
 
 private static func tracks(from items: [DZTrack], fallbackAlbum: AlbumRef? = nil) -> [Track] {
 let mapped: [Track] = items.compactMap { item -> Track? in
-guard!item.title.isEmpty else { return nil}
+guard !item.title.isEmpty else { return nil}
 let artist = ArtistRef(
-id: item.artist?.id?? 0,
-name: item.artist?.name?? "",
+id: item.artist?.id ?? 0,
+name: item.artist?.name ?? "",
 picUrl: item.artist?.pictureMedium,
 providerID: item.artist.map { value -> String in String(value.id)})
 let album: AlbumRef
@@ -453,7 +453,7 @@ if let itemAlbum = item.album {
 album = AlbumRef(
 id: itemAlbum.id,
 name: itemAlbum.title,
-picUrl: itemAlbum.coverMedium?? itemAlbum.coverBig)
+picUrl: itemAlbum.coverMedium ?? itemAlbum.coverBig)
 } else if let fallbackAlbum {
 album = fallbackAlbum
 } else {
@@ -463,17 +463,17 @@ var metadata: [String: String] = [
 "deezerTrackId": String(item.id),
 ]
 metadata["previewOnly"] = "1"
-if let preview = item.preview,!preview.isEmpty {
+if let preview = item.preview, !preview.isEmpty {
 metadata["previewURL"] = preview
 }
-if let isrc = item.isrc,!isrc.isEmpty {
+if let isrc = item.isrc, !isrc.isEmpty {
 metadata["isrc"] = isrc
 }
 if let artistID = item.artist?.id {
 metadata["deezerArtistId"] = String(artistID)
 }
-let albumID = item.album?.id?? fallbackAlbum?.id
-if let albumID, albumID!= 0 {
+let albumID = item.album?.id ?? fallbackAlbum?.id
+if let albumID, albumID != 0 {
 metadata["deezerAlbumId"] = String(albumID)
 }
 return Track(
@@ -481,7 +481,7 @@ id: item.id,
 name: item.title,
 artists: [artist],
 album: album,
-durationMS: (item.duration?? 0) * 1000,
+durationMS: (item.duration ?? 0) * 1000,
 source: "dz",
 sourceMetadata: metadata)
 }
@@ -490,14 +490,14 @@ return mapped
 
 private static func albums(from items: [DZAlbum], fallbackArtistName: String) -> [LXCatalogService.LXArtistAlbum] {
 let mapped: [LXCatalogService.LXArtistAlbum] = items.compactMap { item -> LXCatalogService.LXArtistAlbum? in
-guard!item.title.isEmpty else { return nil}
+guard !item.title.isEmpty else { return nil}
 return LXCatalogService.LXArtistAlbum(
 id: String(item.id),
 name: item.title,
-coverURL: item.coverMedium?? item.coverBig,
+coverURL: item.coverMedium ?? item.coverBig,
 songCount: item.nbTracks,
-artistName: item.artist?.name?? fallbackArtistName,
-source:.dz,
+artistName: item.artist?.name ?? fallbackArtistName,
+source: .dz,
 typeText: item.recordType)
 }
 return mapped
@@ -511,7 +511,7 @@ min(max(limit, 1), 100)
 
 private static func fetch<T: Decodable & Sendable>(path: String, query: [URLQueryItem]) async throws -> T {
 var components = URLComponents(string: base + path)
-if!query.isEmpty {
+if !query.isEmpty {
 components?.queryItems = query
 }
 guard let url = components?.url else { throw LXCatalogError.invalidResponse}
@@ -535,7 +535,7 @@ throw LXCatalogError.unavailable
 }
 // Deezer 出错时可能以 200 返回 {"error":{...}} 信封。
 if let envelope = try? JSONDecoder().decode(DZErrorEnvelope.self, from: data),
-envelope.error!= nil {
+envelope.error != nil {
 throw LXCatalogError.unavailable
 }
 do {
