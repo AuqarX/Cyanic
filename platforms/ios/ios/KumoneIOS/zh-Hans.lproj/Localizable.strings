@@ -1101,7 +1101,7 @@
 "ui.settings.catalog.player.section" = "播放器";
 "ui.settings.catalog.player_appearance.keywords" = "模糊|色彩|饱和度|暂停|自动锁屏";
 "ui.settings.catalog.player_appearance.subtitle" = "背景、封面反馈与屏幕常亮";
-"ui.settings.catalog.player_appearance.title" = "播放器界面";
+"ui.settings.catalog.player_appearance.title" = "背景与屏幕";
 "ui.settings.catalog.reset.keywords" = "恢复播放器默认设置|重置|还原|播放器|歌词|均衡器|自动混音";
 "ui.settings.catalog.storage.keywords" = "存储|空间|清理|临时文件|数据库";
 "ui.settings.catalog.storage.keywords.downloads" = "下载|自动缓存|存储|空间|清理|临时文件|数据库|触发次数|缓存音质|删除下载";

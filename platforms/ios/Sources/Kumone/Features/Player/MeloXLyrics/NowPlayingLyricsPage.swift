@@ -8,6 +8,8 @@ enum NowPlayingLyricsPresentation: Equatable {
 
 struct NowPlayingLyricsPage: View {
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @Environment(\.effectiveLyricsRefreshRate) private var effectiveLyricsRefreshRate
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(PlayerStore.self) private var player
     @Environment(LyricsStore.self) private var lyricsStore
     @Environment(AppSettings.self) private var settings
@@ -111,6 +113,8 @@ struct NowPlayingLyricsPage: View {
                 bottomOverlayHeight: appleMusicBottomOverlayHeight,
                 reduceMotion: accessibilityReduceMotion,
                 showsTranslation: settings.lyricsTranslationEnabled,
+                settingsSnapshot: melismaSettingsSnapshot,
+                onInterfaceInteraction: onInterfaceInteraction,
                 onInterfaceVisibilityChange: onInterfaceVisibilityChange,
                 onInitialFocusPrepared: onInitialFocusPrepared,
                 onShareLyric: { line in
@@ -159,6 +163,52 @@ struct NowPlayingLyricsPage: View {
         }
     }
 
+    /// Melisma 有效配置快照（F4-08）：在本页 body 内逐项读取
+    /// `MelismaLyricsSurface.update` 实际消费的设置值，@Observable
+    /// 据此登记依赖——任一相关设置变化都会重跑本页 body 并生成
+    /// 新快照，快照参与 `MelismaLyricsPageContent` 的 Equatable
+    /// 比较，变化即放行其 body 重跑、surface 在 updateUIView
+    /// 重建 config 立即生效。此前内容视图只把 settings 对象
+    /// 透传给 surface、body 不读任何属性，Equatable 又不含
+    /// settings，失效链在内容视图处断裂：改字号/字重/模糊/
+    /// 辉光/逐字/罗马音/提前量/点按 seek/刷新率都要等切歌
+    /// 或界面显隐变化才生效。快照只含 surface 真正消费的
+    /// 有效值（派生值取 effective 口径），无关设置变化不
+    /// 触发 Melisma 子树重算，逐句高亮的隔离效果不变。
+    private var melismaSettingsSnapshot: MelismaSettingsSnapshot {
+        MelismaSettingsSnapshot(
+            motionProfile: settings.appleMusicLyricsMotionProfile,
+            primaryFontSize: settings.effectiveAppleMusicLyricsPrimaryFontSize,
+            fontSize: settings.lyricsFontSize,
+            fontWeight: settings.lyricsFontWeight,
+            blurIntensity: settings.lyricsBlurIntensity,
+            distanceBlurScale: settings.lyricsDistanceBlurScale,
+            currentLineScale: settings.lyricsCurrentLineScale,
+            highlightGradientWidth: settings.lyricsHighlightGradientWidth,
+            longSyllableDetectionMode: settings.lyricsLongSyllableDetectionMode,
+            glowIntensity: settings.lyricsGlowIntensity,
+            glowEnabled: settings.lyricsGlowEnabled,
+            translationEnabled: settings.lyricsTranslationEnabled,
+            romanizationEnabled: settings.lyricsRomanizationEnabled,
+            wordByWord: settings.lyricsWordByWord,
+            translationFontScale: settings.lyricsTranslationFontScale,
+            translationOpacity: settings.lyricsTranslationOpacity,
+            autoFollow: settings.lyricsAutoFollow,
+            followDelay: settings.lyricsFollowDelay,
+            advanceSyllable: settings.effectiveLyricsAdvanceTime(
+                hasSyllableSyncedLyrics: true
+            ),
+            advancePlain: settings.effectiveLyricsAdvanceTime(
+                hasSyllableSyncedLyrics: false
+            ),
+            scrollHideThreshold: settings.appleMusicLyricsScrollHideThreshold,
+            longPressToShare: settings.lyricsLongPressToShare,
+            tapToSeek: settings.lyricsTapToSeek,
+            refreshRate: effectiveLyricsRefreshRate,
+            scenePhase: scenePhase
+        )
+    }
+
     // Echo seam: MeloX read NowPlayingBottomControls.overlayHeight (and
     // hardcoded 50 in landscape); the caller now passes the height of
     // Echo's bottom controls via bottomOverlayHeight.
@@ -196,6 +246,42 @@ struct NowPlayingLyricsPage: View {
 
 }
 
+/// Melisma 有效配置快照（F4-08）：字段与
+/// `MelismaLyricsSurface.update` 实际读取的设置一一对应
+/// （含派生的有效字号、双口径提前量、有效刷新率与场景
+/// 阶段），由 `NowPlayingLyricsPage` 在 body 内逐项读取
+/// 生成。快照只承担失效判定：surface 仍读 live settings
+/// 重建 config，快照不参与渲染计算。新增 surface 设置
+/// 消费点时须同步在此加字段，否则该设置会重蹈失效链
+/// 断裂。
+private struct MelismaSettingsSnapshot: Equatable {
+    let motionProfile: AppleMusicLyricsMotionProfile?
+    let primaryFontSize: Double
+    let fontSize: Double
+    let fontWeight: LyricsFontWeight
+    let blurIntensity: Double
+    let distanceBlurScale: Double
+    let currentLineScale: Double
+    let highlightGradientWidth: Double
+    let longSyllableDetectionMode: LyricsLongSyllableDetectionMode
+    let glowIntensity: Double
+    let glowEnabled: Bool
+    let translationEnabled: Bool
+    let romanizationEnabled: Bool
+    let wordByWord: Bool
+    let translationFontScale: Double
+    let translationOpacity: Double
+    let autoFollow: Bool
+    let followDelay: Double
+    let advanceSyllable: Double
+    let advancePlain: Double
+    let scrollHideThreshold: Double
+    let longPressToShare: Bool
+    let tapToSeek: Bool
+    let refreshRate: LyricsRefreshRate
+    let scenePhase: ScenePhase
+}
+
 /// Isolates the MelismaKit surface, viewport mask, and additive blend mode from
 /// `highlightedLyricID` changes in `NowPlayingLyricsPage` so SwiftUI skips
 /// re-evaluating the masked `GeometryReader` subtree on every lyric line switch.
@@ -213,6 +299,15 @@ private struct MelismaLyricsPageContent: View, Equatable {
     /// 翻译开关快照：参与 Equatable 比较，保证沉浸歌词
     /// 翻译按钮切换时 Melisma 立即重建 config 生效。
     let showsTranslation: Bool
+    /// Melisma 有效配置快照（F4-08）：surface 实际消费的
+    /// 设置有效值集合，参与 Equatable 比较。设置变化使
+    /// 快照不等 → 本视图 body 重跑 → surface 在
+    /// updateUIView 重建 config 立即生效；快照不变时
+    /// 逐句高亮仍被隔离、子树不陪跑。
+    let settingsSnapshot: MelismaSettingsSnapshot
+    /// 歌词滚动活动回调（F4-07）：滚动期间节流喂给
+    /// 播放页重置控件收起计时，与显隐信号分开。
+    let onInterfaceInteraction: (() -> Void)?
     let onInterfaceVisibilityChange: ((Bool) -> Void)?
     let onInitialFocusPrepared: (() -> Void)?
     let onShareLyric: (LyricLine) -> Void
@@ -225,6 +320,7 @@ private struct MelismaLyricsPageContent: View, Equatable {
               lhs.bottomOverlayHeight == rhs.bottomOverlayHeight,
               lhs.reduceMotion == rhs.reduceMotion,
               lhs.showsTranslation == rhs.showsTranslation,
+              lhs.settingsSnapshot == rhs.settingsSnapshot,
               lhs.lyrics.count == rhs.lyrics.count
         else { return false }
         let sameStorage = lhs.lyrics.withUnsafeBufferPointer { a in
@@ -252,6 +348,7 @@ private struct MelismaLyricsPageContent: View, Equatable {
                 foreground: .white,
                 horizontalPadding: presentation == .portrait ? 32 : 20,
                 isInterfaceHidden: isInterfaceHidden,
+                onInterfaceInteraction: onInterfaceInteraction,
                 onInterfaceVisibilityChange: onInterfaceVisibilityChange,
                 onShareLyric: onShareLyric
             )

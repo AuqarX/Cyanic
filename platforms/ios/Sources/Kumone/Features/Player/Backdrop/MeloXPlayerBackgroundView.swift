@@ -10,7 +10,13 @@ import SwiftUI
 /// veil opacities, legibility gradients and the 0.55s style-switch
 /// animation are MeloX's. The root is opaque from the first frame
 /// (black underlay), matching Cyanic's #104 background rule.
-struct MeloXPlayerBackgroundView: View {
+/// 背景层（#136 Equatable 隔离）：== 只比封面图
+/// 身份/缓存键与是否歌词态，进度与歌词行发布不
+/// 触发背景重算（背景自身 Metal 逐帧渲染不受
+/// 影响）。背景样式等设置经 @Observable 在 body
+/// 内直读登记依赖，设置变化自失效重跑；调色板
+/// task 的 id 含封面身份与样式，随 body 重跑更新。
+struct MeloXPlayerBackgroundView: View, Equatable {
     @Environment(AppSettings.self) private var settings
     @Environment(\.accessibilityReduceMotion)
     private var accessibilityReduceMotion
@@ -22,6 +28,16 @@ struct MeloXPlayerBackgroundView: View {
 
     @State private var flowingLightPalette:
         ArtworkFlowingLightPalette
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.artworkKey == rhs.artworkKey
+            && lhs.isBehindLyrics == rhs.isBehindLyrics
+            && lhs.artworkImageIdentity == rhs.artworkImageIdentity
+    }
+
+    private var artworkImageIdentity: ObjectIdentifier? {
+        artworkImage.map { ObjectIdentifier($0) }
+    }
 
     init(
         artworkImage: PlatformImage?,

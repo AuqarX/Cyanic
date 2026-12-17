@@ -666,6 +666,82 @@ extension EnvironmentValues {
     }
 }
 
+/// 当前可见详情页沉浸背景明暗的共享状态（G6）：各详情页
+/// 出现时发布、消失时撤下，TabView 层迷你栏读栈顶信号
+/// 同步墨色（accessory 不在详情页环境子树内，detailInk
+/// 环境值传不到迷你栏，与「我的」页 ProfileBackdrop 同
+/// 一路线）。栈按发布顺序维护：push 新详情时旧页消失
+/// 撤下、新页发布登顶；pop 时反之；切 tab 时旧 tab
+/// 顶页消失撤下、新 tab 顶页出现发布。任一顺序下栈顶
+/// 恒为当前可见详情页；栈空表示当前无详情页可见，
+/// 迷你栏回落「我的」tab 背景与 App 外观逻辑。
+@MainActor
+final class DetailBackdropLightState: ObservableObject {
+    static let shared = DetailBackdropLightState()
+    /// 栈顶（当前可见）详情页背景是否浅色；nil 为无详情页。
+    @Published private(set) var topIsLight: Bool?
+    private var stack: [(id: UUID, isLight: Bool)] = []
+
+    /// 页面出现：登顶发布（重复出现先撤旧位再登顶）。
+    func publish(id: UUID, isLight: Bool) {
+        stack.removeAll { $0.id == id }
+        stack.append((id: id, isLight: isLight))
+        refreshTop()
+    }
+
+    /// 页面背景明暗变化（封面取色落地翻转）：原地更新，
+    /// 不改变栈序——被覆盖页的迟到翻转不抢栈顶。
+    func update(id: UUID, isLight: Bool) {
+        guard let index = stack.firstIndex(where: { $0.id == id }) else { return }
+        stack[index].isLight = isLight
+        refreshTop()
+    }
+
+    /// 页面消失：撤下其发布。
+    func remove(id: UUID) {
+        stack.removeAll { $0.id == id }
+        refreshTop()
+    }
+
+    private func refreshTop() {
+        let top = stack.last?.isLight
+        if topIsLight != top {
+            topIsLight = top
+        }
+    }
+}
+
+/// 详情页沉浸明暗发布（G6）：挂在各详情页根部，与同页
+/// `.environment(\.detailInk, ...)` 同源同值，只发布信号、
+/// 不改布局。出现发布、明暗变化更新、消失撤下。
+private struct DetailBackdropPublishModifier: ViewModifier {
+    let isLight: Bool
+    @State private var publishID = UUID()
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                DetailBackdropLightState.shared.publish(
+                    id: publishID, isLight: isLight
+                )
+            }
+            .onChange(of: isLight) { _, newValue in
+                DetailBackdropLightState.shared.update(
+                    id: publishID, isLight: newValue
+                )
+            }
+            .onDisappear {
+                DetailBackdropLightState.shared.remove(id: publishID)
+            }
+    }
+}
+
+extension View {
+    func publishDetailBackdrop(isLight: Bool) -> some View {
+        modifier(DetailBackdropPublishModifier(isLight: isLight))
+    }
+}
+
 // MARK: - Photo-fused page background
 
 /// 所有歌手详情页共用的背景：由当前歌手照片生成。
@@ -1972,6 +2048,7 @@ struct ArtistAllSongsView: View {
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .publishDetailBackdrop(isLight: immersiveIsLight)
         .navigationTitle(title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -2114,6 +2191,7 @@ struct ArtistAlbumGridView: View {
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .publishDetailBackdrop(isLight: immersiveIsLight)
         .navigationTitle(title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

@@ -86,7 +86,6 @@ extension EnvironmentValues {
 /// `IOSMainWindow`. Playback layout and safe areas remain in
 /// `NowPlayingView`.
 struct IOSNowPlayingPresentation<Content: View>: View {
-    private let mode: NowPlayingMode
     /// 手势诊断日志（边缘手势挂载/触发/让行），宿主
     /// 接 DiagnosticLogStore；默认空实现。
     private let onGestureLog: (String) -> Void
@@ -94,14 +93,17 @@ struct IOSNowPlayingPresentation<Content: View>: View {
 
     @Binding private var isPresented: Bool
 
+    /// 手柄下滑信号节流（F4-10）：0.25s 内只发一次，
+    /// Melisma 门时长 0.55s，拖动全程覆盖不重发
+    /// 洪泛。
+    @State private var lastDismissSignalAt = Date.distantPast
+
     init(
         isPresented: Binding<Bool>,
-        mode: NowPlayingMode,
         onGestureLog: @escaping (String) -> Void = { _ in },
         @ViewBuilder content: () -> Content
     ) {
         _isPresented = isPresented
-        self.mode = mode
         self.onGestureLog = onGestureLog
         self.content = content()
     }
@@ -144,6 +146,15 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             .simultaneousGesture(
                 TapGesture().onEnded { dismiss() }
             )
+            // 起手下滑信号（F4-10）：simultaneous 只发
+            // 信号不消费，下滑拖拽照常进入系统
+            // .resizes 收回；Melisma 表面据此装转场
+            // 模糊门。非手柄区起手的系统下滑无钩子，
+            // 不在此覆盖（残余）。
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 6)
+                    .onChanged { _ in signalDismissalDrag() }
+            )
             .accessibilityElement()
             .accessibilityLabel("收起播放页")
             .accessibilityHint("点按收回迷你播放器")
@@ -169,7 +180,20 @@ struct IOSNowPlayingPresentation<Content: View>: View {
         .accessibilityIdentifier("nowPlayingDismissIndicator")
     }
 
+    private func signalDismissalDrag() {
+        let now = Date()
+        guard now.timeIntervalSince(lastDismissSignalAt) > 0.25 else { return }
+        lastDismissSignalAt = now
+        NotificationCenter.default.post(
+            name: .cyanicNowPlayingDismissalBegan, object: nil)
+    }
+
     private func dismiss() {
+        // 收回信号（F4-10）：手柄点按、边缘手势与
+        // 无障碍动作都经此处，Melisma 表面据此装
+        // 转场模糊门。
+        NotificationCenter.default.post(
+            name: .cyanicNowPlayingDismissalBegan, object: nil)
         isPresented = false
     }
 }

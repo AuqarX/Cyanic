@@ -408,6 +408,7 @@ struct PlaylistDetailView: View {
         }
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
+        .publishDetailBackdrop(isLight: effectiveIsLight)
         .artistNavigationChromeHidden()
         .task(id: playlistID) {
             await model.load()

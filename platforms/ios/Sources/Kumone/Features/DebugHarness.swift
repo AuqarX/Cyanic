@@ -100,10 +100,11 @@ enum DebugHarness {
             note("done")
             return
         }
-        // -moumusic.debugNowPlaying vinyl: set the player mode, start a song (catalogue only, no source needed
+        // -moumusic.debugNowPlaying immersive: set the player mode (only Apple Music/AMLL remains;
+        // legacy vinyl/shelf values migrate to it), start a song (catalogue only, no source needed
         // for the lyrics) and open the full player.
         if let modeRaw = defaults.string(forKey: "moumusic.debugNowPlaying") {
-            if let mode = NowPlayingMode(rawValue: modeRaw) { SettingsManager.shared.nowPlayingMode = mode }
+            SettingsManager.shared.nowPlayingMode = NowPlayingMode.migrated(rawValue: modeRaw)
             let tracks = (try? await LXCatalogService.search("周杰伦 晴天", platform: .tx, limit: 5)) ?? []
             if let track = tracks.first(where: { $0.duration > 90 }) ?? tracks.first {
                 PlayerService.shared.play(tracks: [track.normalizedForLXPlayback()], source: .none)

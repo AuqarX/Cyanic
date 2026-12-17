@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import SwiftUI
 
 /// 轻量播放快照（#120 建、#120 全量推广，审计 #2）：只含
@@ -6,8 +7,10 @@ import SwiftUI
 /// 队列、模式与最近播放变化时发布。PlayerService 的
 /// progress（约 2Hz）与歌词高亮发布不再触发任何列表页整页
 /// 重算；各页的播放动作直接调 PlayerService.shared，不观察
-/// 其全量发布。播放页控件与迷你栏仍观察 PlayerService 本体
-/// （高频进度走 PlaybackClock 隔离，不受影响）。
+/// 其全量发布。播放页（#136 拆分后）与迷你栏同样只
+/// 观察本快照：进度读数收进 PlaybackClock 子视图，
+/// 歌词行发布只重算歌词层，播放动作直调
+/// PlayerService.shared。
 @MainActor
 final class PlaybackSnapshot: ObservableObject {
     static let shared = PlaybackSnapshot()
@@ -43,6 +46,31 @@ final class PlaybackSnapshot: ObservableObject {
     /// 全量渲染、定位当前行用（#125 不限量）。
     @Published private(set) var queueEntries: [QueueEntry] = []
     @Published private(set) var currentQueuePosition: Int = -1
+    /// 音质胶囊文案镜像（播放页 Scrubber 用）：派生自
+    /// servedQuality/servedQualityTrackKey/currentTrack，
+    /// 在 refreshQualityDerived 内同步，只在文案变化
+    /// 时发布。
+    @Published private(set) var servedQualityBadgeText = "检测中"
+    /// 播放模式镜像（播放页队列胶囊/模式菜单/队列
+    /// 徽标用）：与 shuffleEnabled/repeatMode 同口径，
+    /// 只在翻转时发布。
+    @Published private(set) var autoPlayEnabled = false
+    @Published private(set) var crossfadeEnabled = false
+    /// 自动续播可用性（派生：FM 态与队列尾曲平台
+    /// 决定），在队列/当前曲/FM 刷新时重算，只在
+    /// 变化时发布。
+    @Published private(set) var autoPlayAvailable = false
+    /// 音量镜像（macOS 音量条用；iOS 走系统
+    /// MPVolumeView，不读本值）。
+    @Published private(set) var volume: Float = 1
+    /// 歌词网易云解析 id 镜像（歌词宿主构造 Song
+    /// 用）：随切歌后的解析落地更新，只在变化时发布。
+    @Published private(set) var resolvedNeteaseLyricID: Int?
+    /// 歌词列门控镜像（播放页横屏/宽屏版式用）：有
+    /// 歌词或加载中为真。LyricsStore 为 @Observable
+    /// 无 Combine 发布者，经 withObservationTracking
+    /// 续订，只在门控翻转时发布。
+    @Published private(set) var lyricsGateOpen = false
 
     var hasCurrentTrack: Bool { currentTrack != nil }
 
@@ -69,6 +97,13 @@ final class PlaybackSnapshot: ObservableObject {
         upcomingEntries = player.upcomingEntries
         queueEntries = player.queueEntries
         currentQueuePosition = player.currentIndex
+        servedQualityBadgeText = player.servedQualityBadgeText
+        autoPlayEnabled = player.autoPlayEnabled
+        crossfadeEnabled = player.crossfadeEnabled
+        autoPlayAvailable = player.autoPlayAvailable
+        volume = player.volume
+        resolvedNeteaseLyricID = player.resolvedNeteaseLyricID
+        lyricsGateOpen = !player.lyricsStore.lyrics.isEmpty || player.lyricsStore.isLoading
         refreshQualityDerived()
         refreshRecentArtistNames()
 
@@ -143,7 +178,35 @@ final class PlaybackSnapshot: ObservableObject {
         player.$isFMMode
             .removeDuplicates()
             .sink { [weak self] fm in
-                Task { @MainActor [weak self] in self?.isFMMode = fm }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isFMMode = fm
+                    self.refreshAutoPlayAvailable()
+                }
+            }
+            .store(in: &cancellables)
+        player.$autoPlayEnabled
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                Task { @MainActor [weak self] in self?.autoPlayEnabled = enabled }
+            }
+            .store(in: &cancellables)
+        player.$crossfadeEnabled
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                Task { @MainActor [weak self] in self?.crossfadeEnabled = enabled }
+            }
+            .store(in: &cancellables)
+        player.$volume
+            .removeDuplicates()
+            .sink { [weak self] volume in
+                Task { @MainActor [weak self] in self?.volume = volume }
+            }
+            .store(in: &cancellables)
+        player.$resolvedNeteaseLyricID
+            .removeDuplicates()
+            .sink { [weak self] lyricID in
+                Task { @MainActor [weak self] in self?.resolvedNeteaseLyricID = lyricID }
             }
             .store(in: &cancellables)
         player.$recentTracks
@@ -200,6 +263,7 @@ final class PlaybackSnapshot: ObservableObject {
                 Task { @MainActor [weak self] in self?.refreshQualityDerived() }
             }
             .store(in: &cancellables)
+        observeLyricsGate()
     }
 
     private func refreshCurrentTrack() {
@@ -212,6 +276,7 @@ final class PlaybackSnapshot: ObservableObject {
             currentTrack = track
         }
         refreshQualityDerived()
+        refreshAutoPlayAvailable()
     }
 
     private var upcomingRefreshTask: Task<Void, Never>?
@@ -251,6 +316,40 @@ final class PlaybackSnapshot: ObservableObject {
         if currentQueuePosition != player.currentIndex {
             currentQueuePosition = player.currentIndex
         }
+        refreshAutoPlayAvailable()
+    }
+
+    private func refreshAutoPlayAvailable() {
+        let available = PlayerService.shared.autoPlayAvailable
+        if autoPlayAvailable != available {
+            autoPlayAvailable = available
+        }
+    }
+
+    private func refreshLyricsGate() {
+        let store = PlayerService.shared.lyricsStore
+        let open = !store.lyrics.isEmpty || store.isLoading
+        if lyricsGateOpen != open {
+            lyricsGateOpen = open
+        }
+    }
+
+    /// LyricsStore 为 @Observable（无 Combine 发布者）：
+    /// withObservationTracking 订阅门控两字段，变化后
+    /// 跳主线程刷新镜像并续订。onChange 在属性将变时
+    /// 触发，跳线程后读到的是新值。
+    private func observeLyricsGate() {
+        withObservationTracking {
+            let store = PlayerService.shared.lyricsStore
+            _ = store.lyrics.isEmpty
+            _ = store.isLoading
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshLyricsGate()
+                self.observeLyricsGate()
+            }
+        }
     }
 
     private func refreshQualityDerived() {
@@ -265,6 +364,10 @@ final class PlaybackSnapshot: ObservableObject {
         let notice = player.qualityPlaybackNotice
         if qualityPlaybackNotice != notice {
             qualityPlaybackNotice = notice
+        }
+        let badge = player.servedQualityBadgeText
+        if servedQualityBadgeText != badge {
+            servedQualityBadgeText = badge
         }
     }
 

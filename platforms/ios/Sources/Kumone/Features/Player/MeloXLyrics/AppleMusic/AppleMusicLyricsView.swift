@@ -880,6 +880,11 @@ struct AppleMusicLyricsView: View {
                 interfaceVisibilityTracker.begin(
                     isInterfaceVisible: !isInterfaceHidden
                 )
+                // F4-07：手指落下即重置收起计时，后续位移
+                // 由 handleManualScrollOffsetChange 节流续喂。
+                if !isInterfaceHidden {
+                    onInterfaceInteraction?()
+                }
             }
             browsingGeneration += 1
             resetMovementOffsets()
@@ -3462,13 +3467,22 @@ struct AppleMusicLyricsView: View {
         from oldOffset: CGFloat,
         to newOffset: CGFloat
     ) {
-        guard isManuallyScrolling,
-              let showsInterface = interfaceVisibilityTracker.update(
-                offsetDelta: newOffset - oldOffset,
-                hideThreshold: CGFloat(
-                    settings.appleMusicLyricsScrollHideThreshold
-                )
-              ) else {
+        guard isManuallyScrolling else { return }
+        // F4-07：滚动活动（含向下浏览）节流重置控件收起
+        // 计时，浏览全程控件不被 4 秒计时收起、布局不
+        // 在指下跳动。控件已收起时不喂活动——向下浏览
+        // 不应把控件顶回来缩小歌词区；收起状态下只有
+        // 向上滚回的显示信号恢复控件（既有语义不变）。
+        if !isInterfaceHidden,
+           interfaceVisibilityTracker.noteScrollActivity() {
+            onInterfaceInteraction?()
+        }
+        guard let showsInterface = interfaceVisibilityTracker.update(
+            offsetDelta: newOffset - oldOffset,
+            hideThreshold: CGFloat(
+                settings.appleMusicLyricsScrollHideThreshold
+            )
+        ) else {
             return
         }
 

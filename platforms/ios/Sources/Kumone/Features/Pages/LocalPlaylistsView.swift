@@ -322,6 +322,7 @@ struct LikedSongsView: View {
         }
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
+        .publishDetailBackdrop(isLight: effectiveIsLight)
         .artistNavigationChromeHidden()
         .task(id: "\(current.rawValue)-\(account.likedTrackIDs.count)-\(qqMusic.sessionRevision)") {
             await load(force: false)
@@ -827,6 +828,7 @@ struct LocalPlaylistDetailView: View {
         }
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
+        .publishDetailBackdrop(isLight: effectiveIsLight)
         .artistNavigationChromeHidden()
         .alert("重命名歌单", isPresented: $showRename) {
             TextField("歌单名称", text: $renameText)

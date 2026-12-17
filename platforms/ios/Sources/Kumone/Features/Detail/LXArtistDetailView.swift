@@ -651,6 +651,7 @@ struct LXArtistDetailView: View {
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .publishDetailBackdrop(isLight: immersiveIsLight)
         .artistNavigationChromeHidden()
         .task(id: "\(source.rawValue)-\(artistID ?? artistName)") {
             await model.load(source: source, artistName: artistName, artistID: artistID)
@@ -1116,6 +1117,7 @@ struct LXArtistAlbumGridView: View {
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .publishDetailBackdrop(isLight: immersiveIsLight)
         .navigationTitle(title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)

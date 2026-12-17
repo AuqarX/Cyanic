@@ -60,7 +60,6 @@ struct SettingsView: View {
     @ObservedObject private var equalizer = MoumusicEqualizer.shared
 #if os(iOS)
     @State private var showSourceManager = false
-    @State private var showPlayerLayoutEditor = false
     @State private var isImportingBackgroundFile = false
     @State private var backgroundFileTarget: WallpaperScheme = .light
     private enum WallpaperScheme { case light, dark }
@@ -472,7 +471,6 @@ struct SettingsView: View {
             qualityTierGroup
             playbackBehaviorGroup
         case .playerInterface:
-            playerInterfaceGroup
             playerBackgroundGroup
             playerScreenGroup
         case .lyrics, .systemLyrics, .floatingLyrics:
@@ -869,40 +867,6 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
 #else
             Text("播放行为设置在 iOS 上提供。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-#endif
-        }
-    }
-
-    private var playerInterfaceGroup: some View {
-        settingsGroupCard("播放器界面") {
-#if os(iOS)
-            Picker("播放器模式", selection: $settings.nowPlayingMode) {
-                ForEach(NowPlayingMode.pickerCases) { mode in
-                    Text(mode.displayName).tag(mode)
-                }
-            }
-            .settingFeedback(of: settings.nowPlayingMode, message: { (mode: NowPlayingMode) in
-                "播放器模式已切换为\(mode.displayName)"
-            })
-            Text("选择播放页的布局风格；Apple Music/AMLL、唱片模式与唱片架互不覆盖。旧样式（经典、简洁、旧 AMLL）升级后自动切换到 Apple Music/AMLL。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-            Text(settings.nowPlayingMode.summary)
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-            Button {
-                showPlayerLayoutEditor = true
-            } label: {
-                Label("自定义歌词布局", systemImage: "slider.horizontal.3")
-            }
-            .frame(minHeight: 44)
-            Text("调整歌词缩放、歌词行距和当前选中歌词大小，所有播放器模式共用并自动保存。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-#else
-            Text("播放器界面设置在 iOS 上提供。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 #endif
@@ -1599,7 +1563,6 @@ struct SettingsView: View {
 
         highRefresh.isForced = false
         equalizer.setBalance(0)
-        PlayerLayoutStore.shared.reset()
 
         dynamicWallpaper.isEnabled = false
         dynamicWallpaper.syncToApp = true
@@ -1661,7 +1624,6 @@ struct SettingsView: View {
         "播放与音频": "播放来源 第三方音源 回退 切换平台 均衡器 声道 人声分离 会员 vip 降级",
         "音质选择": "音质 期望音质 播放音质 无线 蜂窝 网络 wifi 总是最高 母带 无损",
         "播放行为": "与其他音频同时播放 淡入淡出 启动自动播放 断点续播 耳机暂停 迷你播放器 滑动切歌 睡眠 定时",
-        "播放器界面": "播放器模式 播放器样式 Apple Music AMLL 唱片模式 唱片架 布局 封面 歌词布局 背景 屏幕常亮 饱和度 色彩 渲染画质 动态速度 暂停缩小",
         "背景与封面": "背景 封面 模糊 色彩 饱和度 渲染画质 动态速度 流动光影 重拍 暗角 音乐响应 暂停缩小 Apple Music",
         "屏幕": "屏幕常亮 自动锁屏 锁屏",
         "壁纸": "动态壁纸 自定义壁纸 图片背景 背景 同步 模糊 metal 流体 云层",
@@ -1709,7 +1671,7 @@ struct SettingsView: View {
         var title: String {
             switch self {
             case .playbackAudio: return "播放与音频"
-            case .playerInterface: return "播放器界面"
+            case .playerInterface: return "背景与屏幕"
             case .lyrics: return "歌词"
             case .systemLyrics: return "系统歌词显示"
             case .floatingLyrics: return "悬浮窗歌词"
@@ -1739,7 +1701,7 @@ struct SettingsView: View {
         var summary: String {
             switch self {
             case .playbackAudio: return "播放来源、音质、均衡器与人声分离"
-            case .playerInterface: return "播放器模式、背景与屏幕常亮"
+            case .playerInterface: return "背景与屏幕常亮"
             case .lyrics: return "外观、内容、交互与动画"
             case .systemLyrics: return "锁屏与控制中心歌词、实时活动与通知"
             case .floatingLyrics: return "画中画悬浮歌词的显示与字号"
@@ -1754,7 +1716,7 @@ struct SettingsView: View {
         var groups: [String] {
             switch self {
             case .playbackAudio: return ["播放与音频", "音质选择", "播放行为"]
-            case .playerInterface: return ["播放器界面", "背景与封面", "屏幕"]
+            case .playerInterface: return ["背景与封面", "屏幕"]
             case .lyrics: return ["歌词"]
             case .systemLyrics: return ["系统歌词显示"]
             case .floatingLyrics: return ["悬浮窗歌词"]
@@ -1898,10 +1860,6 @@ struct SettingsView: View {
     private var settingsPresentation: some View {
         AnyView(settingsSheetPresentation)
 #if os(iOS)
-        .sheet(isPresented: $showPlayerLayoutEditor) {
-            PlayerLayoutEditorView()
-                .environmentObject(settings)
-        }
         .onChange(of: waterPhoto) { item in
             guard let item else { return }
             Task {

@@ -227,8 +227,9 @@ struct OfficialShareLink<Label: View>: View {
     }
 }
 
-/// 歌曲「分享 + 复制链接」菜单项（播放页 ••• 菜单共用）：
-/// 走官方链接构建器；无官方链接时分享/复制「歌名 - 歌手」。
+/// 歌曲「分享」菜单项（播放页 ••• 菜单共用）：走官方链接
+/// 构建器；无官方链接时分享「歌名 - 歌手」。复制链接走系统
+/// 分享面板（#136 起菜单内不再单列复制项）。
 struct TrackShareMenuItems: View {
     let track: Track
 
@@ -236,14 +237,6 @@ struct TrackShareMenuItems: View {
         let content = OfficialShareLinkBuilder.trackContent(track)
         OfficialShareLink(content: content) {
             Label("分享歌曲", systemImage: "square.and.arrow.up")
-        }
-        Button {
-            Platform.copyToPasteboard(string: content.copyText)
-            FeedbackCenter.shared.show(content.hasOfficialLink
-                ? String(localized: "链接已复制")
-                : String(localized: "歌曲信息已复制"), kind: .success)
-        } label: {
-            Label(content.hasOfficialLink ? "复制链接" : "复制歌曲信息", systemImage: "link")
         }
     }
 }

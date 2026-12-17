@@ -160,6 +160,7 @@ struct ArtistDetailView: View {
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .publishDetailBackdrop(isLight: immersiveIsLight)
         .artistNavigationChromeHidden()
         .task(id: artistID) {
             await load()

@@ -1,6 +1,16 @@
 import SwiftUI
 import MelismaKit
 
+extension Notification.Name {
+    /// 播放页收回开始信号（F4-10）：手柄点按、边缘
+    /// 手势、手柄起手下滑与程序收回（关闭按钮/
+    /// close()）发出；Melisma 表面收到后装转场模糊
+    /// 门，交互式收回全程不带全量模糊+辉光。系统
+    /// .resizes 从非手柄区起手的下滑无钩子，不发
+    /// 本信号（残余，见 NowPlayingPresentation）。
+    static let cyanicNowPlayingDismissalBegan = Notification.Name("cyanic.nowPlayingDismissalBegan")
+}
+
 struct MelismaLyricsSurface {
     @Environment(\.self) private var environment
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -14,10 +24,14 @@ struct MelismaLyricsSurface {
     var allowsBlur = true
     var horizontalPadding: Double? = nil
     var isInterfaceHidden = false
+    /// 滚动活动回调（F4-07）：手动滚动期间节流触发，
+    /// 播放页据此重置控件收起计时；与显隐信号分开，
+    /// 收起状态下向下浏览不触发（不顶回控件）。
+    var onInterfaceInteraction: (() -> Void)? = nil
     var onInterfaceVisibilityChange: ((Bool) -> Void)? = nil
     var onShareLyric: ((LyricLine) -> Void)? = nil
 
-    final class Coordinator {
+    final class Coordinator: NSObject {
         var lines: [LyricLine] = []
         var hasWordTiming = false
         var duration: TimeInterval = 0
@@ -50,6 +64,7 @@ struct MelismaLyricsSurface {
         // onLineTap 闭包在双端引用这两项（macOS 恒为默认 false/nil），
         // 故不放进 iOS 条件编译块。
         var isInterfaceHidden = false
+        var onInterfaceInteraction: (() -> Void)?
         var onInterfaceVisibilityChange: ((Bool) -> Void)?
         #if os(iOS)
         var scrollTracker = LyricsScrollInterfaceVisibilityTracker()
@@ -58,6 +73,78 @@ struct MelismaLyricsSurface {
         var hasUserScrollHandler = false
         var hasLongPressHandler = false
         #endif
+
+        override init() {
+            super.init()
+            // 收回信号（F4-10）：装门并把门控配置直写
+            // 表面，不等下一次 SwiftUI 更新——交互式
+            // 转场期间 updateUIView 可能不来，update()
+            // 里的门控分支等不到应用时机。selector
+            // 形式避免 Sendable 闭包捕获非 Sendable
+            // 协调器；通知由主线程发出，处理再跳
+            // MainActor 与 update() 同域。
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleDismissalSignal),
+                name: .cyanicNowPlayingDismissalBegan,
+                object: nil
+            )
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        @objc private func handleDismissalSignal() {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.armTransitionGate(duration: 0.55)
+                self.applyGateNow()
+            }
+        }
+
+        /// Arms the transition blur gate for `duration`
+        /// seconds and schedules the restore. Repeated
+        /// arming extends the gate; the restore applies
+        /// the latest stored ungated configuration
+        /// through the short blur transition.
+        @MainActor func armTransitionGate(duration: TimeInterval) {
+            let until = Date().addingTimeInterval(duration)
+            if let existing = gateUntil, existing > until { return }
+            gateUntil = until
+            gateTask?.cancel()
+            gateTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(duration))
+                guard !Task.isCancelled, let self,
+                      let until = self.gateUntil, Date() >= until,
+                      let view = self.lyricsView,
+                      var restore = self.restoreConfiguration else { return }
+                self.gateUntil = nil
+                self.wasGated = false
+                self.restoreBlurUntil = Date().addingTimeInterval(0.12)
+                restore.effects.blurTransition = 0.12
+                if view.configuration != restore { view.configuration = restore }
+            }
+        }
+
+        /// 把门控配置立即直写表面（F4-10）：用最近
+        /// 一份未门控配置套用与 update() 门控分支
+        /// 相同的削减（关模糊、模糊过渡 0.12、辉光
+        /// ×0.35、帧率封顶 60）；恢复由 arm 的定时
+        /// 任务负责，update() 后续也会按 gateUntil
+        /// 维持门控。尚无未门控配置（表面未更新过）
+        /// 时只留 gateUntil，下一次 update() 应用。
+        @MainActor func applyGateNow() {
+            guard let view = lyricsView,
+                  var config = restoreConfiguration else { return }
+            config.effects.isBlurEnabled = false
+            config.effects.blurTransition = 0.12
+            config.effects.glowExposure = min(6, max(0, config.effects.glowExposure * 0.35))
+            config.performance.fpsCap = config.performance.fpsCap == 0
+                ? 60 : min(config.performance.fpsCap, 60)
+            wasGated = true
+            if view.configuration != config { view.configuration = config }
+        }
 
         func hasSameLines(as candidate: [LyricLine]) -> Bool {
             guard lines.count == candidate.count else { return false }
@@ -100,29 +187,6 @@ struct MelismaLyricsSurface {
     }
     #endif
 
-    /// Arms the transition blur gate for `duration` seconds and
-    /// schedules the restore. Repeated arming extends the gate;
-    /// the restore applies the latest stored ungated
-    /// configuration through the short blur transition.
-    @MainActor private func armTransitionGate(_ state: Coordinator, duration: TimeInterval) {
-        let until = Date().addingTimeInterval(duration)
-        if let existing = state.gateUntil, existing > until { return }
-        state.gateUntil = until
-        state.gateTask?.cancel()
-        state.gateTask = Task { @MainActor [weak state] in
-            try? await Task.sleep(for: .seconds(duration))
-            guard !Task.isCancelled, let state,
-                  let until = state.gateUntil, Date() >= until,
-                  let view = state.lyricsView,
-                  var restore = state.restoreConfiguration else { return }
-            state.gateUntil = nil
-            state.wasGated = false
-            state.restoreBlurUntil = Date().addingTimeInterval(0.12)
-            restore.effects.blurTransition = 0.12
-            if view.configuration != restore { view.configuration = restore }
-        }
-    }
-
     @MainActor private func update(_ view: LyricsView, state: Coordinator) {
         let becameVisible = active && !view.automaticDisplayUpdates
         if active != view.automaticDisplayUpdates { view.automaticDisplayUpdates = active }
@@ -132,19 +196,19 @@ struct MelismaLyricsSurface {
             view.prepareWakeEntryAnimation()
             // Player-page expand transition: shed blur/glow
             // until the zoom settles.
-            armTransitionGate(state, duration: 0.55)
+            state.armTransitionGate(duration: 0.55)
         }
         if scenePhase != state.lastScenePhase {
             let returning = scenePhase == .active
             state.lastScenePhase = scenePhase
-            if returning { armTransitionGate(state, duration: 0.3) }
+            if returning { state.armTransitionGate(duration: 0.3) }
         }
         let linesChanged = !state.hasSameLines(as: lines)
         if linesChanged {
             // Track-change document install: the first frames
             // re-layout every row; keep heavy effects off until
             // the new document settles.
-            armTransitionGate(state, duration: 0.4)
+            state.armTransitionGate(duration: 0.4)
         }
         if let until = state.gateUntil, Date() >= until { state.gateUntil = nil }
         let gated = scenePhase != .active || state.gateUntil != nil
@@ -313,22 +377,34 @@ struct MelismaLyricsSurface {
         #if os(iOS)
         state.hideThreshold = CGFloat(settings.appleMusicLyricsScrollHideThreshold)
         state.isInterfaceHidden = isInterfaceHidden
+        state.onInterfaceInteraction = onInterfaceInteraction
         state.onInterfaceVisibilityChange = onInterfaceVisibilityChange
         state.onShareLyric = onShareLyric
         let wantsUserScroll = onInterfaceVisibilityChange != nil
+            || onInterfaceInteraction != nil
         if wantsUserScroll != state.hasUserScrollHandler {
             state.hasUserScrollHandler = wantsUserScroll
             view.onUserScroll = wantsUserScroll ? { [weak state] event in
-                guard let state, let onVisibilityChange = state.onInterfaceVisibilityChange else { return }
+                guard let state else { return }
                 switch event.phase {
                 case .began:
                     state.scrollTracker.begin(isInterfaceVisible: !state.isInterfaceHidden)
+                    // F4-07：手指落下即重置收起计时，后续
+                    // 位移在 .changed 节流续喂。控件已收起
+                    // 时不喂，向下浏览不顶回控件。
+                    if !state.isInterfaceHidden {
+                        state.onInterfaceInteraction?()
+                    }
                 case .changed:
+                    if !state.isInterfaceHidden,
+                       state.scrollTracker.noteScrollActivity() {
+                        state.onInterfaceInteraction?()
+                    }
                     if let shows = state.scrollTracker.update(
                         offsetDelta: CGFloat(event.delta),
                         hideThreshold: state.hideThreshold
                     ) {
-                        onVisibilityChange(shows)
+                        state.onInterfaceVisibilityChange?(shows)
                     }
                 case .ended:
                     state.scrollTracker.end()

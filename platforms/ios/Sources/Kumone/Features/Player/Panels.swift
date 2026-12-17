@@ -313,7 +313,11 @@ private struct QueueRow: View, Equatable {
         .trackContextMenu(track: track,
                           playNextAction: playNextAction,
                           onNavigate: { PlayerService.shared.openDestination($0) }) {
-            if !isCurrent {
+            // F4-04：菜单条件与执行端守卫一致——仅待播
+            // 行（position > 当前序位置）显示移除，已播
+            // 行与当前行不显示（旧条件 !isCurrent 让已播
+            // 行点了静默无效）。
+            if canRemove {
                 Button(role: .destructive) {
                     onRemove()
                 } label: {

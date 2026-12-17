@@ -20,6 +20,10 @@ struct StandardLyricsView: View {
     var isInterfaceHidden = false
 
     @State private var scrolledLineID: LyricLine.ID?
+    /// 滚动活动节流（F4-07）：与 Apple Music / Melisma
+    /// 两路共用同一追踪器口径，浏览期间节流重置播放
+    /// 页控件收起计时。
+    @State private var activityTracker = LyricsScrollInterfaceVisibilityTracker()
     @State private var isUserBrowsing = false
     @State private var isAutoScrolling = false
     @State private var autoScrollGeneration = 0
@@ -98,6 +102,19 @@ struct StandardLyricsView: View {
                     .padding(.horizontal, 24)
                 }
                 .scrollPosition(id: $scrolledLineID, anchor: .center)
+                .onScrollGeometryChange(
+                    for: CGFloat.self,
+                    of: { geometry in geometry.contentOffset.y }
+                ) { _, _ in
+                    // F4-07：手动浏览期间节流喂控件计时，
+                    // 向下浏览不被 4 秒计时收起打断；控件
+                    // 已收起时不喂（点按恢复为既有口径）。
+                    guard isUserBrowsing, !isInterfaceHidden,
+                          activityTracker.noteScrollActivity() else {
+                        return
+                    }
+                    onToggleInterface?()
+                }
                 .onScrollPhaseChange { _, newPhase in
                     handleScrollPhase(newPhase, proxy: proxy)
                 }
@@ -122,10 +139,21 @@ struct StandardLyricsView: View {
         guard !isAutoScrolling else { return }
         switch phase {
         case .tracking, .interacting, .decelerating:
+            if !isUserBrowsing {
+                activityTracker.begin(
+                    isInterfaceVisible: !isInterfaceHidden
+                )
+                // F4-07：手指落下即重置收起计时，后续位移
+                // 由 onScrollGeometryChange 节流续喂。
+                if !isInterfaceHidden {
+                    onToggleInterface?()
+                }
+            }
             isUserBrowsing = true
             resumeFollowTask?.cancel()
             resumeFollowTask = nil
         case .idle:
+            activityTracker.end()
             guard isUserBrowsing else { return }
             scheduleResumeFollow(proxy: proxy)
         case .animating:

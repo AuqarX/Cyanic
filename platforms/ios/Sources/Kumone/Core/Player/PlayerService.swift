@@ -472,7 +472,7 @@ final class PlayerService: ObservableObject {
 
     /// Opens the artist page of one of the current track's artists and closes the player.
     /// Used where the player has no presentation of its own to host the
-    /// artist page (iPad embedded shelf, macOS): the main window pushes
+    /// artist page (iPad embedded player, macOS): the main window pushes
     /// the destination onto the current tab. The iPhone full-screen
     /// player instead presents the artist page over itself (see
     /// NowPlayingView) so the player stays up underneath.

@@ -130,14 +130,16 @@ private struct MiniPlayerBarContent: View, Equatable {
     @State private var dragOffset: CGFloat = 0
     /// Tap-suppression deadline for the bar's buttons.
     /// The swipe gesture runs simultaneously with the
-    /// buttons, and a horizontal drag stays inside the
-    /// wide expand button's bounds, so without this the
-    /// button's action still fires on release and a
-    /// swipe-to-skip would also expand Now Playing.
-    /// Horizontal-dominant drags push this deadline
-    /// forward; button actions check it and stay silent
-    /// until it passes. Taps and vertical (up-swipe)
-    /// drags never set it, so they still expand.
+    /// buttons, and a drag can stay inside the wide
+    /// expand button's bounds, so without this the
+    /// button's action still fires on release and one
+    /// drag would trigger two actions. Drags past their
+    /// threshold (horizontal skip, vertical up/down)
+    /// push this deadline forward; button actions check
+    /// it and stay silent until it passes, leaving the
+    /// gesture's onEnded as the single action source.
+    /// Taps and sub-threshold drift never set it, so
+    /// they still expand through the button.
     @State private var suppressTapUntil: Date = .distantPast
     /// Keeps the marquee frozen briefly after dismissal
     /// so the landing frame and the settle right after it
@@ -405,27 +407,49 @@ private struct MiniPlayerBarContent: View, Equatable {
 
     // MARK: - Gestures
 
-    /// Horizontal swipe skips tracks in both forms,
-    /// matching the system mini player's swipe-to-skip:
-    /// the content follows the finger with rubber-band
-    /// damping, a drag past the threshold skips and the
-    /// incoming track springs in from the swipe side, and
-    /// a shorter drag springs back to rest. Skipping only
-    /// changes the track; it never expands Now Playing.
-    /// Vertical-dominant drags are ignored so scrolling
-    /// content underneath is never hijacked, and the
-    /// 12 pt minimum distance keeps taps on the expand
-    /// button working as taps. Horizontal-dominant drags
-    /// suppress the buttons' tap actions while dragging
-    /// and briefly after release (suppressTapUntil), so
-    /// the release that ends a swipe can never also fire
-    /// the expand button; only a clean tap or an
-    /// up-swipe expands Now Playing.
+    /// Bar gestures in both forms, arbitrated by the
+    /// dominant axis at release so one drag can never
+    /// trigger two actions:
+    ///
+    /// - Horizontal-dominant: swipe-to-skip, matching the
+    ///   system mini player. The content follows the
+    ///   finger with rubber-band damping, a drag past
+    ///   56 pt skips and the incoming track springs in
+    ///   from the swipe side, a shorter drag springs
+    ///   back. Skipping only changes the track; it never
+    ///   expands Now Playing.
+    /// - Vertical-dominant upward past 24 pt: expands Now
+    ///   Playing through the same action as a tap
+    ///   (F5-01). 24 pt is about half the expanded bar
+    ///   height: a deliberate up-swipe crosses it before
+    ///   the finger leaves the button, while tap drift
+    ///   stays under the 12 pt minimum distance and
+    ///   never reaches this gesture. The content does
+    ///   not follow the finger vertically; the system
+    ///   zoom morph owns the motion, so landing geometry
+    ///   is untouched.
+    /// - Vertical-dominant downward past 24 pt: no action
+    ///   (the bar defines no down-swipe), but the drag is
+    ///   not a tap, so the buttons' tap actions stay
+    ///   suppressed and the release cannot expand.
+    /// - Sub-threshold drags in any direction keep plain
+    ///   tap semantics: the expand button fires on a
+    ///   touch-up inside its bounds.
+    ///
+    /// Drags past their threshold suppress the buttons'
+    /// tap actions while dragging and briefly after
+    /// release (suppressTapUntil), so the release that
+    /// ends a swipe can never also fire a button; the
+    /// up-swipe's expand therefore fires exactly once,
+    /// from onEnded, even when the finger releases
+    /// inside the button.
     private var trackSwipeGesture: some Gesture {
         DragGesture(minimumDistance: 12)
             .onChanged { value in
-                let horizontal = abs(value.translation.width) > abs(value.translation.height)
-                if horizontal {
+                let width = value.translation.width
+                let height = value.translation.height
+                let horizontalDominant = abs(width) > abs(height)
+                if horizontalDominant || abs(height) > 24 {
                     // Far deadline while the drag is live:
                     // onChanged stops firing when the finger
                     // holds still, and the release ending a
@@ -434,37 +458,61 @@ private struct MiniPlayerBarContent: View, Equatable {
                     // onEnded. onEnded narrows this to the
                     // short post-release window; the bound
                     // self-heals if onEnded is ever missed.
+                    // A vertical drag past 24 pt is no
+                    // longer a tap in either direction, so
+                    // it suppresses the same way; onEnded
+                    // decides expand (up) vs nothing (down).
                     suppressTapUntil = Date().addingTimeInterval(10)
+                } else {
+                    // Sub-threshold vertical drift is still
+                    // tap-like: clear any far deadline an
+                    // earlier phase of this same drag set,
+                    // so the touch-up can still fire the
+                    // button as a tap.
+                    suppressTapUntil = .distantPast
                 }
                 guard !reduceMotion else { return }
-                guard horizontal else {
+                guard horizontalDominant else {
                     dragOffset = 0
                     return
                 }
-                dragOffset = rubberBanded(value.translation.width)
+                dragOffset = rubberBanded(width)
             }
             .onEnded { value in
                 let width = value.translation.width
-                if abs(width) > abs(value.translation.height) {
+                let height = value.translation.height
+                if abs(width) > abs(height) {
                     suppressTapUntil = Date().addingTimeInterval(0.45)
-                } else {
-                    // A drag that ends vertical-dominant
-                    // never suppresses: clear any far
-                    // deadline an earlier horizontal phase
-                    // of this same drag may have set, so
-                    // the next genuine tap still expands.
-                    suppressTapUntil = .distantPast
+                    guard abs(width) > 56 else {
+                        springBackToRest()
+                        return
+                    }
+                    if width < 0 {
+                        onNext()
+                    } else {
+                        onPrevious()
+                    }
+                    springInFromSwipeSide(width < 0 ? 1 : -1)
+                    return
                 }
-                guard abs(width) > abs(value.translation.height), abs(width) > 56 else {
+                // Vertical-dominant: up past the threshold
+                // expands through the tap's own action;
+                // down past it does nothing. Both suppress
+                // the button tap so the release fires at
+                // most one action.
+                if height < -24 {
+                    suppressTapUntil = Date().addingTimeInterval(0.45)
+                    springBackToRest()
+                    onExpand()
+                    return
+                }
+                if height > 24 {
+                    suppressTapUntil = Date().addingTimeInterval(0.45)
                     springBackToRest()
                     return
                 }
-                if width < 0 {
-                    onNext()
-                } else {
-                    onPrevious()
-                }
-                springInFromSwipeSide(width < 0 ? 1 : -1)
+                suppressTapUntil = .distantPast
+                springBackToRest()
             }
     }
 

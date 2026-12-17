@@ -1,13 +1,10 @@
 import SwiftUI
 
 struct SleepTimerMenu: View {
-    @ObservedObject private var player: PlayerService
-    @ObservedObject private var sleepTimer: SleepTimer
-
-    init(player: PlayerService) {
-        _player = ObservedObject(wrappedValue: player)
-        _sleepTimer = ObservedObject(wrappedValue: player.sleepTimer)
-    }
+    /// 只观察低频快照与睡眠定时器本身（#136）：
+    /// 进度/歌词发布不再牵连本菜单重算。
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var sleepTimer = PlayerService.shared.sleepTimer
 
     var body: some View {
         Menu {
@@ -21,7 +18,7 @@ struct SleepTimerMenu: View {
                 Button("\(minutes) 分钟") {
                     sleepTimer.schedule(afterMinutes: minutes)
                 }
-                .disabled(!player.hasCurrentTrack)
+                .disabled(!playback.hasCurrentTrack)
             }
 
             Button {
@@ -29,7 +26,7 @@ struct SleepTimerMenu: View {
             } label: {
                 Label("当前歌曲结束时停止", systemImage: "music.note")
             }
-            .disabled(!player.hasCurrentTrack)
+            .disabled(!playback.hasCurrentTrack)
 
             if sleepTimer.state.isActive {
                 Divider()
@@ -43,7 +40,7 @@ struct SleepTimerMenu: View {
                 Label(menuTitle, systemImage: sleepTimer.state.isActive ? "timer.circle.fill" : "timer")
             }
         }
-        .disabled(!player.hasCurrentTrack && !sleepTimer.state.isActive)
+        .disabled(!playback.hasCurrentTrack && !sleepTimer.state.isActive)
     }
 
     private var menuTitle: String {

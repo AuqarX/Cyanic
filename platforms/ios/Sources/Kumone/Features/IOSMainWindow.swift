@@ -58,8 +58,8 @@ public struct IOSMainWindow: View {
     }
 
     @State private var selectedTab: IOSTab = .home
-    /// iPad 双栏：右侧默认常驻唱片架，点左侧功能项才换成对应页面。
-    @State private var padShelfActive = true
+    /// iPad 双栏：右侧默认常驻播放页，点左侧功能项才换成对应页面。
+    @State private var padPlayerActive = true
     /// 左侧功能栏折叠后完全隐藏，播放页占满整窗（可随时展开）。
     @AppStorage("moumusic.padSidebarCollapsed") private var padSidebarCollapsed = false
     /// 「搜索」是独立小球：选中即弹出全屏搜索，再退回上一个功能页
@@ -112,13 +112,13 @@ public struct IOSMainWindow: View {
             // Login is exposed on a separate account page. It is metadata
             // synchronisation only; audio URLs still come exclusively from LX.
             .environment(\.openLogin, {
-                padShelfActive = false
+                padPlayerActive = false
                 selectedTab = .profile
                 profilePath = NavigationPath()
                 profilePath.append(Destination.accountSync)
             })
             .environment(\.openProfile, {
-                padShelfActive = false
+                padPlayerActive = false
                 selectedTab = .profile
                 profilePath = NavigationPath()
             })
@@ -178,7 +178,7 @@ public struct IOSMainWindow: View {
             }
             .onChange(of: playback.pendingDestination) { destination in
                 guard let destination else { return }
-                padShelfActive = false
+                padPlayerActive = false
                 push(destination)
                 player.pendingDestination = nil
             }
@@ -305,27 +305,27 @@ public struct IOSMainWindow: View {
         .background(PadSidebarPalette.window.ignoresSafeArea())
         // iPad 双栏下也监听 openSearch / openLibrary 通知
         // （原只挂在 tabInterface）；openSearch 会切到搜索页
-        // 并收起唱片架，与侧栏搜索项一致。
+        // 并收起常驻播放页，与侧栏搜索项一致。
         .background { openSearchRequest }
         .background { openLibraryRequest }
         .overlay(alignment: .topLeading) {
             if padSidebarCollapsed {
                 padSidebarToggle
                     // 全屏时窗口忽略安全区，按钮要避开设在左上角的状态栏时间，
-                    // 并抬高层级，避免唱片架的手势抢走点击。
+                    // 并抬高层级，避免播放页的手势抢走点击。
                     .padding(.leading, 18)
                     .padding(.top, 26)
                     .zIndex(10)
             }
         }
-        // iPad 不盖全屏播放页：任何「打开正在播放」都回到右侧常驻唱片架。
+        // iPad 不盖全屏播放页：任何「打开正在播放」都回到右侧常驻播放页。
         .onChange(of: playback.showNowPlaying) { show in
             guard show else { return }
-            padShelfActive = true
+            padPlayerActive = true
             player.showNowPlaying = false
         }
-        .animation(.easeInOut(duration: 0.28), value: padShelfActive)
-        // 收起功能栏即进入全屏唱片区，宽度与版式一起做动画。
+        .animation(.easeInOut(duration: 0.28), value: padPlayerActive)
+        // 收起功能栏即进入全屏播放页，宽度与版式一起做动画。
         .animation(padLayoutAnimation, value: padSidebarCollapsed)
         .fullScreenCover(isPresented: $showSearch) {
             searchPresentation(inline: false)
@@ -334,7 +334,7 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var padContent: some View {
-        if padShelfActive {
+        if padPlayerActive {
             NowPlayingView(embedded: true,
                            fillsWindow: padSidebarCollapsed)
                 .environmentObject(player)
@@ -395,7 +395,7 @@ public struct IOSMainWindow: View {
     }
 
     private var padLayoutAnimation: Animation {
-        // 0.62s 的整页尺寸动画会让 Metal 唱片架连续几十帧重排，肉眼可见掉帧；
+        // 0.62s 的整页尺寸动画会让播放页连续几十帧重排，肉眼可见掉帧；
         // 缩短到 0.42s 并保持同一条缓动曲线，观感仍然连贯。
         .timingCurve(0.22, 0.8, 0.3, 1, duration: 0.42)
     }
@@ -436,7 +436,7 @@ public struct IOSMainWindow: View {
 
                 Button {
                     Haptics.tap()
-                    padShelfActive = false
+                    padPlayerActive = false
                     selectedTab = .profile
                     profilePath = NavigationPath()
                 } label: {
@@ -479,9 +479,9 @@ public struct IOSMainWindow: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(barItems) { item in
                         padNavItem(title: item.title, icon: item.icon,
-                                   active: !padShelfActive && selectedTab == item.tab) {
+                                   active: !padPlayerActive && selectedTab == item.tab) {
                             selectedTab = item.tab
-                            padShelfActive = false
+                            padPlayerActive = false
                         }
                     }
 
@@ -503,7 +503,7 @@ public struct IOSMainWindow: View {
                             // .collections。通知延一拍发，等资料库
                             // 页挂载订阅后再送达，首访不丢。
                             selectedTab = .playlists
-                            padShelfActive = false
+                            padPlayerActive = false
                             DispatchQueue.main.async {
                                 NotificationCenter.default.post(
                                     name: .echoOpenLibrary,
@@ -522,9 +522,9 @@ public struct IOSMainWindow: View {
 
                     padSidebarSection("歌单") {
                         padSidebarLink(title: "所有歌单", icon: "music.note.list",
-                                       active: !padShelfActive && selectedTab == .playlists && playlistsPath.isEmpty) {
+                                       active: !padPlayerActive && selectedTab == .playlists && playlistsPath.isEmpty) {
                             selectedTab = .playlists
-                            padShelfActive = false
+                            padPlayerActive = false
                             // Return from a previously opened detail instead of restoring
                             // that NavigationStack when the section root is selected again.
                             playlistsPath = NavigationPath()
@@ -574,7 +574,7 @@ public struct IOSMainWindow: View {
                     padSidebarSection("播放列表") {
                         padSidebarLink(title: "最近播放", icon: "clock.arrow.circlepath",
                                        active: false) {
-                            padShelfActive = false
+                            padPlayerActive = false
                             selectedTab = .profile
                             profilePath = NavigationPath()
                             profilePath.append(Destination.recents)
@@ -594,13 +594,13 @@ public struct IOSMainWindow: View {
                     // 侧栏宽 232，用系统原生迷你栏（封面+歌
                     // 名歌手+播放/下一首；侧栏不在 accessory
                     // 内、placement 为 nil，恒展开布局）。
-                    // 双栏下播放页常驻右栏，点按即回到唱片
-                    // 架；双栏不走 zoom 呈现，封面源登记
+                    // 双栏下播放页常驻右栏，点按即回到播放
+                    // 页；双栏不走 zoom 呈现，封面源登记
                     // 无害。
                     MiniPlayerBar(
                         artworkTransitionID: playerTransitionID,
                         artworkTransitionNamespace: playerTransitionNamespace,
-                        onExpand: { padShelfActive = true }
+                        onExpand: { padPlayerActive = true }
                     )
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
@@ -655,7 +655,7 @@ public struct IOSMainWindow: View {
     }
 
     private func openPadPlaylist(_ item: PadPlaylistItem) {
-        padShelfActive = false
+        padPlayerActive = false
         selectedTab = .playlists
         playlistsPath = NavigationPath()
         DispatchQueue.main.async {
@@ -694,7 +694,7 @@ public struct IOSMainWindow: View {
 
     private func openFavoritePlaylist(_ item: FavoriteCollection) {
         guard let destination = favoritePlaylistDestination(item) else { return }
-        padShelfActive = false
+        padPlayerActive = false
         selectedTab = .playlists
         playlistsPath = NavigationPath()
         DispatchQueue.main.async {
@@ -819,7 +819,7 @@ public struct IOSMainWindow: View {
         // 自封面缩放长成全屏，.resizes 提供下滑跟手收
         // 回；背景透明让 zoom 形变透出下层页面。播放
         // 页真全屏、隐藏状态栏（#103 布局基准口径）。
-        // iPad 双栏嵌入不经此呈现（常驻唱片架）。
+        // iPad 双栏嵌入不经此呈现（常驻播放页）。
         appContent
             .fullScreenCover(isPresented: showNowPlayingBinding) {
                 nowPlayingPresentation()
@@ -880,7 +880,6 @@ public struct IOSMainWindow: View {
     private func nowPlayingPresentation() -> some View {
         IOSNowPlayingPresentation(
             isPresented: showNowPlayingBinding,
-            mode: settings.nowPlayingMode,
             onGestureLog: { detail in
                 logWindowBarEvent("播放页手势", detail: detail)
             }
@@ -985,6 +984,13 @@ public struct IOSMainWindow: View {
             .tabBarMinimizeBehavior(tabBarMinimizes ? .onScrollDown : .never)
     }
 
+    /// 当前可见详情页沉浸背景明暗（G6）：详情页在
+    /// TabView accessory 之外发布，迷你栏读栈顶信号
+    /// 同步墨色，修亮封面详情页深色模式下迷你栏文字
+    /// 洗白。信号定义与发布见 ArtistDetailStyle 的
+    /// DetailBackdropLightState。
+    @ObservedObject private var detailBackdrop = DetailBackdropLightState.shared
+
     /// 我的 tab + 沉浸背景开启时，迷你栏实际背景就是
     /// 当前曲封面：墨色与玻璃外观跟随封面明暗（与
     /// 我的页前景同一信号、同一阈值），亮封面翻深色
@@ -993,14 +999,26 @@ public struct IOSMainWindow: View {
         selectedTab == .profile && settings.profileImmersiveBackground
     }
 
+    /// 迷你栏墨色判定优先级（G6）：当前可见详情页的
+    /// 沉浸明暗最优先（导航栈顶详情盖住一切 tab 背景），
+    /// 无详情页时回落「我的」tab 沉浸背景，再回落 App
+    /// 外观。详情页前景走 detailInk 环境、迷你栏走本
+    /// 信号，两处同源同值（各详情页发布值即其 detailInk
+    /// 判定值），翻转同步。
     private var miniPlayerColorScheme: ColorScheme {
-        profileBackdropActive
+        if let detailIsLight = detailBackdrop.topIsLight {
+            return detailIsLight ? .light : .dark
+        }
+        return profileBackdropActive
             ? (profileBackdrop.isLight ? .light : .dark)
             : resolvedColorScheme
     }
 
     private var miniPlayerInk: Color {
-        profileBackdropActive
+        if let detailIsLight = detailBackdrop.topIsLight {
+            return detailIsLight ? .black : .white
+        }
+        return profileBackdropActive
             ? (profileBackdrop.isLight ? .black : .white)
             : .primary
     }
@@ -1078,14 +1096,14 @@ public struct IOSMainWindow: View {
     }
 
     /// 资料库入口（「我的」页小球 / iPad 侧栏本地收藏）请求
-    /// 打开资料库 tab 的通知入口：切到资料库并收起唱片架；
+    /// 打开资料库 tab 的通知入口：切到资料库并收起常驻播放页；
     /// 分段选择由 LibraryView 读 userInfo["segment"] 处理。
     private var openLibraryRequest: some View {
         Color.clear
             .frame(width: 0, height: 0)
             .onReceive(NotificationCenter.default.publisher(for: .echoOpenLibrary)) { _ in
                 selectedTab = .playlists
-                padShelfActive = false
+                padPlayerActive = false
             }
     }
 
@@ -1093,7 +1111,7 @@ public struct IOSMainWindow: View {
         if selectedTab != .search {
             lastPrimaryTab = selectedTab
         }
-        padShelfActive = false
+        padPlayerActive = false
         // 选中搜索 tab：系统搜索球随之形变为底部搜索条。
         // 查询清空由 SearchView 监听同一通知完成。
         selectedTab = .search

@@ -89,6 +89,7 @@ struct DailySongsView: View {
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
+        .publishDetailBackdrop(isLight: immersiveIsLight)
         .navigationTitle("每日推荐")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
