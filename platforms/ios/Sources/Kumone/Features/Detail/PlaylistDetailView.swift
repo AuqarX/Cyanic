@@ -387,7 +387,7 @@ struct PlaylistDetailView: View {
                 pageBackground
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                         if let detail = model.detail {
                             content(detail, pageWidth: geometry.size.width,
                                     topInset: geometry.safeAreaInsets.top)
@@ -510,14 +510,14 @@ struct PlaylistDetailView: View {
 
     @ViewBuilder
     private func tracksSection(_ detail: PlaylistDetail) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             DetailTracksHeader(count: model.filteredTracks.count)
 
             if model.filteredTracks.isEmpty {
                 if !trimmedFilter.isEmpty && model.remainingLoadFailed {
                     // 补齐分片失败（复核 P2-1）：不下
                     // 「没有找到」结论，给重试入口。
-                    VStack(spacing: 10) {
+                    VStack(spacing: Theme.Spacing.lg) {
                         Text("全部歌曲加载失败")
                             .font(AppFont.font(.subheadline))
                             .foregroundStyle(.secondary)
@@ -532,7 +532,7 @@ struct PlaylistDetailView: View {
                     // 曲目补齐未完成（build131）：搜索
                     // 空结果只呈现加载态，补齐完成前
                     // 不呈现「没有找到」。
-                    VStack(spacing: 12) {
+                    VStack(spacing: Theme.Spacing.xl) {
                         ProgressView()
                         Text("正在载入全部歌曲…")
                             .font(AppFont.font(size: 14, weight: .medium))
@@ -560,7 +560,7 @@ struct PlaylistDetailView: View {
                     showsBatchDownload: false,
                     progressiveBatchSize: 80
                 )
-                .padding(.horizontal, 6)
+                .padding(.horizontal, Theme.Spacing.sm)
             }
 
             if model.isLoadingMore {
@@ -569,7 +569,7 @@ struct PlaylistDetailView: View {
                     ProgressView().controlSize(.small).tint(.primary)
                     Spacer()
                 }
-                .padding(.vertical, 12)
+                .padding(.vertical, Theme.Spacing.xl)
             }
         }
     }

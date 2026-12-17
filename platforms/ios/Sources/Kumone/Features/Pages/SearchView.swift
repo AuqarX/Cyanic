@@ -1658,13 +1658,14 @@ struct SearchView: View {
     private var searchScrollView: some View {
         let scroll = ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
+                LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                     Color.clear
                         .frame(height: 0)
-                        // 抵消 LazyVStack spacing 22：零高
+                        // 抵消 LazyVStack spacing（section=20，
+                        // #138 由 22 归一、抵消值同步）：零高
                         // 锚点不应把内容整体下移（build130
                         // 复核 P3-11）。
-                        .padding(.bottom, -22)
+                        .padding(.bottom, -20)
                         .id(Self.resultsTopAnchor)
                     if trimmedQuery.isEmpty {
                         rootContent
@@ -1673,10 +1674,20 @@ struct SearchView: View {
                     }
                     PlayerClearanceSpacer()
                 }
-                .padding(.top, 8)
-                .padding(.bottom, 24)
+                .padding(.top, Theme.Spacing.md)
+                .padding(.bottom, Theme.Spacing.wide)
             }
+            // 分类滑块吸顶（#138 B1）：悬浮玻璃条在
+            // 折叠小标题栏下方钉住，判定状态在修饰符
+            // 子树内、本页 body 不随滚动帧重算；挂在
+            // tabRootHeader 内侧，与广场吸顶同序。
+            .modifier(SearchCategoryStickyModifier {
+                categoryRowFloating
+            })
             .onChange(of: model.tab) { _, _ in
+                #if os(iOS)
+                Haptics.selection()
+                #endif
                 // build130：四分区箭头与分类滑块都只改
                 // model.tab，统一在此回顶；分类数据已在
                 // 模型内，回顶同帧换内容不闪白。瞬间跳
@@ -1694,8 +1705,8 @@ struct SearchView: View {
         .safeAreaInset(edge: .top) {
             if !usesSystemSearchField {
                 inlineSearchBar
-                    .padding(.bottom, 8)
-                    .background(.ultraThinMaterial)
+                    .padding(.bottom, Theme.Spacing.md)
+                    .cyanStaticSurface(in: Rectangle())
             }
         }
 
@@ -1776,7 +1787,7 @@ struct SearchView: View {
             }
             .pickerStyle(.inline)
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: Theme.Spacing.sm) {
                 if model.platform != .aggregate {
                     PlatformGlyph(platform: model.platform, size: 15)
                 }
@@ -1788,11 +1799,11 @@ struct SearchView: View {
                     .foregroundStyle(.secondary)
             }
             .foregroundStyle(.primary)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, Theme.Spacing.xl)
             .frame(height: 34)
             .contentShape(Capsule())
             .compatGlass(interactive: true, in: Capsule())
-            .animation(.snappy(duration: 0.3), value: model.platform)
+            .animation(Theme.Animation.springSnappy, value: model.platform)
         }
         .accessibilityLabel("切换搜索平台，当前\(model.platform.displayName)")
         .accessibilityHint("点按展开平台菜单")
@@ -1834,7 +1845,7 @@ struct SearchView: View {
     /// 平台胶囊。聚合无字形，与胶囊口径一致不显示
     /// 图标。
     private var platformHint: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: Theme.Spacing.sm) {
             if model.platform != .aggregate {
                 PlatformGlyph(platform: model.platform, size: 14)
                     .foregroundStyle(.secondary)
@@ -1845,7 +1856,7 @@ struct SearchView: View {
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
         }
         .padding(.horizontal, Theme.Layout.contentInset)
         .accessibilityElement(children: .combine)
@@ -1854,7 +1865,7 @@ struct SearchView: View {
     /// 被 push 形态的顶部自绘搜索条（系统搜索条只在搜索
     /// tab 根页与盖层形态使用）。
     private var inlineSearchBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Theme.Spacing.lg) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(.secondary)
@@ -1878,11 +1889,11 @@ struct SearchView: View {
                 .accessibilityLabel("开始搜索")
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Theme.Spacing.page)
         .frame(minHeight: 52)
-        .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.top, 4)
+        .padding(.top, Theme.Spacing.xs)
     }
 
     // MARK: - Root page (history + hot words)
@@ -1891,7 +1902,7 @@ struct SearchView: View {
     private var rootContent: some View {
         // 两区域整体下移：与上方大标题/搜索条的间距由滚动
         // 容器的 8pt 增至 22pt（8 + 14），区域间距 22→24。
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.wide) {
             platformHint
             if !history.entries.isEmpty {
                 historySection
@@ -1912,11 +1923,11 @@ struct SearchView: View {
                     .frame(minHeight: 300)
             }
         }
-        .padding(.top, 14)
+        .padding(.top, Theme.Spacing.xxl)
     }
 
     private var historySection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
             HStack(alignment: .firstTextBaseline) {
                 Text("搜索历史")
                     .font(AppFont.font(.title3, weight: .semibold))
@@ -1928,7 +1939,7 @@ struct SearchView: View {
 
             // 最多两排：流式胶囊排满两排后更早的历史不再
             // 显示（存储仍保留最近 12 条）。
-            SearchFlowLayout(maxRows: 2, spacing: 8) {
+            SearchFlowLayout(maxRows: 2, spacing: Theme.Spacing.md) {
                 ForEach(history.entries, id: \.self) { item in
                     Button {
                         performSearch(item)
@@ -1936,7 +1947,7 @@ struct SearchView: View {
                         Text(item)
                             .font(AppFont.font(size: 16))
                             .lineLimit(1)
-                            .padding(.horizontal, 15)
+                            .padding(.horizontal, Theme.Spacing.page)
                             .frame(minHeight: 38)
                             .background(Color.primary.opacity(0.08), in: Capsule())
                     }
@@ -1956,7 +1967,7 @@ struct SearchView: View {
     /// 加载占位、失败态三态共用，状态切换时标题
     /// 位置不动（#137 B5）。
     private var hotSectionHeader: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.md) {
                 // 平台标识在「热搜词」字样前面，点击切换
                 // 相应平台的热搜词。
                 Menu {
@@ -1980,7 +1991,7 @@ struct SearchView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         PlatformGlyph(platform: model.hotPlatform, size: 21)
                             .foregroundStyle(.primary)
                         Text("热搜词")
@@ -2001,17 +2012,17 @@ struct SearchView: View {
     }
 
     private var hotSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
             hotSectionHeader
 
             // 竖排列表：一行一个词条，按官方排名往下排；
             // 词条经模型清洗已去重，词条本身即稳定唯一键。
-            VStack(spacing: 0) {
+            VStack(spacing: Theme.Spacing.none) {
                 ForEach(Array(model.hotKeywords.enumerated()), id: \.element) { index, keyword in
                     Button {
                         performSearch(keyword)
                     } label: {
-                        HStack(spacing: 12) {
+                        HStack(spacing: Theme.Spacing.xl) {
                             Text("\(index + 1)")
                                 .font(AppFont.font(size: 13, weight: .bold).monospacedDigit())
                                 .foregroundStyle(index < 3 ? Theme.accent : .secondary)
@@ -2020,7 +2031,7 @@ struct SearchView: View {
                                 .font(AppFont.font(size: 16))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                            Spacer(minLength: 0)
+                            Spacer(minLength: Theme.Spacing.none)
                         }
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
@@ -2040,18 +2051,18 @@ struct SearchView: View {
     /// 骨架预留高度，词表落地时原地替换、不整区
     /// 弹出挤动历史区与下方空态。
     private var hotLoadingSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
             hotSectionHeader
-            VStack(spacing: 0) {
+            VStack(spacing: Theme.Spacing.none) {
                 ForEach(0..<6, id: \.self) { index in
-                    HStack(spacing: 12) {
-                        RoundedRectangle(cornerRadius: 4)
+                    HStack(spacing: Theme.Spacing.xl) {
+                        RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
                             .fill(.quaternary)
                             .frame(width: 18, height: 13)
-                        RoundedRectangle(cornerRadius: 4)
+                        RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
                             .fill(.quaternary)
                             .frame(width: index.isMultiple(of: 2) ? 150 : 110, height: 16)
-                        Spacer(minLength: 0)
+                        Spacer(minLength: Theme.Spacing.none)
                     }
                     .frame(minHeight: 44)
                     if index < 5 {
@@ -2067,7 +2078,7 @@ struct SearchView: View {
     /// 热搜失败态（#137 B5）：保留标题行与平台
     /// 切换，失败说明 + 重试入口，不静默消失。
     private var hotFailedSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
             hotSectionHeader
                 .padding(.horizontal, Theme.Layout.contentInset)
             sectionRetryBar(message: "热搜词加载失败，请检查网络后重试") {
@@ -2094,9 +2105,39 @@ struct SearchView: View {
     /// 横向分类：与资料库同款系统分段选择器（iOS 26
     /// 液态玻璃滑块，可点选也可拖动滑动选择，滑块跟手
     /// 拉伸、松手吸附到最近项）。切换只改 model.tab，
-    /// 已加载分类数据保留不重发请求。
+    /// 已加载分类数据保留不重发请求。内嵌条在滚动流
+    /// 内并上报位置，滚过折叠小标题栏下沿后吸顶浮动
+    /// 条接管（#138 B1，参照歌单广场吸顶做法）；搜索
+    /// 根页（未搜索态）不渲染本行、浮动条随之隐藏。
     private var categoryRow: some View {
-        HStack(spacing: 10) {
+        categoryRowContent
+            .padding(.horizontal, Theme.Layout.contentInset)
+            // 内嵌条位置上报（吸顶判定）：坐标系与
+            // SearchCategoryStickyModifier 的 ZStack
+            // 同名，帧变化只驱动浮动条子树。
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.preference(
+                        key: SearchCategoryBarFrameKey.self,
+                        value: geometry.frame(in: .named("searchRoot")))
+                }
+            }
+    }
+
+    /// 吸顶浮动条：与内嵌条同一控件组（状态全在
+    /// 模型/页面存储里、两处同步），外加玻璃容器
+    /// 垫底，钉在折叠小标题栏下方时内容从其下滚过
+    /// 仍可读；长列表中段可直接切分类与格状/列表。
+    private var categoryRowFloating: some View {
+        categoryRowContent
+            .padding(.horizontal, Theme.Spacing.xl)
+            .padding(.vertical, Theme.Spacing.sm)
+            .compatGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+            .padding(.horizontal, Theme.Spacing.page)
+    }
+
+    private var categoryRowContent: some View {
+        HStack(spacing: Theme.Spacing.lg) {
             Picker("搜索分类", selection: $model.tab) {
                 ForEach(SearchViewModel.Tab.allCases) { tab in
                     Text(tab.rawValue).tag(tab)
@@ -2108,7 +2149,7 @@ struct SearchView: View {
             // 格状/列表切换钮：仅歌手/专辑/歌单分类页出现。
             if model.tab == .artists || model.tab == .albums || model.tab == .playlists {
                 Button {
-                    withAnimation(.snappy(duration: 0.3)) {
+                    withAnimation(Theme.Animation.springSnappy) {
                         resultLayout = resultLayoutIsList ? "grid" : "list"
                     }
                 } label: {
@@ -2122,7 +2163,6 @@ struct SearchView: View {
                 .accessibilityLabel(resultLayoutIsList ? "切换为格状" : "切换为列表")
             }
         }
-        .padding(.horizontal, Theme.Layout.contentInset)
     }
 
     /// 分页哨兵：滚到列表底部触发下一页；加载中显示
@@ -2131,14 +2171,14 @@ struct SearchView: View {
     private func loadMoreSentinel(isLoading: Bool, exhausted: Bool,
                                   load: @escaping () async -> Void) -> some View {
         if isLoading {
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 ProgressView()
                 Text("加载更多…")
                     .font(AppFont.font(.footnote))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 12)
+            .padding(.vertical, Theme.Spacing.xl)
         } else if !exhausted {
             Color.clear
                 .frame(height: 1)
@@ -2149,7 +2189,7 @@ struct SearchView: View {
     }
 
     private func searchErrorState(_ message: String) -> some View {
-        VStack(spacing: 12) {
+        VStack(spacing: Theme.Spacing.xl) {
             Image(systemName: "wifi.exclamationmark")
                 .font(.system(size: 34, weight: .medium))
                 .foregroundStyle(Theme.accent)
@@ -2189,7 +2229,7 @@ struct SearchView: View {
             Spacer()
         }
         .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.bottom, 8)
+        .padding(.bottom, Theme.Spacing.md)
     }
 
     @ViewBuilder
@@ -2197,11 +2237,15 @@ struct SearchView: View {
         switch model.tab {
         case .all:
             if !model.songs.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                     SectionHeader(title: "单曲", subtitle: model.songCountText) { model.tab = .songs }
                         .padding(.horizontal, Theme.Layout.contentInset)
-                    // 综合页单曲最多 8 首，按平台官方返回顺序。
+                    // 综合页单曲最多露 8 首，按平台官方
+                    // 返回顺序；点播队列接板块全部曲目
+                    // 并定位被点那首（#138 B9，用户
+                    // 2026-12-18 拍板），不再 8 首播完即止。
                     TrackListView(tracks: Array(model.songs.prefix(8)),
+                                  queueTracks: model.songs,
                                   style: .search,
                                   showsSummary: false,
                                   showsBatchDownload: false,
@@ -2227,12 +2271,12 @@ struct SearchView: View {
             } else if model.isLoading, model.playlistsError == nil {
                 // 歌单分区骨架（#97）：单曲先画、歌单在途时
                 // 占位，不再整区弹出跳动。
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                     SectionHeader(title: "歌单") { model.tab = .playlists }
                         .padding(.horizontal, Theme.Layout.contentInset)
-                    HStack(spacing: 12) {
+                    HStack(spacing: Theme.Spacing.xl) {
                         ForEach(0..<3, id: \.self) { _ in
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
                                 .fill(.quaternary.opacity(0.35))
                                 .frame(width: 140, height: 140)
                         }
@@ -2343,22 +2387,22 @@ struct SearchView: View {
 
     /// 分区失败小重试条：只占该分区位置，不整页报错。
     private func sectionRetryBar(message: String, retry: @escaping () -> Void) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Theme.Spacing.lg) {
             Image(systemName: "exclamationmark.circle")
                 .foregroundStyle(.secondary)
             Text(message)
                 .font(AppFont.font(.footnote))
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
-            Spacer(minLength: 8)
+            Spacer(minLength: Theme.Spacing.md)
             Button("重试", action: retry)
                 .font(AppFont.font(.footnote, weight: .semibold))
                 .foregroundStyle(Theme.accent)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, Theme.Spacing.xxl)
+        .padding(.vertical, Theme.Spacing.xl)
         .background(.quaternary.opacity(0.4),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
         .padding(.horizontal, Theme.Layout.contentInset)
     }
 
@@ -2456,7 +2500,7 @@ struct SearchView: View {
     // MARK: - List rows (格状/列表切换的列表形态)
 
     private func artistRows(_ items: [SearchViewModel.ArtistResult]) -> some View {
-        LazyVStack(spacing: 0) {
+        LazyVStack(spacing: Theme.Spacing.none) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, artist in
                 SearchArtistRow(
                     artist: artist,
@@ -2475,7 +2519,7 @@ struct SearchView: View {
     }
 
     private func albumRows(_ items: [SearchViewModel.AlbumResult]) -> some View {
-        LazyVStack(spacing: 0) {
+        LazyVStack(spacing: Theme.Spacing.none) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, album in
                 SearchAlbumRow(
                     album: album,
@@ -2494,7 +2538,7 @@ struct SearchView: View {
     }
 
     private func playlistRows(_ items: [LXPlaylistSummary]) -> some View {
-        LazyVStack(spacing: 0) {
+        LazyVStack(spacing: Theme.Spacing.none) {
             ForEach(Array(items.enumerated()), id: \.element.compositeKey) { index, playlist in
                 SearchPlaylistRow(
                     playlist: playlist,
@@ -2514,61 +2558,48 @@ struct SearchView: View {
 
     // MARK: - Long-press menus (mirror detail-page ••• menus)
 
-    @ViewBuilder
+    /// 歌手长按菜单（#138 G10/B3 菜单三轨收一）：走
+    /// EntityMenus 统一构建 ArtistMenuContent，与
+    /// 资料库/详情长按同一歌手菜单项与顺序一致
+    /// （艺人简介/关注/播放热门/随机播放/分享）；
+    /// 此前自建菜单多出的「刷新」非定版项移除，
+    /// 刷新功能本体保留在搜索重发与分区重试入口。
+    /// 关注状态以 provider 在菜单呈现时现读。
     private func artistMenuItems(_ artist: SearchViewModel.ArtistResult) -> some View {
-        Button {
+        ArtistMenuContent(model: artistMenuModel(artist)) {
             infoArtist = artist
-        } label: {
-            Label("艺人简介", systemImage: "info.circle")
-        }
-        Button {
-            toggleArtistFollow(artist)
-        } label: {
-            Label(isArtistFollowed(artist) ? "取消关注" : "关注歌手",
-                  systemImage: isArtistFollowed(artist) ? "star.fill" : "star")
-        }
-        Divider()
-        Button {
-            playArtistHotSongs(artist, shuffled: false)
-        } label: {
-            Label("播放热门歌曲", systemImage: "play.fill")
-        }
-        Button {
-            playArtistHotSongs(artist, shuffled: true)
-        } label: {
-            Label("随机播放", systemImage: "shuffle")
-        }
-        Divider()
-        OfficialShareLink(content: OfficialShareLinkBuilder.artistContent(
-            platform: artist.source, id: artist.followID ?? "",
-            name: artist.name, coverURL: artist.avatarURL?.resizedImageURL(512)
-        )) {
-            Label("分享", systemImage: "square.and.arrow.up")
-        }
-        Button {
-            Task { await model.load(tab: model.tab, force: true) }
-        } label: {
-            Label("刷新", systemImage: "arrow.clockwise")
         }
     }
 
+    private func artistMenuModel(_ artist: SearchViewModel.ArtistResult) -> ArtistMenuModel {
+        ArtistMenuModel(
+            name: artist.name,
+            avatarURL: artist.avatarURL?.resizedImageURL(256),
+            destination: artistDestination(artist),
+            platform: artist.source,
+            artistID: artist.followID,
+            isFollowed: { isArtistFollowed(artist) },
+            toggleFollow: { toggleArtistFollow(artist) },
+            fetchHotTracks: { await fetchArtistHotSongs(artist) },
+            shareContent: OfficialShareLinkBuilder.artistContent(
+                platform: artist.source, id: artist.followID ?? "",
+                name: artist.name, coverURL: artist.avatarURL?.resizedImageURL(512)))
+    }
+
     /// 专辑长按菜单（统一轮，参考图一）：规格项走
-    /// EntityMenus 统一构建，批量下载/刷新保留为附加项。
+    /// EntityMenus 统一构建，批量下载保留为页面附加
+    /// 项；「刷新」非定版项移除（#138 G10/B3），
+    /// 刷新功能本体保留在搜索重发与分区重试入口。
     private func albumMenuItems(_ album: SearchViewModel.AlbumResult) -> some View {
         CollectionMenuContent(model: albumMenuModel(album)) {
-            Divider()
             #if os(iOS)
+            Divider()
             Button {
                 downloadAlbum(album)
             } label: {
                 Label("批量下载", systemImage: "arrow.down.circle")
             }
             #endif
-            Button {
-                Task { await model.load(tab: model.tab, force: true) }
-            } label: {
-                Label("刷新", systemImage: "arrow.clockwise")
-            }
         }
     }
 
@@ -2600,22 +2631,19 @@ struct SearchView: View {
     }
 
     /// 歌单长按菜单（统一轮，参考图一）：规格项走统一
-    /// 构建，批量下载/刷新保留为附加项。
+    /// 构建，批量下载保留为页面附加项；「刷新」非
+    /// 定版项移除（#138 G10/B3），刷新功能本体保留
+    /// 在搜索重发与分区重试入口。
     private func playlistMenuItems(_ playlist: LXPlaylistSummary) -> some View {
         CollectionMenuContent(model: playlistMenuModel(playlist)) {
-            Divider()
             #if os(iOS)
+            Divider()
             Button {
                 downloadPlaylist(playlist)
             } label: {
                 Label("批量下载", systemImage: "arrow.down.circle")
             }
             #endif
-            Button {
-                Task { await model.load(tab: model.tab, force: true) }
-            } label: {
-                Label("刷新", systemImage: "arrow.clockwise")
-            }
         }
     }
 
@@ -2671,17 +2699,6 @@ struct SearchView: View {
             providerID: artist.followID ?? "name:\(artist.name)",
             name: artist.name, coverURL: artist.avatarURL,
             subtitle: artist.source.displayName, collected: target)
-    }
-
-    private func playArtistHotSongs(_ artist: SearchViewModel.ArtistResult, shuffled: Bool) {
-        Task {
-            let tracks = await fetchArtistHotSongs(artist)
-            guard !tracks.isEmpty else {
-                FeedbackCenter.shared.show("暂无热门歌曲", kind: .failure)
-                return
-            }
-            player.play(tracks: shuffled ? tracks.shuffled() : tracks, source: .none)
-        }
     }
 
     private func fetchArtistHotSongs(_ artist: SearchViewModel.ArtistResult) async -> [Track] {
@@ -2822,6 +2839,61 @@ struct SearchView: View {
     }
 }
 
+/// 内嵌分类条在页面坐标系中的位置上报（吸顶判定
+/// 用）：只报 minY 变化，浮动条子树单独重算，
+/// 页面 body 不随滚动帧重跑（与歌单广场
+/// PlazaBarFrameKey 同模式）。
+private struct SearchCategoryBarFrameKey: PreferenceKey {
+    static let defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        value = nextValue()
+    }
+}
+
+/// 搜索分类滑块吸顶（#138 B1，悬浮玻璃条路线，
+/// 参照歌单广场 PlazaStickyBarModifier）：内嵌条
+/// 滚到折叠标题栏下沿时，同款玻璃条在栏下方浮现
+/// 钉住；滚回顶部（内嵌条重新露出）时浮动条
+/// 消失。不用系统吸顶 Section，避免与自绘折叠
+/// 标题栏叠放打架；钉住位置按 TabRootHeader 同款
+/// statusTop/phantom 推导，折叠栏位于状态栏下方
+/// 一行、天然避开灵动岛。push 形态无自绘折叠栏，
+/// 同式推导落点为系统导航栏下沿 + 间距。
+private struct SearchCategoryStickyModifier<Bar: View>: ViewModifier {
+    @ViewBuilder var bar: () -> Bar
+    @State private var inlineBarFrame: CGRect = .zero
+    @Environment(\.detailTopBarInset) private var statusBarInset
+
+    /// 折叠标题栏行高（与 TabRootHeader.barHeight
+    /// 同值）：浮动条钉在其下沿 + 间距。
+    private let collapsedBarHeight: CGFloat = 44
+
+    func body(content: Content) -> some View {
+        GeometryReader { proxy in
+            let statusTop = statusBarInset ?? proxy.safeAreaInsets.top
+            let phantom = max(0, proxy.safeAreaInsets.top - statusTop)
+            let pinTop = collapsedBarHeight - phantom + Theme.Spacing.md
+            let pinned = inlineBarFrame != .zero && inlineBarFrame.minY < pinTop
+            ZStack(alignment: .top) {
+                content
+                bar()
+                    .offset(y: pinTop + (pinned ? 0 : -10))
+                    .opacity(pinned ? 1 : 0)
+                    .allowsHitTesting(pinned)
+                    .accessibilityHidden(!pinned)
+                    .gatedAnimation(Theme.Animation.standard, value: pinned)
+            }
+            .coordinateSpace(name: "searchRoot")
+            .onPreferenceChange(SearchCategoryBarFrameKey.self) { frame in
+                if abs(frame.minY - inlineBarFrame.minY) > 0.5
+                    || (frame == .zero) != (inlineBarFrame == .zero) {
+                    inlineBarFrame = frame
+                }
+            }
+        }
+    }
+}
+
 /// 系统搜索条挂载（独立 modifier，升 SDK 只动这一处）：
 /// .searchable 挂搜索栈根内容、无 isPresented 绑定、默认
 /// placement——在搜索角色 tab 里搜索条由系统形变进底栏，
@@ -2935,7 +3007,7 @@ private struct SearchArtistCard<Menu: View>: View, Equatable {
 
     var body: some View {
         NavigationLink(value: destination) {
-            VStack(spacing: 10) {
+            VStack(spacing: Theme.Spacing.lg) {
                 ZStack {
                     Circle()
                         .fill(.quaternary.opacity(0.35))
@@ -2959,9 +3031,9 @@ private struct SearchArtistCard<Menu: View>: View, Equatable {
                 .overlay(alignment: .bottomTrailing) {
                     PlatformGlyph(platform: artist.source, size: 14)
                         .foregroundStyle(.primary)
-                        .padding(5)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .padding(4)
+                        .padding(Theme.Spacing.sm)
+                        .cyanStaticSurface(in: Circle())
+                        .padding(Theme.Spacing.xs)
                         .accessibilityLabel(Text(verbatim: artist.source.displayName))
                 }
                 .libraryZoomSource(destination.zoomSourceID)
@@ -3012,9 +3084,9 @@ private struct SearchAlbumCard<Menu: View>: View, Equatable {
             .overlay(alignment: .topTrailing) {
                 PlatformGlyph(platform: album.source, size: 16)
                     .foregroundStyle(.primary)
-                    .padding(5)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .padding(6)
+                    .padding(Theme.Spacing.sm)
+                    .cyanStaticSurface(in: Circle())
+                    .padding(Theme.Spacing.sm)
                     .accessibilityLabel(Text(verbatim: album.source.displayName))
             }
         }
@@ -3081,7 +3153,7 @@ private struct SearchArtistRow<Menu: View>: View, Equatable {
 
     var body: some View {
         NavigationLink(value: destination) {
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.Spacing.xl) {
                 ZStack {
                     Circle().fill(.quaternary.opacity(0.35))
                     if let url = artist.avatarURL?.resizedImageURL(160) {
@@ -3101,14 +3173,14 @@ private struct SearchArtistRow<Menu: View>: View, Equatable {
                     .font(AppFont.font(size: 16))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
                 // 来源平台字形（#137 B2）：与资料库歌手行
                 // 同口径的行尾标识。
                 PlatformGlyph(platform: artist.source, size: 18)
                     .foregroundStyle(.secondary)
                     .accessibilityLabel(Text(verbatim: artist.source.displayName))
             }
-            .padding(.vertical, 7)
+            .padding(.vertical, Theme.Spacing.md)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -3139,15 +3211,15 @@ private struct SearchAlbumRow<Menu: View>: View, Equatable {
 
     var body: some View {
         NavigationLink(value: destination) {
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.Spacing.xl) {
                 CachedAsyncImage(url: album.coverURL?.resizedImageURL(160), maxPixelSize: 160) {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous)
                         .fill(.quaternary.opacity(0.35))
                 }
                 .frame(width: 50, height: 50)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
                 .libraryZoomSource(destination.zoomSourceID)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                     Text(album.name)
                         .font(AppFont.font(size: 16))
                         .foregroundStyle(.primary)
@@ -3157,12 +3229,12 @@ private struct SearchAlbumRow<Menu: View>: View, Equatable {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
                 PlatformGlyph(platform: album.source, size: 18)
                     .foregroundStyle(.secondary)
                     .accessibilityLabel(Text(verbatim: album.source.displayName))
             }
-            .padding(.vertical, 7)
+            .padding(.vertical, Theme.Spacing.md)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -3192,15 +3264,15 @@ private struct SearchPlaylistRow<Menu: View>: View, Equatable {
 
     var body: some View {
         NavigationLink(value: destination) {
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.Spacing.xl) {
                 CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(160), maxPixelSize: 160) {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous)
                         .fill(.quaternary.opacity(0.35))
                 }
                 .frame(width: 50, height: 50)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
                 .libraryZoomSource(destination.zoomSourceID)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                     Text(playlist.name)
                         .font(AppFont.font(size: 16))
                         .foregroundStyle(.primary)
@@ -3212,14 +3284,14 @@ private struct SearchPlaylistRow<Menu: View>: View, Equatable {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
                 // 歌单行同补来源字形（#137 B2 同类补齐）：
                 // 歌单卡已有平台名副标题，行形态此前无标识。
                 PlatformGlyph(platform: playlist.source, size: 18)
                     .foregroundStyle(.secondary)
                     .accessibilityLabel(Text(verbatim: playlist.source.displayName))
             }
-            .padding(.vertical, 7)
+            .padding(.vertical, Theme.Spacing.md)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -3241,7 +3313,7 @@ private struct SearchSkeletonView: View {
     var caption: String? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
             if let caption {
                 Text(caption)
                     .font(AppFont.font(.caption))
@@ -3256,7 +3328,7 @@ private struct SearchSkeletonView: View {
     }
 
     private var placeholderRows: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
             switch tab {
             case .all, .songs:
                 ForEach(0..<6, id: \.self) { _ in SearchSkeletonRow() }
@@ -3267,9 +3339,9 @@ private struct SearchSkeletonView: View {
                 // CardGrid(minWidth: 140)，落地不跳。
                 CardGrid(minWidth: 140) {
                     ForEach(0..<4, id: \.self) { _ in
-                        VStack(spacing: 10) {
+                        VStack(spacing: Theme.Spacing.lg) {
                             Circle().fill(.quaternary).frame(width: 128, height: 128)
-                            RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                            RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous).fill(.quaternary)
                                 .frame(width: 80, height: 16)
                         }
                         .frame(width: 140)
@@ -3283,19 +3355,19 @@ private struct SearchSkeletonView: View {
                 // 镜像，落地不跳。
                 CardGrid {
                     ForEach(0..<4, id: \.self) { _ in
-                        VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                             RoundedRectangle(cornerRadius: Theme.Radius.standard,
                                              style: .continuous)
                                 .fill(.quaternary)
                                 .aspectRatio(1, contentMode: .fit)
-                            VStack(alignment: .leading, spacing: 4) {
-                                RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous).fill(.quaternary)
                                     .frame(height: 13)
-                                RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous).fill(.quaternary)
                                     .frame(width: 90, height: 13)
                             }
                             .frame(height: 34, alignment: .top)
-                            RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                            RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous).fill(.quaternary)
                                 .frame(width: 70, height: 11)
                                 .frame(height: 14, alignment: .top)
                         }
@@ -3308,14 +3380,14 @@ private struct SearchSkeletonView: View {
 
 private struct SearchSkeletonRow: View {
     var body: some View {
-        HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+        HStack(spacing: Theme.Spacing.xl) {
+            RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
                 .fill(.quaternary)
                 .frame(width: 50, height: 50)
-            VStack(alignment: .leading, spacing: 6) {
-                RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous).fill(.quaternary)
                     .frame(width: 150, height: 14)
-                RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous).fill(.quaternary)
                     .frame(width: 90, height: 11)
             }
             Spacer()
@@ -3336,8 +3408,8 @@ private struct SearchArtistInfoSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.page) {
+                    HStack(spacing: Theme.Spacing.xxl) {
                         ZStack {
                             Circle().fill(.quaternary.opacity(0.35))
                             if let url = artist.avatarURL?.resizedImageURL(256) {
@@ -3354,7 +3426,7 @@ private struct SearchArtistInfoSheet: View {
                             }
                         }
                         .frame(width: 72, height: 72)
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                             Text(artist.name)
                                 .font(AppFont.font(.title3, weight: .semibold))
                             Text(artist.source.displayName)
@@ -3377,7 +3449,7 @@ private struct SearchArtistInfoSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .padding(20)
+                .padding(Theme.Spacing.section)
             }
             .navigationTitle("艺人简介")
             #if os(iOS)

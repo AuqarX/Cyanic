@@ -15,7 +15,7 @@ struct CoverCard: View {
 
     var body: some View {
         Button(action: onOpen) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                 ZStack(alignment: .bottomLeading) {
                     CachedAsyncImage(url: coverURL)
                         .frame(width: size, height: size)
@@ -26,12 +26,12 @@ struct CoverCard: View {
                         )
                     if playCount > 0 {
                         PlayCountBadge(count: playCount)
-                            .padding(6)
+                            .padding(Theme.Spacing.sm)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     }
                     if let onPlay {
                         PlayOverlayButton(visible: isHovering, action: onPlay)
-                            .padding(8)
+                            .padding(Theme.Spacing.md)
                     }
                 }
                 .frame(width: size, height: size)
@@ -65,7 +65,7 @@ struct ArtistCard: View {
 
     var body: some View {
         Button(action: onOpen) {
-            VStack(spacing: 10) {
+            VStack(spacing: Theme.Spacing.lg) {
                 CachedAsyncImage(url: artist.picUrl?.resizedImageURL(256))
                     .frame(width: size, height: size)
                     .clipShape(Circle())
@@ -108,12 +108,12 @@ struct Shelf<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             SectionHeader(title: title, subtitle: subtitle, action: seeAll)
                 .padding(.horizontal, Theme.Layout.contentInset)
             ScrollView(.horizontal, showsIndicators: false) {
                 cards
-                    .padding(.vertical, 6)
+                    .padding(.vertical, Theme.Spacing.sm)
             }
             .compatScrollClipDisabled()
         }
@@ -167,10 +167,10 @@ struct CardGrid<Content: View>: View {
 
     private var columns: [GridItem] {
         isCompact
-            ? [GridItem(.flexible(), spacing: 16, alignment: .top),
-               GridItem(.flexible(), spacing: 16, alignment: .top)]
+            ? [GridItem(.flexible(), spacing: Theme.Spacing.page, alignment: .top),
+               GridItem(.flexible(), spacing: Theme.Spacing.page, alignment: .top)]
             : [GridItem(.adaptive(minimum: minWidth, maximum: minWidth + 40),
-                        spacing: 20, alignment: .top)]
+                        spacing: Theme.Spacing.section, alignment: .top)]
     }
 
     var body: some View {
@@ -269,7 +269,7 @@ struct ErrorStateView: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: Theme.Spacing.xl) {
             Image(systemName: "wifi.exclamationmark")
                 .font(.system(size: 40))
                 .foregroundStyle(.tertiary)
@@ -290,14 +290,14 @@ struct ErrorStateView: View {
                         .multilineTextAlignment(.leading)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 6)
+                        .padding(.top, Theme.Spacing.sm)
                 } label: {
                     Text("诊断信息")
                         .font(AppFont.font(.caption))
                         .foregroundStyle(.tertiary)
                 }
                 .frame(maxWidth: 320)
-                .padding(.top, 4)
+                .padding(.top, Theme.Spacing.xs)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -311,7 +311,7 @@ struct EmptyStateView: View {
     var subtitle: LocalizedStringKey?
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: Theme.Spacing.xl) {
             Image(systemName: icon)
                 .font(.system(size: 40))
                 .foregroundStyle(.tertiary)
@@ -328,7 +328,7 @@ struct EmptyStateView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.horizontal, 24)
+        .padding(.horizontal, Theme.Spacing.wide)
     }
 }
 
@@ -338,7 +338,7 @@ struct EmptyStateView: View {
 /// older supported systems, so the page does not become a separate visual
 /// language on iOS 16–25.
 struct MouGlassCard<Content: View>: View {
-    var cornerRadius: CGFloat = 24
+    var cornerRadius: CGFloat = Theme.Radius.sheet
     var padding: CGFloat = 16
     @ViewBuilder var content: () -> Content
 
@@ -377,16 +377,16 @@ struct SettingsCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
             if let title {
-                HStack(spacing: 9) {
+                HStack(spacing: Theme.Spacing.lg) {
                     if let icon {
                         Image(systemName: icon)
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Theme.accent)
                             .frame(width: 26, height: 26)
                             .background(Theme.accent.opacity(0.13),
-                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
                     }
                     Text(title)
                         .font(AppFont.font(.subheadline, weight: .semibold))
@@ -397,12 +397,12 @@ struct SettingsCard<Content: View>: View {
                 content
             }
         }
-        .padding(16)
+        .padding(Theme.Spacing.page)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(0.045),
-                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.8)
         }
         .shadow(color: .black.opacity(0.03), radius: 8, y: 3)

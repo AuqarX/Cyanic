@@ -53,15 +53,15 @@ struct FMView: View {
     // MARK: - Content
 
     private var content: some View {
-        VStack(spacing: 28) {
+        VStack(spacing: Theme.Spacing.wide) {
             Spacer()
 
             coverArt
                 .scaleEffect(playback.isPlaying && chrome.isFMMode ? 1 : 0.94)
                 .animation(AppAnimation.bouncy, value: playback.isPlaying && chrome.isFMMode)
 
-            VStack(spacing: 6) {
-                HStack(spacing: 8) {
+            VStack(spacing: Theme.Spacing.sm) {
+                HStack(spacing: Theme.Spacing.md) {
                     // 左侧等宽占位让歌名文字本身居中，VIP 只跟在文字后面。
                     if track?.isVIP == true {
                         VIPBadge(level: track?.vipLevel ?? 1).hidden()
@@ -89,8 +89,8 @@ struct FMView: View {
                     Label("开始漫游", systemImage: "wave.3.right")
                         .font(AppFont.font(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 28)
-                        .padding(.vertical, 12)
+                        .padding(.horizontal, Theme.Spacing.wide)
+                        .padding(.vertical, Theme.Spacing.xl)
                         .background(Theme.accentGradient, in: Capsule())
                         .shadow(color: Theme.accent.opacity(0.35), radius: 10, y: 3)
                 }
@@ -118,10 +118,10 @@ struct FMView: View {
             if let cover = track?.album.picUrl?.resizedImageURL(768) {
                 CachedAsyncImage(url: cover, maxPixelSize: 768)
                     .frame(width: 300, height: 300)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                     .shadow(color: .black.opacity(0.35), radius: 28, y: 14)
             } else {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .fill(.quaternary.opacity(0.4))
                     .frame(width: 300, height: 300)
                     .overlay(
@@ -134,7 +134,7 @@ struct FMView: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 26) {
+        HStack(spacing: Theme.Spacing.wide) {
             Button {
                 player.fmTrash()
             } label: {
@@ -184,7 +184,7 @@ struct FMView: View {
     }
 
     private var loginPrompt: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: Theme.Spacing.page) {
             Image(systemName: "wave.3.right.circle")
                 .font(.system(size: 52, weight: .light))
                 .foregroundStyle(.tertiary)

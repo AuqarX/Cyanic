@@ -29,7 +29,7 @@ struct LyricPosterSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
+            VStack(spacing: Theme.Spacing.xl) {
                 LyricPosterCanvas(
                     track: track,
                     lines: chosenTexts.isEmpty ? ["选择下方歌词生成海报"] : chosenTexts,
@@ -37,11 +37,11 @@ struct LyricPosterSheet: View {
                     tint: tint
                 )
                 .aspectRatio(4.0 / 5.0, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
                 .padding(.horizontal, 40)
 
                 ScrollView {
-                    LazyVStack(spacing: 6) {
+                    LazyVStack(spacing: Theme.Spacing.sm) {
                         ForEach(lines, id: \.index) { item in
                             let isOn = selected.contains(item.index)
                             Button {
@@ -53,25 +53,25 @@ struct LyricPosterSheet: View {
                                     FeedbackCenter.shared.show("最多选择 6 句", kind: .info)
                                 }
                             } label: {
-                                HStack(spacing: 10) {
+                                HStack(spacing: Theme.Spacing.lg) {
                                     Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
                                         .foregroundStyle(isOn ? Theme.accent : Color.secondary)
                                     Text(item.text)
                                         .font(AppFont.font(size: 15))
                                         .foregroundStyle(Color.primary)
                                         .multilineTextAlignment(.leading)
-                                    Spacer(minLength: 0)
+                                    Spacer(minLength: Theme.Spacing.none)
                                 }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 9)
+                                .padding(.horizontal, Theme.Spacing.xxl)
+                                .padding(.vertical, Theme.Spacing.lg)
                                 .background(
                                     isOn ? Theme.accent.opacity(0.12) : Color.primary.opacity(0.05),
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, Theme.Spacing.page)
                 }
 
                 GlassButton(
@@ -83,7 +83,7 @@ struct LyricPosterSheet: View {
                 }
                 .disabled(chosenTexts.isEmpty || rendering)
                 .opacity(chosenTexts.isEmpty ? 0.5 : 1)
-                .padding(.bottom, 16)
+                .padding(.bottom, Theme.Spacing.page)
             }
             .navigationTitle("歌词海报")
             .navigationBarTitleDisplayMode(.inline)
@@ -147,7 +147,7 @@ struct LyricPosterCanvas: View {
                         .clipped()
                 }
                 VStack(alignment: .leading, spacing: 40 * u) {
-                    HStack(spacing: 28 * u) {
+                    HStack(spacing: Theme.Spacing.wide * u) {
                         Group {
                             if let cover {
                                 Image(uiImage: cover).resizable().scaledToFill()
@@ -157,15 +157,15 @@ struct LyricPosterCanvas: View {
                         }
                         .frame(width: 150 * u, height: 150 * u)
                         .clipShape(RoundedRectangle(cornerRadius: 28 * u, style: .continuous))
-                        VStack(alignment: .leading, spacing: 8 * u) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.md * u) {
                             Text(track.name).font(AppFont.font(size: 46 * u, weight: .bold)).lineLimit(2)
                             Text(track.artistNames).font(AppFont.font(size: 32 * u)).opacity(0.75).lineLimit(1)
                         }
                         .foregroundStyle(.white)
-                        Spacer(minLength: 0)
+                        Spacer(minLength: Theme.Spacing.none)
                     }
-                    Spacer(minLength: 0)
-                    VStack(alignment: .leading, spacing: 30 * u) {
+                    Spacer(minLength: Theme.Spacing.none)
+                    VStack(alignment: .leading, spacing: Theme.Spacing.huge * u) {
                         ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                             Text(line)
                                 .font(AppFont.font(size: 58 * u, weight: .bold))
@@ -173,7 +173,7 @@ struct LyricPosterCanvas: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    Spacer(minLength: 0)
+                    Spacer(minLength: Theme.Spacing.none)
                     HStack {
                         Text("Cyanic").font(AppFont.font(size: 30 * u, weight: .semibold))
                         Spacer()

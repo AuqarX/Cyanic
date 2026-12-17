@@ -30,6 +30,12 @@ enum TrackRowStyle: Equatable {
 /// 走官方写→回读→镜像，未登录/无官方接口走本地存储。
 @MainActor
 func toggleTrackFavoriteWithToast(_ track: Track) {
+    // 收藏触觉下沉到行层入口（#138 G7）：菜单/红心路径
+    // 无 pressable 按压触觉，在此补一次；播放页星星走
+    // pressable 样式自带触觉，不经此入口、无重复。
+    #if os(iOS)
+    Haptics.tap()
+    #endif
     TrackFavoriteAction.toggle(track)
 }
 
@@ -68,6 +74,11 @@ struct TrackRow: View, Equatable {
     /// 入口（搜索结果的详情入口），入口走值型
     /// NavigationLink 直达 push。
     var showsDestinationEntries = false
+    /// 左滑操作开关（#138 C18）：默认开；手动排序/批量
+    /// 选择等手势占用场景由宿主关掉（资料库手动排序
+    /// 模式的关闭接线在 LibraryView 侧）。macOS 无
+    /// 滑动呈现，开关不生效。
+    var allowsSwipeActions = true
     var onToggleFavorite: () -> Void = {}
     /// Font version at init: part of equality so a font
     /// import re-renders rows instead of reusing them.
@@ -90,6 +101,7 @@ struct TrackRow: View, Equatable {
          onDeleteDownload: (() -> Void)? = nil,
          zoomSourceID: String? = nil,
          showsDestinationEntries: Bool = false,
+         allowsSwipeActions: Bool = true,
          onToggleFavorite: @escaping () -> Void = {},
          onPlay: @escaping () -> Void) {
         self.track = track
@@ -108,6 +120,7 @@ struct TrackRow: View, Equatable {
         self.onDeleteDownload = onDeleteDownload
         self.zoomSourceID = zoomSourceID
         self.showsDestinationEntries = showsDestinationEntries
+        self.allowsSwipeActions = allowsSwipeActions
         self.onToggleFavorite = onToggleFavorite
         self.onPlay = onPlay
         self.fontVersion = AppFont.version
@@ -131,6 +144,17 @@ struct TrackRow: View, Equatable {
             && lhs.track.isCloud == rhs.track.isCloud
             && lhs.track.noCopyright == rhs.track.noCopyright
             && lhs.track.audioAvailability == rhs.track.audioAvailability
+            // 菜单/制作人员页依赖的字段（#138 G10）：曲序
+            // 与碟号进制作人员名单，来源与专辑原生 ID
+            // 决定「前往专辑/艺人」目标与电台平台；此前
+            // 不在比较内，源数据补齐这些字段时菜单会
+            // 滞后一帧才跟上。
+            && lhs.track.trackNo == rhs.track.trackNo
+            && lhs.track.disc == rhs.track.disc
+            && lhs.track.source == rhs.track.source
+            && lhs.track.sourceMetadata["source"] == rhs.track.sourceMetadata["source"]
+            && lhs.track.sourceMetadata["albumMid"] == rhs.track.sourceMetadata["albumMid"]
+            && lhs.track.sourceMetadata["albumId"] == rhs.track.sourceMetadata["albumId"]
             && lhs.index == rhs.index
             && lhs.style == rhs.style
             && lhs.playability == rhs.playability
@@ -145,6 +169,7 @@ struct TrackRow: View, Equatable {
             && (lhs.onDeleteDownload == nil) == (rhs.onDeleteDownload == nil)
             && lhs.zoomSourceID == rhs.zoomSourceID
             && lhs.showsDestinationEntries == rhs.showsDestinationEntries
+            && lhs.allowsSwipeActions == rhs.allowsSwipeActions
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -153,6 +178,7 @@ struct TrackRow: View, Equatable {
     @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 50
     @State private var isHovering = false
     @State private var showCredits = false
+    @State private var showAddToPlaylist = false
     #if os(iOS)
     @State private var showDownloadOptions = false
     #endif
@@ -199,7 +225,85 @@ struct TrackRow: View, Equatable {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        swipeWrappedRow
+            .sheet(isPresented: $showCredits) {
+                TrackCreditsSheet(track: track)
+            }
+            .sheet(isPresented: $showAddToPlaylist) {
+                AddToPlaylistSheet(track: track)
+            }
+            #if os(iOS)
+            .sheet(isPresented: $showDownloadOptions) {
+                DownloadOptionsSheet(tracks: [track])
+            }
+            #endif
+    }
+
+    /// 行本体 + 左滑操作（#138 C18）：滑动容器只在
+    /// iOS 且开关开启、场景有动作时挂载；长按菜单
+    /// 挂在行本体上，滑出的按钮区不触发菜单。
+    @ViewBuilder
+    private var swipeWrappedRow: some View {
+        #if os(iOS)
+        if allowsSwipeActions, !swipeActions.isEmpty {
+            TrackSwipeReveal(actions: swipeActions,
+                             fullSwipeActionID: fullSwipeActionID,
+                             rowHeight: rowHeight) {
+                rowContent
+            }
+        } else {
+            rowContent
+        }
+        #else
+        rowContent
+        #endif
+    }
+
+    /// 左滑动作（#138 C18，场景口径对齐 Apple Music）：
+    /// 自建/本地歌单行只有删除（红）；已下载行只有
+    /// 删除下载（红）；其余普通行加入歌单 + 收藏
+    /// （收藏靠右边缘、全滑触发）。删除走与长按菜单
+    /// 同一既有逻辑与反馈条。
+    private var swipeActions: [TrackSwipeAction] {
+        if onRemoved != nil {
+            return [TrackSwipeAction(
+                id: "removeFromPlaylist", title: "删除",
+                systemImage: "trash", tint: .red) {
+                onRemoved?()
+                FeedbackCenter.shared.show(String(localized: "已从歌单中删除"), kind: .success)
+            }]
+        }
+        if onDeleteDownload != nil {
+            return [TrackSwipeAction(
+                id: "deleteDownload", title: "删除下载",
+                systemImage: "trash", tint: .red) {
+                onDeleteDownload?()
+            }]
+        }
+        let favorite = isLocallyFavorite || isCloudFavorite
+        return [
+            TrackSwipeAction(
+                id: "addToPlaylist", title: "加入歌单",
+                systemImage: "text.badge.plus", tint: Theme.accent) {
+                showAddToPlaylist = true
+            },
+            TrackSwipeAction(
+                id: "favorite", title: favorite ? "取消收藏" : "收藏",
+                systemImage: favorite ? "heart.slash" : "heart.fill",
+                tint: .red) {
+                onToggleFavorite()
+            }
+        ]
+    }
+
+    private var fullSwipeActionID: String? {
+        if onRemoved != nil { return "removeFromPlaylist" }
+        if onDeleteDownload != nil { return "deleteDownload" }
+        return "favorite"
+    }
+
+    private var rowContent: some View {
+        HStack(spacing: Theme.Spacing.xl) {
             if style == .artist {
                 // 歌手排行行（build126）：左侧名次序号与发现
                 // 页榜单同口径（SF 粗体窄体），正在播放时
@@ -225,8 +329,8 @@ struct TrackRow: View, Equatable {
                     .libraryZoomSource(zoomSourceID)
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                HStack(spacing: Theme.Spacing.sm) {
                     Text(track.name)
                         .font(style == .search
                               ? AppFont.font(size: 16, weight: .medium)
@@ -246,10 +350,10 @@ struct TrackRow: View, Equatable {
                         Text("试听")
                             .font(AppFont.font(size: 8.5, weight: .bold))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
+                            .padding(.horizontal, Theme.Spacing.xs)
+                            .padding(.vertical, Theme.Spacing.micro)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
                                     .stroke(Color.secondary.opacity(0.5), lineWidth: 0.5))
                             .accessibilityLabel("仅 30 秒试听")
                     }
@@ -278,15 +382,15 @@ struct TrackRow: View, Equatable {
                 Text(reason)
                     .font(AppFont.font(size: 10, weight: .medium))
                     .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 4))
+                    .padding(.horizontal, Theme.Spacing.sm)
+                    .padding(.vertical, Theme.Spacing.micro)
+                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
             }
 
             // 右侧簇：红心（已收藏才出现）→ 尾随文本（如
             // 听歌排行「N 次」）→ •••；红心增减只影响
             // 歌名可用宽，••• 位置恒定。
-            HStack(spacing: 10) {
+            HStack(spacing: Theme.Spacing.lg) {
                 if isLocallyFavorite || isCloudFavorite {
                     Image(systemName: "heart.fill")
                         .font(.system(size: 16, weight: .semibold))
@@ -300,19 +404,22 @@ struct TrackRow: View, Equatable {
                         .foregroundStyle(.tertiary)
                 }
 
-                if style == .artist || style == .search || style == .playlist {
+                // 专辑行（#138 C5 改 .albumTrack）保留可见
+                // •••：与原 .playlist 样式同口径，长按之外
+                // 仍有显式菜单入口（Apple Music 专辑行同款）。
+                if style == .artist || style == .search || style == .playlist || style == .albumTrack {
                     artistMenuButton
                 }
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, Theme.Spacing.lg)
         .padding(.vertical, isCompact ? 6 : 5)
         // Fixed row height keeps lazy-stack height estimation exact,
         // preventing scroll-offset jumps in long lists (#3).
         .frame(height: rowHeight)
         .opacity(isPlayable ? 1 : 0.45)
         .background(
-            RoundedRectangle(cornerRadius: style == .artist ? 12 : Theme.Radius.standard, style: .continuous)
+            RoundedRectangle(cornerRadius: style == .artist ? Theme.Radius.large : Theme.Radius.standard, style: .continuous)
                 .fill(rowBackground)
         )
         .contentShape(Rectangle())
@@ -336,14 +443,6 @@ struct TrackRow: View, Equatable {
                 detail: track.album.name.isEmpty ? nil : track.album.name,
                 destination: TrackMenuDestinations.previewDestination(for: track))
         }
-        .sheet(isPresented: $showCredits) {
-            TrackCreditsSheet(track: track)
-        }
-        #if os(iOS)
-        .sheet(isPresented: $showDownloadOptions) {
-            DownloadOptionsSheet(tracks: [track])
-        }
-        #endif
     }
 
     private var rowBackground: Color {
@@ -377,28 +476,22 @@ struct TrackRow: View, Equatable {
                 .overlay(alignment: .bottomTrailing) {
                     if style == .search, isCurrent {
                         PlayingIndicator(animating: isPlayingCurrent)
-                            .padding(5)
-                            .background(
-                                .ultraThinMaterial,
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            )
-                            .padding(4)
+                            .padding(Theme.Spacing.sm)
+                            .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+                            .padding(Theme.Spacing.xs)
                     }
                 }
                 .compositingGroup()
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
         } else if isCompact {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false, maxPixelSize: 160)
                 .frame(width: compactArtworkSize, height: compactArtworkSize)
                 .overlay(alignment: .bottomTrailing) {
                     if hidesLeadingIndex, isCurrent {
                         PlayingIndicator(animating: isPlayingCurrent)
-                            .padding(5)
-                            .background(
-                                .ultraThinMaterial,
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            )
-                            .padding(4)
+                            .padding(Theme.Spacing.sm)
+                            .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+                            .padding(Theme.Spacing.xs)
                     }
                 }
                 .compositingGroup()
@@ -448,12 +541,15 @@ struct TrackRow: View, Equatable {
 
     /// 单曲统一菜单（#120 长按菜单统一轮）：长按与 •••
     /// 共用 EntityMenus 的 TrackMenuContent（参考图二），
-    /// 收藏状态用行快照（父级 O(1) 判定传入），上下文项
-    /// （从本地歌单删除/删除下载）保留在规格项之后。
+    /// 收藏状态在菜单呈现时现读 TrackFavoriteAction 的
+    /// O(1) 快照（#138 G10：不再用行构造时快照，行被
+    /// Equatable 跳过重渲染时菜单收藏态也不滞后），
+    /// 上下文项（从本地歌单删除/删除下载）保留在规格
+    /// 项之后。
     private var trackMenuItems: some View {
         TrackMenuContent(
             track: track,
-            isFavorite: { isLocallyFavorite || isCloudFavorite },
+            isFavorite: { TrackFavoriteAction.isLiked(track) },
             onToggleFavorite: { onToggleFavorite() },
             onAddToPlaylist: { PlayerService.shared.addToQueue([track]) },
             onShowCredits: { showCredits = true },
@@ -479,6 +575,160 @@ struct TrackRow: View, Equatable {
         #else
         return nil
         #endif
+    }
+}
+
+// MARK: - 左滑操作（#138 C18）
+
+/// 单曲行左滑动作：标题/图标/底色与执行闭包。
+/// 动作顺序即视觉左→右顺序，靠右边缘的动作可全滑
+/// 触发（见 TrackSwipeReveal.fullSwipeActionID）。
+struct TrackSwipeAction: Identifiable {
+    let id: String
+    let title: String
+    let systemImage: String
+    let tint: Color
+    let action: () -> Void
+}
+
+/// 单曲行左滑揭示容器：TrackListView 是 LazyVStack
+/// 嵌在各页 ScrollView 内、不是 List，系统
+/// swipeActions 在此不生效，故自研揭示手势对齐
+/// Apple Music 的滑动呈现：左滑露出尾随动作、全滑
+/// 触发边缘动作、滑开后点行收起不点播。手势用
+/// simultaneous + 方向锁定与纵向滚动共存：首帧
+/// 纵向占优即放弃本轮手势，滚动不受影响；长按
+/// 菜单需静止按住，横滑移动即取消长按、两者不
+/// 冲突。按钮区宽度随揭示量伸缩，行内容透明底
+/// 滑开后露出区恰为按钮区，不需要不透明衬底、
+/// 沉浸背景下不出现色块。
+private struct TrackSwipeReveal<Content: View>: View {
+    let actions: [TrackSwipeAction]
+    var fullSwipeActionID: String? = nil
+    let rowHeight: CGFloat
+    @ViewBuilder var content: () -> Content
+
+    @State private var revealed = false
+    @State private var dragTranslation: CGFloat = 0
+    @State private var isSwiping = false
+    @State private var gestureLockedOut = false
+
+    private let actionWidth: CGFloat = 68
+    private var actionsWidth: CGFloat { CGFloat(actions.count) * actionWidth }
+
+    private var offset: CGFloat {
+        let base: CGFloat = revealed ? -actionsWidth : 0
+        let raw = base + dragTranslation
+        if raw > 0 { return 0 }
+        if raw < -actionsWidth {
+            return -actionsWidth + (raw + actionsWidth) * 0.35
+        }
+        return raw
+    }
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            HStack(spacing: Theme.Spacing.none) {
+                ForEach(actions) { action in
+                    Button {
+                        perform(action)
+                    } label: {
+                        VStack(spacing: Theme.Spacing.xs) {
+                            Image(systemName: action.systemImage)
+                                .font(.system(size: 17, weight: .semibold))
+                            Text(action.title)
+                                .font(AppFont.font(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: rowHeight)
+                        .background(action.tint)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: action.title))
+                }
+            }
+            .frame(width: max(0, -offset))
+            .clipped()
+            .allowsHitTesting(revealed)
+            .accessibilityHidden(!revealed)
+
+            content()
+                .offset(x: offset)
+                .overlay {
+                    if revealed {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { close() }
+                            .accessibilityHidden(true)
+                    }
+                }
+                .simultaneousGesture(swipeGesture)
+        }
+        .clipped()
+    }
+
+    private var swipeGesture: some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .local)
+            .onChanged { value in
+                if gestureLockedOut { return }
+                if !isSwiping {
+                    // 首帧定轴：纵向占优放弃本轮手势，
+                    // 纵向滚动全程不受滑动容器影响。
+                    if abs(value.translation.height) > abs(value.translation.width) {
+                        gestureLockedOut = true
+                        return
+                    }
+                    isSwiping = true
+                }
+                dragTranslation = value.translation.width
+            }
+            .onEnded { value in
+                defer {
+                    isSwiping = false
+                    gestureLockedOut = false
+                }
+                guard isSwiping else { return }
+                let base: CGFloat = revealed ? -actionsWidth : 0
+                let total = base + value.translation.width
+                if let fullSwipeActionID,
+                   total < -(actionsWidth + 56),
+                   let action = actions.first(where: { $0.id == fullSwipeActionID }) {
+                    perform(action)
+                    return
+                }
+                let shouldReveal = total < -actionsWidth / 2
+                if shouldReveal != revealed {
+                    #if os(iOS)
+                    Haptics.tap()
+                    #endif
+                }
+                withAnimation(Theme.Animation.springSnappy) {
+                    revealed = shouldReveal
+                    dragTranslation = 0
+                }
+            }
+    }
+
+    private func perform(_ action: TrackSwipeAction) {
+        #if os(iOS)
+        Haptics.tap()
+        #endif
+        withAnimation(Theme.Animation.springSnappy) {
+            revealed = false
+            dragTranslation = 0
+        }
+        action.action()
+    }
+
+    private func close() {
+        withAnimation(Theme.Animation.springSnappy) {
+            revealed = false
+            dragTranslation = 0
+        }
     }
 }
 
@@ -723,10 +973,10 @@ struct TrackBatchDownloadButton: View {
             } label: {
                 Label("批量下载", systemImage: "arrow.down.circle")
                     .font(AppFont.font(.footnote, weight: .medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, Theme.Spacing.lg)
+                    .padding(.vertical, Theme.Spacing.sm)
                     .overlay {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous)
                             .strokeBorder(.primary.opacity(0.28), lineWidth: 1)
                     }
             }
@@ -825,6 +1075,19 @@ struct TrackListView: View {
     var context: PlayContext?
     var removableFromPlaylistID: Int?
     var onRemoved: ((Track) -> Void)?
+    /// 已下载段传入：行菜单与左滑出现「删除下载」
+    /// （#138 C18 接线：此前 TrackListView 未转发此
+    /// 回调，下载段只能直构 TrackRow）。nil 时行为
+    /// 不变。
+    var onDeleteDownload: ((Track) -> Void)? = nil
+    /// 左滑操作开关（#138 C18）：默认开；批量选择
+    /// 模式由 selectedTrackKeys 非空自动关闭，其余
+    /// 手势占用场景可传 false 关闭。
+    var allowsSwipeActions: Bool = true
+    /// 专辑分碟分组（#138 C5）：.albumTrack 样式下
+    /// 多碟专辑按碟插「碟 N」标题行，单碟不显示。
+    /// 碟号来源见 discNumbers 计算注释。
+    var groupsByDisc: Bool = false
     /// Optional selection binding used by local-playlist batch actions.
     /// Existing callers stay in the normal, non-selectable mode.
     var selectedTrackKeys: Binding<Set<String>>? = nil
@@ -984,34 +1247,34 @@ struct TrackListView: View {
     var body: some View {
         // 根容器改 LazyVStack 直挂（审计 #6）：汇总行与歌曲
         // 行同栈懒加载，不再 VStack 包 LazyVStack 打折。
-        LazyVStack(spacing: 1) {
+        LazyVStack(spacing: Theme.Spacing.micro) {
             #if os(iOS)
             if tracks.count > 1, showsSummary || showsBatchDownload {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.md) {
                     if showsSummary {
                         Text("\(tracks.count) 首歌曲")
                             .font(AppFont.font(.footnote))
                             .foregroundStyle(.secondary)
                     }
-                    Spacer(minLength: 0)
+                    Spacer(minLength: Theme.Spacing.none)
                     if showsBatchDownload {
                         Button {
                             showBatchDownload = true
                         } label: {
                             Label("批量下载", systemImage: "arrow.down.circle")
                                 .font(AppFont.font(.footnote, weight: .medium))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
+                                .padding(.horizontal, Theme.Spacing.lg)
+                                .padding(.vertical, Theme.Spacing.sm)
                                 .overlay {
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous)
                                         .strokeBorder(.primary.opacity(0.28), lineWidth: 1)
                                 }
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 3)
+                .padding(.horizontal, Theme.Spacing.lg)
+                .padding(.bottom, Theme.Spacing.xs)
             }
             #endif
 
@@ -1040,16 +1303,27 @@ struct TrackListView: View {
             // 当前曲出现序（#137 C4）：高亮只落在真正
             // 正在播的那一处出现，重复曲目不再多处同亮。
             let currentOrdinal = currentOccurrenceOrdinal(queue: playableQueueTracks)
+            // 分碟（#138 C5）：碟号按完整上下文曲目表
+            // 计算再映射到展示行（页内搜索过滤后碟号
+            // 不漂移）；多碟才插标题行。
+            let discNumbers = groupsByDisc && style == .albumTrack
+                ? displayedDiscNumbers(visibleTracks: visibleTracks) : []
+            let isMultiDisc = Set(discNumbers).count > 1
+                || (discNumbers.max() ?? 1) > 1
             // 行身份用出现序标识（#137 C4）：旧写法以
             // 纯 playbackKey 为 id，同曲重复出现时身份
             // 碰撞、行状态串扰；下标集合 + 缓存标识
             // O(1) 取身份，不重算 playbackKey。
             ForEach(visibleTracks.indices, id: { rowIDs[$0] }) { index in
+                if isMultiDisc, index < discNumbers.count,
+                   index == 0 || discNumbers[index] != discNumbers[index - 1] {
+                    discHeader(discNumbers[index])
+                }
                 let track = visibleTracks[index]
                 // playbackKey 每行只算一次（构造含字典查找与
                 // 字符串分配），选择键、收藏判定与行 == 共用。
                 let rowKey = rowKeys[index]
-                HStack(spacing: 6) {
+                HStack(spacing: Theme.Spacing.sm) {
                     if let selection = selectedTrackKeys {
                         Button {
                             var keys = selection.wrappedValue
@@ -1089,9 +1363,11 @@ struct TrackListView: View {
                         isLocallyFavorite: localFavoriteKeys?.contains(rowKey) ?? favorites.contains(key: rowKey),
                         isCloudFavorite: cloudFavoriteKeys?.contains(rowKey) ?? cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                         onRemoved: onRemoved.map { callback in { callback(track) } },
+                        onDeleteDownload: onDeleteDownload.map { callback in { callback(track) } },
                         zoomSourceID: albumZoomOffsets.contains(index)
                             ? Self.albumZoomID(for: track) : nil,
                         showsDestinationEntries: showsDestinationEntries,
+                        allowsSwipeActions: allowsSwipeActions && selectedTrackKeys == nil,
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
                         player.play(tracks: playableQueueTracks, source: source,
@@ -1106,10 +1382,14 @@ struct TrackListView: View {
                     // 内存已驻留的封面在预取内直接跳过。
                     prefetchCovers(from: index + 1, count: 24)
                 }
-                if style == .playlist || style == .search, index < visibleTracks.count - 1 {
+                if style == .playlist || style == .search || style == .albumTrack,
+                   index < visibleTracks.count - 1 {
+                    // 分隔线左缩进对齐歌名起始：行内距 10 +
+                    // 序号区 36 + 间距 12 = 58（专辑行无
+                    // 封面）；歌单行再加封面 50 + 间距 12。
                     Divider()
-                        .padding(.leading, style == .search ? 72 : 120)
-                        .padding(.trailing, 16)
+                        .padding(.leading, style == .search ? 72 : (style == .albumTrack ? 58 : 120))
+                        .padding(.trailing, Theme.Spacing.page)
                 }
             }
             if let progressiveBatchSize, visibleTracks.count < tracks.count {
@@ -1153,6 +1433,64 @@ struct TrackListView: View {
             DownloadOptionsSheet(tracks: tracks)
         }
         #endif
+    }
+
+    /// 碟标题行（#138 C5）：左缩进对齐歌名起始
+    /// （行内距 10 + 序号区 36 + 间距 12 = 58），
+    /// 与专辑行分隔线同缩进。
+    private func discHeader(_ disc: Int) -> some View {
+        Text("碟 \(disc)")
+            .font(AppFont.font(.subheadline, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.leading, 58)
+            .padding(.top, Theme.Spacing.xl)
+            .padding(.bottom, Theme.Spacing.xs)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    /// 展示行碟号（#138 C5）：先在完整上下文曲目表
+    /// （queueTracks ?? tracks）上逐曲定碟，再按
+    /// 出现序映射到展示行，页内搜索过滤后碟号不
+    /// 漂移。定碟口径：模型 disc 字段（网易云 cd，
+    /// 如 "01"）可解析为正整数时以它为准；无碟号
+    /// 时按曲序回绕推断（trackNo 不大于上一首即
+    /// 新碟）；两者皆无（如 QQ LX 曲目模型未带
+    /// trackNo/disc）归单碟、不显示碟标题。
+    private func displayedDiscNumbers(visibleTracks: [Track]) -> [Int] {
+        let contextTracks = queueTracks ?? tracks
+        var discsByKey: [String: [Int]] = [:]
+        var currentDisc = 1
+        var previousTrackNo = 0
+        for track in contextTracks {
+            if let parsed = Self.parsedDiscNumber(track.disc) {
+                currentDisc = parsed
+            } else if track.trackNo > 0, previousTrackNo > 0,
+                      track.trackNo <= previousTrackNo {
+                currentDisc += 1
+            }
+            if track.trackNo > 0 {
+                previousTrackNo = track.trackNo
+            }
+            discsByKey[track.playbackKey, default: []].append(currentDisc)
+        }
+        var ordinals: [String: Int] = [:]
+        return visibleTracks.map { track in
+            let key = track.playbackKey
+            let ordinal = (ordinals[key] ?? 0) + 1
+            ordinals[key] = ordinal
+            guard let discs = discsByKey[key], !discs.isEmpty else { return 1 }
+            return discs[min(ordinal - 1, discs.count - 1)]
+        }
+    }
+
+    /// disc 字段解析：取首个正整数（"01"→1、"1/2"→1）；
+    /// 无数字或非正返回 nil，走曲序回绕推断。
+    private static func parsedDiscNumber(_ disc: String?) -> Int? {
+        guard let disc else { return nil }
+        let digits = disc.prefix { $0.isNumber }
+        guard let value = Int(digits), value > 0 else { return nil }
+        return value
     }
 
     private func prefetchCovers(from start: Int, count: Int) {
@@ -1225,23 +1563,23 @@ struct AddToPlaylistSheet: View {
     @State private var newName = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.none) {
             Text("收藏到歌单")
                 .font(AppFont.font(.headline))
-                .padding(16)
+                .padding(Theme.Spacing.page)
             Divider().opacity(0.4)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 1) {
+                LazyVStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                     Text("本地歌单")
                         .font(AppFont.font(.subheadline, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.top, 8)
+                        .padding(.horizontal, Theme.Spacing.lg)
+                        .padding(.top, Theme.Spacing.md)
                     if localStore.playlists.isEmpty {
                         Text("还没有本地歌单，可在下方新建")
                             .font(AppFont.font(.footnote))
                             .foregroundStyle(.tertiary)
-                            .padding(10)
+                            .padding(Theme.Spacing.lg)
                     } else {
                         ForEach(localStore.playlists) { playlist in
                             Button {
@@ -1258,7 +1596,7 @@ struct AddToPlaylistSheet: View {
                     }
 
                 }
-                .padding(8)
+                .padding(Theme.Spacing.md)
             }
             .frame(height: 300)
             Divider().opacity(0.4)
@@ -1270,16 +1608,16 @@ struct AddToPlaylistSheet: View {
                 }
                 .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
             }
-            .padding(12)
+            .padding(Theme.Spacing.xl)
         }
         .frame(width: 340)
     }
 
     private func playlistRow(name: String, count: Int, coverURL: String?) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Theme.Spacing.lg) {
             CachedAsyncImage(url: coverURL?.resizedImageURL(80), animated: false, maxPixelSize: 96)
                 .frame(width: 36, height: 36)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
                 .overlay {
                     if coverURL == nil {
                         Image(systemName: "music.note.list")
@@ -1287,8 +1625,8 @@ struct AddToPlaylistSheet: View {
                             .foregroundStyle(Theme.accent)
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            VStack(alignment: .leading, spacing: 2) {
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text(name)
                     .font(AppFont.font(size: 13, weight: .medium))
                     .foregroundStyle(.primary)
@@ -1299,8 +1637,8 @@ struct AddToPlaylistSheet: View {
             }
             Spacer()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.vertical, Theme.Spacing.sm)
         .contentShape(Rectangle())
     }
 

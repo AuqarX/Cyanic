@@ -306,7 +306,7 @@ struct LXPlaylistDetailView: View {
                 pageBackground
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                         if let detail = model.detail {
                             content(detail, pageWidth: geometry.size.width,
                                     topInset: geometry.safeAreaInsets.top)
@@ -430,7 +430,7 @@ struct LXPlaylistDetailView: View {
                 .frame(maxWidth: .infinity)
         }
 
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             DetailTracksHeader(count: filteredTracks.count)
 
             if filteredTracks.isEmpty {
@@ -438,7 +438,7 @@ struct LXPlaylistDetailView: View {
                     && model.trackCompletionFailed {
                     // 曲目补齐失败（build131）：不下
                     // 「没有找到」结论，给重试入口。
-                    VStack(spacing: 10) {
+                    VStack(spacing: Theme.Spacing.lg) {
                         Text("全部歌曲加载失败")
                             .font(AppFont.font(.subheadline))
                             .foregroundStyle(.secondary)
@@ -454,7 +454,7 @@ struct LXPlaylistDetailView: View {
                     && (model.isCompletingTracks || !model.didFinishTrackCompletion) {
                     // 曲目补齐未完成（build131）：搜索
                     // 空结果只呈现加载态。
-                    VStack(spacing: 12) {
+                    VStack(spacing: Theme.Spacing.xl) {
                         ProgressView()
                         Text("正在载入全部歌曲…")
                             .font(AppFont.font(size: 14, weight: .medium))
@@ -480,7 +480,7 @@ struct LXPlaylistDetailView: View {
                     showsBatchDownload: false,
                     progressiveBatchSize: 80
                 )
-                .padding(.horizontal, 6)
+                .padding(.horizontal, Theme.Spacing.sm)
             }
         }
     }

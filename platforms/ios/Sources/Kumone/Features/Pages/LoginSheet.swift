@@ -38,8 +38,8 @@ struct LoginSheet: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        VStack(spacing: 20) {
-            VStack(spacing: 6) {
+        VStack(spacing: Theme.Spacing.section) {
+            VStack(spacing: Theme.Spacing.sm) {
                 Text("登录网易云音乐")
                     .font(AppFont.font(.title3, weight: .semibold))
                 Picker("", selection: $mode) {
@@ -50,9 +50,9 @@ struct LoginSheet: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(width: 220)
-                .padding(.top, 6)
+                .padding(.top, Theme.Spacing.sm)
             }
-            .padding(.top, 28)
+            .padding(.top, Theme.Spacing.wide)
 
             switch mode {
             case .qr:
@@ -67,7 +67,7 @@ struct LoginSheet: View {
             .buttonStyle(.plain)
             .font(AppFont.font(size: 12.5))
             .foregroundStyle(.secondary)
-            .padding(.bottom, 20)
+            .padding(.bottom, Theme.Spacing.section)
         }
         .frame(width: 320)
         .onAppear { startLogin() }
@@ -90,13 +90,13 @@ struct LoginSheet: View {
     // MARK: - QR
 
     private var qrSection: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: Theme.Spacing.section) {
             Text("使用网易云音乐 App 扫码登录")
                 .font(AppFont.font(size: 12.5))
                 .foregroundStyle(.secondary)
 
             ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .fill(.white)
                     .frame(width: 208, height: 208)
                     .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
@@ -112,7 +112,7 @@ struct LoginSheet: View {
                 }
 
                 if overlayVisible {
-                    VStack(spacing: 10) {
+                    VStack(spacing: Theme.Spacing.lg) {
                         switch phase {
                         case .expired:
                             Image(systemName: "arrow.clockwise.circle.fill")
@@ -139,8 +139,8 @@ struct LoginSheet: View {
                             EmptyView()
                         }
                     }
-                    .padding(12)
-                    .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(Theme.Spacing.xl)
+                    .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
                 }
             }
 
@@ -168,7 +168,7 @@ struct LoginSheet: View {
                 .font(AppFont.font(size: 11))
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
+                .padding(.horizontal, Theme.Spacing.wide)
             #endif
         }
     }
@@ -246,8 +246,8 @@ struct LoginSheet: View {
     // MARK: - SMS
 
     private var smsSection: some View {
-        VStack(spacing: 16) {
-            HStack(alignment: .top, spacing: 6) {
+        VStack(spacing: Theme.Spacing.page) {
+            HStack(alignment: .top, spacing: Theme.Spacing.sm) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
                 Text("可能被网易云风控拦截而不可用，推荐使用扫码登录")
@@ -255,14 +255,14 @@ struct LoginSheet: View {
                     .multilineTextAlignment(.leading)
             }
             .foregroundStyle(Theme.accent)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.horizontal, Theme.Spacing.xxl)
+            .padding(.vertical, Theme.Spacing.md)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .padding(.horizontal, 28)
+            .background(Theme.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+            .padding(.horizontal, Theme.Spacing.wide)
 
-            VStack(spacing: 12) {
-                HStack(spacing: 10) {
+            VStack(spacing: Theme.Spacing.xl) {
+                HStack(spacing: Theme.Spacing.lg) {
                     Image(systemName: "iphone")
                         .font(.system(size: 15)).foregroundStyle(.secondary).frame(width: 20)
                     Text("+86").font(AppFont.font(size: 15, weight: .medium))
@@ -275,7 +275,7 @@ struct LoginSheet: View {
                 }
                 .fieldChrome()
 
-                HStack(spacing: 10) {
+                HStack(spacing: Theme.Spacing.lg) {
                     TextField("验证码", text: $code)
                         .textFieldStyle(.plain).font(AppFont.font(size: 15))
                         #if os(iOS)
@@ -300,12 +300,12 @@ struct LoginSheet: View {
                 }
                 .fieldChrome()
             }
-            .padding(.horizontal, 28)
+            .padding(.horizontal, Theme.Spacing.wide)
 
             if let smsMessage {
                 Text(smsMessage)
                     .font(AppFont.font(size: 12)).foregroundStyle(Theme.accent)
-                    .multilineTextAlignment(.center).padding(.horizontal, 24)
+                    .multilineTextAlignment(.center).padding(.horizontal, Theme.Spacing.wide)
             }
 
             Button {
@@ -319,14 +319,14 @@ struct LoginSheet: View {
                     }
                 }
                 .font(AppFont.font(size: 15, weight: .semibold)).foregroundStyle(.white)
-                .frame(maxWidth: .infinity).padding(.vertical, 13)
+                .frame(maxWidth: .infinity).padding(.vertical, Theme.Spacing.xxl)
                 .background(
                     Capsule().fill(canLogin ? AnyShapeStyle(Theme.accentGradient)
                                             : AnyShapeStyle(Color.secondary.opacity(0.25)))
                 )
             }
             .buttonStyle(.pressable).disabled(!canLogin)
-            .padding(.horizontal, 28).padding(.top, 2)
+            .padding(.horizontal, Theme.Spacing.wide).padding(.top, Theme.Spacing.micro)
         }
         .frame(minHeight: 300)
     }
@@ -393,8 +393,8 @@ struct LoginSheet: View {
 private extension View {
     func fieldChrome() -> some View {
         self
-            .padding(.horizontal, 14).padding(.vertical, 12)
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.06), lineWidth: 1))
+            .padding(.horizontal, Theme.Spacing.xxl).padding(.vertical, Theme.Spacing.xl)
+            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous).strokeBorder(.primary.opacity(0.06), lineWidth: 1))
     }
 }

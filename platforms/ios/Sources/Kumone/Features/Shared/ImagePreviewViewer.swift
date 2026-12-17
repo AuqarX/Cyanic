@@ -47,7 +47,7 @@ struct ImagePreviewViewer: View {
                     .onEnded { _ in
                         lastScale = scale
                         if scale <= 1.01 {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                            withAnimation(Theme.Animation.springStandard) {
                                 scale = 1
                                 offset = .zero
                                 lastOffset = .zero
@@ -71,7 +71,7 @@ struct ImagePreviewViewer: View {
                     }
             )
             .onTapGesture(count: 2) {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                withAnimation(Theme.Animation.springStandard) {
                     if scale > 1 {
                         scale = 1
                         lastScale = 1
@@ -118,8 +118,8 @@ struct ImagePreviewViewer: View {
                     .disabled(isSaving)
                     .accessibilityLabel("保存图片")
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 10)
+                .padding(.horizontal, Theme.Spacing.page)
+                .padding(.top, Theme.Spacing.lg)
 
                 Spacer()
 
@@ -127,7 +127,7 @@ struct ImagePreviewViewer: View {
                     Text(title)
                         .font(AppFont.font(.footnote))
                         .foregroundStyle(.white.opacity(0.7))
-                        .padding(.bottom, 20)
+                        .padding(.bottom, Theme.Spacing.section)
                 }
             }
         }

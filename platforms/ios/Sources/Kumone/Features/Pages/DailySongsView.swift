@@ -31,6 +31,9 @@ struct DailySongsView: View {
     private var player: PlayerService { PlayerService.shared }
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openLogin) private var openLogin
+    /// 状态栏高（主窗口注入，与详情页顶栏同源）：
+    /// 自研折叠标题落在系统导航栏行位时用。
+    @Environment(\.detailTopBarInset) private var statusBarInset
 
     /// 当前段曲目：队列、三功能键、下载作用域都以它为准。
     private var tracks: [Track] {
@@ -57,7 +60,7 @@ struct DailySongsView: View {
                 )
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                         content(pageWidth: geometry.size.width)
                         PlayerClearanceSpacer()
                     }
@@ -78,19 +81,33 @@ struct DailySongsView: View {
                     safeAreaTop: geometry.safeAreaInsets.top,
                     positionsTopBar: false
                 ) { progress in
-                    collapseBackdrop(safeAreaTop: geometry.safeAreaInsets.top,
-                                     pageWidth: geometry.size.width,
-                                     progress: progress)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    ZStack(alignment: .top) {
+                        collapseBackdrop(safeAreaTop: geometry.safeAreaInsets.top,
+                                         pageWidth: geometry.size.width,
+                                         progress: progress)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                        // 自研折叠标题（#138 C11）：与详情页
+                        // 折叠标题同机制——同曲线交叉淡化、
+                        // 上报自身中心供英雄标题形变落点，
+                        // 慢滑全程单标题。
+                        collapsedTitle(progress: progress,
+                                       safeAreaTop: geometry.safeAreaInsets.top)
+                    }
                 }
             }
         }
         .environment(\.colorScheme, immersiveIsLight ? .light : .dark)
         .environment(\.detailInk, immersiveIsLight ? .black : .white)
         .publishDetailBackdrop(isLight: immersiveIsLight)
-        .navigationTitle("每日推荐")
+        // 系统 inline 标题去掉（#138 C11）：系统标题
+        // 恒显于栏内、与英雄标题形变交叉时双标题同框；
+        // 标题改自研折叠标题（见 collapsedTitle），
+        // 系统导航栏只保留返回键。空标题使下级页返回
+        // 键文案回退系统默认「返回」。macOS 无此双
+        // 标题问题，保留系统标题。
+        .navigationTitle(systemNavTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
@@ -117,6 +134,11 @@ struct DailySongsView: View {
             }
         }
         .pickerStyle(.segmented)
+        .onChange(of: segment) { _, _ in
+            #if os(iOS)
+            Haptics.selection()
+            #endif
+        }
         .labelsHidden()
         .padding(.horizontal, Theme.Layout.contentInset)
     }
@@ -125,7 +147,7 @@ struct DailySongsView: View {
         let fadeDepth: CGFloat = 52
         let totalHeight = safeAreaTop + fadeDepth
         return Rectangle()
-            .fill(.ultraThinMaterial.opacity(0.55))
+            .fill(Theme.Glass.staticMaterial.opacity(0.55))
             .frame(width: pageWidth, height: totalHeight)
             .mask {
                 LinearGradient(
@@ -139,6 +161,54 @@ struct DailySongsView: View {
                 )
             }
             .opacity(progress)
+    }
+
+    private var systemNavTitle: String {
+        #if os(iOS)
+        return ""
+        #else
+        return "每日推荐"
+        #endif
+    }
+
+    /// 自研折叠标题（#138 C11）：落在系统导航栏行位
+    /// （状态栏下方 44pt 行、与返回键同行居中），
+    /// 字体/墨色/交叉淡化曲线与详情页 ArtistTopBar
+    /// 折叠标题同口径（15pt semibold、进度 45% 后
+    /// 开始、100% 完成）；上报自身全局中心，英雄
+    /// 标题形变以此为落点，两标题同心交叉、任意
+    /// 滚动位置只见一个标题。宿主 positionsTopBar
+    /// 为 false 时 overlay 上沿归零到屏幕上沿，故
+    /// 顶部留白直接按状态栏高计。
+    @ViewBuilder
+    private func collapsedTitle(progress: CGFloat, safeAreaTop: CGFloat) -> some View {
+        #if os(iOS)
+        let t = min(max((progress - 0.45) / 0.55, 0), 1)
+        let eased = t * t * (3 - 2 * t)
+        let statusTop = statusBarInset ?? max(safeAreaTop - 44, 0)
+        return Text("每日推荐")
+            .font(AppFont.font(size: 15, weight: .semibold))
+            .foregroundStyle(immersiveIsLight ? Color.black : Color.white)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .padding(.horizontal, Theme.Spacing.page)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: DetailCollapsedTitleCenterKey.self,
+                        value: CGPoint(x: proxy.frame(in: .global).midX,
+                                       y: proxy.frame(in: .global).midY))
+                }
+            }
+            .padding(.top, statusTop)
+            .opacity(eased)
+            .allowsHitTesting(false)
+            .accessibilityHidden(progress < 0.5)
+            .accessibilityAddTraits(.isHeader)
+        #else
+        EmptyView()
+        #endif
     }
 
     @ViewBuilder
@@ -219,7 +289,7 @@ struct DailySongsView: View {
     }
 
     private var tracksSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             DetailTracksHeader(count: tracks.count)
 
             TrackListView(
@@ -231,7 +301,7 @@ struct DailySongsView: View {
                 showsBatchDownload: false,
                 progressiveBatchSize: 80
             )
-            .padding(.horizontal, 6)
+            .padding(.horizontal, Theme.Spacing.sm)
         }
     }
 
@@ -399,7 +469,7 @@ struct DailySongsView: View {
     }
 
     private var loginState: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: Theme.Spacing.xxl) {
             Image(systemName: "calendar.badge.plus")
                 .font(.system(size: 42, weight: .medium))
                 .foregroundStyle(Theme.accent)
@@ -409,7 +479,7 @@ struct DailySongsView: View {
                 .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
+                .padding(.horizontal, Theme.Spacing.wide)
             Button("去登录") { openLogin() }
                 .buttonStyle(.borderedProminent)
                 .tint(Theme.accent)
@@ -471,7 +541,7 @@ struct DailyActionRow: View {
     var body: some View {
         Group {
             if #available(iOS 26.0, macOS 26.0, *) {
-                GlassEffectContainer(spacing: 16) {
+                GlassEffectContainer(spacing: Theme.Spacing.page) {
                     nativeRow
                 }
             } else {
@@ -479,13 +549,13 @@ struct DailyActionRow: View {
             }
         }
         .frame(maxWidth: 430)
-        .padding(.horizontal, 20)
+        .padding(.horizontal, Theme.Spacing.section)
         .frame(maxWidth: .infinity)
     }
 
     @available(iOS 26.0, macOS 26.0, *)
     private var nativeRow: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: Theme.Spacing.page) {
             modeButton
             playButton
             #if os(iOS)
@@ -527,7 +597,7 @@ struct DailyActionRow: View {
     @available(iOS 26.0, macOS 26.0, *)
     private var playButton: some View {
         Button(action: onPlay) {
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 Image(systemName: "play.fill")
                     .font(.system(size: 16, weight: .bold))
                 Text("播放")
@@ -557,7 +627,7 @@ struct DailyActionRow: View {
     #endif
 
     private var legacyRow: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: Theme.Spacing.page) {
             Button(action: onToggleMode) {
                 Image(systemName: isShuffleMode ? "shuffle" : "repeat")
                     .font(.system(size: 18, weight: .semibold))
@@ -572,7 +642,7 @@ struct DailyActionRow: View {
             .accessibilityLabel(isShuffleMode ? "随机播放，点击切换为循环播放" : "循环播放，点击切换为随机播放")
 
             Button(action: onPlay) {
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.md) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 16, weight: .bold))
                     Text("播放")

@@ -214,7 +214,7 @@ struct DynamicIslandProgressRing: View {
                     if !layout.isIslandMode {
                         // 无岛设备胶囊压在内容之上，加一层材质保证可读性；
                         // 灵动岛模式与 QQ 一致不加底（岛外只见弧线）。
-                        Capsule().fill(.ultraThinMaterial)
+                        Capsule().fill(Theme.Glass.staticMaterial)
                     }
                     Capsule()
                         .strokeBorder(trackColor, lineWidth: layout.lineWidth)
@@ -222,7 +222,7 @@ struct DynamicIslandProgressRing: View {
                         .stroke(progressColor,
                                 style: StrokeStyle(lineWidth: layout.lineWidth, lineCap: .butt))
                         .animation(.linear(duration: 0.12), value: fraction)
-                    HStack(spacing: 5) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         icon
                         Text("Cyanic")
                             .font(AppFont.font(size: 13, weight: .semibold))
@@ -233,7 +233,7 @@ struct DynamicIslandProgressRing: View {
                 .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: clock.isPlaying)
+        .animation(Theme.Animation.standard, value: clock.isPlaying)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -246,7 +246,7 @@ struct DynamicIslandProgressRing: View {
                 .resizable()
                 .scaledToFill()
                 .frame(width: 18, height: 18)
-                .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
         } else {
             Image(systemName: "music.note")
                 .font(.system(size: 11, weight: .bold))

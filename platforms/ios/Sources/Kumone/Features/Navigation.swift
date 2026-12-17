@@ -61,9 +61,9 @@ struct PlayerChromeModifier: ViewModifier {
                     QueuePanel()
                 }
             }
-            .padding(.top, 12)
+            .padding(.top, Theme.Spacing.xl)
             .padding(.bottom, Theme.Layout.playerChromeClearance + 10)
-            .padding(.trailing, 16)
+            .padding(.trailing, Theme.Spacing.page)
             .transition(.move(edge: .trailing).combined(with: .opacity))
         }
     }
@@ -203,15 +203,27 @@ extension View {
     /// Group 包装挂载，真机未触发形变（只有普通推入），
     /// 本轮改直接挂载，命名空间也从 ViewModifier 移到
     /// View 层声明（Apple 规范式）。
-    @ViewBuilder
     func libraryZoomTransition(_ id: String?, in namespace: Namespace.ID) -> some View {
-        if let id {
-            navigationTransition(.zoom(sourceID: id, in: namespace))
-        } else {
-            self
-        }
+        modifier(LibraryZoomTransitionModifier(id: id, namespace: namespace))
     }
 
+}
+
+/// zoom 转场承接（#138 G8）：Reduce Motion 开时不挂
+/// zoom 形变，回退系统默认推入转场。
+private struct LibraryZoomTransitionModifier: ViewModifier {
+    let id: String?
+    let namespace: Namespace.ID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let id, !reduceMotion {
+            content.navigationTransition(.zoom(sourceID: id, in: namespace))
+        } else {
+            content
+        }
+    }
 }
 
 private struct LibraryZoomSourceModifier: ViewModifier {
@@ -367,10 +379,10 @@ struct NeteaseSocialUserView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.wide) {
                 profileHeader
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.page) {
+                    HStack(spacing: Theme.Spacing.none) {
                         NavigationLink(value: Destination.neteaseSocial(uid: profile.userId, kind: .follows)) {
                             socialStatistic("关注", count: detail?.follows)
                         }
@@ -403,12 +415,12 @@ struct NeteaseSocialUserView: View {
                     ForEach(playlists) { playlist in
                         NavigationLink(value: Destination.playlist(playlist.id)) { Text(playlist.name) }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, Theme.Spacing.md)
                             .collectionContextMenu(.netEasePlaylist(playlist))
                     }
                     if !loading && error == nil && playlists.isEmpty { Text("暂无公开歌单") }
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, Theme.Spacing.section)
                 PlayerClearanceSpacer()
             }
         }
@@ -425,7 +437,7 @@ struct NeteaseSocialUserView: View {
     }
 
     private var profileHeader: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: Theme.Spacing.xxl) {
             CachedAsyncImage(url: (displayedProfile.avatarUrl ?? profile.avatarUrl)?.resizedImageURL(320)) {
                 Image(systemName: "person.crop.circle.fill")
                     .resizable().foregroundStyle(.secondary)
@@ -433,7 +445,7 @@ struct NeteaseSocialUserView: View {
             .frame(width: 104, height: 104)
             .clipShape(Circle())
             .overlay(Circle().stroke(.white.opacity(0.8), lineWidth: 3))
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.xl) {
                 Text(displayedProfile.nickname).font(AppFont.font(.title2, weight: .bold))
                 if let level = detail?.level, level >= 0 {
                     Text("Lv.\(level)").font(AppFont.font(.subheadline, weight: .bold))
@@ -449,9 +461,9 @@ struct NeteaseSocialUserView: View {
             }
         }
         .multilineTextAlignment(.center)
-        .padding(.horizontal, 24)
+        .padding(.horizontal, Theme.Spacing.wide)
         .padding(.top, 64)
-        .padding(.bottom, 24)
+        .padding(.bottom, Theme.Spacing.wide)
         .frame(maxWidth: .infinity)
         .background {
             GeometryReader { geometry in
@@ -470,7 +482,7 @@ struct NeteaseSocialUserView: View {
     }
 
     private func socialStatistic(_ title: String, count: Int?) -> some View {
-        VStack(spacing: 5) {
+        VStack(spacing: Theme.Spacing.sm) {
             Text(count.map { $0 >= 0 ? String($0) : "—" } ?? "—")
                 .font(AppFont.font(.title3, weight: .bold))
             Text(title).font(AppFont.font(.caption)).foregroundStyle(.secondary)

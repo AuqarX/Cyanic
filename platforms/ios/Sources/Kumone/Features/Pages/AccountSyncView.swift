@@ -58,7 +58,7 @@ struct AccountSyncView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.page) {
                 sectionHeading("平台账号", detail: "各平台独立登录与管理")
                 platformAccountsCard
 
@@ -84,7 +84,7 @@ struct AccountSyncView: View {
                 }
                 DisclosureGroup("查看各平台同步能力") {
                     platformSyncCapabilitiesCard
-                        .padding(.top, 12)
+                        .padding(.top, Theme.Spacing.xl)
                 }
                 .font(AppFont.font(.subheadline, weight: .medium))
                 .tint(Theme.accent)
@@ -93,7 +93,7 @@ struct AccountSyncView: View {
                 PlayerClearanceSpacer()
             }
             .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.top, 12)
+            .padding(.top, Theme.Spacing.xl)
         }
         .background { accountPageFill.ignoresSafeArea() }
         .navigationTitle("账号同步")
@@ -160,14 +160,14 @@ struct AccountSyncView: View {
     }
 
     private func sectionHeading(_ title: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             Text(title)
                 .font(AppFont.font(.title3, weight: .semibold))
             Text(detail)
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
         }
-        .padding(.top, 8)
+        .padding(.top, Theme.Spacing.md)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
     }
@@ -179,7 +179,7 @@ struct AccountSyncView: View {
 
     /// 无平台登录时云端歌单区的提示（不让整区无声消失）。
     private var cloudPlaylistsLoginHint: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             Label("云端歌单", systemImage: "music.note.list")
                 .font(AppFont.font(.headline))
             Text("登录网易云或 QQ 音乐后，这里会按平台列出各自的云端歌单，可选择加入本地歌单并自动保持更新。")
@@ -187,9 +187,9 @@ struct AccountSyncView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(16)
+        .padding(Theme.Spacing.page)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
     }
 
 #if os(iOS)
@@ -198,12 +198,12 @@ struct AccountSyncView: View {
         title: String,
         @ViewBuilder glyph: () -> Glyph
     ) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Theme.Spacing.lg) {
             glyph()
                 .frame(width: 28, height: 28)
             Text(title)
                 .font(AppFont.font(.headline))
-            Spacer(minLength: 8)
+            Spacer(minLength: Theme.Spacing.md)
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
@@ -211,17 +211,17 @@ struct AccountSyncView: View {
 #endif
 
     private var platformAccountsCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.none) {
             Label("平台账号同步", systemImage: "person.2.badge.key.fill")
                 .font(AppFont.font(.headline))
                 .foregroundStyle(Theme.accent)
-                .padding(.bottom, 6)
+                .padding(.bottom, Theme.Spacing.sm)
 
             Text("账号登录只同步资料、歌单和历史；播放仍由当前播放策略决定。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, 8)
+                .padding(.bottom, Theme.Spacing.md)
 
             platformAccountRow(
                 platformName: "网易云音乐",
@@ -247,13 +247,13 @@ struct AccountSyncView: View {
                 logoutTarget: .qq
             )
         }
-        .padding(16)
+        .padding(Theme.Spacing.page)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
     }
 
     private var platformSyncCapabilitiesCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             Label("同步能力", systemImage: "arrow.triangle.2.circlepath")
                 .font(AppFont.font(.headline))
                 .foregroundStyle(Theme.accent)
@@ -272,18 +272,18 @@ struct AccountSyncView: View {
                 detail: qqMusic.isLoggedIn ? "云端歌单：可同步到本地歌单；听歌时长云同步：无法同步" : "未登录：登录后可同步云端歌单"
             )
         }
-        .padding(16)
+        .padding(Theme.Spacing.page)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
     }
 
     private func syncCapabilityRow(title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: Theme.Spacing.lg) {
             Image(systemName: detail.contains("可同步") && !detail.contains("无法")
                   ? "checkmark.circle.fill" : "info.circle.fill")
                 .foregroundStyle(detail.contains("可同步") && !detail.contains("无法") ? .green : .orange)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 2) {
+                .padding(.top, Theme.Spacing.micro)
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text(title)
                     .font(AppFont.font(.subheadline, weight: .semibold))
                 Text(detail)
@@ -291,7 +291,7 @@ struct AccountSyncView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
         }
     }
 
@@ -313,7 +313,7 @@ struct AccountSyncView: View {
         logoutTarget target: LogoutTarget
     ) -> some View {
         let displayName = (nickname?.isEmpty == false) ? nickname! : platformName
-        let rowContent = HStack(spacing: 12) {
+        let rowContent = HStack(spacing: Theme.Spacing.xl) {
             Group {
                 if isLoggedIn, let avatarURL {
                     CachedAsyncImage(url: avatarURL.resizedImageURL(96)) {
@@ -326,7 +326,7 @@ struct AccountSyncView: View {
             .frame(width: 34, height: 34)
             .clipShape(Circle())
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text(isLoggedIn ? displayName : platformName)
                     .font(AppFont.font(.body, weight: .semibold))
                     .foregroundStyle(.primary)
@@ -336,7 +336,7 @@ struct AccountSyncView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: Theme.Spacing.md)
             if isLoggedIn {
                 Menu {
                     Button("重新登录") { login() }
@@ -354,7 +354,7 @@ struct AccountSyncView: View {
             }
         }
         .contentShape(Rectangle())
-        .padding(.vertical, 12)
+        .padding(.vertical, Theme.Spacing.xl)
 
         // 未登录整行是登录按钮；已登录行不设整行点按，
         // 操作只走行尾 ••• 菜单（重新登录 / 退出登录）。
@@ -408,7 +408,7 @@ struct AccountSyncView: View {
     }
 
     private var sourceOnlyNotice: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             Label("网易云账号与同步", systemImage: "lock.shield.fill")
                 .font(AppFont.font(.headline))
                 .foregroundStyle(Theme.accent)
@@ -417,17 +417,17 @@ struct AccountSyncView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(16)
+        .padding(Theme.Spacing.page)
         .frame(maxWidth: .infinity, alignment: .leading)
         // 与设置页分区卡片同口径：抬升卡面、无描边无薄染。
-        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
     }
 
     private var syncCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
             Label("听歌同步", systemImage: "chart.bar.xaxis")
                 .font(AppFont.font(.headline))
-            HStack(spacing: 10) {
+            HStack(spacing: Theme.Spacing.lg) {
                 syncMetric(title: "本机已提交", value: syncStore.formattedDuration)
                 syncMetric(title: "歌曲数", value: "\(syncStore.syncedTrackCount)")
                 syncMetric(title: "状态", value: syncStore.platformStatusText)
@@ -457,13 +457,13 @@ struct AccountSyncView: View {
                     .foregroundStyle(.tertiary)
             }
         }
-        .padding(16)
-        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .padding(Theme.Spacing.page)
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
     }
 
     private var cloudPlaylistsCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+            HStack(spacing: Theme.Spacing.md) {
                 Label("云端歌单", systemImage: "music.note.list")
                     .font(AppFont.font(.headline))
                 Spacer()
@@ -478,13 +478,13 @@ struct AccountSyncView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 Image(systemName: account.lastPlaylistSyncAt == nil ? "clock" : "checkmark.circle.fill")
                     .foregroundStyle(account.lastPlaylistSyncAt == nil ? Color.secondary : Color.green)
                 Text(lastPlaylistSyncText)
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
             }
 
             Button {
@@ -501,8 +501,8 @@ struct AccountSyncView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(16)
-        .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .padding(Theme.Spacing.page)
+        .background(accountCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
     }
 
     private var lastPlaylistSyncText: String {
@@ -511,7 +511,7 @@ struct AccountSyncView: View {
     }
 
     private func syncMetric(title: String, value: String) -> some View {
-        return VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             Text(value)
                 .font(AppFont.font(.subheadline, weight: .semibold))
                 .lineLimit(1)
@@ -574,21 +574,21 @@ struct RemotePlaylistPickerView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.page) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                     Label("选择要同步的歌单", systemImage: "arrow.down.circle")
                         .font(AppFont.font(.title3, weight: .semibold))
                     Text("只会导入你勾选的歌单。之后应用每次打开都会检查已加入歌单的更新时间，有变化时自动更新本地副本。")
                         .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 4)
+                .padding(.horizontal, Theme.Spacing.xs)
 
-                HStack(spacing: 12) {
+                HStack(spacing: Theme.Spacing.xl) {
                     Text("已选择 \(selectedIDs.count) / \(visiblePlaylists.count)")
                         .font(AppFont.font(.caption, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
+                    Spacer(minLength: Theme.Spacing.none)
                     Button(allVisiblePlaylistsSelected ? "取消全选" : "全选") {
                         toggleSelectAll()
                     }
@@ -611,8 +611,8 @@ struct RemotePlaylistPickerView: View {
 
                 PlayerClearanceSpacer()
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 16)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.top, Theme.Spacing.page)
         }
         .scrollIndicators(.hidden)
         .navigationTitle("同步歌单")
@@ -646,10 +646,10 @@ struct RemotePlaylistPickerView: View {
     @ViewBuilder
     private func playlistSection(_ title: String, playlists: [PlaylistSummary]) -> some View {
         if !playlists.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                 Text(title)
                     .font(AppFont.font(.headline))
-                VStack(spacing: 8) {
+                VStack(spacing: Theme.Spacing.md) {
                     ForEach(playlists) { playlist in
                         playlistRow(playlist)
                     }
@@ -669,14 +669,14 @@ struct RemotePlaylistPickerView: View {
                 selectedIDs.insert(playlist.id)
             }
         } label: {
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.Spacing.xl) {
                 CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(128), animated: false)
                     .frame(width: 52, height: 52)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         Text(playlist.name)
                             .font(AppFont.font(.body, weight: .semibold))
                             .foregroundStyle(.primary)
@@ -693,16 +693,16 @@ struct RemotePlaylistPickerView: View {
                         .lineLimit(1)
                 }
 
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
                     .foregroundStyle(isSelected ? Theme.accent : .secondary)
                     .frame(width: 44, height: 44)
             }
-            .padding(10)
+            .padding(Theme.Spacing.lg)
             .background(
                 isSelected ? Theme.accent.opacity(0.10) : Color.primary.opacity(0.045),
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
             )
         }
         .buttonStyle(.plain)
@@ -796,7 +796,7 @@ private struct AccountCloudPlatformSection: View {
             // failures and empty libraries render as in-section
             // states, never as a missing section.
             if isLoggedIn {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                     header
                     stateContent
                 }
@@ -807,7 +807,7 @@ private struct AccountCloudPlatformSection: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Theme.Spacing.lg) {
             glyph
                 .frame(width: 28, height: 28)
             Text(kind.title)
@@ -816,7 +816,7 @@ private struct AccountCloudPlatformSection: View {
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-            Spacer(minLength: 8)
+            Spacer(minLength: Theme.Spacing.md)
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
@@ -842,15 +842,15 @@ private struct AccountCloudPlatformSection: View {
         content()
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 44)
-            .padding(.horizontal, 16)
-            .background(accountCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .padding(.horizontal, Theme.Spacing.page)
+            .background(accountCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
     }
 
     @ViewBuilder
     private var stateContent: some View {
         if isLoading, items.isEmpty {
             statePlaceholder {
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.md) {
                     ProgressView().controlSize(.small)
                     Text("正在读取歌单…")
                         .font(AppFont.font(.caption))
@@ -863,7 +863,7 @@ private struct AccountCloudPlatformSection: View {
                     pendingRetryFeedback = true
                     reloadNonce &+= 1
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: Theme.Spacing.md) {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
                         Text("歌单读取失败，点击重试")

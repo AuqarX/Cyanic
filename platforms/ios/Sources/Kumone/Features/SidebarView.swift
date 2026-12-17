@@ -48,7 +48,7 @@ struct SidebarView: View {
                             .foregroundStyle(.secondary)
                             // Align with the trailing edge of the playlist rows
                             // (rows carry 6pt list inset + 8pt inner padding).
-                            .padding(.trailing, 14)
+                            .padding(.trailing, Theme.Spacing.xxl)
                         }
                     }
                 }
@@ -64,7 +64,7 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .safeAreaInset(edge: .bottom, spacing: Theme.Spacing.none) {
             accountFooter
         }
         .task(id: account.profile?.avatarUrl) {
@@ -142,17 +142,17 @@ struct SidebarView: View {
 
     @ViewBuilder
     private var accountFooter: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: Theme.Spacing.none) {
             Divider().opacity(0.35)
             if let profile = account.profile {
                 AccountChip(profile: profile, avatarImage: avatarImage)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, Theme.Spacing.lg)
+                    .padding(.vertical, Theme.Spacing.sm)
             } else {
                 Button {
                     showLogin = true
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: Theme.Spacing.md) {
                         Image(systemName: "person.crop.circle")
                             .font(.system(size: 18))
                             .foregroundStyle(.secondary)
@@ -163,11 +163,11 @@ struct SidebarView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Theme.Spacing.xxl)
+                .padding(.vertical, Theme.Spacing.lg)
             }
         }
-        .background(.ultraThinMaterial)
+        .background(Theme.Glass.staticMaterial)
     }
 }
 
@@ -185,9 +185,9 @@ private struct AccountChip: View {
         Button {
             showPopover.toggle()
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 avatar(diameter: 26)
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                     Text(profile.nickname)
                         .font(AppFont.font(size: 12.5, weight: .medium))
                         .foregroundStyle(.primary)
@@ -198,13 +198,13 @@ private struct AccountChip: View {
                             .foregroundStyle(Theme.accent)
                     }
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.vertical, Theme.Spacing.sm)
             .background(
                 RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
                     .fill(isHovering ? Color.primary.opacity(0.06) : .clear)
@@ -235,11 +235,11 @@ private struct AccountChip: View {
     }
 
     private var accountCard: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: Theme.Spacing.xl) {
             avatar(diameter: 56)
                 .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
-            VStack(spacing: 3) {
-                HStack(spacing: 6) {
+            VStack(spacing: Theme.Spacing.xs) {
+                HStack(spacing: Theme.Spacing.sm) {
                     Text(profile.nickname)
                         .font(AppFont.font(size: 14, weight: .semibold))
                     if profile.vipType > 0 {
@@ -263,13 +263,13 @@ private struct AccountChip: View {
                     .font(AppFont.font(size: 12.5, weight: .medium))
                     .foregroundStyle(Theme.accent)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, Theme.Spacing.md)
                     .background(Theme.accent.opacity(0.1), in: Capsule())
                     .contentShape(Capsule())
             }
             .buttonStyle(.pressable)
         }
-        .padding(16)
+        .padding(Theme.Spacing.page)
         .frame(width: 220)
     }
 }
@@ -293,8 +293,8 @@ private struct SidebarRow: View {
                     .foregroundStyle(Theme.accent)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.vertical, Theme.Spacing.sm)
             .background(selectionBackground)
             .contentShape(Rectangle())
         }
@@ -320,19 +320,19 @@ private struct SidebarPlaylistRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(64), animated: false)
                     .frame(width: 22, height: 22)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
                 Text(playlist.name)
                     .font(AppFont.font(size: 12.5))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.vertical, Theme.Spacing.xs)
             .background(selectionBackground)
             .contentShape(Rectangle())
         }

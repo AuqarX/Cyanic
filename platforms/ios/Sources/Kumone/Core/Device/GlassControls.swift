@@ -13,7 +13,7 @@ struct GlassButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 if let systemName {
                     // SF Symbol 字形保留系统字体（图标豁免）；
                     // 文字走 AppFont（G4），不再整行套 .system。
@@ -24,13 +24,13 @@ struct GlassButton: View {
                     .font(AppFont.font(size: 15, weight: .semibold))
             }
             .foregroundStyle(prominent ? Color.white : Color.primary)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            .padding(.horizontal, Theme.Spacing.section)
+            .padding(.vertical, Theme.Spacing.xl)
             .background {
                 if prominent {
                     Capsule().fill(Theme.accent)
                 } else {
-                    Capsule().fill(.thinMaterial)
+                    Capsule().fill(Theme.Glass.staticMaterial)
                 }
             }
         }

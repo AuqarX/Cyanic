@@ -315,7 +315,7 @@ private struct SliderRow: View {
     let step: Float
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HStack {
                 Text(label)
                 Spacer()

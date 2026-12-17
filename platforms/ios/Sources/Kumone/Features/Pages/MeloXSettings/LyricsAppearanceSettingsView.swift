@@ -28,7 +28,7 @@ struct LyricsAppearanceSettingsView: View {
 
                 if settings.lyricsStyle == .appleMusic {
                     Toggle(isOn: $settings.usesMelismaRenderer) {
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                             Text(verbatim: "MelismaKit")
                             Text("ui.settings.lyrics.appearance.melisma.description")
                                 .font(AppFont.font(.caption))
@@ -293,7 +293,7 @@ struct LyricsAppearanceSettingsView: View {
         valueText: String,
         feedbackText: @escaping (Double) -> String
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             LabeledContent(title, value: valueText)
             Slider(value: value, in: range, step: step) { editing in
                 if !editing {

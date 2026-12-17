@@ -68,7 +68,7 @@ struct SongCommentsSheet: View {
                 if isLoading {
                     ProgressView("正在加载评论")
                 } else if let error {
-                    VStack(spacing: 14) {
+                    VStack(spacing: Theme.Spacing.xxl) {
                         emptyState(title: "评论加载失败",
                                    detail: ErrorStateView.friendlyPresentation(for: error).text,
                                    icon: "wifi.exclamationmark")
@@ -76,7 +76,7 @@ struct SongCommentsSheet: View {
                             .buttonStyle(.borderedProminent)
                     }
                 } else {
-                    VStack(spacing: 0) {
+                    VStack(spacing: Theme.Spacing.none) {
                         // 系统液态玻璃分段滑块（与资料库/搜索分类同款）：
                         // 可点选可拖动、松手吸附，两段等宽。
                         // 加载成功后恒显示：选中段为空/失败
@@ -87,8 +87,13 @@ struct SongCommentsSheet: View {
                             }
                         }
                         .pickerStyle(.segmented)
+                        .onChange(of: sort) { _, _ in
+                            #if os(iOS)
+                            Haptics.selection()
+                            #endif
+                        }
                         .padding(.horizontal)
-                        .padding(.vertical, 10)
+                        .padding(.vertical, Theme.Spacing.lg)
 
                         if let metadataNotice {
                             Text(metadataNotice)
@@ -99,7 +104,7 @@ struct SongCommentsSheet: View {
                         }
 
                         if visibleLoadFailed {
-                            VStack(spacing: 14) {
+                            VStack(spacing: Theme.Spacing.xxl) {
                                 emptyState(title: sort == .hot ? "热门评论加载失败" : "最新评论加载失败",
                                            detail: "请检查网络后重试",
                                            icon: "wifi.exclamationmark")
@@ -112,7 +117,7 @@ struct SongCommentsSheet: View {
                                        icon: "text.bubble")
                         } else {
                         List(visibleComments) { comment in
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                                 HStack(alignment: .firstTextBaseline) {
                                     Text(comment.author ?? "匿名用户")
                                         .font(AppFont.font(.subheadline, weight: .medium))
@@ -130,16 +135,16 @@ struct SongCommentsSheet: View {
                                     .font(AppFont.font(.body))
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                            .liquidGlassSurface(cornerRadius: 18)
+                            .padding(.horizontal, Theme.Spacing.xxl)
+                            .padding(.vertical, Theme.Spacing.xl)
+                            .liquidGlassSurface(cornerRadius: Theme.Radius.card)
                             .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
                             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                             .listRowBackground(Color.clear)
                         }
                         .listStyle(.plain)
                         .scrollContentBackground(.hidden)
-                        .animation(.easeInOut(duration: 0.2), value: sort)
+                        .animation(Theme.Animation.standard, value: sort)
                         }
                     }
                 }
@@ -155,7 +160,7 @@ struct SongCommentsSheet: View {
         .task(id: "\(track.playbackKey)-\(retryToken)") { await loadComments() }
         .refreshable { await refreshComments() }
         .presentationBackground { commentsBackdrop }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .safeAreaInset(edge: .bottom, spacing: Theme.Spacing.none) {
             commentComposer
         }
         .presentationDetents([.medium, .large])
@@ -172,7 +177,7 @@ struct SongCommentsSheet: View {
                     .scaleEffect(1.2)
                     .overlay(Color.black.opacity(0.22))
             } else {
-                Color.clear.background(.regularMaterial)
+                Color.clear.background(Theme.Glass.staticMaterial)
             }
         }
         .ignoresSafeArea()
@@ -183,7 +188,7 @@ struct SongCommentsSheet: View {
     }
 
     private var commentComposer: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: Theme.Spacing.sm) {
             if postStatusIsError {
                 if needsWebComment, let songID = neteaseSongID {
                     Button {
@@ -203,13 +208,13 @@ struct SongCommentsSheet: View {
             }
 
             if canPost {
-                HStack(alignment: .bottom, spacing: 8) {
+                HStack(alignment: .bottom, spacing: Theme.Spacing.md) {
                     TextField("发表评论（网易云）", text: $draft, axis: .vertical)
                         .lineLimit(1...4)
                         .textFieldStyle(.plain)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .liquidGlassSurface(cornerRadius: 22)
+                        .padding(.horizontal, Theme.Spacing.xxl)
+                        .padding(.vertical, Theme.Spacing.lg)
+                        .liquidGlassSurface(cornerRadius: Theme.Radius.panel)
 
                     Button {
                         Task { await postComment() }
@@ -237,14 +242,14 @@ struct SongCommentsSheet: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .foregroundStyle(.primary)
-                .liquidGlassSurface(cornerRadius: 22)
+                .liquidGlassSurface(cornerRadius: Theme.Radius.panel)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .liquidGlassSurface(cornerRadius: 24)
-        .padding(.horizontal, 8)
-        .padding(.bottom, 8)
+        .padding(.horizontal, Theme.Spacing.page)
+        .padding(.vertical, Theme.Spacing.lg)
+        .liquidGlassSurface(cornerRadius: Theme.Radius.sheet)
+        .padding(.horizontal, Theme.Spacing.md)
+        .padding(.bottom, Theme.Spacing.md)
     }
 
     private func refreshComments() async {
@@ -383,7 +388,7 @@ struct SongCommentsSheet: View {
     }()
 
     private func emptyState(title: String, detail: String?, icon: String) -> some View {
-        VStack(spacing: 10) {
+        VStack(spacing: Theme.Spacing.lg) {
             Image(systemName: icon)
                 .font(.system(size: 32))
                 .foregroundStyle(.secondary)
@@ -396,7 +401,7 @@ struct SongCommentsSheet: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(32)
+        .padding(Theme.Spacing.huge)
     }
 }
 

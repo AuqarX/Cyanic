@@ -12,7 +12,7 @@ struct EchoAvatarButton: View {
     var body: some View {
         Button(action: openProfile) {
             ZStack {
-                Circle().fill(.ultraThinMaterial)
+                Circle().fill(Theme.Glass.staticMaterial)
                 avatar
                     .frame(width: size, height: size)
                     .clipShape(Circle())
@@ -74,7 +74,7 @@ struct EchoPlaylistActions: View {
     var onCreate: () -> Void
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: Theme.Spacing.none) {
             Button(action: onImport) {
                 Image(systemName: "square.and.arrow.down")
                     .frame(width: 34, height: 32)
@@ -94,12 +94,9 @@ struct EchoPlaylistActions: View {
         .font(.system(size: 15, weight: .semibold))
         .foregroundStyle(.primary)
         .buttonStyle(.plain)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, Theme.Spacing.xl)
         .frame(height: 36)
-        .background {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(.ultraThinMaterial)
-        }
+.compatGlass(interactive: true, flattenOnWallpaper: false, in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("导入或新建歌单")
     }

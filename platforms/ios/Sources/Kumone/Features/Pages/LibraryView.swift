@@ -69,7 +69,10 @@ struct LibraryView: View {
     @State private var collectionsErrors: [LXCatalogPlatform: String] = [:]
     @State private var isLoading = false
     @State private var loadGeneration = 0
-    @State private var draggingPlaylistID: UUID?
+    /// 手动排序拖拽状态（A14）：源 id 与悬停目标
+    /// 计数同住一个 MainActor 状态盒，DropDelegate
+    /// 回调经盒写入，不跨隔离捕获 Binding。
+    @StateObject private var dragState = PlaylistDragState()
 
     // 派生数据缓存（性能治理，审计 #4）：筛选/排序/分组
     // 结果只在输入变化时重算，body 求值直接读缓存，不再
@@ -133,7 +136,14 @@ struct LibraryView: View {
         .onChange(of: favorites.items) { _, _ in refreshDerivedCaches() }
         .onChange(of: store.playlists) { _, _ in refreshDerivedCaches() }
         .onChange(of: downloads.records) { _, _ in refreshDerivedCaches() }
-        .onChange(of: playlistSortRaw) { _, _ in refreshDerivedCaches() }
+        .onChange(of: playlistSortRaw) { _, newValue in
+            refreshDerivedCaches()
+            // A14：切出手动排序模式清全部拖拽状态，
+            // 进行中的拖拽不把 draggingID 带进新模式。
+            if PlaylistSort(rawValue: newValue) != .manual {
+                dragState.clear()
+            }
+        }
         .onChange(of: playlistFilterRaw) { _, _ in refreshDerivedCaches() }
         .onChange(of: artistSortRaw) { _, _ in refreshDerivedCaches() }
         .onChange(of: albumSortRaw) { _, _ in refreshDerivedCaches() }
@@ -178,6 +188,9 @@ struct LibraryView: View {
                 }
             }
             .onChange(of: segment) { _, _ in
+                #if os(iOS)
+                Haptics.selection()
+                #endif
                 // 切段回顶不带动画：带动画的 scrollTo 会让头
                 // 部折叠进度逐帧经过中间值，出现大/小标题同
                 // 框的中间态（#85 视频1）。
@@ -197,7 +210,7 @@ struct LibraryView: View {
     /// 双层叠加出重影。
     private var scrollView: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.page) {
                 // 顶部 8pt 留白做成锚点自身的高度而非 VStack
                 // 的 padding：scrollTo(.top) 的落点偏移因此为
                 // 0，与内容短于视口的段被系统钳制的偏移一致，
@@ -250,7 +263,7 @@ struct LibraryView: View {
     /// 胶囊，切段不增减按钮、不换组合（#85）。+ 的导入/新建
     /// 是全局动作，任一分区可用；••• 菜单内容按分区切换。
     private var headerTrailing: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.md) {
             platformFilterMenu
             addDotsCapsule
         }
@@ -258,7 +271,7 @@ struct LibraryView: View {
 
     /// + 与 ••• 同装一个液态玻璃胶囊（四段同款）。
     private var addDotsCapsule: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: Theme.Spacing.none) {
             Menu {
                 Button {
                     showImport = true
@@ -497,19 +510,19 @@ struct LibraryView: View {
     }
 
     private func sectionBanner(_ text: String) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.md) {
             Image(systemName: "exclamationmark.triangle")
             Text(text)
                 .font(AppFont.font(.footnote))
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
             Button("重试") {
                 Task { await load() }
             }
             .font(AppFont.font(.footnote, weight: .semibold))
         }
         .foregroundStyle(.secondary)
-        .padding(12)
-        .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(Theme.Spacing.xl)
+        .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .padding(.horizontal, Theme.Layout.contentInset)
     }
 
@@ -562,7 +575,7 @@ struct LibraryView: View {
     }
 
     private var playlistsEmptyState: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: Theme.Spacing.xxl) {
             if playlistLoginGuidance.needed {
                 EmptyStateView(
                     icon: "person.crop.circle.badge.xmark",
@@ -571,8 +584,8 @@ struct LibraryView: View {
                 NavigationLink(value: Destination.accountSync) {
                     Text("去登录")
                         .font(AppFont.font(size: 15, weight: .semibold))
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 10)
+                        .padding(.horizontal, Theme.Spacing.section)
+                        .padding(.vertical, Theme.Spacing.lg)
                         .background(Theme.accent, in: Capsule())
                         .foregroundStyle(.white)
                 }
@@ -619,19 +632,36 @@ struct LibraryView: View {
         ImageCache.prefetch(urls: urls, maxPixelSize: maxPixelSize)
     }
 
+    /// 手动排序模式下本地歌单行的长按归拖拽独占
+    /// （A14）：同行再挂 collectionContextMenu 会与
+    /// onDrag 互抢长按、二者必有一方失效，故排序
+    /// 模式下本地行不挂载长按菜单（菜单动作切回
+    /// 名称/日期排序后恢复）；云端/收藏行不参与
+    /// 拖拽、无冲突，菜单照常。
+    private var manualSortDragActive: Bool {
+        playlistSort == .manual
+    }
+
+    private func isLocalPlaylistEntry(_ entry: LibraryPlaylistEntry) -> Bool {
+        if case .local = entry.kind { return true }
+        return false
+    }
+
     private var playlistList: some View {
-        LazyVStack(spacing: 0) {
+        LazyVStack(spacing: Theme.Spacing.none) {
             ForEach(Array(cachedPlaylistEntries.enumerated()), id: \.element.id) { index, entry in
                 playlistLink(entry) {
                     playlistRow(entry)
                 }
-                .collectionContextMenu(playlistMenuModel(entry)) {
-                    playlistMenuExtras(entry)
-                }
+                .modifier(PlaylistRowMenuModifier(
+                    model: playlistMenuModel(entry),
+                    extras: { playlistMenuExtras(entry) },
+                    enabled: !(manualSortDragActive && isLocalPlaylistEntry(entry))
+                ))
                 .modifier(PlaylistDragModifier(
                     entry: entry,
-                    enabled: playlistSort == .manual,
-                    draggingID: $draggingPlaylistID,
+                    enabled: manualSortDragActive,
+                    dragState: dragState,
                     onMove: moveLocalPlaylist
                 ))
                 .onAppear { prefetchPlaylistWindow(from: index, maxPixelSize: 160) }
@@ -655,7 +685,7 @@ struct LibraryView: View {
                     )
                     .overlay(alignment: .topTrailing) {
                         entry.platformGlyphBadge
-                            .padding(6)
+                            .padding(Theme.Spacing.sm)
                     }
                 }
                 .buttonStyle(.interactiveCard)
@@ -724,12 +754,12 @@ struct LibraryView: View {
     }
 
     private func playlistRow(_ entry: LibraryPlaylistEntry) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Theme.Spacing.xl) {
             playlistCover(entry)
                 .frame(width: 56, height: 56)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
                 .libraryZoomSource(entry.zoomID)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text(entry.name)
                     .font(AppFont.font(.body, weight: .medium))
                     .foregroundStyle(.primary)
@@ -741,14 +771,14 @@ struct LibraryView: View {
                         .lineLimit(1)
                 }
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
             entry.platformGlyphBadge
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
         .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.vertical, 8)
+        .padding(.vertical, Theme.Spacing.md)
         .contentShape(Rectangle())
     }
 
@@ -1176,7 +1206,7 @@ struct LibraryView: View {
             if let banner = artistsBannerText {
                 sectionBanner(banner)
             }
-            LazyVStack(spacing: 0) {
+            LazyVStack(spacing: Theme.Spacing.none) {
                 ForEach(Array(cachedArtistEntries.enumerated()), id: \.element.id) { index, entry in
                     NavigationLink(value: entry.destination) {
                         artistRow(entry)
@@ -1194,7 +1224,7 @@ struct LibraryView: View {
     }
 
     private func artistRow(_ entry: LibraryArtistEntry) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Theme.Spacing.xl) {
             CachedAsyncImage(url: entry.avatarURL?.resizedImageURL(160))
                 .frame(width: 52, height: 52)
                 .clipShape(Circle())
@@ -1204,7 +1234,7 @@ struct LibraryView: View {
                 .font(AppFont.font(.body, weight: .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
             PlatformGlyph(platform: entry.platform, size: 18)
                 .foregroundStyle(.secondary)
             Image(systemName: "chevron.right")
@@ -1212,7 +1242,7 @@ struct LibraryView: View {
                 .foregroundStyle(.tertiary)
         }
         .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.vertical, 8)
+        .padding(.vertical, Theme.Spacing.md)
         .contentShape(Rectangle())
     }
 
@@ -1431,9 +1461,9 @@ struct LibraryView: View {
                     .overlay(alignment: .topTrailing) {
                         PlatformGlyph(platform: entry.platform, size: 16)
                             .foregroundStyle(.primary)
-                            .padding(5)
-                            .background(.ultraThinMaterial, in: Circle())
-                            .padding(6)
+                            .padding(Theme.Spacing.sm)
+                            .cyanStaticSurface(in: Circle())
+                            .padding(Theme.Spacing.sm)
                     }
                 }
                 .buttonStyle(.interactiveCard)
@@ -1447,7 +1477,7 @@ struct LibraryView: View {
     }
 
     private func albumList(_ entries: [LibraryAlbumEntry]) -> some View {
-        LazyVStack(spacing: 0) {
+        LazyVStack(spacing: Theme.Spacing.none) {
             ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                 NavigationLink(value: entry.destination) {
                     albumRow(entry)
@@ -1466,12 +1496,12 @@ struct LibraryView: View {
     }
 
     private func albumRow(_ entry: LibraryAlbumEntry) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Theme.Spacing.xl) {
             CachedAsyncImage(url: entry.coverURL?.resizedImageURL(160))
                 .frame(width: 52, height: 52)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
                 .libraryZoomSource(entry.zoomID)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text(entry.name)
                     .font(AppFont.font(.body, weight: .medium))
                     .foregroundStyle(.primary)
@@ -1483,7 +1513,7 @@ struct LibraryView: View {
                         .lineLimit(1)
                 }
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
             PlatformGlyph(platform: entry.platform, size: 18)
                 .foregroundStyle(.secondary)
             Image(systemName: "chevron.right")
@@ -1491,7 +1521,7 @@ struct LibraryView: View {
                 .foregroundStyle(.tertiary)
         }
         .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.vertical, 8)
+        .padding(.vertical, Theme.Spacing.md)
         .contentShape(Rectangle())
     }
 
@@ -1601,9 +1631,9 @@ struct LibraryView: View {
 
     /// 艺人排序：按歌手名 A-Z 分组，组内专辑名升序。
     private var albumArtistGroups: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
             ForEach(cachedAlbumGroups, id: \.artist) { group in
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                     Text(group.artist)
                         .font(AppFont.font(.title3, weight: .bold))
                         .padding(.horizontal, Theme.Layout.contentInset)
@@ -1722,7 +1752,7 @@ struct LibraryView: View {
     @ViewBuilder
     private var downloadsSegment: some View {
         if downloads.records.isEmpty, downloads.activeDownloads.isEmpty {
-            VStack(spacing: 12) {
+            VStack(spacing: Theme.Spacing.xl) {
                 Image(systemName: "arrow.down.circle")
                     .font(.system(size: 42))
                     .foregroundStyle(.secondary)
@@ -1766,11 +1796,11 @@ struct LibraryView: View {
     }
 
     private var activeDownloadsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             Text("正在下载")
                 .font(AppFont.font(.title3, weight: .bold))
                 .padding(.horizontal, Theme.Layout.contentInset)
-            LazyVStack(spacing: 0) {
+            LazyVStack(spacing: Theme.Spacing.none) {
                 // 字典遍历无序会让行序随进度更新跳动（#137
                 // A16）：按歌名+下载键稳定排序，进度变化不
                 // 改变行序。
@@ -1778,11 +1808,11 @@ struct LibraryView: View {
                     let order = $0.track.name.localizedStandardCompare($1.track.name)
                     return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
                 }) { item in
-                    HStack(spacing: 12) {
+                    HStack(spacing: Theme.Spacing.xl) {
                         CachedAsyncImage(url: item.track.album.picUrl?.resizedImageURL(128))
                             .frame(width: 52, height: 52)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        VStack(alignment: .leading, spacing: 5) {
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                             Text(item.track.name)
                                 .lineLimit(1)
                             Text("请求音质：\(item.requestedQuality.displayName)")
@@ -1802,7 +1832,7 @@ struct LibraryView: View {
                         }
                     }
                     .padding(.horizontal, Theme.Layout.contentInset)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, Theme.Spacing.md)
                 }
             }
         }
@@ -1851,9 +1881,9 @@ struct LibraryView: View {
     }
 
     private var downloadArtistGroups: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
             ForEach(cachedDownloadGroups, id: \.artist) { group in
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                     Text(group.artist)
                         .font(AppFont.font(.title3, weight: .bold))
                         .padding(.horizontal, Theme.Layout.contentInset)
@@ -1876,7 +1906,7 @@ struct LibraryView: View {
                   seenAlbumIDs.insert(track.album.id).inserted else { return nil }
             return record.id
         })
-        return LazyVStack(spacing: 0) {
+        return LazyVStack(spacing: Theme.Spacing.none) {
             ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
                 let rowKey = record.track.playbackKey
                 let isCurrent = rowKey == playback.currentKey
@@ -1912,7 +1942,7 @@ struct LibraryView: View {
     // MARK: - Shared states
 
     private func notLoggedInState(platformName: String?) -> some View {
-        VStack(spacing: 14) {
+        VStack(spacing: Theme.Spacing.xxl) {
             EmptyStateView(
                 icon: "person.crop.circle.badge.xmark",
                 title: platformName.map { "还没有登录\($0)" } ?? "还没有登录音乐平台",
@@ -1920,8 +1950,8 @@ struct LibraryView: View {
             NavigationLink(value: Destination.accountSync) {
                 Text("去登录")
                     .font(AppFont.font(size: 15, weight: .semibold))
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, Theme.Spacing.section)
+                    .padding(.vertical, Theme.Spacing.lg)
                     .background(Theme.accent, in: Capsule())
                     .foregroundStyle(.white)
             }
@@ -2155,12 +2185,14 @@ private enum LibraryLoadResult: Sendable {
 
 /// 液态玻璃小球（iOS 26 原生 glassEffect，旧系统自绘玻璃）。
 private struct LibraryGlassCircle: ViewModifier {
+    // #138 玻璃收一：统一 compatGlass；旧系统保留描边。
+    @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {
-            content.glassEffect(.regular.interactive(), in: Circle())
+            content.compatGlass(interactive: true, in: Circle())
         } else {
             content
-                .artistGlass(interactive: true, in: Circle())
+                .compatGlass(interactive: true, in: Circle())
                 .overlay(Circle().strokeBorder(.primary.opacity(0.16), lineWidth: 0.8))
         }
     }
@@ -2168,12 +2200,13 @@ private struct LibraryGlassCircle: ViewModifier {
 
 /// 液态玻璃胶囊（+ 与 ••• 同装一囊）。
 private struct LibraryGlassCapsule: ViewModifier {
+    @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {
-            content.glassEffect(.regular.interactive(), in: Capsule())
+            content.compatGlass(interactive: true, in: Capsule())
         } else {
             content
-                .artistGlass(interactive: true, in: Capsule())
+                .compatGlass(interactive: true, in: Capsule())
                 .overlay(Capsule().strokeBorder(.primary.opacity(0.16), lineWidth: 0.8))
         }
     }
@@ -2184,22 +2217,85 @@ private struct LibraryGlassCapsule: ViewModifier {
 /// 手动排序时本地歌单行可拖拽重排（与名称/日期排序互斥，
 /// 照 Apple Music：选手动才可拖）。云端/收藏行不参与拖拽，
 /// 其顺序跟官方与合并基准。
+/// 歌单行长按菜单开关（A14）：enabled 为假时不挂载
+/// collectionContextMenu，行上只剩拖拽长按；为真时
+/// 与原直挂写法一致。extras 以闭包延迟构建，禁用
+/// 时不求值菜单附加项。
+private struct PlaylistRowMenuModifier<Extras: View>: ViewModifier {
+    let model: CollectionMenuModel
+    let extras: () -> Extras
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.collectionContextMenu(model) { extras() }
+        } else {
+            content
+        }
+    }
+}
+
+/// 手动排序拖拽状态盒（A14）：draggingID 为被拖
+/// 本地歌单 id，hoverCount 为当前悬停目标计数
+/// （dropEntered +1、dropExited -1）。状态只在
+/// MainActor 上读写；DropDelegate 回调不保证线程，
+/// 一律经 Task 跳回主线程写盒，不跨隔离捕获
+/// Binding。
+@MainActor
+private final class PlaylistDragState: ObservableObject {
+    @Published private(set) var draggingID: UUID?
+    private(set) var hoverCount = 0
+
+    func beginDrag(_ id: UUID) {
+        draggingID = id
+        hoverCount = 0
+    }
+
+    func enterTarget() {
+        hoverCount += 1
+    }
+
+    /// 拖出目标行：计数归零且短延迟后仍为零（已
+    /// 拖出全部行、松手不会有 performDrop）才清
+    /// draggingID；行间移动时新行 entered 先把计数
+    /// 抬回，延迟清理自动作废。
+    func exitTarget() {
+        hoverCount = max(hoverCount - 1, 0)
+        guard hoverCount == 0 else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, self.hoverCount == 0 else { return }
+            self.draggingID = nil
+        }
+    }
+
+    func clear() {
+        draggingID = nil
+        hoverCount = 0
+    }
+}
+
 private struct PlaylistDragModifier: ViewModifier {
     let entry: LibraryPlaylistEntry
     let enabled: Bool
-    @Binding var draggingID: UUID?
+    let dragState: PlaylistDragState
     let onMove: @MainActor (UUID, UUID) -> Void
 
     func body(content: Content) -> some View {
         if enabled, case .local(let playlist) = entry.kind {
             content
                 .onDrag {
-                    draggingID = playlist.id
+                    // onDrag 闭包隔离不由签名保证：状态盒
+                    // 写入跳主线程，与 dropEntered 的主线
+                    // 程任务同序排队（先记源、后记悬停）。
+                    let dragState = dragState
+                    let playlistID = playlist.id
+                    Task { @MainActor in dragState.beginDrag(playlistID) }
                     return NSItemProvider(object: playlist.id.uuidString as NSString)
                 }
                 .onDrop(of: [UTType.text], delegate: PlaylistDropDelegate(
                     targetID: playlist.id,
-                    draggingID: $draggingID,
+                    dragState: dragState,
                     onMove: onMove))
         } else {
             content
@@ -2209,14 +2305,29 @@ private struct PlaylistDragModifier: ViewModifier {
 
 private struct PlaylistDropDelegate: DropDelegate {
     let targetID: UUID
-    @Binding var draggingID: UUID?
+    let dragState: PlaylistDragState
     let onMove: @MainActor (UUID, UUID) -> Void
 
     func dropEntered(info: DropInfo) {
-        guard let draggingID, draggingID != targetID else { return }
-        // DropDelegate 回调线程不由协议保证，跳回主线程执行
-        // 重排，避免 assumeIsolated 在非主线程投递时 trap。
-        Task { @MainActor in onMove(draggingID, targetID) }
+        // DropDelegate 回调线程不由协议保证，状态写入
+        // 与重排都跳回主线程执行，避免 assumeIsolated
+        // 在非主线程投递时 trap。悬停计数先记再排：
+        // 行间连续拖动时 entered/exited 交替，计数
+        // 恒大于零，exit 的延迟清理不会误清源 id。
+        let dragState = dragState
+        let targetID = targetID
+        let onMove = onMove
+        Task { @MainActor in
+            dragState.enterTarget()
+            guard let draggingID = dragState.draggingID,
+                  draggingID != targetID else { return }
+            onMove(draggingID, targetID)
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        let dragState = dragState
+        Task { @MainActor in dragState.exitTarget() }
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
@@ -2224,7 +2335,8 @@ private struct PlaylistDropDelegate: DropDelegate {
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        draggingID = nil
+        let dragState = dragState
+        Task { @MainActor in dragState.clear() }
         return true
     }
 }

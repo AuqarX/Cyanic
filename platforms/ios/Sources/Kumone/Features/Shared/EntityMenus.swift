@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - 全软件统一长按菜单（#120 长按菜单统一轮）
 //
 // 歌单/专辑/单曲/歌手在全软件出现处共用同一套系统
-// contextMenu 构建：带预览头（封面+标题+副标题+›，点
+// contextMenu 构建：带预览头（封面+标题+副标题，点
 // 预览进详情），专辑/歌单按参考图一、单曲按参考图二、
 // 歌手保持现行镜像详情 ••• 的内容。菜单构建集中在本
 // 文件，各页只传实体模型与页面专属附加项，不再各写一份。
@@ -17,9 +17,12 @@ import SwiftUI
 
 // MARK: 预览头
 
-/// contextMenu 预览头：封面 + 标题 + 副标题 + ›。
+/// contextMenu 预览头：封面 + 标题 + 副标题。
 /// 有详情目标时整头可点进详情；无目标（如云端账号歌单
-/// 走视图型导航）时只展示信息。
+/// 走视图型导航）时只展示信息。预览头不带 › 箭头
+/// （#138 C14）：contextMenu 预览内的链接不可交互、
+/// 点按预览等同点按源视图，箭头暗示的「前往」落空，
+/// 去掉暗示、点按语义不变。
 struct EntityPreviewHeader: View {
     let coverURL: URL?
     let title: String
@@ -48,16 +51,16 @@ struct EntityPreviewHeader: View {
     }
 
     private var content: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Theme.Spacing.xl) {
             CachedAsyncImage(url: coverURL, maxPixelSize: 256) {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
                     .fill(.quaternary.opacity(0.35))
             }
             .frame(width: 56, height: 56)
             .clipShape(isCircular
                        ? AnyShape(Circle())
-                       : AnyShape(RoundedRectangle(cornerRadius: 8, style: .continuous)))
-            VStack(alignment: .leading, spacing: 2) {
+                       : AnyShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)))
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text(title)
                     .font(AppFont.font(size: 16, weight: .semibold))
                     .foregroundStyle(.primary)
@@ -76,14 +79,9 @@ struct EntityPreviewHeader: View {
                         .lineLimit(1)
                 }
             }
-            Spacer(minLength: 0)
-            if destination != nil {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-            }
+            Spacer(minLength: Theme.Spacing.none)
         }
-        .padding(12)
+        .padding(Theme.Spacing.xl)
         .frame(width: 300)
         .contentShape(Rectangle())
     }
@@ -320,7 +318,7 @@ struct TrackCreditsSheet: View {
         HStack(alignment: .firstTextBaseline) {
             Text(title)
                 .foregroundStyle(.secondary)
-            Spacer(minLength: 12)
+            Spacer(minLength: Theme.Spacing.xl)
             Text(value)
                 .multilineTextAlignment(.trailing)
         }
@@ -507,7 +505,7 @@ struct TrackContextMenuModifier<Extra: View>: ViewModifier {
                 TrackMenuContent(
                     track: track,
                     isFavorite: isFavorite ?? { TrackFavoriteAction.isLiked(track) },
-                    onToggleFavorite: onToggleFavorite ?? { TrackFavoriteAction.toggle(track) },
+                    onToggleFavorite: onToggleFavorite ?? { toggleTrackFavoriteWithToast(track) },
                     playNextAction: playNextAction,
                     onAddToPlaylist: { PlayerService.shared.addToQueue([track]) },
                     onShowCredits: { showCredits = true },
@@ -1108,8 +1106,8 @@ struct ArtistBriefSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.page) {
+                    HStack(spacing: Theme.Spacing.xxl) {
                         ZStack {
                             Circle().fill(.quaternary.opacity(0.35))
                             if let url = model.avatarURL {
@@ -1126,7 +1124,7 @@ struct ArtistBriefSheet: View {
                             }
                         }
                         .frame(width: 72, height: 72)
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                             Text(model.name)
                                 .font(AppFont.font(.title3, weight: .semibold))
                             Text(model.platform.displayName)
@@ -1148,7 +1146,7 @@ struct ArtistBriefSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .padding(20)
+                .padding(Theme.Spacing.section)
             }
             .navigationTitle("艺人简介")
             #if os(iOS)

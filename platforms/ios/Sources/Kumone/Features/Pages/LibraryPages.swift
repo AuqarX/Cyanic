@@ -13,7 +13,7 @@ struct RecentsView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.page) {
                 HStack {
                     Text("按本机最近播放排序")
                         .font(AppFont.font(.subheadline, weight: .semibold))
@@ -27,15 +27,15 @@ struct RecentsView: View {
                         Label("播放全部", systemImage: "play.fill")
                             .font(AppFont.font(size: 12.5, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
+                            .padding(.horizontal, Theme.Spacing.xxl)
+                            .padding(.vertical, Theme.Spacing.md)
                             .background(Theme.accentGradient, in: Capsule())
                     }
                     .buttonStyle(.pressable)
                     .disabled(tracks.isEmpty)
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
-                .padding(.top, 12)
+                .padding(.top, Theme.Spacing.xl)
 
                 if tracks.isEmpty {
                     EmptyStateView(icon: "clock", title: "暂无播放记录", subtitle: "在这里听过的歌会按时间出现")
@@ -53,7 +53,7 @@ struct RecentsView: View {
     }
 
     private var recordList: some View {
-        LazyVStack(spacing: 1) {
+        LazyVStack(spacing: Theme.Spacing.micro) {
             ForEach(Array(tracks.enumerated()), id: \.element.playbackKey) { index, track in
                 let rowKey = track.playbackKey
                 let isCurrent = rowKey == playback.currentKey
@@ -88,7 +88,7 @@ struct CloudView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.page) {
                 HStack {
                     if let sizeInfo {
                         Text(sizeInfo)
@@ -102,15 +102,15 @@ struct CloudView: View {
                         Label("播放全部", systemImage: "play.fill")
                             .font(AppFont.font(size: 12.5, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
+                            .padding(.horizontal, Theme.Spacing.xxl)
+                            .padding(.vertical, Theme.Spacing.md)
                             .background(Theme.accentGradient, in: Capsule())
                     }
                     .buttonStyle(.pressable)
                     .disabled(items.isEmpty)
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
-                .padding(.top, 12)
+                .padding(.top, Theme.Spacing.xl)
 
                 if isLoading {
                     ProgressView()

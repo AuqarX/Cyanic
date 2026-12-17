@@ -79,30 +79,30 @@ struct DiagnosticLogView: View {
     }
 
     private func fileRow(_ file: DiagnosticLogStore.LogFile) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             Text(file.name)
                 .font(AppFont.font(.subheadline, weight: .medium))
                 .lineLimit(1)
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 Text(StorageSpaceManager.formatBytes(file.byteCount))
                 Text(file.modifiedAt, format: .dateTime.year().month().day().hour().minute().second())
             }
             .font(AppFont.font(.caption).monospacedDigit())
             .foregroundStyle(.secondary)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, Theme.Spacing.micro)
     }
 
     private func entryRow(_ entry: DiagnosticLogStore.Entry) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            HStack(spacing: Theme.Spacing.sm) {
                 Image(systemName: iconName(for: entry.level))
                     .foregroundStyle(color(for: entry.level))
                     .font(.caption)
                 Text(entry.message)
                     .font(AppFont.font(.subheadline, weight: .medium))
                     .lineLimit(2)
-                Spacer(minLength: 8)
+                Spacer(minLength: Theme.Spacing.md)
                 Text(entry.date, format: .dateTime.month().day().hour().minute().second())
                     .font(AppFont.font(.caption2).monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -117,7 +117,7 @@ struct DiagnosticLogView: View {
                     .lineLimit(3)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, Theme.Spacing.micro)
     }
 
     private func iconName(for level: DiagnosticLogStore.Level) -> String {
@@ -183,21 +183,21 @@ struct LogFileDetailView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
+                LazyVStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                     header
                     if isLoading {
-                        HStack(spacing: 8) {
+                        HStack(spacing: Theme.Spacing.md) {
                             ProgressView()
                             Text("正在读取日志…")
                                 .font(AppFont.font(.subheadline))
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 24)
+                        .padding(.vertical, Theme.Spacing.wide)
                     } else if lines.isEmpty {
                         Text("日志文件为空")
                             .font(AppFont.font(.subheadline))
                             .foregroundStyle(.secondary)
-                            .padding(.vertical, 24)
+                            .padding(.vertical, Theme.Spacing.wide)
                     } else if trimmedSearch.isEmpty {
                         ForEach(0..<loadedCount, id: \.self) { index in
                             lineRow(index: index)
@@ -214,21 +214,21 @@ struct LogFileDetailView: View {
                                 loadMore()
                             }
                             .font(AppFont.font(.subheadline))
-                            .padding(.vertical, 12)
+                            .padding(.vertical, Theme.Spacing.xl)
                         }
                     } else {
                         Text("找到 \(matchIndices.count) 处")
                             .font(AppFont.font(.caption))
                             .foregroundStyle(.secondary)
-                            .padding(.vertical, 6)
+                            .padding(.vertical, Theme.Spacing.sm)
                         ForEach(matchIndices, id: \.self) { index in
                             lineRow(index: index, highlight: trimmedSearch)
                                 .id(index)
                         }
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, Theme.Spacing.xl)
+                .padding(.vertical, Theme.Spacing.md)
                 .textSelection(.enabled)
             }
             .onChange(of: trimmedSearch) { _, newValue in
@@ -269,11 +269,11 @@ struct LogFileDetailView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             Text(file.name)
                 .font(AppFont.font(.headline))
                 .lineLimit(2)
-            HStack(spacing: 10) {
+            HStack(spacing: Theme.Spacing.lg) {
                 Text(StorageSpaceManager.formatBytes(displayByteCount))
                 Text(displayModifiedAt, format: .dateTime.year().month().day().hour().minute().second())
                 if !lines.isEmpty {
@@ -283,11 +283,11 @@ struct LogFileDetailView: View {
             .font(AppFont.font(.caption).monospacedDigit())
             .foregroundStyle(.secondary)
         }
-        .padding(.bottom, 8)
+        .padding(.bottom, Theme.Spacing.md)
     }
 
     private func lineRow(index: Int, highlight: String? = nil) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: Theme.Spacing.md) {
             Text("\(index + 1)")
                 .font(AppFont.font(size: 10, design: .monospaced))
                 .foregroundStyle(.tertiary)
@@ -363,11 +363,11 @@ struct LogEntryDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                 Text(entry.message)
                     .font(AppFont.font(.headline))
                     .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 10) {
+                HStack(spacing: Theme.Spacing.lg) {
                     Text(entry.level.displayName)
                     Text(entry.category)
                     Text(entry.date, format: .dateTime.year().month().day().hour().minute().second())
@@ -381,7 +381,7 @@ struct LogEntryDetailView: View {
                     .textSelection(.enabled)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
+            .padding(Theme.Spacing.page)
         }
         .navigationTitle("日志详情")
         .navigationBarTitleDisplayMode(.inline)

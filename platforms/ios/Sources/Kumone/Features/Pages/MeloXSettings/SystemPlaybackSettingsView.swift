@@ -164,7 +164,7 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                     .buttonStyle(.plain)
                 }
             } footer: {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                     Label(
                         "ui.settings.live_activity.warning.title",
                         systemImage: "exclamationmark.triangle.fill"

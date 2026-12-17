@@ -139,7 +139,7 @@ private struct DesktopLyricsBox: View {
             if let line = currentLine, !line.text.isEmpty {
                 // The box itself stays put; only the text crossfades and the
                 // capsule width eases to the new line's size.
-                VStack(spacing: 5) {
+                VStack(spacing: Theme.Spacing.sm) {
                     Text(line.text)
                         .font(AppFont.font(size: 26, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
@@ -162,13 +162,13 @@ private struct DesktopLyricsBox: View {
                 }
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
-                .padding(.horizontal, 26)
-                .padding(.vertical, 10)
+                .padding(.horizontal, Theme.Spacing.wide)
+                .padding(.vertical, Theme.Spacing.lg)
                 .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                         .fill(.black.opacity(0.42))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                                 .strokeBorder(.white.opacity(0.1), lineWidth: 0.5)
                         )
                 )

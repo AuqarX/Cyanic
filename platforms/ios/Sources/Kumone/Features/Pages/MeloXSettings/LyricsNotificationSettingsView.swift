@@ -123,7 +123,7 @@ struct LyricsNotificationSettingsView: View {
                     name: L10n.string("ui.settings.lyrics_notification.fallback_song_info")
                 )
             } footer: {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                     Text("ui.settings.lyrics_notification.content.format_footer")
                     Text("ui.settings.lyrics_notification.content.artwork_footer")
                 }

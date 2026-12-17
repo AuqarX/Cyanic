@@ -13,7 +13,8 @@ import UIKit
 // 最多两行。上方 spring 滑入，停留 3 秒原路渐隐滑出；
 // 新提示替换当前并重置计时，尺寸变化带动画不跳变；
 // 点按立即关闭。成功轻触感、失败警告级触感。
-// 队列四按钮的模式说明横幅是官方深色样式，独立不并入。
+// 队列四按钮的模式说明已于 #138 G9 迁入本条（原官方
+// 深色横幅退役），全软件反馈样式收一。
 
 enum FeedbackKind {
     case success
@@ -139,40 +140,27 @@ private struct FeedbackHeightKey: PreferenceKey {
 struct FeedbackGlassModifier: ViewModifier {
     let cornerRadius: CGFloat
 
+    // #138 玻璃收一：统一 compatGlass（回落材质由
+    // regularMaterial 并轨 ultraThinMaterial）；旧系统
+    // 保留描边区分浮层边缘。
     @ViewBuilder
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        #if os(iOS)
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, macOS 26.0, *) {
             GlassEffectContainer {
-                content.glassEffect(.regular, in: shape)
+                content.compatGlass(flattenOnWallpaper: false, in: shape)
             }
         } else {
             content
-                .background(.regularMaterial, in: shape)
+                .compatGlass(flattenOnWallpaper: false, in: shape)
                 .overlay { shape.stroke(Color.primary.opacity(0.10), lineWidth: 1) }
         }
-        #elseif os(macOS)
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer {
-                content.glassEffect(.regular, in: shape)
-            }
-        } else {
-            content
-                .background(.regularMaterial, in: shape)
-                .overlay { shape.stroke(Color.primary.opacity(0.10), lineWidth: 1) }
-        }
-        #else
-        content
-            .background(.regularMaterial, in: shape)
-            .overlay { shape.stroke(Color.primary.opacity(0.10), lineWidth: 1) }
-        #endif
     }
 }
 
 extension View {
-    /// 液态玻璃面（评论卡/输入条等复用）：iOS/macOS 26 原生
-    /// glassEffect，旧系统回落 regularMaterial。
+    /// 液态玻璃面（评论卡/输入条等复用）：走统一 compatGlass
+    /// 入口（#138），旧系统回落 ultraThinMaterial 并带描边。
     func liquidGlassSurface(cornerRadius: CGFloat) -> some View {
         modifier(FeedbackGlassModifier(cornerRadius: cornerRadius))
     }
@@ -203,7 +191,7 @@ struct FeedbackBannerView: View {
     private var cornerRadius: CGFloat { height * 0.38 }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.md) {
             Image(systemName: item.kind.icon)
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(item.kind.iconColor)
@@ -213,8 +201,8 @@ struct FeedbackBannerView: View {
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, Theme.Spacing.page)
+        .padding(.vertical, Theme.Spacing.xl)
         .frame(minWidth: 120, maxWidth: 408)
         .background(
             GeometryReader { proxy in
@@ -231,8 +219,8 @@ struct FeedbackBannerView: View {
         .onTapGesture { FeedbackCenter.shared.dismiss() }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text(verbatim: item.message))
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: item)
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: height)
+        .animation(Theme.Animation.springStandard, value: item)
+        .animation(Theme.Animation.springStandard, value: height)
     }
 }
 
@@ -257,10 +245,10 @@ struct FeedbackBannerOverlay: View {
                     }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
+        .padding(.horizontal, Theme.Spacing.page)
+        .padding(.top, Theme.Spacing.md)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: center.current)
+        .animation(Theme.Animation.springStandard, value: center.current)
         .onChange(of: center.current) { newValue in
             if newValue == nil {
                 FeedbackCenter.shared.bannerFrame = .zero

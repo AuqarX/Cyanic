@@ -13,12 +13,70 @@ enum Theme {
         )
     }
 
+    /// 圆角档位（#138 收敛）：缩略图小圆角、行、卡片、面板、
+    /// 大卡/设置卡五类语义对齐 Apple Music 同类控件；全部
+    /// 配合 `.continuous` 使用。字面量映射见 #138 报告：
+    /// ≤5→badge、6–7→small、8–9→standard、10–11→thumb、
+    /// 12→large、14–18→card、19–22→panel、24–30→sheet。
     enum Radius {
         static let badge: CGFloat = 4
         static let small: CGFloat = 6
         static let standard: CGFloat = 8
+        static let thumb: CGFloat = 10
         static let large: CGFloat = 12
+        static let card: CGFloat = 16
         static let panel: CGFloat = 20
+        static let sheet: CGFloat = 26
+    }
+
+    /// 间距档位（#138 收敛）：2pt 网格，奇数值归入相邻偶档；
+    /// page 为页面左右边距、section 为分区纵向间隔、wide 为
+    /// 大卡内距。布局偏移类大数值（安全区补偿、底部净空等
+    /// >32 的字面量）不属间距体系，保留字面量。
+    enum Spacing {
+        static let none: CGFloat = 0
+        static let micro: CGFloat = 2
+        static let xs: CGFloat = 4
+        static let sm: CGFloat = 6
+        static let md: CGFloat = 8
+        static let lg: CGFloat = 10
+        static let xl: CGFloat = 12
+        static let xxl: CGFloat = 14
+        static let page: CGFloat = 16
+        static let section: CGFloat = 20
+        static let wide: CGFloat = 24
+        static let huge: CGFloat = 32
+    }
+
+    /// 动画档位（#138 收敛）：微交互、标准转场、平滑交叉、
+    /// 强调淡化、背景氛围五档 ease + 三档 spring（快弹、
+    /// 标准、柔和）。手势物理类 spring（拖动跟手、横滑切歌）
+    /// 不属本体系，保留字面量。Reduce Motion 门控走
+    /// `gated(_:reduceMotion:)` 或 `gatedAnimation` 修饰符。
+    enum Animation {
+        static let micro = SwiftUI.Animation.easeOut(duration: 0.15)
+        static let standard = SwiftUI.Animation.easeInOut(duration: 0.25)
+        static let smooth = SwiftUI.Animation.easeInOut(duration: 0.35)
+        static let emphasis = SwiftUI.Animation.easeInOut(duration: 0.5)
+        static let ambient = SwiftUI.Animation.easeInOut(duration: 0.8)
+        static let springSnappy = SwiftUI.Animation.spring(response: 0.28, dampingFraction: 0.85)
+        static let springStandard = SwiftUI.Animation.spring(response: 0.35, dampingFraction: 0.86)
+        static let springGentle = SwiftUI.Animation.spring(response: 0.45, dampingFraction: 0.8)
+
+        /// Reduce Motion 开时降级为近瞬时淡化（0.01 秒），
+        /// 关时原样返回。
+        static func gated(_ animation: SwiftUI.Animation, reduceMotion: Bool) -> SwiftUI.Animation {
+            reduceMotion ? .easeInOut(duration: 0.01) : animation
+        }
+    }
+
+    /// 玻璃体系（#138 收敛）：交互面走 `compatGlass`
+    /// （iOS 26 glassEffect 为主、回落 ultraThinMaterial）；
+    /// 非交互装饰面走静态材质 `staticMaterial`，全仓只此
+    /// 一种回落材质。壁纸压平与液态开关覆盖在 compatGlass
+    /// 与静态入口内统一处理。
+    enum Glass {
+        static let staticMaterial: Material = .ultraThinMaterial
     }
 
     enum Layout {
@@ -56,10 +114,12 @@ enum Theme {
 }
 
 /// Motion tokens (mirrors kaset's `AppAnimation`).
+/// ease 三档与 Theme.Animation 同源（#138）；spring/bouncy/
+/// snappy 为列表入场专用弹性档，保留原值。
 enum AppAnimation {
-    static let quick = Animation.easeOut(duration: 0.15)
-    static let standard = Animation.easeInOut(duration: 0.25)
-    static let smooth = Animation.easeInOut(duration: 0.35)
+    static let quick = Theme.Animation.micro
+    static let standard = Theme.Animation.standard
+    static let smooth = Theme.Animation.smooth
     static let spring = Animation.spring(response: 0.35, dampingFraction: 0.7)
     static let bouncy = Animation.spring(response: 0.4, dampingFraction: 0.6)
     static let snappy = Animation.spring(response: 0.25, dampingFraction: 0.8)
@@ -111,14 +171,39 @@ extension View {
     }
 
     /// Glass background with a graceful material fallback on macOS 15.
-    func compatGlass(interactive: Bool = false, in shape: some Shape) -> some View {
-        modifier(CompatGlassModifier(interactive: interactive, shape: AnyShape(shape)))
+    /// `flattenOnWallpaper` 为假时静态壁纸下不压平（底栏等
+    /// 必须保持玻璃浓度的面），液态开关覆盖不受影响。
+    func compatGlass(interactive: Bool = false, flattenOnWallpaper: Bool = true, in shape: some Shape) -> some View {
+        modifier(CompatGlassModifier(interactive: interactive, flattenOnWallpaper: flattenOnWallpaper, shape: AnyShape(shape)))
+    }
+
+    /// 非交互装饰面的静态材质入口（#138 玻璃分级）：统一
+    /// ultraThinMaterial，静态壁纸下与玻璃面同口径压平。
+    func cyanStaticSurface(in shape: some Shape) -> some View {
+        mouMaterialBackground(Theme.Glass.staticMaterial, in: shape)
+    }
+
+    /// 带 Reduce Motion 门控的动画修饰符：Reduce Motion 开时
+    /// 降级为近瞬时淡化，关时用传入动画。
+    func gatedAnimation<V: Equatable>(_ animation: Animation, value: V) -> some View {
+        modifier(GatedAnimationModifier(animation: animation, value: value))
+    }
+}
+
+private struct GatedAnimationModifier<V: Equatable>: ViewModifier {
+    let animation: Animation
+    let value: V
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.animation(Theme.Animation.gated(animation, reduceMotion: reduceMotion), value: value)
     }
 }
 
 /// Glass background; "关闭液态模式" swaps it for a plain material.
 private struct CompatGlassModifier: ViewModifier {
     let interactive: Bool
+    let flattenOnWallpaper: Bool
     let shape: AnyShape
     @AppStorage(AppAppearanceKeys.disableLiquid) private var disableLiquid = false
     #if os(iOS)
@@ -130,7 +215,7 @@ private struct CompatGlassModifier: ViewModifier {
     /// dynamic store's, so a stale static sync flag must
     /// not flatten cards over the plain background.
     private var flatTint: Bool {
-        !dynamicWallpaper.isEnabled && wallpaper.appWallpaperActive
+        flattenOnWallpaper && !dynamicWallpaper.isEnabled && wallpaper.appWallpaperActive
     }
     #else
     private var flatTint: Bool { false }
@@ -145,7 +230,7 @@ private struct CompatGlassModifier: ViewModifier {
             content
             #endif
         } else if disableLiquid {
-            content.background(.ultraThinMaterial, in: shape)
+            content.background(Theme.Glass.staticMaterial, in: shape)
         } else {
             glass(content)
         }
@@ -156,18 +241,18 @@ private struct CompatGlassModifier: ViewModifier {
         let self__ = self_
         #if os(macOS)
         if #available(macOS 26.0, *) {
-            self__.glassEffect(.regular, in: shape)
+            self__.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
         } else {
-            self__.background(.ultraThinMaterial, in: shape)
+            self__.background(Theme.Glass.staticMaterial, in: shape)
         }
         #elseif os(iOS)
         if #available(iOS 26.0, *) {
-            self__.glassEffect(.regular, in: shape)
+            self__.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
         } else {
-            self__.background(.ultraThinMaterial, in: shape)
+            self__.background(Theme.Glass.staticMaterial, in: shape)
         }
         #else
-        self__.background(.ultraThinMaterial, in: shape)
+        self__.background(Theme.Glass.staticMaterial, in: shape)
         #endif
     }
 }

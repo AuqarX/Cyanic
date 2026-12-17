@@ -50,7 +50,7 @@ struct AlbumDetailView: View {
                 ArtistFusedBackground(imageURL: album?.picUrl?.resizedImageURL(512), isLight: $immersiveIsLight)
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                         if let album {
                             content(album, pageWidth: geometry.size.width,
                                     topInset: geometry.safeAreaInsets.top)
@@ -147,7 +147,7 @@ struct AlbumDetailView: View {
                 .frame(maxWidth: .infinity)
         }
 
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             DetailTracksHeader(count: filteredTracks.count)
 
             if filteredTracks.isEmpty {
@@ -157,33 +157,39 @@ struct AlbumDetailView: View {
                 )
                 .frame(minHeight: 220)
             } else {
+                // 专辑行（#138 C5）：无封面、序号为碟内
+                // 曲序（trackNo，OPPO Sans 4.0 Bold
+                // 15pt），多碟按碟分组插「碟 N」标题；
+                // 碟号来自模型 disc 字段（网易云 cd），
+                // 无碟号时按曲序回绕推断。
                 TrackListView(
                     tracks: filteredTracks,
                     queueTracks: tracks,
-                    style: .playlist,
+                    style: .albumTrack,
                     source: .album(albumID),
                     context: .album(id: albumID, name: album.name),
+                    groupsByDisc: true,
                     showsSummary: false,
                     showsBatchDownload: false
                 )
-                .padding(.horizontal, 6)
+                .padding(.horizontal, Theme.Spacing.sm)
             }
         }
 
         if !otherAlbums.isEmpty {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
                 ArtistSectionTitle(title: "该歌手的其他专辑")
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, Theme.Spacing.page)
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 16) {
+                    HStack(alignment: .top, spacing: Theme.Spacing.page) {
                         ForEach(otherAlbums) { item in
                             ArtistAlbumShelfCard(
                                 album: item,
                                 artistDestination: album.artist.map { Destination.artist($0.id, seedName: $0.name, seedAvatarURL: $0.picUrl?.resizedImageURL(512)) })
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, Theme.Spacing.page)
                 }
             }
         }

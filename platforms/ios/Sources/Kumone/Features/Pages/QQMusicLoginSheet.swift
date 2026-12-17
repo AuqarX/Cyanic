@@ -15,7 +15,7 @@ struct QQMusicLoginSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
                         Label("使用 QQ 音乐 Cookie 登录", systemImage: "person.badge.key.fill")
                             .font(AppFont.font(.headline))
                         Text("扫码登录后，QQ 音乐歌曲可在官方账号模式下请求账号音源；自动模式仍优先使用 LX 音源。Cookie 仅保存在本机钥匙串。")
@@ -37,10 +37,10 @@ struct QQMusicLoginSheet: View {
                             .font(AppFont.font(.footnote, design: .monospaced))
                             .privacySensitive()
                             .scrollContentBackground(.hidden)
-                            .padding(8)
-                            .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .padding(Theme.Spacing.md)
+                            .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                     }
-                    .padding(.vertical, 6)
+                    .padding(.vertical, Theme.Spacing.sm)
                 }
                 Section {
                     Button { signIn() } label: {

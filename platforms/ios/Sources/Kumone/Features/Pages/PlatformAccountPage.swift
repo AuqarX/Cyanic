@@ -26,19 +26,19 @@ struct PlatformAccountPage: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                     MouGlassCard {
-                        VStack(alignment: .leading, spacing: 14) {
-                            HStack(spacing: 14) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+                            HStack(spacing: Theme.Spacing.xxl) {
                                 accountAvatar
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                                     Text(title).font(AppFont.font(.title3, weight: .semibold))
                                     Text(statusText)
                                         .font(AppFont.font(.subheadline))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(2)
                                 }
-                                Spacer(minLength: 0)
+                                Spacer(minLength: Theme.Spacing.none)
                                 if isLoggedIn {
                                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title3)
                                 }
@@ -66,7 +66,7 @@ struct PlatformAccountPage: View {
                     }
                     PlayerClearanceSpacer()
                 }
-                .padding(.top, 12)
+                .padding(.top, Theme.Spacing.xl)
             }
             // 货架卡片走 Destination value 导航（#123 栈序
             // 统一），本 sheet 栈须注册同一套目标承接。

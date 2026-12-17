@@ -15,7 +15,7 @@ struct DownloadsView: View {
                     ProgressView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if downloads.records.isEmpty && downloads.activeDownloads.isEmpty {
-                    VStack(spacing: 12) {
+                    VStack(spacing: Theme.Spacing.xl) {
                         Image(systemName: "arrow.down.circle")
                             .font(.system(size: 42))
                             .foregroundStyle(.secondary)
@@ -33,11 +33,11 @@ struct DownloadsView: View {
                         if !downloads.activeDownloads.isEmpty {
                             Section("正在下载") {
                                 ForEach(Array(downloads.activeDownloads.values)) { item in
-                                    HStack(spacing: 12) {
+                                    HStack(spacing: Theme.Spacing.xl) {
                                         CachedAsyncImage(url: item.track.album.picUrl?.resizedImageURL(128))
                                             .frame(width: 52, height: 52)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                        VStack(alignment: .leading, spacing: 5) {
+                                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                                        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                                             Text(item.track.name)
                                                 .lineLimit(1)
                                             Text("请求音质：\(item.requestedQuality.displayName)")
@@ -69,11 +69,11 @@ struct DownloadsView: View {
                                     source: .none, startAtIndex: index)
                                 dismiss()
                             } label: {
-                                HStack(spacing: 12) {
+                                HStack(spacing: Theme.Spacing.xl) {
                                     CachedAsyncImage(url: record.track.album.picUrl?.resizedImageURL(128))
                                         .frame(width: 52, height: 52)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                    VStack(alignment: .leading, spacing: 4) {
+                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                                    VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                                         Text(record.track.name)
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)

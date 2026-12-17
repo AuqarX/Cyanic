@@ -38,12 +38,12 @@ struct StorageSpaceView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 header
                 card
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 18)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.top, Theme.Spacing.page)
             .padding(.bottom, 40)
         }
         .scrollIndicators(.hidden)
@@ -92,7 +92,7 @@ struct StorageSpaceView: View {
     // MARK: - 顶部总占用
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             Text("Cyanic 占用")
                 .font(AppFont.font(.subheadline))
                 .foregroundStyle(.primary)
@@ -100,7 +100,7 @@ struct StorageSpaceView: View {
                 .font(AppFont.font(.largeTitle, weight: .bold))
                 .foregroundStyle(.primary)
             storageBar
-                .padding(.top, 10)
+                .padding(.top, Theme.Spacing.lg)
             legend
         }
     }
@@ -113,24 +113,24 @@ struct StorageSpaceView: View {
             let used = Double(snapshot?.volumeUsedBytes ?? 0) / total
             let cyanicWidth = snapshot == nil ? 0 : max(4, width * cyanic)
             let usedWidth = max(0, width * used - cyanicWidth)
-            HStack(spacing: 0) {
+            HStack(spacing: Theme.Spacing.none) {
                 Rectangle().fill(accentRed)
                     .frame(width: cyanicWidth)
                 Rectangle().fill(Color.secondary.opacity(0.45))
                     .frame(width: usedWidth)
                 Rectangle().fill(Color.secondary.opacity(0.18))
             }
-            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
         }
         .frame(height: 10)
     }
 
     private var legend: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: Theme.Spacing.page) {
             legendItem(color: accentRed, text: percentText)
-            Spacer(minLength: 8)
+            Spacer(minLength: Theme.Spacing.md)
             legendItem(color: Color.secondary.opacity(0.45), text: "手机已用")
-            Spacer(minLength: 8)
+            Spacer(minLength: Theme.Spacing.md)
             legendItem(color: Color.secondary.opacity(0.25), text: "手机可用")
         }
         .font(AppFont.font(.caption))
@@ -138,7 +138,7 @@ struct StorageSpaceView: View {
     }
 
     private func legendItem(color: Color, text: String) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: Theme.Spacing.sm) {
             Circle().fill(color).frame(width: 7, height: 7)
             Text(text).lineLimit(1)
         }
@@ -156,21 +156,21 @@ struct StorageSpaceView: View {
     // MARK: - 分类卡
 
     private var card: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.none) {
             dataCacheRow
-            Divider().padding(.vertical, 18)
+            Divider().padding(.vertical, Theme.Spacing.page)
             musicCacheRow
-            Divider().padding(.vertical, 18)
+            Divider().padding(.vertical, Theme.Spacing.page)
             downloadsRow
-            Divider().padding(.vertical, 18)
+            Divider().padding(.vertical, Theme.Spacing.page)
             customRow
-            Divider().padding(.vertical, 18)
+            Divider().padding(.vertical, Theme.Spacing.page)
             necessaryRow
         }
-        .padding(20)
+        .padding(Theme.Spacing.section)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
     private var dataCacheRow: some View {
@@ -189,7 +189,7 @@ struct StorageSpaceView: View {
     }
 
     private var musicCacheRow: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             storageRow(
                 title: "音乐缓存",
                 sizeText: musicSizeText,
@@ -205,20 +205,20 @@ struct StorageSpaceView: View {
             NavigationLink {
                 MusicCacheLimitView()
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.md) {
                     Text("缓存上限：\(limitDescription)")
                         .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    Spacer(minLength: 8)
+                    Spacer(minLength: Theme.Spacing.md)
                     Text("修改上限")
                         .font(AppFont.font(.subheadline))
                         .foregroundStyle(.blue)
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, Theme.Spacing.xl)
                 .frame(minHeight: 44)
                 .background(Color(uiColor: .tertiarySystemGroupedBackground),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -267,7 +267,7 @@ struct StorageSpaceView: View {
                 Text("管理")
                     .font(AppFont.font(.subheadline, weight: .medium))
                     .foregroundStyle(accentRed)
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, Theme.Spacing.section)
                     .frame(minHeight: 34)
                     .overlay {
                         Capsule().stroke(accentRed.opacity(0.55), lineWidth: 1)
@@ -298,8 +298,8 @@ struct StorageSpaceView: View {
         explanation: Explanation?,
         @ViewBuilder action: () -> Action
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            HStack(spacing: Theme.Spacing.sm) {
                 Text(title)
                     .font(AppFont.font(.body, weight: .medium))
                     .foregroundStyle(.primary)
@@ -314,7 +314,7 @@ struct StorageSpaceView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text("查看\(title)说明"))
                 }
-                Spacer(minLength: 12)
+                Spacer(minLength: Theme.Spacing.xl)
                 action()
             }
             Text(sizeText)
@@ -332,7 +332,7 @@ struct StorageSpaceView: View {
             Text("清理")
                 .font(AppFont.font(.subheadline, weight: .medium))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, Theme.Spacing.section)
                 .frame(minHeight: 34)
                 .background(enabled ? accentRed : accentRed.opacity(0.32), in: Capsule())
                 .contentShape(Capsule())
@@ -346,7 +346,7 @@ struct StorageSpaceView: View {
             Text("管理")
                 .font(AppFont.font(.subheadline, weight: .medium))
                 .foregroundStyle(accentRed)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, Theme.Spacing.section)
                 .frame(minHeight: 34)
                 .overlay {
                     Capsule().stroke(accentRed.opacity(0.55), lineWidth: 1)
@@ -418,15 +418,15 @@ struct MusicCacheLimitView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.none) {
                 automaticRow
                 ForEach(fixedOptions) { option in
-                    Divider().padding(.leading, 16)
+                    Divider().padding(.leading, Theme.Spacing.page)
                     optionRow(option)
                 }
             }
             .background(Color(uiColor: .secondarySystemGroupedBackground))
-            .padding(.top, 14)
+            .padding(.top, Theme.Spacing.xxl)
             .padding(.bottom, 40)
         }
         .scrollIndicators(.hidden)
@@ -461,9 +461,9 @@ struct MusicCacheLimitView: View {
     }
 
     private var automaticRow: some View {
-        HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 5) {
+        HStack(spacing: Theme.Spacing.xl) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         Text("自动设置")
                             .font(AppFont.font(.body))
                             .foregroundStyle(.primary)
@@ -483,13 +483,13 @@ struct MusicCacheLimitView: View {
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 12)
+                Spacer(minLength: Theme.Spacing.xl)
                 if selected == .automatic {
                     checkmark
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.vertical, Theme.Spacing.xxl)
             .contentShape(Rectangle())
             .onTapGesture {
                 if !isApplying { apply(.automatic) }
@@ -500,16 +500,16 @@ struct MusicCacheLimitView: View {
         Button {
             apply(option)
         } label: {
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.Spacing.xl) {
                 Text(option.displayName)
                     .font(AppFont.font(.body))
                     .foregroundStyle(.primary)
-                Spacer(minLength: 12)
+                Spacer(minLength: Theme.Spacing.xl)
                 if selected == option {
                     checkmark
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Theme.Spacing.page)
             .frame(minHeight: 56)
             .contentShape(Rectangle())
         }
@@ -562,29 +562,29 @@ struct CustomResourcesView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.none) {
                 if isLoading {
-                    HStack(spacing: 10) {
+                    HStack(spacing: Theme.Spacing.lg) {
                         ProgressView()
                         Text("计算中…")
                             .font(AppFont.font(.subheadline))
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(20)
+                    .padding(Theme.Spacing.section)
                 } else {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         if index > 0 {
-                            Divider().padding(.leading, 16)
+                            Divider().padding(.leading, Theme.Spacing.page)
                         }
                         itemRow(item)
                     }
                 }
             }
             .background(Color(uiColor: .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .padding(.horizontal, 16)
-            .padding(.top, 18)
+                        in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.top, Theme.Spacing.page)
             .padding(.bottom, 40)
         }
         .scrollIndicators(.hidden)
@@ -607,8 +607,8 @@ struct CustomResourcesView: View {
     }
 
     private func itemRow(_ item: StorageSpaceManager.CustomResourceItem) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: Theme.Spacing.xl) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text(item.title)
                     .font(AppFont.font(.body, weight: .medium))
                     .foregroundStyle(.primary)
@@ -617,7 +617,7 @@ struct CustomResourcesView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 12)
+            Spacer(minLength: Theme.Spacing.xl)
             Text(StorageSpaceManager.formatBytes(item.byteCount))
                 .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
@@ -629,8 +629,8 @@ struct CustomResourcesView: View {
             .disabled(item.byteCount <= 0)
             .opacity(item.byteCount <= 0 ? 0.35 : 1)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.horizontal, Theme.Spacing.page)
+        .padding(.vertical, Theme.Spacing.xxl)
     }
 
     private func deleteMessage(for item: StorageSpaceManager.CustomResourceItem) -> String {

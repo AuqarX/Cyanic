@@ -1540,12 +1540,12 @@ struct SettingsHeaderIconView: View {
 #endif
         }
         .frame(width: 28, height: 28)
-        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
         .accessibilityHidden(true)
     }
 
     private var placeholder: some View {
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
+        RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous)
             .fill(Theme.accent)
             .overlay {
                 Image(systemName: "music.note")

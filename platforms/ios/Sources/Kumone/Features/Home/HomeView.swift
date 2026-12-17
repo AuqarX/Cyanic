@@ -1791,7 +1791,7 @@ struct HomeView: View {
             ScrollView {
                 // 单个 LazyVStack 直挂 ScrollView（审计 #6）：
                 // 不再 ScrollView > VStack > LazyVStack 嵌套打折。
-                LazyVStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: Theme.Spacing.none) {
                     standardHomeBody(width: proxy.size.width)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1963,17 +1963,17 @@ struct HomeView: View {
             .padding(.horizontal, Theme.Layout.contentInset)
 #endif
         if let sectionError = model.lxSectionError {
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 Image(systemName: "exclamationmark.triangle")
                 Text(sectionError)
                     .font(AppFont.font(.footnote))
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
             }
             .foregroundStyle(.secondary)
-            .padding(12)
-            .mouMaterialBackground(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(Theme.Spacing.xl)
+            .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.top, 6)
+            .padding(.top, Theme.Spacing.sm)
         }
 
         heroCards(width: width)
@@ -1992,26 +1992,26 @@ struct HomeView: View {
                 player.play(tracks: likedSimilarDisplayTracks, source: .none,
                             startAt: track, context: nil)
             }
-            .padding(.top, 14)
+            .padding(.top, Theme.Spacing.xxl)
         } else if likedSectionPending {
             likedSectionPlaceholder
-                .padding(.top, 14)
+                .padding(.top, Theme.Spacing.xxl)
         }
 
         if hasRecommendPlaylists {
             recommendPlaylistsSection
-                .padding(.top, 14)
+                .padding(.top, Theme.Spacing.xxl)
         } else if playlistsSectionPending {
             playlistsSectionPlaceholder
-                .padding(.top, 14)
+                .padding(.top, Theme.Spacing.xxl)
         }
 
         if !followedEntries.isEmpty {
             followedArtistsSection
-                .padding(.top, 14)
+                .padding(.top, Theme.Spacing.xxl)
         } else if followedSectionPending {
             followedSectionPlaceholder
-                .padding(.top, 14)
+                .padding(.top, Theme.Spacing.xxl)
         }
 
         if likedSimilarDisplayTracks.isEmpty, !hasRecommendPlaylists, followedEntries.isEmpty,
@@ -2050,7 +2050,7 @@ struct HomeView: View {
 
     private var likedSectionPlaceholder: some View {
         SkeletonTimelineScope {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "根据你喜爱的歌曲推荐", platforms: [model.activePlatform])
             SkeletonView(cornerRadius: Theme.Radius.standard)
                 .frame(height: 196)
@@ -2062,16 +2062,16 @@ struct HomeView: View {
 
     private var playlistsSectionPlaceholder: some View {
         SkeletonTimelineScope {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "推荐歌单", platforms: [model.activePlatform])
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.Spacing.xl) {
                 ForEach(0..<3, id: \.self) { _ in
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                         SkeletonView()
                             .frame(width: Theme.Layout.cardSize, height: Theme.Layout.cardSize)
-                        SkeletonView(cornerRadius: 4)
+                        SkeletonView(cornerRadius: Theme.Radius.badge)
                             .frame(width: 120, height: 16)
-                        SkeletonView(cornerRadius: 4)
+                        SkeletonView(cornerRadius: Theme.Radius.badge)
                             .frame(width: 80, height: 13)
                     }
                 }
@@ -2079,21 +2079,21 @@ struct HomeView: View {
             .frame(height: 196, alignment: .top)
             .clipped()
             .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.vertical, 4)
+            .padding(.vertical, Theme.Spacing.xs)
         }
         }
     }
 
     private var followedSectionPlaceholder: some View {
         SkeletonTimelineScope {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "关注的歌手", platforms: [model.activePlatform])
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.Spacing.xl) {
                 ForEach(0..<4, id: \.self) { _ in
-                    VStack(spacing: 6) {
+                    VStack(spacing: Theme.Spacing.sm) {
                         SkeletonView(cornerRadius: 42)
                             .frame(width: 84, height: 84)
-                        SkeletonView(cornerRadius: 4)
+                        SkeletonView(cornerRadius: Theme.Radius.badge)
                             .frame(width: 56, height: 12)
                     }
                 }
@@ -2101,7 +2101,7 @@ struct HomeView: View {
             .frame(height: 122, alignment: .top)
             .clipped()
             .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.vertical, 4)
+            .padding(.vertical, Theme.Spacing.xs)
         }
         }
     }
@@ -2172,7 +2172,7 @@ struct HomeView: View {
             }
         }
         .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.vertical, 6)
+        .padding(.vertical, Theme.Spacing.sm)
     }
 
     private var dailyEyebrow: String {
@@ -2219,8 +2219,8 @@ struct HomeView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.trailing, 2)
-                .padding(.bottom, 0)
+                .padding(.trailing, Theme.Spacing.micro)
+                .padding(.bottom, Theme.Spacing.none)
                 .accessibilityLabel(Text(verbatim: "播放每日推荐"))
             }
         }
@@ -2359,7 +2359,7 @@ struct HomeView: View {
     // MARK: - 推荐歌单（私人雷达打头）
 
     private var recommendPlaylistsSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "推荐歌单", platforms: [model.activePlatform]) {
                 NavigationLink(value: Destination.homePlaylistsAll) {
                     Text("查看全部")
@@ -2407,7 +2407,7 @@ struct HomeView: View {
     // MARK: - 关注的歌手
 
     private var followedArtistsSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "关注的歌手", platforms: [model.activePlatform]) {
                 NavigationLink(value: Destination.followedArtistsAll(model.activePlatform)) {
                     Text("查看全部")
@@ -2472,17 +2472,17 @@ struct HomeView: View {
 
 #if os(macOS)
     private var homePlatformPicker: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             Text("首页推荐平台")
                 .font(AppFont.font(.subheadline, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            HStack(spacing: 10) {
+            HStack(spacing: Theme.Spacing.lg) {
                 ForEach(homePlatforms) { platform in
                     Button {
                         selectHomePlatform(platform)
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: Theme.Spacing.sm) {
                             PlatformGlyph(platform: platform, size: 16)
                             // 选中态不用对勾：胶囊变强调色 +
                             // 文字加粗区分（图标随前景色变白）。
@@ -2491,8 +2491,8 @@ struct HomeView: View {
                         }
                         .font(AppFont.font(size: 13, weight: .medium))
                         .foregroundStyle(isHomePlatform(platform) ? .white : .primary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, Theme.Spacing.xxl)
+                        .padding(.vertical, Theme.Spacing.md)
                         .background(isHomePlatform(platform) ? Theme.accent : Color.secondary.opacity(0.12))
                         .clipShape(Capsule())
                     }
@@ -2501,7 +2501,7 @@ struct HomeView: View {
                 }
             }
         }
-        .padding(.top, 4)
+        .padding(.top, Theme.Spacing.xs)
     }
 #endif
 
@@ -2532,7 +2532,7 @@ struct HomeView: View {
         let heartbeatWidth = min(max(rowWidth * 0.42, 136), 164)
         let rowHeight = min(max(rowWidth * 0.40, 136), 156)
         return SkeletonTimelineScope {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.none) {
             VStack(spacing: gap) {
                 SkeletonView(cornerRadius: Theme.Radius.large)
                     .frame(height: rowHeight + 40)
@@ -2544,18 +2544,18 @@ struct HomeView: View {
                 }
             }
             .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.vertical, 6)
+            .padding(.vertical, Theme.Spacing.sm)
 
             if likedSectionApplicable {
                 likedSectionPlaceholder
-                    .padding(.top, 14)
+                    .padding(.top, Theme.Spacing.xxl)
             }
 
             playlistsSectionPlaceholder
-                .padding(.top, 14)
+                .padding(.top, Theme.Spacing.xxl)
 
             followedSectionPlaceholder
-                .padding(.top, 14)
+                .padding(.top, Theme.Spacing.xxl)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -2712,7 +2712,7 @@ struct HeroPlayCard: View {
             // 渐隐交界：上部透明、底部压暗，文字与封面自然交界。
             LinearGradient(colors: [.clear, .black.opacity(0.78)],
                            startPoint: UnitPoint(x: 0.5, y: 0.35), endPoint: .bottom)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 if let eyebrow {
                     Text(verbatim: eyebrow)
                         .font(AppFont.font(size: 11, weight: .medium))
@@ -2732,20 +2732,20 @@ struct HeroPlayCard: View {
             // 真实文案时不交叉淡化、不叠影（每日卡标题、
             // 心动副标题同口径）。
             .transaction { $0.animation = nil }
-            .padding(.leading, 14)
+            .padding(.leading, Theme.Spacing.xxl)
             .padding(.trailing, 58)
-            .padding(.bottom, 12)
+            .padding(.bottom, Theme.Spacing.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
             PlatformGlyph(platform: platform, size: 18)
                 .foregroundStyle(.white)
-                .padding(12)
+                .padding(Theme.Spacing.xl)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             if showsPlayGlyph {
                 Image(systemName: "play.fill")
                     .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(.white)
-                    .padding(.trailing, 18)
-                    .padding(.bottom, 14)
+                    .padding(.trailing, Theme.Spacing.page)
+                    .padding(.bottom, Theme.Spacing.xxl)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
             }
             }
@@ -2775,9 +2775,9 @@ struct HomeSectionHeader<Trailing: View>: View {
     @ViewBuilder var trailing: () -> Trailing
 
     var body: some View {
-        HStack(alignment: .center, spacing: 8) {
+        HStack(alignment: .center, spacing: Theme.Spacing.md) {
             if !platforms.isEmpty {
-                HStack(spacing: 4) {
+                HStack(spacing: Theme.Spacing.xs) {
                     ForEach(platforms) { platform in
                         PlatformGlyph(platform: platform, size: 20)
                             .foregroundStyle(.primary)
@@ -2787,7 +2787,7 @@ struct HomeSectionHeader<Trailing: View>: View {
             Text(title)
                 .font(AppFont.font(.title2, weight: .semibold))
                 .foregroundStyle(.primary)
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
             trailing()
         }
         .padding(.horizontal, Theme.Layout.contentInset)
@@ -2812,13 +2812,13 @@ struct HorizontalShelfRow<Content: View>: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(alignment: .top, spacing: 12) {
+            LazyHStack(alignment: .top, spacing: Theme.Spacing.xl) {
                 edgeInset
                 content()
                 edgeInset
             }
             .frame(height: rowHeight)
-            .padding(.vertical, 4)
+            .padding(.vertical, Theme.Spacing.xs)
         }
         .compatScrollClipDisabled()
     }
@@ -2854,11 +2854,11 @@ struct LikedSimilarTrackRow: View, Equatable {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
+            HStack(spacing: Theme.Spacing.lg) {
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160))
                     .frame(width: 52, height: 52)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                VStack(alignment: .leading, spacing: 1) {
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                     Text(track.name)
                         .font(AppFont.font(size: 15, weight: .medium))
                         .foregroundStyle(isCurrent ? Theme.accent : .primary)
@@ -2868,7 +2868,7 @@ struct LikedSimilarTrackRow: View, Equatable {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
                 if isCurrent {
                     Image(systemName: isPlayingCurrent ? "speaker.wave.2.fill" : "pause.fill")
                         .font(.system(size: 12, weight: .semibold))
@@ -2915,7 +2915,7 @@ struct LikedSimilarPagerSection: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "根据你喜爱的歌曲推荐", platforms: [platform]) {
                 NavigationLink(value: Destination.likedSimilarAll) {
                     Image(systemName: "chevron.right")
@@ -2929,7 +2929,7 @@ struct LikedSimilarPagerSection: View {
             }
             pager
             if displayPages.count > 1 {
-                HStack(spacing: 5) {
+                HStack(spacing: Theme.Spacing.sm) {
                     ForEach(displayPages.indices, id: \.self) { index in
                         Circle()
                             .fill(index == (currentPage ?? 0) ? Color.primary : Color.secondary.opacity(0.35))
@@ -2937,7 +2937,7 @@ struct LikedSimilarPagerSection: View {
                     }
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.top, 2)
+                .padding(.top, Theme.Spacing.micro)
             }
         }
         .task(id: tracks.map(\.playbackKey)) {
@@ -2994,9 +2994,9 @@ struct LikedSimilarPagerSection: View {
     }
 
     private func pageStack(pageWidth: CGFloat) -> some View {
-        LazyHStack(alignment: .top, spacing: 12) {
+        LazyHStack(alignment: .top, spacing: Theme.Spacing.xl) {
             ForEach(Array(displayPages.enumerated()), id: \.offset) { index, pageTracks in
-                VStack(spacing: 0) {
+                VStack(spacing: Theme.Spacing.none) {
                     ForEach(pageTracks, id: \.playbackKey) { track in
                         LikedSimilarTrackRow(
                             track: track,
@@ -3014,7 +3014,7 @@ struct LikedSimilarPagerSection: View {
             }
         }
         .padding(.horizontal, Theme.Layout.contentInset)
-        .padding(.vertical, 2)
+        .padding(.vertical, Theme.Spacing.micro)
     }
 }
 
@@ -3048,7 +3048,7 @@ struct LikedSimilarAllView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(spacing: 0) {
+            LazyVStack(spacing: Theme.Spacing.none) {
                 if !tracks.isEmpty {
                     ForEach(tracks, id: \.playbackKey) { track in
                         LikedSimilarTrackRow(
@@ -3063,7 +3063,7 @@ struct LikedSimilarAllView: View {
                         .equatable()
                     }
                 } else if isLoading {
-                    VStack(spacing: 12) {
+                    VStack(spacing: Theme.Spacing.xl) {
                         ProgressView()
                         Text("正在为你挑选歌曲…")
                             .font(AppFont.font(.subheadline))
@@ -3084,7 +3084,7 @@ struct LikedSimilarAllView: View {
                 PlayerClearanceSpacer()
             }
             .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.vertical, 8)
+            .padding(.vertical, Theme.Spacing.md)
         }
         .navigationTitle("根据你喜爱的歌曲推荐")
         .navigationBarTitleDisplayMode(.inline)
@@ -3268,7 +3268,7 @@ struct HomePlaylistsAllView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.xl) {
                 if hasPlaylists {
                     if isNetEaseHome {
                         CardGrid {
@@ -3287,7 +3287,7 @@ struct HomePlaylistsAllView: View {
                         }
                     }
                 } else if isLoading {
-                    VStack(spacing: 12) {
+                    VStack(spacing: Theme.Spacing.xl) {
                         ProgressView()
                         Text("正在加载推荐歌单…")
                             .font(AppFont.font(.subheadline))
@@ -3308,7 +3308,7 @@ struct HomePlaylistsAllView: View {
                 PlayerClearanceSpacer()
             }
             .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.vertical, 8)
+            .padding(.vertical, Theme.Spacing.md)
         }
         .navigationTitle("推荐歌单")
         .navigationBarTitleDisplayMode(.inline)
@@ -3348,7 +3348,7 @@ struct FollowedArtistsAllView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.none) {
                 if !cachedEntries.isEmpty {
                     ForEach(cachedEntries) { entry in
                         FollowedArtistRow(entry: entry, menuModel: { entry in
@@ -3359,7 +3359,7 @@ struct FollowedArtistsAllView: View {
                         .equatable()
                     }
                 } else if !settled {
-                    VStack(spacing: 12) {
+                    VStack(spacing: Theme.Spacing.xl) {
                         ProgressView()
                         Text("正在加载关注的歌手…")
                             .font(AppFont.font(.subheadline))
@@ -3380,7 +3380,7 @@ struct FollowedArtistsAllView: View {
                 PlayerClearanceSpacer()
             }
             .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.vertical, 8)
+            .padding(.vertical, Theme.Spacing.md)
         }
         .navigationTitle("关注的歌手")
         .navigationBarTitleDisplayMode(.inline)
@@ -3438,15 +3438,15 @@ private struct FollowedArtistRow: View, Equatable {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: Theme.Spacing.none) {
             NavigationLink(value: entry.destination) {
-                HStack(spacing: 12) {
+                HStack(spacing: Theme.Spacing.xl) {
                     CachedAsyncImage(url: entry.avatarURL?.resizedImageURL(256), maxPixelSize: 256)
                         .frame(width: 84, height: 84)
                         .clipShape(Circle())
                         .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
                         .libraryZoomSource(entry.destination.zoomSourceID)
-                    VStack(alignment: .leading, spacing: 1) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                         Text(entry.name)
                             .font(AppFont.font(size: 15, weight: .medium))
                             .foregroundStyle(.primary)
@@ -3456,7 +3456,7 @@ private struct FollowedArtistRow: View, Equatable {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 0)
+                    Spacer(minLength: Theme.Spacing.none)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.tertiary)
@@ -3494,13 +3494,13 @@ struct ArtistCircleCell: View, Equatable {
     }
 
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: Theme.Spacing.sm) {
             CachedAsyncImage(url: avatarURL, maxPixelSize: 256)
                 .frame(width: avatarSize, height: avatarSize)
                 .clipShape(Circle())
                 .overlay(Circle().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
                 .libraryZoomSource(zoomSourceID)
-            VStack(spacing: 1) {
+            VStack(spacing: Theme.Spacing.micro) {
                 Text(name)
                     .font(AppFont.font(size: 12, weight: .medium))
                     .foregroundStyle(.primary)
@@ -3544,12 +3544,12 @@ struct RankedTrackRow: View, Equatable {
         // 参考图行布局（#121 定版）：封面 → 名次 → 歌名/
         // 歌手两行 → 行尾播放键。行主体与播放键同为播放
         // 该行歌曲（队列为该榜曲目），长按菜单挂整行。
-        HStack(spacing: 10) {
+        HStack(spacing: Theme.Spacing.lg) {
             Button(action: action) {
-                HStack(spacing: 10) {
+                HStack(spacing: Theme.Spacing.lg) {
                     CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(256), maxPixelSize: 256)
                         .frame(width: coverSize, height: coverSize)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
                     // 序号数字用 OPPO Sans 4.0 粗体子集
                     // （build126，与详情页序号同口径），
                     // 字高约歌名的 0.84 倍。
@@ -3559,7 +3559,7 @@ struct RankedTrackRow: View, Equatable {
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .frame(width: 28)
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                         Text(track.name)
                             .font(AppFont.font(size: 16, weight: .medium))
                             .foregroundStyle(isCurrent ? Theme.accent : .primary)
@@ -3569,7 +3569,7 @@ struct RankedTrackRow: View, Equatable {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 0)
+                    Spacer(minLength: Theme.Spacing.none)
                 }
                 .contentShape(Rectangle())
             }
@@ -3630,12 +3630,12 @@ struct CoverCardBody: View {
                     .libraryZoomSource(zoomSourceID)
                 if playCount > 0 {
                     PlayCountBadge(count: playCount)
-                        .padding(6)
+                        .padding(Theme.Spacing.sm)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 }
                 if let onPlay {
                     PlayOverlayButton(visible: isHovering, action: onPlay)
-                        .padding(8)
+                        .padding(Theme.Spacing.md)
                 }
             }
 
@@ -3704,7 +3704,7 @@ private struct RotatingCover: View {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 4_000_000_000)
                     guard !Task.isCancelled, urls.count > 1 else { return }
-                    withAnimation(.easeInOut(duration: 0.45)) {
+                    withAnimation(Theme.Animation.emphasis) {
                         index = (index + 1) % urls.count
                     }
                 }

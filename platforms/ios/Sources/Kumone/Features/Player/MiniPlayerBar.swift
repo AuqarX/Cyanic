@@ -331,7 +331,7 @@ private struct MiniPlayerBarContent: View, Equatable {
         CachedAsyncImage(url: artworkURL, animated: false, maxPixelSize: 128)
             .aspectRatio(1, contentMode: .fit)
             .frame(width: artworkSize, height: artworkSize)
-            .clipShape(.rect(cornerRadius: isSidebarForm ? 6 : 7))
+            .clipShape(.rect(cornerRadius: Theme.Radius.small))
             .matchedTransitionSource(
                 id: artworkTransitionID,
                 in: artworkTransitionNamespace
@@ -362,7 +362,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     /// 缓冲指示以小转圈徽标与暂停/播放字形并存，
     /// 不再整键替换为不可点的 ProgressView。
     private var playPauseButton: some View {
-        Button { guardedTap(onTogglePlayPause) } label: {
+        Button { Haptics.tap(); guardedTap(onTogglePlayPause) } label: {
             Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                 .font(controlGlyphFont)
                 .foregroundStyle(ink)
@@ -397,7 +397,7 @@ private struct MiniPlayerBarContent: View, Equatable {
     }
 
     private var nextButton: some View {
-        Button { guardedTap(onNext) } label: {
+        Button { Haptics.tap(); guardedTap(onNext) } label: {
             Image(systemName: "forward.fill")
                 .font(controlGlyphFont)
                 .foregroundStyle(ink)

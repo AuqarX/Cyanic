@@ -72,7 +72,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
             let progress = collapseProgress
             ZStack(alignment: .top) {
                 content
-                    .safeAreaInset(edge: .top, spacing: 0) {
+                    .safeAreaInset(edge: .top, spacing: Theme.Spacing.none) {
                         Color.clear.frame(height: max(0, headerHeight + contentGap - phantom))
                     }
                     .onScrollGeometryChange(
@@ -104,16 +104,16 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     /// 下拉回弹），折叠后淡出。尾随控件不在这里渲染——
     /// 见 trailingBar 单实例。
     private func largeTitle(phantom: CGFloat, progress: CGFloat) -> some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: Theme.Spacing.xl) {
             Text(title)
                 // build130：tab 大标题固定系统苹方粗体，
                 // 豁免导入字体全局覆盖，显眼且与折叠
                 // 小标题同族。
                 .font(AppFont.systemFont(.largeTitle, weight: .bold))
                 .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 12)
+            Spacer(minLength: Theme.Spacing.xl)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Theme.Spacing.page)
         .frame(height: headerHeight)
         .frame(maxWidth: .infinity)
         .offset(y: -phantom - scrollOffset)
@@ -125,7 +125,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     /// 折叠后的小标题栏：居中小标题，毛玻璃底延伸到状态
     /// 栏区并在下沿渐隐（底边不切硬线，内容溶进毛玻璃）。
     private func collapsedBar(statusTop: CGFloat, phantom: CGFloat, progress: CGFloat) -> some View {
-        VStack(spacing: 0) {
+        VStack(spacing: Theme.Spacing.none) {
             Color.clear.frame(height: statusTop)
             Text(title)
                 // build130：折叠小标题与大标题同口径，
@@ -144,7 +144,7 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
             // soft edge）。材质本身再压一层不透明度，整体
             // 更透。
             Rectangle()
-                .fill(.ultraThinMaterial)
+                .fill(Theme.Glass.staticMaterial)
                 .opacity(materialOpacity)
                 .frame(height: statusTop + barHeight + fadeDepth)
                 .mask {
@@ -175,11 +175,11 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
         // 一起下移。
         let largeCenter = headerHeight / 2 - scrollOffset
         let center = largeCenter * (1 - progress) + (barHeight / 2) * progress
-        return HStack(spacing: 12) {
-            Spacer(minLength: 12)
+        return HStack(spacing: Theme.Spacing.xl) {
+            Spacer(minLength: Theme.Spacing.xl)
             trailing()
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Theme.Spacing.page)
         .frame(height: barHeight)
         .frame(maxWidth: .infinity)
         .offset(y: -phantom + center - barHeight / 2)

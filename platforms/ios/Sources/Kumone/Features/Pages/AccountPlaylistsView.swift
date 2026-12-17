@@ -12,14 +12,14 @@ struct NeteaseAccountPlaylistsView: View {
             }
             ForEach(account.userPlaylists) { playlist in
                 NavigationLink(value: Destination.playlist(playlist.id)) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: Theme.Spacing.xl) {
                         CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(160)) {
                             Color.secondary.opacity(0.15)
                         }
                         .frame(width: 52, height: 52)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
                         .libraryZoomSource(Destination.playlist(playlist.id).zoomSourceID)
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                             Text(playlist.name).font(AppFont.font(.body, weight: .semibold)).lineLimit(1)
                             Text("\(playlist.trackCount) 首").font(AppFont.font(.caption)).foregroundStyle(.secondary)
                         }
@@ -87,7 +87,7 @@ struct AccountPlaylistsView: View {
                         .collectionContextMenu(.qqAccountPlaylist(list))
                     }
                 } header: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: Theme.Spacing.md) {
                         PlatformGlyph(platform: .tx, size: 20)
                             .foregroundStyle(.primary)
                         Text("QQ 音乐")
@@ -105,14 +105,14 @@ struct AccountPlaylistsView: View {
     }
 
     private func row(name: String, count: Int, cover: String?, zoomSourceID: String? = nil) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Theme.Spacing.xl) {
             CachedAsyncImage(url: cover?.resizedImageURL(160), animated: false) {
                 Color.secondary.opacity(0.15)
             }
             .frame(width: 52, height: 52)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
             .libraryZoomSource(zoomSourceID)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text(name).font(AppFont.font(.body, weight: .semibold)).lineLimit(1)
                 if count > 0 {
                     Text("\(count) 首").font(AppFont.font(.caption)).foregroundStyle(.secondary)
@@ -265,7 +265,7 @@ struct AccountPlaylistTracksView: View {
                 pageBackground
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                         ZStack(alignment: .top) {
                             DetailCoverHero(
                                 coverURL: heroCoverURL,
@@ -348,7 +348,7 @@ struct AccountPlaylistTracksView: View {
 
     @ViewBuilder
     private var tracksSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             DetailTracksHeader(count: filteredTracks.count)
 
             if isLoading {
@@ -362,7 +362,7 @@ struct AccountPlaylistTracksView: View {
                 if !filter.trimmingCharacters(in: .whitespaces).isEmpty && isLoadingMore {
                     // 曲目渐进补齐未完成（build131）：
                     // 搜索空结果只呈现加载态。
-                    VStack(spacing: 12) {
+                    VStack(spacing: Theme.Spacing.xl) {
                         ProgressView()
                         Text("正在载入全部歌曲…")
                             .font(AppFont.font(size: 14, weight: .medium))
@@ -386,7 +386,7 @@ struct AccountPlaylistTracksView: View {
                     showsBatchDownload: false,
                     progressiveBatchSize: 80
                 )
-                .padding(.horizontal, 6)
+                .padding(.horizontal, Theme.Spacing.sm)
             }
         }
     }
@@ -542,23 +542,23 @@ struct PlatformAccountPlaylists: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
             if isLoggedIn, hasContent {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                     SectionHeader(title: "我的歌单", destination: .platformPlaylistsAll(platform))
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, Theme.Spacing.xxl)
                     ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(alignment: .top, spacing: 16) {
+                        LazyHStack(alignment: .top, spacing: Theme.Spacing.page) {
                             ForEach(qqLists) { list in QQAccountPlaylistCard(list: list) }
                         }
                         .frame(height: Theme.Layout.coverShelfHeight)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, Theme.Spacing.xxl)
+                        .padding(.vertical, Theme.Spacing.md)
                     }
                 }
-                .padding(.vertical, 14)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
-                .clipShape(RoundedRectangle(cornerRadius: 18))
+                .padding(.vertical, Theme.Spacing.xxl)
+                .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             }
         }
         .task(id: "\(platform.rawValue)-\(qqMusic.sessionRevision)") {
@@ -678,17 +678,17 @@ struct PlatformAccountPlaylistsAllView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.none) {
                 PlatformCloudPlaylistsCard(source: cloudSource.key, sourceName: cloudSource.name, items: cloudItems)
-                    .padding(.top, 8)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 16, alignment: .top)], spacing: 18) {
+                    .padding(.top, Theme.Spacing.md)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: Theme.Spacing.page, alignment: .top)], spacing: Theme.Spacing.page) {
                     ForEach(summaries, id: \.id) { summary in
                         QQAccountPlaylistCard(list: QQMusicAPI.AccountPlaylist(
                             id: summary.id, name: summary.name, count: summary.trackCount, coverURL: summary.coverURL))
                     }
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
-                .padding(.top, 8)
+                .padding(.top, Theme.Spacing.md)
                 PlayerClearanceSpacer()
             }
         }

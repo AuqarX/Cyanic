@@ -341,6 +341,17 @@ final class NowPlayingManager {
             true
             #endif
         }()
+        // 切歌分片（#138 P8）：前台时动态封面合成延
+        // 后到出声后分片执行（静态封面已先行发布，
+        // 锁屏不空缺），不与切歌帧抢 CPU；后台口径
+        // 不变（#135：合成后台照常，锁屏是唯一消费
+        // 者）。合成内容、缓存与交付口径不变。
+        if appInForeground {
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled, artworkGeneration == generation,
+                  currentTrack?.playbackKey == track.playbackKey,
+                  settings.lockScreenAnimatedArtworkAutoPlay else { return }
+        }
         var resolved = await DynamicCoverResolver.artworks(
             for: track,
             fallbackImage: image,

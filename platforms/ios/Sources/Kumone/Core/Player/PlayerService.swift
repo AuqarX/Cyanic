@@ -606,23 +606,25 @@ final class PlayerService: ObservableObject {
     }
 
     /// Starts the effective position, keeping the play-next block
-    /// semantics: tapping a queued play-next entry skips the
-    /// entries queued before it; tapping any other row moves the
-    /// pending play-next block to right after the tapped row.
+    /// semantics: tapping a queued play-next entry starts it in
+    /// place — the block entries queued before it stay in the
+    /// queue as the played segment right before the new current
+    /// row, so Previous and tapping them still reach them
+    /// (F4-14, user decision 2026-12-18); tapping any other row
+    /// moves the pending play-next block to right after the
+    /// tapped row.
     private func jumpToEffectivePosition(_ position: Int) {
         guard effectiveOrder.indices.contains(position) else { return }
         var targetPosition = position
         let targetQueueIndex = effectiveOrder[position]
-        if let blockOffset = playNextIndices.firstIndex(of: targetQueueIndex) {
-            if blockOffset > 0 {
-                let skipped = Array(playNextIndices[..<blockOffset])
-                removeQueueEntries(skipped)
-                let removedBefore = skipped.filter { $0 < targetQueueIndex }.count
-                guard let found = effectiveOrder.firstIndex(of: targetQueueIndex - removedBefore) else {
-                    return
-                }
-                targetPosition = found
-            }
+        if playNextIndices.contains(targetQueueIndex) {
+            // Block-internal jump: the block sits contiguously
+            // right after the old current position, so starting
+            // the tapped entry in place leaves the skipped block
+            // entries at positions <= the new current index —
+            // the played segment. startEffectivePosition prunes
+            // them (and the started entry) from the pending
+            // block; nothing leaves the queue.
         } else if !playNextIndices.isEmpty {
             let block = playNextIndices
             var order = effectiveOrder.filter { !block.contains($0) }
@@ -2020,6 +2022,34 @@ final class PlayerService: ObservableObject {
     }
 
     private var preparedNext: PreparedNext?
+    /// 切歌分片错峰（#138 P8）：起播关键路径（解析→
+    /// 出声）先行，非关键同窗任务延后到出声后分片
+    /// 执行，切歌瞬间不与首帧/首声抢主线程与连接池。
+    /// 分片只改调度时机，不改任何任务内容与语义：
+    /// 打卡上报内容、看门狗/预备窗、后台口径不变。
+    /// 时序：出声后 打卡收尾 +350ms → 打卡开始
+    /// +500ms（链内）→ LX 预解析下一首 +700ms →
+    /// 动态封面合成 +1200ms（NowPlayingManager 前
+    /// 台分片）→ 音乐缓存落盘 +1800ms → LX 预解析
+    /// 下下首 +2600ms。
+    private enum TrackChangeSlice {
+        static let scrobbleFinish: Duration = .milliseconds(350)
+        static let scrobbleStart: Duration = .milliseconds(500)
+        static let preResolveNext: Duration = .milliseconds(700)
+        static let musicCache: Duration = .milliseconds(1800)
+        /// 第二片在第一片后追加等待（累计出声后
+        /// 约 +2600ms）。
+        static let preResolveSecond: Duration = .milliseconds(1900)
+        /// 待命探针分片：预备窗剩余充足时探针挂载
+        /// 延后，剩余不足时立即挂载保衔接。
+        static let standbyProbe: Duration = .milliseconds(2500)
+        static let standbyProbeMinRemaining: TimeInterval = 30
+    }
+
+    /// 切歌分片任务（LX 预解析两片）：新切歌取消
+    /// 旧片，防快速连切时旧分片叠加执行。
+    private var trackChangeSliceTask: Task<Void, Never>?
+
     private var preResolveTask: Task<Void, Never>?
     /// playbackKey of the track the in-flight pre-resolve targets.
     private var preResolveTargetKey: String?
@@ -3992,7 +4022,12 @@ final class PlayerService: ObservableObject {
     /// ready direct link instead of resolving at the switch.
     /// Runs on playback start and on every queue mutation; the
     /// service cancels pre-resolves that left the window.
-    private func refreshLXPreResolves() {
+    /// LX 预解析刷新。limitOverride 供切歌分片
+    /// （#138 P8）分两片调用：第一片只暖下一首，
+    /// 第二片补下下首；nil 时按前后台口径（后台
+    /// 只预解析下一首：第 2 首的竞速多源 JS+HTTP
+    /// 突发等切歌后再说，曲末衔接预解析不受影响）。
+    private func refreshLXPreResolves(limitOverride: Int? = nil) {
         let mode = SettingsManager.shared.playbackSourceMode
         guard mode != .official
             || UserDefaults.standard.bool(forKey: "moumusic.vipThirdPartyFallback") else {
@@ -4000,9 +4035,7 @@ final class PlayerService: ObservableObject {
             return
         }
         let currentKey = currentTrack?.playbackKey
-        // 后台只预解析下一首：第 2 首的竞速（多源 JS+HTTP
-        // 突发）等切歌后再说，曲末衔接预解析不受影响。
-        let entries: [(track: Track, quality: String)] = peekUpcomingTracks(limit: isInBackground ? 1 : 2)
+        let entries: [(track: Track, quality: String)] = peekUpcomingTracks(limit: limitOverride ?? (isInBackground ? 1 : 2))
             .filter { track in
                 track.playbackKey != currentKey
                     && DownloadManager.shared.record(for: track) == nil
@@ -4019,6 +4052,31 @@ final class PlayerService: ObservableObject {
             return
         }
         LXUserAPIService.shared.preResolve(entries: entries)
+    }
+
+    /// 切歌后 LX 预解析分片（#138 P8）：出声后第一
+    /// 片只暖下一首（手动跳歌与曲末衔接都先受益），
+    /// 第二片再补下下首。后台口径不变：后台只预解
+    /// 析下一首且立即执行，保曲末衔接预备窗。分片
+    /// 以 generation 守卫，快速连切时旧片不执行；
+    /// 预备窗内的全量预解析（schedulePreResolve）
+    /// 不受分片影响、语义不变。
+    private func scheduleTrackChangePreResolves(generation: Int) {
+        trackChangeSliceTask?.cancel()
+        guard !isInBackground else {
+            refreshLXPreResolves()
+            return
+        }
+        trackChangeSliceTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: TrackChangeSlice.preResolveNext)
+            guard !Task.isCancelled, let self,
+                  generation == self.resolveGeneration else { return }
+            self.refreshLXPreResolves(limitOverride: 1)
+            try? await Task.sleep(for: TrackChangeSlice.preResolveSecond)
+            guard !Task.isCancelled,
+                  generation == self.resolveGeneration else { return }
+            self.refreshLXPreResolves(limitOverride: 2)
+        }
     }
 #endif
 
@@ -4149,11 +4207,13 @@ final class PlayerService: ObservableObject {
         let startedAt = Date()
         preResolveTask = Task { [weak self] in
             guard let self else { return }
-            await self.performPreResolve(next: next, startedAt: startedAt)
+            await self.performPreResolve(next: next, startedAt: startedAt,
+                                         remainingAtStart: remaining)
         }
     }
 
-    private func performPreResolve(next: Track, startedAt: Date) async {
+    private func performPreResolve(next: Track, startedAt: Date,
+                                   remainingAtStart: TimeInterval) async {
         let key = next.playbackKey
         // The next track starts with no per-track override (startPlaying
         // clears it), so its request tier is the settings selection.
@@ -4202,6 +4262,15 @@ final class PlayerService: ObservableObject {
                 // crash), so at consume time the probe is
                 // discarded and the main chain builds a fresh
                 // item from this warmed asset.
+                // 切歌分片（#138 P8）：预备窗剩余充足
+                // 时探针挂载延后分片执行，不与当前曲
+                // 播放帧抢资源；剩余不足时立即挂载保
+                // 衔接。探针内容与消费口径不变。
+                let remainingNow = remainingAtStart
+                    - Date().timeIntervalSince(startedAt)
+                if remainingNow > TrackChangeSlice.standbyProbeMinRemaining {
+                    try? await Task.sleep(for: TrackChangeSlice.standbyProbe)
+                }
                 // Re-check the target after the asset-load await:
                 // a superseded preparation must not attach its
                 // probe over a newer preparation's probe.
@@ -4561,6 +4630,10 @@ final class PlayerService: ObservableObject {
         if !crossfadeStartInFlight { cancelCrossfade() }
         resolveTask?.cancel()
         lyricsTask?.cancel()
+        // 切歌分片（#138 P8）：上一首的未执行分片
+        // 作废，本首出声后重新排片。
+        trackChangeSliceTask?.cancel()
+        trackChangeSliceTask = nil
         let track = track.normalizedForLXPlayback()
         if !preserveTrackQualityOverride {
             trackQualityOverride = nil
@@ -5437,7 +5510,14 @@ final class PlayerService: ObservableObject {
             let cacheProviderLabel = servedByLXProviderLabel
             let cacheSourceLabel = servedBySourceLabel
             let cachePlatform = servedByPlatform
-            Task.detached(priority: .utility) {
+            // 切歌分片（#138 P8）：缓存落盘延后到出声
+            // 后分片执行，不与起播缓冲抢带宽；快速连
+            // 切时已被切走的曲目不再落盘（下次播放
+            // 重新缓存），落盘内容与失败口径不变。
+            Task(priority: .utility) { [weak self] in
+                try? await Task.sleep(for: TrackChangeSlice.musicCache)
+                guard !Task.isCancelled, let self,
+                      generation == self.resolveGeneration else { return }
                 await MusicCacheManager.shared.cacheStream(
                     track: cacheTrack,
                     requestedQuality: cacheRequestedQuality,
@@ -5673,10 +5753,12 @@ final class PlayerService: ObservableObject {
         beginListeningStart(track: track)
 #if os(iOS)
         // Playback is live: warm the LX resolve cache for the
-        // next two queue entries now, so both a manual skip and
-        // the曲末 handoff preparation find the direct link ready
-        // instead of resolving at the switch.
-        refreshLXPreResolves()
+        // next two queue entries, sliced after first audio
+        // (#138 P8) so the resolve races do not compete
+        // with the switch frame; both a manual skip and the
+        // 曲末 handoff preparation still find the direct
+        // link ready instead of resolving at the switch.
+        scheduleTrackChangePreResolves(generation: generation)
 #endif
 
 #if os(macOS)
@@ -6155,6 +6237,11 @@ final class PlayerService: ObservableObject {
         listeningStartTask = Task { [weak self] in
             await previousFinish?.value
             _ = await previousStart?.value
+            // 切歌分片（#138 P8）：打卡开始延后到出声
+            // 后分片执行；与上一首收尾的链式顺序
+            // （先收尾、后开始）与上报内容不变。
+            try? await Task.sleep(for: TrackChangeSlice.scrobbleStart)
+            guard !Task.isCancelled else { return nil }
 #if os(iOS)
             guard let target = await self?.neteaseScrobbleTarget(for: track) else {
                 return nil
@@ -6194,6 +6281,11 @@ final class PlayerService: ObservableObject {
                 ListeningSyncStore.shared.recordFailure()
                 return
             }
+            // 切歌分片（#138 P8）：打卡收尾的网络上报
+            // 延后分片执行（后台任务断言已同步取得、
+            // 睡眠期间保持）；段捕获、待补队列与重试
+            // 口径不变，只改上报时机。
+            try? await Task.sleep(for: TrackChangeSlice.scrobbleFinish)
             guard AccountStore.shared.isLoggedIn else {
                 ListeningSyncStore.shared.markSignedOut()
                 return

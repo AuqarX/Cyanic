@@ -604,7 +604,7 @@ struct CachedAsyncImage<Placeholder: View>: View {
                     .resizable()
                     .aspectRatio(contentMode: .fill)
                     .transition(animated && revealAnimated
-                                ? .opacity.animation(.easeIn(duration: 0.22)) : .identity)
+                                ? .opacity.animation(Theme.Animation.standard) : .identity)
             } else {
                 placeholder()
             }

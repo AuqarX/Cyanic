@@ -120,7 +120,7 @@ struct SettingsView: View {
 #if os(iOS)
     private var settingsHome: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 32) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.huge) {
                 if isAccountRowVisible {
                     accountRow
                 }
@@ -161,8 +161,8 @@ struct SettingsView: View {
                 // 搜索条之上（底部 88 留白避让搜索条）。
                 settingsVersionFooter
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.top, Theme.Spacing.xxl)
             .padding(.bottom, 88)
         }
         .scrollIndicators(.hidden)
@@ -178,7 +178,7 @@ struct SettingsView: View {
         #endif
         .toolbar {
             ToolbarItem(placement: .principal) {
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.md) {
                     appIconImage
                     Text("Cyanic")
                         .font(AppFont.font(.headline))
@@ -199,9 +199,9 @@ struct SettingsView: View {
     /// 登录态变化时卡片即时刷新。
     private var accountRow: some View {
         NavigationLink(value: Destination.accountSync) {
-            HStack(spacing: 16) {
+            HStack(spacing: Theme.Spacing.page) {
                 accountRowAvatar
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                     Text(accountRowInfo.nickname)
                         .font(AppFont.font(.title3, weight: .semibold))
                         .foregroundStyle(.primary)
@@ -212,18 +212,18 @@ struct SettingsView: View {
                         .lineLimit(2)
                 }
                 .layoutPriority(1)
-                Spacer(minLength: 8)
+                Spacer(minLength: Theme.Spacing.md)
                 Image(systemName: "chevron.forward")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.vertical, Theme.Spacing.page)
             .frame(minHeight: 100)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .background(settingsCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
     }
 
     @ViewBuilder
@@ -284,19 +284,19 @@ struct SettingsView: View {
     /// 还原分区：对齐 MeloX 还原卡（标题 .headline、卡片圆角 26、
     /// 说明文字 .footnote 位于卡片下方）。
     private var restoreSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             Text("还原")
                 .font(AppFont.font(.headline))
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 14)
-            VStack(alignment: .leading, spacing: 0) {
+                .padding(.horizontal, Theme.Spacing.xxl)
+            VStack(alignment: .leading, spacing: Theme.Spacing.none) {
                 restoreRow
             }
-            .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .background(settingsCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
             Text("播放、歌词、界面、壁纸与锁屏设置回到默认值")
                 .font(AppFont.font(.footnote))
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, Theme.Spacing.xxl)
         }
     }
 
@@ -304,7 +304,7 @@ struct SettingsView: View {
         Button(role: .destructive) {
             showRestoreConfirm = true
         } label: {
-            HStack(spacing: 14) {
+            HStack(spacing: Theme.Spacing.xxl) {
                 Image(systemName: "arrow.counterclockwise")
                     .font(.title3.weight(.medium))
                     .foregroundStyle(.red)
@@ -312,10 +312,10 @@ struct SettingsView: View {
                 Text("恢复默认设置")
                     .font(AppFont.font(.body, weight: .semibold))
                     .foregroundStyle(.red)
-                Spacer(minLength: 8)
+                Spacer(minLength: Theme.Spacing.md)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.vertical, Theme.Spacing.xxl)
             .frame(minHeight: 60)
             .contentShape(Rectangle())
         }
@@ -324,12 +324,12 @@ struct SettingsView: View {
 
     private func settingsPageRow(_ page: SettingsPage) -> some View {
         NavigationLink(value: page) {
-            HStack(spacing: 14) {
+            HStack(spacing: Theme.Spacing.xxl) {
                 Image(systemName: page.icon)
                     .font(.title3.weight(.medium))
                     .foregroundStyle(Theme.accent)
                     .frame(width: 30)
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     Text(page.title)
                         .font(AppFont.font(.body, weight: .semibold))
                         .foregroundStyle(.primary)
@@ -339,13 +339,13 @@ struct SettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .layoutPriority(1)
-                Spacer(minLength: 8)
+                Spacer(minLength: Theme.Spacing.md)
                 Image(systemName: "chevron.forward")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 13)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.vertical, Theme.Spacing.xxl)
             .frame(minHeight: 68)
             .contentShape(Rectangle())
         }
@@ -357,15 +357,15 @@ struct SettingsView: View {
         _ title: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             Text(title)
                 .font(AppFont.font(.headline))
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 14)
-            VStack(alignment: .leading, spacing: 0) {
+                .padding(.horizontal, Theme.Spacing.xxl)
+            VStack(alignment: .leading, spacing: Theme.Spacing.none) {
                 content()
             }
-            .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .background(settingsCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
         }
     }
 
@@ -402,7 +402,7 @@ struct SettingsView: View {
                 FloatingLyricsSettingsView()
             default:
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 32) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.huge) {
                         pageGroups(page)
                         if !page.groups.contains(where: { isGroupVisible($0) }) {
                             Text("没有找到匹配的设置项")
@@ -412,8 +412,8 @@ struct SettingsView: View {
                                 .padding(.top, 40)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 14)
+                    .padding(.horizontal, Theme.Spacing.page)
+                    .padding(.top, Theme.Spacing.xxl)
                     .padding(.bottom, 88)
                 }
                 .scrollIndicators(.hidden)
@@ -438,7 +438,7 @@ struct SettingsView: View {
     /// 组内容与 iOS 二级页共用同一套构建函数。
     private var settingsMacContent: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 32) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.huge) {
                 ForEach(SettingsPage.allCases) { page in
                     pageGroups(page)
                 }
@@ -453,9 +453,9 @@ struct SettingsView: View {
                 }
                 settingsVersionFooter
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 30)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.top, Theme.Spacing.xxl)
+            .padding(.bottom, Theme.Spacing.huge)
         }
         .scrollIndicators(.hidden)
         .navigationTitle("设置")
@@ -506,18 +506,18 @@ struct SettingsView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         if isGroupVisible(title) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                 Text(title)
                     .font(AppFont.font(.headline))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 14)
-                VStack(alignment: .leading, spacing: 14) {
+                    .padding(.horizontal, Theme.Spacing.xxl)
+                VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
                     content()
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 16)
+                .padding(.horizontal, Theme.Spacing.page)
+                .padding(.vertical, Theme.Spacing.page)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(settingsCardFill, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .background(settingsCardFill, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
             }
         }
     }
@@ -581,6 +581,11 @@ struct SettingsView: View {
             }
 #if os(iOS)
             .pickerStyle(.segmented)
+            .onChange(of: settings.playbackSourceMode) { _, _ in
+                #if os(iOS)
+                Haptics.selection()
+                #endif
+            }
 #endif
             .settingFeedback(of: settings.playbackSourceMode, message: { (mode: PlaybackSourceMode) in
                 "播放来源已切换为\(mode.displayName)"
@@ -631,10 +636,10 @@ struct SettingsView: View {
                 }
             }
             .frame(minHeight: 44)
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                 Text("左右声道")
                     .font(AppFont.font(.subheadline, weight: .semibold))
-                HStack(spacing: 10) {
+                HStack(spacing: Theme.Spacing.lg) {
                     Text("左")
                         .font(AppFont.font(.subheadline, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -676,15 +681,15 @@ struct SettingsView: View {
                         .font(AppFont.font(.subheadline, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
-                HStack(spacing: 0) {
+                HStack(spacing: Theme.Spacing.none) {
                     ForEach(0..<5, id: \.self) { index in
                         Capsule()
                             .fill(Color.secondary.opacity(index == 2 ? 0.9 : 0.45))
                             .frame(width: 1.5, height: index == 2 ? 10 : 6)
-                        if index < 4 { Spacer(minLength: 0) }
+                        if index < 4 { Spacer(minLength: Theme.Spacing.none) }
                     }
                 }
-                .padding(.horizontal, 28)
+                .padding(.horizontal, Theme.Spacing.wide)
                 Text(equalizer.balance > 0.02 ? "偏右" : (equalizer.balance < -0.02 ? "偏左" : "居中"))
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
@@ -775,16 +780,16 @@ struct SettingsView: View {
                 }
             }
         )
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            HStack(spacing: Theme.Spacing.md) {
                 Label(title, systemImage: systemImage)
                     .font(AppFont.font(.body, weight: .medium))
                 if isCurrentNetwork {
                     Text("当前网络")
                         .font(AppFont.font(.caption2, weight: .semibold))
                         .foregroundStyle(Theme.accent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, Theme.Spacing.md)
+                        .padding(.vertical, Theme.Spacing.micro)
                         .background(Theme.accent.opacity(0.14), in: Capsule())
                 }
                 Spacer()
@@ -798,7 +803,7 @@ struct SettingsView: View {
             })
                 .accessibilityLabel(Text(verbatim: title))
                 .accessibilityValue(Text(verbatim: selection.wrappedValue.displayName))
-            HStack(spacing: 0) {
+            HStack(spacing: Theme.Spacing.none) {
                 ForEach(tiers) { tier in
                     Text(tier.shortName)
                         .font(AppFont.font(size: 10, weight: tier == selection.wrappedValue ? .bold : .regular))
@@ -831,7 +836,7 @@ struct SettingsView: View {
                 enabled ? "自动过渡已切换为交叉淡入淡出" : "自动过渡已关闭"
             })
             if player.crossfadeEnabled {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     HStack {
                         Text("淡入淡出时长")
                         Spacer()
@@ -1127,7 +1132,7 @@ struct SettingsView: View {
             Divider()
             Text("自定义壁纸")
                 .font(AppFont.font(.subheadline, weight: .semibold))
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                 wallpaperPicker(
                     title: "浅色模式壁纸",
                     image: backgroundStore.image,
@@ -1221,7 +1226,7 @@ struct SettingsView: View {
             if settings.lockScreenAnimatedArtworkAutoPlay {
                 Toggle("动态封面使用低分辨率", isOn: $settings.lockScreenAnimatedArtworkLowResolution)
                     .settingFeedback(of: settings.lockScreenAnimatedArtworkLowResolution, name: "动态封面使用低分辨率")
-                    .padding(.leading, 12)
+                    .padding(.leading, Theme.Spacing.xl)
             }
         }
     }
@@ -1246,9 +1251,9 @@ struct SettingsView: View {
             NavigationLink {
                 StorageSpaceView()
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: Theme.Spacing.lg) {
                     Label("存储空间", systemImage: "internaldrive")
-                    Spacer(minLength: 8)
+                    Spacer(minLength: Theme.Spacing.md)
                     if !storageTotalText.isEmpty {
                         Text(storageTotalText)
                             .font(AppFont.font(.subheadline))
@@ -1282,7 +1287,7 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.Spacing.xl) {
                 Button {
                     exportDocument = backupStore.prepareExportDocument()
                     isExportingBackup = exportDocument != nil
@@ -1372,7 +1377,7 @@ struct SettingsView: View {
 
     private var generalGroup: some View {
         settingsGroupCard("通用") {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                 Text("主题").font(AppFont.font(.subheadline, weight: .semibold))
                 AppearancePicker(selection: $settings.appearance)
                     .settingFeedback(of: settings.appearance, message: { (appearance: AppAppearance) in
@@ -1380,9 +1385,9 @@ struct SettingsView: View {
                     })
             }
 #if os(iOS)
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                 Text("强调色").font(AppFont.font(.subheadline, weight: .semibold))
-                HStack(spacing: 12) {
+                HStack(spacing: Theme.Spacing.xl) {
                     ForEach(AppAccent.allCases) { accent in
                         Button {
                             let changed = accentRaw != accent.rawValue
@@ -1431,15 +1436,15 @@ struct SettingsView: View {
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+                HStack(spacing: Theme.Spacing.lg) {
                     Image(systemName: "textformat")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Theme.accent)
                         .frame(width: 30, height: 30)
                         .background(Theme.accent.opacity(0.14),
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    VStack(alignment: .leading, spacing: 2) {
+                                    in: RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                    VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                         Text("第三方字体")
                             .font(AppFont.font(.subheadline, weight: .medium))
                         Text(customFontName.isEmpty ? "系统默认" : customFontName)
@@ -1447,7 +1452,7 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 8)
+                    Spacer(minLength: Theme.Spacing.md)
                     if !customFontName.isEmpty {
                         Button("恢复默认") {
                             AppFontStore.shared.clear()
@@ -1466,9 +1471,9 @@ struct SettingsView: View {
                         .font(AppFont.font(.subheadline, weight: .medium))
                         .frame(maxWidth: .infinity, minHeight: 38)
                         .background(Theme.accent.opacity(0.12),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
                         .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous)
                                 .strokeBorder(Theme.accent.opacity(0.22), lineWidth: 0.8)
                         }
                 }
@@ -1922,8 +1927,8 @@ struct SettingsView: View {
         selection: Binding<PhotosPickerItem?>,
         fileFlag: WallpaperScheme
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            HStack(spacing: Theme.Spacing.lg) {
                 Label(title, systemImage: "photo.on.rectangle.angled")
                 Spacer()
                 if image != nil {
@@ -1938,10 +1943,10 @@ struct SettingsView: View {
                     .scaledToFill()
                     .frame(height: 92)
                     .frame(maxWidth: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                     .accessibilityHidden(true)
             }
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 PhotosPicker(selection: selection, matching: .images, photoLibrary: .shared()) {
                     Label("选择图片", systemImage: "photo.badge.plus")
                         .lineLimit(1)
@@ -2031,8 +2036,8 @@ struct SettingsFloatingSearchBar: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.lg) {
+            HStack(spacing: Theme.Spacing.md) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.secondary)
@@ -2053,10 +2058,10 @@ struct SettingsFloatingSearchBar: View {
                     .transition(.opacity)
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, Theme.Spacing.xxl)
             .frame(minHeight: 48)
             .liquidGlass(interactive: true, in: Capsule())
-            .animation(.easeInOut(duration: 0.15), value: query.isEmpty)
+            .animation(Theme.Animation.micro, value: query.isEmpty)
 
             if isFocused || !query.isEmpty {
                 Button("取消") {
@@ -2069,10 +2074,10 @@ struct SettingsFloatingSearchBar: View {
                 .transition(.opacity)
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.bottom, 10)
-        .animation(.easeInOut(duration: 0.2), value: isFocused)
-        .animation(.easeInOut(duration: 0.2), value: query.isEmpty)
+        .padding(.horizontal, Theme.Spacing.page)
+        .padding(.bottom, Theme.Spacing.lg)
+        .animation(Theme.Animation.standard, value: isFocused)
+        .animation(Theme.Animation.standard, value: query.isEmpty)
     }
 }
 #endif

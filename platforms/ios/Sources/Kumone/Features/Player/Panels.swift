@@ -9,14 +9,14 @@ struct LyricsPanel: View {
     @State private var resumeTask: Task<Void, Never>?
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: Theme.Spacing.none) {
             header
             Divider().opacity(0.3)
             content
         }
         .frame(width: 320)
         .frame(maxHeight: .infinity)
-        .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        .compatGlass(interactive: true, flattenOnWallpaper: false, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
@@ -40,8 +40,8 @@ struct LyricsPanel: View {
             }
             .buttonStyle(.pressable)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.horizontal, Theme.Spacing.page)
+        .padding(.vertical, Theme.Spacing.xxl)
     }
 
     @ViewBuilder
@@ -50,7 +50,7 @@ struct LyricsPanel: View {
         if !lines.isEmpty {
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 18) {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.page) {
                         Color.clear.frame(height: 120)
                         ForEach(lines) { line in
                             lyricLine(line, isActive: line.id == player.highlightedLyricID)
@@ -58,11 +58,11 @@ struct LyricsPanel: View {
                         }
                         Color.clear.frame(height: 160)
                     }
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, Theme.Spacing.section)
                 }
                 .onChange(of: player.highlightedLyricID) { id in
                     guard !isUserScrolling, let id else { return }
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                    withAnimation(Theme.Animation.springGentle) {
                         proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: 0.36))
                     }
                 }
@@ -96,10 +96,10 @@ struct LyricsPanel: View {
                 Text(player.lyricsStore.plainText ?? "")
                     .font(AppFont.font(size: 15))
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(20)
+                    .padding(Theme.Spacing.section)
             }
         } else if player.lyricsStore.isLoading {
-            VStack(spacing: 10) {
+            VStack(spacing: Theme.Spacing.lg) {
                 ProgressView().controlSize(.small)
                 Text("歌词加载中…")
                     .font(AppFont.font(size: 12))
@@ -115,7 +115,7 @@ struct LyricsPanel: View {
         Button {
             player.seek(toLyricLine: line)
         } label: {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 if AppSettings.shared.lyricsRomanizationEnabled,
                    let romanization = line.romanization,
                    !romanization.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -141,7 +141,7 @@ struct LyricsPanel: View {
             .blur(radius: isActive ? 0 : 0.3)
         }
         .buttonStyle(.plain)
-        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: isActive)
+        .animation(Theme.Animation.springGentle, value: isActive)
     }
 }
 
@@ -156,21 +156,37 @@ struct QueuePanel: View {
     private var player: PlayerService { PlayerService.shared }
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: Theme.Spacing.none) {
             header
             Divider().opacity(0.3)
             if playback.currentTrack != nil {
                 // 完整队列（#125 不限量）：已播段在当前行
                 // 上方可向上翻看；打开时一次性定位当前行。
+                // F4-05 与播放页队列同步：List .onMove 拖动
+                // 排序 + 长按菜单两方仲裁（长按静止出菜单、
+                // 长按拖动排序），已播行与当前行
+                // moveDisabled 不可拖起，落点守卫在
+                // moveQueueEntries。原 ScrollView 无排序
+                // 能力，两处队列手势口径不一致。
                 ScrollViewReader { proxy in
-                    ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(queue.queueEntries) { entry in
-                                queueRow(entry: entry)
-                            }
+                    List {
+                        ForEach(queue.queueEntries) { entry in
+                            queueRow(entry: entry)
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(EdgeInsets(
+                                    top: Theme.Spacing.micro,
+                                    leading: Theme.Spacing.lg,
+                                    bottom: Theme.Spacing.micro,
+                                    trailing: Theme.Spacing.lg))
+                                .moveDisabled(
+                                    entry.position <= queue.currentQueuePosition)
                         }
-                        .padding(10)
+                        .onMove { player.moveQueueEntries(fromOffsets: $0, toOffset: $1) }
                     }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .scrollIndicators(.hidden)
                     // F4-06：锚点与播放页队列统一 .center；
                     // 大队列目标未物化时首帧后两次重试
                     // （约 0.5 秒窗），任务随面板消失取消。
@@ -191,7 +207,7 @@ struct QueuePanel: View {
         }
         .frame(width: 340)
         .frame(maxHeight: .infinity)
-        .background(.regularMaterial)
+        .background(Theme.Glass.staticMaterial)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
@@ -201,7 +217,7 @@ struct QueuePanel: View {
 
     /// 队列单行（#125 全量队列）：当前行固定 id 供打开时
     /// 一次性定位；已播行不可移除。行构建独立成函数，
-    /// 不在 LazyVStack 内容闭包内写局部声明。
+    /// 不在 List 内容闭包内写局部声明。
     @ViewBuilder
     private func queueRow(entry: QueueEntry) -> some View {
         let isCurrent = entry.position == queue.currentQueuePosition
@@ -245,8 +261,8 @@ struct QueuePanel: View {
             }
             .buttonStyle(.pressable)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.horizontal, Theme.Spacing.page)
+        .padding(.vertical, Theme.Spacing.xxl)
     }
 }
 
@@ -290,12 +306,12 @@ private struct QueueRow: View, Equatable {
             guard !isCurrent else { return }
             onJump()
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: Theme.Spacing.lg) {
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(96), animated: false, maxPixelSize: 96)
                     .frame(width: 36, height: 36)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         Text(track.name)
                             .font(AppFont.font(size: 12.5, weight: .medium))
                             .foregroundStyle(isCurrent ? Theme.accent : .primary)
@@ -307,7 +323,7 @@ private struct QueueRow: View, Equatable {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
                 // F4-18：已收藏红心在尾随簇最左，
                 // 与播放页队列、全软件单曲行同口径。
                 if isFavorite {
@@ -329,8 +345,8 @@ private struct QueueRow: View, Equatable {
                     .buttonStyle(.pressable)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .padding(.horizontal, Theme.Spacing.md)
+            .padding(.vertical, Theme.Spacing.sm)
             .contentShape(Rectangle())
         }
         .buttonStyle(.interactiveRow)

@@ -117,8 +117,8 @@ struct PlatformCloudPlaylistsCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+            HStack(spacing: Theme.Spacing.md) {
                 Label("云端歌单", systemImage: "music.note.list")
                     .font(AppFont.font(.headline))
                 Spacer()
@@ -130,13 +130,13 @@ struct PlatformCloudPlaylistsCard: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 Image(systemName: lastSyncTime == 0 ? "clock" : "checkmark.circle.fill")
                     .foregroundStyle(lastSyncTime == 0 ? Color.secondary : Color.green)
                 Text(lastSyncText)
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
                 Button("刷新") {
                     Task {
                         isRefreshing = true
@@ -157,7 +157,7 @@ struct PlatformCloudPlaylistsCard: View {
             }
             .buttonStyle(.borderedProminent)
         }
-        .padding(16)
+        .padding(Theme.Spacing.page)
         .modifier(PlatformCloudCardBackground(usesSettingsCardStyle: usesSettingsCardStyle))
         .padding(.horizontal, Theme.Layout.contentInset)
         .sheet(isPresented: $showPicker) {
@@ -178,12 +178,11 @@ private struct PlatformCloudCardBackground: ViewModifier {
         if usesSettingsCardStyle {
             content.background(
                 Color(uiColor: .secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 26, style: .continuous)
+                in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous)
             )
         } else {
-            content.mouMaterialBackground(
-                .thinMaterial,
-                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+            content.cyanStaticSurface(
+                in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
             )
         }
     }
@@ -205,8 +204,8 @@ struct PlatformCloudPlaylistPicker: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                     Label("选择要同步的歌单", systemImage: "arrow.down.circle")
                         .font(AppFont.font(.title3, weight: .semibold))
                     Text("只会导入你勾选的歌单。之后应用每次打开都会检查已加入歌单的更新，有变化时自动更新本地副本。")
@@ -214,11 +213,11 @@ struct PlatformCloudPlaylistPicker: View {
                         .foregroundStyle(.secondary)
                 }
 
-                HStack(spacing: 12) {
+                HStack(spacing: Theme.Spacing.xl) {
                     Text("已选择 \(selected.count) / \(items.count)")
                         .font(AppFont.font(.caption, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
+                    Spacer(minLength: Theme.Spacing.none)
                     Button(allSelected ? "取消全选" : "全选") {
                         if allSelected { selected.removeAll() } else { selected = Set(items.map(\.id)) }
                     }
@@ -232,13 +231,13 @@ struct PlatformCloudPlaylistPicker: View {
                         .frame(maxWidth: .infinity, minHeight: 240)
                 }
 
-                VStack(spacing: 8) {
+                VStack(spacing: Theme.Spacing.md) {
                     ForEach(items) { item in row(item) }
                 }
                 PlayerClearanceSpacer()
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 16)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.top, Theme.Spacing.page)
         }
         .scrollIndicators(.hidden)
         .navigationTitle("同步歌单")
@@ -265,13 +264,13 @@ struct PlatformCloudPlaylistPicker: View {
         return Button {
             if isSelected { selected.remove(item.id) } else { selected.insert(item.id) }
         } label: {
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.Spacing.xl) {
                 CachedAsyncImage(url: item.coverURL?.resizedImageURL(128), animated: false)
                     .frame(width: 52, height: 52)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
+                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         Text(item.name)
                             .font(AppFont.font(.body, weight: .semibold))
                             .foregroundStyle(.primary)
@@ -287,15 +286,15 @@ struct PlatformCloudPlaylistPicker: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
                     .foregroundStyle(isSelected ? Theme.accent : .secondary)
                     .frame(width: 44, height: 44)
             }
-            .padding(10)
+            .padding(Theme.Spacing.lg)
             .background(isSelected ? Theme.accent.opacity(0.10) : Color.primary.opacity(0.045),
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         }
         .buttonStyle(.plain)
         .collectionContextMenu(CollectionMenuModel(

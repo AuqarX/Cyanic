@@ -209,9 +209,9 @@ struct LXSourceManagerView: View {
 
     @ViewBuilder
     private func sourceRow(_ source: LXSourceStore.Source) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
+        HStack(spacing: Theme.Spacing.lg) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                HStack(spacing: Theme.Spacing.sm) {
                     statusDot(for: source)
                     Text(source.name)
                         .lineLimit(1)
@@ -237,7 +237,7 @@ struct LXSourceManagerView: View {
                 }
                 updateNoticeView(for: source)
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: Theme.Spacing.md)
             Toggle("", isOn: Binding(
                 get: { lxStore.isEnabled(source.id) },
                 set: { enabled in
@@ -356,7 +356,7 @@ struct LXSourceManagerView: View {
     @ViewBuilder
     private func updateNoticeView(for source: LXSourceStore.Source) -> some View {
         if let notice = lxAPI.sourceUpdateNotices[source.id] {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text(notice.log)
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.orange)
@@ -372,7 +372,7 @@ struct LXSourceManagerView: View {
                 .buttonStyle(.borderless)
             }
         } else if let pending = subscriptions.pendingUpdates[source.id] {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text("\(source.name) \(Self.versionText(pending.newVersion) ?? "新版本") 已发布，请到下载页重新下载并导入。")
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.orange)
@@ -392,7 +392,7 @@ struct LXSourceManagerView: View {
         Section {
             ForEach(subscriptions.subscriptions) { subscription in
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                         Text(subscription.displayName)
                         if let summary = subscription.lastResultSummary {
                             Text(summary)
@@ -401,7 +401,7 @@ struct LXSourceManagerView: View {
                                 .lineLimit(2)
                         }
                     }
-                    Spacer(minLength: 8)
+                    Spacer(minLength: Theme.Spacing.md)
                     Toggle("", isOn: Binding(
                         get: { subscription.isEnabled },
                         set: { subscriptions.setEnabled(subscription.id, enabled: $0) }
@@ -428,7 +428,7 @@ struct LXSourceManagerView: View {
             }
 
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                     Text("定时自动更新音源")
                     Text(subscriptions.autoUpdateEnabled
                          ? "已开启：每 24 小时自动检查并应用更新（App 回到前台与后台唤醒时均可触发）"
@@ -437,7 +437,7 @@ struct LXSourceManagerView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: Theme.Spacing.md)
                 Toggle("", isOn: $subscriptions.autoUpdateEnabled)
                     .settingFeedback(of: subscriptions.autoUpdateEnabled, name: "定时自动更新音源")
                     .labelsHidden()

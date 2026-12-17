@@ -24,17 +24,17 @@ struct QQMusicQRCodeLoginSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 18) {
+            VStack(spacing: Theme.Spacing.page) {
                 Text("使用 QQ 音乐 App 扫码登录")
                     .font(AppFont.font(.title3, weight: .semibold))
-                    .padding(.top, 16)
+                    .padding(.top, Theme.Spacing.page)
 
                 Text("登录只用于同步 QQ 音乐账号资料与歌单。Cookie 仅保存在本机钥匙串，不会显示给网页或上传服务器。")
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, Theme.Spacing.wide)
 
                 qrCard
                 statusView
@@ -46,7 +46,7 @@ struct QQMusicQRCodeLoginSheet: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .padding(.vertical, 12)
+            .padding(.vertical, Theme.Spacing.xl)
             .navigationTitle("QQ 音乐扫码登录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -85,7 +85,7 @@ struct QQMusicQRCodeLoginSheet: View {
 
     private var qrCard: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous)
                 .fill(.white)
                 .frame(width: 272, height: 272)
                 .shadow(color: .black.opacity(0.12), radius: 18, y: 8)
@@ -97,7 +97,7 @@ struct QQMusicQRCodeLoginSheet: View {
                     .frame(width: 232, height: 232)
                     .opacity(phase == .expired ? 0.25 : 1)
             } else if isFailed {
-                VStack(spacing: 10) {
+                VStack(spacing: Theme.Spacing.lg) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 30))
                         .foregroundStyle(Theme.accent)
@@ -109,15 +109,15 @@ struct QQMusicQRCodeLoginSheet: View {
                 ProgressView()
             }
             if phase == .expired || phase == .scanned {
-                VStack(spacing: 8) {
+                VStack(spacing: Theme.Spacing.md) {
                     Image(systemName: phase == .expired ? "arrow.clockwise.circle.fill" : "checkmark.circle.fill")
                         .font(.system(size: 34))
                         .foregroundStyle(phase == .expired ? Theme.accent : .green)
                     Text(phase == .expired ? "二维码已失效" : "已扫码，请在手机上确认")
                         .font(AppFont.font(.subheadline, weight: .semibold))
                 }
-                .padding(16)
-                .mouMaterialBackground(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(Theme.Spacing.page)
+                .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             }
         }
         .accessibilityElement(children: .ignore)

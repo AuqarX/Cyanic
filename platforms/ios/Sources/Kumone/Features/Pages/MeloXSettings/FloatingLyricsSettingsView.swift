@@ -53,7 +53,7 @@ struct FloatingLyricsSettingsView: View {
                     name: L10n.string("ui.settings.floating_lyrics.show_next")
                 )
 
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                     LabeledContent(
                         L10n.string("ui.settings.floating_lyrics.text_size"),
                         value: L10n.percent(preferences.fontScale)

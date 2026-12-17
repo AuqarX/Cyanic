@@ -89,10 +89,10 @@ struct SkeletonCardView: View {
 
     var body: some View {
         SkeletonTimelineScope {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                 SkeletonView().frame(width: size, height: size)
-                SkeletonView(cornerRadius: 4).frame(width: size * 0.8, height: 12)
-                SkeletonView(cornerRadius: 4).frame(width: size * 0.5, height: 10)
+                SkeletonView(cornerRadius: Theme.Radius.badge).frame(width: size * 0.8, height: 12)
+                SkeletonView(cornerRadius: Theme.Radius.badge).frame(width: size * 0.5, height: 10)
             }
         }
     }
@@ -101,9 +101,9 @@ struct SkeletonCardView: View {
 struct SkeletonShelf: View {
     var body: some View {
         SkeletonTimelineScope {
-            VStack(alignment: .leading, spacing: 14) {
-                SkeletonView(cornerRadius: 4).frame(width: 120, height: 20)
-                HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+                SkeletonView(cornerRadius: Theme.Radius.badge).frame(width: 120, height: 20)
+                HStack(spacing: Theme.Spacing.page) {
                     ForEach(0..<6, id: \.self) { _ in
                         SkeletonCardView()
                     }
@@ -170,7 +170,7 @@ struct SectionHeader: View {
     @State private var isHovering = false
 
     private var label: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: Theme.Spacing.xs) {
             Text(title)
                 .font(AppFont.font(.title2, weight: .semibold))
                 .foregroundStyle(.primary)
@@ -215,17 +215,17 @@ struct PlayCountBadge: View {
     let count: Int
 
     var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: Theme.Spacing.xs) {
             Image(systemName: "play.fill")
                 .font(.system(size: 8, weight: .bold))
             Text(Formatters.playCount(count))
                 .font(AppFont.font(size: 10, weight: .semibold))
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3.5)
+        .padding(.horizontal, Theme.Spacing.md)
+        .padding(.vertical, Theme.Spacing.xs)
         .background(.black.opacity(0.35), in: Capsule())
-        .background(.ultraThinMaterial.opacity(0.6), in: Capsule())
+        .background(Theme.Glass.staticMaterial.opacity(0.6), in: Capsule())
     }
 }
 
@@ -244,10 +244,10 @@ struct VIPBadge: View {
         Text(isSVIP ? "SVIP" : "VIP")
             .font(AppFont.font(size: 8.5, weight: .bold))
             .foregroundStyle(tint)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 1)
+            .padding(.horizontal, Theme.Spacing.xs)
+            .padding(.vertical, Theme.Spacing.micro)
             .overlay(
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
                     .stroke(tint.opacity(isSVIP ? 1 : 0.8), lineWidth: 1)
             )
             .fixedSize()
@@ -259,7 +259,7 @@ struct PlatformMembershipBadge: View {
     var title: String = "VIP"
 
     var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: Theme.Spacing.xs) {
             Image(systemName: "crown.fill")
                 .font(.system(size: 8, weight: .bold))
             Text(title)
@@ -272,8 +272,8 @@ struct PlatformMembershipBadge: View {
                 endPoint: .bottom
             )
         )
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
+        .padding(.horizontal, Theme.Spacing.md)
+        .padding(.vertical, Theme.Spacing.xs)
         .background {
             Capsule()
                 .fill(
@@ -316,10 +316,10 @@ struct QualityTag: View {
         Text(text)
             .font(AppFont.font(size: 9, weight: .semibold))
             .foregroundStyle(Theme.accent)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
+            .padding(.horizontal, Theme.Spacing.sm)
+            .padding(.vertical, Theme.Spacing.micro)
             .overlay(
-                RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
                     .stroke(Theme.accent.opacity(0.7), lineWidth: 1)
             )
     }

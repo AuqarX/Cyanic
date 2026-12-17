@@ -27,7 +27,7 @@ struct ImportedPlaylistCover: View {
         ZStack(alignment: .bottomTrailing) {
             CachedAsyncImage(url: covers.indices.contains(index) ? covers[index] : nil, animated: false)
                 .frame(width: size, height: size)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
                 .overlay {
                     if covers.isEmpty {
                         Image(systemName: "music.note.list")
@@ -35,13 +35,13 @@ struct ImportedPlaylistCover: View {
                             .foregroundStyle(Theme.accent)
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
             if let badge = Self.badge(for: playlist) {
                 // 来源角标裸图标：不套圆底/描边圈，靠阴影在
                 // 封面上保持可读。
                 badgeView(badge)
                     .frame(width: 18, height: 18)
-                    .padding(4)
+                    .padding(Theme.Spacing.xs)
             }
         }
         .frame(width: size, height: size)
@@ -182,13 +182,13 @@ struct LikedSongsView: View {
     /// 前景色随背景明暗自适应。
     private var platformChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 ForEach(availableSources) { option in
                     let selected = current == option
                     Button {
                         source = option
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: Theme.Spacing.sm) {
                             if let lx = option.lxPlatform {
                                 PlatformGlyph(platform: lx, size: 16)
                             } else {
@@ -202,8 +202,8 @@ struct LikedSongsView: View {
                         }
                         .font(AppFont.font(size: 13, weight: .medium))
                         .foregroundStyle(selected ? .white : .primary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
+                        .padding(.horizontal, Theme.Spacing.xxl)
+                        .padding(.vertical, Theme.Spacing.lg)
                         .background(
                             selected ? Theme.accent : Color.primary.opacity(0.14),
                             in: Capsule()
@@ -214,7 +214,7 @@ struct LikedSongsView: View {
                     .accessibilityLabel("切换到\(option.rawValue)")
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Theme.Spacing.page)
         }
     }
 
@@ -272,7 +272,7 @@ struct LikedSongsView: View {
                 immersiveBackground
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                         hero(pageWidth: geometry.size.width)
 
                         DetailActionRow(
@@ -403,7 +403,7 @@ struct LikedSongsView: View {
 
     @ViewBuilder
     private var tracksSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             DetailTracksHeader(count: visibleTracks.count)
 
             if (isLoading || (current == .local && !favorites.isLoaded)) && tracks.isEmpty {
@@ -437,7 +437,7 @@ struct LikedSongsView: View {
                     // 官方拉取失败（复核 P3-3）：当前只
                     // 有本地合并部分，无匹配不下结论，
                     // 给失败提示与重试。
-                    VStack(spacing: 10) {
+                    VStack(spacing: Theme.Spacing.lg) {
                         Text(currentFailureMessage)
                             .font(AppFont.font(.subheadline))
                             .foregroundStyle(.secondary)
@@ -446,7 +446,7 @@ struct LikedSongsView: View {
                             .buttonStyle(.borderedProminent)
                     }
                     .frame(maxWidth: .infinity, minHeight: 220)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, Theme.Spacing.page)
                 } else {
                     EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲", subtitle: "试试搜索歌曲名、歌手或专辑")
                         .frame(minHeight: 220)
@@ -455,18 +455,18 @@ struct LikedSongsView: View {
                 if let currentFailureMessage {
                     // 官方拉取失败但本地合并结果可呈现：分区不
                     // 消失，列表上方给失败提示与重试入口。
-                    HStack(spacing: 8) {
+                    HStack(spacing: Theme.Spacing.md) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                         Text(currentFailureMessage)
                             .font(AppFont.font(.footnote))
                             .foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
+                        Spacer(minLength: Theme.Spacing.none)
                         Button("重试") { Task { await load(force: true) } }
                             .font(AppFont.font(.footnote, weight: .semibold))
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, Theme.Spacing.page)
+                    .padding(.vertical, Theme.Spacing.xs)
                 }
                 TrackListView(
                     tracks: visibleTracks,
@@ -476,7 +476,7 @@ struct LikedSongsView: View {
                     showsSummary: false,
                     showsBatchDownload: false
                 )
-                .padding(.horizontal, 6)
+                .padding(.horizontal, Theme.Spacing.sm)
             }
         }
     }
@@ -656,8 +656,8 @@ struct ImportPlaylistSheet: View {
                             if input.isEmpty {
                                 Text("粘贴任意支持平台的歌单链接，或粘贴包含链接的整段文字。也支持其他音乐软件导出的歌单 JSON；网易云和 QQ 歌曲会保留原平台标识，并由已选 LX 音源负责播放。")
                                     .foregroundStyle(.tertiary)
-                                    .padding(.top, 8)
-                                    .padding(.trailing, 8)
+                                    .padding(.top, Theme.Spacing.md)
+                                    .padding(.trailing, Theme.Spacing.md)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .allowsHitTesting(false)
                             }
@@ -789,7 +789,7 @@ struct LocalPlaylistDetailView: View {
                 pageBackground
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                         if let playlist {
                             content(playlist, pageWidth: geometry.size.width)
                         } else {
@@ -902,7 +902,7 @@ struct LocalPlaylistDetailView: View {
     @ViewBuilder
     private func tracksSection(_ playlist: LocalPlaylist) -> some View {
         let filtered = filteredTracks(playlist.tracks)
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             if isSelectingTracks {
                 selectionHeader
             } else {
@@ -929,14 +929,14 @@ struct LocalPlaylistDetailView: View {
                     showsSummary: false,
                     showsBatchDownload: false
                 )
-                .padding(.horizontal, 6)
+                .padding(.horizontal, Theme.Spacing.sm)
             }
         }
     }
 
     /// 多选态标题行：已选计数 + 完成（批量动作在顶栏 … 菜单里）。
     private var selectionHeader: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.md) {
             Text("选择歌曲")
                 .font(AppFont.font(size: 20, weight: .bold))
                 .foregroundStyle(.primary)
@@ -951,7 +951,7 @@ struct LocalPlaylistDetailView: View {
             .font(AppFont.font(size: 15, weight: .semibold))
             .foregroundStyle(Theme.accent)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Theme.Spacing.page)
     }
 
     // MARK: - Cover & metadata

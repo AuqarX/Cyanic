@@ -256,7 +256,7 @@ struct LyricsAnimationSettingsView: View {
         valueText: String,
         feedbackText: @escaping (Double) -> String
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             LabeledContent(title, value: valueText)
             Slider(value: value, in: range, step: step) { editing in
                 if !editing {

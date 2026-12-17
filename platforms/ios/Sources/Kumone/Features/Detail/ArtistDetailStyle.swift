@@ -1,3 +1,4 @@
+import CoreImage
 import SwiftUI
 
 // MARK: - Artist page glass surface
@@ -12,29 +13,10 @@ private struct ArtistGlassModifier<S: Shape>: ViewModifier {
     let interactive: Bool
     let shape: S
 
-    @ViewBuilder
+    // #138 玻璃收一：统一走 compatGlass（回落材质全仓
+    // ultraThinMaterial；原 iOS 回落 regularMaterial 已并轨）。
     func body(content: Content) -> some View {
-        #if os(iOS)
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer {
-                content
-                    .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
-            }
-        } else {
-            content.background(.regularMaterial, in: shape)
-        }
-        #elseif os(macOS)
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer {
-                content
-                    .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
-            }
-        } else {
-            content.background(.ultraThinMaterial, in: shape)
-        }
-        #else
-        content.background(.ultraThinMaterial, in: shape)
-        #endif
+        content.compatGlass(interactive: interactive, flattenOnWallpaper: false, in: shape)
     }
 }
 
@@ -137,7 +119,7 @@ private struct DetailTopBarAnchorModifier: ViewModifier {
 }
 
 extension View {
-    /// 详情页顶栏锚定状态栏顶：与 `.padding(.top, 6)` 叠加
+    /// 详情页顶栏锚定状态栏顶：与 `.padding(.top, Theme.Spacing.sm)` 叠加
     /// 使用，顶栏落在状态栏下方 6pt 的正常行位。
     func detailTopBarAnchored(safeAreaTop: CGFloat) -> some View {
         modifier(DetailTopBarAnchorModifier(safeAreaTop: safeAreaTop))
@@ -292,11 +274,11 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
                         ZStack(alignment: .topLeading) {
                             topBar(progress)
                                 .padding(.top, targetTop - geometry.frame(in: .global).minY)
-                                .padding(.horizontal, 16)
+                                .padding(.horizontal, Theme.Spacing.page)
                                 .frame(width: pageWidth)
                             pullSearchBar
                                 .padding(.top, targetTop - geometry.frame(in: .global).minY + 52)
-                                .padding(.horizontal, 16)
+                                .padding(.horizontal, Theme.Spacing.page)
                                 .frame(width: pageWidth)
                         }
                     } else {
@@ -332,7 +314,7 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
         if let onPullSearch {
             let reveal = min(max((overscroll - 30) / 60, 0), 1)
             Button(action: onPullSearch) {
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.md) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 15, weight: .medium))
                     Text(pullSearchPlaceholder)
@@ -340,7 +322,7 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
                     Spacer()
                 }
                 .foregroundStyle(ink.opacity(0.75))
-                .padding(.horizontal, 14)
+                .padding(.horizontal, Theme.Spacing.xxl)
                 .frame(height: 44)
                 .contentShape(Capsule())
             }
@@ -425,20 +407,187 @@ extension View {
     /// 下拉过冲时大图拉伸放大。只变换大图层本身，标题、
     /// 按钮等控件不参与（只动背景不动控件）。
     func detailHeroParallax() -> some View {
-        modifier(DetailHeroParallaxModifier())
+        modifier(DetailHeroParallaxModifier<EmptyView>(
+            coverURL: nil, blurredContent: nil))
+    }
+
+    /// 带模糊预烘焙的英雄视差（#138 P3）：封面就绪后
+    /// 后台预渲染半径 22 的模糊变体并缓存，滚动帧只
+    /// 做清晰/模糊两层透明度交叉，不再逐帧模糊采样；
+    /// 缓存未命中（首帧、渲染中）回退实时模糊，视觉
+    /// 数值与 #129 定版一致。blurredContent 收到预烘
+    /// 焙位图后须复刻清晰层构图（同帧、同压罩、同
+    /// 融合 mask），两层只差清晰度。
+    func detailHeroParallax<BlurredContent: View>(
+        coverURL: URL?,
+        @ViewBuilder blurredContent: @escaping (PlatformImage) -> BlurredContent
+    ) -> some View {
+        modifier(DetailHeroParallaxModifier(
+            coverURL: coverURL, blurredContent: blurredContent))
     }
 }
+
+/// 英雄区模糊预烘焙缓存（#138 P3）：按封面身份键
+/// （ImageCache 归一键）+ 渲染像素档缓存半径 22
+/// 模糊变体，NSCache 内存上限 48MB、最多 16 条，
+/// 内存压力下系统自动回收。渲染在 utility 后台
+/// 任务完成（Core Image 高斯模糊，等效显示半径
+/// 22pt），滚动路径只查缓存与调透明度。
+final class HeroBlurCache: @unchecked Sendable {
+    static let shared = HeroBlurCache()
+
+    /// #129 定版模糊半径（pt）：预烘焙按显示尺寸
+    /// 换算像素半径，交叉曲线不变。
+    static let blurRadius: CGFloat = 22
+
+    private let cache = NSCache<NSString, PlatformImage>()
+    private let lock = NSLock()
+    private var inflight: [String: Task<PlatformImage?, Never>] = [:]
+    private let context = CIContext(options: [.cacheIntermediates: false])
+
+    private init() {
+        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.countLimit = 16
+    }
+
+    /// 缓存键：封面身份键 + 渲染长边像素档（64px
+    /// 取整封顶 1600），同封面同档只渲染一份。
+    func key(for url: URL, displaySize: CGSize, scale: CGFloat) -> String {
+        let identity = ImageCache.shared.identityKey(for: url, maxPixelSize: 1024)
+        let longEdge = Self.renderLongEdge(displaySize: displaySize, scale: scale)
+        return "\(identity)|heroBlur22|\(longEdge)"
+    }
+
+    func cachedImage(forKey key: String) -> PlatformImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    /// 后台预渲染：同键在途任务合并，渲染完成入
+    /// 缓存。源图经 ImageCache 取 1024 档（与英雄
+    /// 清晰层同源同档，下载去重）。
+    func prepare(url: URL, displaySize: CGSize, scale: CGFloat) async -> PlatformImage? {
+        let key = key(for: url, displaySize: displaySize, scale: scale)
+        if let hit = cachedImage(forKey: key) { return hit }
+        let task: Task<PlatformImage?, Never> = lock.withLock {
+            if let existing = inflight[key] { return existing }
+            let created = Task.detached(priority: .utility) { [self] in
+                await render(url: url, displaySize: displaySize, scale: scale, key: key)
+            }
+            inflight[key] = created
+            return created
+        }
+        let image = await task.value
+        lock.withLock { inflight[key] = nil }
+        return image
+    }
+
+    private func render(url: URL, displaySize: CGSize, scale: CGFloat,
+                        key: String) async -> PlatformImage? {
+        guard let source = await ImageCache.shared.image(for: url, maxPixelSize: 1024),
+              let cgSource = source.cgImageRef else { return nil }
+        var ciImage = CIImage(cgImage: cgSource)
+        #if os(iOS)
+        ciImage = ciImage.oriented(source.imageOrientation.cgOrientation)
+        #endif
+        let displayLongEdge = max(displaySize.width, displaySize.height)
+        guard displayLongEdge > 0 else { return nil }
+        let targetLongEdge = CGFloat(Self.renderLongEdge(displaySize: displaySize, scale: scale))
+        let sourceLongEdge = max(ciImage.extent.width, ciImage.extent.height)
+        guard sourceLongEdge > 0 else { return nil }
+        if sourceLongEdge > targetLongEdge {
+            let factor = targetLongEdge / sourceLongEdge
+            ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: factor, y: factor))
+        }
+        // 等效半径：22pt 占显示长边的比例不变，
+        // 换算到渲染像素空间。
+        let radiusPx = Self.blurRadius * targetLongEdge / displayLongEdge
+        let blurred = ciImage.clampedToExtent()
+            .applyingFilter("CIGaussianBlur",
+                            parameters: [kCIInputRadiusKey: NSNumber(value: Double(radiusPx))])
+            .cropped(to: ciImage.extent)
+        guard let cgOutput = context.createCGImage(blurred, from: ciImage.extent) else {
+            return nil
+        }
+        #if os(iOS)
+        let image = PlatformImage(cgImage: cgOutput, scale: scale, orientation: .up)
+        #else
+        let image = PlatformImage(
+            cgImage: cgOutput,
+            size: NSSize(width: cgOutput.width, height: cgOutput.height))
+        #endif
+        cache.setObject(image, forKey: key as NSString,
+                        cost: cgOutput.width * cgOutput.height * 4)
+        return image
+    }
+
+    private static func renderLongEdge(displaySize: CGSize, scale: CGFloat) -> Int {
+        let raw = max(displaySize.width, displaySize.height) * max(scale, 1)
+        let bucketed = Int(ceil(raw / 64)) * 64
+        return min(max(bucketed, 256), 1600)
+    }
+}
+
+#if os(iOS)
+private extension UIImage.Orientation {
+    var cgOrientation: CGImagePropertyOrientation {
+        switch self {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
+    }
+}
+#endif
 
 /// 滚动进度只活在本修饰符内部 @State（#120 性能口径）：
 /// 每帧只重算大图子树（图层变换），页面 body 与曲目列表
 /// 不随滚动帧重算；背景层已 drawingGroup 栅格化，不重绘。
-private struct DetailHeroParallaxModifier: ViewModifier {
+private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
+    /// 预烘焙封面身份（#138 P3）：nil 时恒走实时
+    /// 模糊（无封面英雄区）。
+    let coverURL: URL?
+    /// 预烘焙位图构图：调用方复刻清晰层帧、压罩
+    /// 与融合 mask，滚动帧只调本层透明度。
+    let blurredContent: ((PlatformImage) -> BlurredContent)?
+
+    // Reduce Motion（#138 G8）：开时大图只随内容直滚，
+    // 视差位移、缩放与模糊交叉全部关停，仅保留溶入
+    // 背景的透明度交叉（位置驱动、无自主运动）。
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
     /// 大图在滚动坐标系中的当前上沿与静止基线之差驱动
     /// 全部变换；基线在首帧量得（大图静止位置），与页面
     /// 顶部 inset 补偿无关。
     @State private var minY: CGFloat?
     @State private var baseline: CGFloat?
     @State private var height: CGFloat = 0
+    @State private var width: CGFloat = 0
+    /// 预烘焙模糊变体与其缓存键：键不匹配当前封面
+    /// 与尺寸档时不使用（回退实时模糊），防换封面
+    /// 后旧图串帧。
+    @State private var prebaked: PlatformImage?
+    @State private var prebakedKey: String?
+
+    private var blurKey: String? {
+        guard let coverURL, width > 0, height > 0 else { return nil }
+        return HeroBlurCache.shared.key(
+            for: coverURL,
+            displaySize: CGSize(width: width, height: height),
+            scale: displayScale)
+    }
+
+    private var usablePrebaked: PlatformImage? {
+        guard let prebaked, let blurKey, prebakedKey == blurKey else {
+            return nil
+        }
+        return prebaked
+    }
 
     private var delta: CGFloat {
         guard let minY, let baseline else { return 0 }
@@ -466,9 +615,10 @@ private struct DetailHeroParallaxModifier: ViewModifier {
     private var fadeProgress: CGFloat { smooth((scrollFraction - 0.35) / 0.25) }
 
     /// 模糊交叉进度：12% 图高起、37% 时全糊。
-    private var blurProgress: CGFloat { smooth((scrollFraction - 0.12) / 0.25) }
+    private var blurProgress: CGFloat { reduceMotion ? 0 : smooth((scrollFraction - 0.12) / 0.25) }
 
     private var scale: CGFloat {
+        if reduceMotion { return 1 }
         if delta > 0 {
             // 下拉过冲：量测过冲 125pt 时缩放比 1.10
             // （字母高 117→129pt），斜率约 0.35/图高。
@@ -480,6 +630,7 @@ private struct DetailHeroParallaxModifier: ViewModifier {
     }
 
     private var offsetY: CGFloat {
+        if reduceMotion { return 0 }
         // 视差补偿 0.35：大图中心以内容 65% 速度移动
         // （上滑与过冲同口径，量测中心位移比 0.63–0.66），
         // 上滑补偿封顶 25% 图高。
@@ -504,20 +655,48 @@ private struct DetailHeroParallaxModifier: ViewModifier {
                     if abs(height - frame.height) > 0.5 {
                         height = frame.height
                     }
+                    if abs(width - frame.width) > 0.5 {
+                        width = frame.width
+                    }
                 }
-                // 清晰层与模糊层交叉：模糊半径固定 22
-                // 只渲染一次，滚动帧只调两层不透明度
-                // （图层合成），不逐帧重算模糊。清晰层
-                // 不透明度先挂在本体上，模糊层走 overlay
-                // 独立不透明度，两层同乘 (1 - fadeProgress)
-                // 溶入背景。
+                // 清晰层与模糊层交叉（#138 P3 预烘焙）：
+                // 模糊变体封面就绪后后台预渲染并缓存，
+                // 滚动帧只调两层不透明度（图层合成），
+                // 不逐帧模糊采样；缓存未命中回退实时
+                // 模糊（半径 22 不变）。清晰层不透明度
+                // 挂本体，模糊层走 overlay 独立不透明
+                // 度，两层同乘 (1 - fadeProgress) 溶入
+                // 背景。静止时模糊进度为零，模糊层不
+                // 挂载，首帧无额外图层成本。
                 .opacity((1 - blurProgress) * (1 - fadeProgress))
                 .overlay {
-                    content
-                        .blur(radius: 22)
+                    if blurProgress > 0.001 {
+                        Group {
+                            if let usablePrebaked, let blurredContent {
+                                blurredContent(usablePrebaked)
+                            } else {
+                                content.blur(radius: HeroBlurCache.blurRadius)
+                            }
+                        }
                         .opacity(blurProgress * (1 - fadeProgress))
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
+                    }
+                }
+                .task(id: blurKey) {
+                    guard let coverURL, let blurKey else { return }
+                    if let hit = HeroBlurCache.shared.cachedImage(forKey: blurKey) {
+                        prebaked = hit
+                        prebakedKey = blurKey
+                        return
+                    }
+                    let size = CGSize(width: width, height: height)
+                    let scale = displayScale
+                    guard let image = await HeroBlurCache.shared.prepare(
+                        url: coverURL, displaySize: size, scale: scale),
+                        !Task.isCancelled else { return }
+                    prebaked = image
+                    prebakedKey = blurKey
                 }
                 .scaleEffect(scale, anchor: .center)
                 .offset(y: offsetY)
@@ -950,7 +1129,8 @@ struct ArtistFusedBackground: View {
         // 顶部不留白边；内容层与顶栏不受影响、留在安全区内。
         .ignoresSafeArea()
         .allowsHitTesting(false)
-        .animation(.easeInOut(duration: 0.5), value: colors)
+        .gatedAnimation(Theme.Animation.emphasis, value: colors)
+        .gatedAnimation(Theme.Animation.emphasis, value: isLight)
         .task(id: imageURL) {
             colors = .fallback
             isLight = false
@@ -965,10 +1145,10 @@ struct ArtistFusedBackground: View {
             guard let image = await ImageCache.shared.image(for: imageURL),
                   !Task.isCancelled else { return }
             let palette = ArtworkPalette.extract(from: image, cacheKey: imageURL.absoluteString)
-            withAnimation(.easeInOut(duration: 0.5)) {
-                colors = palette
-                isLight = palette.isLight
-            }
+            // 动画由视图层 gatedAnimation 驱动（Reduce
+            // Motion 开时近瞬时），此处只赋值。
+            colors = palette
+            isLight = palette.isLight
         }
     }
 }
@@ -1039,7 +1219,7 @@ struct ArtistHeroView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             photo
-            VStack(spacing: 8) {
+            VStack(spacing: Theme.Spacing.md) {
                 // build129 联动时序：大名连续形变收进
                 // 顶栏标题位（实际字号→15pt，#137 C3
                 // 按 minimumScaleFactor 实际缩放标定），
@@ -1077,7 +1257,7 @@ struct ArtistHeroView: View {
                     }
                     .detailHeroTitleMorph(targetScale: nameMorphTargetScale)
                 if (subtitle?.isEmpty == false) || (detailLine?.isEmpty == false) {
-                    VStack(spacing: 8) {
+                    VStack(spacing: Theme.Spacing.md) {
                         if let subtitle, !subtitle.isEmpty {
                             Text(subtitle)
                                 .font(AppFont.font(size: 14, weight: .medium))
@@ -1093,11 +1273,11 @@ struct ArtistHeroView: View {
                     .detailHeroFade(startY: 240, endY: 175, lift: 6)
                 }
                 heroButtonRow
-                    .padding(.top, 10)
+                    .padding(.top, Theme.Spacing.lg)
                     .detailHeroFade(startY: 300, endY: 215, lift: 10)
             }
             .frame(width: max(0, min(620, width) - 48))
-            .padding(.horizontal, 24)
+            .padding(.horizontal, Theme.Spacing.wide)
             .padding(.bottom, 30)
         }
         .frame(width: width, height: photoHeight)
@@ -1124,59 +1304,86 @@ struct ArtistHeroView: View {
                 .frame(width: width, height: photoHeight)
                 .clipped()
 
-                // 顶部压罩保证状态栏/顶栏可读，底部再压一层
-                // 让大名和玻璃圆钮从照片里浮出来；压罩色随
-                // 照片明暗自适应（浅照片罩白、深照片罩黑），
-                // 不再一律压黑把浅色照片底部弄脏。
-                LinearGradient(
-                    stops: [
-                        .init(color: scrim.opacity(0.30), location: 0),
-                        .init(color: .clear, location: 0.30),
-                        .init(color: .clear, location: 0.54),
-                        .init(color: scrim.opacity(0.42), location: 1)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-
-                // 左右边缘轻微压罩，照片两侧也和背景融合。
-                LinearGradient(
-                    stops: [
-                        .init(color: scrim.opacity(0.18), location: 0),
-                        .init(color: .clear, location: 0.16),
-                        .init(color: .clear, location: 0.84),
-                        .init(color: scrim.opacity(0.18), location: 1)
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
+                photoScrims
             }
             .frame(width: width, height: photoHeight)
             .clipped()
             // 照片与压暗渐变整组一起渐隐：任何一层单独
             // 留下硬下边缘，都会在 Hero 与内容区之间
             // 形成一条看得见的分界线。
-            .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.55),
-                        .init(color: .black.opacity(0.45), location: 0.78),
-                        .init(color: .clear, location: 1)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
+            .mask { photoMask }
             .contentShape(Rectangle())
             // build128 滚动视差：只变换照片层，上滑缩小
             // 淡入固定背景、下拉过冲拉伸；大名与三圆钮
             // 在外层 ZStack，不随照片变换（只动背景
-            // 不动控件）。
-            .detailHeroParallax()
+            // 不动控件）。模糊层走预烘焙变体（#138
+            // P3），构图与清晰层同帧同压罩同 mask。
+            .detailHeroParallax(coverURL: imageURL) { blurred in
+                ZStack {
+                    Image(platformImage: blurred)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: width, height: photoHeight)
+                        .clipped()
+
+                    photoScrims
+                }
+                .frame(width: width, height: photoHeight)
+                .clipped()
+                .mask { photoMask }
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel("查看艺人封面")
+    }
+
+    /// 照片压罩组：顶部压罩保证状态栏/顶栏可读，
+    /// 底部再压一层让大名和玻璃圆钮从照片里浮出
+    /// 来；压罩色随照片明暗自适应（浅照片罩白、
+    /// 深照片罩黑），不再一律压黑把浅色照片底部
+    /// 弄脏。左右边缘轻微压罩，照片两侧也和背景
+    /// 融合。清晰层与预烘焙模糊层共用同一组，
+    /// 两层只差清晰度（#138 P3）。
+    private var photoScrims: some View {
+        Group {
+            LinearGradient(
+                stops: [
+                    .init(color: scrim.opacity(0.30), location: 0),
+                    .init(color: .clear, location: 0.30),
+                    .init(color: .clear, location: 0.54),
+                    .init(color: scrim.opacity(0.42), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            LinearGradient(
+                stops: [
+                    .init(color: scrim.opacity(0.18), location: 0),
+                    .init(color: .clear, location: 0.16),
+                    .init(color: .clear, location: 0.84),
+                    .init(color: scrim.opacity(0.18), location: 1)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+    }
+
+    /// 照片底部融合 mask：下半部 alpha 渐隐融进
+    /// ArtistFusedBackground。清晰层与预烘焙模糊
+    /// 层共用（#138 P3）。
+    private var photoMask: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .black, location: 0),
+                .init(color: .black, location: 0.55),
+                .init(color: .black.opacity(0.45), location: 0.78),
+                .init(color: .clear, location: 1)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 
     /// 三圆钮行：26 上放进 GlassEffectContainer，三颗原生玻璃
@@ -1288,7 +1495,7 @@ struct ArtistSectionTitle: View {
     var destination: Destination? = nil
 
     private var label: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: Theme.Spacing.xs) {
             Text(title)
                 .font(AppFont.font(size: 22, weight: .bold))
                 .foregroundColor(ink)
@@ -1300,7 +1507,7 @@ struct ArtistSectionTitle: View {
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.xs) {
             if let destination {
                 NavigationLink(value: destination) { label }
                     .buttonStyle(.plain)
@@ -1337,7 +1544,7 @@ struct DetailAllCountBar: View {
         .foregroundStyle(ink)
         .frame(maxWidth: .infinity)
         .padding(.vertical, 11)
-        .background(.ultraThinMaterial, in: Capsule())
+        .compatGlass(interactive: true, flattenOnWallpaper: false, in: Capsule())
         .overlay(Capsule().strokeBorder(ink.opacity(0.14), lineWidth: 0.8))
         .contentShape(Capsule())
     }
@@ -1362,16 +1569,16 @@ struct ArtistLatestReleaseCard: View {
 
     var body: some View {
         NavigationLink(value: Destination.album(album.id)) {
-            HStack(spacing: 14) {
+            HStack(spacing: Theme.Spacing.xxl) {
                 CachedAsyncImage(url: album.picUrl?.resizedImageURL(256))
                     .frame(width: 96, height: 96)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous)
                             .strokeBorder(ink.opacity(0.12), lineWidth: 0.8)
                     )
                     .libraryZoomSource(Destination.album(album.id).zoomSourceID)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     Text("最新发行")
                         .font(AppFont.font(size: 12, weight: .semibold))
                         .foregroundColor(ink.opacity(0.62))
@@ -1391,15 +1598,15 @@ struct ArtistLatestReleaseCard: View {
                             .foregroundColor(ink.opacity(0.62))
                     }
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(ink.opacity(0.45))
             }
-            .padding(14)
-            .background(ink.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .padding(Theme.Spacing.xxl)
+            .background(ink.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(ink.opacity(0.08), lineWidth: 0.8)
             )
             .contentShape(Rectangle())
@@ -1433,12 +1640,12 @@ struct ArtistAlbumShelfCard: View {
 
     var body: some View {
         NavigationLink(value: Destination.album(album.id)) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                 CachedAsyncImage(url: album.picUrl?.resizedImageURL(384))
                     .frame(width: size, height: size)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
                             .strokeBorder(ink.opacity(0.10), lineWidth: 0.8)
                     )
                     .shadow(color: .black.opacity(0.25), radius: 10, y: 6)
@@ -1485,7 +1692,7 @@ struct ArtistInfoSheet: View {
     var body: some View {
         NavigationView {
             ScrollView {
-                VStack(spacing: 14) {
+                VStack(spacing: Theme.Spacing.xxl) {
                     CachedAsyncImage(url: imageURL)
                         .frame(width: 110, height: 110)
                         .clipShape(Circle())
@@ -1505,13 +1712,13 @@ struct ArtistInfoSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     Divider()
-                        .padding(.vertical, 4)
+                        .padding(.vertical, Theme.Spacing.xs)
                     Text(brief?.isEmpty == false ? brief! : String(localized: "暂无艺人简介"))
                         .font(AppFont.font(size: 15))
                         .lineSpacing(5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(24)
+                .padding(Theme.Spacing.wide)
             }
             .navigationTitle("艺人简介")
             #if os(iOS)
@@ -1592,7 +1799,7 @@ struct ArtistTopBar: View {
     @FocusState private var searchFocused: Bool
     @Namespace private var glassNamespace
 
-    private var spring: Animation { .spring(response: 0.45, dampingFraction: 0.85) }
+    private var spring: Animation { Theme.Animation.springGentle }
 
     var body: some View {
         // 渐隐背景挂 .background（不参与布局尺寸）：旧实现
@@ -1633,7 +1840,7 @@ struct ArtistTopBar: View {
         let fadeDepth: CGFloat = 52
         let totalHeight = topExtension + 44 + fadeDepth
         return Rectangle()
-            .fill(.ultraThinMaterial.opacity(0.55))
+            .fill(Theme.Glass.staticMaterial.opacity(0.55))
             .frame(width: pageWidth, height: totalHeight)
             .mask {
                 LinearGradient(
@@ -1675,7 +1882,7 @@ struct ArtistTopBar: View {
             .multilineTextAlignment(.center)
             .lineSpacing(1)
             .frame(maxWidth: .infinity)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, Theme.Spacing.md)
             // #137 C1：上报自身全局中心，英雄标题形变
             // 以此为落点（自由空间中心与屏幕中心差
             // 约 43pt，双中心在此合一）。
@@ -1696,8 +1903,8 @@ struct ArtistTopBar: View {
 
     @available(iOS 26.0, macOS 26.0, *)
     private var nativeTopBar: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 10) {
+        GlassEffectContainer(spacing: Theme.Spacing.lg) {
+            HStack(spacing: Theme.Spacing.lg) {
                 if searchExpanded {
                     nativeSearchField
                     nativeCloseSearchButton
@@ -1741,7 +1948,7 @@ struct ArtistTopBar: View {
     /// 展开。三个控件各 44×44 命中区、互不串扰。
     @available(iOS 26.0, macOS 26.0, *)
     private var nativeActionCapsule: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: Theme.Spacing.none) {
             nativeSearchButton
             nativeShareButton
             Menu {
@@ -1780,7 +1987,7 @@ struct ArtistTopBar: View {
 
     @available(iOS 26.0, macOS 26.0, *)
     private var nativeSearchField: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.md) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(ink.opacity(0.85))
@@ -1797,7 +2004,7 @@ struct ArtistTopBar: View {
                 .textInputAutocapitalization(.never)
                 #endif
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, Theme.Spacing.xxl)
         .frame(maxWidth: .infinity)
         .frame(height: 44)
         .glassEffect(.regular.interactive(), in: Capsule())
@@ -1883,7 +2090,7 @@ struct ArtistTopBar: View {
                     .onTapGesture { closeMenu() }
             }
 
-            VStack(alignment: .trailing, spacing: 10) {
+            VStack(alignment: .trailing, spacing: Theme.Spacing.lg) {
                 bar
                 if showMenu {
                     menuCard
@@ -1898,7 +2105,7 @@ struct ArtistTopBar: View {
     }
 
     private var bar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Theme.Spacing.lg) {
             if searchExpanded {
                 searchField
                 closeSearchButton
@@ -1913,7 +2120,7 @@ struct ArtistTopBar: View {
         }
         .frame(height: 44)
         .animation(spring, value: searchExpanded)
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showMenu)
+        .animation(Theme.Animation.springStandard, value: showMenu)
     }
 
     private var closeSearchButton: some View {
@@ -1948,11 +2155,11 @@ struct ArtistTopBar: View {
     /// 同装一个玻璃胶囊；点搜索整栏换成搜索条（原展开
     /// 行为），取消收回胶囊。
     private var actionCapsule: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: Theme.Spacing.none) {
             searchButton
             shareButton
             Button {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                withAnimation(Theme.Animation.springStandard) {
                     showMenu.toggle()
                 }
             } label: {
@@ -1989,7 +2196,7 @@ struct ArtistTopBar: View {
     }
 
     private var searchField: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.md) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundColor(ink.opacity(0.85))
@@ -2006,8 +2213,8 @@ struct ArtistTopBar: View {
                 .textInputAutocapitalization(.never)
                 #endif
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 14)
+        .padding(.leading, Theme.Spacing.xxl)
+        .padding(.trailing, Theme.Spacing.xxl)
         .frame(maxWidth: .infinity)
         .frame(height: 44)
         .artistGlass(interactive: true, in: Capsule())
@@ -2045,13 +2252,13 @@ struct ArtistTopBar: View {
     }
 
     private var menuCard: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: Theme.Spacing.none) {
             ForEach(menuItems) { item in
                 if item.showsDividerBefore {
                     Divider()
                         .overlay(ink.opacity(0.14))
                         .padding(.horizontal, 22)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, Theme.Spacing.sm)
                 }
                 Group {
                     if let destination = item.destination {
@@ -2074,22 +2281,22 @@ struct ArtistTopBar: View {
                 .opacity(item.isEnabled ? 1 : 0.45)
             }
         }
-        .padding(.vertical, 10)
+        .padding(.vertical, Theme.Spacing.lg)
         .frame(width: min(320, max(240, pageWidth - 32)))
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
         .background(
             ink.opacity(0.06),
-            in: RoundedRectangle(cornerRadius: 28, style: .continuous)
+            in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous)
                 .strokeBorder(ink.opacity(0.14), lineWidth: 0.8)
         )
         .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
     }
 
     private func menuRowLabel(_ item: ArtistMenuItem) -> some View {
-        HStack(spacing: 16) {
+        HStack(spacing: Theme.Spacing.page) {
             Image(systemName: item.systemImage)
                 .font(.system(size: 19, weight: .medium))
                 .foregroundColor(Theme.accent)
@@ -2097,7 +2304,7 @@ struct ArtistTopBar: View {
             Text(item.title)
                 .font(AppFont.font(size: 17))
                 .foregroundColor(item.isDestructive ? .red : ink)
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
         }
         .padding(.horizontal, 22)
         .frame(height: 54)
@@ -2106,7 +2313,7 @@ struct ArtistTopBar: View {
 
     private func closeMenu() {
         guard showMenu else { return }
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+        withAnimation(Theme.Animation.springStandard) {
             showMenu = false
         }
     }
@@ -2159,7 +2366,7 @@ struct ArtistAllSongsView: View {
     var body: some View {
         ZStack {
             ScrollView {
-                LazyVStack(spacing: 0) {
+                LazyVStack(spacing: Theme.Spacing.none) {
                     HStack {
                         // 计数口径（build127）：分页未耗尽显示
                         // 官方总量；耗尽后显示实际加载数
@@ -2174,8 +2381,8 @@ struct ArtistAllSongsView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
+                    .padding(.horizontal, Theme.Spacing.page)
+                    .padding(.bottom, Theme.Spacing.md)
                     // #137 C4：行身份/高亮/点播起点全部
                     // 按出现序（点播改 startAtIndex 直达
                     // 被点那一处，不再恒落首个出现）。
@@ -2203,7 +2410,7 @@ struct ArtistAllSongsView: View {
                         if index < displayTracks.count - 1 {
                             Divider()
                                 .padding(.leading, 86)
-                                .padding(.trailing, 16)
+                                .padding(.trailing, Theme.Spacing.page)
                         }
                     }
                     if pageLoader != nil {
@@ -2211,8 +2418,8 @@ struct ArtistAllSongsView: View {
                     }
                     PlayerClearanceSpacer()
                 }
-                .padding(.horizontal, 6)
-                .padding(.top, 8)
+                .padding(.horizontal, Theme.Spacing.sm)
+                .padding(.top, Theme.Spacing.md)
                 .frame(maxWidth: .infinity)
             }
             .background { ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight) }
@@ -2240,18 +2447,18 @@ struct ArtistAllSongsView: View {
     @ViewBuilder
     private var loadMoreSentinel: some View {
         if isLoadingMore {
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 ProgressView()
                 Text("正在加载更多歌曲…")
                     .font(AppFont.font(.footnote))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 16)
+            .padding(.vertical, Theme.Spacing.page)
         } else if displayTracks.isEmpty, exhausted {
             // 首屏拉取失败（build126 复核）：空页给重试
             // 入口，不留无路可走的「已加载 0 首」。
-            VStack(spacing: 10) {
+            VStack(spacing: Theme.Spacing.lg) {
                 Text("歌曲加载失败")
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
@@ -2263,7 +2470,7 @@ struct ArtistAllSongsView: View {
                 .buttonStyle(.borderedProminent)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 24)
+            .padding(.vertical, Theme.Spacing.wide)
         } else if !exhausted {
             Color.clear
                 .frame(height: 1)
@@ -2326,7 +2533,7 @@ struct ArtistAlbumGridView: View {
     var body: some View {
         ZStack {
             ScrollView {
-                LazyVStack(spacing: 0) {
+                LazyVStack(spacing: Theme.Spacing.none) {
                     HStack {
                         // 计数口径同全部歌曲页：耗尽后显示
                         // 实际加载数，未耗尽显示官方计数，
@@ -2339,17 +2546,17 @@ struct ArtistAlbumGridView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .padding(.bottom, 4)
+                    .padding(.horizontal, Theme.Spacing.page)
+                    .padding(.top, Theme.Spacing.xl)
+                    .padding(.bottom, Theme.Spacing.xs)
 
                     LazyVGrid(columns: columns, spacing: 22) {
                         ForEach(displayAlbums) { album in
                             ArtistAlbumShelfCard(album: album, artistDestination: artistDestination)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
+                    .padding(.horizontal, Theme.Spacing.page)
+                    .padding(.top, Theme.Spacing.md)
                     .frame(maxWidth: .infinity)
 
                     if pageLoader != nil {
@@ -2387,16 +2594,16 @@ struct ArtistAlbumGridView: View {
     @ViewBuilder
     private var loadMoreSentinel: some View {
         if isLoadingMore {
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 ProgressView()
                 Text("正在加载更多专辑…")
                     .font(AppFont.font(.footnote))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 16)
+            .padding(.vertical, Theme.Spacing.page)
         } else if displayAlbums.isEmpty, exhausted {
-            VStack(spacing: 10) {
+            VStack(spacing: Theme.Spacing.lg) {
                 Text("专辑加载失败")
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
@@ -2408,7 +2615,7 @@ struct ArtistAlbumGridView: View {
                 .buttonStyle(.borderedProminent)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 24)
+            .padding(.vertical, Theme.Spacing.wide)
         } else if !exhausted {
             Color.clear
                 .frame(height: 1)

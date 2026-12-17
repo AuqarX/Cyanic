@@ -15,12 +15,15 @@ extension View {
     /// 液态玻璃本来就该折射身后的壁纸，所以底栏这里不跟那套逻辑。
     @ViewBuilder
     func liquidGlass(interactive: Bool = false, in shape: some Shape) -> some View {
+        // #138 玻璃收一：走 compatGlass 并关壁纸压平（底栏
+        // 保持玻璃浓度），液态开关覆盖自此统一；回落材质
+        // 由 regularMaterial 并轨 ultraThinMaterial。
         if #available(iOS 26.0, *) {
             GlassEffectContainer {
-                self.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+                self.compatGlass(interactive: interactive, flattenOnWallpaper: false, in: shape)
             }
         } else {
-            self.background(.regularMaterial, in: shape)
+            self.compatGlass(interactive: interactive, flattenOnWallpaper: false, in: shape)
         }
     }
 }

@@ -89,8 +89,8 @@ struct ChipButtonStyle: ButtonStyle {
         #if os(macOS)
         configuration.label
             .font(AppFont.font(size: 12, weight: isSelected ? .semibold : .medium))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, Theme.Spacing.xl)
+            .padding(.vertical, Theme.Spacing.sm)
             .background(
                 Capsule().fill(
                     isSelected
@@ -106,8 +106,8 @@ struct ChipButtonStyle: ButtonStyle {
         #else
         configuration.label
             .font(AppFont.font(size: 12, weight: isSelected ? .semibold : .medium))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, Theme.Spacing.xl)
+            .padding(.vertical, Theme.Spacing.sm)
             .background(
                 Capsule().fill(
                     isSelected

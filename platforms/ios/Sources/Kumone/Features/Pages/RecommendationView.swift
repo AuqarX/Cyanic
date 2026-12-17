@@ -16,7 +16,7 @@ struct RecommendationView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 header
 
                 if let track = playback.currentTrack {
@@ -29,7 +29,7 @@ struct RecommendationView: View {
                 if playlists.playlists.isEmpty {
                     emptyRecommendations
                 } else {
-                    LazyVStack(spacing: 10) {
+                    LazyVStack(spacing: Theme.Spacing.lg) {
                         ForEach(playlists.playlists.prefix(6)) { playlist in
                             NavigationLink(value: Destination.localPlaylist(playlist.id)) {
                                 playlistRow(playlist)
@@ -63,7 +63,7 @@ struct RecommendationView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             Text("欢迎回来")
                 .font(AppFont.font(.largeTitle, weight: .bold))
             Text("来自你的歌单和当前 LX 音源")
@@ -76,13 +76,13 @@ struct RecommendationView: View {
         Button {
             player.showNowPlaying = true
         } label: {
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.Spacing.xl) {
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
                     .frame(width: 58, height: 58)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     Text("正在播放")
                         .font(AppFont.font(.caption))
                         .foregroundStyle(Theme.accent)
@@ -95,19 +95,19 @@ struct RecommendationView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: Theme.Spacing.md)
                 Image(systemName: "chevron.right")
                     .foregroundStyle(.tertiary)
             }
-            .padding(14)
+            .padding(Theme.Spacing.xxl)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
     }
 
     private var emptyRecommendations: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: Theme.Spacing.xl) {
             EmptyStateView(
                 icon: "sparkles",
                 title: "还没有推荐内容",
@@ -119,14 +119,14 @@ struct RecommendationView: View {
             }
             .buttonStyle(.borderedProminent)
         }
-        .padding(.vertical, 16)
+        .padding(.vertical, Theme.Spacing.page)
     }
 
     private func playlistRow(_ playlist: LocalPlaylist) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Theme.Spacing.xl) {
             CachedAsyncImage(url: playlist.coverURL?.resizedImageURL(160), animated: false)
                 .frame(width: 62, height: 62)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                 .overlay {
                     if playlist.coverURL == nil {
                         Image(systemName: "music.note.list")
@@ -134,9 +134,9 @@ struct RecommendationView: View {
                             .foregroundStyle(Theme.accent)
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                 Text(playlist.name)
                     .font(AppFont.font(.headline))
                     .foregroundStyle(.primary)
@@ -145,17 +145,17 @@ struct RecommendationView: View {
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
-        .padding(12)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(Theme.Spacing.xl)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
     private var sourceExplanation: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             Label("播放音源", systemImage: "waveform")
                 .font(AppFont.font(.headline))
             Text(sourceStore.selectedSource?.name ?? "尚未选择 LX 音源")
@@ -165,9 +165,9 @@ struct RecommendationView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(16)
+        .padding(Theme.Spacing.page)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 }
 #endif

@@ -12,13 +12,13 @@ struct EqualizerView: View {
     var body: some View {
         NavigationStack {
             ScrollView(showsIndicators: false) {
-                VStack(spacing: 14) {
+                VStack(spacing: Theme.Spacing.xxl) {
                     previewCard
                     enableCard
                     presetsCard
                     bandsCard
                 }
-                .padding(16)
+                .padding(Theme.Spacing.page)
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
             }
@@ -51,9 +51,9 @@ struct EqualizerView: View {
     }
 
     private var previewCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             HStack {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     Text("频响预览")
                         .font(AppFont.font(.headline, weight: .semibold))
                     Text("调整下方频段，实时塑造声音")
@@ -68,8 +68,8 @@ struct EqualizerView: View {
 
             EqualizerCurveView(gains: equalizer.bandGains)
                 .frame(height: 150)
-                .padding(10)
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .padding(Theme.Spacing.lg)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
 
             HStack {
                 Text("31 Hz")
@@ -85,12 +85,12 @@ struct EqualizerView: View {
     }
 
     private var enableCard: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
+        VStack(spacing: Theme.Spacing.none) {
+            HStack(spacing: Theme.Spacing.xl) {
                 Image(systemName: "waveform.path.ecg.rectangle.fill")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(Theme.accent)
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     Text("启用均衡器")
                         .font(AppFont.font(.body, weight: .semibold))
                     Text(equalizer.isEnabled ? "正在对播放音频实时处理" : "关闭后保持原始音频")
@@ -118,7 +118,7 @@ struct EqualizerView: View {
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            Divider().padding(.vertical, 10)
+            Divider().padding(.vertical, Theme.Spacing.lg)
 
             HStack {
                 Text("前级增益")
@@ -157,7 +157,7 @@ struct EqualizerView: View {
     }
 
     private var presetsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
             HStack {
                 Text("预设")
                     .font(AppFont.font(.headline, weight: .semibold))
@@ -171,7 +171,7 @@ struct EqualizerView: View {
                 .buttonStyle(.bordered)
             }
 
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: Theme.Spacing.lg) {
                 ForEach(MoumusicEqualizerPreset.allCases.filter { $0 != .custom }) { preset in
                     presetButton(title: preset.displayName, selected: equalizer.selectedPreset == preset) {
                         equalizer.applyPreset(preset)
@@ -181,7 +181,7 @@ struct EqualizerView: View {
             }
 
             ForEach(equalizer.customPresets) { preset in
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.md) {
                     Button {
                         equalizer.applyCustomPreset(preset)
                         FeedbackCenter.shared.show("已应用预设「\(preset.name)」", kind: .success)
@@ -204,8 +204,8 @@ struct EqualizerView: View {
                     .buttonStyle(.plain)
                     .frame(width: 44, height: 44)
                 }
-                .padding(.horizontal, 12)
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.horizontal, Theme.Spacing.xl)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             }
         }
         .glassContainer()
@@ -226,16 +226,16 @@ struct EqualizerView: View {
     }
 
     private var bandsCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.none) {
             Text("自定义调节")
                 .font(AppFont.font(.headline, weight: .semibold))
             Text("范围 −12 dB 至 +12 dB")
                 .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
-                .padding(.top, 2)
+                .padding(.top, Theme.Spacing.micro)
 
             ForEach(Array(MoumusicEqualizer.bandFrequencies.enumerated()), id: \.offset) { index, frequency in
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                     HStack {
                         Text(formatFrequency(frequency))
                         Spacer()
@@ -260,7 +260,7 @@ struct EqualizerView: View {
                     }
                     .tint(Theme.accent)
                 }
-                .padding(.vertical, 10)
+                .padding(.vertical, Theme.Spacing.lg)
                 if index < MoumusicEqualizer.bandFrequencies.count - 1 {
                     Divider()
                 }
@@ -308,9 +308,9 @@ private extension View {
     func glassContainer() -> some View {
         padding(16)
             .background(Color(.secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.8)
             }
             .shadow(color: .black.opacity(0.03), radius: 8, y: 3)

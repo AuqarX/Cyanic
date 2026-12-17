@@ -70,7 +70,7 @@ struct MyProfileView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.page) {
                 // 平台切换后强制重建整段主页，避免 SwiftUI
                 // 复用上一平台的歌单/头像状态，出现「已经是
                 // 新平台但还显示旧歌单」。横滑区自带左右留白，
@@ -79,7 +79,7 @@ struct MyProfileView: View {
                     .id(activeProfilePlatform.rawValue)
                 PlayerClearanceSpacer()
             }
-            .padding(.top, 10)
+            .padding(.top, Theme.Spacing.lg)
         }
         // 自绘大标题头：标题贴状态栏下方（原顶栏按钮行位），
         // 右上深浅/设置玻璃胶囊保留在大标题行与折叠栏；
@@ -112,8 +112,8 @@ struct MyProfileView: View {
                      immersiveEnabled
                         ? (immersiveIsLight ? .black : .white)
                         : (colorScheme == .light ? .black : .white))
-        .animation(.easeInOut(duration: 0.35), value: immersiveIsLight)
-        .animation(.easeInOut(duration: 0.35), value: immersiveEnabled)
+        .gatedAnimation(Theme.Animation.smooth, value: immersiveIsLight)
+        .gatedAnimation(Theme.Animation.smooth, value: immersiveEnabled)
         // task id 纳入网易云 uid（#137 A19）：冷启动时
         // profile 未就绪先不 settled 报告空态，uid
         // 落地后 id 变化自动重跑，报告不再误报。
@@ -167,7 +167,7 @@ struct MyProfileView: View {
     /// 小标题栏各一份、交叉淡入。账号与平台入口已删，
     /// 从设置顶部账号卡进入（Destination.accountSync）。
     private var profileHeaderCapsule: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: Theme.Spacing.xs) {
             // 深浅按钮读 colorScheme 决定切换方向：沉浸
             // 背景翻转了页面环境色，须把按钮隔离回 App
             // 原始深浅（方向与图标语义不变），图标颜色则
@@ -191,9 +191,9 @@ struct MyProfileView: View {
             }
             .accessibilityLabel("设置")
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, Theme.Spacing.sm)
         .frame(height: 44)
-        .glassEffect(.regular.interactive(), in: Capsule())
+        .compatGlass(interactive: true, flattenOnWallpaper: false, in: Capsule())
     }
 
     private var activeProfilePlatform: LXCatalogPlatform {
@@ -206,8 +206,7 @@ struct MyProfileView: View {
     private var profileCardGlass: some View {
         GlassEffectContainer {
             Color.clear
-                .glassEffect(.regular,
-                             in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .compatGlass(flattenOnWallpaper: false, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         }
     }
 
@@ -246,7 +245,7 @@ struct MyProfileView: View {
             PlatformGlyph(platform: current, size: 15)
                 .foregroundStyle(.primary)
                 .frame(width: 27, height: 27)
-                .glassEffect(.regular.interactive(), in: Circle())
+                .compatGlass(interactive: true, flattenOnWallpaper: false, in: Circle())
                 // 视觉圆 27pt，命中区扩到 44pt 规范下限，
                 // 边缘点按不误落头像预览。
                 .frame(width: 44, height: 44)
@@ -327,7 +326,7 @@ struct MyProfileView: View {
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Theme.Spacing.page)
         }
         quickEntries
         reportCard
@@ -429,8 +428,8 @@ struct MyProfileView: View {
         avatarAction: @escaping () -> Void,
         login: @escaping () -> Void
     ) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .center, spacing: 14) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.page) {
+            HStack(alignment: .center, spacing: Theme.Spacing.xxl) {
                 Group {
                     if loggedIn, let avatar {
                         CachedAsyncImage(url: avatar.resizedImageURL(384)) {
@@ -457,8 +456,8 @@ struct MyProfileView: View {
                         .offset(x: 11.5, y: 11.5)
                 }
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         Text(loggedIn ? (name ?? title) : "未登录\(title)")
                             .font(AppFont.font(size: 19, weight: .bold))
                             .lineLimit(1)
@@ -466,8 +465,8 @@ struct MyProfileView: View {
                             Text("Lv.\(level)")
                                 .font(AppFont.font(size: 11, weight: .bold))
                                 .foregroundStyle(Theme.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
+                                .padding(.horizontal, Theme.Spacing.sm)
+                                .padding(.vertical, Theme.Spacing.micro)
                                 .background(Theme.accent.opacity(0.14), in: Capsule())
                         }
                     }
@@ -490,13 +489,13 @@ struct MyProfileView: View {
                             .lineLimit(2)
                     }
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
                 if !loggedIn {
                     Button(action: login) {
                         Label("登录", systemImage: "person.badge.plus")
                             .font(AppFont.font(size: 12.5, weight: .semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
+                            .padding(.horizontal, Theme.Spacing.xxl)
+                            .padding(.vertical, Theme.Spacing.md)
                             .background(.primary.opacity(0.07), in: Capsule())
                     }
                     .buttonStyle(.pressable)
@@ -504,16 +503,16 @@ struct MyProfileView: View {
                 }
             }
 
-            HStack(spacing: 0) {
+            HStack(spacing: Theme.Spacing.none) {
                 ForEach(Array(stats.enumerated()), id: \.offset) { _, stat in
                     cardStatCell(stat, loggedIn: loggedIn, login: login)
                 }
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 20)
+        .padding(.horizontal, Theme.Spacing.page)
+        .padding(.vertical, Theme.Spacing.section)
         .background { profileCardGlass }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Theme.Spacing.page)
     }
 
     @ViewBuilder
@@ -537,7 +536,7 @@ struct MyProfileView: View {
     }
 
     private func headerSlot(_ slot: HeaderSlot) -> some View {
-        VStack(spacing: 6) {
+        VStack(spacing: Theme.Spacing.sm) {
             Text(slot.value.map(Self.groupedCount) ?? "—")
                 .font(AppFont.font(size: 19, weight: .bold, design: .rounded))
                 .lineLimit(1)
@@ -714,14 +713,14 @@ struct MyProfileView: View {
     /// 资料库已下载段（echoOpenLibrary 通知切 tab + 切段，
     /// 与 iPad 侧栏收藏入口同机制）。
     private var quickEntries: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: Theme.Spacing.none) {
             entryLink("红心歌曲", icon: "heart.fill", tint: .red, destination: .likedSongs)
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
             entryLink("最近播放", icon: "clock.fill", tint: .primary, destination: .recents)
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
             entryLink("听歌排行", icon: "chart.bar.fill", tint: .primary,
                       destination: .listeningRank(activeProfilePlatform))
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
             Button {
                 openLibrary(segment: .downloads)
             } label: {
@@ -729,7 +728,7 @@ struct MyProfileView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, Theme.Spacing.section)
     }
 
     private func entryLink(_ title: String, icon: String, tint: Color,
@@ -742,7 +741,7 @@ struct MyProfileView: View {
     }
 
     private func entryLabel(_ title: String, icon: String, tint: Color) -> some View {
-        VStack(spacing: 6) {
+        VStack(spacing: Theme.Spacing.sm) {
             Image(systemName: icon)
                 .font(.system(size: 21, weight: .semibold))
                 .foregroundStyle(tint)
@@ -767,8 +766,8 @@ struct MyProfileView: View {
     /// 其余平台无可核实逐曲数据，诚实空态不编数。
     private var reportCard: some View {
         NavigationLink(value: Destination.listeningReport) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+                HStack(spacing: Theme.Spacing.md) {
                     Image(systemName: "waveform.path.ecg")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Theme.accent)
@@ -778,14 +777,14 @@ struct MyProfileView: View {
                     Text("本周")
                         .font(AppFont.font(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
-                    Spacer(minLength: 8)
+                    Spacer(minLength: Theme.Spacing.md)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
                 reportCardBody
             }
-            .padding(16)
+            .padding(Theme.Spacing.page)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background { profileCardGlass }
             // 整卡登记为 zoom 源（#125）：点按形变展开到
@@ -794,7 +793,7 @@ struct MyProfileView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Theme.Spacing.page)
         .accessibilityLabel("听歌报告，本周")
     }
 
@@ -811,7 +810,7 @@ struct MyProfileView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         } else if !reportSettled {
-            HStack(spacing: 10) {
+            HStack(spacing: Theme.Spacing.lg) {
                 ProgressView()
                 Text("正在生成本周报告…")
                     .font(AppFont.font(.subheadline))
@@ -830,8 +829,8 @@ struct MyProfileView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
-            HStack(alignment: .center, spacing: 18) {
-                VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .center, spacing: Theme.Spacing.page) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                     Text(reportDurationText)
                         .font(AppFont.font(size: 30, weight: .bold, design: .rounded))
                         .foregroundStyle(.primary)
@@ -841,9 +840,9 @@ struct MyProfileView: View {
                         .font(AppFont.font(size: 11))
                         .foregroundStyle(.secondary)
                 }
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     ForEach(Array(reportTopArtists.enumerated()), id: \.offset) { _, artist in
-                        HStack(spacing: 6) {
+                        HStack(spacing: Theme.Spacing.sm) {
                             Text(artist.name)
                                 .font(AppFont.font(size: 13, weight: .medium))
                                 .foregroundStyle(.primary)
@@ -855,7 +854,7 @@ struct MyProfileView: View {
                         }
                     }
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: Theme.Spacing.none)
             }
         }
     }
@@ -942,7 +941,7 @@ struct MyProfileView: View {
 
     private var playlistsRail: some View {
         let entries = cachedPlaylistEntries
-        return VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "我的歌单") {
                 Button {
                     openLibrary(segment: .playlists)
@@ -959,8 +958,8 @@ struct MyProfileView: View {
                      : "正在加载歌单…")
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, Theme.Spacing.page)
+                    .padding(.vertical, Theme.Spacing.lg)
             } else {
                 HorizontalShelfRow(rowHeight: 196) {
                     ForEach(entries) { entry in
@@ -976,7 +975,7 @@ struct MyProfileView: View {
                                 if let platform = entry.platform {
                                     PlatformGlyph(platform: platform, size: 16)
                                         .foregroundStyle(.secondary)
-                                        .padding(6)
+                                        .padding(Theme.Spacing.sm)
                                         .accessibilityHidden(true)
                                 }
                             }
@@ -1309,7 +1308,7 @@ struct MyProfileView: View {
     /// 歌手列表页。
     private var artistsRail: some View {
         let entries = cachedArtistEntries
-        return VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "收藏歌手") {
                 NavigationLink(value: Destination.followedArtistsAll(activeProfilePlatform)) {
                     Text("查看全部")
@@ -1322,8 +1321,8 @@ struct MyProfileView: View {
                 Text(railsSettled ? "还没有收藏的歌手" : "正在加载歌手…")
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, Theme.Spacing.page)
+                    .padding(.vertical, Theme.Spacing.lg)
             } else {
                 HorizontalShelfRow(rowHeight: 122) {
                     ForEach(Array(entries.prefix(12))) { entry in
@@ -1444,7 +1443,7 @@ private struct MyProfileImmersiveBackground: View {
 
     var body: some View {
         ArtistFusedBackground(imageURL: imageURL, isLight: $isLight)
-            .animation(.easeInOut(duration: 0.5), value: imageURL)
+            .gatedAnimation(Theme.Animation.emphasis, value: imageURL)
     }
 }
 
@@ -1456,22 +1455,22 @@ struct ListeningReportPage: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.page) {
                 if stats.totalPlayCount == 0 {
                     Text("还没有听歌记录，听几首歌后这里会生成你的报告")
                         .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16)
+                        .padding(Theme.Spacing.page)
                         .background(Color(.secondarySystemGroupedBackground),
-                                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .padding(.horizontal, 16)
+                                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                        .padding(.horizontal, Theme.Spacing.page)
                 } else {
                     ListeningReportContent(horizontalPadding: 16)
                 }
                 PlayerClearanceSpacer()
             }
-            .padding(.top, 12)
+            .padding(.top, Theme.Spacing.xl)
         }
         .detailSoftTopScrollEdge()
         .navigationTitle("听歌报告")
@@ -1494,7 +1493,7 @@ private struct ListeningRibbon: View {
         // 近三天 / 近七天用柱状，柱少时数值看得清；
         // 一个月和自选区间天数多，改用按周排列的小方格日历。
         let dense = days.count > 10
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
             if dense {
                 calendarHeatGrid(peak: peak)
             } else {
@@ -1505,11 +1504,11 @@ private struct ListeningRibbon: View {
     }
 
     private func barChart(peak: Double) -> some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        HStack(alignment: .bottom, spacing: Theme.Spacing.md) {
             ForEach(Array(days.enumerated()), id: \.offset) { index, day in
                 let ratio = peak > 0 ? min(day.minutes / peak, 1) : 0
                 let active = selected == index
-                VStack(spacing: 8) {
+                VStack(spacing: Theme.Spacing.md) {
                     Group {
                         if day.minutes > 0 {
                             Text(ListeningRibbon.shortDuration(day.minutes))
@@ -1522,7 +1521,7 @@ private struct ListeningRibbon: View {
                         }
                     }
                     .frame(height: 11)
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
                         .fill(
                             LinearGradient(
                                 colors: day.minutes > 0
@@ -1535,7 +1534,7 @@ private struct ListeningRibbon: View {
                         .frame(height: max(8, 92 * ratio))
                         .shadow(color: active ? Theme.accent.opacity(0.28) : .clear, radius: 8, y: 3)
                         .overlay {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
                                 .strokeBorder(Color.white.opacity(active ? 0.28 : 0.08), lineWidth: 1)
                         }
                     Text(day.label)
@@ -1547,7 +1546,7 @@ private struct ListeningRibbon: View {
                 .frame(maxWidth: .infinity)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                    withAnimation(Theme.Animation.springStandard) {
                         selected = active ? nil : index
                     }
                 }
@@ -1561,13 +1560,13 @@ private struct ListeningRibbon: View {
     private func calendarHeatGrid(peak: Double) -> some View {
         let blanks = Array(repeating: -1, count: leadingBlanks)
         let cells = blanks + Array(days.indices)
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             HStack(alignment: .firstTextBaseline) {
                 Text(rangeText)
                     .font(AppFont.font(.footnote, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
-                Spacer(minLength: 8)
+                Spacer(minLength: Theme.Spacing.md)
                 legend
             }
             HStack(spacing: cellSpacing) {
@@ -1595,7 +1594,7 @@ private struct ListeningRibbon: View {
         let day = days[index]
         let ratio = peak > 0 ? min(day.minutes / peak, 1) : 0
         let active = selected == index
-        return VStack(spacing: 1) {
+        return VStack(spacing: Theme.Spacing.micro) {
             Text("\(calendar.component(.day, from: date(at: index)))")
                 .font(AppFont.font(size: 10, weight: .semibold, design: .rounded))
                 .foregroundStyle(day.minutes > 0 ? Color.white.opacity(0.82) : Color.secondary)
@@ -1609,19 +1608,19 @@ private struct ListeningRibbon: View {
         .frame(maxWidth: .infinity)
         .frame(height: cellHeight)
         .background {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
                 .fill(day.minutes > 0
                       ? AnyShapeStyle(Theme.accent.opacity(0.16 + 0.72 * ratio))
                       : AnyShapeStyle(Color.primary.opacity(0.055)))
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
                 .strokeBorder(active ? Theme.accent : Color.primary.opacity(0.06),
                               lineWidth: active ? 2 : 1)
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            withAnimation(Theme.Animation.springSnappy) {
                 selected = active ? nil : index
             }
         }
@@ -1629,12 +1628,12 @@ private struct ListeningRibbon: View {
     }
 
     private var legend: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: Theme.Spacing.xs) {
             Text("少")
                 .font(AppFont.font(size: 9, weight: .medium))
                 .foregroundStyle(.tertiary)
             ForEach([0.18, 0.44, 0.70, 0.92], id: \.self) { level in
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
                     .fill(Theme.accent.opacity(level))
                     .frame(width: 10, height: 10)
             }
@@ -1646,11 +1645,11 @@ private struct ListeningRibbon: View {
 
     /// 下方说明：加粗主文案 + 辅助行，替代原先的小号灰字。
     private func footer(peak: Double, dense: Bool) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+        HStack(alignment: .center, spacing: Theme.Spacing.lg) {
+            RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
                 .fill(Theme.accent.opacity(0.85))
                 .frame(width: 3, height: 32)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 if let selected, days.indices.contains(selected) {
                     Text(dateLabel(selected))
                         .font(AppFont.font(.subheadline, weight: .semibold))
@@ -1666,12 +1665,12 @@ private struct ListeningRibbon: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, Theme.Spacing.xl)
+        .padding(.vertical, Theme.Spacing.lg)
         .background(Color.primary.opacity(0.04),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
     private var leadingBlanks: Int {
@@ -1744,8 +1743,8 @@ private struct ListeningReportContent: View {
     @State private var showBlockRange = false
 
     var body: some View {
-            VStack(spacing: 0) {
-                VStack(spacing: 6) {
+            VStack(spacing: Theme.Spacing.none) {
+                VStack(spacing: Theme.Spacing.sm) {
                     Text(stats.formattedDuration)
                         .font(AppFont.font(size: 34, weight: .bold, design: .rounded))
                     Text("累计听歌")
@@ -1753,26 +1752,26 @@ private struct ListeningReportContent: View {
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 22)
+                .padding(.vertical, Theme.Spacing.section)
 
-                VStack(spacing: 10) {
-                    HStack(spacing: 10) {
+                VStack(spacing: Theme.Spacing.lg) {
+                    HStack(spacing: Theme.Spacing.lg) {
                         reportTile("播放", "\(stats.totalPlayCount)", "play.fill", wide: true)
                         reportTile("连续", "\(stats.streakDays) 天", "flame")
                     }
-                    HStack(spacing: 10) {
+                    HStack(spacing: Theme.Spacing.lg) {
                         reportTile("今日", minutesText(todayMinutes), "sun.max")
                         reportTile("日均", minutesText(averageMinutes), "chart.bar")
                     }
-                    HStack(spacing: 10) {
+                    HStack(spacing: Theme.Spacing.lg) {
                         reportTile("近 7 天", minutesText(weekMinutes), "calendar", wide: true)
                         reportTile("最久一天", minutesText(peakMinutes), "star")
                     }
                 }
                 .padding(.horizontal, horizontalPadding)
-                .padding(.top, 8)
+                .padding(.top, Theme.Spacing.md)
 
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
                     HStack {
                         Text("聆听分布")
                             .font(AppFont.font(.headline, weight: .semibold))
@@ -1786,7 +1785,7 @@ private struct ListeningReportContent: View {
                                 showBlockRange = true
                             }
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: Theme.Spacing.xs) {
                                 Text(blockTitle)
                                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                             }
@@ -1797,7 +1796,7 @@ private struct ListeningReportContent: View {
                     ListeningRibbon(days: blockDays, selected: $selectedDay, endDate: blockEndDay)
                 }
                 .padding(.horizontal, horizontalPadding)
-                .padding(.vertical, 16)
+                .padding(.vertical, Theme.Spacing.page)
             }
         .sheet(isPresented: $showBlockRange) {
             NavigationStack {
@@ -1821,13 +1820,13 @@ private struct ListeningReportContent: View {
     }
 
     private func reportTile(_ title: String, _ value: String, _ symbol: String, wide: Bool = false) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Theme.Spacing.lg) {
             Image(systemName: symbol)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Theme.accent)
                 .frame(width: 30, height: 30)
                 .background(Theme.accent.opacity(0.12), in: Circle())
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text(value)
                     .font(AppFont.font(size: wide ? 20 : 16, weight: .semibold, design: .rounded))
                     .monospacedDigit()
@@ -1837,12 +1836,12 @@ private struct ListeningReportContent: View {
                     .font(AppFont.font(.caption2))
                     .foregroundStyle(.secondary)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: Theme.Spacing.none)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 12)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.horizontal, Theme.Spacing.xl)
+        .padding(.vertical, Theme.Spacing.xl)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
 

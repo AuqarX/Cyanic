@@ -36,12 +36,12 @@ struct ListeningRankView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.page) {
                 header
                 content
                 PlayerClearanceSpacer()
             }
-            .padding(.top, 12)
+            .padding(.top, Theme.Spacing.xl)
         }
         .detailSoftTopScrollEdge()
         .navigationTitle("听歌排行")
@@ -55,8 +55,8 @@ struct ListeningRankView: View {
     // MARK: - Header
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
+            HStack(spacing: Theme.Spacing.lg) {
                 Menu {
                     ForEach(LXCatalogPlatform.switcherCases) { candidate in
                         Button {
@@ -78,7 +78,7 @@ struct ListeningRankView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         PlatformGlyph(platform: platform, size: 20)
                             .foregroundStyle(.primary)
                         Text(platform.displayName)
@@ -92,7 +92,7 @@ struct ListeningRankView: View {
                 }
                 .accessibilityLabel("切换排行平台，当前\(platform.displayName)")
 
-                Spacer(minLength: 8)
+                Spacer(minLength: Theme.Spacing.md)
 
                 if platform == .wy, !records.isEmpty {
                     Button {
@@ -101,8 +101,8 @@ struct ListeningRankView: View {
                         Label("播放全部", systemImage: "play.fill")
                             .font(AppFont.font(size: 12.5, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
+                            .padding(.horizontal, Theme.Spacing.xxl)
+                            .padding(.vertical, Theme.Spacing.md)
                             .background(Theme.accentGradient, in: Capsule())
                     }
                     .buttonStyle(.pressable)
@@ -113,8 +113,8 @@ struct ListeningRankView: View {
                         Label("随机播放", systemImage: "shuffle")
                             .font(AppFont.font(size: 12.5, weight: .semibold))
                             .foregroundStyle(.primary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
+                            .padding(.horizontal, Theme.Spacing.xxl)
+                            .padding(.vertical, Theme.Spacing.md)
                             .background(Color.primary.opacity(0.08), in: Capsule())
                     }
                     .buttonStyle(.pressable)
@@ -137,7 +137,7 @@ struct ListeningRankView: View {
     @ViewBuilder
     private var content: some View {
         if !OfficialCollectionsService.isLoggedIn(platform) {
-            VStack(spacing: 16) {
+            VStack(spacing: Theme.Spacing.page) {
                 EmptyStateView(icon: "chart.bar",
                                title: "登录\(platform.displayName)查看听歌排行",
                                subtitle: "排行来自\(platform.displayName)账号的真实播放记录")
@@ -147,7 +147,7 @@ struct ListeningRankView: View {
             }
             .padding(.horizontal, Theme.Layout.contentInset)
         } else if platform != .wy {
-            VStack(spacing: 16) {
+            VStack(spacing: Theme.Spacing.page) {
                 EmptyStateView(icon: "chart.bar",
                                title: "该平台暂无听歌排行数据",
                                subtitle: "\(platform.displayName)暂未开放逐曲播放次数的排行接口，有数据后这里会直接展示")
@@ -173,7 +173,7 @@ struct ListeningRankView: View {
     }
 
     private var rankList: some View {
-        LazyVStack(spacing: 1) {
+        LazyVStack(spacing: Theme.Spacing.micro) {
             ForEach(Array(records.enumerated()), id: \.offset) { index, item in
                 let track = item.song.normalizedForLXPlayback()
                 let rowKey = track.playbackKey

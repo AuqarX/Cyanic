@@ -121,7 +121,7 @@ struct ArtistDetailView: View {
                 ArtistFusedBackground(imageURL: artist?.picUrl?.resizedImageURL(512) ?? seedAvatarURL, isLight: $immersiveIsLight)
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 26) {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.wide) {
                         if let artist {
                             content(artist, pageWidth: geometry.size.width)
                         } else if isLoading, let seedName, !seedName.isEmpty {
@@ -275,7 +275,7 @@ struct ArtistDetailView: View {
             if let latestRelease {
                 ArtistLatestReleaseCard(album: latestRelease,
                                         artistDestination: .artist(artistID, seedName: artist.name, seedAvatarURL: artist.picUrl?.resizedImageURL(512)))
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, Theme.Spacing.page)
             }
 
             if !hotSongs.isEmpty {
@@ -312,7 +312,7 @@ struct ArtistDetailView: View {
                 // 全量补齐中途失败：不下「没有找到」
                 // 结论，给重试入口（已加载部分无匹配
                 // 不代表全量无匹配）。
-                VStack(spacing: 10) {
+                VStack(spacing: Theme.Spacing.lg) {
                     Text("全部歌曲加载失败")
                         .font(AppFont.font(.subheadline))
                         .foregroundStyle(.secondary)
@@ -325,7 +325,7 @@ struct ArtistDetailView: View {
             } else if !searchCorpusComplete {
                 // 全量未补齐：呈现加载态，补齐完成前
                 // 不呈现「没有找到」（build131）。
-                VStack(spacing: 12) {
+                VStack(spacing: Theme.Spacing.xl) {
                     ProgressView()
                         .tint(ink)
                     Text("正在载入全部歌曲…")
@@ -353,14 +353,14 @@ struct ArtistDetailView: View {
                              showsAllBar: false)
             }
             if isLoadingAllSongs {
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.md) {
                     ProgressView()
                     Text("正在载入全部歌曲…")
                         .font(AppFont.font(.footnote))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
+                .padding(.vertical, Theme.Spacing.xl)
             }
         }
     }
@@ -391,7 +391,7 @@ struct ArtistDetailView: View {
         .padding(.top, isCompact ? 0 : 16)
         .frame(maxWidth: .infinity)
 
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.md) {
             ProgressView()
                 .tint(ink)
             Text("正在载入歌手")
@@ -399,7 +399,7 @@ struct ArtistDetailView: View {
                 .foregroundColor(ink.opacity(0.72))
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
+        .padding(.vertical, Theme.Spacing.xl)
     }
 
     private func hero(_ artist: ArtistSummary, pageWidth: CGFloat) -> some View {
@@ -441,16 +441,16 @@ struct ArtistDetailView: View {
         // 搜索态为全部歌曲全量（详情完整曲目），
         // 点中过滤行按出现次序映射回队列位置。
         let queue = queueTracks ?? hotSongs
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             ArtistSectionTitle(title: "歌曲排行", destination: showsChevron
                 ? .artistAllSongs(artistID: artistID, artistName: artist.name,
                                   tracks: [],
                                   totalCount: artist.musicSize > 0 ? artist.musicSize : nil,
                                   backgroundURL: artist.picUrl?.resizedImageURL(512))
                 : nil)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, Theme.Spacing.page)
 
-            LazyVStack(spacing: 0) {
+            LazyVStack(spacing: Theme.Spacing.none) {
                 // #137 C4：行身份与高亮按出现序——同曲
                 // 重复出现时身份不碰撞、高亮只落在正
                 // 在播的那一处（队列同源时按出现序，
@@ -488,11 +488,11 @@ struct ArtistDetailView: View {
                     if index < tracks.count - 1 {
                         Divider()
                             .padding(.leading, 86)
-                            .padding(.trailing, 16)
+                            .padding(.trailing, Theme.Spacing.page)
                     }
                 }
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, Theme.Spacing.sm)
 
             if showsChevron {
                 // 预览下方「全部 N 首歌曲」入口（build126）：
@@ -506,8 +506,8 @@ struct ArtistDetailView: View {
                     DetailAllCountBar(text: artist.musicSize > 0
                         ? "全部 \(artist.musicSize) 首歌曲"
                         : "全部歌曲")
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, Theme.Spacing.page)
+                        .padding(.vertical, Theme.Spacing.md)
                 }
                 .buttonStyle(.plain)
             }
@@ -525,18 +525,18 @@ struct ArtistDetailView: View {
             totalCount: allAlbums.count, seedRawOffset: albumsRawLoaded,
             epOnly: epOnly,
             backgroundURL: artist?.picUrl?.resizedImageURL(512))
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
             ArtistSectionTitle(title: title, destination: destination)
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Theme.Spacing.page)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 16) {
+                HStack(alignment: .top, spacing: Theme.Spacing.page) {
                     ForEach(list) { album in
                         ArtistAlbumShelfCard(album: album,
                                              artistDestination: .artist(artistID, seedName: artist?.name, seedAvatarURL: artist?.picUrl?.resizedImageURL(512)))
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, Theme.Spacing.page)
             }
 
             if showsAllBar {
@@ -544,7 +544,7 @@ struct ArtistDetailView: View {
                     DetailAllCountBar(text: epOnly
                         ? "全部 \(allAlbums.count) 张 EP 与单曲"
                         : "全部 \(allAlbums.count) 张专辑")
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, Theme.Spacing.page)
                 }
                 .buttonStyle(.plain)
             }
@@ -552,15 +552,15 @@ struct ArtistDetailView: View {
     }
 
     private var similarSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
             ArtistSectionTitle(title: "相似歌手")
-                .padding(.horizontal, 16)
+                .padding(.horizontal, Theme.Spacing.page)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 16) {
+                HStack(alignment: .top, spacing: Theme.Spacing.page) {
                     ForEach(similar) { sim in
                         NavigationLink(value: Destination.artist(sim.id, seedName: sim.name, seedAvatarURL: sim.picUrl?.resizedImageURL(512))) {
-                            VStack(spacing: 8) {
+                            VStack(spacing: Theme.Spacing.md) {
                                 CachedAsyncImage(url: sim.picUrl?.resizedImageURL(256))
                                     .frame(width: 88, height: 88)
                                     .clipShape(Circle())
@@ -611,7 +611,7 @@ struct ArtistDetailView: View {
                             playContext: .artist(id: sim.id, name: sim.name)))
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, Theme.Spacing.page)
             }
         }
     }
@@ -784,7 +784,7 @@ struct ArtistDetailView: View {
     }
 
     private var loadingState: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: Theme.Spacing.xxl) {
             ProgressView()
                 .tint(ink)
             Text("正在载入歌手")

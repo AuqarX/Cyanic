@@ -10,19 +10,19 @@ struct PlayerBar: View {
     var body: some View {
         GeometryReader { proxy in
             let compact = proxy.size.width < 860
-            HStack(spacing: 12) {
+            HStack(spacing: Theme.Spacing.xl) {
                 songInfoSection(compact: compact)
                     .frame(width: compact ? 180 : 252, alignment: .leading)
                 centerSection
                     .frame(maxWidth: .infinity)
                 optionsSection(compact: compact)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, Theme.Spacing.xxl)
         }
         .frame(height: Theme.Layout.playerBarHeight)
-        .compatGlass(interactive: true, in: Capsule())
+        .compatGlass(interactive: true, flattenOnWallpaper: false, in: Capsule())
         .overlay(Capsule().strokeBorder(.primary.opacity(0.06), lineWidth: 0.5))
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Theme.Spacing.page)
         .padding(.bottom, Theme.Layout.playerBarBottomMargin)
         .background(alignment: .bottom) { bottomFade }
     }
@@ -30,10 +30,10 @@ struct PlayerBar: View {
     // MARK: - Left: artwork + titles + like
 
     private func songInfoSection(compact: Bool) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Theme.Spacing.lg) {
             artworkButton
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                HStack(spacing: Theme.Spacing.sm) {
                     MarqueeText(text: player.currentTrack?.name ?? String(localized: "未在播放"))
                         .frame(height: 17)
                     if player.currentTrack?.isVIP == true {
@@ -72,8 +72,8 @@ struct PlayerBar: View {
     // MARK: - Center: transport + scrubber
 
     private var centerSection: some View {
-        VStack(spacing: 3) {
-            HStack(spacing: 6) {
+        VStack(spacing: Theme.Spacing.xs) {
+            HStack(spacing: Theme.Spacing.sm) {
                 if player.isFMMode {
                     PlayerIconButton(icon: "trash", size: 12) {
                         player.fmTrash()
@@ -117,7 +117,7 @@ struct PlayerBar: View {
             }
             ScrubberLane()
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, Theme.Spacing.sm)
         .opacity(player.hasCurrentTrack ? 1 : 0.5)
     }
 
@@ -144,17 +144,17 @@ struct PlayerBar: View {
             }
         }
         .buttonStyle(.pressable)
-        .padding(.horizontal, 2)
+        .padding(.horizontal, Theme.Spacing.micro)
     }
 
     // MARK: - Right: quality / panels / volume
 
     private func optionsSection(compact: Bool) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: Theme.Spacing.xs) {
             if !compact, let level = player.servedQuality,
                !level.isEmpty {
                 QualityTag(text: AudioQuality.resolvedDisplayName(level))
-                    .padding(.trailing, 2)
+                    .padding(.trailing, Theme.Spacing.micro)
             }
             PlayerIconButton(
                 icon: "quote.bubble", size: 13,
@@ -218,7 +218,7 @@ struct PlayerIconButton: View {
                 .foregroundStyle(isActive ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.primary))
                 .frame(width: 26, height: 26)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous)
                         .fill(backgroundColor)
                 )
                 .contentShape(Rectangle())
@@ -281,7 +281,7 @@ struct ScrubberLane: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.md) {
             timeLabel(elapsedDisplay)
             track
             timeLabel(player.duration)
@@ -356,7 +356,7 @@ struct VolumeControl: View {
 
     var body: some View {
 #if os(iOS)
-        HStack(spacing: 6) {
+        HStack(spacing: Theme.Spacing.sm) {
             Image(systemName: "speaker.fill")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -374,8 +374,8 @@ struct VolumeControl: View {
         }
         .popover(isPresented: $showPopover, arrowEdge: .top) {
             VolumeSlider()
-                .padding(.vertical, 12)
-                .padding(.horizontal, 10)
+                .padding(.vertical, Theme.Spacing.xl)
+                .padding(.horizontal, Theme.Spacing.lg)
         }
         .help("音量")
 #endif

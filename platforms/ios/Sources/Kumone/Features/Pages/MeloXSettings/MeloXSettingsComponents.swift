@@ -17,11 +17,11 @@ struct MeloXSettingsScaffold<Content: View>: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 32) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.huge) {
                 content()
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.top, Theme.Spacing.xxl)
             .padding(.bottom, searchQuery == nil ? 24 : 88)
         }
         .scrollIndicators(.hidden)
@@ -94,29 +94,29 @@ struct MeloXSettingsCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             if let title {
                 Text(title)
                     .font(AppFont.font(.headline))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, Theme.Spacing.xxl)
             }
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
                 content()
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.vertical, Theme.Spacing.page)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 Color(uiColor: .secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 26, style: .continuous)
+                in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous)
             )
             if let footer {
                 footer
                     .font(AppFont.font(.footnote))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, Theme.Spacing.xxl)
             }
         }
     }
@@ -141,26 +141,26 @@ struct MeloXSettingsListCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             if let title {
                 Text(title)
                     .font(AppFont.font(.headline))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, Theme.Spacing.xxl)
             }
-            VStack(spacing: 0) {
+            VStack(spacing: Theme.Spacing.none) {
                 content()
             }
             .background(
                 Color(uiColor: .secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 26, style: .continuous)
+                in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous)
             )
             if let footerText {
                 Text(footerText)
                     .font(AppFont.font(.footnote))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, Theme.Spacing.xxl)
             }
         }
     }
@@ -183,13 +183,13 @@ struct MeloXSettingsNavRowLabel: View {
     let systemImage: String
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: Theme.Spacing.xxl) {
             Image(systemName: systemImage)
                 .font(.title3.weight(.medium))
                 .foregroundStyle(Theme.accent)
                 .frame(width: 30)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text(title)
                     .font(AppFont.font(.body, weight: .semibold))
                     .foregroundStyle(.primary)
@@ -201,14 +201,14 @@ struct MeloXSettingsNavRowLabel: View {
             }
             .layoutPriority(1)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: Theme.Spacing.md)
 
             Image(systemName: "chevron.forward")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 13)
+        .padding(.horizontal, Theme.Spacing.page)
+        .padding(.vertical, Theme.Spacing.xxl)
         .frame(minHeight: 68)
         .contentShape(.rect)
     }
@@ -221,9 +221,9 @@ struct MeloXSettingsLinkRowLabel: View {
     let systemImage: String
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.md) {
             Label(title, systemImage: systemImage)
-            Spacer(minLength: 8)
+            Spacer(minLength: Theme.Spacing.md)
             Image(systemName: "chevron.forward")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)

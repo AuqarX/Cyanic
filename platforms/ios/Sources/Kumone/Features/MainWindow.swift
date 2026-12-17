@@ -92,7 +92,7 @@ struct MainWindow: View {
             FeedbackBannerOverlay()
         }
         .animation(AppAnimation.smooth, value: playback.showNowPlaying)
-        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: feedback.current)
+        .animation(Theme.Animation.springStandard, value: feedback.current)
     }
 
     private var detailStack: some View {
@@ -137,7 +137,7 @@ struct MainWindow: View {
     }
 
     private var loginPrompt: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: Theme.Spacing.page) {
             Image(systemName: "heart.circle")
                 .font(.system(size: 48))
                 .foregroundStyle(.tertiary)
@@ -162,7 +162,7 @@ struct SearchFieldView: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: Theme.Spacing.sm) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
@@ -178,8 +178,8 @@ struct SearchFieldView: View {
                     focused = false
                 }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.vertical, Theme.Spacing.sm)
         .background(.primary.opacity(0.05), in: Capsule())
         .overlay(Capsule().strokeBorder(.primary.opacity(focused ? 0.18 : 0.08), lineWidth: 1))
         .animation(AppAnimation.quick, value: focused)

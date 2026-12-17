@@ -550,7 +550,7 @@ struct LXArtistDetailView: View {
                 ArtistFusedBackground(imageURL: resolvedImageURL, isLight: $immersiveIsLight)
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 26) {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.wide) {
                         hero(pageWidth: geometry.size.width)
 
                         if model.isLoading && !model.hasLoaded {
@@ -575,7 +575,7 @@ struct LXArtistDetailView: View {
                             // 此分支（旧实现只看歌曲会把专辑
                             // 匹配一并藏掉）。
                             if model.searchCorpusLoadFailed {
-                                VStack(spacing: 10) {
+                                VStack(spacing: Theme.Spacing.lg) {
                                     Text("全部歌曲加载失败")
                                         .font(AppFont.font(.subheadline))
                                         .foregroundStyle(.secondary)
@@ -589,7 +589,7 @@ struct LXArtistDetailView: View {
                                 }
                                 .frame(maxWidth: .infinity, minHeight: 260)
                             } else if !searchCorpusComplete {
-                                VStack(spacing: 12) {
+                                VStack(spacing: Theme.Spacing.xl) {
                                     ProgressView()
                                     Text("正在载入全部歌曲…")
                                         .font(AppFont.font(size: 14, weight: .medium))
@@ -606,14 +606,14 @@ struct LXArtistDetailView: View {
                             }
                             albumSections
                             if isSearching && model.isLoadingSearchCorpus {
-                                HStack(spacing: 8) {
+                                HStack(spacing: Theme.Spacing.md) {
                                     ProgressView()
                                     Text("正在载入全部歌曲…")
                                         .font(AppFont.font(.footnote))
                                         .foregroundStyle(.secondary)
                                 }
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
+                                .padding(.vertical, Theme.Spacing.xl)
                             }
                         }
 
@@ -867,13 +867,13 @@ struct LXArtistDetailView: View {
             albumShelf(title: "EP 与单曲", albums: eps)
         }
         if albums.isEmpty, eps.isEmpty, model.albumsLoaded, !isSearching {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                 ArtistSectionTitle(title: "专辑")
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, Theme.Spacing.page)
                 Text("该平台暂无此歌手的专辑数据")
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, Theme.Spacing.page)
             }
         }
     }
@@ -901,18 +901,18 @@ struct LXArtistDetailView: View {
             seedRawOffset: model.albumsRawLoaded,
             epOnly: epOnly,
             backgroundURL: resolvedImageURL)
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
             ArtistSectionTitle(title: title, destination: destination)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, Theme.Spacing.page)
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
+                LazyHStack(alignment: .top, spacing: Theme.Spacing.xxl) {
                     ForEach(albums) { album in
                         LXAlbumShelfCard(album: album, source: source,
                                          artistName: artistName,
                                          artistID: artistID)
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, Theme.Spacing.page)
             }
 
             if let destination {
@@ -920,7 +920,7 @@ struct LXArtistDetailView: View {
                     DetailAllCountBar(text: epOnly
                         ? "全部 \(allAlbums.count) 张 EP 与单曲"
                         : "全部 \(allAlbums.count) 张专辑")
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, Theme.Spacing.page)
                 }
                 .buttonStyle(.plain)
             }
@@ -936,14 +936,14 @@ struct LXArtistDetailView: View {
                                 totalCount: model.totalSongs,
                                 backgroundURL: resolvedImageURL)
             : nil
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             ArtistSectionTitle(
                 title: "歌曲排行",
                 destination: allSongsDestination
             )
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Theme.Spacing.page)
 
-            LazyVStack(spacing: 0) {
+            LazyVStack(spacing: Theme.Spacing.none) {
                 // #137 C4：行身份与高亮按出现序，与
                 // 网易歌手页同口径。
                 let rowIDs = occurrenceRowIDs(for: tracks)
@@ -980,11 +980,11 @@ struct LXArtistDetailView: View {
                     if index < tracks.count - 1 {
                         Divider()
                             .padding(.leading, 86)
-                            .padding(.trailing, 16)
+                            .padding(.trailing, Theme.Spacing.page)
                     }
                 }
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, Theme.Spacing.sm)
 
             if let allSongsDestination {
                 // 预览下方「全部 N 首歌曲」入口（build126）：
@@ -994,8 +994,8 @@ struct LXArtistDetailView: View {
                     // build128：居中磨砂条，点按行为不变。
                     DetailAllCountBar(text: model.totalSongs.map { "全部 \($0) 首歌曲" }
                         ?? "全部歌曲")
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, Theme.Spacing.page)
+                        .padding(.vertical, Theme.Spacing.md)
                 }
                 .buttonStyle(.plain)
             }
@@ -1023,13 +1023,13 @@ struct LXAlbumShelfCard: View {
             source: source, id: album.id, name: album.name,
             artistName: album.artistName.isEmpty ? artistName : album.artistName,
             coverURL: album.coverURL)) {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
                 CachedAsyncImage(url: album.coverURL?.resizedImageURL(384)) {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous)
                         .fill(.quaternary.opacity(0.35))
                 }
                 .frame(width: 140, height: 140)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
                 Text(album.name)
                     .font(AppFont.font(size: 13, weight: .medium))
                     .lineLimit(1)
@@ -1081,7 +1081,7 @@ struct LXArtistAlbumGridView: View {
     @State private var didSeed = false
     @State private var nextOffset = 0
 
-    private let columns = [GridItem(.adaptive(minimum: 140), spacing: 16)]
+    private let columns = [GridItem(.adaptive(minimum: 140), spacing: Theme.Spacing.page)]
 
     private var displayAlbums: [LXCatalogService.LXArtistAlbum] { didSeed ? allAlbums : albums }
     private var displayTotal: Int? { loadedTotal ?? totalCount }
@@ -1089,7 +1089,7 @@ struct LXArtistAlbumGridView: View {
     var body: some View {
         ZStack {
             ScrollView {
-                LazyVStack(spacing: 0) {
+                LazyVStack(spacing: Theme.Spacing.none) {
                     HStack {
                         Text(verbatim: exhausted
                              ? "共 \(displayAlbums.count) 张"
@@ -1099,19 +1099,19 @@ struct LXArtistAlbumGridView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .padding(.bottom, 4)
+                    .padding(.horizontal, Theme.Spacing.page)
+                    .padding(.top, Theme.Spacing.xl)
+                    .padding(.bottom, Theme.Spacing.xs)
 
-                    LazyVGrid(columns: columns, spacing: 20) {
+                    LazyVGrid(columns: columns, spacing: Theme.Spacing.section) {
                         ForEach(displayAlbums) { album in
                             LXAlbumShelfCard(album: album, source: source,
                                              artistName: artistName,
                                              artistID: artistID)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
+                    .padding(.horizontal, Theme.Spacing.page)
+                    .padding(.top, Theme.Spacing.md)
                     .frame(maxWidth: .infinity)
 
                     if pageLoader != nil {
@@ -1149,16 +1149,16 @@ struct LXArtistAlbumGridView: View {
     @ViewBuilder
     private var loadMoreSentinel: some View {
         if isLoadingMore {
-            HStack(spacing: 8) {
+            HStack(spacing: Theme.Spacing.md) {
                 ProgressView()
                 Text("正在加载更多专辑…")
                     .font(AppFont.font(.footnote))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 16)
+            .padding(.vertical, Theme.Spacing.page)
         } else if displayAlbums.isEmpty, exhausted {
-            VStack(spacing: 10) {
+            VStack(spacing: Theme.Spacing.lg) {
                 Text("专辑加载失败")
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
@@ -1170,7 +1170,7 @@ struct LXArtistAlbumGridView: View {
                 .buttonStyle(.borderedProminent)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 24)
+            .padding(.vertical, Theme.Spacing.wide)
         } else if !exhausted {
             Color.clear
                 .frame(height: 1)

@@ -42,7 +42,7 @@ struct ImmersiveCoverHero: View {
     private var scrim: Color { colorScheme == .light ? .white : .black }
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: Theme.Spacing.none) {
             cover
 
             VStack(spacing: 7) {
@@ -75,7 +75,7 @@ struct ImmersiveCoverHero: View {
                 }
             }
             .frame(width: max(0, min(620, pageWidth) - 48))
-            .padding(.top, 2)
+            .padding(.top, Theme.Spacing.micro)
         }
         .frame(width: pageWidth)
         .foregroundStyle(ink)
@@ -112,44 +112,69 @@ struct ImmersiveCoverHero: View {
             .frame(width: pageWidth, height: coverHeight)
             .clipped()
 
-            // 顶部轻压罩：顶栏图标在封面上也可读；
-            // 中下部不压色，封面本色直接渐隐进背景。
-            LinearGradient(
-                stops: [
-                    .init(color: scrim.opacity(0.22), location: 0),
-                    .init(color: .clear, location: 0.26)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+            coverScrim
         }
         .frame(width: pageWidth, height: coverHeight)
         .clipped()
         // 封面与压罩整组渐隐：下半部 alpha 渐变融进
         // ArtistFusedBackground 的同色调渐变，封面与背景
         // 连成一片，任何位置都没有分界线。
-        .mask {
-            LinearGradient(
-                stops: [
-                    .init(color: .black, location: 0),
-                    .init(color: .black, location: 0.58),
-                    .init(color: .black.opacity(0.42), location: 0.82),
-                    .init(color: .clear, location: 1)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
+        .mask { coverMask }
         .contentShape(Rectangle())
         // build128 滚动视差：上滑时封面慢速上移、缩小
         // 并淡入固定背景，下拉过冲拉伸；标题与操作行
-        // 不参与变换（只动背景不动控件）。
-        .detailHeroParallax()
+        // 不参与变换（只动背景不动控件）。模糊层走
+        // 预烘焙变体（#138 P3），构图与清晰层同帧
+        // 同压罩同 mask。
+        .detailHeroParallax(coverURL: coverURL) { blurred in
+            ZStack {
+                Image(platformImage: blurred)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: pageWidth, height: coverHeight)
+                    .clipped()
+
+                coverScrim
+            }
+            .frame(width: pageWidth, height: coverHeight)
+            .clipped()
+            .mask { coverMask }
+        }
+    }
+
+    /// 顶部轻压罩：顶栏图标在封面上也可读；中下部
+    /// 不压色，封面本色直接渐隐进背景。清晰层与
+    /// 预烘焙模糊层共用（#138 P3）。
+    private var coverScrim: some View {
+        LinearGradient(
+            stops: [
+                .init(color: scrim.opacity(0.22), location: 0),
+                .init(color: .clear, location: 0.26)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    /// 封面底部融合 mask：下半部 alpha 渐变融进
+    /// ArtistFusedBackground。清晰层与预烘焙模糊
+    /// 层共用（#138 P3）。
+    private var coverMask: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .black, location: 0),
+                .init(color: .black, location: 0.58),
+                .init(color: .black.opacity(0.42), location: 0.82),
+                .init(color: .clear, location: 1)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 
     @ViewBuilder
     private func creatorRow(_ name: String) -> some View {
-        let row = HStack(spacing: 6) {
+        let row = HStack(spacing: Theme.Spacing.sm) {
             if let creatorAvatarURL {
                 CachedAsyncImage(url: creatorAvatarURL, animated: false)
                     .frame(width: 20, height: 20)
@@ -288,7 +313,7 @@ struct DetailActionRow: View {
     var body: some View {
         Group {
             if #available(iOS 26.0, macOS 26.0, *) {
-                GlassEffectContainer(spacing: 16) {
+                GlassEffectContainer(spacing: Theme.Spacing.page) {
                     nativeRow
                 }
             } else {
@@ -296,7 +321,7 @@ struct DetailActionRow: View {
             }
         }
         .frame(maxWidth: 430)
-        .padding(.horizontal, 20)
+        .padding(.horizontal, Theme.Spacing.section)
         .frame(maxWidth: .infinity)
         // build129 联动时序：操作行按位置淡出（顶边
         // 300→215pt），进入顶栏区前全隐且禁点，
@@ -306,7 +331,7 @@ struct DetailActionRow: View {
 
     @available(iOS 26.0, macOS 26.0, *)
     private var nativeRow: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: Theme.Spacing.page) {
             Button(action: onShuffle) {
                 Image(systemName: "shuffle")
                     .font(.system(size: 18, weight: .semibold))
@@ -320,7 +345,7 @@ struct DetailActionRow: View {
             .accessibilityLabel("随机播放")
 
             Button(action: onPlay) {
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.md) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 16, weight: .bold))
                     Text("播放")
@@ -346,7 +371,7 @@ struct DetailActionRow: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: Circle())
+                .compatGlass(interactive: true, flattenOnWallpaper: false, in: Circle())
                 .accessibilityLabel(shareLabel)
             } else {
                 Button(action: onToggleFavorite) {
@@ -363,7 +388,7 @@ struct DetailActionRow: View {
     }
 
     private var legacyRow: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: Theme.Spacing.page) {
             Button(action: onShuffle) {
                 Image(systemName: "shuffle")
                     .font(.system(size: 18, weight: .semibold))
@@ -379,7 +404,7 @@ struct DetailActionRow: View {
             .accessibilityLabel("随机播放")
 
             Button(action: onPlay) {
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.md) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 16, weight: .bold))
                     Text("播放")
@@ -435,7 +460,7 @@ struct DetailExpandableDescription: View {
 
     var body: some View {
         Button {
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) {
+            withAnimation(Theme.Animation.springStandard) {
                 expanded.toggle()
             }
         } label: {
@@ -465,7 +490,7 @@ struct DetailTracksHeader: View {
     let count: Int
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Spacing.md) {
             Text("歌曲")
                 .font(AppFont.font(size: 20, weight: .bold))
                 .foregroundColor(ink)
@@ -474,7 +499,7 @@ struct DetailTracksHeader: View {
                 .foregroundColor(ink.opacity(0.55))
             Spacer()
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Theme.Spacing.page)
     }
 }
 
@@ -485,7 +510,7 @@ struct DetailLoadingState: View {
     var text: String = "正在载入"
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: Theme.Spacing.xxl) {
             ProgressView()
                 .tint(ink)
             Text(text)

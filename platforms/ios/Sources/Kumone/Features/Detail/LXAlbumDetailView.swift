@@ -103,7 +103,7 @@ struct LXAlbumDetailView: View {
                 ArtistFusedBackground(imageURL: backgroundURL, isLight: $immersiveIsLight)
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: Theme.Spacing.section) {
                         content(pageWidth: geometry.size.width,
                                 topInset: geometry.safeAreaInsets.top)
                         PlayerClearanceSpacer()
@@ -206,7 +206,7 @@ struct LXAlbumDetailView: View {
             }
             .frame(minHeight: 300)
         } else {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                 DetailTracksHeader(count: filteredTracks.count)
 
                 if filteredTracks.isEmpty {
@@ -216,17 +216,23 @@ struct LXAlbumDetailView: View {
                     )
                     .frame(minHeight: 220)
                 } else {
+                    // 专辑行（#138 C5）：与网易版同口径
+                    // （无封面、序号为曲序、多碟分组）；
+                    // LX 曲目模型未带 trackNo/disc 时
+                    // 序号回退列表序、单碟呈现，不编造
+                    // 碟信息。
                     TrackListView(
                         tracks: filteredTracks,
                         queueTracks: model.tracks,
-                        style: .playlist,
+                        style: .albumTrack,
                         // #137 C10：点播上下文对齐网易版
                         // （.album 归属），不再落 .recents。
                         context: .lxAlbum(platform: source, id: albumID, name: albumName, artistName: artistName),
+                        groupsByDisc: true,
                         showsSummary: false,
                         showsBatchDownload: false
                     )
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, Theme.Spacing.sm)
                 }
             }
         }

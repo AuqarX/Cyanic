@@ -79,11 +79,11 @@ struct ProviderWebLoginSheet: View {
                         Label(statusMessage, systemImage: "checkmark.circle.fill")
                             .font(AppFont.font(.subheadline, weight: .semibold))
                             .foregroundStyle(.green)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 11)
-                            .mouMaterialBackground(.regularMaterial, in: Capsule())
+                            .padding(.horizontal, Theme.Spacing.page)
+                            .padding(.vertical, Theme.Spacing.xl)
+                            .cyanStaticSurface(in: Capsule())
                             .overlay(Capsule().strokeBorder(.green.opacity(0.28), lineWidth: 1))
-                            .padding(.bottom, 24)
+                            .padding(.bottom, Theme.Spacing.wide)
                     }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }

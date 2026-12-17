@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 #if os(iOS)
 import UIKit
@@ -18,24 +19,19 @@ public struct IOSMainWindow: View {
     /// 武装 token 与待导航只观察控件面，队列与最近
     /// 播放变化不再触发根 body 重算。
     @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
+    /// 根外观镜像（#138 P7）：根 body 只读外观与
+    /// 「我的页沉浸背景」开关，经去重镜像订阅，
+    /// SettingsManager 其余设置变化不再触发根
+    /// body 重算。账号、QQ、反馈、壁纸、背景明暗、
+    /// 收藏与本地歌单的观察已下沉到真正读取的
+    /// 子视图（PadSidebarView、RootWallpaperLayer、
+    /// MiniPlayerAccessoryView）；根只保留结构级
+    /// 依赖（播放快照、控件快照、外观镜像）与
+    /// environmentObject 注入（单例直达，不观察）。
+    @ObservedObject private var appearanceMirror = RootAppearanceMirror.shared
     private var player: PlayerService { PlayerService.shared }
-    @StateObject private var account = AccountStore.shared
-    @StateObject private var settings = SettingsManager.shared
-    @StateObject private var qqMusic = QQMusicSessionStore.shared
-    @StateObject private var feedback = FeedbackCenter.shared
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
-    @ObservedObject private var backgroundStore = BackgroundImageStore.shared
-    /// 「我的」页沉浸背景明暗（与页面前景同源信号）：
-    /// 迷你栏在 TabView 层不在页面环境子树内，靠它在
-    /// 我的 tab + 沉浸开时同步翻转墨色（#125）。
-    @ObservedObject private var profileBackdrop = ProfileBackdropLightState.shared
-    @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
-    /// 本机收藏的歌单：iPad 侧栏也要和手机歌单页一样能直接进入。
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var localPlaylists = LocalPlaylistStore.shared
-    /// 当前平台（非网易云）的账号歌单，侧栏随平台切换。
-    @State private var padPlatformPlaylists: [PadPlaylistItem] = []
     /// 播放页系统 zoom 形变命名空间：迷你栏封面为
     /// matchedTransitionSource，播放页以 fullScreenCover
     /// + navigationTransition(.zoom) 自封面缩放呈现。
@@ -48,7 +44,7 @@ public struct IOSMainWindow: View {
     /// The app's intended scheme, read on this ancestor so the search-active
     /// tab environment can't invert it (#31).
     private var resolvedColorScheme: ColorScheme {
-        settings.appearance.colorScheme ?? systemColorScheme
+        appearanceMirror.appearance.colorScheme ?? systemColorScheme
     }
 
     /// 播放页呈现绑定：读走快照（低频发布），写回
@@ -93,10 +89,10 @@ public struct IOSMainWindow: View {
     public var body: some View {
         presentationRoot
             .environmentObject(player)
-            .environmentObject(account)
-            .environmentObject(settings)
-            .environmentObject(qqMusic)
-            .environmentObject(feedback)
+            .environmentObject(AccountStore.shared)
+            .environmentObject(SettingsManager.shared)
+            .environmentObject(QQMusicSessionStore.shared)
+            .environmentObject(FeedbackCenter.shared)
             // MeloX 歌词体系的 @Observable 环境在 App 根注入一份（镜像
             // MeloX 在 App 根注入 AppSettings 的做法）：任何 sheet、
             // fullScreenCover、push 出的二级页都能读到，不再依赖各
@@ -110,9 +106,9 @@ public struct IOSMainWindow: View {
             .overlay {
                 if floatingEffects { FloatingEffectOverlay().allowsHitTesting(false) }
             }
-            .preferredColorScheme(settings.appearance.colorScheme)
+            .preferredColorScheme(appearanceMirror.appearance.colorScheme)
             .modifier(EchoCustomFontModifier())
-            .animation(reduceMotion ? nil : AppAnimation.smooth, value: settings.appearance)
+            .animation(reduceMotion ? nil : AppAnimation.smooth, value: appearanceMirror.appearance)
             // Login is exposed on a separate account page. It is metadata
             // synchronisation only; audio URLs still come exclusively from LX.
             .environment(\.openLogin, {
@@ -161,9 +157,6 @@ public struct IOSMainWindow: View {
                     searchPlaybackArmed = true
                 }
             }
-            .task(id: padPlaylistKey) {
-                await loadPadPlatformPlaylists()
-            }
             // MeloX floating lyrics: the PiP source layer lives at the app
             // root (96x32, hit-testing off); the controller's monitor task
             // keeps the floating window in sync, and a restoration request
@@ -192,7 +185,7 @@ public struct IOSMainWindow: View {
                     return
                 }
                 Task { @MainActor in
-                    await account.refreshForOpen()
+                    await AccountStore.shared.refreshForOpen()
                     await MusicSessionRefreshCoordinator.shared.refreshIfNeeded()
                     await CloudFavoriteStore.shared.refreshIfNeeded()
                 }
@@ -241,8 +234,8 @@ public struct IOSMainWindow: View {
 
         player.startRuntime()
 
-        let account = self.account
-        let settings = self.settings
+        let account = AccountStore.shared
+        let settings = SettingsManager.shared
 
         Task { @MainActor in
             await account.bootstrap()
@@ -333,8 +326,21 @@ public struct IOSMainWindow: View {
     private var padSplitRoot: some View {
         HStack(spacing: padSidebarCollapsed ? 0 : 14) {
             if !padSidebarCollapsed {
-                padSidebar
-                    .frame(width: 232)
+                PadSidebarView(
+                    selectedTab: $selectedTab,
+                    padPlayerActive: $padPlayerActive,
+                    padSidebarCollapsed: $padSidebarCollapsed,
+                    showSearch: $showSearch,
+                    showSettingsSheet: $showSettingsSheet,
+                    playlistsPath: $playlistsPath,
+                    profilePath: $profilePath,
+                    transitionNamespace: playerTransitionNamespace,
+                    transitionID: playerTransitionID,
+                    layoutAnimation: padLayoutAnimation,
+                    onOpenPlaylist: openPadPlaylist,
+                    onOpenFavorite: openFavoritePlaylist
+                )
+                .frame(width: 232)
                     .transition(.move(edge: .leading).combined(with: .opacity))
             }
 
@@ -342,9 +348,9 @@ public struct IOSMainWindow: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 // 收起功能栏后不再套圆角卡片，播放页真正铺满整窗。
                 .background(padSidebarCollapsed ? Color.clear : PadSidebarPalette.panel,
-                            in: RoundedRectangle(cornerRadius: padSidebarCollapsed ? 0 : 26,
+                            in: RoundedRectangle(cornerRadius: padSidebarCollapsed ? 0 : Theme.Radius.sheet,
                                                  style: .continuous))
-                .clipShape(RoundedRectangle(cornerRadius: padSidebarCollapsed ? 0 : 26,
+                .clipShape(RoundedRectangle(cornerRadius: padSidebarCollapsed ? 0 : Theme.Radius.sheet,
                                             style: .continuous))
         }
         .padding(.horizontal, padSidebarCollapsed ? 0 : 16)
@@ -358,11 +364,12 @@ public struct IOSMainWindow: View {
         .background { openLibraryRequest }
         .overlay(alignment: .topLeading) {
             if padSidebarCollapsed {
-                padSidebarToggle
+                PadSidebarToggleButton(collapsed: $padSidebarCollapsed,
+                                       animation: padLayoutAnimation)
                     // 全屏时窗口忽略安全区，按钮要避开设在左上角的状态栏时间，
                     // 并抬高层级，避免播放页的手势抢走点击。
-                    .padding(.leading, 18)
-                    .padding(.top, 26)
+                    .padding(.leading, Theme.Spacing.page)
+                    .padding(.top, Theme.Spacing.wide)
                     .zIndex(10)
             }
         }
@@ -372,7 +379,7 @@ public struct IOSMainWindow: View {
             padPlayerActive = true
             player.showNowPlaying = false
         }
-        .animation(.easeInOut(duration: 0.28), value: padPlayerActive)
+        .animation(Theme.Animation.smooth, value: padPlayerActive)
         // 收起功能栏即进入全屏播放页，宽度与版式一起做动画。
         .animation(padLayoutAnimation, value: padSidebarCollapsed)
         .fullScreenCover(isPresented: $showSearch) {
@@ -386,8 +393,8 @@ public struct IOSMainWindow: View {
             NowPlayingView(embedded: true,
                            fillsWindow: padSidebarCollapsed)
                 .environmentObject(player)
-                .environmentObject(account)
-                .environmentObject(settings)
+                .environmentObject(AccountStore.shared)
+                .environmentObject(SettingsManager.shared)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             selectedPage
@@ -417,7 +424,7 @@ public struct IOSMainWindow: View {
                 dynamicIslandRing(geo: geo)
             }
             // 播放页 zoom 形变两端环淡入淡出，不硬切。
-            .animation(.easeInOut(duration: 0.25), value: playback.showNowPlaying)
+            .animation(Theme.Animation.standard, value: playback.showNowPlaying)
         }
     }
 
@@ -448,260 +455,6 @@ public struct IOSMainWindow: View {
         .timingCurve(0.22, 0.8, 0.3, 1, duration: 0.42)
     }
 
-    private var padHomePlatform: LXCatalogPlatform {
-        settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform
-    }
-
-    private var padAvatarURL: URL? {
-        let avatar: String?
-        switch padHomePlatform {
-        case .wy: avatar = account.isLoggedIn ? account.profile?.avatarUrl : nil
-        case .tx: avatar = qqMusic.isLoggedIn ? qqMusic.avatarURL : nil
-        default: avatar = nil
-        }
-        return avatar?.resizedImageURL(160)
-    }
-
-    private var padAvatarPlaceholder: some View {
-        Image(systemName: "person.fill")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(PadSidebarPalette.primaryText.opacity(0.85))
-            .frame(width: 30, height: 30)
-            .background(PadSidebarPalette.circle, in: Circle())
-    }
-
-    private var padSidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                // 当前平台裸图标：不套圆底，primaryText 即
-                // Color.primary，深浅随 App 内切换同步变化。
-                PlatformGlyph(platform: padHomePlatform, size: 24)
-                    .foregroundStyle(PadSidebarPalette.primaryText)
-                    .frame(width: 32, height: 32)
-                    .accessibilityLabel(padHomePlatform.displayName)
-
-                Spacer(minLength: 0)
-
-                Button {
-                    Haptics.tap()
-                    padPlayerActive = false
-                    selectedTab = .profile
-                    profilePath = NavigationPath()
-                } label: {
-                    if let url = padAvatarURL {
-                        CachedAsyncImage(url: url) {
-                            padAvatarPlaceholder
-                        }
-                        .frame(width: 30, height: 30)
-                        .clipShape(Circle())
-                    } else {
-                        padAvatarPlaceholder
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("我的")
-            }
-            .padding(.horizontal, 2)
-            .frame(height: 52)
-            .padding(.bottom, 12)
-
-            padSidebarCard
-        }
-    }
-
-    private var padSidebarCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("音乐")
-                    .font(AppFont.font(size: 26, weight: .bold))
-                    .foregroundStyle(PadSidebarPalette.primaryText)
-                Spacer(minLength: 0)
-                padSidebarToggle
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 22)
-            .padding(.bottom, 12)
-
-            // 中间功能项与歌单可能超出屏幕高度，允许单独滚动。
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(barItems) { item in
-                        padNavItem(title: item.title, icon: item.icon,
-                                   active: !padPlayerActive && selectedTab == item.tab) {
-                            selectedTab = item.tab
-                            padPlayerActive = false
-                        }
-                    }
-
-                    padNavItem(title: "搜索", icon: "magnifyingglass", active: showSearch) {
-                        showSearch = true
-                    }
-
-                    Rectangle()
-                        .fill(PadSidebarPalette.separator)
-                        .frame(height: 0.5)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
-
-                    padSidebarSection("收藏") {
-                        padSidebarLink(title: "我的收藏", icon: "heart.text.square",
-                                       active: false) {
-                            // 本地收藏并入资料库：切到资料库 tab
-                            // 并通知其切到歌单分段，不再单独 push
-                            // .collections。通知延一拍发，等资料库
-                            // 页挂载订阅后再送达，首访不丢。
-                            selectedTab = .playlists
-                            padPlayerActive = false
-                            DispatchQueue.main.async {
-                                NotificationCenter.default.post(
-                                    name: .echoOpenLibrary,
-                                    object: nil,
-                                    userInfo: ["segment": "playlists"])
-                            }
-                        }
-                        Text("\(favorites.tracks.count) 首歌曲 · \(favoritePlaylists.count) 个收藏歌单")
-                            .font(AppFont.font(.caption2))
-                            .foregroundStyle(PadSidebarPalette.secondaryText)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 22)
-                            .padding(.bottom, 6)
-                    }
-
-                    padSidebarSection("歌单") {
-                        padSidebarLink(title: "所有歌单", icon: "music.note.list",
-                                       active: !padPlayerActive && selectedTab == .playlists && playlistsPath.isEmpty) {
-                            selectedTab = .playlists
-                            padPlayerActive = false
-                            // Return from a previously opened detail instead of restoring
-                            // that NavigationStack when the section root is selected again.
-                            playlistsPath = NavigationPath()
-                        }
-                        padSidebarLink(title: "我喜欢的音乐", icon: "heart.fill",
-                                       active: false) {
-                            openPadPlaylist(PadPlaylistItem(id: "local-liked", name: "我喜欢的音乐",
-                                                           destination: .likedSongs))
-                        }
-                        ForEach(localPlaylists.playlists) { playlist in
-                            padSidebarLink(title: playlist.name, icon: "music.note",
-                                           active: false) {
-                                openPadPlaylist(PadPlaylistItem(id: playlist.id.uuidString, name: playlist.name,
-                                                               destination: .localPlaylist(playlist.id)))
-                            }
-                        }
-                        if sidebarPlaylists.isEmpty {
-                            Text("暂无已同步歌单")
-                                .font(AppFont.font(size: 12.5))
-                                .foregroundStyle(PadSidebarPalette.secondaryText)
-                                .padding(.horizontal, 22)
-                                .padding(.vertical, 4)
-                        } else {
-                            ForEach(sidebarPlaylists) { playlist in
-                                padSidebarLink(title: playlist.name, icon: "music.note",
-                                               active: false) {
-                                    openPadPlaylist(playlist)
-                                }
-                            }
-                        }
-                        if !favoritePlaylists.isEmpty {
-                            Text("收藏的歌单")
-                                .font(AppFont.font(size: 11, weight: .semibold))
-                                .foregroundStyle(PadSidebarPalette.secondaryText)
-                                .padding(.horizontal, 22)
-                                .padding(.top, 10)
-                                .padding(.bottom, 2)
-                            ForEach(favoritePlaylists) { item in
-                                padSidebarLink(title: item.name, icon: "bookmark",
-                                               active: false) {
-                                    openFavoritePlaylist(item)
-                                }
-                            }
-                        }
-                    }
-
-                    padSidebarSection("播放列表") {
-                        padSidebarLink(title: "最近播放", icon: "clock.arrow.circlepath",
-                                       active: false) {
-                            padPlayerActive = false
-                            selectedTab = .profile
-                            profilePath = NavigationPath()
-                            profilePath.append(Destination.recents)
-                        }
-                    }
-                }
-            }
-
-            VStack(spacing: 6) {
-                padNavItem(title: "设置", icon: "gearshape",
-                           active: showSettingsSheet) {
-                    showSettingsSheet = true
-                }
-                // iPad 分栏没有底部 dock，侧栏这条迷你播放器就是
-                // 迷你条本体：有当前歌曲时常驻显示。
-                if playback.hasCurrentTrack {
-                    // 侧栏宽 232，用系统原生迷你栏（封面+歌
-                    // 名歌手+播放/下一首；侧栏不在 accessory
-                    // 内、placement 为 nil，恒展开布局）。
-                    // 双栏下播放页常驻右栏，点按即回到播放
-                    // 页；双栏不走 zoom 呈现，封面源登记
-                    // 无害。
-                    MiniPlayerBar(
-                        artworkTransitionID: playerTransitionID,
-                        artworkTransitionNamespace: playerTransitionNamespace,
-                        onExpand: { padPlayerActive = true }
-                    )
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-            }
-            .padding(.bottom, 12)
-            .animation(.spring(response: 0.38, dampingFraction: 0.9),
-                       value: playback.hasCurrentTrack)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(PadSidebarPalette.panel,
-                    in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-    }
-
-    /// 歌单栏里最多展示的已同步歌单数，再多就去「所有歌单」看。
-    private var sidebarPlaylists: [PadPlaylistItem] {
-        if padHomePlatform == .wy {
-            return (account.createdPlaylists + account.subscribedPlaylists).prefix(5).map {
-                PadPlaylistItem(id: "wy-\($0.id)", name: $0.name, destination: .playlist($0.id))
-            }
-        }
-        return padPlatformPlaylists.filter { $0.id.hasPrefix("\(padHomePlatform.rawValue)-") }
-    }
-
-    /// 切换平台时侧栏歌单也要跟着换，不能一直显示网易云的列表。
-    private var padPlaylistKey: String {
-        switch padHomePlatform {
-        case .wy: return "wy-\(account.createdPlaylists.count)-\(account.subscribedPlaylists.count)"
-        case .tx: return "tx-\(qqMusic.isLoggedIn)-\(qqMusic.sessionRevision)"
-        default: return "none"
-        }
-    }
-
-    private func loadPadPlatformPlaylists() async {
-        switch padHomePlatform {
-        case .tx:
-            guard qqMusic.isLoggedIn, let cookie = qqMusic.cookie,
-                  let lists = try? await QQMusicAPI.shared.userPlaylists(cookie: cookie) else {
-                guard !Task.isCancelled else { return }
-                padPlatformPlaylists = []
-                return
-            }
-            guard !Task.isCancelled else { return }
-            padPlatformPlaylists = lists.prefix(5).map {
-                PadPlaylistItem(id: "tx-\($0.id)", name: $0.name,
-                                destination: .lxPlaylist(source: .tx, id: $0.id))
-            }
-        default:
-            guard !Task.isCancelled else { return }
-            padPlatformPlaylists = []
-        }
-    }
-
     private func openPadPlaylist(_ item: PadPlaylistItem) {
         padPlayerActive = false
         selectedTab = .playlists
@@ -709,17 +462,6 @@ public struct IOSMainWindow: View {
         DispatchQueue.main.async {
             playlistsPath.append(item.destination)
         }
-    }
-
-    private struct PadPlaylistItem: Identifiable {
-        let id: String
-        let name: String
-        let destination: Destination
-    }
-
-    /// 本机收藏的歌单，与手机歌单页的「收藏的歌单」是同一份数据。
-    private var favoritePlaylists: [FavoriteCollection] {
-        favorites.items.filter { $0.kind == .playlist }
     }
 
     private func favoritePlaylistDestination(_ item: FavoriteCollection) -> Destination? {
@@ -748,115 +490,6 @@ public struct IOSMainWindow: View {
         DispatchQueue.main.async {
             playlistsPath.append(destination)
         }
-    }
-
-    private var padSidebarToggle: some View {
-        Button {
-            Haptics.tap()
-            withAnimation(padLayoutAnimation) {
-                padSidebarCollapsed.toggle()
-            }
-        } label: {
-            Image(systemName: padSidebarCollapsed ? "chevron.right" : "chevron.left")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(PadSidebarPalette.handleIcon)
-                .frame(width: 28, height: 28)
-                .background(PadSidebarPalette.handle,
-                            in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(.white.opacity(0.08), lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-                .shadow(color: .black.opacity(0.45), radius: 9, y: 6)
-                .frame(width: 52, height: 52)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(padSidebarCollapsed ? "展开功能栏" : "隐藏功能栏")
-    }
-
-    private func padSidebarSection<Content: View>(
-        _ title: String,
-        @ViewBuilder _ content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(AppFont.font(size: 12.5, weight: .semibold))
-                    .foregroundStyle(PadSidebarPalette.secondaryText)
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(PadSidebarPalette.secondaryText.opacity(0.7))
-            }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 4)
-
-            content()
-        }
-        .padding(.bottom, 10)
-    }
-
-    private func padNavItem(title: String, icon: String, active: Bool,
-                            action: @escaping () -> Void) -> some View {
-        Button {
-            Haptics.tap()
-            action()
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 22)
-                Text(title)
-                    .font(AppFont.font(size: 15, weight: .semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(active ? PadSidebarPalette.accent
-                                    : PadSidebarPalette.primaryText.opacity(0.78))
-            .padding(.horizontal, 12)
-            .frame(height: 40)
-            .background {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(active ? PadSidebarPalette.accentFill : Color.clear)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 8)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(active ? .isSelected : [])
-    }
-
-    private func padSidebarLink(title: String, icon: String, active: Bool,
-                                action: @escaping () -> Void) -> some View {
-        Button {
-            Haptics.tap()
-            action()
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 18)
-                Text(title)
-                    .font(AppFont.font(size: 13.5))
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(active ? PadSidebarPalette.accent
-                                    : PadSidebarPalette.primaryText.opacity(0.66))
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .background {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(active ? PadSidebarPalette.accentFill : Color.clear)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 10)
-        .accessibilityLabel(title)
     }
 
     @ViewBuilder
@@ -893,36 +526,6 @@ public struct IOSMainWindow: View {
         // layout and the pages scroll exactly as they do without a wallpaper.
         tabInterface
             .background(Color(uiColor: .systemBackground).ignoresSafeArea())
-        .animation(AppAnimation.smooth, value: backgroundStore.image != nil)
-    }
-
-    /// 壁纸同步到应用页面的有效值，与设置页合并开关
-    /// 的读取口径一致：动态壁纸启用时以动态的同步值
-    /// 为准，否则以静态壁纸的为准。
-    private var effectiveWallpaperSyncToApp: Bool {
-        dynamicWallpaper.isEnabled
-            ? dynamicWallpaper.syncToApp
-            : backgroundStore.syncToApp
-    }
-
-    @ViewBuilder
-    private var wallpaperLayer: some View {
-        if dynamicWallpaper.isEnabled, effectiveWallpaperSyncToApp {
-            MoumusicDynamicWallpaperView(
-                kind: dynamicWallpaper.kind,
-                speed: dynamicWallpaper.speed,
-                intensity: dynamicWallpaper.intensity
-            )
-            .overlay(Color.black.opacity(0.08).ignoresSafeArea())
-        } else if !dynamicWallpaper.isEnabled, effectiveWallpaperSyncToApp, let image = backgroundStore.image(for: resolvedColorScheme) {
-            MoumusicWallpaperView(
-                image: image,
-                blurRadius: backgroundStore.blurRadius,
-                dimAmount: 0.16
-            )
-        } else {
-            Color(uiColor: .systemBackground)
-        }
     }
 
     private func nowPlayingPresentation() -> some View {
@@ -936,8 +539,8 @@ public struct IOSMainWindow: View {
             // 与其内歌手页），播放页内不再自带 toast 层。
             NowPlayingView()
                 .environmentObject(player)
-                .environmentObject(account)
-                .environmentObject(settings)
+                .environmentObject(AccountStore.shared)
+                .environmentObject(SettingsManager.shared)
         }
     }
 
@@ -1032,63 +635,19 @@ public struct IOSMainWindow: View {
             .tabBarMinimizeBehavior(tabBarMinimizes ? .onScrollDown : .never)
     }
 
-    /// 当前可见详情页沉浸背景明暗（G6）：详情页在
-    /// TabView accessory 之外发布，迷你栏读栈顶信号
-    /// 同步墨色，修亮封面详情页深色模式下迷你栏文字
-    /// 洗白。信号定义与发布见 ArtistDetailStyle 的
-    /// DetailBackdropLightState。
-    @ObservedObject private var detailBackdrop = DetailBackdropLightState.shared
-
-    /// 我的 tab + 沉浸背景开启时，迷你栏实际背景就是
-    /// 当前曲封面：墨色与玻璃外观跟随封面明暗（与
-    /// 我的页前景同一信号、同一阈值），亮封面翻深色
-    /// 字、暗封面白字（#125）；其余情况保持 App 外观。
-    private var profileBackdropActive: Bool {
-        selectedTab == .profile && settings.profileImmersiveBackground
-    }
-
-    /// 迷你栏墨色判定优先级（G6）：当前可见详情页的
-    /// 沉浸明暗最优先（导航栈顶详情盖住一切 tab 背景），
-    /// 无详情页时回落「我的」tab 沉浸背景，再回落 App
-    /// 外观。详情页前景走 detailInk 环境、迷你栏走本
-    /// 信号，两处同源同值（各详情页发布值即其 detailInk
-    /// 判定值），翻转同步。
-    private var miniPlayerColorScheme: ColorScheme {
-        if let detailIsLight = detailBackdrop.topIsLight {
-            return detailIsLight ? .light : .dark
-        }
-        return profileBackdropActive
-            ? (profileBackdrop.isLight ? .light : .dark)
-            : resolvedColorScheme
-    }
-
-    private var miniPlayerInk: Color {
-        if let detailIsLight = detailBackdrop.topIsLight {
-            return detailIsLight ? .black : .white
-        }
-        return profileBackdropActive
-            ? (profileBackdrop.isLight ? .black : .white)
-            : .primary
-    }
-
     @ViewBuilder
     private var miniPlayerBar: some View {
-        // 栏体为系统原生迷你栏（见
-        // Features/Player/MiniPlayerBar.swift）。accessory
-        // 在 TabView 子树内，会吃到 TabView 的底栏蓝
-        // tint 与系统外观；迷你栏恢复品牌强调色与 App
-        // 内外观，我的页沉浸时改随封面明暗（#125）。
-        MiniPlayerBar(
-            artworkTransitionID: playerTransitionID,
-            artworkTransitionNamespace: playerTransitionNamespace,
-            ink: miniPlayerInk
+        // 墨色信号观察下沉到 accessory 子视图
+        // （#138 P7）：详情/我的沉浸明暗变化只重算
+        // 迷你栏，不再触发根 body 重算。
+        MiniPlayerAccessoryView(
+            selectedTab: selectedTab,
+            resolvedColorScheme: resolvedColorScheme,
+            transitionNamespace: playerTransitionNamespace,
+            transitionID: playerTransitionID
         ) {
             player.showNowPlaying = true
         }
-        .environment(\.colorScheme, miniPlayerColorScheme)
-        .tint(Theme.accent)
-        .animation(.easeInOut(duration: 0.35), value: miniPlayerInk)
-        .animation(.easeInOut(duration: 0.35), value: miniPlayerColorScheme)
     }
 
     @available(iOS 26.0, *)
@@ -1169,7 +728,7 @@ public struct IOSMainWindow: View {
         // 回到打开搜索前的主 tab，并把搜索栈清回根，下次打开
         // 搜索是干净的搜索页。
         let target = lastPrimaryTab
-        withAnimation(.easeInOut(duration: 0.24)) {
+        withAnimation(Theme.Animation.standard) {
             selectedTab = target
         }
         popToRoot(.search)
@@ -1260,7 +819,7 @@ public struct IOSMainWindow: View {
                     .appDestinations()
                     .background(FullScreenPopGestureInstaller())
                     .containerBackground(for: .navigation) {
-                        wallpaperLayer
+                        RootWallpaperLayer(resolvedColorScheme: resolvedColorScheme)
                             .ignoresSafeArea()
                             .allowsHitTesting(false)
                     }
@@ -1289,6 +848,569 @@ public struct IOSMainWindow: View {
         case .profile: return $profilePath
         case .settings: return $settingsPath
         }
+    }
+}
+
+/// iPad 侧栏歌单条目（根导航与侧栏共用）。
+private struct PadPlaylistItem: Identifiable {
+    let id: String
+    let name: String
+    let destination: Destination
+}
+
+/// iPad 侧栏折叠钮（侧栏内与全屏悬浮共用）。
+private struct PadSidebarToggleButton: View {
+    @Binding var collapsed: Bool
+    let animation: Animation
+
+    var body: some View {
+        Button {
+            Haptics.tap()
+            withAnimation(animation) {
+                collapsed.toggle()
+            }
+        } label: {
+            Image(systemName: collapsed ? "chevron.right" : "chevron.left")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(PadSidebarPalette.handleIcon)
+                .frame(width: 28, height: 28)
+                .background(PadSidebarPalette.handle,
+                            in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous)
+                        .strokeBorder(.white.opacity(0.08), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.45), radius: 9, y: 6)
+                .frame(width: 52, height: 52)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(collapsed ? "展开功能栏" : "隐藏功能栏")
+    }
+}
+
+/// iPad 侧栏（#138 P7 观察下沉）：账号头像、平台
+/// 歌单、收藏计数与本地歌单只在本视图读取，观察
+/// 随之收进本视图，根 body 不再因账号/收藏/本地
+/// 歌单变化重算。导航动作经绑定与回调回根执行，
+/// 呈现与交互口径不变。
+private struct PadSidebarView: View {
+    @Binding var selectedTab: IOSTab
+    @Binding var padPlayerActive: Bool
+    @Binding var padSidebarCollapsed: Bool
+    @Binding var showSearch: Bool
+    @Binding var showSettingsSheet: Bool
+    @Binding var playlistsPath: NavigationPath
+    @Binding var profilePath: NavigationPath
+    let transitionNamespace: Namespace.ID
+    let transitionID: String
+    let layoutAnimation: Animation
+    let onOpenPlaylist: (PadPlaylistItem) -> Void
+    let onOpenFavorite: (FavoriteCollection) -> Void
+
+    @ObservedObject private var account = AccountStore.shared
+    @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var qqMusic = QQMusicSessionStore.shared
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var localPlaylists = LocalPlaylistStore.shared
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    /// 当前平台（非网易云）的账号歌单，侧栏随平台切换。
+    @State private var padPlatformPlaylists: [PadPlaylistItem] = []
+
+    private var padHomePlatform: LXCatalogPlatform {
+        settings.homeRecommendationMode == .netease ? .wy : settings.homeRecommendationPlatform
+    }
+
+    private var padAvatarURL: URL? {
+        let avatar: String?
+        switch padHomePlatform {
+        case .wy: avatar = account.isLoggedIn ? account.profile?.avatarUrl : nil
+        case .tx: avatar = qqMusic.isLoggedIn ? qqMusic.avatarURL : nil
+        default: avatar = nil
+        }
+        return avatar?.resizedImageURL(160)
+    }
+
+    private var padAvatarPlaceholder: some View {
+        Image(systemName: "person.fill")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(PadSidebarPalette.primaryText.opacity(0.85))
+            .frame(width: 30, height: 30)
+            .background(PadSidebarPalette.circle, in: Circle())
+    }
+
+    /// 本机收藏的歌单，与手机歌单页的「收藏的歌单」是同一份数据。
+    private var favoritePlaylists: [FavoriteCollection] {
+        favorites.items.filter { $0.kind == .playlist }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.none) {
+            HStack(spacing: Theme.Spacing.lg) {
+                // 当前平台裸图标：不套圆底，primaryText 即
+                // Color.primary，深浅随 App 内切换同步变化。
+                PlatformGlyph(platform: padHomePlatform, size: 24)
+                    .foregroundStyle(PadSidebarPalette.primaryText)
+                    .frame(width: 32, height: 32)
+                    .accessibilityLabel(padHomePlatform.displayName)
+
+                Spacer(minLength: Theme.Spacing.none)
+
+                Button {
+                    Haptics.tap()
+                    padPlayerActive = false
+                    selectedTab = .profile
+                    profilePath = NavigationPath()
+                } label: {
+                    if let url = padAvatarURL {
+                        CachedAsyncImage(url: url) {
+                            padAvatarPlaceholder
+                        }
+                        .frame(width: 30, height: 30)
+                        .clipShape(Circle())
+                    } else {
+                        padAvatarPlaceholder
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("我的")
+            }
+            .padding(.horizontal, Theme.Spacing.micro)
+            .frame(height: 52)
+            .padding(.bottom, Theme.Spacing.xl)
+
+            padSidebarCard
+        }
+        .task(id: padPlaylistKey) {
+            await loadPadPlatformPlaylists()
+        }
+    }
+
+    private var padSidebarCard: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.none) {
+            HStack {
+                Text("音乐")
+                    .font(AppFont.font(size: 26, weight: .bold))
+                    .foregroundStyle(PadSidebarPalette.primaryText)
+                Spacer(minLength: Theme.Spacing.none)
+                PadSidebarToggleButton(collapsed: $padSidebarCollapsed, animation: layoutAnimation)
+            }
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.top, Theme.Spacing.section)
+            .padding(.bottom, Theme.Spacing.xl)
+
+            // 中间功能项与歌单可能超出屏幕高度，允许单独滚动。
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: Theme.Spacing.none) {
+                    ForEach(IOSMainWindow.tabItems) { item in
+                        padNavItem(title: item.title, icon: item.icon,
+                                   active: !padPlayerActive && selectedTab == item.tab) {
+                            selectedTab = item.tab
+                            padPlayerActive = false
+                        }
+                    }
+
+                    padNavItem(title: "搜索", icon: "magnifyingglass", active: showSearch) {
+                        showSearch = true
+                    }
+
+                    Rectangle()
+                        .fill(PadSidebarPalette.separator)
+                        .frame(height: 0.5)
+                        .padding(.horizontal, Theme.Spacing.page)
+                        .padding(.vertical, Theme.Spacing.xl)
+
+                    padSidebarSection("收藏") {
+                        padSidebarLink(title: "我的收藏", icon: "heart.text.square",
+                                       active: false) {
+                            // 本地收藏并入资料库：切到资料库 tab
+                            // 并通知其切到歌单分段，不再单独 push
+                            // .collections。通知延一拍发，等资料库
+                            // 页挂载订阅后再送达，首访不丢。
+                            selectedTab = .playlists
+                            padPlayerActive = false
+                            DispatchQueue.main.async {
+                                NotificationCenter.default.post(
+                                    name: .echoOpenLibrary,
+                                    object: nil,
+                                    userInfo: ["segment": "playlists"])
+                            }
+                        }
+                        Text("\(favorites.tracks.count) 首歌曲 · \(favoritePlaylists.count) 个收藏歌单")
+                            .font(AppFont.font(.caption2))
+                            .foregroundStyle(PadSidebarPalette.secondaryText)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, Theme.Spacing.section)
+                            .padding(.bottom, Theme.Spacing.sm)
+                    }
+
+                    padSidebarSection("歌单") {
+                        padSidebarLink(title: "所有歌单", icon: "music.note.list",
+                                       active: !padPlayerActive && selectedTab == .playlists && playlistsPath.isEmpty) {
+                            selectedTab = .playlists
+                            padPlayerActive = false
+                            // Return from a previously opened detail instead of restoring
+                            // that NavigationStack when the section root is selected again.
+                            playlistsPath = NavigationPath()
+                        }
+                        padSidebarLink(title: "我喜欢的音乐", icon: "heart.fill",
+                                       active: false) {
+                            onOpenPlaylist(PadPlaylistItem(id: "local-liked", name: "我喜欢的音乐",
+                                                           destination: .likedSongs))
+                        }
+                        ForEach(localPlaylists.playlists) { playlist in
+                            padSidebarLink(title: playlist.name, icon: "music.note",
+                                           active: false) {
+                                onOpenPlaylist(PadPlaylistItem(id: playlist.id.uuidString, name: playlist.name,
+                                                               destination: .localPlaylist(playlist.id)))
+                            }
+                        }
+                        if sidebarPlaylists.isEmpty {
+                            Text("暂无已同步歌单")
+                                .font(AppFont.font(size: 12.5))
+                                .foregroundStyle(PadSidebarPalette.secondaryText)
+                                .padding(.horizontal, Theme.Spacing.section)
+                                .padding(.vertical, Theme.Spacing.xs)
+                        } else {
+                            ForEach(sidebarPlaylists) { playlist in
+                                padSidebarLink(title: playlist.name, icon: "music.note",
+                                               active: false) {
+                                    onOpenPlaylist(playlist)
+                                }
+                            }
+                        }
+                        if !favoritePlaylists.isEmpty {
+                            Text("收藏的歌单")
+                                .font(AppFont.font(size: 11, weight: .semibold))
+                                .foregroundStyle(PadSidebarPalette.secondaryText)
+                                .padding(.horizontal, Theme.Spacing.section)
+                                .padding(.top, Theme.Spacing.lg)
+                                .padding(.bottom, Theme.Spacing.micro)
+                            ForEach(favoritePlaylists) { item in
+                                padSidebarLink(title: item.name, icon: "bookmark",
+                                               active: false) {
+                                    onOpenFavorite(item)
+                                }
+                            }
+                        }
+                    }
+
+                    padSidebarSection("播放列表") {
+                        padSidebarLink(title: "最近播放", icon: "clock.arrow.circlepath",
+                                       active: false) {
+                            padPlayerActive = false
+                            selectedTab = .profile
+                            profilePath = NavigationPath()
+                            profilePath.append(Destination.recents)
+                        }
+                    }
+                }
+            }
+
+            VStack(spacing: Theme.Spacing.sm) {
+                padNavItem(title: "设置", icon: "gearshape",
+                           active: showSettingsSheet) {
+                    showSettingsSheet = true
+                }
+                // iPad 分栏没有底部 dock，侧栏这条迷你播放器就是
+                // 迷你条本体：有当前歌曲时常驻显示。
+                if playback.hasCurrentTrack {
+                    // 侧栏宽 232，用系统原生迷你栏（封面+歌
+                    // 名歌手+播放/下一首；侧栏不在 accessory
+                    // 内、placement 为 nil，恒展开布局）。
+                    // 双栏下播放页常驻右栏，点按即回到播放
+                    // 页；双栏不走 zoom 呈现，封面源登记
+                    // 无害。
+                    MiniPlayerBar(
+                        artworkTransitionID: transitionID,
+                        artworkTransitionNamespace: transitionNamespace,
+                        onExpand: { padPlayerActive = true }
+                    )
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
+            .padding(.bottom, Theme.Spacing.xl)
+            .animation(Theme.Animation.springStandard,
+                       value: playback.hasCurrentTrack)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(PadSidebarPalette.panel,
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
+    }
+
+    /// 歌单栏里最多展示的已同步歌单数，再多就去「所有歌单」看。
+    private var sidebarPlaylists: [PadPlaylistItem] {
+        if padHomePlatform == .wy {
+            return (account.createdPlaylists + account.subscribedPlaylists).prefix(5).map {
+                PadPlaylistItem(id: "wy-\($0.id)", name: $0.name, destination: .playlist($0.id))
+            }
+        }
+        return padPlatformPlaylists.filter { $0.id.hasPrefix("\(padHomePlatform.rawValue)-") }
+    }
+
+    /// 切换平台时侧栏歌单也要跟着换，不能一直显示网易云的列表。
+    private var padPlaylistKey: String {
+        switch padHomePlatform {
+        case .wy: return "wy-\(account.createdPlaylists.count)-\(account.subscribedPlaylists.count)"
+        case .tx: return "tx-\(qqMusic.isLoggedIn)-\(qqMusic.sessionRevision)"
+        default: return "none"
+        }
+    }
+
+    private func loadPadPlatformPlaylists() async {
+        switch padHomePlatform {
+        case .tx:
+            guard qqMusic.isLoggedIn, let cookie = qqMusic.cookie,
+                  let lists = try? await QQMusicAPI.shared.userPlaylists(cookie: cookie) else {
+                guard !Task.isCancelled else { return }
+                padPlatformPlaylists = []
+                return
+            }
+            guard !Task.isCancelled else { return }
+            padPlatformPlaylists = lists.prefix(5).map {
+                PadPlaylistItem(id: "tx-\($0.id)", name: $0.name,
+                                destination: .lxPlaylist(source: .tx, id: $0.id))
+            }
+        default:
+            guard !Task.isCancelled else { return }
+            padPlatformPlaylists = []
+        }
+    }
+
+    private func padSidebarSection<Content: View>(
+        _ title: String,
+        @ViewBuilder _ content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+            HStack(spacing: Theme.Spacing.xs) {
+                Text(title)
+                    .font(AppFont.font(size: 12.5, weight: .semibold))
+                    .foregroundStyle(PadSidebarPalette.secondaryText)
+                Spacer(minLength: Theme.Spacing.none)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(PadSidebarPalette.secondaryText.opacity(0.7))
+            }
+            .padding(.horizontal, Theme.Spacing.page)
+            .padding(.bottom, Theme.Spacing.xs)
+
+            content()
+        }
+        .padding(.bottom, Theme.Spacing.lg)
+    }
+
+    private func padNavItem(title: String, icon: String, active: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.tap()
+            action()
+        } label: {
+            HStack(spacing: Theme.Spacing.xl) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 22)
+                Text(title)
+                    .font(AppFont.font(size: 15, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: Theme.Spacing.none)
+            }
+            .foregroundStyle(active ? PadSidebarPalette.accent
+                                    : PadSidebarPalette.primaryText.opacity(0.78))
+            .padding(.horizontal, Theme.Spacing.xl)
+            .frame(height: 40)
+            .background {
+                RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous)
+                    .fill(active ? PadSidebarPalette.accentFill : Color.clear)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, Theme.Spacing.md)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func padSidebarLink(title: String, icon: String, active: Bool,
+                                action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.tap()
+            action()
+        } label: {
+            HStack(spacing: Theme.Spacing.lg) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 18)
+                Text(title)
+                    .font(AppFont.font(size: 13.5))
+                    .lineLimit(1)
+                Spacer(minLength: Theme.Spacing.none)
+            }
+            .foregroundStyle(active ? PadSidebarPalette.accent
+                                    : PadSidebarPalette.primaryText.opacity(0.66))
+            .padding(.horizontal, Theme.Spacing.lg)
+            .frame(height: 30)
+            .background {
+                RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
+                    .fill(active ? PadSidebarPalette.accentFill : Color.clear)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, Theme.Spacing.lg)
+        .accessibilityLabel(title)
+    }
+
+}
+
+/// 根外观镜像（#138 P7）：只镜像根 body 真正读
+/// 的两项设置（外观、「我的页沉浸背景」开关），
+/// 经发布者去重订阅——SettingsManager 其余数十
+/// 项设置变化不再触发根 body 重算。主题切换
+/// 语义不变：外观变化经镜像在同一主线程
+/// 序内到达根，主题切换呈现不变。
+@MainActor
+final class RootAppearanceMirror: ObservableObject {
+    static let shared = RootAppearanceMirror()
+
+    @Published private(set) var appearance: AppAppearance
+    @Published private(set) var profileImmersiveBackground: Bool
+    private var cancellables: Set<AnyCancellable> = []
+
+    private init() {
+        let settings = SettingsManager.shared
+        appearance = settings.appearance
+        profileImmersiveBackground = settings.profileImmersiveBackground
+        settings.$appearance
+            .removeDuplicates()
+            .sink { [weak self] value in
+                Task { @MainActor [weak self] in self?.appearance = value }
+            }
+            .store(in: &cancellables)
+        settings.$profileImmersiveBackground
+            .removeDuplicates()
+            .sink { [weak self] value in
+                Task { @MainActor [weak self] in
+                    self?.profileImmersiveBackground = value
+                }
+            }
+            .store(in: &cancellables)
+    }
+}
+
+/// 根壁纸层（#138 P7 观察下沉）：静态/动态壁纸
+/// 只在本层读取，观察收进本视图；壁纸切换动画
+/// 随层内状态驱动（原根 appContent 的同值动画
+/// 迁入本层，呈现不变）。
+private struct RootWallpaperLayer: View {
+    let resolvedColorScheme: ColorScheme
+
+    @ObservedObject private var backgroundStore = BackgroundImageStore.shared
+    @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
+
+    /// 壁纸同步到应用页面的有效值，与设置页合并开关
+    /// 的读取口径一致：动态壁纸启用时以动态的同步值
+    /// 为准，否则以静态壁纸的为准。
+    private var effectiveWallpaperSyncToApp: Bool {
+        dynamicWallpaper.isEnabled
+            ? dynamicWallpaper.syncToApp
+            : backgroundStore.syncToApp
+    }
+
+    var body: some View {
+        Group {
+            if dynamicWallpaper.isEnabled, effectiveWallpaperSyncToApp {
+                MoumusicDynamicWallpaperView(
+                    kind: dynamicWallpaper.kind,
+                    speed: dynamicWallpaper.speed,
+                    intensity: dynamicWallpaper.intensity
+                )
+                .overlay(Color.black.opacity(0.08).ignoresSafeArea())
+            } else if !dynamicWallpaper.isEnabled, effectiveWallpaperSyncToApp, let image = backgroundStore.image(for: resolvedColorScheme) {
+                MoumusicWallpaperView(
+                    image: image,
+                    blurRadius: backgroundStore.blurRadius,
+                    dimAmount: 0.16
+                )
+            } else {
+                Color(uiColor: .systemBackground)
+            }
+        }
+        .animation(AppAnimation.smooth, value: backgroundStore.image != nil)
+    }
+}
+
+/// 迷你栏 accessory（#138 P7 观察下沉）：详情页
+/// 沉浸明暗、「我的」页沉浸明暗与沉浸开关只在
+/// 本视图读取，墨色翻转只重算迷你栏。判定优先
+/// 级与原根实现一致（G6）：当前可见详情页沉浸
+/// 明暗最优先，无详情页时回落「我的」tab 沉浸
+/// 背景，再回落 App 外观。
+private struct MiniPlayerAccessoryView: View {
+    let selectedTab: IOSTab
+    let resolvedColorScheme: ColorScheme
+    let transitionNamespace: Namespace.ID
+    let transitionID: String
+    let onExpand: () -> Void
+
+    /// 当前可见详情页沉浸背景明暗（G6）：详情页在
+    /// TabView accessory 之外发布，迷你栏读栈顶
+    /// 信号同步墨色。信号定义与发布见
+    /// ArtistDetailStyle 的 DetailBackdropLightState。
+    @ObservedObject private var detailBackdrop = DetailBackdropLightState.shared
+    /// 「我的」页沉浸背景明暗（与页面前景同源信号）：
+    /// 迷你栏在 TabView 层不在页面环境子树内，靠它
+    /// 在我的 tab + 沉浸开时同步翻转墨色（#125）。
+    @ObservedObject private var profileBackdrop = ProfileBackdropLightState.shared
+    @ObservedObject private var appearanceMirror = RootAppearanceMirror.shared
+
+    /// 我的 tab + 沉浸背景开启时，迷你栏实际背景
+    /// 就是当前曲封面：墨色与玻璃外观跟随封面明暗
+    /// （与我的页前景同一信号、同一阈值），亮封面
+    /// 翻深色字、暗封面白字（#125）；其余情况保持
+    /// App 外观。
+    private var profileBackdropActive: Bool {
+        selectedTab == .profile && appearanceMirror.profileImmersiveBackground
+    }
+
+    private var miniPlayerColorScheme: ColorScheme {
+        if let detailIsLight = detailBackdrop.topIsLight {
+            return detailIsLight ? .light : .dark
+        }
+        return profileBackdropActive
+            ? (profileBackdrop.isLight ? .light : .dark)
+            : resolvedColorScheme
+    }
+
+    private var miniPlayerInk: Color {
+        if let detailIsLight = detailBackdrop.topIsLight {
+            return detailIsLight ? .black : .white
+        }
+        return profileBackdropActive
+            ? (profileBackdrop.isLight ? .black : .white)
+            : .primary
+    }
+
+    var body: some View {
+        // 栏体为系统原生迷你栏（见
+        // Features/Player/MiniPlayerBar.swift）。
+        // accessory 在 TabView 子树内，会吃到
+        // TabView 的底栏蓝 tint 与系统外观；迷你栏
+        // 恢复品牌强调色与 App 内外观，我的页沉浸
+        // 时改随封面明暗（#125）。
+        MiniPlayerBar(
+            artworkTransitionID: transitionID,
+            artworkTransitionNamespace: transitionNamespace,
+            ink: miniPlayerInk
+        ) {
+            onExpand()
+        }
+        .environment(\.colorScheme, miniPlayerColorScheme)
+        .tint(Theme.accent)
+        .animation(Theme.Animation.smooth, value: miniPlayerInk)
+        .animation(Theme.Animation.smooth, value: miniPlayerColorScheme)
     }
 }
 

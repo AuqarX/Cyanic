@@ -162,14 +162,14 @@ struct ProfileCardBackgroundEditor: View {
                         Label("从相册选择图片", systemImage: "photo.on.rectangle")
                     }
                     if store.cardBackground != nil {
-                        VStack(spacing: 10) {
+                        VStack(spacing: Theme.Spacing.lg) {
                             Image(systemName: "person.crop.circle.fill").font(.largeTitle)
                             Text("个人卡片预览").font(AppFont.font(.headline))
                             Text("昵称 · 关注 · 粉丝").font(AppFont.font(.caption)).profileCardForeground(.secondary)
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 180)
-                        .editableProfileCardBackground(store.scopeName, cornerRadius: 18, showsEditor: false)
+                        .editableProfileCardBackground(store.scopeName, cornerRadius: Theme.Radius.card, showsEditor: false)
                         control("模糊", value: $store.cardBlur, range: 0...30)
                         control("缩放", value: $store.cardZoom, range: 1...3)
                         control("水平位置", value: $store.cardOffsetX, range: -1...1)
@@ -239,8 +239,8 @@ struct ProfileCardMembershipBadge: View {
             Label(title, systemImage: "crown.fill")
                 .font(AppFont.font(size: 10, weight: .heavy))
                 .foregroundStyle(ink)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
+                .padding(.horizontal, Theme.Spacing.md)
+                .padding(.vertical, Theme.Spacing.xs)
                 .background(ink.opacity(0.12), in: Capsule())
         } else {
             PlatformMembershipBadge(title: title)
@@ -348,11 +348,11 @@ private struct EditableProfileCardBackground: ViewModifier {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(ink ?? .primary)
                             .frame(width: 36, height: 36)
-                            .background(.regularMaterial, in: Circle())
+                            .compatGlass(interactive: true, flattenOnWallpaper: false, in: Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("编辑卡片背景")
-                    .padding(10)
+                    .padding(Theme.Spacing.lg)
                 }
             }
             .sheet(isPresented: $editing) { ProfileCardBackgroundEditor(store: store) }
@@ -365,7 +365,7 @@ extension View {
     }
 
     func editableProfileCardBackground(_ platform: String, rendersBackground: Bool = true,
-                                       cornerRadius: CGFloat = 26, showsEditor: Bool = true) -> some View {
+                                       cornerRadius: CGFloat = Theme.Radius.sheet, showsEditor: Bool = true) -> some View {
         modifier(EditableProfileCardBackground(store: ProfileAppearanceStore.cardStore(for: platform),
                                               rendersBackground: rendersBackground, cornerRadius: cornerRadius,
                                               showsEditor: showsEditor))

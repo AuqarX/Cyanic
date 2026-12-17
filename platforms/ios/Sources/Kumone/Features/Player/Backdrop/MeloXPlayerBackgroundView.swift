@@ -86,7 +86,7 @@ struct MeloXPlayerBackgroundView: View, Equatable {
         .animation(
             accessibilityReduceMotion
                 ? nil
-                : .easeInOut(duration: 0.55),
+                : Theme.Animation.emphasis,
             value: settings.playerBackgroundStyle
         )
         .task(id: paletteTaskID) {
@@ -252,7 +252,7 @@ struct MeloXPlayerBackgroundView: View, Equatable {
         withAnimation(
             accessibilityReduceMotion
                 ? nil
-                : .easeInOut(duration: 0.8)
+                : Theme.Animation.ambient
         ) {
             flowingLightPalette = palette
         }

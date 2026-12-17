@@ -409,7 +409,7 @@ final class DiscoverViewModel: ObservableObject {
         UserDefaults.standard.set(newSort.rawValue, forKey: Self.sortStorageKey)
         if usesClientSort(category) {
             if loadedKey == cacheKey(category) {
-                withAnimation(.easeInOut(duration: 0.35)) {
+                withAnimation(Theme.Animation.smooth) {
                     items = displayItems(from: loadedBaseItems, category: category)
                     contentGeneration += 1
                 }
@@ -637,7 +637,7 @@ final class DiscoverViewModel: ObservableObject {
                 pagination = result.pagination
                 publishPagination()
                 loadMoreFailed = false
-                withAnimation(.easeInOut(duration: 0.35)) {
+                withAnimation(Theme.Animation.smooth) {
                     loadedBaseItems = newItems
                     items = displayNewItems
                     tracks = newTracks
@@ -1133,7 +1133,7 @@ struct PlazaCategoryBar: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: Theme.Spacing.lg) {
             segmentedBar
             // build131：全部分区都显示排序切换（官方
             // 参数分区走官方序、无参数分区走客户端
@@ -1143,14 +1143,14 @@ struct PlazaCategoryBar: View {
     }
 
     private var segmentedBar: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: Theme.Spacing.micro) {
             ForEach(DiscoverViewModel.primaryCategories, id: \.self) { category in
                 segmentButton(
                     label: DiscoverViewModel.shortLabel(for: category),
                     selected: model.category == category
                 ) {
                     Haptics.tap()
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+                    withAnimation(Theme.Animation.springStandard) {
                         model.select(category)
                     }
                 }
@@ -1159,7 +1159,7 @@ struct PlazaCategoryBar: View {
             }
             moreSegment
         }
-        .padding(3)
+        .padding(Theme.Spacing.xs)
         .compatGlass(in: Capsule())
     }
 
@@ -1174,7 +1174,7 @@ struct PlazaCategoryBar: View {
                 .background {
                     if selected {
                         Capsule()
-                            .fill(.thinMaterial)
+                            .fill(Theme.Glass.staticMaterial)
                             .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
                             .matchedGeometryEffect(id: "plazaThumb", in: thumbNamespace)
                     }
@@ -1192,7 +1192,7 @@ struct PlazaCategoryBar: View {
             ForEach(DiscoverViewModel.moreCategories, id: \.self) { category in
                 Button {
                     Haptics.tap()
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+                    withAnimation(Theme.Animation.springStandard) {
                         model.select(category)
                     }
                 } label: {
@@ -1206,7 +1206,7 @@ struct PlazaCategoryBar: View {
                 }
             }
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: Theme.Spacing.xs) {
                 Text(selectedInMore ? model.category : "更多")
                     .font(AppFont.font(size: 13, weight: selectedInMore ? .semibold : .medium))
                 Image(systemName: "chevron.down")
@@ -1218,7 +1218,7 @@ struct PlazaCategoryBar: View {
             .background {
                 if selectedInMore {
                     Capsule()
-                        .fill(.thinMaterial)
+                        .fill(Theme.Glass.staticMaterial)
                         .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
                         .matchedGeometryEffect(id: "plazaThumb", in: thumbNamespace)
                 }
@@ -1240,7 +1240,7 @@ struct PlazaCategoryBar: View {
             ForEach(DiscoverViewModel.PlazaSort.allCases, id: \.self) { option in
                 Button {
                     Haptics.tap()
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+                    withAnimation(Theme.Animation.springStandard) {
                         model.selectSort(option)
                     }
                 } label: {
@@ -1252,14 +1252,14 @@ struct PlazaCategoryBar: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: Theme.Spacing.xs) {
                 Text(model.sort.displayName)
                     .font(AppFont.font(size: 13, weight: .semibold))
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 9, weight: .semibold))
             }
             .foregroundStyle(.primary)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, Theme.Spacing.xl)
             .frame(height: 38)
             .compatGlass(in: Capsule())
             .contentShape(Capsule())
@@ -1310,7 +1310,7 @@ struct PlazaStickyBarModifier: ViewModifier {
                     .opacity(pinned ? 1 : 0)
                     .allowsHitTesting(pinned)
                     .accessibilityHidden(!pinned)
-                    .animation(.easeInOut(duration: 0.18), value: pinned)
+                    .gatedAnimation(Theme.Animation.standard, value: pinned)
             }
             .coordinateSpace(name: "discoverRoot")
             .onPreferenceChange(PlazaBarFrameKey.self) { frame in
@@ -1382,42 +1382,42 @@ struct DiscoverView: View {
     /// 骨架高度与真实板块一致，数据落地原地替换不跳动。
     private func shelfPlaceholder(title: LocalizedStringKey, contentHeight: CGFloat) -> some View {
         SkeletonTimelineScope {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: title, platforms: [home.activePlatform])
             SkeletonView(cornerRadius: Theme.Radius.standard)
                 .frame(height: contentHeight - 8)
                 .padding(.horizontal, Theme.Layout.contentInset)
-                .padding(.vertical, 4)
+                .padding(.vertical, Theme.Spacing.xs)
         }
         }
     }
 
     private var chartsPlaceholder: some View {
         SkeletonTimelineScope {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "排行榜", platforms: [home.activePlatform])
             SkeletonView(cornerRadius: Theme.Radius.standard)
                 .frame(height: 240)
                 .padding(.horizontal, Theme.Layout.contentInset)
-                .padding(.vertical, 4)
+                .padding(.vertical, Theme.Spacing.xs)
         }
         }
     }
 
     private var plazaPlaceholder: some View {
         SkeletonTimelineScope {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
             HomeSectionHeader(title: "歌单广场", platforms: [model.platform])
             // build130：占位与新分类玻璃横条同形（整条
             // 胶囊 + 右侧排序圆），落地不跳变。
-            HStack(spacing: 10) {
-                SkeletonView(cornerRadius: 19)
+            HStack(spacing: Theme.Spacing.lg) {
+                SkeletonView(cornerRadius: Theme.Radius.panel)
                     .frame(height: 38)
-                SkeletonView(cornerRadius: 19)
+                SkeletonView(cornerRadius: Theme.Radius.panel)
                     .frame(width: 72, height: 38)
             }
             .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.vertical, 2)
+            .padding(.vertical, Theme.Spacing.micro)
             SkeletonView(cornerRadius: Theme.Radius.standard)
                 .frame(height: 200)
                 .padding(.horizontal, Theme.Layout.contentInset)
@@ -1428,50 +1428,50 @@ struct DiscoverView: View {
     var body: some View {
         ScrollViewReader { proxy in
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: Theme.Spacing.none) {
                 dynamicsSection
-                    .padding(.top, 6)
+                    .padding(.top, Theme.Spacing.sm)
 
                 // 板块占位与真实板块等高（#123）：数据逐区
                 // 落地时原地替换，不再插入顶开下方内容。
                 if hasCharts, sectionsMounted {
                     chartsSection
-                        .padding(.top, 18)
+                        .padding(.top, Theme.Spacing.page)
                 } else if chartsPending {
                     chartsPlaceholder
-                        .padding(.top, 18)
+                        .padding(.top, Theme.Spacing.page)
                 }
 
                 if hasNewReleases, sectionsMounted {
                     newReleasesSection
-                        .padding(.top, 18)
+                        .padding(.top, Theme.Spacing.page)
                 } else if newReleasesPending {
                     shelfPlaceholder(title: "新歌首发", contentHeight: 204)
-                        .padding(.top, 18)
+                        .padding(.top, Theme.Spacing.page)
                 }
 
                 // 热门歌手在歌单广场上方（#125 用户定版）：
                 // 动态→排行榜→新歌首发→热门歌手→歌单广场。
                 if hasHotArtists, sectionsMounted {
                     hotArtistsSection
-                        .padding(.top, 18)
+                        .padding(.top, Theme.Spacing.page)
                 } else if hotArtistsPending {
                     shelfPlaceholder(title: "热门歌手", contentHeight: 116)
-                        .padding(.top, 18)
+                        .padding(.top, Theme.Spacing.page)
                 }
 
                 if sectionsMounted {
                     plazaSection
-                        .padding(.top, 18)
+                        .padding(.top, Theme.Spacing.page)
                         .id(Self.plazaTopAnchor)
                 } else {
                     plazaPlaceholder
-                        .padding(.top, 18)
+                        .padding(.top, Theme.Spacing.page)
                 }
 
                 PlayerClearanceSpacer()
             }
-            .padding(.bottom, 28)
+            .padding(.bottom, Theme.Spacing.wide)
         }
         // 广场分类条吸顶（build130）：悬浮玻璃条在
         // 折叠标题栏下方钉住，判定状态在修饰符子树
@@ -1593,13 +1593,13 @@ struct DiscoverView: View {
     }
 
     private var dynamicsSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             // build130：动态区为网易云/QQ 双平台混合流，
             // 标题前并排两枚平台字形标明双源（其余分区
             // 跟随当前平台一枚）。
             HomeSectionHeader(title: "官方音乐动态", platforms: [.wy, .tx])
             if !dynamicsLoaded {
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.md) {
                     ProgressView()
                     Text("正在获取各平台动态")
                         .font(AppFont.font(size: 13))
@@ -1611,7 +1611,7 @@ struct DiscoverView: View {
                     min(max(length - Theme.Layout.contentInset * 2 - 44, 0), 560)
                 }
                 .padding(.leading, Theme.Layout.contentInset)
-                .padding(.vertical, 4)
+                .padding(.vertical, Theme.Spacing.xs)
             } else if filteredDynamics.isEmpty {
                 Text("暂时没有获取到各平台的新歌与新专辑动态")
                     .font(AppFont.font(size: 13))
@@ -1622,7 +1622,7 @@ struct DiscoverView: View {
                         min(max(length - Theme.Layout.contentInset * 2 - 44, 0), 560)
                     }
                     .padding(.leading, Theme.Layout.contentInset)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, Theme.Spacing.xs)
             } else {
                 dynamicsRail
             }
@@ -1634,14 +1634,14 @@ struct DiscoverView: View {
     /// 边距走 contentMargins：每卡吸附后左距恒为 contentInset。
     private var dynamicsRail: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(alignment: .top, spacing: 12) {
+            LazyHStack(alignment: .top, spacing: Theme.Spacing.xl) {
                 ForEach(Array(filteredDynamics.enumerated()), id: \.element.id) { index, item in
                     dynamicCard(item)
                         .onAppear { prefetchDynamicsWindow(from: index) }
                 }
             }
             .scrollTargetLayout()
-            .padding(.vertical, 4)
+            .padding(.vertical, Theme.Spacing.xs)
         }
         .scrollTargetBehavior(.viewAligned)
         .contentMargins(.horizontal, Theme.Layout.contentInset, for: .scrollContent)
@@ -1712,12 +1712,12 @@ struct DiscoverView: View {
                         .libraryZoomSource(item.destination?.zoomSourceID)
                     LinearGradient(colors: [.clear, .black.opacity(0.78)],
                                    startPoint: UnitPoint(x: 0.5, y: 0.42), endPoint: .bottom)
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                         Text(item.title)
                             .font(AppFont.font(size: 17, weight: .semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                        HStack(spacing: 5) {
+                        HStack(spacing: Theme.Spacing.sm) {
                             Text(item.kind.label)
                                 .font(AppFont.font(size: 12, weight: .semibold))
                                 .foregroundStyle(.white)
@@ -1733,13 +1733,13 @@ struct DiscoverView: View {
                                 .lineLimit(1)
                         }
                     }
-                    .padding(14)
+                    .padding(Theme.Spacing.xxl)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     PlatformGlyph(platform: item.platform, size: 18)
                         .foregroundStyle(.white)
-                        .padding(6)
+                        .padding(Theme.Spacing.sm)
                         .background(.black.opacity(0.35), in: Circle())
-                        .padding(10)
+                        .padding(Theme.Spacing.lg)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     // 新歌卡点按即播放（#137 A10）：右下播放
                     // 徽标明示去向，与新专辑卡的导航去向区分。
@@ -1747,18 +1747,18 @@ struct DiscoverView: View {
                         Image(systemName: "play.fill")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(8)
+                            .padding(Theme.Spacing.md)
                             .background(.black.opacity(0.35), in: Circle())
-                            .padding(10)
+                            .padding(Theme.Spacing.lg)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                             .accessibilityHidden(true)
                     }
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                         .strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
                 )
                 .contentShape(Rectangle())
@@ -1912,7 +1912,7 @@ struct DiscoverView: View {
     }
 
     private var chartsSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "排行榜", platforms: [home.activePlatform]) {
                 if isNetEaseCharts {
                     NavigationLink(value: Destination.toplists) {
@@ -1946,7 +1946,7 @@ struct DiscoverView: View {
     }
 
     private func chartCardStack(columnWidth: CGFloat) -> some View {
-        LazyHStack(alignment: .top, spacing: 12) {
+        LazyHStack(alignment: .top, spacing: Theme.Spacing.xl) {
             Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
             if isNetEaseCharts {
                 ForEach(netEaseCharts) { chart in
@@ -1960,14 +1960,14 @@ struct DiscoverView: View {
             Color.clear.frame(width: max(0, Theme.Layout.contentInset - 12), height: 1)
         }
         .frame(height: 248)
-        .padding(.vertical, 4)
+        .padding(.vertical, Theme.Spacing.xs)
     }
 
     @MainActor
     private func netEaseChartCard(_ chart: ToplistItem, width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             NavigationLink(value: Destination.toplist(chart.id)) {
-                HStack(spacing: 4) {
+                HStack(spacing: Theme.Spacing.xs) {
                     Text(chart.name)
                         .font(AppFont.font(size: 20, weight: .semibold))
                         .foregroundStyle(.primary)
@@ -1975,7 +1975,7 @@ struct DiscoverView: View {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Spacer(minLength: 0)
+                    Spacer(minLength: Theme.Spacing.none)
                 }
                 .contentShape(Rectangle())
             }
@@ -1993,15 +1993,15 @@ struct DiscoverView: View {
                 .equatable()
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, Theme.Spacing.xl)
+        .padding(.vertical, Theme.Spacing.md)
         .frame(width: width, alignment: .topLeading)
     }
 
     private func lxChartCard(_ chart: LXPlaylistSummary, width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             NavigationLink(value: Destination.lxPlaylist(source: chart.source, id: chart.id)) {
-                HStack(spacing: 4) {
+                HStack(spacing: Theme.Spacing.xs) {
                     Text(chart.name)
                         .font(AppFont.font(size: 20, weight: .semibold))
                         .foregroundStyle(.primary)
@@ -2009,7 +2009,7 @@ struct DiscoverView: View {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Spacer(minLength: 0)
+                    Spacer(minLength: Theme.Spacing.none)
                 }
                 .contentShape(Rectangle())
             }
@@ -2027,8 +2027,8 @@ struct DiscoverView: View {
                 .equatable()
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, Theme.Spacing.xl)
+        .padding(.vertical, Theme.Spacing.md)
         .frame(width: width, alignment: .topLeading)
     }
 
@@ -2124,7 +2124,7 @@ struct DiscoverView: View {
     }
 
     private var newReleasesSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "新歌首发", platforms: [home.activePlatform])
             HorizontalShelfRow(rowHeight: 196) {
                 if isNetEaseCharts {
@@ -2245,9 +2245,9 @@ struct DiscoverView: View {
     // MARK: - 歌单广场（分类原地切换）
 
     private var plazaSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xl) {
             HomeSectionHeader(title: "歌单广场", platforms: [model.platform]) {
-                HStack(spacing: 12) {
+                HStack(spacing: Theme.Spacing.xl) {
                     if !filteredPlazaTracks.isEmpty {
                         Text("\(filteredPlazaTracks.count) 首")
                             .font(AppFont.font(.caption))
@@ -2286,7 +2286,7 @@ struct DiscoverView: View {
             plazaScrollTick += 1
             Task { await model.refresh() }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: Theme.Spacing.xs) {
                 if model.isRefreshing {
                     ProgressView()
                         .controlSize(.small)
@@ -2335,7 +2335,7 @@ struct DiscoverView: View {
                 .padding(.horizontal, Theme.Layout.contentInset - 10)
                 .id(model.contentGeneration)
                 .transition(.opacity)
-                .animation(.easeInOut(duration: 0.35), value: model.contentGeneration)
+                .gatedAnimation(Theme.Animation.smooth, value: model.contentGeneration)
         } else if !filteredPlazaItems.isEmpty {
             CardGrid {
                 // build130 分页：滑到尾部 8 张内预取
@@ -2367,25 +2367,25 @@ struct DiscoverView: View {
             .padding(.horizontal, Theme.Layout.contentInset)
             .id(model.contentGeneration)
             .transition(.opacity)
-            .animation(.easeInOut(duration: 0.35), value: model.contentGeneration)
+            .gatedAnimation(Theme.Animation.smooth, value: model.contentGeneration)
 
             if model.phase == .loading {
                 ProgressView()
                     .frame(maxWidth: .infinity)
             } else if model.isLoadingMore {
-                HStack(spacing: 8) {
+                HStack(spacing: Theme.Spacing.md) {
                     ProgressView()
                     Text("加载更多…")
                         .font(AppFont.font(.footnote))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
+                .padding(.vertical, Theme.Spacing.lg)
             } else if model.loadMoreFailed {
                 Button {
                     model.loadMore()
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: Theme.Spacing.sm) {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 11, weight: .semibold))
                         Text("加载失败，点击重试")
@@ -2396,7 +2396,7 @@ struct DiscoverView: View {
                 }
                 .buttonStyle(.plain)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
+                .padding(.vertical, Theme.Spacing.lg)
             }
         } else {
             switch model.phase {
@@ -2409,7 +2409,7 @@ struct DiscoverView: View {
                 }
                 .frame(minHeight: 200)
             case .loaded:
-                VStack(spacing: 10) {
+                VStack(spacing: Theme.Spacing.lg) {
                     Image(systemName: "music.note.list")
                         .font(.system(size: 34))
                         .foregroundStyle(.secondary)
@@ -2449,7 +2449,7 @@ struct DiscoverView: View {
     }
 
     private var hotArtistsSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HomeSectionHeader(title: "热门歌手", platforms: [home.activePlatform])
             HorizontalShelfRow(rowHeight: 108) {
                 if isNetEaseCharts {
@@ -2602,7 +2602,7 @@ struct ToplistGrid: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 28) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.wide) {
             if !official.isEmpty {
                 section(title: "官方榜", items: official)
             }
@@ -2613,8 +2613,8 @@ struct ToplistGrid: View {
     }
 
     private func section(title: String, items: [ToplistItem]) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.md) {
                 Text(title)
                     .font(AppFont.font(size: 20, weight: .bold))
                 Text("\(items.count)")
@@ -2624,8 +2624,8 @@ struct ToplistGrid: View {
             }
 
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 160, maximum: 220), spacing: 16)],
-                alignment: .leading, spacing: 20
+                columns: [GridItem(.adaptive(minimum: 160, maximum: 220), spacing: Theme.Spacing.page)],
+                alignment: .leading, spacing: Theme.Spacing.section
             ) {
                 ForEach(items) { toplist in
                     ToplistCard(toplist: toplist)
@@ -2640,7 +2640,7 @@ private struct ToplistCard: View {
 
     var body: some View {
         NavigationLink(value: Destination.toplist(toplist.id)) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
                 GeometryReader { geometry in
                     CachedAsyncImage(url: toplist.coverImgUrl?.resizedImageURL(384))
                         .frame(width: geometry.size.width, height: geometry.size.width)
@@ -2648,9 +2648,9 @@ private struct ToplistCard: View {
                 }
                 .aspectRatio(1, contentMode: .fit)
                 .libraryZoomSource(Destination.toplist(toplist.id).zoomSourceID)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: Theme.Radius.large, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
                 )
 
@@ -2667,7 +2667,7 @@ private struct ToplistCard: View {
                 }
 
                 if !toplist.tracks.isEmpty {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                         ForEach(Array(toplist.tracks.prefix(3).enumerated()), id: \.offset) { i, preview in
                             Text("\(i + 1). \(preview.first) - \(preview.second)")
                                 .font(AppFont.font(size: 11))
@@ -2692,14 +2692,14 @@ struct ToplistsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 0) {
+            VStack(spacing: Theme.Spacing.none) {
                 // 加载/错误/空态兜底（#137 A11）：接口
                 // 失败不再整页空白，错误态给重试入口。
                 if !toplists.isEmpty {
                     ToplistGrid(toplists: toplists)
                         .padding(Theme.Layout.contentInset)
                 } else if isLoading || !hasLoaded {
-                    VStack(spacing: 12) {
+                    VStack(spacing: Theme.Spacing.xl) {
                         ProgressView()
                         Text("正在加载排行榜…")
                             .font(AppFont.font(.subheadline))
