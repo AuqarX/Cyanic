@@ -493,33 +493,91 @@ enum NeteaseAPI {
         ])
     }
 
-    /// Sends a `play` weblog with elapsed listening time. Acceptance does not
-    /// confirm that NetEase credited the account's listening statistics.
+    /// Sends a `play` weblog with elapsed listening time over **weapi**,
+    /// matching MeloX's `recordPlaybackDuration` and the public
+    /// NeteaseCloudMusicApi `scrobble.js` shape. The previous build sent
+    /// this event through the eapi clientlog channel (which only feeds
+    /// 最近播放): the server answered 200 and the day view moved, but the
+    /// cumulative listening total never credited. Field types follow
+    /// MeloX exactly (numeric id/sourceId/time/mainsite, empty content);
+    /// `end` is `playend` for a natural finish and `interrupt` when the
+    /// listener skipped or paused mid-track.
     @discardableResult
-    static func scrobbleFinish(trackID: Int, sourceID: Int, seconds: Int) async -> Bool {
+    static func scrobbleFinish(
+        trackID: Int, sourceID: Int, seconds: Int, interrupted: Bool = false
+    ) async -> Bool {
         guard seconds > 0 else { return false }
-        return await submitPlaybackLog(action: "play", fields: [
+        let fields: [String: Any] = [
             "download": 0,
-            "end": "playend",
-            "id": String(trackID),
-            "sourceId": String(sourceID),
-            "time": String(seconds),
+            "end": interrupted ? "interrupt" : "playend",
+            "id": trackID,
+            "sourceId": sourceID,
+            "time": seconds,
             "type": "song",
             "wifi": 0,
             "source": "list",
-            "mainsite": "1",
-            "mainsiteWeb": "1",
-            "content": "id=\(sourceID)",
-        ])
+            "mainsite": 1,
+            "content": "",
+        ]
+        guard let logsJSON = playbackLogJSON(action: "play", fields: fields) else {
+            return false
+        }
+        do {
+            let response: MeloXAPIStatusResponse = try await client.weapi(
+                "/api/feedback/weblog",
+                data: ["logs": logsJSON],
+                retryEmptyResponse: false
+            )
+            await logPlaybackResult(
+                code: response.code, channel: "weapi", logsJSON: logsJSON)
+            return response.code == 200
+        } catch {
+            await logPlaybackFailure(
+                error: error, channel: "weapi", logsJSON: logsJSON)
+            return false
+        }
+    }
+
+    private static func playbackLogJSON(action: String, fields: [String: Any]) -> String? {
+        let logs: [[String: Any]] = [["action": action, "json": fields]]
+        guard let logsData = try? JSONSerialization.data(withJSONObject: logs) else {
+            return nil
+        }
+        return String(data: logsData, encoding: .utf8)
+    }
+
+    private static func logPlaybackResult(
+        code: Int, channel: String, logsJSON: String
+    ) async {
+        await MainActor.run {
+            DiagnosticLogStore.shared.append(
+                level: code == 200 ? .info : .warning,
+                category: "网易云时长",
+                message: code == 200 ? "播放上报已接收" : "播放上报被网易云拒绝",
+                detail: "channel=\(channel) code=\(code)\n\(logsJSON)"
+            )
+        }
+    }
+
+    private static func logPlaybackFailure(
+        error: Error, channel: String, logsJSON: String
+    ) async {
+        await MainActor.run {
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "网易云时长",
+                message: "听歌时长上报失败",
+                detail: "channel=\(channel)\n\(error.localizedDescription)\n\(logsJSON)"
+            )
+        }
     }
 
     private static func submitPlaybackLog(
         action: String,
         fields: [String: Any]
     ) async -> Bool {
-        let logs: [[String: Any]] = [["action": action, "json": fields]]
-        guard let logsData = try? JSONSerialization.data(withJSONObject: logs),
-              let logsJSON = String(data: logsData, encoding: .utf8) else { return false }
+        guard let logsJSON = playbackLogJSON(action: action, fields: fields) else {
+            return false
+        }
         do {
             let response: MeloXAPIStatusResponse = try await client.eapi(
                 "/api/feedback/weblog",
@@ -528,23 +586,12 @@ enum NeteaseAPI {
                 domain: "https://clientlog.music.163.com",
                 cookieOS: "osx"
             )
-            await MainActor.run {
-                DiagnosticLogStore.shared.append(
-                    level: response.code == 200 ? .info : .warning,
-                    category: "网易云时长",
-                    message: response.code == 200 ? "播放上报已接收" : "播放上报被网易云拒绝",
-                    detail: "code=\(response.code)\n\(logsJSON)"
-                )
-            }
+            await logPlaybackResult(
+                code: response.code, channel: "eapi-clientlog", logsJSON: logsJSON)
             return response.code == 200
         } catch {
-            await MainActor.run {
-                DiagnosticLogStore.shared.append(
-                    level: .warning, category: "网易云时长",
-                    message: "听歌时长上报失败",
-                    detail: "\(error.localizedDescription)\n\(logsJSON)"
-                )
-            }
+            await logPlaybackFailure(
+                error: error, channel: "eapi-clientlog", logsJSON: logsJSON)
             return false
         }
     }
