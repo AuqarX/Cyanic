@@ -10,6 +10,15 @@ final class PlaylistDetailViewModel: ObservableObject {
     @Published var privileges: [Int: TrackPrivilege] = [:]
     @Published var isLoading = true
     @Published var isLoadingMore = false
+    /// 剩余曲目补齐是否已跑完一轮（build131）：
+    /// 补齐完成前页内搜索的空结果只呈现加载态，
+    /// 不呈现「没有找到」；补齐跑完后 tracks 即
+    /// 全部可解析曲目，空结果结论才成立。
+    @Published private(set) var didFinishRemainingLoad = false
+    /// 补齐分片是否失败过（复核 P2-1）：任一分片
+    /// 接口失败时补齐不算完成，搜索空态给重试，
+    /// 不把失败分片的歌曲误报「没有找到」。
+    @Published private(set) var remainingLoadFailed = false
     @Published var errorMessage: String?
     /// 最近一次加载/刷新的失败原因（有缓存兜底时 errorMessage 不置位，
     /// 刷新反馈靠这个判定成败）。
@@ -87,6 +96,8 @@ final class PlaylistDetailViewModel: ObservableObject {
     func load(force: Bool = false) async {
         loadGeneration &+= 1
         let generation = loadGeneration
+        didFinishRemainingLoad = false
+        remainingLoadFailed = false
         let started = Date()
         let account = PlaylistAccountFingerprint.netease(
             uid: AccountStore.shared.profile?.userId)
@@ -101,7 +112,12 @@ final class PlaylistDetailViewModel: ObservableObject {
             PlaylistLoadTiming.log(
                 category: "歌单详情", message: "网易云歌单缓存命中",
                 detail: "歌单：\(playlistID) · 歌曲：\(entry.tracks.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · \(cache.isFresh(entry) ? "新鲜，跳过网络" : "已过期，后台刷新")")
-            if cache.isFresh(entry) { return }
+            if cache.isFresh(entry) {
+                // 缓存条目保存于补齐完成之后，曲目即
+                // 全量，搜索空态可直接下结论。
+                didFinishRemainingLoad = true
+                return
+            }
         } else {
             isLoading = tracks.isEmpty
         }
@@ -127,6 +143,12 @@ final class PlaylistDetailViewModel: ObservableObject {
             guard generation == loadGeneration, !Task.isCancelled else { return }
             isLoading = false
             lastLoadError = error.localizedDescription
+            if !tracks.isEmpty {
+                // 缓存兜底呈现：缓存曲目保存于补齐
+                // 完成之后即全量，搜索空态可下结论
+                // （build131，防搜索空态无限转圈）。
+                didFinishRemainingLoad = true
+            }
             if tracks.isEmpty {
                 errorMessage = error.localizedDescription
             } else {
@@ -139,8 +161,28 @@ final class PlaylistDetailViewModel: ObservableObject {
         }
     }
 
+    /// 页内搜索补齐保障（build131）：搜索展开时
+    /// 若曲目仍未补齐（首轮补齐未跑完或分片失败
+    /// 留下缺口），再跑一轮补齐；补齐进行中直接
+    /// 返回。分片失败的缺口靠此重试收敛。
+    func ensureCompleteForSearch() {
+        guard let detail, tracks.count < detail.trackIds.count,
+              !isLoadingMore else { return }
+        let generation = loadGeneration
+        Task { await loadRemainingTracks(generation: generation) }
+    }
+
     private func loadRemainingTracks(generation: Int) async {
-        guard let detail, tracks.count < detail.trackIds.count else { return }
+        // 单飞守卫（复核 P3-4）：load() 内补齐与
+        // 搜索保障补齐同代次不双跑。
+        guard !isLoadingMore else { return }
+        guard let detail, tracks.count < detail.trackIds.count else {
+            if generation == loadGeneration {
+                didFinishRemainingLoad = true
+                remainingLoadFailed = false
+            }
+            return
+        }
         isLoadingMore = true
         defer { isLoadingMore = false }
         let started = Date()
@@ -158,11 +200,18 @@ final class PlaylistDetailViewModel: ObservableObject {
                 missing.append(ref.id)
             }
         }
-        guard !missing.isEmpty else { return }
+        guard !missing.isEmpty else {
+            if generation == loadGeneration {
+                didFinishRemainingLoad = true
+                remainingLoadFailed = false
+            }
+            return
+        }
         let chunks = stride(from: 0, to: missing.count, by: 100)
             .map { Array(missing.dropFirst($0).prefix(100)) }
         let baseTracks = tracks
         var fetched: [Track] = []
+        var anyChunkFailed = false
         // Chunks fetch bounded-parallel and publish as they land, so
         // a large playlist fills in progressively instead of waiting
         // for the slowest sequential round-trip.
@@ -172,12 +221,17 @@ final class PlaylistDetailViewModel: ObservableObject {
             await Self.fetchChunk(chunk)
         } onResult: { [weak self] _, chunkResult in
             guard let self, generation == self.loadGeneration else { return }
+            if chunkResult.failed { anyChunkFailed = true }
             fetched += chunkResult.songs
             self.merge(privileges: chunkResult.privileges)
             self.tracks = Self.orderedTracks(
                 base: baseTracks + fetched, order: detail.trackIds)
         }
         guard generation == loadGeneration, !Task.isCancelled else { return }
+        // 任一分片失败则补齐不算完成（复核 P2-1）：
+        // 搜索空态走失败重试，不误报「没有找到」。
+        remainingLoadFailed = anyChunkFailed
+        didFinishRemainingLoad = !anyChunkFailed
         PlaylistLoadTiming.log(
             category: "歌单详情", message: "网易云歌单补齐完成",
             detail: "歌单：\(playlistID) · 分片：\(chunks.count) · 歌曲：\(tracks.count)/\(detail.trackIds.count) · 补齐耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
@@ -186,13 +240,17 @@ final class PlaylistDetailViewModel: ObservableObject {
     private struct ChunkResult: Sendable {
         let songs: [Track]
         let privileges: [TrackPrivilege]?
+        /// 接口抛错为 true（复核 P2-1）：与「成功但
+        /// 分片 id 全部不可解析」的空结果区分。
+        let failed: Bool
     }
 
     private static func fetchChunk(_ chunk: [Int]) async -> ChunkResult {
         guard let response = try? await NeteaseAPI.songDetails(ids: chunk) else {
-            return ChunkResult(songs: [], privileges: nil)
+            return ChunkResult(songs: [], privileges: nil, failed: true)
         }
-        return ChunkResult(songs: response.songs, privileges: response.privileges)
+        return ChunkResult(songs: response.songs, privileges: response.privileges,
+                           failed: false)
     }
 
     /// Reassembles tracks in official `trackIds` order, honouring
@@ -355,6 +413,10 @@ struct PlaylistDetailView: View {
             await model.load()
             syncCollectMirror()
         }
+        .onChange(of: searchExpanded) { _, expanded in
+            // 搜索展开即保障曲目补齐（build131）。
+            if expanded { model.ensureCompleteForSearch() }
+        }
         #if os(iOS)
         .fullScreenCover(item: $previewImage) { image in
             ImagePreviewViewer(image: image)
@@ -421,11 +483,38 @@ struct PlaylistDetailView: View {
             DetailTracksHeader(count: model.filteredTracks.count)
 
             if model.filteredTracks.isEmpty {
-                EmptyStateView(
-                    icon: trimmedFilter.isEmpty ? "music.note.list" : "magnifyingglass",
-                    title: trimmedFilter.isEmpty ? "歌单暂无歌曲" : "没有找到相关歌曲"
-                )
-                .frame(minHeight: 220)
+                if !trimmedFilter.isEmpty && model.remainingLoadFailed {
+                    // 补齐分片失败（复核 P2-1）：不下
+                    // 「没有找到」结论，给重试入口。
+                    VStack(spacing: 10) {
+                        Text("全部歌曲加载失败")
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
+                        Button("重新加载") {
+                            model.ensureCompleteForSearch()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                } else if !trimmedFilter.isEmpty
+                    && (model.isLoadingMore || !model.didFinishRemainingLoad) {
+                    // 曲目补齐未完成（build131）：搜索
+                    // 空结果只呈现加载态，补齐完成前
+                    // 不呈现「没有找到」。
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在载入全部歌曲…")
+                            .font(AppFont.font(size: 14, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                } else {
+                    EmptyStateView(
+                        icon: trimmedFilter.isEmpty ? "music.note.list" : "magnifyingglass",
+                        title: trimmedFilter.isEmpty ? "歌单暂无歌曲" : "没有找到相关歌曲"
+                    )
+                    .frame(minHeight: 220)
+                }
             } else {
                 TrackListView(
                     tracks: model.filteredTracks,

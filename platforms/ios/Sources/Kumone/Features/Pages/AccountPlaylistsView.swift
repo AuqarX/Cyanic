@@ -212,6 +212,11 @@ struct AccountPlaylistTracksView: View {
     @State private var tracks: [Track] = []
     @State private var filter = ""
     @State private var isLoading = true
+    /// 渐进加载是否仍在补齐（build131）：首批到达
+    /// 后 isLoading 即落下，但曲目未全量；补齐
+    /// 完成前页内搜索的空结果只呈现加载态，不
+    /// 呈现「没有找到」。
+    @State private var isLoadingMore = false
     @State private var loadGeneration = 0
     @State private var errorMessage: String?
     @State private var searchExpanded = false
@@ -353,11 +358,23 @@ struct AccountPlaylistTracksView: View {
                 }
                 .frame(minHeight: 280)
             } else if filteredTracks.isEmpty {
-                EmptyStateView(
-                    icon: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "music.note.list" : "magnifyingglass",
-                    title: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "歌单暂无歌曲" : "没有找到相关歌曲"
-                )
-                .frame(minHeight: 220)
+                if !filter.trimmingCharacters(in: .whitespaces).isEmpty && isLoadingMore {
+                    // 曲目渐进补齐未完成（build131）：
+                    // 搜索空结果只呈现加载态。
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在载入全部歌曲…")
+                            .font(AppFont.font(size: 14, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                } else {
+                    EmptyStateView(
+                        icon: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "music.note.list" : "magnifyingglass",
+                        title: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "歌单暂无歌曲" : "没有找到相关歌曲"
+                    )
+                    .frame(minHeight: 220)
+                }
             } else {
                 TrackListView(
                     tracks: filteredTracks,
@@ -423,6 +440,8 @@ struct AccountPlaylistTracksView: View {
     private func reload(force: Bool = false) async {
         loadGeneration &+= 1
         let generation = loadGeneration
+        isLoadingMore = true
+        defer { if generation == loadGeneration { isLoadingMore = false } }
         let started = Date()
         let cache = AccountPlaylistTracksCache.shared
         var paintedFromCache = false

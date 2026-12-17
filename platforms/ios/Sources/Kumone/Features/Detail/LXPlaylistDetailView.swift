@@ -5,6 +5,14 @@ final class LXPlaylistDetailViewModel: ObservableObject {
     @Published private(set) var detail: LXPlaylistDetail?
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
+    /// 网易云路线曲目补齐状态（build131）：LX 歌单
+    /// 接口只回首屏曲目，补齐完成前页内搜索的空
+    /// 结果只呈现加载态；补齐失败给重试。QQ 路线
+    /// 接口一次回全量 songlist，无补齐阶段
+    /// （didFinishTrackCompletion 恒真）。
+    @Published private(set) var isCompletingTracks = false
+    @Published private(set) var didFinishTrackCompletion = false
+    @Published private(set) var trackCompletionFailed = false
 
     /// Monotonic load generation: a superseded load must never
     /// publish over a newer one (re-entry, manual refresh, account
@@ -16,6 +24,9 @@ final class LXPlaylistDetailViewModel: ObservableObject {
               account: String, force: Bool = false) async {
         loadGeneration &+= 1
         let generation = loadGeneration
+        didFinishTrackCompletion = source != .wy
+        trackCompletionFailed = false
+        isCompletingTracks = false
         let started = Date()
         let cache = LXPlaylistDetailCache.shared
         if !force, let cached = cache.cached(source: source, id: playlistID, account: account) {
@@ -25,6 +36,13 @@ final class LXPlaylistDetailViewModel: ObservableObject {
                 category: "歌单详情", message: "\(source.displayName)歌单缓存命中",
                 detail: "歌单：\(playlistID) · 歌曲：\(cached.detail.tracks.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · \(cache.isFresh(cached) ? "新鲜，跳过网络" : "已过期，后台刷新")")
             if cache.isFresh(cached) {
+                // 新鲜缓存也可能存的是补齐前的首屏
+                // 曲目（旧缓存）：后台跑一轮补齐核对，
+                // 已全量时一次详情请求即确认收尾。
+                Task {
+                    await completeWyTracks(generation: generation, source: source,
+                                           playlistID: playlistID, account: account)
+                }
                 return
             }
         }
@@ -40,6 +58,8 @@ final class LXPlaylistDetailViewModel: ObservableObject {
             guard generation == loadGeneration, !Task.isCancelled else { return }
             detail = loaded
             cache.save(loaded, account: account)
+            await completeWyTracks(generation: generation, source: source,
+                                   playlistID: playlistID, account: account)
             PlaylistLoadTiming.log(
                 category: "歌单详情", message: "\(source.displayName)歌单加载完成",
                 detail: "歌单：\(playlistID) · 歌曲：\(loaded.tracks.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
@@ -50,10 +70,139 @@ final class LXPlaylistDetailViewModel: ObservableObject {
             if detail == nil {
                 errorMessage = error.localizedDescription
             } else {
+                // 缓存兜底呈现时仍跑一轮补齐核对
+                // （build131）：补齐失败会置失败标志
+                // 给搜索空态重试入口，不无限转圈。
+                Task {
+                    await completeWyTracks(generation: generation, source: source,
+                                           playlistID: playlistID, account: account)
+                }
                 PlaylistLoadTiming.warn(
                     category: "歌单详情", message: "\(source.displayName)歌单后台刷新失败，保留缓存",
                     detail: "歌单：\(playlistID) · \(error.localizedDescription)")
             }
+        }
+    }
+
+    /// 页内搜索补齐保障（build131）：搜索展开时
+    /// 网易云路线曲目未补齐/补齐失败则再跑一轮。
+    func ensureCompleteForSearch(source: LXCatalogPlatform,
+                                 playlistID: String, account: String) {
+        guard source == .wy, !isCompletingTracks,
+              !didFinishTrackCompletion || trackCompletionFailed else { return }
+        let generation = loadGeneration
+        Task {
+            await completeWyTracks(generation: generation, source: source,
+                                   playlistID: playlistID, account: account)
+        }
+    }
+
+    /// 网易云路线曲目补齐（build131）：LX 歌单接口
+    /// 只回首屏曲目，按官方 trackIds 以 songDetails
+    /// 分片补齐缺失曲目并按官方顺序重排，逐片
+    /// 发布；与网易云原生歌单页同一补齐口径，
+    /// 只用现有接口、不动接口层。补齐完成回写
+    /// 缓存，后续打开即全量。
+    private func completeWyTracks(generation: Int, source: LXCatalogPlatform,
+                                  playlistID: String, account: String) async {
+        // 代次入口校验（复核 P1-2）：旧代次的后台
+        // 补齐 Task 在刷新 bump 代次后启动时直接
+        // 退出，不置 isCompletingTracks 挡住新代次。
+        guard generation == loadGeneration else { return }
+        guard source == .wy, let numericID = Int(playlistID),
+              let current = detail, !isCompletingTracks else {
+            if generation == loadGeneration,
+               source != .wy || Int(playlistID) == nil {
+                didFinishTrackCompletion = true
+            }
+            return
+        }
+        isCompletingTracks = true
+        trackCompletionFailed = false
+        defer {
+            if generation == loadGeneration { isCompletingTracks = false }
+        }
+        let response: NeteaseAPI.PlaylistDetailResponse
+        do {
+            response = try await NeteaseAPI.playlistDetail(id: numericID)
+        } catch {
+            guard generation == loadGeneration else { return }
+            trackCompletionFailed = true
+            return
+        }
+        guard generation == loadGeneration, !Task.isCancelled else { return }
+        let order = response.playlist.trackIds
+        var loadedOccurrences: [Int: Int] = [:]
+        for track in current.tracks { loadedOccurrences[track.id, default: 0] += 1 }
+        var missing: [Int] = []
+        for ref in order {
+            if let count = loadedOccurrences[ref.id], count > 0 {
+                loadedOccurrences[ref.id] = count - 1
+            } else {
+                missing.append(ref.id)
+            }
+        }
+        guard !missing.isEmpty else {
+            didFinishTrackCompletion = true
+            return
+        }
+        let chunks = stride(from: 0, to: missing.count, by: 100)
+            .map { Array(missing.dropFirst($0).prefix(100)) }
+        let baseTracks = current.tracks
+        var fetched: [Track] = []
+        var anyChunkFailed = false
+        _ = await PlaylistLoadConcurrency.mapProgressive(
+            chunks, maxConcurrent: 4
+        ) { chunk in
+            await Self.fetchWyChunk(chunk)
+        } onResult: { [weak self] _, chunkSongs in
+            guard let self, generation == self.loadGeneration,
+                  let latest = self.detail else { return }
+            // nil=接口抛错（失败）；空数组=成功但
+            // 该分片 id 全部不可解析（不算失败，
+            // 复核 P2-2）。
+            guard let chunkSongs else {
+                anyChunkFailed = true
+                return
+            }
+            fetched += chunkSongs
+            let merged = Self.orderedWyTracks(base: baseTracks + fetched, order: order)
+            self.detail = LXPlaylistDetail(
+                id: latest.id, name: latest.name, coverURL: latest.coverURL,
+                description: latest.description, author: latest.author,
+                playCount: latest.playCount, tracks: merged, source: latest.source)
+        }
+        guard generation == loadGeneration, !Task.isCancelled else { return }
+        if anyChunkFailed {
+            trackCompletionFailed = true
+        } else {
+            didFinishTrackCompletion = true
+            if let latest = detail {
+                LXPlaylistDetailCache.shared.save(latest, account: account)
+            }
+        }
+    }
+
+    /// 分片拉取：抛错回 nil（失败），成功回曲目
+    /// （可为空数组，分片 id 全部不可解析时）。
+    private static func fetchWyChunk(_ chunk: [Int]) async -> [Track]? {
+        guard let response = try? await NeteaseAPI.songDetails(ids: chunk) else {
+            return nil
+        }
+        return response.songs.map { $0.withSource("wy") }
+    }
+
+    /// 按官方 trackIds 顺序重排（同 id 多次出现
+    /// 按出现次序逐个消费，与网易云原生歌单页
+    /// orderedTracks 同口径）。
+    private static func orderedWyTracks(base: [Track], order: [TrackIDRef]) -> [Track] {
+        var pool: [Int: [Track]] = [:]
+        for track in base { pool[track.id, default: []].append(track) }
+        return order.compactMap { ref in
+            guard var bucket = pool[ref.id], !bucket.isEmpty else { return nil }
+            let track = bucket.removeFirst()
+            pool[ref.id] = bucket
+            return track
         }
     }
 
@@ -212,6 +361,14 @@ struct LXPlaylistDetailView: View {
         .environment(\.colorScheme, effectiveIsLight ? .light : .dark)
         .environment(\.detailInk, effectiveIsLight ? .black : .white)
         .artistNavigationChromeHidden()
+        .onChange(of: searchExpanded) { _, expanded in
+            // 搜索展开即保障曲目补齐（build131）。
+            if expanded {
+                model.ensureCompleteForSearch(
+                    source: source, playlistID: playlistID,
+                    account: accountFingerprint)
+            }
+        }
         .task {
             // Detail, liked-playlist resolution and the official
             // collect read-back are independent requests; run them
@@ -272,11 +429,40 @@ struct LXPlaylistDetailView: View {
             DetailTracksHeader(count: filteredTracks.count)
 
             if filteredTracks.isEmpty {
-                EmptyStateView(
-                    icon: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "music.note.list" : "magnifyingglass",
-                    title: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "歌单暂无歌曲" : "没有找到相关歌曲"
-                )
-                .frame(minHeight: 220)
+                if !filter.trimmingCharacters(in: .whitespaces).isEmpty
+                    && model.trackCompletionFailed {
+                    // 曲目补齐失败（build131）：不下
+                    // 「没有找到」结论，给重试入口。
+                    VStack(spacing: 10) {
+                        Text("全部歌曲加载失败")
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
+                        Button("重新加载") {
+                            model.ensureCompleteForSearch(
+                                source: source, playlistID: playlistID,
+                                account: accountFingerprint)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                } else if !filter.trimmingCharacters(in: .whitespaces).isEmpty
+                    && (model.isCompletingTracks || !model.didFinishTrackCompletion) {
+                    // 曲目补齐未完成（build131）：搜索
+                    // 空结果只呈现加载态。
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在载入全部歌曲…")
+                            .font(AppFont.font(size: 14, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                } else {
+                    EmptyStateView(
+                        icon: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "music.note.list" : "magnifyingglass",
+                        title: filter.trimmingCharacters(in: .whitespaces).isEmpty ? "歌单暂无歌曲" : "没有找到相关歌曲"
+                    )
+                    .frame(minHeight: 220)
+                }
             } else {
                 TrackListView(
                     tracks: filteredTracks,

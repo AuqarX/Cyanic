@@ -22,6 +22,30 @@ struct ArtistDetailView: View {
     @State private var pageWidth: CGFloat = 0
     @State private var searchQuery = ""
     @State private var searchExpanded = false
+    /// 页内搜索全量曲目（build131）：搜索过滤只认
+    /// hotSongs（官方热门预览子集）时，全部歌曲里
+    /// 有、热门子集里没有的歌（如周杰伦《发如雪》）
+    /// 会误报「没有找到」。搜索展开时按官方
+    /// /artist/songs 分页补齐全部歌曲，过滤与点播
+    /// 队列都以全量为准；补齐完成前不下「没有
+    /// 找到」结论。
+    @State private var allSongs: [Track] = []
+    @State private var allSongsExhausted = false
+    @State private var isLoadingAllSongs = false
+    @State private var allSongsLoadFailed = false
+    @State private var allSongsNextOffset = 0
+    /// 全量补齐代次：load() 重置时递增，旧补齐
+    /// 循环在代次变化后立即退出不写状态，防刷新
+    /// 与补齐并发时旧页串入新语料。
+    @State private var allSongsLoadGeneration = 0
+    /// 专辑分页是否已拉完（搜索空态判定用）：专辑
+    /// 在 load() 后段逐页拉取，未拉完时专辑匹配
+    /// 结果不完整，同样不下「没有找到」结论。
+    @State private var albumsLoaded = false
+    /// 全量曲目搜索索引（小写 name/album，与
+    /// allSongs 等长、随分页追加增量补齐，输入时
+    /// 只做 contains 扫描，不逐键重建）。
+    @State private var allSongsSearchIndex: [(name: String, album: String)] = []
     @State private var immersiveIsLight = false
     @State private var scrollTopInset: CGFloat = 0
     @Environment(\.detailInk) private var ink
@@ -51,12 +75,23 @@ struct ArtistDetailView: View {
         searchExpanded && !trimmedQuery.isEmpty
     }
 
+    /// 搜索过滤数据源（build131）：全量曲目 allSongs
+    /// （分页补齐中随到随过滤），不再只过滤热门
+    /// 子集 hotSongs。索引已预小写化，逐键只做
+    /// contains 扫描，不逐键重建索引。
     private var filteredSongs: [Track] {
         guard isSearching else { return hotSongs }
-        return hotSongs.filter {
-            $0.name.localizedCaseInsensitiveContains(trimmedQuery)
-                || $0.album.name.localizedCaseInsensitiveContains(trimmedQuery)
+        let query = trimmedQuery.lowercased()
+        return zip(allSongs, allSongsSearchIndex).compactMap { track, index in
+            index.name.contains(query) || index.album.contains(query) ? track : nil
         }
+    }
+
+    /// 搜索全量是否已可下结论：全部歌曲分页耗尽
+    /// 且专辑分页拉完。任一未完时空结果只呈现
+    /// 加载态，不呈现「没有找到」。
+    private var searchCorpusComplete: Bool {
+        allSongsExhausted && albumsLoaded
     }
 
     private func filteredAlbums(_ list: [AlbumSummary]) -> [AlbumSummary] {
@@ -128,6 +163,14 @@ struct ArtistDetailView: View {
         .artistNavigationChromeHidden()
         .task(id: artistID) {
             await load()
+        }
+        .onChange(of: searchExpanded) { _, expanded in
+            // 搜索展开即补齐全部歌曲（build131）：
+            // 过滤与队列都以全量为准，不等用户输完
+            // 才开始拉。
+            if expanded {
+                Task { await loadAllSongsForSearch() }
+            }
         }
         .sheet(isPresented: $showInfo) {
             if let artist {
@@ -253,11 +296,39 @@ struct ArtistDetailView: View {
         let matchedEPs = filteredAlbums(epsAndSingles)
 
         if songs.isEmpty && matchedAlbums.isEmpty && matchedEPs.isEmpty {
-            EmptyStateView(icon: "magnifyingglass", title: "没有找到相关内容")
-                .frame(minHeight: 260)
+            if allSongsLoadFailed {
+                // 全量补齐中途失败：不下「没有找到」
+                // 结论，给重试入口（已加载部分无匹配
+                // 不代表全量无匹配）。
+                VStack(spacing: 10) {
+                    Text("全部歌曲加载失败")
+                        .font(AppFont.font(.subheadline))
+                        .foregroundStyle(.secondary)
+                    Button("重新加载") {
+                        Task { await loadAllSongsForSearch() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, minHeight: 260)
+            } else if !searchCorpusComplete {
+                // 全量未补齐：呈现加载态，补齐完成前
+                // 不呈现「没有找到」（build131）。
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .tint(ink)
+                    Text("正在载入全部歌曲…")
+                        .font(AppFont.font(size: 14, weight: .medium))
+                        .foregroundColor(ink.opacity(0.72))
+                }
+                .frame(maxWidth: .infinity, minHeight: 260)
+            } else {
+                EmptyStateView(icon: "magnifyingglass", title: "没有找到相关内容")
+                    .frame(minHeight: 260)
+            }
         } else {
             if !songs.isEmpty, let artist {
-                hotSongsSection(artist, tracks: songs, showsChevron: false)
+                hotSongsSection(artist, tracks: songs, showsChevron: false,
+                                queueTracks: allSongs)
             }
             if !matchedAlbums.isEmpty {
                 albumSection(title: "专辑", albums: matchedAlbums,
@@ -268,6 +339,16 @@ struct ArtistDetailView: View {
                 albumSection(title: "EP 与单曲", albums: matchedEPs,
                              allAlbums: epsAndSingles, epOnly: true,
                              showsAllBar: false)
+            }
+            if isLoadingAllSongs {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在载入全部歌曲…")
+                        .font(AppFont.font(.footnote))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
             }
         }
     }
@@ -305,8 +386,13 @@ struct ArtistDetailView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func hotSongsSection(_ artist: ArtistSummary, tracks: [Track], showsChevron: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func hotSongsSection(_ artist: ArtistSummary, tracks: [Track], showsChevron: Bool,
+                                 queueTracks: [Track]? = nil) -> some View {
+        // 点播队列（build131）：非搜索态为热门列表；
+        // 搜索态为全部歌曲全量（详情完整曲目），
+        // 点中过滤行按出现次序映射回队列位置。
+        let queue = queueTracks ?? hotSongs
+        return VStack(alignment: .leading, spacing: 6) {
             ArtistSectionTitle(title: "歌曲排行", destination: showsChevron
                 ? .artistAllSongs(artistID: artistID, artistName: artist.name,
                                   tracks: [],
@@ -328,16 +414,17 @@ struct ArtistDetailView: View {
                         isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
-                        // 队列恒为「歌曲排行」分区完整列表：页内搜索
-                        // 只是视图过滤，点中过滤行按出现次序映射回
-                        // 完整列表的对应位置。
+                        // 队列恒为分区完整列表（搜索态为全部
+                        // 歌曲全量）：页内搜索只是视图过滤，
+                        // 点中过滤行按出现次序映射回队列的
+                        // 对应位置。
                         let ordinal = tracks[0...index].filter {
                             $0.playbackKey == track.playbackKey
                         }.count
-                        player.play(tracks: hotSongs,
+                        player.play(tracks: queue,
                                     source: .artist(artistID),
                                     startAtIndex: queueOccurrenceIndex(
-                                        queue: hotSongs, key: track.playbackKey,
+                                        queue: queue, key: track.playbackKey,
                                         ordinal: ordinal),
                                     context: .artist(id: artistID, name: artist.name))
                     }
@@ -484,9 +571,74 @@ struct ArtistDetailView: View {
 
     // MARK: - Loading / actions (unchanged logic)
 
+    /// 页内搜索全量补齐（build131）：按官方
+    /// /artist/songs 分页（与全部歌曲页同一加载
+    /// 口径：偏移按服务端原始行数推进、more=false
+    /// 或空页判耗尽、playbackKey 去重）拉到耗尽，
+    /// 逐页发布、索引增量补齐，搜索结果随到随
+    /// 更新。失败保留已加载部分并标记失败（空态
+    /// 给重试，不误报「没有找到」）；已耗尽时
+    /// 直接返回。搜索收起不取消补齐（下次展开
+    /// 直接可用），页面销毁时任务随视图取消。
+    private func loadAllSongsForSearch() async {
+        guard !isLoadingAllSongs, !allSongsExhausted else { return }
+        let generation = allSongsLoadGeneration
+        isLoadingAllSongs = true
+        allSongsLoadFailed = false
+        defer {
+            if generation == allSongsLoadGeneration { isLoadingAllSongs = false }
+        }
+        var seen = Set(allSongs.map(\.playbackKey))
+        // 页数上限防失控（50 首/页 × 200 页 = 10000
+        // 首，正常歌手远在上限内以官方耗尽停）。
+        for _ in 0..<200 {
+            if Task.isCancelled || generation != allSongsLoadGeneration { return }
+            let page: NeteaseAPI.ArtistSongsResponse
+            do {
+                page = try await NeteaseAPI.artistSongs(
+                    id: artistID, limit: 50, offset: allSongsNextOffset)
+            } catch {
+                if generation == allSongsLoadGeneration {
+                    allSongsLoadFailed = true
+                }
+                return
+            }
+            guard generation == allSongsLoadGeneration else { return }
+            allSongsNextOffset += page.rawCount > 0 ? page.rawCount : page.tracks.count
+            let fresh = page.tracks.filter { seen.insert($0.playbackKey).inserted }
+            if !fresh.isEmpty {
+                allSongs.append(contentsOf: fresh)
+                allSongsSearchIndex += fresh.map {
+                    ($0.name.lowercased(), $0.album.name.lowercased())
+                }
+            }
+            if !(page.more ?? false) || page.tracks.isEmpty {
+                allSongsExhausted = true
+                return
+            }
+        }
+        if generation == allSongsLoadGeneration {
+            PlaylistLoadTiming.log(
+                category: "歌手详情", message: "网易云歌手搜索全量触及页数上限",
+                detail: "歌手：\(artistID) · 已加载：\(allSongs.count)")
+            allSongsExhausted = true
+        }
+    }
+
     private func load() async {
         isLoading = true
         errorMessage = nil
+        // 全量搜索状态随歌手重置（build131）：同一
+        // 视图实例切换歌手时旧全量不得串入新搜索；
+        // 代次递增使在飞的旧补齐循环退出。
+        allSongsLoadGeneration &+= 1
+        allSongs = []
+        allSongsSearchIndex = []
+        allSongsExhausted = false
+        allSongsLoadFailed = false
+        isLoadingAllSongs = false
+        allSongsNextOffset = 0
+        albumsLoaded = false
         do {
             let response = try await NeteaseAPI.artist(id: artistID)
             artist = response.artist
@@ -523,6 +675,7 @@ struct ArtistDetailView: View {
                 if result.hotAlbums.isEmpty || !(result.more ?? false) { break }
             }
             albumsRawLoaded = albumOffset
+            albumsLoaded = true
             if !allAlbums.isEmpty {
                 albums = allAlbums.filter { $0.size > 1 }
                 epsAndSingles = allAlbums.filter { $0.size <= 1 }
@@ -533,9 +686,23 @@ struct ArtistDetailView: View {
             if account.isLoggedIn {
                 similar = (try? await NeteaseAPI.similarArtists(id: artistID)) ?? []
             }
+            // 刷新时搜索仍展开：重置后重启全量补齐
+            // （onChange 不会因重置重触发）。
+            if searchExpanded {
+                Task { await loadAllSongsForSearch() }
+            }
         } catch {
             isLoading = false
+            // 加载失败时专辑全量无从补齐：搜索空态
+            // 按已加载部分下结论，不无限转圈。
+            albumsLoaded = true
             errorMessage = error.localizedDescription
+            // 刷新失败保留旧歌手且搜索仍展开时重启
+            // 全量补齐（复核 P2-7）：全量已被重置，
+            // 不重启则搜索空态常驻加载态。
+            if searchExpanded, artist != nil {
+                Task { await loadAllSongsForSearch() }
+            }
         }
     }
 

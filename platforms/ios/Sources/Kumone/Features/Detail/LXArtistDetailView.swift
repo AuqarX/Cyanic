@@ -24,6 +24,33 @@ private final class LXArtistDetailViewModel: ObservableObject {
     @Published private(set) var hasLoaded = false
     @Published private(set) var errorMessage: String?
 
+    /// 页内搜索全量语料（build131）：tracks 只是
+    /// 官方首屏一页（50 首）或名字搜索结果子集，
+    /// 搜索只过滤它会误报「没有找到」。搜索展开
+    /// 时按官方分页补齐全部歌曲进语料，过滤与
+    /// 点播队列都以语料为准；补齐完成前不下
+    /// 「没有找到」结论。语料与 tracks 分开：
+    /// 名字搜索路线补齐时不改动预览列表与全部
+    /// 歌曲页种子口径。
+    @Published private(set) var searchCorpus: [Track] = []
+    @Published private(set) var isLoadingSearchCorpus = false
+    @Published private(set) var searchCorpusExhausted = false
+    @Published private(set) var searchCorpusLoadFailed = false
+    /// 语料搜索索引（小写 name/album，与语料等
+    /// 长、随分页追加增量补齐）。
+    private(set) var searchCorpusIndex: [(name: String, album: String)] = []
+    private var corpusSource: LXCatalogPlatform?
+    private var corpusArtistID: String?
+    private var corpusNextOffset = 0
+    private var corpusTotal: Int?
+    /// 语料补齐代次：load() 重置时递增，旧补齐
+    /// 循环在代次变化后退出不写状态。
+    private var corpusGeneration = 0
+    /// 语料是否已按官方分页序播种（false 表示语料
+    /// 暂为名字搜索结果，补齐时先清零再按官方
+    /// 分页序重拉）。
+    private var corpusIsOfficial = false
+
     /// 头部计数行（build126）：官方总量优先；取不到时
     /// 显示已加载数并注明口径，不冒充官方全量。
     var detailLine: String? {
@@ -54,8 +81,20 @@ private final class LXArtistDetailViewModel: ObservableObject {
         totalAlbums = nil
         albumsDerived = false
         albumsRawLoaded = 0
+        albumsLoaded = false
         pagingSource = nil
         pagingArtistID = nil
+        corpusGeneration &+= 1
+        searchCorpus = []
+        searchCorpusIndex = []
+        searchCorpusExhausted = false
+        searchCorpusLoadFailed = false
+        isLoadingSearchCorpus = false
+        corpusSource = nil
+        corpusArtistID = nil
+        corpusNextOffset = 0
+        corpusTotal = nil
+        corpusIsOfficial = false
         defer {
             isLoading = false
             hasLoaded = true
@@ -72,6 +111,7 @@ private final class LXArtistDetailViewModel: ObservableObject {
                 totalSongs = page.total
                 pagingSource = source
                 pagingArtistID = artistID
+                seedCorpusOfficial(page: page, source: source, artistID: artistID)
                 await loadAlbums(source: source, artistName: artistName, artistID: artistID)
                 return
             }
@@ -119,9 +159,186 @@ private final class LXArtistDetailViewModel: ObservableObject {
                     totalSongs = page.total
                     pagingSource = source
                     pagingArtistID = resolved
+                    seedCorpusOfficial(page: page, source: source, artistID: resolved)
+                }
+            }
+            if !corpusIsOfficial {
+                // 名字搜索路线：语料暂以搜索结果播种，
+                // 搜索补齐时再尝试解析官方 ID 按官方
+                // 分页序重拉（build131）。
+                searchCorpus = tracks
+                searchCorpusIndex = tracks.map {
+                    ($0.name.lowercased(), $0.album.name.lowercased())
                 }
             }
             await loadAlbums(source: source, artistName: artistName, artistID: resolved)
+        }
+    }
+
+    /// 官方首屏播种搜索语料（build131）：语料即
+    /// 官方第一页，续拉偏移按原始行数推进，原始
+    /// 行数不足页大小即已耗尽。
+    private func seedCorpusOfficial(
+        page: (tracks: [Track], total: Int?, rawCount: Int),
+        source: LXCatalogPlatform, artistID: String
+    ) {
+        // 代次递增（复核 P2-6）：load 进行中用户
+        // 展开搜索启动的补齐循环与种子并发写语料
+        // 时，旧循环在代次变化后退出，种子为准。
+        corpusGeneration &+= 1
+        isLoadingSearchCorpus = false
+        searchCorpus = page.tracks
+        searchCorpusIndex = page.tracks.map {
+            ($0.name.lowercased(), $0.album.name.lowercased())
+        }
+        corpusSource = source
+        corpusArtistID = artistID
+        corpusNextOffset = page.rawCount > 0 ? page.rawCount : page.tracks.count
+        corpusTotal = page.total
+        corpusIsOfficial = true
+        searchCorpusExhausted = page.tracks.isEmpty || page.rawCount < 50
+    }
+
+    /// 页内搜索全量补齐（build131）：按官方全部
+    /// 歌曲分页（与全部歌曲页同一耗尽口径：空页
+    /// 或原始行数不足 50）拉到耗尽，逐页发布、
+    /// 索引增量补齐。名字搜索路线先解析官方 ID，
+    /// 解析到则语料清零按官方分页序重拉；解析
+    /// 不到则以已加载搜索集为全量（无官方分页
+    /// 可补，如实耗尽）。空页且总量未达/未知判
+    /// 失败给重试，不误报「没有找到」。
+    func loadSearchCorpus(source: LXCatalogPlatform, artistName: String) async {
+        guard !isLoadingSearchCorpus, !searchCorpusExhausted else { return }
+        let generation = corpusGeneration
+        isLoadingSearchCorpus = true
+        searchCorpusLoadFailed = false
+        defer {
+            if generation == corpusGeneration { isLoadingSearchCorpus = false }
+        }
+
+        if corpusArtistID == nil {
+            // 解析官方 ID（瞬时失败重试一次，复核
+            // P2-5）：两次都无结果视为确无官方分页，
+            // 以名字搜索集为全量如实耗尽。
+            var resolved = await LXCatalogService.resolveArtistID(
+                source: source, name: artistName)
+            if resolved == nil {
+                resolved = await LXCatalogService.resolveArtistID(
+                    source: source, name: artistName)
+            }
+            guard generation == corpusGeneration else { return }
+            guard let resolved else {
+                searchCorpusExhausted = true
+                return
+            }
+            corpusSource = source
+            corpusArtistID = resolved
+        }
+        guard let corpusSource, let corpusArtistID else {
+            searchCorpusExhausted = true
+            return
+        }
+
+        // 名字搜索种子转官方语料（复核 P2-3）：首
+        // 页成功落地后才替换语料，首屏失败保留
+        // 种子匹配结果并走失败重试，不先清后拉。
+        if !corpusIsOfficial {
+            let first = await fetchCorpusPage(
+                source: corpusSource, artistID: corpusArtistID, offset: 0)
+            guard generation == corpusGeneration else { return }
+            if first.failed {
+                searchCorpusLoadFailed = true
+                return
+            }
+            searchCorpus = first.tracks
+            searchCorpusIndex = first.tracks.map {
+                ($0.name.lowercased(), $0.album.name.lowercased())
+            }
+            corpusNextOffset = first.rawCount > 0 ? first.rawCount : first.tracks.count
+            corpusTotal = first.total
+            corpusIsOfficial = true
+            if first.exhausted {
+                searchCorpusExhausted = true
+                return
+            }
+        }
+
+        var seen = Set(searchCorpus.map(\.playbackKey))
+        var fetchedAnyPage = corpusNextOffset > 0
+        // 页数上限防失控（50 首/页 × 200 页）。
+        for _ in 0..<200 {
+            if Task.isCancelled || generation != corpusGeneration { return }
+            let page = await fetchCorpusPage(
+                source: corpusSource, artistID: corpusArtistID,
+                offset: corpusNextOffset)
+            guard generation == corpusGeneration else { return }
+            if page.failed {
+                searchCorpusLoadFailed = true
+                return
+            }
+            if let total = page.total { corpusTotal = total }
+            if page.tracks.isEmpty && page.rawCount == 0 {
+                // 空页判定（复核 P2-4）：已成功拉过
+                // 页或已达官方总量为真耗尽；从未拉
+                // 成且总量未达/未知（接口失败同形）
+                // 判失败可重试。
+                if fetchedAnyPage
+                    || (corpusTotal.map { corpusNextOffset >= $0 } ?? false) {
+                    searchCorpusExhausted = true
+                } else {
+                    searchCorpusLoadFailed = true
+                }
+                return
+            }
+            fetchedAnyPage = true
+            corpusNextOffset += page.rawCount > 0 ? page.rawCount : page.tracks.count
+            let fresh = page.tracks.filter { seen.insert($0.playbackKey).inserted }
+            if !fresh.isEmpty {
+                searchCorpus.append(contentsOf: fresh)
+                searchCorpusIndex += fresh.map {
+                    ($0.name.lowercased(), $0.album.name.lowercased())
+                }
+            }
+            if page.exhausted {
+                searchCorpusExhausted = true
+                return
+            }
+        }
+        PlaylistLoadTiming.log(
+            category: "歌手详情", message: "LX 歌手搜索语料触及页数上限",
+            detail: "歌手：\(artistName) · 已加载：\(searchCorpus.count)")
+        searchCorpusExhausted = true
+    }
+
+    /// 语料分页拉取（复核 P1-1）：QQ 走官方分页
+    /// 接口；网易云 LX 路线走网易云官方
+    /// /artist/songs（LXCatalogService.artistSongsPage
+    /// 对 .wy 恒回空页，不能用）。failed 只认接口
+    /// 抛错；QQ 空页由调用方按已拉页数判定。
+    private func fetchCorpusPage(
+        source: LXCatalogPlatform, artistID: String, offset: Int
+    ) async -> (tracks: [Track], total: Int?, rawCount: Int,
+                exhausted: Bool, failed: Bool) {
+        switch source {
+        case .tx:
+            let page = await LXCatalogService.artistSongsPage(
+                source: source, artistID: artistID, offset: offset, limit: 50)
+            return (page.tracks, page.total, page.rawCount,
+                    page.rawCount < 50, false)
+        case .wy:
+            guard let numericID = Int(artistID) else {
+                return ([], nil, 0, true, false)
+            }
+            do {
+                let page = try await NeteaseAPI.artistSongs(
+                    id: numericID, limit: 50, offset: offset)
+                return (page.tracks, page.total, page.rawCount,
+                        !(page.more ?? false) || page.tracks.isEmpty, false)
+            } catch {
+                return ([], nil, 0, false, true)
+            }
+        case .aggregate:
+            return ([], nil, 0, true, false)
         }
     }
 
@@ -305,12 +522,23 @@ struct LXArtistDetailView: View {
         return model.tracks.first?.album.picUrl?.resizedImageURL(1024)
     }
 
+    /// 搜索过滤数据源（build131）：全量语料
+    /// searchCorpus（官方分页补齐中随到随过滤），
+    /// 不再只过滤首屏 tracks。索引预小写化，
+    /// 逐键只做 contains 扫描。
     private var filteredTracks: [Track] {
         guard isSearching else { return model.tracks }
-        return model.tracks.filter {
-            $0.name.localizedCaseInsensitiveContains(trimmedQuery)
-                || $0.album.name.localizedCaseInsensitiveContains(trimmedQuery)
+        let query = trimmedQuery.lowercased()
+        return zip(model.searchCorpus, model.searchCorpusIndex).compactMap { track, index in
+            index.name.contains(query) || index.album.contains(query) ? track : nil
         }
+    }
+
+    /// 搜索全量是否已可下结论：语料分页耗尽且
+    /// 专辑已加载。任一未完时空结果只呈现加载
+    /// 态，不呈现「没有找到」。
+    private var searchCorpusComplete: Bool {
+        model.searchCorpusExhausted && model.albumsLoaded
     }
 
     var body: some View {
@@ -337,12 +565,56 @@ struct LXArtistDetailView: View {
                         } else if model.tracks.isEmpty {
                             EmptyStateView(icon: "person.crop.circle", title: "该音源没有返回此歌手的歌曲")
                                 .frame(minHeight: 280)
-                        } else if isSearching && filteredTracks.isEmpty {
-                            EmptyStateView(icon: "magnifyingglass", title: "没有找到相关内容")
-                                .frame(minHeight: 260)
+                        } else if isSearching && filteredTracks.isEmpty
+                            && filteredAlbums(model.fullAlbums).isEmpty
+                            && filteredAlbums(model.epsAndSingles).isEmpty {
+                            // 搜索空态（build131）：全量未
+                            // 补齐只呈现加载态，补齐失败给
+                            // 重试，全部补齐仍无匹配才呈现
+                            // 「没有找到」；专辑有匹配时不进
+                            // 此分支（旧实现只看歌曲会把专辑
+                            // 匹配一并藏掉）。
+                            if model.searchCorpusLoadFailed {
+                                VStack(spacing: 10) {
+                                    Text("全部歌曲加载失败")
+                                        .font(AppFont.font(.subheadline))
+                                        .foregroundStyle(.secondary)
+                                    Button("重新加载") {
+                                        Task {
+                                            await model.loadSearchCorpus(
+                                                source: source, artistName: artistName)
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 260)
+                            } else if !searchCorpusComplete {
+                                VStack(spacing: 12) {
+                                    ProgressView()
+                                    Text("正在载入全部歌曲…")
+                                        .font(AppFont.font(size: 14, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 260)
+                            } else {
+                                EmptyStateView(icon: "magnifyingglass", title: "没有找到相关内容")
+                                    .frame(minHeight: 260)
+                            }
                         } else {
-                            songsSection
+                            if !isSearching || !filteredTracks.isEmpty {
+                                songsSection
+                            }
                             albumSections
+                            if isSearching && model.isLoadingSearchCorpus {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                    Text("正在载入全部歌曲…")
+                                        .font(AppFont.font(.footnote))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                            }
                         }
 
                         PlayerClearanceSpacer()
@@ -384,6 +656,14 @@ struct LXArtistDetailView: View {
             await model.load(source: source, artistName: artistName, artistID: artistID)
             await refreshFollowState()
             await loadBrief()
+        }
+        .onChange(of: searchExpanded) { _, expanded in
+            // 搜索展开即补齐全部歌曲（build131）。
+            if expanded {
+                Task {
+                    await model.loadSearchCorpus(source: source, artistName: artistName)
+                }
+            }
         }
         .sheet(isPresented: $showInfo) {
             ArtistInfoSheet(
@@ -518,6 +798,14 @@ struct LXArtistDetailView: View {
                     Task {
                         artistBrief = nil
                         await model.load(source: source, artistName: artistName, artistID: artistID)
+                        // 刷新时搜索仍展开：重置后重启
+                        // 全量补齐（build131）。
+                        if searchExpanded {
+                            Task {
+                                await model.loadSearchCorpus(
+                                    source: source, artistName: artistName)
+                            }
+                        }
                         await refreshFollowState()
                         await loadBrief()
                         if model.errorMessage != nil {
@@ -666,16 +954,18 @@ struct LXArtistDetailView: View {
                         isCloudFavorite: cloudFavorites.displayContains(playbackKey: rowKey, track: track),
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
-                        // 队列恒为歌手完整曲目列表：页内搜索只是
-                        // 视图过滤，点中过滤行按出现次序映射回
-                        // 完整列表的对应位置。
+                        // 队列恒为歌手完整曲目列表（搜索态
+                        // 为全量语料，build131）：页内搜索
+                        // 只是视图过滤，点中过滤行按出现
+                        // 次序映射回队列的对应位置。
+                        let queue = isSearching ? model.searchCorpus : model.tracks
                         let ordinal = tracks[0...index].filter {
                             $0.playbackKey == track.playbackKey
                         }.count
-                        player.play(tracks: model.tracks,
+                        player.play(tracks: queue,
                                     source: .none,
                                     startAtIndex: queueOccurrenceIndex(
-                                        queue: model.tracks, key: track.playbackKey,
+                                        queue: queue, key: track.playbackKey,
                                         ordinal: ordinal))
                     }
                     .equatable()

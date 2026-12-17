@@ -425,8 +425,31 @@ struct LikedSongsView: View {
                         .frame(maxWidth: .infinity)
                 }
             } else if visibleTracks.isEmpty {
-                EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲", subtitle: "试试搜索歌曲名、歌手或专辑")
-                    .frame(minHeight: 220)
+                if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && (isLoading || (current == .local && !favorites.isLoaded)) {
+                    // 官方红心数据未到（build131）：当前
+                    // 列表只是本地合并部分，搜索空结果
+                    // 只呈现加载态，不呈现「没有匹配」。
+                    DetailLoadingState(text: "正在读取\(current.rawValue)红心歌曲")
+                } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          let currentFailureMessage {
+                    // 官方拉取失败（复核 P3-3）：当前只
+                    // 有本地合并部分，无匹配不下结论，
+                    // 给失败提示与重试。
+                    VStack(spacing: 10) {
+                        Text(currentFailureMessage)
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button("重试") { Task { await load(force: true) } }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                    .padding(.horizontal, 16)
+                } else {
+                    EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲", subtitle: "试试搜索歌曲名、歌手或专辑")
+                        .frame(minHeight: 220)
+                }
             } else {
                 if let currentFailureMessage {
                     // 官方拉取失败但本地合并结果可呈现：分区不
