@@ -46,22 +46,32 @@ struct ImmersiveCoverHero: View {
             cover
 
             VStack(spacing: 7) {
+                // build129 联动时序：标题连续形变收进
+                // 顶栏标题位（26→15pt，缩放比 0.577），
+                // 创建者与元数据在形变开始前淡出
+                // （240→175pt）。
                 Text(title)
                     .font(AppFont.font(size: 26, weight: .bold))
                     .lineLimit(3)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
+                    .detailHeroTitleMorph(targetScale: 0.577)
 
-                if let creatorName, !creatorName.isEmpty {
-                    creatorRow(creatorName)
-                }
+                if (creatorName?.isEmpty == false) || (metadataLine?.isEmpty == false) {
+                    VStack(spacing: 7) {
+                        if let creatorName, !creatorName.isEmpty {
+                            creatorRow(creatorName)
+                        }
 
-                if let metadataLine, !metadataLine.isEmpty {
-                    Text(metadataLine)
-                        .font(AppFont.font(size: 12.5))
-                        .foregroundColor(ink.opacity(0.66))
-                        .lineLimit(2)
-                        .multilineTextAlignment(.center)
+                        if let metadataLine, !metadataLine.isEmpty {
+                            Text(metadataLine)
+                                .font(AppFont.font(size: 12.5))
+                                .foregroundColor(ink.opacity(0.66))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+                    .detailHeroFade(startY: 240, endY: 175, lift: 6)
                 }
             }
             .frame(width: max(0, min(620, pageWidth) - 48))
@@ -288,6 +298,10 @@ struct DetailActionRow: View {
         .frame(maxWidth: 430)
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity)
+        // build129 联动时序：操作行按位置淡出（顶边
+        // 300→215pt），进入顶栏区前全隐且禁点，
+        // 不与顶栏胶囊和列表行撞叠。
+        .detailHeroFade(startY: 300, endY: 215, lift: 10)
     }
 
     @available(iOS 26.0, macOS 26.0, *)

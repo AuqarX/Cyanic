@@ -146,9 +146,11 @@ extension View {
     /// 详情页顶栏折叠宿主（性能治理，审计 #1）：折叠进度
     /// 收进修饰符内部 @State 并由修饰符自己以 overlay 渲染
     /// 顶栏，滚动每帧只重算顶栏子树，页面 body 与曲目列表
-    /// 不再随滚动帧整页重算。进度计算式与原口径一致：以
-    /// 封面高度（min(pageWidth, 560)）为标尺，滚到封面
-    /// 45% 起、190pt 内渐完。挂在详情页 ScrollView 上，
+    /// 不再随滚动帧整页重算。进度计算式（build129 联动
+    /// 时序）：以英雄标题顶边的静止屏幕位置为锚，标题
+    /// 按位置淡出完成后（顶边 -110pt）起、180pt 内渐完，
+    /// 与 DetailHeroFadeModifier 的淡出终点严格衔接，
+    /// 任意滚动位置不出现双标题。挂在详情页 ScrollView 上，
     /// 与 detailFullBleedScroll 叠加使用。positionsTopBar
     /// 为 true 时宿主负责顶栏定位：按全局坐标把顶栏钉在
     /// 状态栏顶 +6、水平 16、页宽（与 #120 前「安全区
@@ -159,12 +161,18 @@ extension View {
         pageWidth: CGFloat,
         safeAreaTop: CGFloat,
         positionsTopBar: Bool = true,
+        heroTitleTop: CGFloat? = nil,
+        onPullSearch: (() -> Void)? = nil,
+        pullSearchPlaceholder: String = "搜索",
         @ViewBuilder topBar: @escaping (CGFloat) -> TopBar
     ) -> some View {
         modifier(DetailTopBarHostModifier(
             pageWidth: pageWidth,
             safeAreaTop: safeAreaTop,
             positionsTopBar: positionsTopBar,
+            heroTitleTop: heroTitleTop,
+            onPullSearch: onPullSearch,
+            pullSearchPlaceholder: pullSearchPlaceholder,
             topBar: topBar))
     }
 
@@ -189,11 +197,29 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
     let pageWidth: CGFloat
     let safeAreaTop: CGFloat
     let positionsTopBar: Bool
+    /// 英雄标题顶边的静止屏幕位置（build129 联动时序）：
+    /// 折叠进度以它为锚——标题顶边滚到 175pt 时进度
+    /// 起、190pt 内渐完，与标题形变修饰符同式，交叉
+    /// 淡化同心同位、任意位置不重影。nil 时按封面页
+    /// 口径取 min(pageWidth, 560) + 2（封面高 + 标题
+    /// 上边距）；歌手页照片高 580/560、标题在照片
+    /// 底部，须显式传入（照片高 - 160）。
+    let heroTitleTop: CGFloat?
+    /// 下拉露搜索（build129，新参考视频量测）：过冲
+    /// 超过 30pt 后顶栏下方露出搜索条、90pt 时全露，
+    /// 点按走页面既有搜索展开状态（与右上胶囊同一
+    /// searchExpanded）。nil 时不露（每日推荐等无
+    /// 胶囊搜索的页面）。
+    let onPullSearch: (() -> Void)?
+    let pullSearchPlaceholder: String
     @ViewBuilder let topBar: (CGFloat) -> TopBar
 
     /// 折叠进度只活在宿主内部：滚动帧只失效顶栏子树。
     @State private var progress: CGFloat = 0
+    /// 下拉过冲量（pt，正值），驱动搜索条露出。
+    @State private var overscroll: CGFloat = 0
     @Environment(\.detailTopBarInset) private var statusBarInset
+    @Environment(\.detailInk) private var ink
 
     /// 顶栏目标行位（屏幕坐标）：状态栏顶 +6。注入值
     /// 缺失时以页面安全区顶减导航栏高 44 兜底（隐藏
@@ -214,10 +240,20 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
                 // 状态栏顶 +6。
                 GeometryReader { geometry in
                     if positionsTopBar {
-                        topBar(progress)
-                            .padding(.top, targetTop - geometry.frame(in: .global).minY)
-                            .padding(.horizontal, 16)
-                            .frame(width: pageWidth)
+                        // 顶栏定位与 build128 逐项一致（同一
+                        // padding 表达式）；搜索条以独立
+                        // ZStack 层挂在栏体下方 8pt，不参与
+                        // 顶栏布局、不改变控件几何。
+                        ZStack(alignment: .topLeading) {
+                            topBar(progress)
+                                .padding(.top, targetTop - geometry.frame(in: .global).minY)
+                                .padding(.horizontal, 16)
+                                .frame(width: pageWidth)
+                            pullSearchBar
+                                .padding(.top, targetTop - geometry.frame(in: .global).minY + 52)
+                                .padding(.horizontal, 16)
+                                .frame(width: pageWidth)
+                        }
                     } else {
                         // 背板类顶栏（每日推荐）：背板顶须贴
                         // 屏幕上沿，同样按全局坐标归零。
@@ -228,19 +264,61 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
             }
     }
 
+    /// 下拉露出的搜索条：过冲 30pt 起露、90pt 全露
+    /// （新参考视频量测：过冲约 109pt 时搜索条全高
+    /// 44pt 露出）。点按走页面既有搜索展开，与右上
+    /// 胶囊搜索同一状态、同一键盘路径。
+    @ViewBuilder
+    private var pullSearchBar: some View {
+        if let onPullSearch {
+            let reveal = min(max((overscroll - 30) / 60, 0), 1)
+            Button(action: onPullSearch) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 15, weight: .medium))
+                    Text(pullSearchPlaceholder)
+                        .font(AppFont.font(size: 15))
+                    Spacer()
+                }
+                .foregroundStyle(ink.opacity(0.75))
+                .padding(.horizontal, 14)
+                .frame(height: 44)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .artistGlass(interactive: true, in: Capsule())
+            .opacity(reveal)
+            .offset(y: -10 * (1 - reveal))
+            .allowsHitTesting(reveal > 0.6)
+            .accessibilityLabel(pullSearchPlaceholder)
+            .accessibilityHidden(reveal <= 0.6)
+        }
+    }
+
     @ViewBuilder
     private func scrollTracked(_ content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
             content.onScrollGeometryChange(for: CGFloat.self, of: { geometry in
                 geometry.contentOffset.y + geometry.contentInsets.top
             }) { _, offset in
-                let coverHeight = min(pageWidth, 560)
-                // 完成区间放宽：滚到封面 45% 起、190pt 内
-                // 渐完，交叉淡化更从容（系统设置式口径）。
-                let start = coverHeight * 0.45
+                // build129 联动时序：折叠进度与英雄标题
+                // 形变同式——标题顶边滚到 175pt 时进度
+                // 起、190pt 内渐完（标题形变行程 80pt
+                // 先行收进顶栏位，交叉淡化后段完成）。
+                // 旧口径（封面 45% 起）会在英雄标题还
+                // 停在屏幕中部时就把折叠标题显出来，
+                // 造成双标题重影（#128 真机量测：滚动
+                // 293pt 时折叠标题已显、英雄标题仍全
+                // 不透明）。
+                let titleTop = heroTitleTop ?? (min(pageWidth, 560) + 2)
+                let start = titleTop - 175
                 let value = min(max((offset - start) / 190, 0), 1)
                 if abs(progress - value) > 0.005 {
                     progress = value
+                }
+                let over = max(-offset, 0)
+                if abs(overscroll - over) > 0.5 {
+                    overscroll = over
                 }
             }
         } else {
@@ -305,27 +383,47 @@ private struct DetailHeroParallaxModifier: ViewModifier {
         return minY - baseline
     }
 
-    /// 上滑淡出进度：滚过约 62% 大图高时完全淡入背景
-    /// （视频中大图在标题折叠完成前已消失）。
-    private var fadeProgress: CGFloat {
+    /// 滚动进度（图高比）：新参考视频（4814611c）逐帧
+    /// 量测标定——大图中心位移约为内容位移的 65%；
+    /// 缩放比：15% 图高时 0.94、33% 时 0.56、45% 时
+    /// 0.43、57% 时溶入背景；模糊：15% 时仍锐利、
+    /// 33% 时已全糊（字母带拉普拉斯方差 541→32）；
+    /// 不透明度：33% 时约 0.85、45% 时约 0.65、
+    /// 57% 时约 0.1（余下为背景光晕）。
+    private var scrollFraction: CGFloat {
         guard height > 0, delta < 0 else { return 0 }
-        return min(-delta / (height * 0.62), 1)
+        return -delta / height
     }
+
+    private func smooth(_ t: CGFloat) -> CGFloat {
+        let v = min(max(t, 0), 1)
+        return v * v * (3 - 2 * v)
+    }
+
+    /// 溶入背景进度：35% 图高起、60% 时完成。
+    private var fadeProgress: CGFloat { smooth((scrollFraction - 0.35) / 0.25) }
+
+    /// 模糊交叉进度：12% 图高起、37% 时全糊。
+    private var blurProgress: CGFloat { smooth((scrollFraction - 0.12) / 0.25) }
 
     private var scale: CGFloat {
         if delta > 0 {
-            // 下拉过冲：大图拉伸放大（视频 f024/f030），
-            // 过冲量封顶防失控。
-            return 1 + min(delta / max(height, 1), 0.55) * 0.9
+            // 下拉过冲：量测过冲 125pt 时缩放比 1.10
+            // （字母高 117→129pt），斜率约 0.35/图高。
+            return 1 + min(delta / max(height, 1), 0.55) * 0.35
         }
-        return 1 - 0.16 * fadeProgress
+        // 上滑收缩：1 - 0.6·(p/0.5)^1.6，下限 0.40，
+        // 对上量测点（15%→0.91、33%→0.69、45%→0.49）。
+        return max(1 - 0.6 * CGFloat(pow(Double(min(scrollFraction / 0.5, 1)), 1.6)), 0.40)
     }
 
     private var offsetY: CGFloat {
-        // 视差补偿：大图上移速度约为内容 58%，
-        // 补偿量封顶避免大图与标题区脱节重叠。
+        // 视差补偿 0.35：大图中心以内容 65% 速度移动
+        // （上滑与过冲同口径，量测中心位移比 0.63–0.66），
+        // 上滑补偿封顶 25% 图高。
+        if delta > 0 { return -delta * 0.35 }
         guard delta < 0 else { return 0 }
-        return min(-delta * 0.42, height * 0.30)
+        return min(-delta * 0.35, height * 0.25)
     }
 
     @ViewBuilder
@@ -345,12 +443,208 @@ private struct DetailHeroParallaxModifier: ViewModifier {
                         height = frame.height
                     }
                 }
-                .scaleEffect(scale, anchor: UnitPoint(x: 0.5, y: 0.32))
+                // 清晰层与模糊层交叉：模糊半径固定 22
+                // 只渲染一次，滚动帧只调两层不透明度
+                // （图层合成），不逐帧重算模糊。清晰层
+                // 不透明度先挂在本体上，模糊层走 overlay
+                // 独立不透明度，两层同乘 (1 - fadeProgress)
+                // 溶入背景。
+                .opacity((1 - blurProgress) * (1 - fadeProgress))
+                .overlay {
+                    content
+                        .blur(radius: 22)
+                        .opacity(blurProgress * (1 - fadeProgress))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                .scaleEffect(scale, anchor: .center)
                 .offset(y: offsetY)
-                .opacity(1 - fadeProgress)
                 .allowsHitTesting(fadeProgress < 0.5)
         } else {
             // 旧系统无滚动几何量测：大图保持原样随内容滚动。
+            content
+        }
+    }
+}
+
+// MARK: - Hero text / button scroll fade (build129)
+
+extension View {
+    /// 英雄区文字与按钮的滚动淡出（build129 联动时序）：
+    /// 元素顶边进入淡出带后随滚动淡出并轻微上移，
+    /// 顶边到达 endY（顶栏下沿上方）时全隐——标题
+    /// 在折叠标题淡入前消失、按钮在进入顶栏区前
+    /// 消失，任意滚动位置不重影、不撞栏。位置由
+    /// 元素自身几何量测（滚动坐标系 + 全局坐标双
+    /// 基线校准），不依赖页面布局常数，封面页与
+    /// 歌手页同一口径。进度只活在本修饰符内部
+    /// @State（#120 性能口径），每帧只重算被挂
+    /// 元素子树。
+    func detailHeroFade(startY: CGFloat, endY: CGFloat, lift: CGFloat) -> some View {
+        modifier(DetailHeroFadeModifier(startY: startY, endY: endY, lift: lift))
+    }
+}
+
+/// 双基线校准：首帧同时量滚动坐标系与全局坐标系的
+/// 顶边，全局顶边即静止屏幕位置；此后屏幕顶边 =
+/// 静止全局顶边 + 滚动坐标顶边增量（增量即负滚动
+/// 距离），与内容 inset 补偿、zoom 转场都无关——
+/// 转场中滚动增量为 0，不会误触发淡出。宽度变化
+/// （旋转/分屏）时重采基线。
+private struct DetailHeroFadeModifier: ViewModifier {
+    let startY: CGFloat
+    let endY: CGFloat
+    let lift: CGFloat
+
+    @State private var baselineScrollMinY: CGFloat?
+    @State private var baselineGlobalMinY: CGFloat = 0
+    @State private var baselineWidth: CGFloat = 0
+    @State private var scrollMinY: CGFloat?
+
+    private struct FrameSample: Equatable {
+        var scrollMinY: CGFloat
+        var globalMinY: CGFloat
+        var width: CGFloat
+    }
+
+    private var screenTop: CGFloat {
+        guard let baselineScrollMinY, let scrollMinY else { return .greatestFiniteMagnitude }
+        return baselineGlobalMinY + (scrollMinY - baselineScrollMinY)
+    }
+
+    /// 淡出进度：顶边在 startY 以上全显、到 endY 全隐，
+    /// smoothstep 缓出与折叠标题的淡入曲线同族。
+    private var fadeProgress: CGFloat {
+        let span = startY - endY
+        guard span > 0 else { return 0 }
+        let t = min(max((startY - screenTop) / span, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content
+                .onGeometryChange(for: FrameSample.self) { proxy in
+                    FrameSample(
+                        scrollMinY: proxy.frame(in: .scrollView(axis: .vertical)).minY,
+                        globalMinY: proxy.frame(in: .global).minY,
+                        width: proxy.size.width)
+                } action: { sample in
+                    if baselineScrollMinY == nil || abs(sample.width - baselineWidth) > 1 {
+                        baselineScrollMinY = sample.scrollMinY
+                        baselineGlobalMinY = sample.globalMinY
+                        baselineWidth = sample.width
+                    } else if let baseline = baselineScrollMinY,
+                              abs(sample.scrollMinY - baseline) < 0.5 {
+                        // 滚动静止时持续校准全局基线：zoom
+                        // 转场中全局位置会动画到落点，取
+                        // 静止期最后一次量测为真基线，
+                        // 避免转场中途采样造成淡出时序偏移。
+                        baselineGlobalMinY = sample.globalMinY
+                    }
+                    if abs((scrollMinY ?? sample.scrollMinY) - sample.scrollMinY) > 0.5 {
+                        scrollMinY = sample.scrollMinY
+                    }
+                }
+                .opacity(1 - fadeProgress)
+                .offset(y: -lift * fadeProgress)
+                .allowsHitTesting(fadeProgress < 0.4)
+        } else {
+            // 旧系统无滚动几何量测：保持原样随内容滚动。
+            content
+        }
+    }
+}
+
+// MARK: - Hero title morph into top bar (build129)
+
+extension View {
+    /// 英雄大标题连续收进顶栏（build129，按新参考视频
+    /// 时序）：标题顶边滚到 175pt 后开始形变——中心
+    /// 连续移向顶栏标题中心、字号缩向顶栏标题字号，
+    /// 后段与顶栏折叠标题交叉淡化（两标题同心同位，
+    /// 无静止叠字）。形变行程 80pt、交叉淡化全程
+    /// 190pt，与折叠宿主进度同式（宿主 progress =
+    /// (175 - 标题顶边) / 190），两端曲线严格互补。
+    func detailHeroTitleMorph(targetScale: CGFloat) -> some View {
+        modifier(DetailHeroTitleMorphModifier(targetScale: targetScale))
+    }
+}
+
+private struct DetailHeroTitleMorphModifier: ViewModifier {
+    let targetScale: CGFloat
+
+    @Environment(\.detailTopBarInset) private var statusBarInset
+    @State private var baselineScrollMinY: CGFloat?
+    @State private var baselineGlobalMinY: CGFloat = 0
+    @State private var baselineWidth: CGFloat = 0
+    @State private var scrollMinY: CGFloat?
+    @State private var height: CGFloat = 0
+
+    private struct FrameSample: Equatable {
+        var scrollMinY: CGFloat
+        var globalMinY: CGFloat
+        var width: CGFloat
+        var height: CGFloat
+    }
+
+    private var screenTop: CGFloat {
+        guard let baselineScrollMinY, let scrollMinY else { return .greatestFiniteMagnitude }
+        return baselineGlobalMinY + (scrollMinY - baselineScrollMinY)
+    }
+
+    private func smooth(_ t: CGFloat) -> CGFloat {
+        let v = min(max(t, 0), 1)
+        return v * v * (3 - 2 * v)
+    }
+
+    /// 形变行程：顶边 175→95pt。
+    private var travel: CGFloat { smooth((175 - screenTop) / 80) }
+
+    /// 交叉淡化：与宿主进度同式，45% 后开始、100% 完成。
+    private var crossfade: CGFloat { smooth(((175 - screenTop) / 190 - 0.45) / 0.55) }
+
+    /// 顶栏标题中心（屏幕坐标）：状态栏顶 +6 锚定、
+    /// 栏高 44 的中心，与折叠标题落点同心。
+    private var navCenterY: CGFloat { (statusBarInset ?? 59) + 28 }
+
+    private var offsetY: CGFloat {
+        let centerY = screenTop + height / 2
+        return (navCenterY - centerY) * travel
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content
+                .onGeometryChange(for: FrameSample.self) { proxy in
+                    FrameSample(
+                        scrollMinY: proxy.frame(in: .scrollView(axis: .vertical)).minY,
+                        globalMinY: proxy.frame(in: .global).minY,
+                        width: proxy.size.width,
+                        height: proxy.size.height)
+                } action: { sample in
+                    if baselineScrollMinY == nil || abs(sample.width - baselineWidth) > 1 {
+                        baselineScrollMinY = sample.scrollMinY
+                        baselineGlobalMinY = sample.globalMinY
+                        baselineWidth = sample.width
+                    } else if let baseline = baselineScrollMinY,
+                              abs(sample.scrollMinY - baseline) < 0.5 {
+                        baselineGlobalMinY = sample.globalMinY
+                    }
+                    if abs((scrollMinY ?? sample.scrollMinY) - sample.scrollMinY) > 0.5 {
+                        scrollMinY = sample.scrollMinY
+                    }
+                    if abs(height - sample.height) > 0.5 {
+                        height = sample.height
+                    }
+                }
+                .scaleEffect(1 - (1 - targetScale) * travel, anchor: .center)
+                .offset(y: offsetY)
+                .opacity(1 - crossfade)
+                .allowsHitTesting(crossfade < 0.4)
+        } else {
             content
         }
     }
@@ -543,24 +837,37 @@ struct ArtistHeroView: View {
         ZStack(alignment: .bottom) {
             photo
             VStack(spacing: 8) {
+                // build129 联动时序：大名连续形变收进
+                // 顶栏标题位（42→15pt，缩放比 0.357），
+                // 副信息在形变开始前淡出（240→175pt），
+                // 三圆钮稍晚淡出（300→215pt），都在
+                // 进入顶栏区前消失；分组只为分别挂
+                // 联动，间距与原单组布局逐项一致（8+10）。
                 Text(name)
                     .font(AppFont.font(size: 42, weight: .black))
                     .lineLimit(2)
                     .minimumScaleFactor(0.6)
                     .multilineTextAlignment(.center)
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(AppFont.font(size: 14, weight: .medium))
-                        .foregroundColor(ink.opacity(0.78))
-                        .lineLimit(1)
-                }
-                if let detailLine, !detailLine.isEmpty {
-                    Text(detailLine)
-                        .font(AppFont.font(size: 12))
-                        .foregroundColor(ink.opacity(0.64))
+                    .detailHeroTitleMorph(targetScale: 0.357)
+                if (subtitle?.isEmpty == false) || (detailLine?.isEmpty == false) {
+                    VStack(spacing: 8) {
+                        if let subtitle, !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(AppFont.font(size: 14, weight: .medium))
+                                .foregroundColor(ink.opacity(0.78))
+                                .lineLimit(1)
+                        }
+                        if let detailLine, !detailLine.isEmpty {
+                            Text(detailLine)
+                                .font(AppFont.font(size: 12))
+                                .foregroundColor(ink.opacity(0.64))
+                        }
+                    }
+                    .detailHeroFade(startY: 240, endY: 175, lift: 6)
                 }
                 heroButtonRow
-                .padding(.top, 10)
+                    .padding(.top, 10)
+                    .detailHeroFade(startY: 300, endY: 215, lift: 10)
             }
             .frame(width: max(0, min(620, width) - 48))
             .padding(.horizontal, 24)
@@ -1076,6 +1383,15 @@ struct ArtistTopBar: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(alignment: .top) { collapseBackdrop }
+        // 下拉露搜索等外部路径把 searchExpanded 置 true
+        // 时同样聚焦键盘（与点胶囊搜索同一路径）。
+        .onChange(of: searchExpanded) { _, expanded in
+            if expanded {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    searchFocused = true
+                }
+            }
+        }
     }
 
     /// 渐隐顶栏背景：滚动越过封面区后渐入一层磨砂，背景
@@ -1103,7 +1419,10 @@ struct ArtistTopBar: View {
                     endPoint: .bottom
                 )
             }
-            .opacity(collapseProgress)
+            // build129：背板在进度前段快速到位（行内容
+            // 滚到栏下之前磨砂已全），标题形变收进
+            // 顶栏位后再交叉淡入。
+            .opacity(min(collapseProgress * 1.4, 1))
             .offset(y: -topExtension)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -1117,7 +1436,10 @@ struct ArtistTopBar: View {
     /// 永不被控件遮挡或截断（#85 第 7 项）。两行总高
     /// 约 38pt，仍在 44pt 栏高内，渐隐带无需适配。
     private var collapsedTitle: some View {
-        let t = min(max((collapseProgress - 0.35) / 0.65, 0), 1)
+        // build129：与英雄标题形变交叉淡化同曲线
+        // （进度 45% 后开始、100% 完成），两标题
+        // 同心同位交叉，不出现静止双影。
+        let t = min(max((collapseProgress - 0.45) / 0.55, 0), 1)
         let eased = t * t * (3 - 2 * t)
         return Text(title)
             .font(AppFont.font(size: 15, weight: .semibold))

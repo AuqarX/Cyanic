@@ -100,7 +100,7 @@ struct ArtistDetailView: View {
                     .padding(.top, -scrollTopInset)
                 }
                 .detailFullBleedScroll(topInset: $scrollTopInset)
-                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top) { progress in
+                .detailTopBarCollapseHost(pageWidth: geometry.size.width, safeAreaTop: geometry.safeAreaInsets.top, heroTitleTop: (isCompact ? 580 : 560) - 160, onPullSearch: { searchExpanded = true }, pullSearchPlaceholder: "在歌手页中搜索") { progress in
 
                 ArtistTopBar(
                     searchQuery: $searchQuery,

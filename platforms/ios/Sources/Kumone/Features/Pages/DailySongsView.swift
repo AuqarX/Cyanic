@@ -154,7 +154,11 @@ struct DailySongsView: View {
                 metadataLine: metadataLine
             )
 
+            // build129 联动时序：分段条与操作行按位置
+            // 淡出（同详情页口径），进入系统导航栏区
+            // 前消失，不与栏下内容撞叠。
             segmentBar
+                .detailHeroFade(startY: 300, endY: 215, lift: 10)
 
             DailyActionRow(
                 isShuffleMode: playback.shuffleEnabled,
@@ -163,6 +167,7 @@ struct DailySongsView: View {
                 onPlay: { playAll() },
                 onDownload: { handleDownloadTap() }
             )
+            .detailHeroFade(startY: 300, endY: 215, lift: 10)
 
             DetailExpandableDescription(text: segmentDescription)
                 .frame(maxWidth: .infinity)
