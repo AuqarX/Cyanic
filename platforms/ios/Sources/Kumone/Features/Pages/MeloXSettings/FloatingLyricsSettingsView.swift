@@ -26,9 +26,17 @@ struct FloatingLyricsSettingsView: View {
                     "ui.settings.floating_lyrics.show_translation",
                     isOn: $preferences.showsTranslation
                 )
+                .settingFeedback(
+                    of: preferences.showsTranslation,
+                    name: L10n.string("ui.settings.floating_lyrics.show_translation")
+                )
                 Toggle(
                     "ui.settings.floating_lyrics.show_next",
                     isOn: $preferences.showsNextLine
+                )
+                .settingFeedback(
+                    of: preferences.showsNextLine,
+                    name: L10n.string("ui.settings.floating_lyrics.show_next")
                 )
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -40,7 +48,14 @@ struct FloatingLyricsSettingsView: View {
                         value: $preferences.fontScale,
                         in: FloatingLyricsPreferences.fontScaleRange,
                         step: 0.05
-                    )
+                    ) { editing in
+                        if !editing {
+                            FeedbackCenter.shared.show(
+                                "\(L10n.string("ui.settings.floating_lyrics.text_size"))：\(L10n.percent(settings.floatingLyrics.fontScale))",
+                                kind: .success
+                            )
+                        }
+                    }
                     .accessibilityLabel("ui.settings.floating_lyrics.text_size.accessibility")
                 }
             }

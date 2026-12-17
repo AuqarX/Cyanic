@@ -9,6 +9,8 @@ struct PlatformAccountPage: View {
     @EnvironmentObject private var qqMusic: QQMusicSessionStore
     @Environment(\.dismiss) private var dismiss
     @State private var showLogin = false
+    /// 本页发起登录后武装：登录态翻转时才弹成功反馈。
+    @State private var loginArmed = false
     @State private var confirmSignOut = false
 
     private var title: String { "QQ 音乐" }
@@ -47,7 +49,7 @@ struct PlatformAccountPage: View {
                                 }
                                 .buttonStyle(.bordered)
                             } else {
-                                Button { showLogin = true } label: {
+                                Button { loginArmed = true; showLogin = true } label: {
                                     Text("登录\(title)").frame(maxWidth: .infinity, minHeight: 44)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -77,9 +79,18 @@ struct PlatformAccountPage: View {
             .sheet(isPresented: $showLogin) {
                 QQMusicLoginSheet().environmentObject(qqMusic)
             }
+            // 登录成功反馈只在本页发起过登录时庆祝：冷启动
+            // 会话恢复的翻转不误报。
+            .onChange(of: isLoggedIn) { _, loggedIn in
+                if loggedIn, loginArmed {
+                    loginArmed = false
+                    FeedbackCenter.shared.show("\(title)登录成功", kind: .success)
+                }
+            }
             .confirmationDialog("退出\(title)登录？", isPresented: $confirmSignOut, titleVisibility: .visible) {
                 Button("退出登录", role: .destructive) {
                     qqMusic.signOut()
+                    FeedbackCenter.shared.show("已退出\(title)登录", kind: .success)
                 }
                 Button("取消", role: .cancel) {}
             }

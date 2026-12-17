@@ -36,10 +36,12 @@ struct EqualizerView: View {
         .alert("保存自定义预设", isPresented: $isShowingPresetName) {
             TextField("预设名称", text: $presetName)
             Button("保存") {
+                let savedName = presetName.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard equalizer.saveCustomPreset(name: presetName) else {
                     FeedbackCenter.shared.show("请输入预设名称", kind: .failure)
                     return
                 }
+                FeedbackCenter.shared.show("已保存预设「\(savedName)」", kind: .success)
                 presetName = ""
             }
             Button("取消", role: .cancel) { presetName = "" }
@@ -106,6 +108,7 @@ struct EqualizerView: View {
                         #endif
                     }
                 ))
+                .settingFeedback(of: equalizer.isEnabled, name: "均衡器")
                 .labelsHidden()
                 .tint(Theme.accent)
             }
@@ -131,7 +134,14 @@ struct EqualizerView: View {
                 ),
                 in: -12...12,
                 step: 0.5
-            )
+            ) { editing in
+                if !editing {
+                    FeedbackCenter.shared.show(
+                        "前级增益：\(String(format: "%+.1f dB", equalizer.preampGain))",
+                        kind: .success
+                    )
+                }
+            }
             .tint(Theme.accent)
             HStack {
                 Text("-12")
@@ -165,6 +175,7 @@ struct EqualizerView: View {
                 ForEach(MoumusicEqualizerPreset.allCases.filter { $0 != .custom }) { preset in
                     presetButton(title: preset.displayName, selected: equalizer.selectedPreset == preset) {
                         equalizer.applyPreset(preset)
+                        FeedbackCenter.shared.show("已应用预设「\(preset.displayName)」", kind: .success)
                     }
                 }
             }
@@ -173,6 +184,7 @@ struct EqualizerView: View {
                 HStack(spacing: 8) {
                     Button {
                         equalizer.applyCustomPreset(preset)
+                        FeedbackCenter.shared.show("已应用预设「\(preset.name)」", kind: .success)
                     } label: {
                         HStack {
                             Text(preset.name)
@@ -185,6 +197,7 @@ struct EqualizerView: View {
                     .buttonStyle(.plain)
                     Button(role: .destructive) {
                         equalizer.deleteCustomPreset(preset)
+                        FeedbackCenter.shared.show("已删除预设「\(preset.name)」", kind: .success)
                     } label: {
                         Image(systemName: "trash")
                     }
@@ -237,7 +250,14 @@ struct EqualizerView: View {
                         ),
                         in: -12...12,
                         step: 0.5
-                    )
+                    ) { editing in
+                        if !editing {
+                            FeedbackCenter.shared.show(
+                                "\(formatFrequency(frequency))：\(String(format: "%+.1f dB", equalizer.bandGains[index]))",
+                                kind: .success
+                            )
+                        }
+                    }
                     .tint(Theme.accent)
                 }
                 .padding(.vertical, 10)

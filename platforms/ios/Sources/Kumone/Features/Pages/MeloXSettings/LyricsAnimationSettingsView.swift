@@ -23,6 +23,9 @@ struct LyricsAnimationSettingsView: View {
                         Text(refreshRate.title).tag(refreshRate)
                     }
                 }
+                .settingFeedback(of: settings.lyricsRefreshRate) { refreshRate in
+                    "\(L10n.string("ui.settings.lyrics.animation.refresh_rate"))：\(refreshRate.title)"
+                }
             }
 
             if settings.lyricsStyle == .appleMusic,
@@ -37,7 +40,8 @@ struct LyricsAnimationSettingsView: View {
                         range: AppSettings.lyricsFocusCascadeDelayRange,
                         step: 0.001,
                         valueText:
-                            L10n.format("ui.common.milliseconds", Int((settings.lyricsFocusCascadeDelay * 1_000).rounded()))
+                            L10n.format("ui.common.milliseconds", Int((settings.lyricsFocusCascadeDelay * 1_000).rounded())),
+                        feedbackText: { v in L10n.format("ui.common.milliseconds", Int((v * 1_000).rounded())) }
                     )
 
                     valueSlider(
@@ -48,7 +52,8 @@ struct LyricsAnimationSettingsView: View {
                                 .lyricsFocusCascadeDelayIncreaseRange,
                         step: 0.001,
                         valueText:
-                            L10n.format("ui.common.milliseconds_per_line", Int((settings.lyricsFocusCascadeDelayIncrease * 1_000).rounded()))
+                            L10n.format("ui.common.milliseconds_per_line", Int((settings.lyricsFocusCascadeDelayIncrease * 1_000).rounded())),
+                        feedbackText: { v in L10n.format("ui.common.milliseconds_per_line", Int((v * 1_000).rounded())) }
                     )
 
                     valueSlider(
@@ -59,7 +64,8 @@ struct LyricsAnimationSettingsView: View {
                                 .lyricsFocusCascadeFollowingDelayRange,
                         step: 0.001,
                         valueText:
-                            L10n.format("ui.common.milliseconds", Int((settings.lyricsFocusCascadeFollowingDelay * 1_000).rounded()))
+                            L10n.format("ui.common.milliseconds", Int((settings.lyricsFocusCascadeFollowingDelay * 1_000).rounded())),
+                        feedbackText: { v in L10n.format("ui.common.milliseconds", Int((v * 1_000).rounded())) }
                     )
 
                     valueSlider(
@@ -70,7 +76,8 @@ struct LyricsAnimationSettingsView: View {
                                 .lyricsFocusCascadeCatchUpRatioRange,
                         step: 0.01,
                         valueText:
-                            L10n.percent(settings.lyricsFocusCascadeCatchUpRatio)
+                            L10n.percent(settings.lyricsFocusCascadeCatchUpRatio),
+                        feedbackText: { v in L10n.percent(v) }
                     )
 
                     valueSlider(
@@ -83,7 +90,8 @@ struct LyricsAnimationSettingsView: View {
                                 .lyricsFocusCascadeChaseSpeedGradientRange,
                         step: 0.01,
                         valueText:
-                            L10n.percent(settings.lyricsFocusCascadeChaseSpeedGradient)
+                            L10n.percent(settings.lyricsFocusCascadeChaseSpeedGradient),
+                        feedbackText: { v in L10n.percent(v) }
                     )
 
                     valueSlider(
@@ -94,7 +102,8 @@ struct LyricsAnimationSettingsView: View {
                                 .lyricsFocusCascadeDurationRange,
                         step: 0.01,
                         valueText:
-                            L10n.format("ui.common.seconds_two_decimals", settings.lyricsFocusCascadeDuration)
+                            L10n.format("ui.common.seconds_two_decimals", settings.lyricsFocusCascadeDuration),
+                        feedbackText: { v in L10n.format("ui.common.seconds_two_decimals", v) }
                     )
 
                     valueSlider(
@@ -103,7 +112,8 @@ struct LyricsAnimationSettingsView: View {
                         range: AppSettings.lyricsFocusSnapThresholdRange,
                         step: 0.001,
                         valueText:
-                            L10n.format("ui.common.milliseconds", Int((settings.lyricsFocusSnapThreshold * 1_000).rounded()))
+                            L10n.format("ui.common.milliseconds", Int((settings.lyricsFocusSnapThreshold * 1_000).rounded())),
+                        feedbackText: { v in L10n.format("ui.common.milliseconds", Int((v * 1_000).rounded())) }
                     )
                 }
 
@@ -117,6 +127,10 @@ struct LyricsAnimationSettingsView: View {
                             $settings
                                 .lyricsFocusCascadeBounceEnabled
                     )
+                    .settingFeedback(
+                        of: settings.lyricsFocusCascadeBounceEnabled,
+                        name: L10n.string("ui.settings.lyrics.animation.enable_movement_bounce")
+                    )
 
                     if settings.lyricsFocusCascadeBounceEnabled {
                         valueSlider(
@@ -127,7 +141,8 @@ struct LyricsAnimationSettingsView: View {
                                     .lyricsFocusCascadeBounceRange,
                             step: 0.01,
                             valueText:
-                                L10n.percent(settings.lyricsFocusCascadeBounce)
+                                L10n.percent(settings.lyricsFocusCascadeBounce),
+                            feedbackText: { v in L10n.percent(v) }
                         )
 
                         valueSlider(
@@ -140,7 +155,8 @@ struct LyricsAnimationSettingsView: View {
                                     .lyricsFocusCascadeBounceGradientRange,
                             step: 0.01,
                             valueText:
-                                L10n.percent(settings.lyricsFocusCascadeBounceGradient)
+                                L10n.percent(settings.lyricsFocusCascadeBounceGradient),
+                            feedbackText: { v in L10n.percent(v) }
                         )
                     }
 
@@ -149,6 +165,10 @@ struct LyricsAnimationSettingsView: View {
                         isOn:
                             $settings
                                 .lyricsFocusScaleBounceEnabled
+                    )
+                    .settingFeedback(
+                        of: settings.lyricsFocusScaleBounceEnabled,
+                        name: L10n.string("ui.settings.lyrics.animation.enable_scale_bounce")
                     )
 
                     if settings.lyricsFocusScaleBounceEnabled {
@@ -162,7 +182,8 @@ struct LyricsAnimationSettingsView: View {
                                     .lyricsFocusScaleBounceDurationRange,
                             step: 0.01,
                             valueText:
-                                L10n.format("ui.common.seconds_two_decimals", settings.lyricsFocusScaleBounceDuration)
+                                L10n.format("ui.common.seconds_two_decimals", settings.lyricsFocusScaleBounceDuration),
+                            feedbackText: { v in L10n.format("ui.common.seconds_two_decimals", v) }
                         )
 
                         valueSlider(
@@ -173,7 +194,8 @@ struct LyricsAnimationSettingsView: View {
                                     .lyricsFocusScaleBounceRange,
                             step: 0.01,
                             valueText:
-                                L10n.percent(settings.lyricsFocusScaleBounce)
+                                L10n.percent(settings.lyricsFocusScaleBounce),
+                            feedbackText: { v in L10n.percent(v) }
                         )
                     }
 
@@ -185,7 +207,8 @@ struct LyricsAnimationSettingsView: View {
                                 .lyricsFocusColorLeadTimeRange,
                         step: 0.005,
                         valueText:
-                            L10n.format("ui.common.milliseconds", Int((settings.lyricsFocusColorLeadTime * 1_000).rounded()))
+                            L10n.format("ui.common.milliseconds", Int((settings.lyricsFocusColorLeadTime * 1_000).rounded())),
+                        feedbackText: { v in L10n.format("ui.common.milliseconds", Int((v * 1_000).rounded())) }
                     )
                 }
             } else if settings.lyricsStyle == .appleMusic {
@@ -219,13 +242,18 @@ struct LyricsAnimationSettingsView: View {
         value: Binding<Double>,
         range: ClosedRange<Double>,
         step: Double,
-        valueText: String
+        valueText: String,
+        feedbackText: @escaping (Double) -> String
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             LabeledContent(title, value: valueText)
-            Slider(value: value, in: range, step: step)
-                .accessibilityLabel(title)
-                .accessibilityValue(valueText)
+            Slider(value: value, in: range, step: step) { editing in
+                if !editing {
+                    FeedbackCenter.shared.show("\(title)：\(feedbackText(value.wrappedValue))", kind: .success)
+                }
+            }
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityValue(Text(verbatim: valueText))
         }
     }
 }

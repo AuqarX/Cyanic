@@ -178,20 +178,12 @@ public struct IOSMainWindow: View {
             // 之上；播放页全屏呈现时隐藏（播放页有自己的进度
             // 条），设置 sheet 与搜索全屏等模态由系统呈现层盖
             // 住根层 overlay、天然不出现。无当前歌曲或时长未知
-            // （直播类）时整环隐藏，不编进度。overlay 排在
-            // toast 之前：短时反馈条绘制在常驻环之上。
+            // （直播类）时整环隐藏，不编进度。操作反馈条
+            // 已改挂窗口级最上层（FeedbackWindowController），
+            // 绘制在常驻环之上且覆盖 sheet 与全屏呈现。
             .overlay(alignment: .top) {
                 dynamicIslandRingOverlay
             }
-            .overlay(alignment: .top) {
-                if !player.showNowPlaying && !showSearch {
-                    toastOverlay
-                }
-            }
-            // The duration-based spring overload is iOS 17+. Use the
-            // response/damping form so the iOS 16 deployment can compile and
-            // retain the same toast motion.
-            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: feedback.current)
     }
 
     /// 冷启动预热：主界面首帧出现后在根视图的 task 里异步执行，
@@ -336,15 +328,6 @@ public struct IOSMainWindow: View {
             SearchView(query: "", onClose: inline ? closeSearch : nil,
                        showsCloseButton: !inline)
         }
-        .overlay(alignment: .top) {
-            toastOverlay
-        }
-        .animation(.spring(response: 0.3, dampingFraction: 0.8), value: feedback.current)
-    }
-
-    @ViewBuilder
-    private var toastOverlay: some View {
-        FeedbackBannerOverlay()
     }
 
     /// 灵动岛播放进度环（#123）：几何按安全区推导（见
@@ -864,23 +847,12 @@ public struct IOSMainWindow: View {
                 logWindowBarEvent("播放页手势", detail: detail)
             }
         ) {
-            ZStack {
-                NowPlayingView()
-                    .environmentObject(player)
-                    .environmentObject(account)
-                    .environmentObject(settings)
-
-                // Playback failures used to be visible only from the main
-                // window. Keep them visible above the song, lyrics, and
-                // immersive now-playing pages as well.
-                if feedback.current != nil {
-                    FeedbackBannerOverlay()
-                        .padding(.top, 4)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .zIndex(1000)
-                }
-            }
-            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: feedback.current)
+            // 操作反馈条由窗口级反馈窗口呈现（覆盖播放页
+            // 与其内歌手页），播放页内不再自带 toast 层。
+            NowPlayingView()
+                .environmentObject(player)
+                .environmentObject(account)
+                .environmentObject(settings)
         }
     }
 

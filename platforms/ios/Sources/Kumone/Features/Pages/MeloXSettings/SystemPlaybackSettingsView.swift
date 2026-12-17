@@ -32,6 +32,10 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                 footerText: L10n.string("ui.settings.system_favorite.footer")
             ) {
                 Toggle("ui.settings.system_favorite.enabled", isOn: $settings.systemFavoriteCommandEnabled)
+                    .settingFeedback(
+                        of: settings.systemFavoriteCommandEnabled,
+                        name: L10n.string("ui.settings.system_favorite.enabled")
+                    )
             }
 
             lockScreenAppearance()
@@ -43,6 +47,10 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                 Toggle(
                     "ui.settings.system_lyrics.enabled",
                     isOn: $settings.systemNowPlayingLyricsEnabled
+                )
+                .settingFeedback(
+                    of: settings.systemNowPlayingLyricsEnabled,
+                    name: L10n.string("ui.settings.system_lyrics.enabled")
                 )
 
                 if settings.systemNowPlayingLyricsEnabled {
@@ -73,6 +81,10 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                 Toggle(
                     "ui.settings.lyrics_notification.title",
                     isOn: lyricsNotificationEnabledBinding
+                )
+                .settingFeedback(
+                    of: settings.lyricsNotifications.isEnabled,
+                    name: L10n.string("ui.settings.lyrics_notification.title")
                 )
                 .disabled(
                     notifications.isRequestingAuthorization
@@ -106,6 +118,10 @@ struct SystemPlaybackSettingsView<LockScreenAppearance: View>: View {
                 Toggle(
                     "ui.settings.live_activity.enabled_experimental",
                     isOn: $settings.lyricsLiveActivityEnabled
+                )
+                .settingFeedback(
+                    of: settings.lyricsLiveActivityEnabled,
+                    name: L10n.string("ui.settings.live_activity.enabled_experimental")
                 )
 
                 if settings.lyricsLiveActivityEnabled {

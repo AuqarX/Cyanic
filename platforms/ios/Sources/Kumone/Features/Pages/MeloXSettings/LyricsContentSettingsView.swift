@@ -32,10 +32,18 @@ struct LyricsContentSettingsView: View {
                     "ui.settings.lyrics.content.show_romanization",
                     isOn: $settings.lyricsRomanizationEnabled
                 )
+                .settingFeedback(
+                    of: settings.lyricsRomanizationEnabled,
+                    name: L10n.string("ui.settings.lyrics.content.show_romanization")
+                )
 
                 Toggle(
                     "ui.settings.lyrics.content.show_translation",
                     isOn: $settings.lyricsTranslationEnabled
+                )
+                .settingFeedback(
+                    of: settings.lyricsTranslationEnabled,
+                    name: L10n.string("ui.settings.lyrics.content.show_translation")
                 )
 
                 if usesCustomAppleMusicPresentation,
@@ -51,6 +59,9 @@ struct LyricsContentSettingsView: View {
                         ) { mode in
                             Text(mode.title).tag(mode)
                         }
+                    }
+                    .settingFeedback(of: settings.lyricsRomanizationDisplayMode) { mode in
+                        "\(L10n.string("ui.settings.lyrics.content.romanization_display_range"))：\(mode.title)"
                     }
                 }
 
@@ -68,6 +79,9 @@ struct LyricsContentSettingsView: View {
                             Text(mode.title).tag(mode)
                         }
                     }
+                    .settingFeedback(of: settings.lyricsTranslationDisplayMode) { mode in
+                        "\(L10n.string("ui.settings.lyrics.content.translation_display_range"))：\(mode.title)"
+                    }
                 }
             }
 
@@ -82,7 +96,8 @@ struct LyricsContentSettingsView: View {
                         range: 0.5...0.8,
                         step: 0.05,
                         valueText:
-                            L10n.percent(settings.lyricsRomanizationFontScale)
+                            L10n.percent(settings.lyricsRomanizationFontScale),
+                        feedbackText: { v in L10n.percent(v) }
                     )
 
                     valueSlider(
@@ -91,7 +106,8 @@ struct LyricsContentSettingsView: View {
                         range: 0.4...0.9,
                         step: 0.05,
                         valueText:
-                            L10n.percent(settings.lyricsRomanizationOpacity)
+                            L10n.percent(settings.lyricsRomanizationOpacity),
+                        feedbackText: { v in L10n.percent(v) }
                     )
                 }
             }
@@ -107,7 +123,8 @@ struct LyricsContentSettingsView: View {
                         range: 0.5...0.8,
                         step: 0.05,
                         valueText:
-                            L10n.percent(settings.lyricsTranslationFontScale)
+                            L10n.percent(settings.lyricsTranslationFontScale),
+                        feedbackText: { v in L10n.percent(v) }
                     )
 
                     valueSlider(
@@ -116,7 +133,8 @@ struct LyricsContentSettingsView: View {
                         range: 0.4...0.9,
                         step: 0.05,
                         valueText:
-                            L10n.percent(settings.lyricsTranslationOpacity)
+                            L10n.percent(settings.lyricsTranslationOpacity),
+                        feedbackText: { v in L10n.percent(v) }
                     )
                 }
             }
@@ -133,15 +151,26 @@ struct LyricsContentSettingsView: View {
                         Text(preference.title).tag(preference)
                     }
                 }
+                .settingFeedback(of: settings.lyricsSourcePreference) { preference in
+                    "\(L10n.string("ui.settings.lyrics.content.default_source"))：\(preference.title)"
+                }
 
                 Toggle(
                     "ui.settings.lyrics.content.amll_source",
                     isOn: $settings.lyricsAMLLSourceEnabled
                 )
+                .settingFeedback(
+                    of: settings.lyricsAMLLSourceEnabled,
+                    name: L10n.string("ui.settings.lyrics.content.amll_source")
+                )
 
                 Toggle(
                     "ui.settings.lyrics.content.qq_source",
                     isOn: $settings.lyricsQQMusicSourceEnabled
+                )
+                .settingFeedback(
+                    of: settings.lyricsQQMusicSourceEnabled,
+                    name: L10n.string("ui.settings.lyrics.content.qq_source")
                 )
             }
 
@@ -155,6 +184,10 @@ struct LyricsContentSettingsView: View {
                     "ui.settings.lyrics.content.duet_layout",
                     isOn: $settings.lyricsDuetLayoutEnabled
                 )
+                .settingFeedback(
+                    of: settings.lyricsDuetLayoutEnabled,
+                    name: L10n.string("ui.settings.lyrics.content.duet_layout")
+                )
             }
 
             MeloXSettingsCard(
@@ -165,10 +198,18 @@ struct LyricsContentSettingsView: View {
                     "ui.settings.lyrics.content.official_word_by_word",
                     isOn: $settings.lyricsWordByWord
                 )
+                .settingFeedback(
+                    of: settings.lyricsWordByWord,
+                    name: L10n.string("ui.settings.lyrics.content.official_word_by_word")
+                )
 
                 Toggle(
                     "ui.settings.lyrics.content.pseudo_word_by_word",
                     isOn: $settings.lyricsPseudoWordByWord
+                )
+                .settingFeedback(
+                    of: settings.lyricsPseudoWordByWord,
+                    name: L10n.string("ui.settings.lyrics.content.pseudo_word_by_word")
                 )
             }
 
@@ -193,7 +234,8 @@ struct LyricsContentSettingsView: View {
                                     .lyricsLongSyllableDurationThresholdRange,
                             step: 0.05,
                             valueText:
-                                L10n.format("ui.common.seconds_two_decimals", settings.lyricsLongSyllableDurationThreshold)
+                                L10n.format("ui.common.seconds_two_decimals", settings.lyricsLongSyllableDurationThreshold),
+                            feedbackText: { v in L10n.format("ui.common.seconds_two_decimals", v) }
                         )
                     }
                 }
@@ -212,6 +254,9 @@ struct LyricsContentSettingsView: View {
                             }
                         }
                         .pickerStyle(.segmented)
+                        .settingFeedback(of: settings.lyricsLiftMode) { mode in
+                            "\(L10n.string("ui.settings.lyrics.content.lift_mode"))：\(mode.title)"
+                        }
 
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.content.highlight_gradient_width"),
@@ -222,7 +267,8 @@ struct LyricsContentSettingsView: View {
                                     .lyricsHighlightGradientWidthRange,
                             step: 0.1,
                             valueText:
-                                L10n.format("ui.common.character_widths", settings.lyricsHighlightGradientWidth)
+                                L10n.format("ui.common.character_widths", settings.lyricsHighlightGradientWidth),
+                            feedbackText: { v in L10n.format("ui.common.character_widths", v) }
                         )
 
                         valueSlider(
@@ -241,7 +287,15 @@ struct LyricsContentSettingsView: View {
                                         .fractionLength(0)
                                     )
                                     .locale(L10n.locale)
+                                ),
+                            feedbackText: { v in
+                                v.formatted(
+                                    .percent.precision(
+                                        .fractionLength(0)
+                                    )
+                                    .locale(L10n.locale)
                                 )
+                            }
                         )
                     }
 
@@ -262,6 +316,9 @@ struct LyricsContentSettingsView: View {
                             }
                         }
                         .pickerStyle(.segmented)
+                        .settingFeedback(of: settings.lyricsLongSyllableDetectionMode) { mode in
+                            "\(L10n.string("ui.settings.lyrics.content.long_tone_detection"))：\(mode.title)"
+                        }
 
                         valueSlider(
                             title: L10n.string("ui.settings.lyrics.content.long_tone_threshold"),
@@ -273,7 +330,8 @@ struct LyricsContentSettingsView: View {
                                     .lyricsLongSyllableDurationThresholdRange,
                             step: 0.05,
                             valueText:
-                                L10n.format("ui.common.seconds_two_decimals", settings.lyricsLongSyllableDurationThreshold)
+                                L10n.format("ui.common.seconds_two_decimals", settings.lyricsLongSyllableDurationThreshold),
+                            feedbackText: { v in L10n.format("ui.common.seconds_two_decimals", v) }
                         )
 
                         valueSlider(
@@ -292,12 +350,24 @@ struct LyricsContentSettingsView: View {
                                         .fractionLength(0)
                                     )
                                     .locale(L10n.locale)
+                                ),
+                            feedbackText: { v in
+                                v.formatted(
+                                    .percent.precision(
+                                        .fractionLength(0)
+                                    )
+                                    .locale(L10n.locale)
                                 )
+                            }
                         )
 
                         Toggle(
                             "ui.settings.lyrics.content.glow_effect",
                             isOn: $settings.lyricsGlowEnabled
+                        )
+                        .settingFeedback(
+                            of: settings.lyricsGlowEnabled,
+                            name: L10n.string("ui.settings.lyrics.content.glow_effect")
                         )
 
                         if settings.lyricsGlowEnabled {
@@ -306,6 +376,10 @@ struct LyricsContentSettingsView: View {
                                 isOn:
                                     $settings
                                         .lyricsGlowLongSyllablesOnly
+                            )
+                            .settingFeedback(
+                                of: settings.lyricsGlowLongSyllablesOnly,
+                                name: L10n.string("ui.settings.lyrics.content.glow_long_tones_only")
                             )
 
                             valueSlider(
@@ -320,7 +394,15 @@ struct LyricsContentSettingsView: View {
                                                 .fractionLength(1)
                                             )
                                             .locale(L10n.locale)
+                                        ),
+                                feedbackText: { v in
+                                    v.formatted(
+                                        .number.precision(
+                                            .fractionLength(1)
                                         )
+                                        .locale(L10n.locale)
+                                    )
+                                }
                             )
                         }
                     }
@@ -334,13 +416,18 @@ struct LyricsContentSettingsView: View {
         value: Binding<Double>,
         range: ClosedRange<Double>,
         step: Double,
-        valueText: String
+        valueText: String,
+        feedbackText: @escaping (Double) -> String
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             LabeledContent(title, value: valueText)
-            Slider(value: value, in: range, step: step)
-                .accessibilityLabel(title)
-                .accessibilityValue(valueText)
+            Slider(value: value, in: range, step: step) { editing in
+                if !editing {
+                    FeedbackCenter.shared.show("\(title)：\(feedbackText(value.wrappedValue))", kind: .success)
+                }
+            }
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityValue(Text(verbatim: valueText))
         }
     }
 }

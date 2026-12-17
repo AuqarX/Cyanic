@@ -34,6 +34,10 @@ struct AccountSyncView: View {
 
     @State private var showLogin = false
     @State private var showQQMusicLogin = false
+    /// 本页发起登录后武装：登录态翻转时才弹成功反馈，
+    /// 冷启动 bootstrap 的翻转不误报。
+    @State private var neteaseLoginArmed = false
+    @State private var qqLoginArmed = false
     @State private var logoutTarget: LogoutTarget?
 
     /// 「平台账号」分区内各平台的退出登录确认目标。
@@ -104,6 +108,20 @@ struct AccountSyncView: View {
         }
         .task(id: account.isLoggedIn) {
             if account.isLoggedIn { await refresh() }
+        }
+        // 登录成功反馈只在本页发起过登录时庆祝：冷启动
+        // bootstrap 补齐登录态的翻转不误报。
+        .onChange(of: account.isLoggedIn) { _, isLoggedIn in
+            if isLoggedIn, neteaseLoginArmed {
+                neteaseLoginArmed = false
+                FeedbackCenter.shared.show("网易云音乐登录成功", kind: .success)
+            }
+        }
+        .onChange(of: qqMusic.isLoggedIn) { _, isLoggedIn in
+            if isLoggedIn, qqLoginArmed {
+                qqLoginArmed = false
+                FeedbackCenter.shared.show("QQ 音乐登录成功", kind: .success)
+            }
         }
         .sheet(isPresented: $showLogin) {
             NavigationStack {
@@ -213,7 +231,7 @@ struct AccountSyncView: View {
                 loggedInDetail: "已登录 · 账号资料已同步",
                 loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
                 isLoggedIn: account.isLoggedIn,
-                login: { showLogin = true },
+                login: { neteaseLoginArmed = true; showLogin = true },
                 logoutTarget: .netease
             )
             Divider().padding(.leading, 52)
@@ -225,7 +243,7 @@ struct AccountSyncView: View {
                 loggedInDetail: "已登录 · 同步账号资料",
                 loggedOutDetail: "未登录 · 扫码 / 手机号 / 网页",
                 isLoggedIn: qqMusic.isLoggedIn,
-                login: { showQQMusicLogin = true },
+                login: { qqLoginArmed = true; showQQMusicLogin = true },
                 logoutTarget: .qq
             )
         }
@@ -357,9 +375,13 @@ struct AccountSyncView: View {
     private func performLogout() {
         switch logoutTarget {
         case .netease:
-            Task { await account.logout() }
+            Task {
+                await account.logout()
+                FeedbackCenter.shared.show("已退出网易云音乐登录", kind: .success)
+            }
         case .qq:
             qqMusic.signOut()
+            FeedbackCenter.shared.show("已退出 QQ 音乐登录", kind: .success)
         case nil:
             break
         }
@@ -368,7 +390,16 @@ struct AccountSyncView: View {
 
     private var refreshToolbarButton: some View {
         Button {
-            Task { await refresh() }
+            Task {
+                await refresh()
+                if syncStore.remoteRecordsError != nil {
+                    FeedbackCenter.shared.show("刷新失败，已保留当前内容", kind: .failure)
+                } else if account.isLoggedIn {
+                    FeedbackCenter.shared.show("账号数据已刷新", kind: .success)
+                } else {
+                    FeedbackCenter.shared.show("刷新失败，请重新登录", kind: .failure)
+                }
+            }
         } label: {
             Image(systemName: "arrow.clockwise")
         }
@@ -682,8 +713,10 @@ struct RemotePlaylistPickerView: View {
         let ids = Set(visiblePlaylists.map(\.id))
         if allVisiblePlaylistsSelected {
             selectedIDs.subtract(ids)
+            FeedbackCenter.shared.show("已取消全选", kind: .info)
         } else {
             selectedIDs.formUnion(ids)
+            FeedbackCenter.shared.show("已全选 \(ids.count) 个歌单", kind: .success)
         }
     }
 
@@ -737,6 +770,9 @@ private struct AccountCloudPlatformSection: View {
     @State private var isLoading = true
     @State private var loadFailed = false
     @State private var reloadNonce = 0
+    /// 用户点「重试」后置真，下一次 load 结束时据此弹反馈并复位；
+    /// 页面初次加载不弹。
+    @State private var pendingRetryFeedback = false
 
     private var isLoggedIn: Bool {
         switch kind {
@@ -823,7 +859,10 @@ private struct AccountCloudPlatformSection: View {
             }
         } else if loadFailed, items.isEmpty {
             statePlaceholder {
-                Button { reloadNonce &+= 1 } label: {
+                Button {
+                    pendingRetryFeedback = true
+                    reloadNonce &+= 1
+                } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
@@ -895,6 +934,10 @@ private struct AccountCloudPlatformSection: View {
                 detail: "歌单数：\(entry.summaries.count) · 缓存耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms · \(cache.isFresh(entry) ? "新鲜，跳过网络" : "已过期，后台刷新")")
             if cache.isFresh(entry) {
                 await refreshMirroredIfNeeded()
+                if pendingRetryFeedback {
+                    pendingRetryFeedback = false
+                    FeedbackCenter.shared.show("\(kind.title)歌单已刷新", kind: .success)
+                }
                 return
             }
         } else {
@@ -917,8 +960,16 @@ private struct AccountCloudPlatformSection: View {
                 message: "\(kind.title)云端歌单已加载",
                 detail: "歌单数：\(items.count) · 网络耗时：\(PlaylistLoadTiming.milliseconds(since: networkStarted))ms · 总耗时：\(PlaylistLoadTiming.milliseconds(since: started))ms")
             await refreshMirroredIfNeeded()
+            if pendingRetryFeedback {
+                pendingRetryFeedback = false
+                FeedbackCenter.shared.show("\(kind.title)歌单已刷新", kind: .success)
+            }
         } catch {
             if Task.isCancelled { return }
+            if pendingRetryFeedback {
+                pendingRetryFeedback = false
+                FeedbackCenter.shared.show("\(kind.title)歌单读取失败", kind: .failure)
+            }
             if items.isEmpty {
                 loadFailed = true
             } else {

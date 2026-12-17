@@ -18,17 +18,29 @@ struct LyricsInteractionSettingsView: View {
                     L10n.string("ui.settings.lyrics.interaction.tap_to_seek"),
                     isOn: $settings.lyricsTapToSeek
                 )
+                .settingFeedback(
+                    of: settings.lyricsTapToSeek,
+                    name: L10n.string("ui.settings.lyrics.interaction.tap_to_seek")
+                )
 
                 if settings.lyricsStyle == .appleMusic {
                     Toggle(
                         "ui.settings.lyrics.interaction.long_press_share",
                         isOn: $settings.lyricsLongPressToShare
                     )
+                    .settingFeedback(
+                        of: settings.lyricsLongPressToShare,
+                        name: L10n.string("ui.settings.lyrics.interaction.long_press_share")
+                    )
                 }
 
                 Toggle(
                     "ui.settings.lyrics.interaction.auto_follow",
                     isOn: $settings.lyricsAutoFollow
+                )
+                .settingFeedback(
+                    of: settings.lyricsAutoFollow,
+                    name: L10n.string("ui.settings.lyrics.interaction.auto_follow")
                 )
 
                 if settings.lyricsAutoFollow {
@@ -37,7 +49,8 @@ struct LyricsInteractionSettingsView: View {
                         value: $settings.lyricsFollowDelay,
                         range: 1...10,
                         step: 1,
-                        valueText: L10n.format("ui.common.seconds", Int(settings.lyricsFollowDelay))
+                        valueText: L10n.format("ui.common.seconds", Int(settings.lyricsFollowDelay)),
+                        feedbackText: { v in L10n.format("ui.common.seconds", Int(v)) }
                     )
                 }
             }
@@ -52,7 +65,8 @@ struct LyricsInteractionSettingsView: View {
                     range: 0...5,
                     step: 0.1,
                     valueText:
-                        L10n.format("ui.common.seconds_decimal", settings.lyricsAdvanceTime)
+                        L10n.format("ui.common.seconds_decimal", settings.lyricsAdvanceTime),
+                    feedbackText: { v in L10n.format("ui.common.seconds_decimal", v) }
                 )
 
                 Toggle(
@@ -60,6 +74,10 @@ struct LyricsInteractionSettingsView: View {
                     isOn:
                         $settings
                             .lyricsAdvanceTimeAppliesToWordByWord
+                )
+                .settingFeedback(
+                    of: settings.lyricsAdvanceTimeAppliesToWordByWord,
+                    name: L10n.string("ui.settings.lyrics.interaction.advance_word_by_word")
                 )
             }
 
@@ -78,7 +96,8 @@ struct LyricsInteractionSettingsView: View {
                                 .appleMusicLyricsInterfaceAutoHideDelayRange,
                         step: 1,
                         valueText:
-                            L10n.format("ui.common.seconds", Int(settings.appleMusicLyricsInterfaceAutoHideDelay))
+                            L10n.format("ui.common.seconds", Int(settings.appleMusicLyricsInterfaceAutoHideDelay)),
+                        feedbackText: { v in L10n.format("ui.common.seconds", Int(v)) }
                     )
 
                     valueSlider(
@@ -91,7 +110,8 @@ struct LyricsInteractionSettingsView: View {
                                 .appleMusicLyricsScrollHideThresholdRange,
                         step: 10,
                         valueText:
-                            L10n.format("ui.common.points", Int(settings.appleMusicLyricsScrollHideThreshold))
+                            L10n.format("ui.common.points", Int(settings.appleMusicLyricsScrollHideThreshold)),
+                        feedbackText: { v in L10n.format("ui.common.points", Int(v)) }
                     )
                 }
             }
@@ -103,13 +123,18 @@ struct LyricsInteractionSettingsView: View {
         value: Binding<Double>,
         range: ClosedRange<Double>,
         step: Double,
-        valueText: String
+        valueText: String,
+        feedbackText: @escaping (Double) -> String
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             LabeledContent(title, value: valueText)
-            Slider(value: value, in: range, step: step)
-                .accessibilityLabel(title)
-                .accessibilityValue(valueText)
+            Slider(value: value, in: range, step: step) { editing in
+                if !editing {
+                    FeedbackCenter.shared.show("\(title)：\(feedbackText(value.wrappedValue))", kind: .success)
+                }
+            }
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityValue(Text(verbatim: valueText))
         }
     }
 }

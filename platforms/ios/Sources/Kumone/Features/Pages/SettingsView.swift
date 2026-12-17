@@ -558,6 +558,9 @@ struct SettingsView: View {
 #if os(iOS)
             .pickerStyle(.segmented)
 #endif
+            .settingFeedback(of: settings.playbackSourceMode, message: { (mode: PlaybackSourceMode) in
+                "播放来源已切换为\(mode.displayName)"
+            })
             Text(settings.playbackSourceMode.explanation)
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
@@ -573,17 +576,21 @@ struct SettingsView: View {
 
 #if os(iOS)
             Toggle("播放失败时切换平台", isOn: $settings.enableSourcePlatformFallback)
+                .settingFeedback(of: settings.enableSourcePlatformFallback, name: "播放失败时切换平台")
             Text(settings.enableSourcePlatformFallback
                  ? "当前平台无法播放时，允许音源尝试其他平台的同名歌曲。"
                  : "单平台模式：只使用歌曲标记的平台，不跨平台匹配。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("账号模式下用第三方音源播放会员歌曲", isOn: $vipThirdPartyFallback)
+                .settingFeedback(of: vipThirdPartyFallback, name: "账号模式下用第三方音源播放会员歌曲")
             Text("仅在播放来源为「账号音源（官方）」、账号不是会员、而歌曲需要会员时生效；会员账号始终使用账号音源播放会员歌曲。官方只返回试听片段时，会自动尝试第三方音源补完整版。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("第三方音源播放会员歌时提醒", isOn: $vipReminder)
+                .settingFeedback(of: vipReminder, name: "第三方音源播放会员歌时提醒")
             Toggle("音质降级时提示", isOn: $qualityDowngradeNotice)
+                .settingFeedback(of: qualityDowngradeNotice, name: "音质降级时提示")
             Text("所选音质（如母带、环绕声）这首歌没有、改按较低音质播放时，是否弹出提示。关闭后只在诊断日志里记录。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
@@ -626,7 +633,20 @@ struct SettingsView: View {
                                 #endif
                             }
                         ),
-                        in: -1...1
+                        in: -1...1,
+                        onEditingChanged: { editing in
+                            guard !editing else { return }
+                            let balance = equalizer.balance
+                            let message: String
+                            if abs(balance) < 0.02 {
+                                message = "左右声道已调整为居中"
+                            } else if balance > 0 {
+                                message = "左右声道已调整为偏右 \(Int((balance * 100).rounded()))%"
+                            } else {
+                                message = "左右声道已调整为偏左 \(Int((-balance * 100).rounded()))%"
+                            }
+                            FeedbackCenter.shared.show(message, kind: .success)
+                        }
                     )
                     Text("右")
                         .font(AppFont.font(.subheadline, weight: .medium))
@@ -653,6 +673,7 @@ struct SettingsView: View {
             .accessibilityLabel("左右声道平衡")
 #if os(iOS)
             Toggle("人声分离", isOn: $settings.vocalSeparationEnabled)
+                .settingFeedback(of: settings.vocalSeparationEnabled, name: "人声分离")
             Text(settings.vocalSeparationEnabled
                  ? "播放器右侧会出现人声 / 原声 / 伴奏推子：向上推接近人声，向下推接近伴奏，居中为原声。"
                  : "打开后可在播放器右侧调节人声与伴奏比例。")
@@ -679,6 +700,7 @@ struct SettingsView: View {
     private var qualityTierGroup: some View {
         settingsGroupCard("音质选择") {
             Toggle("总是最高音质", isOn: $settings.alwaysHighestQuality)
+                .settingFeedback(of: settings.alwaysHighestQuality, name: "总是最高音质")
             Text("打开后不分网络，始终请求最高档位；歌曲或账号不支持时自动降级。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
@@ -746,7 +768,10 @@ struct SettingsView: View {
                     .font(AppFont.font(.body, weight: .semibold))
                     .foregroundStyle(Theme.accent)
             }
-            Slider(value: indexBinding, in: 0...Double(tiers.count - 1), step: 1)
+            Slider(value: indexBinding, in: 0...Double(tiers.count - 1), step: 1, onEditingChanged: { editing in
+                guard !editing else { return }
+                FeedbackCenter.shared.show("\(title)已调整为\(selection.wrappedValue.displayName)", kind: .success)
+            })
                 .accessibilityLabel(title)
                 .accessibilityValue(selection.wrappedValue.displayName)
             HStack(spacing: 0) {
@@ -771,11 +796,16 @@ struct SettingsView: View {
                     let options: AVAudioSession.CategoryOptions = value ? [.mixWithOthers] : []
                     try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: options)
                 }
+                .settingFeedback(of: mixWithOthers, name: "与其他音频同时播放")
             Toggle("播放暂停淡入淡出", isOn: $fadeEnabled)
+                .settingFeedback(of: fadeEnabled, name: "播放暂停淡入淡出")
             Picker("自动过渡", selection: $player.crossfadeEnabled) {
                 Text("关闭").tag(false)
                 Text("交叉淡入淡出").tag(true)
             }
+            .settingFeedback(of: player.crossfadeEnabled, message: { (enabled: Bool) in
+                enabled ? "自动过渡已切换为交叉淡入淡出" : "自动过渡已关闭"
+            })
             if player.crossfadeEnabled {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -785,7 +815,10 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
-                    Slider(value: $player.crossfadeDuration, in: 1...12, step: 1)
+                    Slider(value: $player.crossfadeDuration, in: 1...12, step: 1, onEditingChanged: { editing in
+                        guard !editing else { return }
+                        FeedbackCenter.shared.show("淡入淡出时长已调整为 \(Int(player.crossfadeDuration.rounded())) 秒", kind: .success)
+                    })
                         .accessibilityLabel("淡入淡出时长")
                         .accessibilityValue("\(Int(player.crossfadeDuration.rounded())) 秒")
                 }
@@ -795,12 +828,14 @@ struct SettingsView: View {
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("启动时自动播放上次歌曲", isOn: $settings.resumePlaybackPosition)
+                .settingFeedback(of: settings.resumePlaybackPosition, name: "启动时自动播放上次歌曲")
             Text(settings.resumePlaybackPosition
                  ? "重新打开应用时，会从上次听到的进度继续播放。"
                  : "重新打开应用时，当前歌曲从头播放。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("拔出耳机自动暂停", isOn: $settings.autoPauseOnRouteChange)
+                .settingFeedback(of: settings.autoPauseOnRouteChange, name: "拔出耳机自动暂停")
             Text(settings.autoPauseOnRouteChange
                  ? "断开耳机、车载或蓝牙输出时自动暂停当前歌曲。"
                  : "断开输出设备时继续播放，请确认周围环境适合播放。")
@@ -822,6 +857,9 @@ struct SettingsView: View {
                     Text(mode.displayName).tag(mode)
                 }
             }
+            .settingFeedback(of: settings.nowPlayingMode, message: { (mode: NowPlayingMode) in
+                "播放器模式已切换为\(mode.displayName)"
+            })
             Text("选择播放页的布局风格；Apple Music/AMLL、唱片模式与唱片架互不覆盖。旧样式（经典、简洁、旧 AMLL）升级后自动切换到 Apple Music/AMLL。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
@@ -853,8 +891,15 @@ struct SettingsView: View {
                 set: { enabled in
                     dynamicWallpaper.isEnabled = enabled
                     if enabled {
+                        // 启用时顺带打开同步是副作用（同步开关
+                        // 反馈在 Binding setter 内、程序赋值不进
+                        // setter），只报「启用动态壁纸」这一条。
                         dynamicWallpaper.syncToApp = true
                     }
+                    FeedbackCenter.shared.show(
+                        enabled ? "启用动态壁纸已开启" : "启用动态壁纸已关闭",
+                        kind: .success
+                    )
                 }
             ))
             Picker("动态样式", selection: $dynamicWallpaper.kind) {
@@ -863,6 +908,9 @@ struct SettingsView: View {
                 }
             }
             .pickerStyle(.menu)
+            .settingFeedback(of: dynamicWallpaper.kind, message: { (kind: DynamicWallpaperKind) in
+                "动态样式已切换为\(kind.displayName)"
+            })
             Text(dynamicWallpaper.kind.summary)
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
@@ -877,6 +925,20 @@ struct SettingsView: View {
                     Text("蛇形").tag("snake")
                 }
                 .pickerStyle(.menu)
+                .settingFeedback(of: dynamicWallpaper.dotsStyleRaw, message: { (raw: String) in
+                    let name: String
+                    switch raw {
+                    case "wavy": name = "波浪"
+                    case "mountains": name = "山脉"
+                    case "ocean": name = "海洋"
+                    case "standing": name = "站立波"
+                    case "flow": name = "流动"
+                    case "plasma": name = "等离子"
+                    case "snake": name = "蛇形"
+                    default: name = raw
+                    }
+                    return "点阵样式已切换为\(name)"
+                })
             }
             if dynamicWallpaper.kind == .water {
                 PhotosPicker(selection: $waterPhoto, matching: .images) {
@@ -885,7 +947,10 @@ struct SettingsView: View {
             }
             HStack {
                 Text("显示强度")
-                Slider(value: $dynamicWallpaper.intensity, in: 0.2...1.0)
+                Slider(value: $dynamicWallpaper.intensity, in: 0.2...1.0, onEditingChanged: { editing in
+                    guard !editing else { return }
+                    FeedbackCenter.shared.show("壁纸显示强度已调整为 \(Int((dynamicWallpaper.intensity * 100).rounded()))%", kind: .success)
+                })
                 Text(String(format: "%.0f%%", dynamicWallpaper.intensity * 100))
                     .font(AppFont.font(.caption).monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -942,6 +1007,12 @@ struct SettingsView: View {
             set: { value in
                 dynamicWallpaper.syncToApp = value
                 backgroundStore.syncToApp = value
+                // 反馈在 setter 内直发：用户拨动才进 setter，
+                // 程序赋值（恢复默认/导入顺带开启）不误报。
+                FeedbackCenter.shared.show(
+                    value ? "同步到应用页面已开启" : "同步到应用页面已关闭",
+                    kind: .success
+                )
             }
         )
     }
@@ -952,6 +1023,10 @@ struct SettingsView: View {
             set: { value in
                 dynamicWallpaper.syncToPlayer = value
                 backgroundStore.syncToPlayer = value
+                FeedbackCenter.shared.show(
+                    value ? "同步到播放页已开启" : "同步到播放页已关闭",
+                    kind: .success
+                )
             }
         )
     }
@@ -973,9 +1048,12 @@ struct SettingsView: View {
             footerText: "锁屏沉浸式封面只控制静态沉浸封面；锁屏动态封面单独开启即可生效，开启动态时优先显示动态封面。动态封面只影响锁屏与灵动岛展示，不会改变实际播放的音质。低电量模式下系统可能自动停用动态封面。"
         ) {
             Toggle("锁屏沉浸式封面", isOn: $settings.lockScreenImmersiveArtwork)
+                .settingFeedback(of: settings.lockScreenImmersiveArtwork, name: "锁屏沉浸式封面")
             Toggle("锁屏动态封面", isOn: $settings.lockScreenAnimatedArtworkAutoPlay)
+                .settingFeedback(of: settings.lockScreenAnimatedArtworkAutoPlay, name: "锁屏动态封面")
             if settings.lockScreenAnimatedArtworkAutoPlay {
                 Toggle("动态封面使用低分辨率", isOn: $settings.lockScreenAnimatedArtworkLowResolution)
+                    .settingFeedback(of: settings.lockScreenAnimatedArtworkLowResolution, name: "动态封面使用低分辨率")
                     .padding(.leading, 12)
             }
         }
@@ -1042,6 +1120,7 @@ struct SettingsView: View {
     private var backupGroup: some View {
         settingsGroupCard("数据备份与恢复") {
             Toggle("自动备份到 iCloud", isOn: $backupStore.automaticICloudBackup)
+                .settingFeedback(of: backupStore.automaticICloudBackup, name: "自动备份到 iCloud")
             Text("只备份收藏、歌单和应用设置；账号 Cookie、Token 和密码不会导出或上传。未启用 iCloud 时仍可使用文件备份。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
@@ -1051,6 +1130,9 @@ struct SettingsView: View {
                 Button {
                     exportDocument = backupStore.prepareExportDocument()
                     isExportingBackup = exportDocument != nil
+                    if exportDocument == nil {
+                        FeedbackCenter.shared.show("备份导出失败", kind: .failure)
+                    }
                 } label: {
                     Label("导出备份", systemImage: "square.and.arrow.up")
                 }
@@ -1063,7 +1145,16 @@ struct SettingsView: View {
             }
 
             Button {
-                _ = backupStore.restoreFromICloud()
+                // iCloud 恢复会批量改写设置，抑制逐项开关反馈，只报恢复结果一条。
+                FeedbackCenter.shared.settingFeedbackSuppressed = true
+                let restored = backupStore.restoreFromICloud()
+                FeedbackCenter.shared.settingFeedbackSuppressed = false
+                FeedbackCenter.shared.show(
+                    backupStore.statusMessage.isEmpty
+                        ? (restored ? "已从 iCloud 恢复数据" : "iCloud 恢复失败")
+                        : backupStore.statusMessage,
+                    kind: restored ? .success : .failure
+                )
             } label: {
                 Label(
                     backupStore.isICloudAvailable ? "立即从 iCloud 恢复" : "iCloud 不可用",
@@ -1091,21 +1182,27 @@ struct SettingsView: View {
 #if os(iOS)
             if !hidesTabBarMinimizeToggle {
                 Toggle("滚动时收起底栏", isOn: $tabBarMinimizes)
+                    .settingFeedback(of: tabBarMinimizes, name: "滚动时收起底栏")
             }
             Toggle("关闭液态模式", isOn: $disableLiquid)
+                .settingFeedback(of: disableLiquid, name: "关闭液态模式")
             Text("关闭后卡片和按钮使用普通半透明材质，更省电。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("全局漂浮特效", isOn: $floatingEffects)
+                .settingFeedback(of: floatingEffects, name: "全局漂浮特效")
             Toggle("触摸反馈", isOn: $hapticsEnabled)
+                .settingFeedback(of: hapticsEnabled, name: "触摸反馈")
             Text("点击按钮、卡片时让手机轻微震动一下。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("强制 120Hz", isOn: $highRefresh.isForced)
+                .settingFeedback(of: highRefresh.isForced, name: "强制 120Hz")
             Text("默认跟随系统；开启后保持最高刷新率，耗电会增加。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("我的页沉浸背景", isOn: $settings.profileImmersiveBackground)
+                .settingFeedback(of: settings.profileImmersiveBackground, name: "我的页沉浸背景")
             Text("以当前歌曲封面为「我的」页背景，文字与图标随封面明暗自适应；关闭后使用普通背景。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
@@ -1122,6 +1219,9 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("主题").font(AppFont.font(.subheadline, weight: .semibold))
                 AppearancePicker(selection: $settings.appearance)
+                    .settingFeedback(of: settings.appearance, message: { (appearance: AppAppearance) in
+                        "主题已切换为\(appearance.displayName)"
+                    })
             }
 #if os(iOS)
             VStack(alignment: .leading, spacing: 10) {
@@ -1129,8 +1229,12 @@ struct SettingsView: View {
                 HStack(spacing: 12) {
                     ForEach(AppAccent.allCases) { accent in
                         Button {
+                            let changed = accentRaw != accent.rawValue
                             accentRaw = accent.rawValue
                             settings.objectWillChange.send()
+                            if changed {
+                                FeedbackCenter.shared.show("强调色已切换为\(accent.displayName)", kind: .success)
+                            }
                         } label: {
                             Circle()
                                 .fill(accent.color)
@@ -1162,7 +1266,10 @@ struct SettingsView: View {
                 } else {
                     UserDefaults.standard.set([value], forKey: "AppleLanguages")
                 }
-                FeedbackCenter.shared.show("语言将在重新打开 App 后生效", kind: .info)
+                // 恢复默认设置批量赋值期间不弹语言提示，最终只报恢复成功一条。
+                if !FeedbackCenter.shared.isSettingFeedbackSuppressed {
+                    FeedbackCenter.shared.show("语言将在重新打开 App 后生效", kind: .info)
+                }
             }
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
@@ -1185,6 +1292,7 @@ struct SettingsView: View {
                         Button("恢复默认") {
                             AppFontStore.shared.clear()
                             customFontName = ""
+                            FeedbackCenter.shared.show("已恢复默认字体", kind: .success)
                         }
                         .font(AppFont.font(.caption, weight: .medium))
                         .buttonStyle(.plain)
@@ -1262,6 +1370,8 @@ struct SettingsView: View {
     /// 壁纸图片保留，只重置其开关与模糊。SettingsManager 逐项
     /// 赋值触发 @Published 刷新，界面即时反映。
     private func restoreDefaultSettings() {
+        // 批量赋值期间抑制逐项开关/单选反馈，最后只报恢复成功一条。
+        FeedbackCenter.shared.settingFeedbackSuppressed = true
         settings.wifiAudioQuality = .exhigh
         settings.cellularAudioQuality = .exhigh
         settings.alwaysHighestQuality = false
@@ -1320,6 +1430,7 @@ struct SettingsView: View {
         backgroundStore.blurRadius = 8
 
 #endif
+        FeedbackCenter.shared.settingFeedbackSuppressed = false
         FeedbackCenter.shared.show("已恢复默认设置", kind: .success)
     }
 
@@ -1480,8 +1591,15 @@ struct SettingsView: View {
             contentType: .json,
             defaultFilename: "EchoMusic-Backup"
         ) { result in
-            if case .failure(let error) = result {
+            switch result {
+            case .success:
+                FeedbackCenter.shared.show("备份已导出", kind: .success)
+            case .failure(let error):
                 backupStore.setStatusMessage("备份导出失败：\(error.localizedDescription)")
+                // 用户主动取消保存面板不算失败，不弹失败反馈。
+                if (error as NSError).code != NSUserCancelledError {
+                    FeedbackCenter.shared.show("备份导出失败", kind: .failure)
+                }
             }
         }
         .fileImporter(
@@ -1492,6 +1610,9 @@ struct SettingsView: View {
             guard case .success(let urls) = result, let url = urls.first else {
                 if case .failure(let error) = result {
                     backupStore.setStatusMessage("备份导入失败：\(error.localizedDescription)")
+                    if (error as NSError).code != NSUserCancelledError {
+                        FeedbackCenter.shared.show("备份导入失败", kind: .failure)
+                    }
                 }
                 return
             }
@@ -1502,9 +1623,15 @@ struct SettingsView: View {
             }
 
             do {
+                // 导入会批量改写设置，抑制逐项开关反馈，只报导入结果一条。
+                FeedbackCenter.shared.settingFeedbackSuppressed = true
                 try backupStore.importBackup(data: Data(contentsOf: url))
+                FeedbackCenter.shared.settingFeedbackSuppressed = false
+                FeedbackCenter.shared.show("备份已导入", kind: .success)
             } catch {
+                FeedbackCenter.shared.settingFeedbackSuppressed = false
                 backupStore.setStatusMessage("备份导入失败：\(error.localizedDescription)")
+                FeedbackCenter.shared.show("备份导入失败", kind: .failure)
             }
         }
 #if os(iOS)
@@ -1524,8 +1651,11 @@ struct SettingsView: View {
                     FeedbackCenter.shared.show("背景图片导入失败", kind: .failure)
                     return
                 }
+                // 导入顺带打开两个同步开关是副作用，不单独弹同步反馈。
+                FeedbackCenter.shared.settingFeedbackSuppressed = true
                 backgroundStore.syncToApp = true
                 backgroundStore.syncToPlayer = true
+                FeedbackCenter.shared.settingFeedbackSuppressed = false
                 FeedbackCenter.shared.show("背景图片已导入", kind: .success)
             } catch {
                 FeedbackCenter.shared.show("背景图片导入失败", kind: .failure)
@@ -1593,9 +1723,16 @@ struct SettingsView: View {
         .onChange(of: waterPhoto) { item in
             guard let item else { return }
             Task {
-                if let data = try? await item.loadTransferable(type: Data.self) {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   UIImage(data: data) != nil {
+                    // setWaterImage 会把动态样式切到水面，抑制样式切换反馈，
+                    // 只报水面壁纸更新这一条。
+                    FeedbackCenter.shared.settingFeedbackSuppressed = true
                     dynamicWallpaper.setWaterImage(data)
+                    FeedbackCenter.shared.settingFeedbackSuppressed = false
                     FeedbackCenter.shared.show("水面壁纸已更新", kind: .success)
+                } else {
+                    FeedbackCenter.shared.show("水面壁纸更新失败", kind: .failure)
                 }
                 waterPhoto = nil
             }
@@ -1662,6 +1799,7 @@ struct SettingsView: View {
                 if image != nil {
                     Button(role: .destructive) {
                         backgroundStore.clear(dark: fileFlag == .dark)
+                        FeedbackCenter.shared.show("\(title)已删除", kind: .success)
                     } label: {
                         Label("移除", systemImage: "trash")
                             .lineLimit(1)
@@ -1701,7 +1839,10 @@ struct SettingsView: View {
             Slider(value: Binding(
                 get: { safeRadius },
                 set: { backgroundStore.blurRadius = $0 }
-            ), in: 0...24, step: 1)
+            ), in: 0...24, step: 1, onEditingChanged: { editing in
+                guard !editing else { return }
+                FeedbackCenter.shared.show("背景模糊半径已调整为 \(Int(backgroundStore.blurRadius.rounded()))", kind: .success)
+            })
             Text(Int(safeRadius), format: .number)
                 .font(AppFont.font(.caption).monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -1723,7 +1864,10 @@ struct SettingsView: View {
     }
 
     private func clearCache(_ category: AppCacheManager.CacheCategory? = nil) {
-        guard !isClearingCache else { return }
+        guard !isClearingCache else {
+            FeedbackCenter.shared.show("正在清理缓存，请稍候", kind: .info)
+            return
+        }
         isClearingCache = true
         cacheProgress = 0
         cacheClearMessage = nil
@@ -1754,7 +1898,7 @@ struct SettingsView: View {
             isClearingCache = false
             cacheClearMessage = category.map { "已清理 \($0.displayName) · \(result.fileCount) 个文件" }
                 ?? "已清理全部缓存 · \(result.fileCount) 个文件"
-            FeedbackCenter.shared.show("缓存已清除", kind: .success)
+            FeedbackCenter.shared.show(category.map { "已清理\($0.displayName)" } ?? "缓存已清除", kind: .success)
         }
     }
 }

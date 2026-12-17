@@ -112,8 +112,12 @@ final class BackgroundImageStore: ObservableObject {
 
             // A selected wallpaper should be visible immediately. The user
             // can still turn either destination off from Settings afterwards.
+            // 顺带开启的两个同步开关不逐项弹反馈，避免覆盖
+            // 本条导入结果文案。
+            FeedbackCenter.shared.settingFeedbackSuppressed = true
             syncToApp = true
             syncToPlayer = true
+            FeedbackCenter.shared.settingFeedbackSuppressed = false
             FeedbackCenter.shared.show("背景图片已更新", kind: .success)
         } catch {
             FeedbackCenter.shared.show("背景图片读取失败，请检查照片权限", kind: .failure)

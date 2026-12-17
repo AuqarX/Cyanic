@@ -13,8 +13,14 @@ struct CustomLyricsSettingsSection: View {
             ForEach(settings.customLyrics.sources) { source in
                 HStack {
                     Button {
+                        // 抑制歌词源 Picker 的联动反馈，本动作自带更具体的文案。
+                        FeedbackCenter.shared.settingFeedbackSuppressed = true
                         settings.customLyrics.selectedID = source.id
                         settings.lyricsSourcePreference = .custom
+                        FeedbackCenter.shared.show("已选择歌词源「\(source.name)」", kind: .success)
+                        Task { @MainActor in
+                            FeedbackCenter.shared.settingFeedbackSuppressed = false
+                        }
                     } label: {
                         HStack {
                             Text(source.name)
@@ -63,9 +69,15 @@ private struct CustomLyricsEditor: View {
                 } footer: { Text("ui.custom_lyrics.format") }
                 if settings.customLyrics.sources.contains(where: { $0.id == draft.id }) {
                     Button("ui.custom_lyrics.remove", role: .destructive) {
+                        // 抑制歌词源 Picker 的联动反馈，本动作自带删除文案。
+                        FeedbackCenter.shared.settingFeedbackSuppressed = true
                         settings.customLyrics.sources.removeAll { $0.id == draft.id }
                         if settings.customLyrics.sources.isEmpty, settings.lyricsSourcePreference == .custom {
                             settings.lyricsSourcePreference = .automatic
+                        }
+                        FeedbackCenter.shared.show("歌词源「\(draft.name)」已删除", kind: .success)
+                        Task { @MainActor in
+                            FeedbackCenter.shared.settingFeedbackSuppressed = false
                         }
                         dismiss()
                     }
@@ -77,6 +89,9 @@ private struct CustomLyricsEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button("ui.common.cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("ui.common.done") {
+                        // 抑制歌词源 Picker 的联动反馈，本动作自带保存文案。
+                        FeedbackCenter.shared.settingFeedbackSuppressed = true
+                        let isExisting = settings.customLyrics.sources.contains { $0.id == draft.id }
                         if let index = settings.customLyrics.sources.firstIndex(where: { $0.id == draft.id }) {
                             settings.customLyrics.sources[index] = draft
                         } else {
@@ -84,6 +99,13 @@ private struct CustomLyricsEditor: View {
                         }
                         settings.customLyrics.selectedID = draft.id
                         settings.lyricsSourcePreference = .custom
+                        FeedbackCenter.shared.show(
+                            isExisting ? "歌词源「\(draft.name)」已保存" : "歌词源「\(draft.name)」已添加",
+                            kind: .success
+                        )
+                        Task { @MainActor in
+                            FeedbackCenter.shared.settingFeedbackSuppressed = false
+                        }
                         dismiss()
                     }
                     .disabled(!draft.isValid)

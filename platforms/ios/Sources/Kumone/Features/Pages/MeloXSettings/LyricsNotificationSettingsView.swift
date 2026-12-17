@@ -72,6 +72,10 @@ struct LyricsNotificationSettingsView: View {
                     "ui.settings.lyrics_notification.show_subtitle",
                     isOn: $preferences.showsSubtitle
                 )
+                .settingFeedback(
+                    of: preferences.showsSubtitle,
+                    name: L10n.string("ui.settings.lyrics_notification.show_subtitle")
+                )
 
                 if preferences.showsSubtitle {
                     LabeledContent("ui.settings.system_lyrics.subtitle_format") {
@@ -87,6 +91,10 @@ struct LyricsNotificationSettingsView: View {
                     "ui.settings.lyrics_notification.show_artwork",
                     isOn: $preferences.showsArtwork
                 )
+                .settingFeedback(
+                    of: preferences.showsArtwork,
+                    name: L10n.string("ui.settings.lyrics_notification.show_artwork")
+                )
 
                 Picker(
                     "ui.settings.lyrics_notification.body_content",
@@ -100,12 +108,19 @@ struct LyricsNotificationSettingsView: View {
                         Text(content.title).tag(content)
                     }
                 }
+                .settingFeedback(of: preferences.supplementaryContent) { content in
+                    "\(L10n.string("ui.settings.lyrics_notification.body_content"))：\(content.title)"
+                }
 
                 Toggle(
                     "ui.settings.lyrics_notification.fallback_song_info",
                     isOn:
                         $preferences
                             .showsTrackInfoWhenLyricsUnavailable
+                )
+                .settingFeedback(
+                    of: preferences.showsTrackInfoWhenLyricsUnavailable,
+                    name: L10n.string("ui.settings.lyrics_notification.fallback_song_info")
                 )
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
@@ -122,11 +137,19 @@ struct LyricsNotificationSettingsView: View {
                     isOn:
                         $preferences.showsInForeground
                 )
+                .settingFeedback(
+                    of: preferences.showsInForeground,
+                    name: L10n.string("ui.settings.lyrics_notification.show_foreground")
+                )
 
                 Toggle(
                     "ui.settings.lyrics_notification.show_background",
                     isOn:
                         $preferences.showsInBackground
+                )
+                .settingFeedback(
+                    of: preferences.showsInBackground,
+                    name: L10n.string("ui.settings.lyrics_notification.show_background")
                 )
 
                 if !preferences.showsInForeground
@@ -148,6 +171,10 @@ struct LyricsNotificationSettingsView: View {
                     "ui.settings.lyrics_notification.dismiss_on_pause",
                     isOn:
                         $preferences.removesWhenPaused
+                )
+                .settingFeedback(
+                    of: preferences.removesWhenPaused,
+                    name: L10n.string("ui.settings.lyrics_notification.dismiss_on_pause")
                 )
             }
 
@@ -202,9 +229,11 @@ struct LyricsNotificationSettingsView: View {
         Task { @MainActor in
             guard await notifications
                 .requestAuthorization() else {
+                FeedbackCenter.shared.show("通知权限未开启，无法发送测试通知", kind: .failure)
                 return
             }
             player.presentLyricsNotificationPreview()
+            FeedbackCenter.shared.show("测试通知已发送", kind: .success)
         }
     }
 

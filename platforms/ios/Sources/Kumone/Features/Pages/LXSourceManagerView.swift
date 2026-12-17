@@ -124,6 +124,7 @@ struct LXSourceManagerView: View {
         ), presenting: subscriptionToDelete) { subscription in
             Button("删除", role: .destructive) {
                 subscriptions.removeSubscription(subscription.id)
+                FeedbackCenter.shared.show("已删除订阅 \(subscription.displayName)", kind: .success)
             }
             Button("取消", role: .cancel) {}
         } message: { subscription in
@@ -246,6 +247,7 @@ struct LXSourceManagerView: View {
                     }
                 }
             ))
+            .settingFeedback(of: lxStore.isEnabled(source.id), name: "音源「\(source.name)」")
             .labelsHidden()
             .tint(Theme.accent)
             .accessibilityLabel("启用音源 \(source.name)")
@@ -259,7 +261,7 @@ struct LXSourceManagerView: View {
                 }
                 if lxStore.isEnabled(source.id) {
                     Button {
-                        Task { await measureLatency(for: source) }
+                        Task { await measureLatency(for: source, announce: true) }
                     } label: {
                         Label("检测延迟", systemImage: "speedometer")
                     }
@@ -275,6 +277,7 @@ struct LXSourceManagerView: View {
                     if index > 0 {
                         Button {
                             lxStore.moveSource(id: source.id, by: -1)
+                            FeedbackCenter.shared.show("已上移「\(source.name)」", kind: .success)
                         } label: {
                             Label("上移", systemImage: "arrow.up")
                         }
@@ -282,6 +285,7 @@ struct LXSourceManagerView: View {
                     if index < lxStore.sources.count - 1 {
                         Button {
                             lxStore.moveSource(id: source.id, by: 1)
+                            FeedbackCenter.shared.show("已下移「\(source.name)」", kind: .success)
                         } label: {
                             Label("下移", systemImage: "arrow.down")
                         }
@@ -402,6 +406,7 @@ struct LXSourceManagerView: View {
                         get: { subscription.isEnabled },
                         set: { subscriptions.setEnabled(subscription.id, enabled: $0) }
                     ))
+                    .settingFeedback(of: subscription.isEnabled, name: "订阅「\(subscription.displayName)」")
                     .labelsHidden()
                     .tint(Theme.accent)
                     .accessibilityLabel("订阅 \(subscription.displayName)")
@@ -434,6 +439,7 @@ struct LXSourceManagerView: View {
                 }
                 Spacer(minLength: 8)
                 Toggle("", isOn: $subscriptions.autoUpdateEnabled)
+                    .settingFeedback(of: subscriptions.autoUpdateEnabled, name: "定时自动更新音源")
                     .labelsHidden()
                     .tint(Theme.accent)
                     .accessibilityLabel("定时自动更新音源")
@@ -499,29 +505,52 @@ struct LXSourceManagerView: View {
             lxAPI.loadSelectedSource()
         }
         await loadCapabilities(for: source)
+        if let failure = loadFailures[source.id] {
+            FeedbackCenter.shared.show("「\(source.name)」重新加载失败：\(failure)", kind: .failure)
+        } else {
+            FeedbackCenter.shared.show("已重新加载「\(source.name)」", kind: .success)
+        }
     }
 
     private func measureAllLatencies() {
         guard !isMeasuringAll else { return }
         isMeasuringAll = true
         Task { @MainActor in
-            for source in lxStore.playbackSources {
+            let targets = lxStore.playbackSources
+            for source in targets {
                 await measureLatency(for: source)
             }
             isMeasuringAll = false
+            let failedCount = targets.filter { source in
+                guard let state = latencies[source.id] else { return false }
+                if case .failed = state { return true }
+                return false
+            }.count
+            if failedCount == 0 {
+                FeedbackCenter.shared.show("延迟检测完成，\(targets.count) 个音源均可用", kind: .success)
+            } else {
+                FeedbackCenter.shared.show("延迟检测完成，\(failedCount) 个音源检测失败", kind: .failure)
+            }
         }
     }
 
-    private func measureLatency(for source: LXSourceStore.Source) async {
+    private func measureLatency(for source: LXSourceStore.Source, announce: Bool = false) async {
         // Statistics are recorded inside LXUserAPIService's
         // measureLatency (it is a real resolve), so the UI only
-        // displays the outcome here.
+        // displays the outcome here. announce 仅单测入口置真，
+        // 批量检测在 measureAllLatencies 结束时统一汇总反馈。
         latencies[source.id] = .measuring
         do {
             let milliseconds = try await lxAPI.measureLatency(sourceID: source.id)
             latencies[source.id] = .measured(milliseconds)
+            if announce {
+                FeedbackCenter.shared.show("「\(source.name)」延迟 \(milliseconds) ms", kind: .success)
+            }
         } catch {
             latencies[source.id] = .failed(error.localizedDescription)
+            if announce {
+                FeedbackCenter.shared.show("「\(source.name)」延迟检测失败：\(error.localizedDescription)", kind: .failure)
+            }
         }
     }
 
@@ -531,7 +560,7 @@ struct LXSourceManagerView: View {
         lxStore.reorder(ids: performance.sortedIDs(ids))
         FeedbackCenter.shared.show(tracked > 0
             ? "已按成功率与速度排序（依据 \(tracked) 个音源的播放统计）"
-            : "暂无播放统计数据，已保持当前顺序", kind: .failure)
+            : "暂无播放统计数据，已保持当前顺序", kind: tracked > 0 ? .success : .failure)
     }
 
     // MARK: - Import / export
@@ -636,6 +665,7 @@ struct LXSourceManagerView: View {
         capabilitiesBySource[source.id] = nil
         loadFailures[source.id] = nil
         latencies[source.id] = nil
+        FeedbackCenter.shared.show("已删除「\(source.name)」", kind: .success)
     }
 
     private func importSourceFile(at url: URL) async throws {

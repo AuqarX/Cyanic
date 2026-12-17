@@ -70,6 +70,10 @@ struct LyricsLiveActivitySettingsView: View {
                         $settings
                             .lyricsLiveActivityShowsArtwork
                 )
+                .settingFeedback(
+                    of: settings.lyricsLiveActivityShowsArtwork,
+                    name: L10n.string("ui.settings.live_activity.show_artwork")
+                )
 
                 Picker(
                     "ui.settings.live_activity.text_size",
@@ -83,12 +87,19 @@ struct LyricsLiveActivitySettingsView: View {
                         Text(size.title).tag(size)
                     }
                 }
+                .settingFeedback(of: settings.lyricsLiveActivityCompactTextSize) { size in
+                    "\(L10n.string("ui.settings.live_activity.text_size"))：\(size.title)"
+                }
 
                 Toggle(
                     "ui.settings.live_activity.auto_scroll",
                     isOn:
                         $settings
                             .lyricsLiveActivityScrollsCompactText
+                )
+                .settingFeedback(
+                    of: settings.lyricsLiveActivityScrollsCompactText,
+                    name: L10n.string("ui.settings.live_activity.auto_scroll")
                 )
 
                 if settings.lyricsLiveActivityScrollsCompactText {
@@ -105,7 +116,13 @@ struct LyricsLiveActivitySettingsView: View {
                             L10n.format(
                                 "ui.settings.live_activity.points_per_second",
                                 Int(settings.lyricsLiveActivityScrollSpeed.rounded())
+                            ),
+                        feedbackText: { v in
+                            L10n.format(
+                                "ui.settings.live_activity.points_per_second",
+                                Int(v.rounded())
                             )
+                        }
                     )
 
                     valueSlider(
@@ -120,7 +137,13 @@ struct LyricsLiveActivitySettingsView: View {
                         valueText: L10n.format(
                             "ui.common.seconds_decimal",
                             settings.lyricsLiveActivityScrollPause
-                        )
+                        ),
+                        feedbackText: { v in
+                            L10n.format(
+                                "ui.common.seconds_decimal",
+                                v
+                            )
+                        }
                     )
                 }
             }
@@ -134,11 +157,19 @@ struct LyricsLiveActivitySettingsView: View {
                         $settings
                             .lyricsLiveActivityShowsNextLyric
                 )
+                .settingFeedback(
+                    of: settings.lyricsLiveActivityShowsNextLyric,
+                    name: L10n.string("ui.settings.live_activity.show_next")
+                )
                 Toggle(
                     "ui.settings.live_activity.show_progress",
                     isOn:
                         $settings
                             .lyricsLiveActivityShowsProgress
+                )
+                .settingFeedback(
+                    of: settings.lyricsLiveActivityShowsProgress,
+                    name: L10n.string("ui.settings.live_activity.show_progress")
                 )
             }
         }
@@ -163,13 +194,18 @@ struct LyricsLiveActivitySettingsView: View {
         value: Binding<Double>,
         range: ClosedRange<Double>,
         step: Double,
-        valueText: String
+        valueText: String,
+        feedbackText: @escaping (Double) -> String
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             LabeledContent(title, value: valueText)
-            Slider(value: value, in: range, step: step)
-                .accessibilityLabel(title)
-                .accessibilityValue(valueText)
+            Slider(value: value, in: range, step: step) { editing in
+                if !editing {
+                    FeedbackCenter.shared.show("\(title)：\(feedbackText(value.wrappedValue))", kind: .success)
+                }
+            }
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityValue(Text(verbatim: valueText))
         }
     }
 }

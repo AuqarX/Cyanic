@@ -405,9 +405,6 @@ struct NowPlayingView: View {
             .environment(\.detailTopBarInset, proxy.safeAreaInsets.top)
         }
         .background { Color.black.ignoresSafeArea() }
-        .overlay(alignment: .top) {
-            PlayerArtistToastOverlay()
-        }
         .environmentObject(player)
         .environmentObject(settings)
     }
@@ -4465,17 +4462,6 @@ private struct PlayerArtistPresentation: Identifiable {
     let destination: Destination
     var id: Destination { destination }
 }
-
-#if os(iOS)
-/// 歌手页盖在播放页之上时，主窗口与播放页的 toast 层都在
-/// 下层看不见；这一层把 toast 带到歌手页之上（与主窗口同
-/// 款样式），关注歌手等动作的反馈不丢。
-private struct PlayerArtistToastOverlay: View {
-    var body: some View {
-        FeedbackBannerOverlay()
-    }
-}
-#endif
 
 struct PlayerArtistLink: View {
     @EnvironmentObject private var player: PlayerService
