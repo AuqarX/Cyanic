@@ -5,7 +5,7 @@ import Foundation
 ///
 /// MetricKit 给出的崩溃帧只有同一二进制内的偏移地址，没有 dSYM 无法符号化，
 /// 所以这里改成「面包屑 + 未捕获异常」：关键路径调用 `mark(_:)` 同步追加到
-/// `Documents/EchoLogs/crash.log`，下一次启动时导入诊断日志，就能看到崩溃前
+/// `Documents/EchoLogs/Cyanic-crash.log`，下一次启动时导入诊断日志，就能看到崩溃前
 /// 最后执行到哪一步。
 public enum CrashCatcher {
     private static var installed = false
@@ -26,9 +26,11 @@ public enum CrashCatcher {
         guard let documents = manager.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let directory = documents.appendingPathComponent("EchoLogs", isDirectory: true)
         try? manager.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent("crash.log")
+        let url = directory.appendingPathComponent("Cyanic-crash.log")
         logURL = url
         importPreviousRun(at: url)
+        // 旧版 crash.log 若有遗留一并导入，不丢崩溃现场。
+        importPreviousRun(at: directory.appendingPathComponent("crash.log"))
 
         NSSetUncaughtExceptionHandler { exception in
             CrashCatcher.record(exception)

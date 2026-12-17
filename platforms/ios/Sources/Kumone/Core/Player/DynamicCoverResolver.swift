@@ -130,6 +130,12 @@ enum DynamicCoverResolver {
         Task { await cache.clear() }
     }
 
+    /// Awaitable variant for the storage page, which must
+    /// re-measure only after the files are actually gone.
+    static func clearCacheAndWait() async {
+        await cache.clear()
+    }
+
     private static let downloadSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20

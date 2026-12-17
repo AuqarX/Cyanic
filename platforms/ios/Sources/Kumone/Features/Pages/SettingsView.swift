@@ -51,17 +51,11 @@ struct SettingsView: View {
     @ObservedObject private var backgroundStore = BackgroundImageStore.shared
     @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
 #endif
-    @State private var cacheSize = "计算中…"
-
-    @State private var isClearingCache = false
-    @State private var cacheProgress: Double?
-    @State private var cacheClearMessage: String?
-    @State private var cacheSummaries: [String: AppCacheManager.Summary] = [:]
+    @State private var storageTotalText = ""
     @State private var showEqualizer = false
     @ObservedObject private var equalizer = MoumusicEqualizer.shared
 #if os(iOS)
     @State private var showSourceManager = false
-    @State private var showDownloads = false
     @State private var showPlayerLayoutEditor = false
     @State private var isImportingBackgroundFile = false
     @State private var backgroundFileTarget: WallpaperScheme = .light
@@ -1075,44 +1069,33 @@ struct SettingsView: View {
 
     private var storageGroup: some View {
         settingsGroupCard("存储管理") {
-            LabeledContent("图片缓存", value: cacheSize)
-            ForEach(AppCacheManager.CacheCategory.allCases) { category in
-                Button {
-                    clearCache(category)
-                } label: {
-                    HStack(spacing: 10) {
-                        Label(category.displayName, systemImage: category.symbolName)
-                        Spacer(minLength: 8)
-                        if let summary = cacheSummaries[category.rawValue] {
-                            Text("\(summary.fileCount) · \(ByteCountFormatter.string(fromByteCount: summary.byteCount, countStyle: .file))")
-                                .font(AppFont.font(.caption))
-                                .foregroundStyle(.secondary)
-                        }
-                        Image(systemName: "trash")
-                            .foregroundStyle(.red)
+#if os(iOS)
+            NavigationLink {
+                StorageSpaceView()
+            } label: {
+                HStack(spacing: 10) {
+                    Label("存储空间", systemImage: "internaldrive")
+                    Spacer(minLength: 8)
+                    if !storageTotalText.isEmpty {
+                        Text(storageTotalText)
+                            .font(AppFont.font(.subheadline))
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .disabled(isClearingCache)
-                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
-            Button("清除缓存") { clearCache() }
-#if os(iOS)
-            if let cacheProgress {
-                ProgressView(value: cacheProgress)
-                Text("正在清理缓存 \(Int(cacheProgress * 100))%")
-                    .font(AppFont.font(.caption))
-                    .foregroundStyle(.secondary)
+            .frame(minHeight: 44)
+            .task {
+                let loaded = await StorageSpaceManager.shared.snapshot()
+                storageTotalText = StorageSpaceManager.formatBytes(loaded.totalBytes)
             }
-            if let cacheClearMessage {
-                Text(cacheClearMessage)
-                    .font(AppFont.font(.caption))
-                    .foregroundStyle(.secondary)
-            }
-            Button {
-                showDownloads = true
-            } label: {
-                Label("下载管理", systemImage: "arrow.down.circle")
-            }
+            Text("查看 Cyanic 占用、清理数据与音乐缓存、设置音乐缓存上限。")
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
+#else
+            Text("存储空间在 iOS 上提供。")
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
 #endif
         }
     }
@@ -1683,7 +1666,6 @@ struct SettingsView: View {
                 message: "设置页已打开",
                 detail: "沉浸封面：\(settings.lockScreenImmersiveArtwork ? "开" : "关")，锁屏动态封面：\(settings.lockScreenAnimatedArtworkAutoPlay ? "开" : "关")"
             )
-            updateCacheSize()
         }
         .alert("恢复默认设置？", isPresented: $showRestoreConfirm) {
             Button("取消", role: .cancel) {}
@@ -1713,9 +1695,6 @@ struct SettingsView: View {
     private var settingsPresentation: some View {
         AnyView(settingsSheetPresentation)
 #if os(iOS)
-        .sheet(isPresented: $showDownloads) {
-            DownloadsView()
-        }
         .sheet(isPresented: $showPlayerLayoutEditor) {
             PlayerLayoutEditorView()
                 .environmentObject(settings)
@@ -1851,56 +1830,6 @@ struct SettingsView: View {
     }
 #endif
 
-    private func updateCacheSize() {
-        Task { @MainActor in
-            let summary = await AppCacheManager.shared.summary()
-            cacheSize = ByteCountFormatter.string(fromByteCount: summary.byteCount, countStyle: .file)
-            var values: [String: AppCacheManager.Summary] = [:]
-            for category in AppCacheManager.CacheCategory.allCases {
-                values[category.rawValue] = await AppCacheManager.shared.summary(for: category)
-            }
-            cacheSummaries = values
-        }
-    }
-
-    private func clearCache(_ category: AppCacheManager.CacheCategory? = nil) {
-        guard !isClearingCache else {
-            FeedbackCenter.shared.show("正在清理缓存，请稍候", kind: .info)
-            return
-        }
-        isClearingCache = true
-        cacheProgress = 0
-        cacheClearMessage = nil
-        Task { @MainActor in
-            let result: AppCacheManager.ClearResult
-            if let category {
-                result = await AppCacheManager.shared.clear(category) { value in
-                    await MainActor.run {
-                        cacheProgress = value
-                    }
-                }
-            } else {
-                result = await AppCacheManager.shared.clearAll { value in
-                    await MainActor.run {
-                        cacheProgress = value
-                    }
-                }
-                // Rendered lock-screen loops live in their own cache with
-                // lease protection; clear them through their owner so a
-                // file the system is currently displaying is never deleted
-                // out from under it.
-                #if os(iOS)
-                if #available(iOS 26.0, *) { DynamicCoverResolver.clearCache() }
-                #endif
-            }
-            updateCacheSize()
-            cacheProgress = nil
-            isClearingCache = false
-            cacheClearMessage = category.map { "已清理 \($0.displayName) · \(result.fileCount) 个文件" }
-                ?? "已清理全部缓存 · \(result.fileCount) 个文件"
-            FeedbackCenter.shared.show(category.map { "已清理\($0.displayName)" } ?? "缓存已清除", kind: .success)
-        }
-    }
 }
 
 #if os(iOS)

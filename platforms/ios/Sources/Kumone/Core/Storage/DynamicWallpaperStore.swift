@@ -139,6 +139,13 @@ final class DynamicWallpaperStore: ObservableObject {
         try? FileManager.default.removeItem(at: Self.waterURL)
         waterImage = nil
     }
+
+    /// 存储空间页「自定义资源」管理：只删水面图片，
+    /// 不动动态壁纸的其他设置。
+    func removeWaterImage() {
+        try? FileManager.default.removeItem(at: Self.waterURL)
+        waterImage = nil
+    }
 }
 
 struct MoumusicDynamicWallpaperView: View {

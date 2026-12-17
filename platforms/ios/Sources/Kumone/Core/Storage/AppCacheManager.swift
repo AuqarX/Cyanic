@@ -9,38 +9,6 @@ import Foundation
 actor AppCacheManager {
     static let shared = AppCacheManager()
 
-    enum CacheCategory: String, CaseIterable, Identifiable, Hashable, Sendable {
-        case artwork
-        case catalogue
-        case media
-        case temporary
-
-        var id: String { rawValue }
-
-        var displayName: String {
-            switch self {
-            case .artwork: return "封面与图片"
-            case .catalogue: return "推荐与目录"
-            case .media: return "音频与视频临时文件"
-            case .temporary: return "临时文件"
-            }
-        }
-
-        var symbolName: String {
-            switch self {
-            case .artwork: return "photo"
-            case .catalogue: return "rectangle.stack"
-            case .media: return "waveform"
-            case .temporary: return "clock.arrow.circlepath"
-            }
-        }
-    }
-
-    struct Summary: Sendable {
-        let fileCount: Int
-        let byteCount: Int64
-    }
-
     struct ClearResult: Sendable {
         let fileCount: Int
         let byteCount: Int64
@@ -50,22 +18,11 @@ actor AppCacheManager {
 
     private let fileManager = FileManager.default
 
-    /// 文件清单短期记忆（build130）：设置页一次打开
-    /// 会按总量+4 分类连调 5 次 summary，原实现每次
-    /// 全量递归枚举 Caches（图片目录数万文件时明显
-    /// 卡顿）；5 秒内复用同一份枚举结果，清理后
-    /// 主动失效。
+    /// 文件清单短期记忆（build130）：全量递归枚举
+    /// Caches 在图片目录数万文件时明显卡顿；5 秒内
+    /// 复用同一份枚举结果，清理后主动失效。
     private var cachedFileList: [URL]?
     private var cachedFileListAt: Date = .distantPast
-
-    func summary() -> Summary {
-        let files = cacheFiles()
-        return makeSummary(files)
-    }
-
-    func summary(for category: CacheCategory) -> Summary {
-        makeSummary(files(for: category))
-    }
 
     func clearAll(progress: @escaping ProgressHandler) async -> ClearResult {
         // NSCache keeps images alive even after their disk files are gone.
@@ -80,26 +37,6 @@ actor AppCacheManager {
         }
 
         let result = await clearFiles(cacheFiles(), progress: progress)
-        cachedFileList = nil
-        await progress(1)
-        return result
-    }
-
-    func clear(_ category: CacheCategory, progress: @escaping ProgressHandler) async -> ClearResult {
-        if category == .artwork {
-            await ImageCache.shared.removeAll()
-        }
-        if category == .catalogue {
-            await MainActor.run {
-                HomeRecommendationCache.shared.clear()
-                LXPlaylistDetailCache.shared.clear()
-                PlatformPlaylistListCache.shared.clear()
-                NeteasePlaylistDetailCache.shared.clear()
-                AccountPlaylistTracksCache.shared.clear()
-            }
-        }
-
-        let result = await clearFiles(files(for: category), progress: progress)
         cachedFileList = nil
         await progress(1)
         return result
@@ -125,14 +62,6 @@ actor AppCacheManager {
 
         removeEmptyDirectories()
         return ClearResult(fileCount: removedFiles, byteCount: removedBytes)
-    }
-
-    private func makeSummary(_ files: [URL]) -> Summary {
-        let bytes = files.reduce(Int64.zero) { result, file in
-            guard let values = try? file.resourceValues(forKeys: [.fileSizeKey]) else { return result }
-            return result + Int64(values.fileSize ?? 0)
-        }
-        return Summary(fileCount: files.count, byteCount: bytes)
     }
 
     private func cacheRoots() -> [URL] {
@@ -191,30 +120,15 @@ actor AppCacheManager {
                 // protection. They are cleared through
                 // DynamicCoverResolver.clearCache() on full clear.
                 if file.pathComponents.contains("LockScreenArtwork") { continue }
+                // MusicCache files are managed by MusicCacheManager
+                // (LRU + user-set cap) and reported as 音乐缓存 on
+                // the storage page; the generic data-cache clear
+                // must never sweep them.
+                if file.pathComponents.contains("MusicCache") { continue }
                 result.append(file)
             }
         }
         return result
-    }
-
-    private func files(for category: CacheCategory) -> [URL] {
-        cacheFiles().filter { classify($0) == category }
-    }
-
-    private func classify(_ file: URL) -> CacheCategory {
-        let path = file.path.lowercased()
-        if path.contains("/tmp/") || path.contains("\\tmp\\") || path.contains("/temporary/") {
-            return .temporary
-        }
-        if path.contains("/images/") || path.contains("\\images\\") ||
-            ["jpg", "jpeg", "png", "heic", "webp", "gif"].contains(file.pathExtension.lowercased()) {
-            return .artwork
-        }
-        if ["mp3", "m4a", "flac", "aac", "ogg", "wav", "mp4", "mkv", "mov"].contains(file.pathExtension.lowercased()) ||
-            path.contains("audio") || path.contains("video") {
-            return .media
-        }
-        return .catalogue
     }
 
     private func removeEmptyDirectories() {

@@ -88,6 +88,25 @@ final class CustomSongCoverStore: ObservableObject {
         FeedbackCenter.shared.show("已恢复默认封面", kind: .success)
     }
 
+    /// 存储空间页「自定义资源」管理：删除全部自定义封面
+    /// 文件与索引（调用方负责确认与结果反馈）。
+    func removeAll() {
+        for entry in entries.values {
+            try? FileManager.default.removeItem(at: fileURL(entry))
+        }
+        entries.removeAll()
+        // Sweep orphans too (a crash between copy and persist
+        // leaves files no index row points at); the storage
+        // page counts the whole directory.
+        if let contents = try? FileManager.default.contentsOfDirectory(
+            at: Self.directory, includingPropertiesForKeys: nil) {
+            for file in contents {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+        persist()
+    }
+
     private func persist() {
         if let data = try? JSONEncoder().encode(entries) {
             UserDefaults.standard.set(data, forKey: CustomCoverKeys.entries)

@@ -225,15 +225,58 @@ final class DiagnosticLogStore: ObservableObject {
         return directory
     }
 
-    /// 按天滚动的纯文本日志，分享时直接给这个文件。
-    /// 取文件前先把缓冲刷盘，保证分享到的不丢行。
-    var currentLogFileURL: URL {
-        flushTextLogSync()
+    /// 日志文件名（build131）：Cyanic-年月日.log；
+    /// 单文件超过 5MB 归档时加 8 位随机后缀区分
+    /// （Cyanic-20261217-668b2ae2.log）。旧 Echo-*
+    /// 文件不改名，列表与详情照常可读。
+    nonisolated static func logFileName(for date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .current
         formatter.dateFormat = "yyyyMMdd"
-        let url = logsDirectory.appendingPathComponent("Echo-\(formatter.string(from: Date())).log")
+        return "Cyanic-\(formatter.string(from: date)).log"
+    }
+
+    struct LogFile: Identifiable, Hashable, Sendable {
+        let url: URL
+        let byteCount: Int64
+        let modifiedAt: Date
+
+        var id: String { url.path }
+        var name: String { url.lastPathComponent }
+    }
+
+    /// 日志目录内全部 .log 文件（新 Cyanic-* 与旧
+    /// Echo-*、崩溃现场文件），按修改时间倒序。
+    /// 取列表前先刷盘，当日文件大小如实。
+    func logFiles() -> [LogFile] {
+        flushTextLogSync()
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: logsDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]) else { return [] }
+        var files: [LogFile] = []
+        for url in urls where url.pathExtension.lowercased() == "log" {
+            let values = try? url.resourceValues(
+                forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let byteCount = Int64(values?.fileSize ?? 0)
+            // Skip the empty file currentLogFileURL creates
+            // for sharing; it is not a real log yet.
+            guard byteCount > 0 else { continue }
+            files.append(LogFile(
+                url: url,
+                byteCount: byteCount,
+                modifiedAt: values?.contentModificationDate ?? .distantPast))
+        }
+        files.sort { $0.modifiedAt > $1.modifiedAt }
+        return files
+    }
+
+    /// 按天滚动的纯文本日志，分享时直接给这个文件。
+    /// 取文件前先把缓冲刷盘，保证分享到的不丢行。
+    var currentLogFileURL: URL {
+        flushTextLogSync()
+        let url = logsDirectory.appendingPathComponent(Self.logFileName(for: Date()))
         if !fileManager.fileExists(atPath: url.path) {
             try? Data().write(to: url, options: .atomic)
         }
@@ -293,19 +336,15 @@ final class DiagnosticLogStore: ObservableObject {
 
     private nonisolated static func writeTextEntries(_ batch: [Entry], in directory: URL) {
         let fileManager = FileManager.default
-        let dayFormatter = DateFormatter()
-        dayFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dayFormatter.timeZone = .current
-        dayFormatter.dateFormat = "yyyyMMdd"
-        let url = directory.appendingPathComponent(
-            "Echo-\(dayFormatter.string(from: Date())).log")
+        let url = directory.appendingPathComponent(logFileName(for: Date()))
         if !fileManager.fileExists(atPath: url.path) {
             try? Data().write(to: url, options: .atomic)
         }
         if let attributes = try? fileManager.attributesOfItem(atPath: url.path),
            let size = attributes[.size] as? Int, size > 5 * 1024 * 1024 {
-            let archive = url.deletingPathExtension()
-                .appendingPathExtension("\(UUID().uuidString).log")
+            let suffix = String(UUID().uuidString.prefix(8)).lowercased()
+            let archive = directory.appendingPathComponent(
+                "\(url.deletingPathExtension().lastPathComponent)-\(suffix).log")
             try? fileManager.moveItem(at: url, to: archive)
         }
         let formatter = DateFormatter()
@@ -354,7 +393,7 @@ final class DiagnosticLogStore: ObservableObject {
             options: [.skipsHiddenFiles]
         ) else { return }
         var logs: [(url: URL, modified: Date, size: Int64)] = []
-        for url in files where url.pathExtension == "log" {
+        for url in files where url.pathExtension.lowercased() == "log" {
             let values = try? url.resourceValues(
                 forKeys: [.contentModificationDateKey, .fileSizeKey])
             logs.append((url,

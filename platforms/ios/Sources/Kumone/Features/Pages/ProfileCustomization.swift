@@ -85,6 +85,33 @@ final class ProfileAppearanceStore: ObservableObject {
         cardBlur = 0
     }
 
+    /// 存储空间页「自定义资源」管理：删除本作用域的头像、
+    /// 背景与资料卡背景图片（调用方负责确认与结果反馈）。
+    func clearAllImages() {
+        try? FileManager.default.removeItem(at: Self.url("avatar"))
+        try? FileManager.default.removeItem(at: Self.url("background"))
+        avatar = nil
+        background = nil
+        resetCardBackground()
+    }
+
+    /// 清除全部作用域的资料图片（含各平台资料卡背景文件）。
+    static func clearAllStoresImages() {
+        shared.clearAllImages()
+        for store in platformStores.values {
+            store.clearAllImages()
+        }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("EchoMusic", isDirectory: true)
+        if let children = try? FileManager.default.contentsOfDirectory(
+            at: base, includingPropertiesForKeys: nil) {
+            for child in children where child.lastPathComponent.hasPrefix("profile-")
+                && child.pathExtension.lowercased() == "jpg" {
+                try? FileManager.default.removeItem(at: child)
+            }
+        }
+    }
+
     private static func url(_ name: String) -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("EchoMusic", isDirectory: true)

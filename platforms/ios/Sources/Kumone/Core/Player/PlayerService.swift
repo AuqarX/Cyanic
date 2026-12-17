@@ -336,6 +336,10 @@ final class PlayerService: ObservableObject {
             return .wy
         case "tx", "qq", "qqmusic", "qq-music":
             return .tx
+        case "kg": return .kg
+        case "kw": return .kw
+        case "am": return .am
+        case "dz": return .dz
         default:
             return nil
         }
@@ -661,7 +665,14 @@ final class PlayerService: ObservableObject {
     /// the served tier's display name, or 检测中 before the resolve
     /// (and its measurement) settles.
     var servedQualityBadgeText: String {
-        currentServedQuality?.sourceDisplayName ?? "检测中"
+        // Preview streams (build131 aggregate fallback) are
+        // labelled 试听, never a measured tier: the 30-second
+        // identity outranks whatever bitrate the file has.
+        if servedQualityTrackKey == currentTrack?.playbackKey,
+           servedQuality == "preview" {
+            return "试听"
+        }
+        return currentServedQuality?.sourceDisplayName ?? "检测中"
     }
 
     /// Persistent explanation shown in the quality menu when the
@@ -674,6 +685,10 @@ final class PlayerService: ObservableObject {
     /// lowers the tier anymore — the engine chain decodes any tier.
     var qualityPlaybackNotice: String? {
         guard currentTrack != nil else { return nil }
+        if servedQualityTrackKey == currentTrack?.playbackKey,
+           servedQuality == "preview" {
+            return "当前为 30 秒试听片段，未找到可播放的完整音源"
+        }
         guard let served = currentServedQuality else {
             // Still resolving this track: say so instead of leaving
             // the checkmark next to a 检测中 badge unexplained. A
@@ -717,6 +732,7 @@ final class PlayerService: ObservableObject {
     nonisolated static func canonicalQualityType(_ raw: String?) -> String? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else { return nil }
+        if raw.lowercased() == "preview" { return "preview" }
         if let quality = AudioQuality(lxType: raw) { return quality.lxType }
         if let quality = AudioQuality(neteaseLevel: raw) { return quality.lxType }
         let numeric = raw.lowercased()
@@ -737,7 +753,12 @@ final class PlayerService: ObservableObject {
                                       measuredTier: String?,
                                       basis: String,
                                       for track: Track) {
-        let display = Self.canonicalQualityType(displayRaw)
+        // A preview stream keeps its 试听 identity: the
+        // measured bitrate of a 30-second clip must never
+        // relabel it as a full-song tier.
+        let isPreview = displayRaw?.lowercased() == "preview"
+            || providerLabel?.lowercased() == "preview"
+        let display = isPreview ? "preview" : Self.canonicalQualityType(displayRaw)
         let measured = Self.canonicalQualityType(measuredTier)
         let previousDisplay = servedQualityTrackKey == track.playbackKey ? servedQuality : nil
         servedQualityProviderLabel = providerLabel
@@ -1081,6 +1102,11 @@ final class PlayerService: ObservableObject {
         // a second time.
         if let failedURL = currentResolvedURL {
             playbackRejects[track.playbackKey, default: []].insert(failedURL.absoluteString)
+#if os(iOS)
+            if failedURL.isFileURL {
+                Task { await MusicCacheManager.shared.removeEntry(forFileURL: failedURL) }
+            }
+#endif
         }
         DiagnosticLogStore.shared.append(
             level: .warning, category: "播放链",
@@ -3172,6 +3198,14 @@ final class PlayerService: ObservableObject {
                         let rhsSame = rhs.artists.contains { seedArtists.contains($0.name) }
                         return lhsSame && !rhsSame
                     }
+                case .kg, .kw, .am, .dz:
+                    // Search-only sources: continue with the
+                    // seed artist's catalogue from official
+                    // search (no similarity endpoint exists).
+                    let artistName = seed.artists.first?.name ?? ""
+                    guard !artistName.isEmpty else { throw AutoPlayFetchError.noSeed }
+                    fetched = try await LXCatalogService.search(
+                        artistName, platform: platform, page: 1, limit: 30)
                 case .aggregate:
                     throw AutoPlayFetchError.noSeed
                 }
@@ -3918,7 +3952,9 @@ final class PlayerService: ObservableObject {
               prepared.sourceMode == SettingsManager.shared.playbackSourceMode,
               prepared.isFresh,
               !(playbackRejects[key]?.contains(urlText) ?? false),
-              !(previewRejects[key]?.contains(urlText) ?? false) else {
+              !(previewRejects[key]?.contains(urlText) ?? false),
+              !prepared.stream.url.isFileURL
+                || FileManager.default.fileExists(atPath: prepared.stream.url.path) else {
             dropPreparedNext()
             DiagnosticLogStore.shared.append(
                 level: .info, category: "后台衔接",
@@ -4147,6 +4183,12 @@ final class PlayerService: ObservableObject {
             return
         }
         playbackRejects[key, default: []].insert(url.absoluteString)
+#if os(iOS)
+        // 音乐缓存文件播放失败：删掉坏条目，下次启动不再命中。
+        if url.isFileURL {
+            Task { await MusicCacheManager.shared.removeEntry(forFileURL: url) }
+        }
+#endif
         DiagnosticLogStore.shared.append(
             level: .warning, category: "播放换源",
             message: "《\(track.name)》当前音源不可用，正在换源",
@@ -4544,9 +4586,10 @@ final class PlayerService: ObservableObject {
                 stamps.contains { burstNow.timeIntervalSince($0) <= 30 }
             }
         }
-        if recentResolves.count > 6 {
-            return .burstBlocked(count: recentResolves.count)
-        }
+        // 突发守卫只拦联网解析：本地下载/音乐缓存命中
+        // 是廉价路径，不计入也不被拦（build131 复核
+        // P2-2）；执法点在下方联网分支入口，本地命中
+        // 时撤回本次时间戳。
         let quality = requestedQuality.rawValue
 #if os(macOS)
         let isLXCatalogTrack = track.source != nil
@@ -4571,11 +4614,37 @@ final class PlayerService: ObservableObject {
         // automatic mode falls back to the enabled LX sources.
         if let local = DownloadManager.shared.record(for: track),
            FileManager.default.fileExists(atPath: local.fileURL.path) {
+            resolveBursts[burstKey]?.removeLast()
             resolvedURL = local.fileURL
             servedByLXQuality = local.quality
             servedByLXMeasuredTier = local.quality
             servedBySourceLabel = "本地下载"
+        } else if let cached = await MusicCacheManager.shared.entry(
+            for: track, requestedQuality: requestedQuality),
+            !(playbackRejects[track.playbackKey]?.contains(
+                MusicCacheManager.shared.fileURL(for: cached).absoluteString) ?? false),
+            !(previewRejects[track.playbackKey]?.contains(
+                MusicCacheManager.shared.fileURL(for: cached).absoluteString) ?? false),
+            SettingsManager.shared.playbackSourceMode != .official
+                || (cached.sourceLabel?.contains("官方") ?? false) {
+            // 音乐缓存命中（build131）：同音质重播直接播本地
+            // 文件，不再联网解析；条目已通过可播放校验。
+            // 若该文件刚在播放中失败被拒、或被判试听片段，
+            // 本轮跳过缓存走重新解析，避免坏文件/短片段
+            // 反复命中。账号模式只命中官方来源的缓存，
+            // 不静默播三方源缓存文件（复核 P1-2/P2-3）。
+            resolveBursts[burstKey]?.removeLast()
+            await MusicCacheManager.shared.markPlayed(cached)
+            resolvedURL = MusicCacheManager.shared.fileURL(for: cached)
+            servedByLXQuality = cached.servedQuality
+                ?? AudioQuality(rawValue: cached.quality)?.lxType
+            servedByLXProviderLabel = cached.providerLabel
+            servedBySourceLabel = "音乐缓存"
+            servedByPlatform = cached.platform
         } else {
+            if recentResolves.count > 6 {
+                return .burstBlocked(count: recentResolves.count)
+            }
             let sourceValue = (track.source ?? track.sourceMetadata["source"] ?? "")
                 .lowercased()
             let isNativeNetease = sourceValue.isEmpty || ["wy", "163", "netease",
@@ -4585,10 +4654,19 @@ final class PlayerService: ObservableObject {
             let hasOfficialAccount = (isNativeNetease && MeloXNeteaseDirectClient.shared.isLoggedIn)
                 || (isQQMusic && QQMusicSessionStore.shared.isLoggedIn)
             let hasLXSource = !LXSourceStore.shared.playbackSources.isEmpty
+            // Search-only sources (kg/kw/am/dz, build131)
+            // resolve through the script-free direct-link /
+            // cross-match / preview chain in
+            // LXUserAPIService, so they must not be stopped
+            // here for lacking an LX script or an official
+            // account.
+            let isSearchSourceTrack = ["kg", "kugou", "kw", "kuwo",
+                                       "am", "dz"].contains(sourceValue)
             // Automatic mode with an enabled LX source goes to the source first (one fast request); the account is
             // only the fallback. Probing the account first cost seconds and often could not deliver the top tiers.
             let thirdPartyFirst = playbackMode == .automatic && hasLXSource
-            guard hasLXSource || (playbackMode != .thirdParty && hasOfficialAccount) else {
+            guard hasLXSource || isSearchSourceTrack
+                || (playbackMode != .thirdParty && hasOfficialAccount) else {
                 return .noSourceAvailable
             }
             // 自动模式：账号只能给出比所选音质低的档位（例如非会员选了环绕声 / 母带，只拿到 320k）时，
@@ -4715,6 +4793,9 @@ final class PlayerService: ObservableObject {
             }
         }
 #else
+        if recentResolves.count > 6 {
+            return .burstBlocked(count: recentResolves.count)
+        }
         if resolvedURL == nil, !isLXCatalogTrack {
             // MeloX playback chain: requested tier first, then lower tiers,
             // skipping tiers the song has no file for; signed-out playback
@@ -4940,6 +5021,10 @@ final class PlayerService: ObservableObject {
                 providerQuality: servedByLXQuality,
                 audioTrack: nil
             )
+        if servedByLXQuality?.lowercased() == "preview" {
+            isTrial = true
+            FeedbackCenter.shared.show(String(localized: "未找到完整音源，当前为 30 秒试听片段"), kind: .info)
+        }
         publishServedQuality(
             displayRaw: interimDisplay,
             providerLabel: servedByLXProviderLabel ?? servedByLXQuality,
@@ -4974,6 +5059,32 @@ final class PlayerService: ObservableObject {
                                  standbyBufferedSeconds: consumed?.standbyBufferedSeconds)
 #endif
         didStartPlayback = true
+
+#if os(iOS)
+        // 音乐缓存落盘（build131）：起播成功后后台下载同一
+        // 直链文件进音乐缓存，同音质重播命中本地文件。试听
+        // 片段不缓存；下载歌曲与缓存命中都是本地文件 URL，
+        // 天然跳过。写入失败静默，下次重播重新解析。
+        if !url.isFileURL, servedByLXQuality?.lowercased() != "preview" {
+            let cacheTrack = track
+            let cacheURL = url
+            let cacheRequestedQuality = requestedQuality
+            let cacheServedQuality = servedByLXQuality
+            let cacheProviderLabel = servedByLXProviderLabel
+            let cacheSourceLabel = servedBySourceLabel
+            let cachePlatform = servedByPlatform
+            Task.detached(priority: .utility) {
+                await MusicCacheManager.shared.cacheStream(
+                    track: cacheTrack,
+                    requestedQuality: cacheRequestedQuality,
+                    streamURL: cacheURL,
+                    servedQuality: cacheServedQuality,
+                    providerLabel: cacheProviderLabel,
+                    sourceLabel: cacheSourceLabel,
+                    platform: cachePlatform)
+            }
+        }
+#endif
 
         let providerQualitySnapshot = servedByLXProviderLabel ?? servedByLXQuality
         let resolveMeasuredSnapshot = servedByLXMeasuredTier
@@ -5097,9 +5208,18 @@ final class PlayerService: ObservableObject {
             }()
             let ownPlatform = (track.source ?? track.sourceMetadata["source"] ?? "wy").lowercased()
             // A 30-second clip for a full-length song is a preview: remember the URL and resolve again.
-            if audioSeconds.isFinite, audioSeconds > 0, audioSeconds <= 35, track.duration >= 60,
+            // An intentional preview (served quality
+            // "preview", the AM/DZ fallback) is exempt:
+            // rejecting it would re-resolve three rounds
+            // and then blacklist the only playable URL.
+            if providerQualitySnapshot?.lowercased() != "preview",
+               audioSeconds.isFinite, audioSeconds > 0, audioSeconds <= 35, track.duration >= 60,
                (self.previewRejects[track.playbackKey]?.count ?? 0) < 3 {
                 self.previewRejects[track.playbackKey, default: []].insert(url.absoluteString)
+                // 缓存文件被判试听：删条目，避免重播反复命中短片段（复核 P1-2）。
+                if url.isFileURL {
+                    Task { await MusicCacheManager.shared.removeEntry(forFileURL: url) }
+                }
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "播放音源",
                     message: "检测到试听片段，准备换源",
