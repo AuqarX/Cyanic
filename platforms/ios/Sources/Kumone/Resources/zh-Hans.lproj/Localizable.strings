@@ -1,2 +1,36 @@
 /* Kumone — 简体中文。
    源字符串即为简体中文，查表未命中时回退到 key 本身，因此这里只需声明该语言存在。 */
+
+/* Player appearance (#131): background, artwork shrink, screen awake.
+   Keys mirror MeloX's ui.settings.player_appearance / player_background /
+   screen_awake set; L10n resolves the same keys from its embedded table. */
+"ui.common.off" = "关闭";
+"ui.settings.player_background.apple_music" = "Apple Music";
+"ui.settings.player_background.flowing_light" = "流动光影";
+"ui.settings.player_background.blurred_artwork" = "模糊封面";
+"ui.settings.screen_awake.player" = "播放器常亮";
+"ui.settings.screen_awake.lyrics" = "歌词页常亮";
+"ui.settings.screen_awake.hidden_lyrics_ui" = "歌词页隐藏 UI 后常亮";
+"ui.settings.player_appearance.background_style" = "背景样式";
+"ui.settings.player_appearance.saturation" = "背景色彩";
+"ui.settings.player_appearance.motion_speed" = "动态速度";
+"ui.settings.player_appearance.beat_vignette" = "重拍暗角";
+"ui.settings.player_appearance.audio_response" = "随音乐响应";
+"ui.settings.player_appearance.blur" = "背景模糊";
+"ui.settings.player_appearance.shrink_paused_artwork" = "暂停时缩小封面";
+"ui.settings.player_appearance.background.section" = "背景与封面";
+"ui.settings.player_appearance.screen_awake" = "屏幕常亮";
+"ui.settings.player_appearance.screen.section" = "屏幕";
+"ui.settings.player_appearance.screen.footer" = "决定播放器何时阻止自动锁屏。";
+"ui.settings.player_appearance.background.apple_music.footer" = "Apple Music 背景由公开的 SwiftUI 与 Metal API 实现；可选的音乐响应默认关闭，效果遵循“减少动态效果”和“调暗闪烁光线”设置。";
+"ui.settings.player_appearance.background.flowing_light.footer" = "流动光影会从封面提取颜色；100% 是增强后的流动基准。开启“重拍暗角”后会响应 Onset、Beat 与 Downbeat；效果遵循系统的“减少动态效果”和“调暗闪烁光线”设置。";
+"ui.settings.player_appearance.background.blurred_artwork.footer" = "模糊封面保留原有背景效果。背景选项会实时生效。";
+"ui.settings.player_appearance.render_quality" = "背景渲染画质";
+"ui.settings.player_appearance.render_quality.automatic" = "自动";
+"ui.settings.player_appearance.render_quality.high" = "高";
+"ui.settings.player_appearance.render_quality.standard" = "标准";
+"ui.settings.player_appearance.render_quality.low" = "低";
+"ui.settings.player_appearance.render_quality.automatic.detail" = "根据系统状态自动调整动态背景渲染分辨率与帧率，低电量或设备发热时自动降低负载。";
+"ui.settings.player_appearance.render_quality.high.detail" = "使用屏幕原生分辨率渲染动态背景，画质最细腻，GPU 占用较高。";
+"ui.settings.player_appearance.render_quality.standard.detail" = "在有界显存纹理中渲染并由 GPU 硬件平滑缩放，兼顾细腻度与续航。";
+"ui.settings.player_appearance.render_quality.low.detail" = "进一步降低背景渲染分辨率与帧率，最大程度减少发热与耗电。";

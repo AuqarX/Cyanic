@@ -30,7 +30,7 @@ final class AudioSpectrum {
     /// previous song for a moment as the new one starts. Handing the new item a
     /// fresh store leaves the old tap writing to one nobody reads, which it
     /// keeps alive on its own until it is finalized.
-    private var store = SpectrumStore()
+    private var store: SpectrumStore
     /// Posted when the effective analysis state flips (foreground ×
     /// bars visibility), so the engine chain can install or remove
     /// its mixer tap to match.
@@ -39,10 +39,35 @@ final class AudioSpectrum {
 
     private var appInForeground = true
     private var animatingBarsCount = 0
+    private var backdropObserverCount = 0
     /// Effective FFT state; mirrors the store's switch so a fresh
     /// store (created per track) inherits it.
     private var analysisEnabled = false
-    private init() {}
+    /// FFT-only effective state (foreground × bars). Kept apart
+    /// from `analysisEnabled` (which also covers backdrop
+    /// observation) so the bars' FFT gating is unchanged by the
+    /// backdrop: the FFT runs exactly when it ran before.
+    private var fftAnalysisEnabled = false
+    private var backdropAnalysisEnabled = false
+
+    /// Backdrop spectrum pipeline (MeloX's three-band envelope
+    /// follower). The analyzer outlives per-track stores, exactly
+    /// like MeloX's deck-owned analyzer; stores only feed it.
+    private let sharedSpectrum = SharedPlaybackAudioSpectrum()
+    private let backdropAnalyzer: PlaybackAudioSpectrumAnalyzer
+
+    private init() {
+        backdropAnalyzer = PlaybackAudioSpectrumAnalyzer(
+            sharedSpectrum: sharedSpectrum)
+        store = SpectrumStore(
+            fftEnabled: false,
+            backdropEnabled: false,
+            backdropAnalyzer: backdropAnalyzer)
+    }
+
+    /// Read-only access to the backdrop spectrum for the player
+    /// backdrop's per-frame reads.
+    var backdropSpectrum: SharedPlaybackAudioSpectrum { sharedSpectrum }
 
     /// FFT gate, part one: the app must be in the foreground. The
     /// bars are invisible on the lock screen, so analysis stops
@@ -62,18 +87,45 @@ final class AudioSpectrum {
         applyEffectiveAnalysisState()
     }
 
+    /// Backdrop gate: the player backdrop's audio response needs
+    /// spectrum data while it is on screen. Counted like the bars
+    /// gate so overlapping observers compose.
+    func beginBackdropObservation() {
+        backdropObserverCount += 1
+        applyEffectiveAnalysisState()
+    }
+
+    func endBackdropObservation() {
+        backdropObserverCount = max(0, backdropObserverCount - 1)
+        applyEffectiveAnalysisState()
+    }
+
     private func applyEffectiveAnalysisState() {
-        let effective = appInForeground && animatingBarsCount > 0
+        let fftEffective = appInForeground && animatingBarsCount > 0
+        let backdropEffective =
+            appInForeground && backdropObserverCount > 0
+        let effective = fftEffective || backdropEffective
+
+        // The store flags and the shared spectrum track their own
+        // gates even when the combined state doesn't flip (bars
+        // on, backdrop joins: no tap change, but the backdrop
+        // feed must start).
+        fftAnalysisEnabled = fftEffective
+        backdropAnalysisEnabled = backdropEffective
+        store.setAnalysisEnabled(fftEffective)
+        store.setBackdropEnabled(backdropEffective)
+        sharedSpectrum.setEnabled(backdropEffective)
+
         guard effective != analysisEnabled else { return }
         analysisEnabled = effective
-        store.setAnalysisEnabled(effective)
         NotificationCenter.default.post(
             name: Self.analysisStateDidChangeNotification, object: self)
     }
 
-    /// True while the FFT is actually running (foreground + bars
-    /// visible). The engine chain installs its mixer tap only
-    /// while this holds.
+    /// True while any analysis is actually running (foreground +
+    /// bars visible or backdrop observing). The engine chain
+    /// installs its mixer tap only while this holds, so the tap
+    /// now also serves the backdrop's spectrum feed.
     var isAnalysisEnabled: Bool { analysisEnabled }
 
     /// True while the tap is actually delivering samples for the current track.
@@ -124,7 +176,20 @@ final class AudioSpectrum {
     /// bars hold still instead of falling back while the answer is unknown.
     func beginPreparing() {
         tapState = .preparing
-        store = SpectrumStore(analysisEnabled: analysisEnabled)
+        // MeloX resets its analyzer on a deck switch so the new
+        // track's backdrop starts from silence instead of the
+        // previous track's envelope. The reset is posted, not
+        // applied here: the outgoing tap may still be feeding
+        // the analyzer on the audio thread, which applies the
+        // reset itself at its next buffer.
+        backdropAnalyzer.requestReset()
+        store = SpectrumStore(
+            fftEnabled: fftAnalysisEnabled,
+            backdropEnabled: backdropAnalysisEnabled,
+            backdropAnalyzer: backdropAnalyzer,
+            backdropPreparedSampleRate: store.backdropPreparedSampleRate,
+            backdropPreparedChannelCount:
+                store.backdropPreparedChannelCount)
     }
 
     /// Engine-chain twin of `makeAudioMix`: hands the AVAudioEngine mixer
@@ -134,7 +199,13 @@ final class AudioSpectrum {
     /// retained `clientInfo`; a later `beginPreparing` swaps in a new
     /// store and the old feed writes to one nobody reads.
     func makeEngineTapFeed() -> @Sendable (AVAudioPCMBuffer) -> Void {
-        let fresh = SpectrumStore(analysisEnabled: analysisEnabled)
+        let fresh = SpectrumStore(
+            fftEnabled: fftAnalysisEnabled,
+            backdropEnabled: backdropAnalysisEnabled,
+            backdropAnalyzer: backdropAnalyzer,
+            backdropPreparedSampleRate: store.backdropPreparedSampleRate,
+            backdropPreparedChannelCount:
+                store.backdropPreparedChannelCount)
         store = fresh
         tapState = .tapped
         return { buffer in fresh.processEngineBuffer(buffer) }
@@ -181,6 +252,25 @@ private final class SpectrumStore: @unchecked Sendable {
     /// EQ processing runs ahead of analysis in the tap and is
     /// unaffected.
     private let analysisEnabledFlag: UnsafeMutablePointer<Int32>
+    /// Backdrop spectrum switch (1 = feed the analyzer). Mirrors
+    /// the shared spectrum's enabled state so the audio thread
+    /// can skip the feed without touching the analyzer.
+    private let backdropEnabledFlag: UnsafeMutablePointer<Int32>
+    /// MeloX backdrop analyzer, shared across per-track stores.
+    /// Its `process` paths only touch preallocated state (see
+    /// PlaybackAudioSpectrumAnalyzer), so feeding it from the
+    /// audio thread keeps the tap's no-allocation rule.
+    private let backdropAnalyzer: PlaybackAudioSpectrumAnalyzer
+    /// Format last posted to the shared analyzer, carried
+    /// across per-track stores. Posting is allocation-free
+    /// and the audio thread applies it, but a redundant post
+    /// would still zero the follower mid-track, so posts
+    /// happen only on a real format change — an
+    /// unconditional post in `adopt` would reset the
+    /// envelope while the outgoing track's tap is still
+    /// draining into the same analyzer.
+    private(set) var backdropPreparedSampleRate: Double
+    private(set) var backdropPreparedChannelCount: Int
 
     /// Scratch buffers — preallocated because the audio thread must not malloc.
     private let window: UnsafeMutablePointer<Float>
@@ -204,14 +294,25 @@ private final class SpectrumStore: @unchecked Sendable {
     private let windowHiDB: UnsafeMutablePointer<Float>
     private let windowLoDB: UnsafeMutablePointer<Float>
 
-    init(analysisEnabled: Bool = true) {
+    init(
+        fftEnabled: Bool,
+        backdropEnabled: Bool,
+        backdropAnalyzer: PlaybackAudioSpectrumAnalyzer,
+        backdropPreparedSampleRate: Double = 0,
+        backdropPreparedChannelCount: Int = 0
+    ) {
         let n = Self.fftSize
+        self.backdropAnalyzer = backdropAnalyzer
+        self.backdropPreparedSampleRate = backdropPreparedSampleRate
+        self.backdropPreparedChannelCount = backdropPreparedChannelCount
         levels = .allocate(capacity: AudioSpectrum.bandCount)
         levels.initialize(repeating: 0, count: AudioSpectrum.bandCount)
         liveFlag = .allocate(capacity: 1)
         liveFlag.initialize(to: 0)
         analysisEnabledFlag = .allocate(capacity: 1)
-        analysisEnabledFlag.initialize(to: analysisEnabled ? 1 : 0)
+        analysisEnabledFlag.initialize(to: fftEnabled ? 1 : 0)
+        backdropEnabledFlag = .allocate(capacity: 1)
+        backdropEnabledFlag.initialize(to: backdropEnabled ? 1 : 0)
         window = .allocate(capacity: n)
         mono = .allocate(capacity: n)
         ring = .allocate(capacity: n)
@@ -241,6 +342,7 @@ private final class SpectrumStore: @unchecked Sendable {
         levels.deallocate()
         liveFlag.deallocate()
         analysisEnabledFlag.deallocate()
+        backdropEnabledFlag.deallocate()
         window.deallocate()
         mono.deallocate()
         ring.deallocate()
@@ -259,6 +361,23 @@ private final class SpectrumStore: @unchecked Sendable {
     func setAnalysisEnabled(_ enabled: Bool) {
         analysisEnabledFlag.pointee = enabled ? 1 : 0
         if !enabled { liveFlag.pointee = 0 }
+    }
+
+    func setBackdropEnabled(_ enabled: Bool) {
+        backdropEnabledFlag.pointee = enabled ? 1 : 0
+    }
+
+    private func prepareBackdropAnalyzerIfNeeded(
+        sampleRate newRate: Double, channelCount newChannelCount: Int
+    ) {
+        guard newRate != backdropPreparedSampleRate
+            || newChannelCount != backdropPreparedChannelCount else {
+            return
+        }
+        backdropPreparedSampleRate = newRate
+        backdropPreparedChannelCount = newChannelCount
+        backdropAnalyzer.requestFormat(
+            sampleRate: newRate, channelCount: newChannelCount)
     }
 
     func level(at index: Int) -> Float {
@@ -337,6 +456,12 @@ private final class SpectrumStore: @unchecked Sendable {
         sampleRate = format.mSampleRate > 0 ? format.mSampleRate : 44_100
         channelCount = max(1, Int(format.mChannelsPerFrame))
         isInterleaved = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0
+        // Posts the format to the analyzer; the audio thread
+        // applies it at its next buffer, so this callback
+        // never writes analyzer state while a draining tap
+        // is still feeding it.
+        prepareBackdropAnalyzerIfNeeded(
+            sampleRate: sampleRate, channelCount: channelCount)
 
         // Resolve each band to bin indices once, here, so the process callback
         // touches nothing but plain buffers — iterating a Swift array of tuples
@@ -416,28 +541,46 @@ private final class SpectrumStore: @unchecked Sendable {
     /// MTAudioProcessingTap path. Runs on the render thread; like
     /// `process`, it touches only preallocated buffers.
     func processEngineBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard analysisEnabledFlag.pointee != 0 else { return }
+        let fftEnabled = analysisEnabledFlag.pointee != 0
+        let backdropEnabled = backdropEnabledFlag.pointee != 0
+        guard fftEnabled || backdropEnabled else { return }
         guard buffer.frameLength > 0,
               let channels = buffer.floatChannelData else { return }
         let rate = buffer.format.sampleRate
-        if rate > 0, rate != sampleRate {
-            adoptEngineFormat(sampleRate: rate)
+        let bufferChannelCount = Int(buffer.format.channelCount)
+        // Adopt on any format drift, including the first
+        // buffer at this store's default rate (44.1 kHz
+        // stereo matches the seeded values, so rate alone
+        // would skip adoption and leave the analyzer
+        // unformatted) and channel-only changes.
+        if rate > 0,
+           rate != sampleRate
+               || bufferChannelCount != channelCount
+               || backdropPreparedSampleRate != rate
+               || backdropPreparedChannelCount
+                   != max(bufferChannelCount, 1) {
+            adoptEngineFormat(
+                sampleRate: rate,
+                channelCount: bufferChannelCount)
         }
+        if backdropEnabled {
+            backdropAnalyzer.process(buffer: buffer)
+        }
+        guard fftEnabled else { return }
         let available = Int(buffer.frameLength)
-        let channelCount = Int(buffer.format.channelCount)
         let n = Self.fftSize
         var offset = 0
         while offset + n <= available {
-            if buffer.format.isInterleaved, channelCount >= 2 {
+            if buffer.format.isInterleaved, bufferChannelCount >= 2 {
                 // Interleaved float has a single channel pointer; mix
                 // the first two channels out of the stride.
-                let base = channels[0].advanced(by: offset * channelCount)
-                vDSP_vadd(base, vDSP_Stride(channelCount),
-                          base.advanced(by: 1), vDSP_Stride(channelCount),
+                let base = channels[0].advanced(by: offset * bufferChannelCount)
+                vDSP_vadd(base, vDSP_Stride(bufferChannelCount),
+                          base.advanced(by: 1), vDSP_Stride(bufferChannelCount),
                           ring, 1, vDSP_Length(n))
                 var half: Float = 0.5
                 vDSP_vsmul(ring, 1, &half, ring, 1, vDSP_Length(n))
-            } else if channelCount >= 2 {
+            } else if bufferChannelCount >= 2 {
                 vDSP_vadd(channels[0].advanced(by: offset), 1,
                           channels[1].advanced(by: offset), 1,
                           ring, 1, vDSP_Length(n))
@@ -455,8 +598,18 @@ private final class SpectrumStore: @unchecked Sendable {
     /// Re-resolves band bins for the engine graph's sample rate (the tap
     /// path's `adopt(format:)` twin, without the ASBD channel bookkeeping
     /// the engine path does not need).
-    private func adoptEngineFormat(sampleRate newRate: Double) {
+    private func adoptEngineFormat(
+        sampleRate newRate: Double, channelCount newChannelCount: Int
+    ) {
         sampleRate = newRate
+        channelCount = max(newChannelCount, 1)
+        // Runs once per graph format change, on the render
+        // thread; posting the format is allocation-free and
+        // the analyzer applies it inside `process(buffer:)`
+        // below, never per buffer beyond the change itself.
+        prepareBackdropAnalyzerIfNeeded(
+            sampleRate: newRate,
+            channelCount: max(newChannelCount, 1))
         let binWidth = Float(sampleRate) / Float(Self.fftSize)
         for i in 0..<AudioSpectrum.bandCount {
             let band = Self.bandEdges[i]
@@ -468,8 +621,15 @@ private final class SpectrumStore: @unchecked Sendable {
     }
 
     fileprivate func process(_ bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
-        guard analysisEnabledFlag.pointee != 0 else { return }
+        let fftEnabled = analysisEnabledFlag.pointee != 0
+        let backdropEnabled = backdropEnabledFlag.pointee != 0
+        guard fftEnabled || backdropEnabled else { return }
         guard frames > 0 else { return }
+        if backdropEnabled {
+            backdropAnalyzer.process(
+                bufferList: bufferList, frameCount: frames)
+        }
+        guard fftEnabled else { return }
         let abl = UnsafeMutableAudioBufferListPointer(bufferList)
         guard let first = abl.first, let raw = first.mData else { return }
 

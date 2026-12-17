@@ -51,3 +51,10 @@ Single-column artwork/lyrics transitions adapt `MeloX/Features/Player/NowPlaying
 Page selection uses MeloX's 0.30s smooth animation, separately from the 0.48s playback/pause resize. The hidden stationary artwork-page measurement provides the large-cover destination frame while the visible details move by -300pt using 0.22s/0.07s incoming and 0.24s outgoing timing. The song header uses 40pt travel, 0.40s/0.08s incoming and 0.24s outgoing timing. Lyrics retain the 1/350/40/0 spatial spring, 0.90 hidden scale and 0.18s (0.42, 0, 0.58, 1) opacity curve. Initial lyric focus readiness gates entry at 0.07s, with a 0.35s fallback; an exit reversed within its opacity interval resumes immediately. The resident Core Text lyrics and existing controls remain in place. This adapter uses SwiftUI's interruptible resident-layer animations rather than importing MeloX's full queue transition coordinator.
 
 Kumone retains its responsive content bounds, cached artwork loader, album actions and controls. The feature applies to single-column iPhone/iPad layouts, including iPad portrait widths above 600pt. iPadOS 16 substitutes response/damping springs for unavailable smooth and duration/bounce APIs; those fallbacks are approximations. macOS and two-column player layouts keep their existing artwork behavior.
+
+The player-interface background settings and rendering (Apple Music Metal
+backdrop, flowing-light mesh gradient with beat vignette, blurred artwork),
+the three-band spectrum analysis, and the BeatNet beat analysis are ported
+from MeloX (GPL-3.0-only). The bundled BeatNetBDA Core ML model is a
+conversion of the BeatNet model by Mojtaba Heydari (CC BY 4.0); see
+BeatNet-NOTICE.md beside the model for attribution.

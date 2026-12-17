@@ -58,8 +58,19 @@ struct NowPlayingView: View {
         var id: String { rawValue }
     }
 
+    /// 重拍分析任务标识（#131，MeloX NowPlayingBeatAnalysisTaskID
+    /// 口径）：曲目/就绪/启用任一变化即重跑分析任务。
+    private struct BeatAnalysisTaskID: Equatable {
+        let songKey: String?
+        let isPlaybackReady: Bool
+        let isEnabled: Bool
+    }
+
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var settings: SettingsManager
+    /// 播放器外观设置（背景样式/常亮/暂停缩小，#131）走 MeloX
+    /// AppSettings 环境（根已注入），设置页改档即时生效。
+    @Environment(AppSettings.self) private var appSettings
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var favorites = FavoritesStore.shared
     #if os(iOS)
@@ -138,10 +149,12 @@ struct NowPlayingView: View {
                         #if os(iOS)
                         if settings.nowPlayingMode == .shelf {
                             shelfBackdrop(size: geo.size)
-                        } else if settings.nowPlayingMode == .immersive {
-                            appleMusicBackdrop(size: geo.size)
                         } else {
-                            artworkBackdrop
+                            MeloXPlayerBackgroundView(
+                                artworkImage: artworkImage,
+                                artworkKey: artworkPlaybackKey,
+                                isBehindLyrics: showLyricsOnMobile
+                            )
                         }
                         #else
                         artworkBackdrop
@@ -268,8 +281,12 @@ struct NowPlayingView: View {
         #endif
         // 嵌入 iPad 右栏时不强制整窗深色，否则左侧功能栏会跟着一起变暗。
         .preferredColorScheme(embedded ? nil : .dark)
+        .keepsScreenAwake(keepsPlayerScreenAwake)
         .task(id: player.currentTrack?.playbackKey) {
             await loadArtwork()
+        }
+        .task(id: beatAnalysisTaskID) {
+            await loadBeatTimeline()
         }
         #if os(iOS)
         .onAppear {
@@ -439,6 +456,46 @@ struct NowPlayingView: View {
         return player.lyricsStore.isLoading // still loading — keep layout stable
     }
 
+    /// 屏幕常亮（#131）：按 AppSettings 的 PlayerScreenAwakeMode
+    /// 决定本页当前是否阻止自动锁屏，经 ScreenAwakeCoordinator
+    /// 汇总（不可见/非活跃时自动释放）。
+    @MainActor
+    private var keepsPlayerScreenAwake: Bool {
+        switch appSettings.playerScreenAwakeMode {
+        case .disabled:
+            false
+        case .player:
+            true
+        case .lyrics:
+            showLyricsOnMobile
+        case .hiddenLyricsInterface:
+            showLyricsOnMobile && controlsHidden
+        }
+    }
+
+    @MainActor
+    private var beatAnalysisTaskID: BeatAnalysisTaskID {
+        BeatAnalysisTaskID(
+            songKey: player.currentTrack?.playbackKey,
+            isPlaybackReady: !player.isBuffering,
+            isEnabled: appSettings.playerBackgroundStyle == .flowingLight
+                && appSettings.playerBackgroundBeatEffectsEnabled
+        )
+    }
+
+    @MainActor
+    private func loadBeatTimeline() async {
+        let taskID = beatAnalysisTaskID
+        guard taskID.isEnabled else {
+            player.meloPlayerStore.clearCurrentSongBeatAnalysis()
+            return
+        }
+        guard taskID.isPlaybackReady, taskID.songKey != nil else {
+            return
+        }
+        await player.meloPlayerStore.analyzeCurrentSongBeats()
+    }
+
     private func close() {
         #if os(iOS)
         if let dismissNowPlayingAction {
@@ -467,31 +524,48 @@ struct NowPlayingView: View {
 
     // MARK: - Backdrop
 
+    #if os(iOS)
+    /// 壁纸同步到播放页的有效值，与设置页合并开关的
+    /// 读取口径一致：动态壁纸启用时以动态的同步值为
+    /// 准，否则以静态壁纸的为准。背景判定走有效值，
+    /// 存量数据（动态关同步、静态开同步）下开关显示
+    /// 关时静态壁纸也不再同步进来。
+    private var effectiveWallpaperSyncToPlayer: Bool {
+        dynamicWallpaper.isEnabled
+            ? dynamicWallpaper.syncToPlayer
+            : backgroundStore.syncToPlayer
+    }
+    #endif
+
     private var backdrop: some View {
-        // GeometryReader 取全屏尺寸供模糊背景降采样
-        // 栅格化（#112，MeloX 同法）：先在小尺寸上模糊
-        // 再放大，避免全屏 blur 在 zoom 形变中逐帧重滤。
-        GeometryReader { proxy in
+        // 非嵌入背景优先级（#131）：动态壁纸（同步到播放页）>
+        // 静态壁纸（同步到播放页）> MeloX 播放器背景；
+        // macOS 保持取色渐变 artworkBackdrop 不变。
+        GeometryReader { _ in
             ZStack {
                 Color.black
     #if os(iOS)
-                if dynamicWallpaper.isEnabled, dynamicWallpaper.syncToPlayer {
+                if dynamicWallpaper.isEnabled, effectiveWallpaperSyncToPlayer {
                     MoumusicDynamicWallpaperView(
                         kind: dynamicWallpaper.kind,
                         speed: dynamicWallpaper.speed,
                         intensity: dynamicWallpaper.intensity
                     )
                     .overlay(Color.black.opacity(0.18).ignoresSafeArea())
-                } else if backgroundStore.syncToPlayer, let image = backgroundStore.image(for: colorScheme) {
+                } else if !dynamicWallpaper.isEnabled, effectiveWallpaperSyncToPlayer, let image = backgroundStore.image(for: colorScheme) {
                     MoumusicWallpaperView(
                         image: image,
                         blurRadius: backgroundStore.blurRadius,
                         dimAmount: 0.32
                     )
-                } else if settings.nowPlayingMode == .immersive {
-                    appleMusicBackdrop(size: proxy.size)
                 } else {
-                    artworkBackdrop
+                    // 壁纸同步关闭时走 MeloX 播放器背景（#131）：
+                    // 样式/画质/动态/响应全部由 AppSettings 驱动。
+                    MeloXPlayerBackgroundView(
+                        artworkImage: artworkImage,
+                        artworkKey: artworkPlaybackKey,
+                        isBehindLyrics: showLyricsOnMobile
+                    )
                 }
     #else
                 artworkBackdrop
@@ -570,41 +644,6 @@ struct NowPlayingView: View {
                 startPoint: .top, endPoint: .bottom
             )
         }
-    }
-
-    /// Apple Music/AMLL 背景：封面大幅模糊延展铺满整页
-    /// （官方同款氛围），再压纵向暗渐变保证文字可读；
-    /// 无封面时回退到取色渐变。
-    private func appleMusicBackdrop(size: CGSize) -> some View {
-        #if os(iOS)
-        let isLight = colorScheme == .light
-        #else
-        let isLight = false
-        #endif
-        return ZStack {
-            isLight ? Color(white: 0.30) : Color.black
-            if let artworkImage {
-                blurredArtworkLayer(
-                    image: artworkImage,
-                    size: size,
-                    blurRadius: 60,
-                    saturation: 1.25,
-                    scale: 1.25
-                )
-                .opacity(isLight ? 0.55 : 0.95)
-            } else {
-                LinearGradient(
-                    colors: [colors.primary, colors.secondary],
-                    startPoint: .topLeading, endPoint: .bottomTrailing
-                )
-            }
-            LinearGradient(
-                colors: [.black.opacity(0.10), .black.opacity(0.22), .black.opacity(0.45)],
-                startPoint: .top, endPoint: .bottom
-            )
-        }
-        .clipped()
-        .ignoresSafeArea()
     }
 
     /// 唱片架背景：像网页预览一样，用当前封面做大幅模糊底图，
@@ -1276,7 +1315,7 @@ struct NowPlayingView: View {
                 wide: shelfIsPad && fillsWindow,
                 landscape: size.width > size.height,
                 isPad: shelfIsPad,
-                centerCoverScale: player.isPlaying ? 1 : 0.733,
+                centerCoverScale: player.isPlaying || !appSettings.shrinksPausedArtwork ? 1 : 0.733,
                 onSelect: player.playQueueIndex,
                 onFocus: { index in
                     if shelfFocus != index { shelfFocus = index }
@@ -1514,7 +1553,7 @@ struct NowPlayingView: View {
                 wide: shelfIsPad && fillsWindow,
                 landscape: size.width > size.height,
                 isPad: shelfIsPad,
-                centerCoverScale: player.isPlaying ? 1 : 0.733,
+                centerCoverScale: player.isPlaying || !appSettings.shrinksPausedArtwork ? 1 : 0.733,
                 onSelect: player.playQueueIndex,
                 onFocus: { index in
                     if shelfFocus != index { shelfFocus = index }
@@ -1669,8 +1708,9 @@ struct NowPlayingView: View {
                     // 唱盘本体（zoom 形变由系统以迷你栏
                     // 封面为源缩放本页，唱盘随页呈现）。
                     .frame(maxWidth: .infinity)
-                    .scaleEffect(player.isPlaying ? 1 : 0.733)
+                    .scaleEffect(player.isPlaying || !appSettings.shrinksPausedArtwork ? 1 : 0.733)
                     .animation(.spring(response: 0.45, dampingFraction: 0.78), value: player.isPlaying)
+                    .animation(.spring(response: 0.45, dampingFraction: 0.78), value: appSettings.shrinksPausedArtwork)
                     .matchedGeometryEffect(id: "vinylArtwork", in: vinylMorphNamespace)
                     .modifier(measureHeight(.vinylTurntable))
                     Spacer(minLength: 0)
@@ -1765,13 +1805,14 @@ struct NowPlayingView: View {
     /// 控件居中，音量条，底部功能行（歌词、评论、AirPlay、
     /// 队列）。点封面或底部歌词按钮进入现有歌词视图，歌词态
     /// 封面缩到歌名行左侧（官方同款形变），点小封面返回大
-    /// 封面。背景为封面模糊延展（见 appleMusicBackdrop）。
+    /// 封面。背景为 MeloX 播放器背景（见 MeloXPlayerBackgroundView）。
     /// 下滑/左边缘侧滑收回、控件静置自动收起、点歌手名进
     /// 歌手页均沿用原机制。
     private func appleMusicCompactLayout(size: CGSize) -> some View {
         let contentWidth = max(size.width - 48, 0)
         // 官方量测：播放态封面宽 = 屏宽×0.853（440pt 屏 375pt），
-        // 暂停态为其 0.733 倍绕中心缩放；屏高不足时按
+        // 暂停态为其 0.733 倍绕中心缩放（暂停缩小关闭时不缩，
+        // #131）；屏高不足时按
         // 「封面底边→歌名块顶边 42pt」等比收（歌名以下锚定）。
         let topInsetForArtwork = NowPlayingPresentationMetrics.immersiveHeaderTopInset
         let controlsHeightForArtwork = measuredHeight(.appleMusicControls, fallback: 270)
@@ -1982,8 +2023,9 @@ struct NowPlayingView: View {
         // response 0.45 / damping 0.78，放大带一次过冲。
         // 尺寸状态与队列形变（帧插值）正交叠乘，形变中
         // 点播放/暂停只改缩放目标、不跳变。
-        .scaleEffect(isExpanded && !player.isPlaying ? 0.733 : 1)
+        .scaleEffect(isExpanded && !player.isPlaying && appSettings.shrinksPausedArtwork ? 0.733 : 1)
         .animation(.spring(response: 0.45, dampingFraction: 0.78), value: player.isPlaying)
+        .animation(.spring(response: 0.45, dampingFraction: 0.78), value: appSettings.shrinksPausedArtwork)
         .animation(ImmersiveArtworkTransition.animation, value: isExpanded)
     }
 
@@ -2095,9 +2137,11 @@ struct NowPlayingView: View {
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
-        // 与沉浸封面同口径：播放全尺寸、暂停约 0.78 倍。
-        .scaleEffect(player.isPlaying ? 1 : 0.78)
+        // 与沉浸封面同口径：播放全尺寸、暂停约 0.78 倍
+        // （暂停缩小关闭时保持全尺寸，#131）。
+        .scaleEffect(player.isPlaying || !appSettings.shrinksPausedArtwork ? 1 : 0.78)
         .animation(AppAnimation.bouncy, value: player.isPlaying)
+        .animation(AppAnimation.bouncy, value: appSettings.shrinksPausedArtwork)
         #if os(iOS)
         .moumusicPlayerLayout(playerLayout.entry(for: .artwork, mode: settings.nowPlayingMode))
         #endif
@@ -3156,6 +3200,13 @@ private struct CompactVolumeControl: View {
             // 官方同款：AirPlay 在音量行右端。
             RoutePickerButton(diameter: 44, glyphSize: 20)
         }
+        // 行高钉死 44（与 AirPlay 圆钮直径一致，即改前
+        // HStack 的实际高度，静止位置不变）：音量行高度
+        // 不再随 MPVolumeView 的内在尺寸协商浮动，控件簇
+        // 实测高度在播放/暂停、队列开合、控件收起/恢复
+        // 各状态下恒定，封面缩放动画与实测高度反馈环都
+        // 牵动不到音量条的位置与几何。
+        .frame(height: 44)
         .foregroundStyle(.white.opacity(0.65))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("系统音量")
@@ -3229,16 +3280,52 @@ private struct CompactVolumeControl: View {
 
 #if os(iOS)
 /// MPVolumeView keeps its slider near the top of its bounds, so next to the speaker icons the track sat higher
-/// than their centre line. Keep the slider spanning the full width and vertically centred.
+/// than their centre line. Pin the slider to the full bounds on every layout pass: a UISlider centres its
+/// track and thumb vertically inside its own bounds, so a full-bounds slider puts the track centre exactly
+/// on this view's centre line — the same line the speaker icons and the AirPlay button are centred on.
+/// The previous version only centred the slider's own (system-chosen) height and only looked for the slider
+/// among direct subviews; when the slider was not a direct subview (iOS 26 MPVolumeView internals) the
+/// centring silently did nothing and the track stayed at MPVolumeView's top placement, 11pt above the icons
+/// (measured on device, 2026-12-17). Play/pause toggles surfaced it because they re-render the player page
+/// and cycle the controls cluster, and MPVolumeView re-lays its slider out for route/volume state changes.
 private final class CenteredVolumeView: MPVolumeView {
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard let slider = subviews.compactMap({ $0 as? UISlider }).first else { return }
-        var frame = slider.frame
-        frame.origin.x = 0
-        frame.size.width = bounds.width
-        frame.origin.y = ((bounds.height - frame.height) / 2).rounded()
-        slider.frame = frame
+        guard bounds.width > 0, bounds.height > 0,
+              let slider = Self.volumeSlider(in: self),
+              let sliderSuperview = slider.superview else { return }
+        // Convert this view's bounds into the slider's superview
+        // coordinates so the pin stays correct whether the slider
+        // is a direct subview or nested in an internal container.
+        let target = sliderSuperview.convert(bounds, from: self)
+        if slider.frame != target {
+            slider.frame = target
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // MPVolumeView re-lays its slider out when it enters a
+        // window and when the audio route changes; force one
+        // more layout pass so the full-bounds pin is re-applied
+        // after any such internal rearrangement.
+        setNeedsLayout()
+    }
+
+    /// Finds the volume slider anywhere in the subtree. The
+    /// slider's depth inside MPVolumeView is not a public
+    /// contract and changed across system versions, so a
+    /// direct-subview lookup is not reliable.
+    static func volumeSlider(in view: UIView) -> UISlider? {
+        for subview in view.subviews {
+            if let slider = subview as? UISlider {
+                return slider
+            }
+            if let slider = volumeSlider(in: subview) {
+                return slider
+            }
+        }
+        return nil
     }
 }
 
@@ -3247,6 +3334,11 @@ private struct MPSystemVolumeSlider: UIViewRepresentable {
 
     final class Coordinator: NSObject {
         var onInteraction: (() -> Void)?
+        /// Identity of the slider instance already styled and
+        /// wired, so styling is applied exactly once per slider
+        /// even when MPVolumeView builds its slider lazily or
+        /// replaces it after a route change.
+        var styledSliderID: ObjectIdentifier?
         @objc func sliderTouched() { onInteraction?() }
     }
 
@@ -3261,21 +3353,56 @@ private struct MPSystemVolumeSlider: UIViewRepresentable {
         view.showsRouteButton = false
         view.showsVolumeSlider = true
         view.tintColor = .white
-        if let slider = view.subviews.compactMap({ $0 as? UISlider }).first {
-            slider.minimumTrackTintColor = .white
-            slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.28)
-            slider.accessibilityLabel = "系统音量"
-            slider.addTarget(
-                context.coordinator,
-                action: #selector(Coordinator.sliderTouched),
-                for: [.touchDown, .valueChanged]
-            )
-        }
+        styleSliderIfNeeded(in: view, coordinator: context.coordinator)
         return view
     }
 
     func updateUIView(_ uiView: MPVolumeView, context: Context) {
         context.coordinator.onInteraction = onInteraction
+        // The slider may only appear (or be replaced) after the
+        // view enters a window or the route changes; re-check
+        // on every SwiftUI update so styling and the touch
+        // target are never silently missing.
+        styleSliderIfNeeded(in: uiView, coordinator: context.coordinator)
+        // Re-assert the layout pass that pins the slider to the
+        // full bounds, so no internal MPVolumeView rearrangement
+        // between updates can leave the track off-centre.
+        uiView.setNeedsLayout()
+    }
+
+    /// Pins the representable's size to SwiftUI's proposal
+    /// (height 40 from the caller's frame) instead of letting
+    /// MPVolumeView's intrinsic size — which varies with its
+    /// internal route/slider state — negotiate the height.
+    /// With a constant bounds height the slider's track and
+    /// thumb geometry are identical in every player state.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: MPVolumeView, context: Context) -> CGSize? {
+        var width: CGFloat = 120
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            width = proposedWidth
+        } else if uiView.intrinsicContentSize.width > 0 {
+            width = uiView.intrinsicContentSize.width
+        }
+        var height: CGFloat = 40
+        if let proposedHeight = proposal.height, proposedHeight.isFinite {
+            height = proposedHeight
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    private func styleSliderIfNeeded(in view: MPVolumeView, coordinator: Coordinator) {
+        guard let slider = CenteredVolumeView.volumeSlider(in: view) else { return }
+        let sliderID = ObjectIdentifier(slider)
+        guard coordinator.styledSliderID != sliderID else { return }
+        coordinator.styledSliderID = sliderID
+        slider.minimumTrackTintColor = .white
+        slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.28)
+        slider.accessibilityLabel = "系统音量"
+        slider.addTarget(
+            coordinator,
+            action: #selector(Coordinator.sliderTouched),
+            for: [.touchDown, .valueChanged]
+        )
     }
 }
 #endif

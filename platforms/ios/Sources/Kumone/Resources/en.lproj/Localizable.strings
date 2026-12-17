@@ -314,3 +314,35 @@
 "不循环" = "Off";
 "列表循环" = "Repeat All";
 "单曲循环" = "Repeat One";
+
+/* Player appearance (#131): background, artwork shrink, screen awake */
+"ui.common.off" = "Off";
+"ui.settings.player_background.apple_music" = "Apple Music";
+"ui.settings.player_background.flowing_light" = "Flowing Light";
+"ui.settings.player_background.blurred_artwork" = "Blurred Artwork";
+"ui.settings.screen_awake.player" = "Keep Player Awake";
+"ui.settings.screen_awake.lyrics" = "Keep Lyrics Awake";
+"ui.settings.screen_awake.hidden_lyrics_ui" = "Keep Awake When Lyrics UI Is Hidden";
+"ui.settings.player_appearance.background_style" = "Background Style";
+"ui.settings.player_appearance.saturation" = "Background Color";
+"ui.settings.player_appearance.motion_speed" = "Motion Speed";
+"ui.settings.player_appearance.beat_vignette" = "Beat Vignette";
+"ui.settings.player_appearance.audio_response" = "Respond to Music";
+"ui.settings.player_appearance.blur" = "Background Blur";
+"ui.settings.player_appearance.shrink_paused_artwork" = "Shrink Artwork When Paused";
+"ui.settings.player_appearance.background.section" = "Background & Artwork";
+"ui.settings.player_appearance.screen_awake" = "Keep Screen Awake";
+"ui.settings.player_appearance.screen.section" = "Screen";
+"ui.settings.player_appearance.screen.footer" = "Controls when the player prevents auto-lock.";
+"ui.settings.player_appearance.background.apple_music.footer" = "The Apple Music background uses public SwiftUI and Metal APIs. Optional music response is off by default and respects Reduce Motion and Dim Flashing Lights.";
+"ui.settings.player_appearance.background.flowing_light.footer" = "Flowing Light extracts colors from the artwork. 100% is the enhanced motion baseline. Beat Vignette reacts to detected onsets, beats, and downbeats, and respects Reduce Motion and Dim Flashing Lights.";
+"ui.settings.player_appearance.background.blurred_artwork.footer" = "Blurred Artwork preserves the original background effect. Background options update immediately.";
+"ui.settings.player_appearance.render_quality" = "Background Render Quality";
+"ui.settings.player_appearance.render_quality.automatic" = "Automatic";
+"ui.settings.player_appearance.render_quality.high" = "High";
+"ui.settings.player_appearance.render_quality.standard" = "Standard";
+"ui.settings.player_appearance.render_quality.low" = "Low";
+"ui.settings.player_appearance.render_quality.automatic.detail" = "Adapts dynamic background resolution and frame rate to system conditions, lowering GPU load in Low Power Mode or under thermal pressure.";
+"ui.settings.player_appearance.render_quality.high.detail" = "Renders the dynamic background at native screen resolution for maximum crispness and higher GPU usage.";
+"ui.settings.player_appearance.render_quality.standard.detail" = "Renders into a bounded GPU surface with hardware upscaling for a balance of smoothness and battery life.";
+"ui.settings.player_appearance.render_quality.low.detail" = "Uses a lower render resolution and frame rate to minimize heat and battery drain.";

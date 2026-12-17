@@ -42,6 +42,10 @@ struct SettingsSheetView: View {
 
 struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsManager
+    /// 播放器外观设置（背景/常亮/暂停缩小，#131）走 MeloX AppSettings，
+    /// 与歌词设置同源；根（iOS IOSMainWindow / 设置 sheet，macOS App 根）
+    /// 已注入 AppSettings.shared。
+    @Environment(AppSettings.self) private var appSettings
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var account = AccountStore.shared
 #if os(iOS)
@@ -465,7 +469,8 @@ struct SettingsView: View {
             playbackBehaviorGroup
         case .playerInterface:
             playerInterfaceGroup
-            wallpaperGroup
+            playerBackgroundGroup
+            playerScreenGroup
         case .lyrics, .systemLyrics, .floatingLyrics:
             // iOS 上由 settingsDetailPage 直接呈现 MeloX 页；
             // 此处仅 macOS 内联占位。
@@ -483,6 +488,7 @@ struct SettingsView: View {
             pageAndTabBarGroup
         case .general:
             generalGroup
+            wallpaperGroup
         case .about:
             aboutGroup
         }
@@ -877,6 +883,170 @@ struct SettingsView: View {
         }
     }
 
+    /// 播放器背景与封面（#131，MeloX PlayerAppearanceSettingsView
+    /// 背景分区）：样式/色彩/画质/动态速度/音乐响应/模糊/暂停缩小
+    /// 全部绑定 AppSettings，播放页背景实时生效。
+    private var playerBackgroundGroup: some View {
+        settingsGroupCard("背景与封面") {
+#if os(iOS)
+            playerBackgroundControls
+#else
+            Text("播放器背景设置在 iOS 上提供。")
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
+#endif
+        }
+    }
+
+#if os(iOS)
+    @ViewBuilder
+    private var playerBackgroundControls: some View {
+        @Bindable var appSettings = appSettings
+        Picker("背景样式", selection: $appSettings.playerBackgroundStyle) {
+            ForEach(PlayerBackgroundStyle.allCases) { style in
+                Text(style.title).tag(style)
+            }
+        }
+        .pickerStyle(.menu)
+        .settingFeedback(of: appSettings.playerBackgroundStyle, message: { (style: PlayerBackgroundStyle) in
+            "背景样式已切换为\(style.title)"
+        })
+        playerBackgroundSlider(
+            title: "背景色彩",
+            value: $appSettings.playerBackgroundSaturation,
+            range: AppSettings.playerBackgroundSaturationRange,
+            step: 0.05,
+            valueText: "\(Int((appSettings.playerBackgroundSaturation * 100).rounded()))%",
+            feedback: {
+                "背景色彩已调整为 \(Int((appSettings.playerBackgroundSaturation * 100).rounded()))%"
+            }
+        )
+        if appSettings.playerBackgroundStyle != .blurredArtwork {
+            Picker("背景渲染画质", selection: $appSettings.playerBackgroundRenderQuality) {
+                ForEach(PlayerBackgroundRenderQuality.allCases) { quality in
+                    Text(quality.title).tag(quality)
+                }
+            }
+            .pickerStyle(.menu)
+            .settingFeedback(of: appSettings.playerBackgroundRenderQuality, message: { (quality: PlayerBackgroundRenderQuality) in
+                "背景渲染画质已切换为\(quality.title)"
+            })
+            Text(appSettings.playerBackgroundRenderQuality.detail)
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            playerBackgroundSlider(
+                title: "动态速度",
+                value: $appSettings.playerBackgroundMotionIntensity,
+                range: AppSettings.playerBackgroundMotionIntensityRange,
+                step: 0.1,
+                valueText: "\(Int((appSettings.playerBackgroundMotionIntensity * 100).rounded()))%",
+                feedback: {
+                    "动态速度已调整为 \(Int((appSettings.playerBackgroundMotionIntensity * 100).rounded()))%"
+                }
+            )
+            if appSettings.playerBackgroundStyle == .flowingLight {
+                Toggle("重拍暗角", isOn: $appSettings.playerBackgroundBeatEffectsEnabled)
+                    .settingFeedback(of: appSettings.playerBackgroundBeatEffectsEnabled, name: "重拍暗角")
+            } else {
+                Toggle("随音乐响应", isOn: $appSettings.playerBackgroundAudioResponseEnabled)
+                    .settingFeedback(of: appSettings.playerBackgroundAudioResponseEnabled, name: "随音乐响应")
+            }
+        } else {
+            playerBackgroundSlider(
+                title: "背景模糊",
+                value: $appSettings.playerBackgroundBlur,
+                range: AppSettings.playerBackgroundBlurRange,
+                step: 5,
+                valueText: "\(Int(appSettings.playerBackgroundBlur.rounded()))",
+                feedback: {
+                    "背景模糊已调整为 \(Int(appSettings.playerBackgroundBlur.rounded()))"
+                }
+            )
+        }
+        Toggle("暂停时缩小封面", isOn: $appSettings.shrinksPausedArtwork)
+            .settingFeedback(of: appSettings.shrinksPausedArtwork, name: "暂停时缩小封面")
+        Text(playerBackgroundFooter)
+            .font(AppFont.font(.caption))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @MainActor
+    private var playerBackgroundFooter: String {
+        switch appSettings.playerBackgroundStyle {
+        case .appleMusicBackdrop:
+            L10n.string("ui.settings.player_appearance.background.apple_music.footer")
+        case .flowingLight:
+            L10n.string("ui.settings.player_appearance.background.flowing_light.footer")
+        case .blurredArtwork:
+            L10n.string("ui.settings.player_appearance.background.blurred_artwork.footer")
+        }
+    }
+
+    /// 背景数值滑杆行：形态照壁纸显示强度行（标题 + Slider +
+    /// 右侧值），松手时带值反馈。
+    private func playerBackgroundSlider(
+        title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        step: Double,
+        valueText: String,
+        feedback: @escaping () -> String
+    ) -> some View {
+        HStack {
+            Text(title)
+            Slider(value: value, in: range, step: step, onEditingChanged: { editing in
+                guard !editing else { return }
+                FeedbackCenter.shared.show(feedback(), kind: .success)
+            })
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityValue(Text(verbatim: valueText))
+            Text(valueText)
+                .font(AppFont.font(.caption).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 48, alignment: .trailing)
+        }
+    }
+#endif
+
+    /// 屏幕常亮（#131，MeloX PlayerAppearanceSettingsView 屏幕分区）：
+    /// 四档 PlayerScreenAwakeMode，播放页经 ScreenAwakeCoordinator 生效。
+    private var playerScreenGroup: some View {
+        settingsGroupCard("屏幕") {
+#if os(iOS)
+            playerScreenControls
+#else
+            Text("屏幕常亮设置在 iOS 上提供。")
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
+#endif
+        }
+    }
+
+#if os(iOS)
+    @ViewBuilder
+    private var playerScreenControls: some View {
+        @Bindable var appSettings = appSettings
+        Picker("屏幕常亮", selection: $appSettings.playerScreenAwakeMode) {
+            ForEach(PlayerScreenAwakeMode.allCases) { mode in
+                Text(mode.title).tag(mode)
+            }
+        }
+        .pickerStyle(.menu)
+        .settingFeedback(of: appSettings.playerScreenAwakeMode, message: { (mode: PlayerScreenAwakeMode) in
+            "屏幕常亮已切换为\(mode.title)"
+        })
+        // MeloX 脚注后半句指向横屏天际歌词的独立常亮设置；Cyanic
+        // 无天际（构建排除 Skyline）且横屏歌词无独立常亮设置，
+        // 故脚注只保留前半句（L10n 同键已同口径）。
+        Text(L10n.string("ui.settings.player_appearance.screen.footer"))
+            .font(AppFont.font(.caption))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+#endif
+
     private var wallpaperGroup: some View {
         settingsGroupCard("壁纸") {
 #if os(iOS)
@@ -1254,6 +1424,10 @@ struct SettingsView: View {
                     FeedbackCenter.shared.show("语言将在重新打开 App 后生效", kind: .info)
                 }
             }
+            Text("切换后重新打开 App 生效；跟随系统时使用系统语言。仅界面文案随语言变化，歌曲与歌词内容不受影响。")
+                .font(AppFont.font(.caption))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     Image(systemName: "textformat")
@@ -1366,7 +1540,8 @@ struct SettingsView: View {
         settings.lockScreenImmersiveArtwork = true
         settings.lockScreenAnimatedArtworkAutoPlay = true
         settings.lockScreenAnimatedArtworkLowResolution = false
-        // 歌词设置已换 MeloX AppSettings，统一走其重置入口。
+        // 歌词设置已换 MeloX AppSettings，统一走其重置入口；
+        // 播放器背景/常亮/暂停缩小（#131）同在该入口内重置。
         AppSettings.shared.resetLyrics()
 #endif
         settings.enableUnblock = false
@@ -1460,7 +1635,9 @@ struct SettingsView: View {
         "播放与音频": "播放来源 第三方音源 回退 切换平台 均衡器 声道 人声分离 会员 vip 降级",
         "音质选择": "音质 期望音质 播放音质 无线 蜂窝 网络 wifi 总是最高 母带 无损",
         "播放行为": "与其他音频同时播放 淡入淡出 启动自动播放 断点续播 耳机暂停 迷你播放器 滑动切歌 睡眠 定时",
-        "播放器界面": "播放器模式 播放器样式 Apple Music AMLL 唱片模式 唱片架 布局 封面 歌词布局",
+        "播放器界面": "播放器模式 播放器样式 Apple Music AMLL 唱片模式 唱片架 布局 封面 歌词布局 背景 屏幕常亮 饱和度 色彩 渲染画质 动态速度 暂停缩小",
+        "背景与封面": "背景 封面 模糊 色彩 饱和度 渲染画质 动态速度 流动光影 重拍 暗角 音乐响应 暂停缩小 Apple Music",
+        "屏幕": "屏幕常亮 自动锁屏 锁屏",
         "壁纸": "动态壁纸 自定义壁纸 图片背景 背景 同步 模糊 metal 流体 云层",
         "歌词": "样式 逐字 翻译 注音 偏移 提前 同步 来源 amll qq 自定义 悬浮窗 实时活动 通知 外观 内容 交互 动画 字号 字重 刷新率 跟随 对唱 长按 辉光 间奏 melisma",
         "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态封面 动态效果 低分辨率",
@@ -1469,7 +1646,7 @@ struct SettingsView: View {
         "存储管理": "缓存 清理 下载 空间",
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
         "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能 我的页 沉浸 背景 封面",
-        "通用": "主题 深色 浅色 外观 强调色 颜色 语言 字体 性能 发热 耗电 电池",
+        "通用": "主题 深色 浅色 外观 强调色 颜色 语言 字体 性能 发热 耗电 电池 壁纸 动态壁纸",
         "关于 Cyanic": "Cyanic Echo Music 版本 崩溃 卡死 免责声明 运行环境 诊断 日志"
     ]
 
@@ -1536,14 +1713,14 @@ struct SettingsView: View {
         var summary: String {
             switch self {
             case .playbackAudio: return "播放来源、音质、均衡器与人声分离"
-            case .playerInterface: return "播放器模式、壁纸"
+            case .playerInterface: return "播放器模式、背景与屏幕常亮"
             case .lyrics: return "外观、内容、交互与动画"
             case .systemLyrics: return "锁屏与控制中心歌词、实时活动与通知"
             case .floatingLyrics: return "画中画悬浮歌词的显示与字号"
             case .plugins: return "LX 音源设置"
             case .storage: return "缓存、下载与数据备份"
             case .pageAndTabBar: return "底栏、液态模式与刷新率"
-            case .general: return "主题、强调色、语言与字体"
+            case .general: return "主题、强调色、语言、字体与壁纸"
             case .about: return "版本与诊断日志"
             }
         }
@@ -1551,14 +1728,14 @@ struct SettingsView: View {
         var groups: [String] {
             switch self {
             case .playbackAudio: return ["播放与音频", "音质选择", "播放行为"]
-            case .playerInterface: return ["播放器界面", "壁纸"]
+            case .playerInterface: return ["播放器界面", "背景与封面", "屏幕"]
             case .lyrics: return ["歌词"]
             case .systemLyrics: return ["系统歌词显示"]
             case .floatingLyrics: return ["悬浮窗歌词"]
             case .plugins: return ["音乐插件源"]
             case .storage: return ["存储管理", "数据备份与恢复"]
             case .pageAndTabBar: return ["页面与标签栏"]
-            case .general: return ["通用"]
+            case .general: return ["通用", "壁纸"]
             case .about: return ["关于 Cyanic"]
             }
         }

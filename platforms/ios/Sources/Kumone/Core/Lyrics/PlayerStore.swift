@@ -22,6 +22,20 @@ final class PlayerStore {
     private(set) var duration: TimeInterval = 0
     private(set) var currentSong: Song?
     private(set) var seekRevision = 0
+    /// Beat timeline for the current song, feeding the flowing
+    /// light backdrop's rhythmic vignette. Nil until
+    /// `analyzeCurrentSongBeats()` lands a result for the
+    /// current track.
+    private(set) var currentBeatTimeline: PlaybackBeatTimeline?
+
+    @ObservationIgnored
+    private var beatAnalysisGeneration = 0
+    @ObservationIgnored
+    private var isAnalyzingBeats = false
+    @ObservationIgnored
+    private var analyzedBeatSongKey: String?
+    @ObservationIgnored
+    private var beatTrackKey: String?
 
     @ObservationIgnored
     private let service: PlayerService
@@ -44,6 +58,7 @@ final class PlayerStore {
             track: service.currentTrack,
             neteaseID: service.resolvedNeteaseLyricID
         )
+        beatTrackKey = service.currentTrack?.playbackKey
 
         service.clock.$progress
             .receive(on: DispatchQueue.main)
@@ -95,10 +110,19 @@ final class PlayerStore {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] track, neteaseID in
                 MainActor.assumeIsolated {
-                    self?.currentSong = Self.makeSong(
+                    guard let self else { return }
+                    self.currentSong = Self.makeSong(
                         track: track,
                         neteaseID: neteaseID
                     )
+                    // A new track invalidates the old beat
+                    // timeline; bumping the generation also
+                    // discards any analysis still in flight for
+                    // the previous song.
+                    if track?.playbackKey != self.beatTrackKey {
+                        self.beatTrackKey = track?.playbackKey
+                        self.resetBeatAnalysis()
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -129,6 +153,107 @@ final class PlayerStore {
 
     func togglePlayback() {
         service.togglePlayPause()
+    }
+
+    // MARK: - Backdrop audio spectrum
+
+    /// Latest three-band spectrum snapshot for the player
+    /// backdrop. Reads the lock-free shared spectrum directly;
+    /// publishing happens on the audio thread only while a
+    /// backdrop observation is active.
+    var currentAudioSpectrum: PlaybackAudioSpectrumSnapshot {
+        AudioSpectrum.shared.backdropSpectrum.snapshot()
+    }
+
+    func beginAudioSpectrumObservation() {
+        AudioSpectrum.shared.beginBackdropObservation()
+    }
+
+    func endAudioSpectrumObservation() {
+        AudioSpectrum.shared.endBackdropObservation()
+    }
+
+    // MARK: - Beat analysis
+
+    /// Analyzes the current song's beats for the flowing light
+    /// backdrop. Generation-guarded like MeloX's
+    /// `analyzeCurrentSongBeats`: a track change or a clear
+    /// bumps the generation and any in-flight result for the old
+    /// song is discarded. No track or no resolved source URL
+    /// leaves the timeline nil, silently.
+    func analyzeCurrentSongBeats() async {
+        guard let song = currentSong,
+              !song.isPodcastProgram,
+              let songKey = service.currentTrack?.playbackKey,
+              let sourceURL = service.currentAudioSourceURL else {
+            currentBeatTimeline = nil
+            return
+        }
+        if currentBeatTimeline != nil,
+           analyzedBeatSongKey == songKey {
+            return
+        }
+        guard !isAnalyzingBeats else { return }
+
+        let analysisDuration = max(
+            duration,
+            TimeInterval(song.durationMS) / 1_000
+        )
+        // Duration not known yet: analyzing now would decode
+        // a truncated, zero-padded segment and cache it as
+        // this song's beats. Return without marking the song
+        // analyzed so a later call (once the duration lands)
+        // retries for real.
+        guard analysisDuration > 0 else { return }
+
+        beatAnalysisGeneration += 1
+        let generation = beatAnalysisGeneration
+        isAnalyzingBeats = true
+        defer {
+            if generation == beatAnalysisGeneration {
+                isAnalyzingBeats = false
+            }
+        }
+
+        do {
+            let timeline = try await BeatAnalysisService.shared.analyze(
+                songKey: songKey,
+                sourceURL: sourceURL,
+                duration: analysisDuration
+            )
+            try Task.checkCancellation()
+            guard generation == beatAnalysisGeneration,
+                  service.currentTrack?.playbackKey == songKey,
+                  service.currentAudioSourceURL == sourceURL else {
+                return
+            }
+            currentBeatTimeline = timeline
+            analyzedBeatSongKey = timeline == nil ? nil : songKey
+        } catch is CancellationError {
+            guard generation == beatAnalysisGeneration else {
+                return
+            }
+            return
+        } catch {
+            guard generation == beatAnalysisGeneration,
+                  service.currentTrack?.playbackKey == songKey,
+                  service.currentAudioSourceURL == sourceURL else {
+                return
+            }
+            currentBeatTimeline = nil
+            analyzedBeatSongKey = nil
+        }
+    }
+
+    func clearCurrentSongBeatAnalysis() {
+        resetBeatAnalysis()
+    }
+
+    private func resetBeatAnalysis() {
+        beatAnalysisGeneration += 1
+        isAnalyzingBeats = false
+        analyzedBeatSongKey = nil
+        currentBeatTimeline = nil
     }
 
     // MARK: - System-lyrics preference application

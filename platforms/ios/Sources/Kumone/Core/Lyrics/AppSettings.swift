@@ -1,9 +1,13 @@
-// Echo integration glue: lyrics-only AppSettings extracted verbatim from
+// Echo integration glue: AppSettings extracted verbatim from
 // MeloX/Core/Settings/Application/AppSettings.swift (lyrics members, keys,
-// defaults, init assignments and reset values). Non-lyrics MeloX settings
-// are intentionally not carried over. Storage keys keep their original
+// defaults, init assignments and reset values), plus the player-appearance
+// members (background style / render quality / motion / beat & audio
+// response / blur / saturation / paused-artwork shrink, #131) under
+// `cyanic.`-namespaced storage keys. Other non-lyrics MeloX settings are
+// intentionally not carried over. Lyrics storage keys keep their original
 // MeloX names. `resetLyrics()` mirrors the lyrics portion of MeloX's
-// resetPlayerSettings().
+// resetPlayerSettings() and also restores the player-appearance members,
+// so the settings page's restore-defaults path covers them.
 import Foundation
 import Observation
 
@@ -108,6 +112,19 @@ final class AppSettings {
     static let lyricsHighlightGradientWidthRange = 0.4...3.0
     static let defaultLyricsHighlightGradientReduction = 0.65
     static let lyricsHighlightGradientReductionRange = 0.0...1.0
+    static let defaultPlayerBackgroundStyle: PlayerBackgroundStyle =
+        .appleMusicBackdrop
+    static let defaultPlayerBackgroundRenderQuality:
+        PlayerBackgroundRenderQuality = .automatic
+    static let defaultPlayerBackgroundMotionIntensity = 1.0
+    static let playerBackgroundMotionIntensityRange = 0.4...1.4
+    static let defaultPlayerBackgroundBeatEffectsEnabled = false
+    static let defaultPlayerBackgroundAudioResponseEnabled = false
+    static let defaultPlayerBackgroundBlur = 90.0
+    static let playerBackgroundBlurRange = 0.0...140.0
+    static let defaultPlayerBackgroundSaturation = 1.0
+    static let playerBackgroundSaturationRange = 0.4...1.2
+    static let defaultShrinksPausedArtwork = true
 
     private enum Key {
         static let appleMusicLyricsInterfaceAutoHideDelay =
@@ -212,7 +229,20 @@ final class AppSettings {
         static let lyricsUsesUniformDimmingWhileBrowsing =
             "lyricsUsesUniformDimmingWhileBrowsing"
         static let lyricsWordByWord = "lyricsWordByWord"
+        static let playerBackgroundAudioResponseEnabled =
+            "cyanic.playerBackgroundAudioResponseEnabled"
+        static let playerBackgroundBeatEffectsEnabled =
+            "cyanic.playerBackgroundBeatEffectsEnabled"
+        static let playerBackgroundBlur = "cyanic.playerBackgroundBlur"
+        static let playerBackgroundMotionIntensity =
+            "cyanic.playerBackgroundMotionIntensity"
+        static let playerBackgroundRenderQuality =
+            "cyanic.playerBackgroundRenderQuality"
+        static let playerBackgroundSaturation =
+            "cyanic.playerBackgroundSaturation"
+        static let playerBackgroundStyle = "cyanic.playerBackgroundStyle"
         static let playerScreenAwakeMode = "playerScreenAwakeMode"
+        static let shrinksPausedArtwork = "cyanic.shrinksPausedArtwork"
         static let systemFavoriteCommandEnabled = "systemFavoriteCommandEnabled"
         static let systemNowPlayingLyricsEnabled =
             "systemNowPlayingLyricsEnabled"
@@ -817,6 +847,78 @@ final class AppSettings {
         }
     }
 
+    var playerBackgroundStyle: PlayerBackgroundStyle {
+        didSet {
+            defaults.set(
+                playerBackgroundStyle.rawValue,
+                forKey: Key.playerBackgroundStyle
+            )
+        }
+    }
+
+    var playerBackgroundRenderQuality: PlayerBackgroundRenderQuality {
+        didSet {
+            defaults.set(
+                playerBackgroundRenderQuality.rawValue,
+                forKey: Key.playerBackgroundRenderQuality
+            )
+        }
+    }
+
+    var playerBackgroundMotionIntensity: Double {
+        didSet {
+            defaults.set(
+                playerBackgroundMotionIntensity,
+                forKey: Key.playerBackgroundMotionIntensity
+            )
+        }
+    }
+
+    var playerBackgroundBeatEffectsEnabled: Bool {
+        didSet {
+            defaults.set(
+                playerBackgroundBeatEffectsEnabled,
+                forKey: Key.playerBackgroundBeatEffectsEnabled
+            )
+        }
+    }
+
+    var playerBackgroundAudioResponseEnabled: Bool {
+        didSet {
+            defaults.set(
+                playerBackgroundAudioResponseEnabled,
+                forKey: Key.playerBackgroundAudioResponseEnabled
+            )
+        }
+    }
+
+    var playerBackgroundBlur: Double {
+        didSet {
+            defaults.set(
+                playerBackgroundBlur,
+                forKey: Key.playerBackgroundBlur
+            )
+        }
+    }
+
+    var playerBackgroundSaturation: Double {
+        didSet {
+            defaults.set(
+                playerBackgroundSaturation,
+                forKey: Key.playerBackgroundSaturation
+            )
+        }
+    }
+
+    var shrinksPausedArtwork: Bool {
+        didSet {
+            defaults.set(
+                shrinksPausedArtwork,
+                forKey: Key.shrinksPausedArtwork
+            )
+        }
+    }
+
 
     let appleMusicLyrics: AppleMusicLyricsPreferences
     let lyricsInterlude: LyricsInterludePreferences
@@ -1226,6 +1328,55 @@ final class AppSettings {
                 ? .lyrics
                 : .disabled
         }
+        playerBackgroundStyle = PlayerBackgroundStyle(
+            rawValue: defaults.string(
+                forKey: Key.playerBackgroundStyle
+            ) ?? ""
+        ) ?? Self.defaultPlayerBackgroundStyle
+        playerBackgroundRenderQuality = PlayerBackgroundRenderQuality(
+            rawValue: defaults.string(
+                forKey: Key.playerBackgroundRenderQuality
+            ) ?? ""
+        ) ?? Self.defaultPlayerBackgroundRenderQuality
+        let storedPlayerBackgroundMotionIntensity = defaults.object(
+            forKey: Key.playerBackgroundMotionIntensity
+        ) as? Double ?? Self.defaultPlayerBackgroundMotionIntensity
+        playerBackgroundMotionIntensity = min(
+            max(
+                storedPlayerBackgroundMotionIntensity,
+                Self.playerBackgroundMotionIntensityRange.lowerBound
+            ),
+            Self.playerBackgroundMotionIntensityRange.upperBound
+        )
+        playerBackgroundBeatEffectsEnabled = defaults.object(
+            forKey: Key.playerBackgroundBeatEffectsEnabled
+        ) as? Bool ?? Self.defaultPlayerBackgroundBeatEffectsEnabled
+        playerBackgroundAudioResponseEnabled = defaults.object(
+            forKey: Key.playerBackgroundAudioResponseEnabled
+        ) as? Bool ?? Self.defaultPlayerBackgroundAudioResponseEnabled
+        let storedPlayerBackgroundBlur = defaults.object(
+            forKey: Key.playerBackgroundBlur
+        ) as? Double ?? Self.defaultPlayerBackgroundBlur
+        playerBackgroundBlur = min(
+            max(
+                storedPlayerBackgroundBlur,
+                Self.playerBackgroundBlurRange.lowerBound
+            ),
+            Self.playerBackgroundBlurRange.upperBound
+        )
+        let storedPlayerBackgroundSaturation = defaults.object(
+            forKey: Key.playerBackgroundSaturation
+        ) as? Double ?? Self.defaultPlayerBackgroundSaturation
+        playerBackgroundSaturation = min(
+            max(
+                storedPlayerBackgroundSaturation,
+                Self.playerBackgroundSaturationRange.lowerBound
+            ),
+            Self.playerBackgroundSaturationRange.upperBound
+        )
+        shrinksPausedArtwork = defaults.object(
+            forKey: Key.shrinksPausedArtwork
+        ) as? Bool ?? Self.defaultShrinksPausedArtwork
     }
 
     /// MeloX name kept for callers ported from MeloX's player settings;
@@ -1344,6 +1495,20 @@ final class AppSettings {
         floatingLyrics.reset()
         lyricsNotifications.reset()
         playerScreenAwakeMode = .lyrics
+        playerBackgroundStyle =
+            Self.defaultPlayerBackgroundStyle
+        playerBackgroundRenderQuality =
+            Self.defaultPlayerBackgroundRenderQuality
+        playerBackgroundMotionIntensity =
+            Self.defaultPlayerBackgroundMotionIntensity
+        playerBackgroundBeatEffectsEnabled =
+            Self.defaultPlayerBackgroundBeatEffectsEnabled
+        playerBackgroundAudioResponseEnabled =
+            Self.defaultPlayerBackgroundAudioResponseEnabled
+        playerBackgroundBlur = Self.defaultPlayerBackgroundBlur
+        playerBackgroundSaturation =
+            Self.defaultPlayerBackgroundSaturation
+        shrinksPausedArtwork = Self.defaultShrinksPausedArtwork
         appleMusicLyrics.reset()
     }
 }
@@ -1369,6 +1534,65 @@ enum PlayerScreenAwakeMode: String, CaseIterable, Identifiable {
             L10n.string("ui.settings.screen_awake.lyrics")
         case .hiddenLyricsInterface:
             L10n.string("ui.settings.screen_awake.hidden_lyrics_ui")
+        }
+    }
+}
+
+// Verbatim from MeloX/Core/Settings/Playback/PlayerBackgroundStyle.swift
+// (#131 player-appearance settings).
+enum PlayerBackgroundStyle: String, CaseIterable, Identifiable {
+    case appleMusicBackdrop
+    case flowingLight
+    case blurredArtwork
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .appleMusicBackdrop:
+            L10n.string("ui.settings.player_background.apple_music")
+        case .flowingLight:
+            L10n.string("ui.settings.player_background.flowing_light")
+        case .blurredArtwork:
+            L10n.string("ui.settings.player_background.blurred_artwork")
+        }
+    }
+}
+
+// Verbatim from
+// MeloX/Core/Settings/Playback/PlayerBackgroundRenderQuality.swift
+// (#131 player-appearance settings).
+enum PlayerBackgroundRenderQuality: String, CaseIterable, Identifiable {
+    case automatic
+    case high
+    case standard
+    case low
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .automatic:
+            L10n.string("ui.settings.player_appearance.render_quality.automatic")
+        case .high:
+            L10n.string("ui.settings.player_appearance.render_quality.high")
+        case .standard:
+            L10n.string("ui.settings.player_appearance.render_quality.standard")
+        case .low:
+            L10n.string("ui.settings.player_appearance.render_quality.low")
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .automatic:
+            L10n.string("ui.settings.player_appearance.render_quality.automatic.detail")
+        case .high:
+            L10n.string("ui.settings.player_appearance.render_quality.high.detail")
+        case .standard:
+            L10n.string("ui.settings.player_appearance.render_quality.standard.detail")
+        case .low:
+            L10n.string("ui.settings.player_appearance.render_quality.low.detail")
         }
     }
 }

@@ -19,6 +19,10 @@ public struct KumoneApp: App {
                 .environmentObject(account)
                 .environmentObject(settings)
                 .environmentObject(feedback)
+                // 与 iOS 根同口径注入 MeloX AppSettings（#131）：
+                // NowPlayingView/SettingsView 以 @Environment 读取
+                // 播放器外观设置，漏注入即环境缺失闪退。
+                .environment(AppSettings.shared)
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearance.colorScheme)
                 .frame(minWidth: player.showNowPlaying
@@ -76,6 +80,7 @@ public struct KumoneApp: App {
             SettingsView()
                 .environmentObject(account)
                 .environmentObject(settings)
+                .environment(AppSettings.shared)
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearance.colorScheme)
         }
