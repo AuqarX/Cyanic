@@ -55,7 +55,12 @@ struct PlatformGlyph: View {
         switch platform {
         case .wy: return "PlatformGlyphWy"
         case .tx: return "PlatformGlyphTx"
-        case .kg, .kw, .am, .dz, .ytm, .aggregate: return nil
+        case .kg: return "PlatformGlyphKg"
+        case .kw: return "PlatformGlyphKw"
+        case .am: return "PlatformGlyphAm"
+        case .dz: return "PlatformGlyphDz"
+        case .ytm: return "PlatformGlyphYtm"
+        case .aggregate: return nil
         }
     }
 
