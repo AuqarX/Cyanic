@@ -1314,7 +1314,8 @@ struct TrackListView: View {
             // 纯 playbackKey 为 id，同曲重复出现时身份
             // 碰撞、行状态串扰；下标集合 + 缓存标识
             // O(1) 取身份，不重算 playbackKey。
-            ForEach(visibleTracks.indices, id: { rowIDs[$0] }) { index in
+            ForEach(Array(rowIDs.enumerated()), id: \.element) { pair in
+                let index = pair.offset
                 if isMultiDisc, index < discNumbers.count,
                    index == 0 || discNumbers[index] != discNumbers[index - 1] {
                     discHeader(discNumbers[index])

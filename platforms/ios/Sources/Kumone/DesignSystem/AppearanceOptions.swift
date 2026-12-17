@@ -133,7 +133,9 @@ enum Haptics {
 
     /// 分段/选项切换的语义触觉（#138 G7）：与 tick 同源
     /// selection 生成器，分段控件层统一调用此名。
-    static func selection() {
+    /// 不得命名 selection()：与上方 selection 生成器属性
+    /// 同名重声明（#138 构建失败根因）。
+    static func selectionHaptic() {
         tick()
     }
 }

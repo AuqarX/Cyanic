@@ -136,7 +136,7 @@ struct DailySongsView: View {
         .pickerStyle(.segmented)
         .onChange(of: segment) { _, _ in
             #if os(iOS)
-            Haptics.selection()
+            Haptics.selectionHaptic()
             #endif
         }
         .labelsHidden()

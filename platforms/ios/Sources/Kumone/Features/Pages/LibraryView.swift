@@ -189,7 +189,7 @@ struct LibraryView: View {
             }
             .onChange(of: segment) { _, _ in
                 #if os(iOS)
-                Haptics.selection()
+                Haptics.selectionHaptic()
                 #endif
                 // 切段回顶不带动画：带动画的 scrollTo 会让头
                 // 部折叠进度逐帧经过中间值，出现大/小标题同

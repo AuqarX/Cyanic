@@ -583,7 +583,7 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .onChange(of: settings.playbackSourceMode) { _, _ in
                 #if os(iOS)
-                Haptics.selection()
+                Haptics.selectionHaptic()
                 #endif
             }
 #endif

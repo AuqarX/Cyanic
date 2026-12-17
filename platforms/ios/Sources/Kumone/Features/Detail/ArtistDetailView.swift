@@ -458,7 +458,8 @@ struct ArtistDetailView: View {
                 let rowIDs = occurrenceRowIDs(for: tracks)
                 let rowOrdinals = occurrenceOrdinals(for: tracks)
                 let currentOrdinal = currentOccurrenceOrdinal(queue: queue)
-                ForEach(tracks.indices, id: { rowIDs[$0] }) { index in
+                ForEach(Array(rowIDs.enumerated()), id: \.element) { pair in
+                    let index = pair.offset
                     let track = tracks[index]
                     let rowKey = track.playbackKey
                     let rowOrdinal = rowOrdinals[index]

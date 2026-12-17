@@ -950,7 +950,8 @@ struct LXArtistDetailView: View {
                 let rowOrdinals = occurrenceOrdinals(for: tracks)
                 let currentOrdinal = currentOccurrenceOrdinal(
                     queue: isSearching ? model.searchCorpus : model.tracks)
-                ForEach(tracks.indices, id: { rowIDs[$0] }) { index in
+                ForEach(Array(rowIDs.enumerated()), id: \.element) { pair in
+                    let index = pair.offset
                     let track = tracks[index]
                     let rowKey = track.playbackKey
                     let rowOrdinal = rowOrdinals[index]

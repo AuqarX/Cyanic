@@ -1686,7 +1686,7 @@ struct SearchView: View {
             })
             .onChange(of: model.tab) { _, _ in
                 #if os(iOS)
-                Haptics.selection()
+                Haptics.selectionHaptic()
                 #endif
                 // build130：四分区箭头与分类滑块都只改
                 // model.tab，统一在此回顶；分类数据已在

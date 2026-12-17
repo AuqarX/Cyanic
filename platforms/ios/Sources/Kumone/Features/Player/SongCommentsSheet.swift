@@ -89,7 +89,7 @@ struct SongCommentsSheet: View {
                         .pickerStyle(.segmented)
                         .onChange(of: sort) { _, _ in
                             #if os(iOS)
-                            Haptics.selection()
+                            Haptics.selectionHaptic()
                             #endif
                         }
                         .padding(.horizontal)

@@ -337,7 +337,7 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
     }
 
     @ViewBuilder
-    private func scrollTracked(_ content: Content) -> some View {
+    private func scrollTracked<Wrapped: View>(_ content: Wrapped) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
             content.onScrollGeometryChange(for: CGFloat.self, of: { geometry in
                 geometry.contentOffset.y + geometry.contentInsets.top
@@ -2389,7 +2389,8 @@ struct ArtistAllSongsView: View {
                     let rowIDs = occurrenceRowIDs(for: displayTracks)
                     let rowOrdinals = occurrenceOrdinals(for: displayTracks)
                     let currentOrdinal = currentOccurrenceOrdinal(queue: displayTracks)
-                    ForEach(displayTracks.indices, id: { rowIDs[$0] }) { index in
+                    ForEach(Array(rowIDs.enumerated()), id: \.element) { pair in
+                        let index = pair.offset
                         let track = displayTracks[index]
                         let rowKey = track.playbackKey
                         let rowOrdinal = rowOrdinals[index]
