@@ -55,7 +55,7 @@ struct PlatformGlyph: View {
         switch platform {
         case .wy: return "PlatformGlyphWy"
         case .tx: return "PlatformGlyphTx"
-        case .kg, .kw, .am, .dz, .aggregate: return nil
+        case .kg, .kw, .am, .dz, .ytm, .aggregate: return nil
         }
     }
 
@@ -69,6 +69,7 @@ struct PlatformGlyph: View {
         case .kw: return "waveform"
         case .am: return "apple.logo"
         case .dz: return "antenna.radiowaves.left.and.right"
+        case .ytm: return "play.rectangle.fill"
         case .wy, .tx: return "music.note"
         }
     }

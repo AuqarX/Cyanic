@@ -22,6 +22,10 @@ final class LyricsService {
         case lrclib(String)
         case lrclibEmpty
         case lrclibFailed
+        case ytm(String)
+        case ytmEmpty
+        case ytmFailed
+        case ytmSkipped
     }
 
     private struct CacheKey: Hashable {
@@ -117,6 +121,7 @@ final class LyricsService {
         var kugouOutcome: SourceOutcome = preference == .automatic ? .failed : .skipped
         var kuwoOutcome: SourceOutcome = preference == .automatic ? .failed : .skipped
         var lrclibOutcome: SourceOutcome = preference == .automatic ? .failed : .skipped
+        var ytmOutcome: SourceOutcome = preference == .automatic ? .failed : .skipped
 
         // Fetch helpers classify outcomes instead of collapsing
         // every failure to nil: the pure-music verdict may only
@@ -139,6 +144,9 @@ final class LyricsService {
         let lrclibClient = LRCLIBLyricsClient()
         let fetchLRCLIB: @Sendable () async -> (String?, SourceOutcome) = {
             await Self.fetchLRCLIB(song: song, using: lrclibClient)
+        }
+        let fetchYTM: @Sendable () async -> (String?, SourceOutcome) = {
+            await Self.fetchYTM(song: song)
         }
 
         if preference == .automatic {
@@ -212,7 +220,8 @@ final class LyricsService {
             let needsKugou = sources.kugou == nil && kugouOutcome == .failed
             let needsKuwo = sources.kuwoLine == nil && kuwoOutcome == .failed
             let needsLRCLIB = sources.lrclibSynced == nil && lrclibOutcome == .failed
-            if usesAMLL || needsNetease || needsQQ || needsKugou || needsKuwo || needsLRCLIB {
+            let needsYTM = sources.ytmPlainText == nil && ytmOutcome == .failed
+            if usesAMLL || needsNetease || needsQQ || needsKugou || needsKuwo || needsLRCLIB || needsYTM {
                 await withTaskGroup(of: FetchEvent?.self) { group in
                     if needsNetease {
                         group.addTask {
@@ -267,6 +276,19 @@ final class LyricsService {
                             return .lrclib(synced)
                         }
                     }
+                    if needsYTM {
+                        group.addTask {
+                            let (text, outcome) = await fetchYTM()
+                            guard let text else {
+                                switch outcome {
+                                case .empty: return .ytmEmpty
+                                case .skipped: return .ytmSkipped
+                                default: return .ytmFailed
+                                }
+                            }
+                            return .ytm(text)
+                        }
+                    }
 
                     for await event in group {
                         guard !Task.isCancelled, let event else { continue }
@@ -316,6 +338,15 @@ final class LyricsService {
                             lrclibOutcome = .empty
                         case .lrclibFailed:
                             lrclibOutcome = .failed
+                        case .ytm(let text):
+                            sources.ytmPlainText = text
+                            ytmOutcome = .responded
+                        case .ytmEmpty:
+                            ytmOutcome = .empty
+                        case .ytmFailed:
+                            ytmOutcome = .failed
+                        case .ytmSkipped:
+                            ytmOutcome = .skipped
                         }
                     }
                 }
@@ -329,6 +360,7 @@ final class LyricsService {
                 kugou: kugouOutcome,
                 kuwo: kuwoOutcome,
                 lrclib: lrclibOutcome,
+                ytm: ytmOutcome,
                 payload: sources.netease
             )
             publish(
@@ -389,7 +421,8 @@ final class LyricsService {
                         continue
                     case .kugou, .kugouEmpty, .kugouFailed,
                          .kuwo, .kuwoEmpty, .kuwoFailed,
-                         .lrclib, .lrclibEmpty, .lrclibFailed:
+                         .lrclib, .lrclibEmpty, .lrclibFailed,
+                         .ytm, .ytmEmpty, .ytmFailed, .ytmSkipped:
                         // Aggregate sources only join the
                         // automatic race; explicit preferences
                         // never emit these events.
@@ -424,6 +457,7 @@ final class LyricsService {
                 kugou: kugouOutcome,
                 kuwo: kuwoOutcome,
                 lrclib: lrclibOutcome,
+                ytm: ytmOutcome,
                 payload: sources.netease
             )
             publish(
@@ -443,6 +477,7 @@ final class LyricsService {
             kugouOutcome: kugouOutcome,
             kuwoOutcome: kuwoOutcome,
             lrclibOutcome: lrclibOutcome,
+            ytmOutcome: ytmOutcome,
             resolved: latest
         )
         guard let latest else { throw LyricSourceError.noLyrics }
@@ -516,6 +551,58 @@ final class LyricsService {
     /// tracks, otherwise search + matcher first (a search
     /// throw is a hard failure; a searched-but-no-lyric
     /// result is `.empty`).
+    /// YouTube Music plain-text fetch (build131): by
+    /// video ID for YTM-origin tracks, otherwise search +
+    /// the aggregate matcher. Probe failure reports
+    /// .skipped (leg not attempted on this network) so it
+    /// never blocks the pure-music verdict; failures
+    /// after a successful probe are hard failures.
+    private nonisolated static func fetchYTM(
+        song: LyricsSongMetadata
+    ) async -> (String?, SourceOutcome) {
+        guard await YouTubeMusicCatalogClient.probeReachable() else {
+            return (nil, .skipped)
+        }
+        do {
+            // Bounded: search + next + browse is three
+            // serial requests; the task group must not
+            // wait out three 15s ceilings for the weakest
+            // (plain-text) source.
+            let text = try await AggregateSearchService.withTimeout(8) {
+                var videoID = song.ytmVideoID ?? ""
+                if videoID.isEmpty {
+                    let keyword = "\(song.artist) \(song.title)"
+                    let candidates = try await YouTubeMusicCatalogClient.searchSongs(
+                        keyword: keyword, page: 1, limit: 12).tracks
+                    guard let matched = aggregateLyricMatch(song: song, candidates: candidates),
+                          let matchedID = matched.sourceMetadata["ytmVideoId"],
+                          !matchedID.isEmpty else {
+                        return String?.none
+                    }
+                    videoID = matchedID
+                }
+                return try await YouTubeMusicCatalogClient.lyricsText(videoId: videoID)
+            }
+            guard let text,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return (nil, .empty)
+            }
+            return (text, .responded)
+        } catch is CancellationError {
+            return (nil, .failed)
+        } catch {
+            // Probe race: cache expired after the entry
+            // probe passed. Unreachable now means the leg
+            // was effectively not attempted: .skipped
+            // must not block the pure-music verdict.
+            if (error as? LXCatalogError) == .unavailable,
+               await YouTubeMusicCatalogClient.probeReachable() == false {
+                return (nil, .skipped)
+            }
+            return (nil, .failed)
+        }
+    }
+
     private nonisolated static func fetchKugou(
         song: LyricsSongMetadata
     ) async -> (KugouLyricPayload?, SourceOutcome) {
@@ -660,10 +747,15 @@ final class LyricsService {
         kugou: SourceOutcome,
         kuwo: SourceOutcome,
         lrclib: SourceOutcome,
+        ytm: SourceOutcome,
         payload: NeteaseLyricPayload?
     ) -> Bool {
+        // YTM unreachable (probe failure) reports .skipped,
+        // which must not block the verdict; only a hard
+        // failure after a successful probe blocks it.
         netease != .failed && amll != .failed && qq != .failed
             && kugou != .failed && kuwo != .failed && lrclib != .failed
+            && ytm != .failed
     }
 
     private func logVerdict(
@@ -675,6 +767,7 @@ final class LyricsService {
         kugouOutcome: SourceOutcome,
         kuwoOutcome: SourceOutcome,
         lrclibOutcome: SourceOutcome,
+        ytmOutcome: SourceOutcome,
         resolved: ResolvedLyrics?
     ) {
         func describe(_ outcome: SourceOutcome) -> String {
@@ -707,7 +800,9 @@ final class LyricsService {
         if let resolved {
             verdict = resolved.isPureMusic
                 ? "纯音乐（官方确认）"
-                : "\(resolved.source.title) \(resolved.lines.count)行"
+                : (resolved.plainText != nil
+                    ? "\(resolved.source.title) 纯文本"
+                    : "\(resolved.source.title) \(resolved.lines.count)行")
         } else if LyricSourceMerger.hasPureMusicEvidence(sources) {
             verdict = "纯音乐被拦截（有源失败，待重试）"
         } else {
@@ -717,11 +812,15 @@ final class LyricsService {
         if let payload = sources.kugou {
             kugouDetail += "(\(payload.wordLyric != nil ? "逐字" : "逐行"))"
         }
+        var ytmDetail = describe(ytmOutcome)
+        if let text = sources.ytmPlainText {
+            ytmDetail += "(纯文本 \(text.count)字)"
+        }
         DiagnosticLogStore.shared.append(
             level: .info,
             category: "歌词",
             message: "歌词判定",
-            detail: "\(song.title) · \(song.artist) · 网易云 \(neteaseDetail) · AMLL \(describe(amllOutcome)) · QQ \(qqDetail) · 酷狗 \(kugouDetail) · 酷我 \(describe(kuwoOutcome)) · LRCLIB \(describe(lrclibOutcome)) · 判定：\(verdict)"
+            detail: "\(song.title) · \(song.artist) · 网易云 \(neteaseDetail) · AMLL \(describe(amllOutcome)) · QQ \(qqDetail) · 酷狗 \(kugouDetail) · 酷我 \(describe(kuwoOutcome)) · LRCLIB \(describe(lrclibOutcome)) · YouTube Music \(ytmDetail) · 判定：\(verdict)"
         )
     }
 

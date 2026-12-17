@@ -61,6 +61,9 @@ public struct IOSMainWindow: View {
     @State private var showSettingsSheet = false
     /// 冷启动预热只跑一次（承接原启动协调器的 didStart 守卫）。
     @State private var didWarmUp = false
+    /// 屏幕常亮协调器（#131）：根视图 @State 持有单例式实例再
+    /// 注入环境，视图重建不丢常亮请求集合。
+    @State private var screenAwakeCoordinator = ScreenAwakeCoordinator()
 
     public init() {}
 
@@ -76,6 +79,7 @@ public struct IOSMainWindow: View {
             // fullScreenCover、push 出的二级页都能读到，不再依赖各
             // 呈现点逐个补注入——漏一处就是 SwiftUI 环境缺失闪退。
             .environment(AppSettings.shared)
+            .environment(screenAwakeCoordinator)
             .environment(player.meloPlayerStore)
             .environment(player.lyricsNotificationController)
             .environment(player.floatingLyricsController)
@@ -662,6 +666,7 @@ public struct IOSMainWindow: View {
         case "kg", "kugou": return .lxPlaylist(source: .kg, id: item.providerID)
         case "kw", "kuwo": return .lxPlaylist(source: .kw, id: item.providerID)
         case "dz", "deezer": return .lxPlaylist(source: .dz, id: item.providerID)
+        case "ytm", "youtube", "youtube-music": return .lxPlaylist(source: .ytm, id: item.providerID)
         default: return nil
         }
     }

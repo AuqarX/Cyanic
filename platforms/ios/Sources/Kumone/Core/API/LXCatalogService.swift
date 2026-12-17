@@ -18,6 +18,7 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
     case kw
     case am
     case dz
+    case ytm
 
     /// Full catalogue platforms with account surfaces. The
     /// search-only sources stay out so home, explore, library
@@ -30,18 +31,18 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
     /// (the default), then the full platforms, then the
     /// search-only sources.
     static var searchCases: [LXCatalogPlatform] {
-        [.aggregate, .wy, .tx, .kg, .kw, .am, .dz]
+        [.aggregate, .wy, .tx, .kg, .kw, .am, .dz, .ytm]
     }
 
     /// Sources the aggregate search fans out to.
     static var aggregateLegs: [LXCatalogPlatform] {
-        [.wy, .tx, .kg, .kw, .am, .dz]
+        [.wy, .tx, .kg, .kw, .am, .dz, .ytm]
     }
 
     /// True for the search-only sources (no account surface).
     var isSearchOnly: Bool {
         switch self {
-        case .kg, .kw, .am, .dz: return true
+        case .kg, .kw, .am, .dz, .ytm: return true
         case .aggregate, .tx, .wy: return false
         }
     }
@@ -53,7 +54,12 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
     /// playable sources for the same recording.
     var isPlayableSource: Bool {
         switch self {
-        case .wy, .tx, .kg, .kw: return true
+        // YTM counts playable: its own stream is attempted
+        // first and cross-matching backs it up. Aggregate
+        // ranking gives it a smaller playable bonus than
+        // the anonymous kg/kw streams (see songScore), so
+        // a reliably playable copy stays representative.
+        case .wy, .tx, .kg, .kw, .ytm: return true
         case .aggregate, .am, .dz: return false
         }
     }
@@ -68,6 +74,7 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
         case .kw: return "酷我音乐"
         case .am: return "Apple Music"
         case .dz: return "Deezer"
+        case .ytm: return "YouTube Music"
         }
     }
     var sourceID: String? {
@@ -79,6 +86,7 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
         case .kw: return "kw"
         case .am: return "am"
         case .dz: return "dz"
+        case .ytm: return "ytm"
         }
     }
 
@@ -95,6 +103,7 @@ enum LXCatalogPlatform: String, CaseIterable, Identifiable, Sendable {
         case "kw", "kuwo": return "酷我"
         case "am", "apple", "applemusic", "apple-music": return "Apple Music"
         case "dz", "deezer": return "Deezer"
+        case "ytm", "youtube", "youtube-music", "youtubemusic": return "YouTube Music"
         case "": return "未知"
         default: return rawValue ?? "未知"
         }
@@ -149,7 +158,7 @@ enum LXCatalogService {
         guard !keyword.isEmpty else { return ([], nil, false) }
 
         if platform == .aggregate {
-            // build131: six-leg aggregate (wy/tx/kg/kw/am/dz)
+            // build131: seven-leg aggregate (wy/tx/kg/kw/am/dz/ytm)
             // with per-leg timeout, circuit breaking,
             // cross-source dedupe and original-first ranking
             // in AggregateSearchService. The empty-result
@@ -240,6 +249,9 @@ enum LXCatalogService {
         case .dz:
             return try await DeezerCatalogClient.searchSongs(
                 keyword: keyword, page: page, limit: limit)
+        case .ytm:
+            return try await YouTubeMusicCatalogClient.searchSongs(
+                keyword: keyword, page: page, limit: limit)
         case .aggregate: throw LXCatalogError.unsupported
         }
     }
@@ -302,6 +314,9 @@ enum LXCatalogService {
                 if !tracks.isEmpty { return tracks }
             case .dz:
                 let tracks = (try? await DeezerCatalogClient.albumTracks(albumID: albumID)) ?? []
+                if !tracks.isEmpty { return tracks }
+            case .ytm:
+                let tracks = (try? await YouTubeMusicCatalogClient.albumTracks(albumID: albumID)) ?? []
                 if !tracks.isEmpty { return tracks }
             case .aggregate:
                 break
@@ -402,7 +417,7 @@ enum LXCatalogService {
         case .wy:
             guard let numericID = Int(id) else { return nil }
             return await NeteaseAPI.albumSongCount(id: numericID)
-        case .kg, .kw, .am, .dz:
+        case .kg, .kw, .am, .dz, .ytm:
             // No cheap official count endpoint: the count is
             // the official track list length (one lookup),
             // cached per album. A failed lookup stays nil so
@@ -414,6 +429,7 @@ enum LXCatalogService {
             case .kw: tracks = (try? await KuwoCatalogClient.albumTracks(albumID: id)) ?? []
             case .am: tracks = (try? await AppleMusicCatalogClient.albumTracks(albumID: id)) ?? []
             case .dz: tracks = (try? await DeezerCatalogClient.albumTracks(albumID: id)) ?? []
+            case .ytm: tracks = (try? await YouTubeMusicCatalogClient.albumTracks(albumID: id)) ?? []
             case .aggregate, .tx, .wy: tracks = []
             }
             guard !tracks.isEmpty else { return nil }
@@ -435,6 +451,8 @@ enum LXCatalogService {
             return track.sourceMetadata["appleCollectionId"]
         case .dz:
             return track.sourceMetadata["deezerAlbumId"]
+        case .ytm:
+            return track.sourceMetadata["ytmAlbumId"]
         case .wy, .aggregate:
             return track.album.id > 0 ? String(track.album.id) : nil
         }
@@ -687,7 +705,7 @@ enum LXCatalogService {
             set("320k", file?["size_320mp3"] ?? file?["size_320"] ?? item["size_320mp3"])
             set("flac", file?["size_flac"] ?? file?["size_lossless"] ?? item["size_flac"])
             set("flac24bit", file?["size_hires"] ?? file?["size_flac24"] ?? item["size_hires"])
-        case .wy, .kg, .kw, .am, .dz, .aggregate: break
+        case .wy, .kg, .kw, .am, .dz, .ytm, .aggregate: break
         }
     }
 
@@ -887,6 +905,7 @@ enum LXCatalogService {
         case .kw: category = "酷我"
         case .am: category = "Apple Music"
         case .dz: category = "Deezer"
+        case .ytm: category = "YouTube Music"
         case .aggregate: category = "推荐"
         }
         Task { @MainActor in
@@ -910,6 +929,7 @@ enum LXCatalogService {
         case .kw: category = "酷我"
         case .am: category = "Apple Music"
         case .dz: category = "Deezer"
+        case .ytm: category = "YouTube Music"
         case .aggregate: category = "推荐"
         }
         let dataKeys = (root["data"] as? [String: Any])?.keys.sorted().joined(separator: ",")
@@ -1021,7 +1041,7 @@ enum LXCatalogService {
         switch platform {
         case .wy: return "/api/personalized/playlist"
         case .tx: return "playlist.PlayListPlazaServer/get_playlist_by_tag"
-        case .kg, .kw, .am, .dz, .aggregate: return "-"
+        case .kg, .kw, .am, .dz, .ytm, .aggregate: return "-"
         }
     }
 
@@ -1148,7 +1168,7 @@ enum LXCatalogService {
             return safePage > 1
                 ? rotatedWindow(mapped, start: (safePage - 1) * 12, take: limit)
                 : mapped
-        case .kg, .kw, .am, .dz, .aggregate:
+        case .kg, .kw, .am, .dz, .ytm, .aggregate:
             // Search-only sources have no recommendation
             // surface; home/explore never select them.
             throw LXCatalogError.unsupported
@@ -1177,7 +1197,7 @@ enum LXCatalogService {
                 : result
         case .wy:
             return try await searchSonglists(category, platform: platform, page: effectivePage, limit: limit)
-        case .kg, .kw, .am, .dz, .aggregate:
+        case .kg, .kw, .am, .dz, .ytm, .aggregate:
             throw LXCatalogError.unsupported
         }
     }
@@ -1464,6 +1484,9 @@ enum LXCatalogService {
                     keyword: keyword, page: page, limit: limit)
             case .dz:
                 result = try await DeezerCatalogClient.searchSonglists(
+                    keyword: keyword, page: page, limit: limit)
+            case .ytm:
+                result = try await YouTubeMusicCatalogClient.searchSonglists(
                     keyword: keyword, page: page, limit: limit)
             case .am:
                 // iTunes Search has no public playlist entity.
@@ -1976,7 +1999,7 @@ enum LXCatalogService {
         case .wy:
             let result = try await NeteaseAPI.searchDefaultKeyword()
             return result.map { [$0] } ?? []
-        case .kg, .kw, .am, .dz:
+        case .kg, .kw, .am, .dz, .ytm:
             // Search-only sources expose no hot-keyword
             // endpoint in this build; the hot section keeps
             // its NetEase/QQ switcher scope.
@@ -2026,6 +2049,8 @@ enum LXCatalogService {
             return try await KuwoCatalogClient.playlistTracks(id: id)
         case .dz:
             return try await DeezerCatalogClient.playlistTracks(id: id)
+        case .ytm:
+            return try await YouTubeMusicCatalogClient.playlistTracks(id: id)
         case .am, .aggregate: throw LXCatalogError.unsupported
         }
     }
@@ -2080,7 +2105,7 @@ enum LXCatalogService {
                !singerMid.isEmpty {
                 metadata["singerMid"] = singerMid
             }
-        case .aggregate, .wy, .kg, .kw, .am, .dz:
+        case .aggregate, .wy, .kg, .kw, .am, .dz, .ytm:
             // Search-only clients build Track values
             // themselves; this dictionary normalizer only
             // serves the QQ account-playlist shapes.
@@ -2138,7 +2163,7 @@ extension LXCatalogService {
         switch platform {
         case .wy: return "/api/toplist"
         case .tx: return "musicToplist.ToplistInfoServer/GetAll"
-        case .kg, .kw, .am, .dz, .aggregate: return "-"
+        case .kg, .kw, .am, .dz, .ytm, .aggregate: return "-"
         }
     }
 
@@ -2168,7 +2193,7 @@ extension LXCatalogService {
                                          description: text(item["updateTips"]), author: nil, source: .tx,
                                          sortTime: playlistSortTime(item["updateTime"]))
             }
-        case .kg, .kw, .am, .dz, .aggregate:
+        case .kg, .kw, .am, .dz, .ytm, .aggregate:
             return []
         }
     }
@@ -2194,7 +2219,7 @@ extension LXCatalogService {
                                     coverURL: normalizedImageURL(firstText(inner?["headPicUrl"], inner?["frontPicUrl"], data?["headPicUrl"])),
                                     description: firstText(inner?["intro"], inner?["titleDetail"]), author: nil,
                                     playCount: int(inner?["listenNum"]) ?? 0, tracks: tracks, source: .tx)
-        case .wy, .kg, .kw, .am, .dz, .aggregate:
+        case .wy, .kg, .kw, .am, .dz, .ytm, .aggregate:
             throw LXCatalogError.unsupported
         }
     }
@@ -2274,7 +2299,7 @@ extension LXCatalogService {
             } else {
                 resolved = nil
             }
-        case .kg, .kw, .am, .dz:
+        case .kg, .kw, .am, .dz, .ytm:
             // Search-only sources resolve through their own
             // artist search with the same exact-name rule.
             let artists = await searchArtistsSingleSource(trimmed, platform: source, limit: 20).artists
@@ -2444,6 +2469,18 @@ extension LXCatalogService {
             do {
                 return (try await DeezerCatalogClient.searchArtists(keyword: trimmed, limit: limit), true)
             } catch { return ([], false) }
+        case .ytm:
+            do {
+                return (try await YouTubeMusicCatalogClient.searchArtists(keyword: trimmed, limit: limit), true)
+            } catch {
+                // Probe race (cache expired mid-leg): a
+                // skipped leg, not a source failure.
+                if (error as? LXCatalogError) == .unavailable,
+                   await YouTubeMusicCatalogClient.probeReachable() == false {
+                    return ([], true)
+                }
+                return ([], false)
+            }
         case .aggregate:
             return ([], true)
         }
@@ -2540,6 +2577,18 @@ extension LXCatalogService {
                     keyword: trimmed, page: page, limit: limit)
                 return (result.albums, result.total, true)
             } catch { return ([], nil, false) }
+        case .ytm:
+            do {
+                let result = try await YouTubeMusicCatalogClient.searchAlbums(
+                    keyword: trimmed, page: page, limit: limit)
+                return (result.albums, result.total, true)
+            } catch {
+                if (error as? LXCatalogError) == .unavailable,
+                   await YouTubeMusicCatalogClient.probeReachable() == false {
+                    return ([], nil, true)
+                }
+                return ([], nil, false)
+            }
         case .aggregate:
             return ([], nil, true)
         }
@@ -2584,7 +2633,7 @@ extension LXCatalogService {
             logSection(.tx, page: "歌手页", section: "热门歌曲",
                        endpoint: endpoint, count: tracks.count)
             return tracks
-        case .kg, .kw, .am, .dz:
+        case .kg, .kw, .am, .dz, .ytm:
             return await artistSongsPage(source: source, artistID: id,
                                          offset: 0, limit: limit).tracks
         case .wy, .aggregate:
@@ -2662,6 +2711,15 @@ extension LXCatalogService {
             let tracks = (try? await AppleMusicCatalogClient.artistSongs(
                 artistID: id, limit: max(limit, 200))) ?? []
             return (tracks, nil, tracks.count)
+        case .ytm:
+            // YTM artist browse is single-page (top songs
+            // shelf); no official catalogue total exists,
+            // so total stays nil.
+            let page = offset / limit + 1
+            let result: (tracks: [Track], total: Int?, rawCount: Int) =
+                (try? await YouTubeMusicCatalogClient.artistSongs(
+                    artistID: id, page: page, limit: limit)) ?? ([], nil, 0)
+            return (result.tracks, nil, result.rawCount)
         case .dz:
             // Deezer /artist/{id}/top total counts the
             // top-tracks list, not the artist's whole
@@ -2779,6 +2837,11 @@ extension LXCatalogService {
         case .dz:
             let page = offset / limit + 1
             let result = await DeezerCatalogClient.artistAlbums(
+                artistID: id, page: page, limit: limit)
+            return (result.albums, result.total, result.rawCount)
+        case .ytm:
+            let page = offset / limit + 1
+            let result = await YouTubeMusicCatalogClient.artistAlbums(
                 artistID: id, page: page, limit: limit)
             return (result.albums, result.total, result.rawCount)
         case .wy, .aggregate:
@@ -2955,7 +3018,7 @@ extension LXCatalogService {
             } else {
                 official = nil
             }
-        case .kg, .kw, .am, .dz, .aggregate:
+        case .kg, .kw, .am, .dz, .ytm, .aggregate:
             // Search-only sources carry no biography
             // endpoint; the honest basic-info fallback
             // below covers them without inventing text.
@@ -2975,7 +3038,7 @@ extension LXCatalogService {
         switch source {
         case .tx: return "music.musichallSinger.SingerInfoInter/GetSingerDetail"
         case .wy: return "/api/artist/introduction"
-        case .kg, .kw, .am, .dz, .aggregate: return "-"
+        case .kg, .kw, .am, .dz, .ytm, .aggregate: return "-"
         }
     }
 

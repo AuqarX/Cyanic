@@ -17,6 +17,10 @@ nonisolated struct LyricSourceCollection: Sendable {
     var kugou: KugouLyricPayload?
     var kuwoLine: String?
     var lrclibSynced: String?
+    /// YouTube Music plain-text lyrics (build131): no
+    /// timestamps exist upstream, so this only ever
+    /// resolves as the unsynchronized fallback tier.
+    var ytmPlainText: String?
     /// Pure-music verdict gate (build130): the service sets
     /// this only after every attempted source has settled
     /// without lyrics and none of them hard-failed (network /
@@ -128,7 +132,28 @@ nonisolated enum LyricSourceMerger {
             return resolved
         }
 
+        if let resolved = resolveYTMPlainText(sources) {
+            return resolved
+        }
+
         return resolvePureMusic(sources)
+    }
+
+    /// YTM plain text (build131): real lyrics without
+    /// timings. Surfaced through ResolvedLyrics.plainText
+    /// (the panels render it unsynchronized); never
+    /// fabricated into timed lines.
+    private static func resolveYTMPlainText(
+        _ sources: LyricSourceCollection
+    ) -> ResolvedLyrics? {
+        guard let text = normalized(sources.ytmPlainText) else { return nil }
+        return ResolvedLyrics(
+            source: .ytm,
+            quality: .fallback,
+            lines: [],
+            isPureMusic: false,
+            plainText: text
+        )
     }
 
     private static func resolveAMLL(

@@ -340,6 +340,7 @@ final class PlayerService: ObservableObject {
         case "kw": return .kw
         case "am": return .am
         case "dz": return .dz
+        case "ytm": return .ytm
         default:
             return nil
         }
@@ -846,6 +847,9 @@ final class PlayerService: ObservableObject {
     /// URL the current track resolved to; chain switches reuse it so a
     /// processing toggle never needs a re-resolve.
     private var currentResolvedURL: URL?
+    /// Read-only view of the current track's resolved source URL
+    /// for backdrop beat analysis; nil until a track resolves.
+    var currentAudioSourceURL: URL? { currentResolvedURL }
     private var engineTickerTask: Task<Void, Never>?
     /// Stall backstop for the engine chain: the pump's buffering events
     /// cannot fire while a reader pull is blocked on the network, so the
@@ -3198,7 +3202,7 @@ final class PlayerService: ObservableObject {
                         let rhsSame = rhs.artists.contains { seedArtists.contains($0.name) }
                         return lhsSame && !rhsSame
                     }
-                case .kg, .kw, .am, .dz:
+                case .kg, .kw, .am, .dz, .ytm:
                     // Search-only sources: continue with the
                     // seed artist's catalogue from official
                     // search (no similarity endpoint exists).

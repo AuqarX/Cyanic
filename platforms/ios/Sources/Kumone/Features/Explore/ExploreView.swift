@@ -69,7 +69,7 @@ final class DiscoverViewModel: ObservableObject {
             return category != "推荐歌单" && category != "排行榜" && category != "精品歌单"
         case .tx:
             return category != "排行榜"
-        case .aggregate, .kg, .kw, .am, .dz:
+        case .aggregate, .kg, .kw, .am, .dz, .ytm:
             return false
         }
     }

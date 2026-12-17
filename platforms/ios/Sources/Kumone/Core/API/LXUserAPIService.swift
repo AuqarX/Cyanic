@@ -776,7 +776,7 @@ final class LXUserAPIService: ObservableObject {
         }
         if sourceMode == .official {
             let platform = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? ""
-            if !["kg", "kw", "am", "dz"].contains(platform) {
+            if !["kg", "kw", "am", "dz", "ytm"].contains(platform) {
                 guard hasAuthenticatedAccount(for: track) else {
                     throw LXError.sourceUnavailable("请先登录对应平台账号，并选择该平台歌曲")
                 }
@@ -852,12 +852,24 @@ final class LXUserAPIService: ObservableObject {
                 rid: track.sourceMetadata["copyrightId"]
                     ?? track.sourceMetadata["songmid"] ?? "",
                 durationMS: track.durationMS)
+        case "ytm":
+            // Best-effort stream (PO-token walls make this
+            // fail on many networks); failure falls through
+            // to cross-platform matching by the caller.
+            // Bounded like an aggregate leg: the stream
+            // attempt usually hits the PO-token wall, so
+            // it must not stall the reliable fallbacks.
+            let videoID = track.sourceMetadata["ytmVideoId"]
+                ?? track.sourceMetadata["songmid"] ?? ""
+            direct = (try? await AggregateSearchService.withTimeout(5) {
+                await YouTubeMusicCatalogClient.playURL(videoId: videoID)
+            }) ?? nil
         default:
             return nil
         }
         guard let direct, !excludingURLs.contains(direct.url.absoluteString) else { return nil }
         DiagnosticLogStore.shared.append(
-            level: .info, category: platform == "kg" ? "酷狗" : "酷我",
+            level: .info, category: platform == "kg" ? "酷狗" : (platform == "ytm" ? "YouTube Music" : "酷我"),
             message: "匿名直链取流 → \(direct.quality)",
             detail: "《\(track.name)》请求档=\(quality) 返回档=\(direct.quality)")
         return ResolvedURL(url: direct.url, quality: direct.quality, platform: platform)
@@ -871,12 +883,20 @@ final class LXUserAPIService: ObservableObject {
         for track: Track, quality: String, excludingURLs: Set<String>
     ) async -> ResolvedURL? {
         let own = canonicalPlatform(track.source ?? track.sourceMetadata["source"]) ?? ""
-        for candidate in [LXCatalogPlatform.kg, .kw, .wy, .tx]
+        for candidate in [LXCatalogPlatform.kg, .kw, .wy, .tx, .ytm]
         where candidate.rawValue != own {
-            guard let matched = await LXCatalogService.matchingTrack(track, on: candidate.rawValue) else {
+            let matched: Track?
+            if candidate == .ytm {
+                matched = (try? await AggregateSearchService.withTimeout(5) {
+                    await LXCatalogService.matchingTrack(track, on: candidate.rawValue)
+                }) ?? nil
+            } else {
+                matched = await LXCatalogService.matchingTrack(track, on: candidate.rawValue)
+            }
+            guard let matched else {
                 continue
             }
-            if candidate == .kg || candidate == .kw {
+            if candidate == .kg || candidate == .kw || candidate == .ytm {
                 if let direct = await resolveSearchSourceDirectURL(
                     for: matched, quality: quality, excludingURLs: excludingURLs) {
                     return direct
@@ -3036,6 +3056,7 @@ final class LXUserAPIService: ObservableObject {
         case "kw", "kuwo": return "kw"
         case "am", "apple", "applemusic", "apple-music": return "am"
         case "dz", "deezer": return "dz"
+        case "ytm", "youtube", "youtube-music", "youtubemusic": return "ytm"
         default: return value
         }
     }

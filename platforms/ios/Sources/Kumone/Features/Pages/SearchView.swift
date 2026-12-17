@@ -1606,7 +1606,7 @@ struct SearchView: View {
             }
 
             if model.platform == .aggregate {
-                Text("默认聚合：多平台合并搜索，原唱优先，结果标注来源平台")
+                Text("默认聚合：七平台合并搜索，原唱优先，结果标注来源平台")
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, Theme.Layout.contentInset)

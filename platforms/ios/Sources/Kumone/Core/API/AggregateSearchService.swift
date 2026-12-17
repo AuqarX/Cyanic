@@ -100,10 +100,22 @@ var attempted = 0
 var hasMoreLegs = false
 }
 
+/// Legs participating in this round: the YTM leg
+/// joins only when its reachability probe passes
+/// (30-minute cache in the client). A failed probe
+/// silently closes the leg — it is not counted as a
+/// failure and never slows the other legs.
+private static func activeLegs() async -> [LXCatalogPlatform] {
+let legs = LXCatalogPlatform.aggregateLegs
+guard legs.contains(.ytm) else { return legs}
+let reachable = await YouTubeMusicCatalogClient.probeReachable()
+return reachable ? legs : legs.filter { $0 != .ytm}
+}
+
 // MARK: - Songs
 
 static func searchSongs(keyword: String, page: Int, limit: Int) async -> SongOutcome {
-let legs = LXCatalogPlatform.aggregateLegs
+let legs = await activeLegs()
 var outcome = SongOutcome()
 var perLeg: [(source: LXCatalogPlatform, tracks: [Track])] = []
 
@@ -129,6 +141,15 @@ return (leg, nil, false)
 await AggregateSourceGate.shared.releaseProbe(leg)
 return (leg, nil, false)
 } catch {
+// Probe race: the leg was admitted while the probe
+// cache was fresh, then the cache expired and the
+// leg-internal probe failed. That is a skipped leg,
+// not a source failure.
+if leg == .ytm, (error as? LXCatalogError) == .unavailable,
+await YouTubeMusicCatalogClient.probeReachable() == false {
+await AggregateSourceGate.shared.releaseProbe(leg)
+return (leg, [], false)
+}
 let limited = NeteaseAPI.isRateLimited(error)
 || (error as? LXCatalogError)?.isRateLimited == true
 await AggregateSourceGate.shared.recordFailure(leg, rateLimited: limited)
@@ -270,7 +291,20 @@ let source = LXCatalogPlatform(
 rawValue: (track.source?? track.sourceMetadata["source"]?? "")
 .lowercased())
 if let source {
-if source.isPlayableSource { score += 30}
+if source == .ytm {
+// YTM streams are best-effort (PO-token walls), so
+// its playable bonus stays below the anonymous
+// kg/kw direct streams: a YTM copy must not become
+// the group representative over a reliably playable
+// copy. Official-album rows still outrank preview
+// sources and unlinked YTM uploads.
+score += 15
+if track.sourceMetadata["ytmOfficial"] == "1" {
+score += 12
+} else {
+score -= 8
+}
+} else if source.isPlayableSource { score += 30}
 score += sourcePriority(source)
 }
 if track.sourceMetadata["previewOnly"] == "1" { score -= 30}
@@ -292,6 +326,7 @@ case.wy: return 6
 case.tx: return 5
 case.kg: return 4
 case.kw: return 3
+case.ytm: return 2
 case.am: return 2
 case.dz: return 1
 case.aggregate: return 0
@@ -303,7 +338,7 @@ case.aggregate: return 0
 static func searchArtists(keyword: String, limit: Int) async -> [LXArtistSummary] {
 var merged: [LXArtistSummary] = []
 await withTaskGroup(of: [LXArtistSummary].self) { group in
-for leg in LXCatalogPlatform.aggregateLegs {
+for leg in await activeLegs() {
 group.addTask {
 guard await AggregateSourceGate.shared.allow(leg) else { return []}
 let budget: Double = leg ==.wy? 15: 4
@@ -362,7 +397,7 @@ return Array(sorted.prefix(limit))
 static func searchAlbums(keyword: String, page: Int, limit: Int) async -> [LXArtistAlbum] {
 var merged: [LXArtistAlbum] = []
 await withTaskGroup(of: [LXArtistAlbum].self) { group in
-for leg in LXCatalogPlatform.aggregateLegs {
+for leg in await activeLegs() {
 group.addTask {
 guard await AggregateSourceGate.shared.allow(leg) else { return []}
 let budget: Double = leg ==.wy? 15: 4
@@ -431,7 +466,7 @@ static func searchSonglists(keyword: String, page: Int, limit: Int) async -> Pla
 var outcome = PlaylistOutcome()
 var merged: [LXPlaylistSummary] = []
 await withTaskGroup(of: ([LXPlaylistSummary]?, Bool).self) { group in
-for leg in LXCatalogPlatform.aggregateLegs where leg!=.am {
+for leg in await activeLegs() where leg != .am {
 group.addTask {
 guard await AggregateSourceGate.shared.allow(leg) else {
 return (nil, false)

@@ -78,7 +78,7 @@ enum OfficialCollectionsService {
     static func hasOfficialAccount(_ platform: LXCatalogPlatform) -> Bool {
         switch platform {
         case .wy, .tx: return true
-        case .kg, .kw, .am, .dz, .aggregate: return false
+        case .kg, .kw, .am, .dz, .ytm, .aggregate: return false
         }
     }
 
@@ -86,7 +86,7 @@ enum OfficialCollectionsService {
         switch platform {
         case .wy: return AccountStore.shared.isLoggedIn
         case .tx: return QQMusicSessionStore.shared.isLoggedIn
-        case .kg, .kw, .am, .dz, .aggregate: return false
+        case .kg, .kw, .am, .dz, .ytm, .aggregate: return false
         }
     }
 
@@ -137,7 +137,7 @@ enum OfficialCollectionsService {
                 albumError: albumError, artistError: artistError, playlistError: playlistError)
             logCollections("QQ 收藏读取完成", detail: "albums=\(result.albums.count) artists=\(result.artists.count) playlists=\(result.playlists.count) errors=\(result.failedSectionNames.joined(separator: "/"))", failed: result.hasAnySectionError)
             return result
-        case .kg, .kw, .am, .dz, .aggregate:
+        case .kg, .kw, .am, .dz, .ytm, .aggregate:
             return Collections()
         }
     }
@@ -159,7 +159,7 @@ enum OfficialCollectionsService {
                 guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
                 let singers = try await QQMusicAPI.shared.followedSingers(cookie: cookie)
                 return singers.contains { $0.mid == artistID }
-            case .kg, .kw, .am, .dz, .aggregate:
+            case .kg, .kw, .am, .dz, .ytm, .aggregate:
                 return nil
             }
         } catch {
@@ -194,7 +194,7 @@ enum OfficialCollectionsService {
             guard singers.contains(where: { $0.mid == artistID }) == followed else {
                 throw ServiceError.message(followed ? "QQ 关注歌手未生效，请稍后重试" : "QQ 取消关注未生效，请稍后重试")
             }
-        case .kg, .kw, .am, .dz, .aggregate:
+        case .kg, .kw, .am, .dz, .ytm, .aggregate:
             throw ServiceError.message("\(platform.displayName)暂无官方关注接口")
         }
     }
@@ -227,7 +227,7 @@ enum OfficialCollectionsService {
                 guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
                 let own = try await QQMusicAPI.shared.userPlaylists(cookie: cookie)
                 return own.contains { $0.id == playlistID }
-            case .kg, .kw, .am, .dz, .aggregate:
+            case .kg, .kw, .am, .dz, .ytm, .aggregate:
                 return nil
             }
         } catch {
@@ -248,7 +248,7 @@ enum OfficialCollectionsService {
                 guard let cookie = await QQMusicSessionStore.shared.freshCookie() else { return nil }
                 let lists = try await QQMusicAPI.shared.collectedPlaylists(cookie: cookie)
                 return lists.contains { $0.id == playlistID }
-            case .kg, .kw, .am, .dz, .aggregate:
+            case .kg, .kw, .am, .dz, .ytm, .aggregate:
                 return nil
             }
         } catch {
@@ -279,7 +279,7 @@ enum OfficialCollectionsService {
             guard lists.contains(where: { $0.id == playlistID }) == collected else {
                 throw ServiceError.message(collected ? "QQ 收藏歌单未生效，请稍后重试" : "QQ 取消收藏未生效，请稍后重试")
             }
-        case .kg, .kw, .am, .dz, .aggregate:
+        case .kg, .kw, .am, .dz, .ytm, .aggregate:
             throw ServiceError.message("\(platform.displayName)暂无官方收藏接口")
         }
     }
@@ -310,7 +310,7 @@ enum OfficialCollectionsService {
             case .wy:
                 guard let id = Int(albumID) else { return nil }
                 return try await NeteaseAPI.albumDynamic(id: id).isSub
-            case .kg, .kw, .am, .dz, .aggregate:
+            case .kg, .kw, .am, .dz, .ytm, .aggregate:
                 return nil
             }
         } catch {
@@ -345,7 +345,7 @@ enum OfficialCollectionsService {
             guard state == collected else {
                 throw ServiceError.message(collected ? "网易云收藏专辑未生效，请稍后重试" : "网易云取消收藏专辑未生效，请稍后重试")
             }
-        case .kg, .kw, .am, .dz, .aggregate:
+        case .kg, .kw, .am, .dz, .ytm, .aggregate:
             throw ServiceError.message("\(platform.displayName)暂无官方收藏专辑接口")
         }
     }
@@ -481,7 +481,7 @@ enum OfficialCollectionsService {
         case .tx:
             guard CloudFavoriteStore.shared.hasLoaded(platform) else { return nil }
             return CloudFavoriteStore.shared.contains(track)
-        case .kg, .kw, .am, .dz, .aggregate:
+        case .kg, .kw, .am, .dz, .ytm, .aggregate:
             return nil
         }
     }
@@ -525,7 +525,7 @@ enum OfficialCollectionsService {
             guard CloudFavoriteStore.shared.contains(track) == liked else {
                 throw ServiceError.message(liked ? "QQ 收藏歌曲未生效，请稍后重试" : "QQ 取消收藏歌曲未生效，请稍后重试")
             }
-        case .kg, .kw, .am, .dz, .aggregate:
+        case .kg, .kw, .am, .dz, .ytm, .aggregate:
             throw ServiceError.message("该歌曲暂无官方收藏接口")
         }
     }

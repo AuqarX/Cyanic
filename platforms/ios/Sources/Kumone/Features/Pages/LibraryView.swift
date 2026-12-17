@@ -920,7 +920,7 @@ struct LibraryView: View {
             case .wy:
                 guard let id = Int(summary.id) else { return [] }
                 return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
-            case .tx, .kg, .kw, .dz:
+            case .tx, .kg, .kw, .dz, .ytm:
                 return (try? await LXCatalogService.playlistDetail(source: platform, id: summary.id))?.tracks ?? []
             case .am, .aggregate:
                 return []
@@ -930,7 +930,7 @@ struct LibraryView: View {
             case .wy:
                 guard let id = Int(item.id) else { return [] }
                 return (try? await NeteaseAPI.playlistDetail(id: id))?.playlist.tracks ?? []
-            case .tx, .kg, .kw, .dz:
+            case .tx, .kg, .kw, .dz, .ytm:
                 return (try? await LXCatalogService.playlistDetail(source: item.source, id: item.id))?.tracks ?? []
             case .am, .aggregate:
                 return []
@@ -1076,6 +1076,8 @@ struct LibraryView: View {
             return .lxPlaylist(source: .kw, id: item.providerID)
         case "dz", "deezer":
             return .lxPlaylist(source: .dz, id: item.providerID)
+        case "ytm", "youtube", "youtube-music":
+            return .lxPlaylist(source: .ytm, id: item.providerID)
         default:
             return nil
         }
@@ -1200,7 +1202,7 @@ struct LibraryView: View {
         case .wy:
             guard let id = entry.artistID.flatMap(Int.init) else { return [] }
             return (try? await NeteaseAPI.artist(id: id))?.hotSongs ?? []
-        case .tx, .kg, .kw, .am, .dz, .aggregate:
+        case .tx, .kg, .kw, .am, .dz, .ytm, .aggregate:
             return await searchArtistTracks(entry)
         }
     }

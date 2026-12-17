@@ -128,6 +128,15 @@ enum OfficialShareLinkBuilder {
             case .artist: path = "artist"
             }
             return URL(string: "https://www.deezer.com/\(path)/\(numeric)")
+        case .ytm:
+            let path: String
+            switch kind {
+            case .track: path = "watch?v="
+            case .playlist: path = "playlist?list="
+            case .album: path = "browse/"
+            case .artist: path = "channel/"
+            }
+            return URL(string: "https://music.youtube.com/\(path)\(trimmed)")
         case .aggregate:
             return nil
         }
@@ -163,6 +172,9 @@ enum OfficialShareLinkBuilder {
         case "dz":
             return url(platform: .dz, kind: .track,
                        id: normalized.sourceMetadata["deezerTrackId"] ?? "")
+        case "ytm":
+            return url(platform: .ytm, kind: .track,
+                       id: normalized.sourceMetadata["ytmVideoId"] ?? "")
         default:
             return nil
         }
