@@ -119,6 +119,20 @@ enum AppFont {
         return Font.custom(face.name, fixedSize: size)
     }
 
+    /// Fixed system-font route (build130): tab root large
+    /// titles and their collapsed small titles always render
+    /// in the system font (PingFang on Chinese systems),
+    /// exempt from imported-font coverage — the same
+    /// exemption class as the rank numerals, which also
+    /// bypass `font(...)`. With no imported font this is
+    /// identical to the regular route.
+    static func systemFont(
+        _ style: Font.TextStyle,
+        weight: Font.Weight
+    ) -> Font {
+        Font.system(style).weight(weight)
+    }
+
     static func font(
         _ style: Font.TextStyle,
         weight: Font.Weight? = nil,

@@ -3,16 +3,19 @@ import zlib
 
 nonisolated enum QQMusicLyricDecoder {
     static func decode(_ encryptedHex: String) -> String? {
-        guard !encryptedHex.isEmpty,
-              let encrypted = data(fromHex: encryptedHex),
+        // Tolerate whitespace/newlines in the hex payload
+        // (build130: strict hex parsing turned formatting
+        // variance into a silent decode failure).
+        let compactHex = encryptedHex.filter { !$0.isWhitespace }
+        guard !compactHex.isEmpty,
+              let encrypted = data(fromHex: compactHex),
               let decrypted = QQMusicModifiedDES.decrypt(encrypted),
               let inflated = decompressZlib(decrypted),
               let source = String(data: inflated, encoding: .utf8) else {
             return nil
         }
 
-        if let content = lyricContent(in: source, type: "1")
-            ?? lyricContent(in: source, type: "0") {
+        if let content = lyricContent(in: source) {
             return decodeXMLEntities(content)
         }
         return source.first == "[" ? source : nil
@@ -68,25 +71,59 @@ nonisolated enum QQMusicLyricDecoder {
         return result
     }
 
-    private static func lyricContent(
-        in source: String,
-        type: String
+    /// Extracts the Lyric_1 content from QRC XML. Attribute
+    /// order inside the tag is not guaranteed, so LyricType
+    /// and LyricContent are read independently (build130: the
+    /// previous single-pattern match silently failed when QQ
+    /// reordered attributes). Prefers LyricType "1" (QRC),
+    /// then "0", then any Lyric_1 content.
+    private static func lyricContent(in source: String) -> String? {
+        guard let tagExpression = try? NSRegularExpression(
+            pattern: #"<Lyric_1\b[^>]*?/>"#,
+            options: [.dotMatchesLineSeparators]
+        ) else {
+            return nil
+        }
+        let fullRange = NSRange(source.startIndex..., in: source)
+        var fallback: String?
+        for match in tagExpression.matches(in: source, range: fullRange) {
+            guard let tagRange = Range(match.range, in: source) else {
+                continue
+            }
+            let tag = String(source[tagRange])
+            guard let content = attributeValue("LyricContent", in: tag) else {
+                continue
+            }
+            switch attributeValue("LyricType", in: tag) {
+            case "1":
+                return content
+            case "0":
+                if fallback == nil { fallback = content }
+            default:
+                if fallback == nil { fallback = content }
+            }
+        }
+        return fallback
+    }
+
+    private static func attributeValue(
+        _ name: String,
+        in tag: String
     ) -> String? {
-        let pattern = #"<Lyric_1\s+LyricType=\""#
-            + NSRegularExpression.escapedPattern(for: type)
-            + #"\"\s+LyricContent=\"(.*?)\"\s*/>"#
+        let pattern = NSRegularExpression.escapedPattern(for: name)
+            + #"=\"(.*?)\""#
         guard let expression = try? NSRegularExpression(
             pattern: pattern,
             options: [.dotMatchesLineSeparators]
         ),
         let match = expression.firstMatch(
-            in: source,
-            range: NSRange(source.startIndex..., in: source)
+            in: tag,
+            range: NSRange(tag.startIndex..., in: tag)
         ),
-        let range = Range(match.range(at: 1), in: source) else {
+        let range = Range(match.range(at: 1), in: tag) else {
             return nil
         }
-        return String(source[range])
+        return String(tag[range])
     }
 
     private static func decodeXMLEntities(_ source: String) -> String {

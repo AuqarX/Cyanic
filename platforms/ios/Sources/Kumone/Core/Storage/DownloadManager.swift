@@ -26,7 +26,20 @@ final class DownloadManager: NSObject, ObservableObject {
 
     static let shared = DownloadManager()
 
-    @Published private(set) var records: [Record] = []
+    @Published private(set) var records: [Record] = [] {
+        didSet { rebuildRecordIndex() }
+    }
+    /// id→Record 索引（build130）：record(for:) 是
+    /// 播放与列表渲染热路径，原线性扫描随下载数
+    /// 变贵；索引随 records 变更重建（变更是低频
+    /// 事件），查询 O(1)。同 id 重复记录保留首个
+    /// （最新），文件缺失时回退同 id 线性找。
+    private var recordIndex: [String: Record] = [:]
+
+    private func rebuildRecordIndex() {
+        recordIndex = Dictionary(records.map { ($0.id, $0) },
+                                 uniquingKeysWith: { first, _ in first })
+    }
     @Published private(set) var activeDownloads: [String: ActiveDownload] = [:]
     /// False until the download manifest has been read and
     /// reconciled with the files on disk off the main actor.
@@ -100,7 +113,18 @@ final class DownloadManager: NSObject, ObservableObject {
     func record(for track: Track) -> Record? {
         ensureLoaded()
         let key = track.normalizedForLXPlayback().playbackKey
-        return records.first { $0.id == key && FileManager.default.fileExists(atPath: $0.fileURL.path) }
+        if let indexed = recordIndex[key] {
+            if FileManager.default.fileExists(atPath: indexed.fileURL.path) {
+                return indexed
+            }
+            // 索引首条文件缺失（同 id 重复下载的旧
+            // 记录）：回退同 id 找文件仍在的一条，
+            // 与原线性 first 语义一致。
+            return records.first {
+                $0.id == key && FileManager.default.fileExists(atPath: $0.fileURL.path)
+            }
+        }
+        return nil
     }
 
     func download(_ track: Track, quality: AudioQuality? = nil) {

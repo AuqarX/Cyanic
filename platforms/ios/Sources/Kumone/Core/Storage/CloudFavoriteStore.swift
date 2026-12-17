@@ -12,6 +12,26 @@ final class CloudFavoriteStore: ObservableObject {
 
     private let storageKey = "moumusic.cloudFavorites.v1"
     private let refreshInterval: TimeInterval = 600
+    /// 落盘防抖（build130）：keys 可达万级，原实现
+    /// 每次 applyTrack 全量 Array(keys) 写 defaults
+    /// （并触发备份观察者）；改为 500ms 合并后
+    /// 后台写，内存 keys 始终为会话内事实源。
+    private var persistTask: Task<Void, Never>?
+
+    private func persistKeys() {
+        persistTask?.cancel()
+        let snapshot = Array(keys)
+        let key = storageKey
+        persistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let self else { return }
+            self.persistTask = nil
+            // 在主线程串行写：UserDefaults.set 本身是
+            // 异步落盘的轻调用，串行写保证旧快照不
+            // 覆盖新快照（build130 复核 P3-9）。
+            UserDefaults.standard.set(snapshot, forKey: key)
+        }
+    }
     private var lastRefreshAt: Date?
     private var isRefreshing = false
     /// 本次运行内已成功回读过的平台：星星状态只对这些平台
@@ -89,7 +109,7 @@ final class CloudFavoriteStore: ObservableObject {
         } else {
             keys.remove(key)
         }
-        UserDefaults.standard.set(Array(keys), forKey: storageKey)
+        persistKeys()
     }
 
     /// 只回读一个平台的官方「我喜欢」并替换该平台的索引
@@ -120,7 +140,7 @@ final class CloudFavoriteStore: ObservableObject {
         let prefix = "\(platform.rawValue)|"
         keys = keys.filter { !$0.hasPrefix(prefix) }.union(collected)
         loadedPlatforms.insert(platform)
-        UserDefaults.standard.set(Array(keys), forKey: storageKey)
+        persistKeys()
         // 回读成功后重试该平台待同步收藏（静默）。
         Task { await PendingFavoriteSyncStore.shared.retry(platform: platform) }
     }
@@ -173,7 +193,7 @@ final class CloudFavoriteStore: ObservableObject {
         }
         keys = preserved.union(collected)
         lastRefreshAt = Date()
-        UserDefaults.standard.set(Array(keys), forKey: storageKey)
+        persistKeys()
         // 全量回读后对账重试待同步收藏（静默）。
         Task { await PendingFavoriteSyncStore.shared.retryAll() }
     }

@@ -1,5 +1,8 @@
 import Combine
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -51,6 +54,14 @@ final class DiagnosticLogStore: ObservableObject {
     /// 此前每次都编码最多 500 条全量原子写。
     private var persistTask: Task<Void, Never>?
 
+    /// 当前 tab 名（长时采样用）：由主窗口在切 tab
+    /// 时写入，采样行据此标注退化发生时的页面；
+    /// 初值与主窗口初始 tab（home）一致。
+    var currentTabName = "home"
+
+    private let launchDate = Date()
+    private var samplingTask: Task<Void, Never>?
+
     private init() {
         load()
         #if os(iOS)
@@ -61,6 +72,102 @@ final class DiagnosticLogStore: ObservableObject {
             MainActor.assumeIsolated { self?.flushTextLogSync() }
         }
         #endif
+        startLongRunSampling()
+    }
+
+    // MARK: - 长时退化采样（build130）
+
+    /// 每 5 分钟记一行采样（进程内存、图片磁盘缓存
+    /// 体积、关键存储条目数、当前 tab、运行时长），
+    /// 启动时另记一行各持久存储体积对照。采样只写
+    /// 现有诊断日志、不新增 UI；目录统计在后台算，
+    /// 开销可忽略。下次出现长时卡顿时，对照采样行
+    /// 即可定位是内存、磁盘缓存还是某存储在涨。
+    private func startLongRunSampling() {
+        samplingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.recordStorageSnapshot(reason: "启动")
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(300))
+                guard !Task.isCancelled else { return }
+                self.recordStorageSnapshot(reason: "采样")
+            }
+        }
+    }
+
+    private func recordStorageSnapshot(reason: String) {
+        let tabName = currentTabName
+        let entryCount = entries.count
+        let favoriteCount = FavoritesStore.shared.tracks.count
+        let pendingCount = PendingFavoriteSyncStore.shared.entries.count
+        let queueCount = PlayerService.shared.queue.count
+        let uptimeMinutes = Int(Date().timeIntervalSince(launchDate) / 60)
+        let logsDirectory = self.logsDirectory
+        Task.detached(priority: .utility) { [weak self] in
+            let imageStats = ImageCache.diskStats()
+            let logStats = ImageCache.directoryStats(logsDirectory)
+            let memoryMB = Self.residentMemoryMB()
+            let message = "内存 \(String(format: "%.0f", memoryMB))MB · "
+                + "图片磁盘缓存 \(imageStats.files) 个/\(Self.megabytes(imageStats.bytes))MB · "
+                + "诊断日志 \(logStats.files) 个/\(Self.megabytes(logStats.bytes))MB · "
+                + "收藏 \(favoriteCount) · 待同步 \(pendingCount) · 队列 \(queueCount) 首 · "
+                + "日志条目 \(entryCount) · tab \(tabName) · 运行 \(uptimeMinutes) 分钟"
+            var detail: String?
+            if reason == "启动" {
+                detail = Self.persistentStorageDetail()
+            }
+            await MainActor.run {
+                self?.append(level: .info, category: "长时采样",
+                             message: "\(reason)：\(message)", detail: detail)
+            }
+        }
+    }
+
+    private nonisolated static func megabytes(_ bytes: Int64) -> String {
+        String(format: "%.1f", Double(bytes) / 1_048_576)
+    }
+
+    /// 进程常驻内存（MB）：mach task_info 读取，
+    /// 失败回 -1（采样行会如实显示）。
+    private nonisolated static func residentMemoryMB() -> Double {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), rebound, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return -1 }
+        return Double(info.resident_size) / 1_048_576
+    }
+
+    /// 启动对照行：Application Support/EchoMusic 下
+    /// 各持久文件体积（收藏/下载/历史/队列等 JSON
+    /// 都在这里），按体积降序列前 12 个，便于下次
+    /// 对照哪个存储在涨。
+    private nonisolated static func persistentStorageDetail() -> String {
+        let fileManager = FileManager.default
+        guard let support = fileManager.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return "持久存储：目录不可用"
+        }
+        let root = support.appendingPathComponent("EchoMusic", isDirectory: true)
+        guard let enumerator = fileManager.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]) else {
+            return "持久存储：EchoMusic 目录为空"
+        }
+        var files: [(name: String, bytes: Int64)] = []
+        for case let url as URL in enumerator {
+            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  values.isRegularFile == true else { continue }
+            files.append((url.lastPathComponent, Int64(values.fileSize ?? 0)))
+        }
+        files.sort { $0.bytes > $1.bytes }
+        let lines = files.prefix(12).map { "\($0.name) \(megabytes($0.bytes))MB" }
+        return "持久存储（前 \(lines.count)/共 \(files.count) 个文件）：" + lines.joined(separator: " · ")
     }
 
     func append(level: Level, category: String, message: String, detail: String? = nil) {
@@ -168,6 +275,9 @@ final class DiagnosticLogStore: ObservableObject {
         let directory = logsDirectory
         textLogQueue.async {
             Self.writeTextEntries(batch, in: directory)
+            // build130：修剪随刷盘执行（串行队列内
+            // 与写文件同序），持续 append 也不会饿死。
+            Self.trimTextLogs(in: directory)
         }
     }
 
@@ -231,18 +341,37 @@ final class DiagnosticLogStore: ObservableObject {
         }
     }
 
+    /// build130：修剪改为按修改时间保留最近 7 天且
+    /// 总量 ≤20MB（旧口径按文件名字典序留 7 个，
+    /// 同日归档名含 UUID 顺序不严格）；修剪挂到每
+    /// 次文本刷盘后执行，不再只挂 3 秒防抖后（持续
+    /// append 时防抖被反复重置、修剪会被饿死）。
     private nonisolated static func trimTextLogs(in directory: URL) {
         let fileManager = FileManager.default
         guard let files = try? fileManager.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey],
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return }
-        let logs = files.filter { $0.pathExtension == "log" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        guard logs.count > 7 else { return }
-        for url in logs.prefix(logs.count - 7) {
-            try? fileManager.removeItem(at: url)
+        var logs: [(url: URL, modified: Date, size: Int64)] = []
+        for url in files where url.pathExtension == "log" {
+            let values = try? url.resourceValues(
+                forKeys: [.contentModificationDateKey, .fileSizeKey])
+            logs.append((url,
+                         values?.contentModificationDate ?? .distantPast,
+                         Int64(values?.fileSize ?? 0)))
+        }
+        logs.sort { $0.modified < $1.modified }
+        let cutoff = Date().addingTimeInterval(-7 * 24 * 3600)
+        var total = logs.reduce(Int64(0)) { $0 + $1.size }
+        let byteBudget: Int64 = 20 * 1024 * 1024
+        for entry in logs {
+            let expired = entry.modified < cutoff
+            guard expired || total > byteBudget else { continue }
+            // 最新一个文件永远保留（当日日志正在写）。
+            guard entry.url != logs.last?.url else { continue }
+            try? fileManager.removeItem(at: entry.url)
+            total -= entry.size
         }
     }
 

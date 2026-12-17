@@ -12,8 +12,9 @@ enum EchoLyricsSupplyAdapter {
             translatedLRC: response.tlyric?.lyric,
             romanizedYRC: response.yromalrc?.lyric,
             romanizedLRC: response.romalrc?.lyric,
-            isPureMusic: (response.pureMusic ?? false)
-                || (response.nolyric ?? false)
+            isPureMusic: response.pureMusic ?? false,
+            neteaseNoLyrics: (response.nolyric ?? false)
+                || (response.uncollected ?? false)
         )
     }
 }

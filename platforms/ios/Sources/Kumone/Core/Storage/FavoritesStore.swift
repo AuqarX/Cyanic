@@ -129,6 +129,16 @@ final class FavoritesStore: ObservableObject {
         ensureLoadedForMutation()
     }
 
+    /// Async variant (build130): waits for the background
+    /// launch decode instead of forcing it onto the main
+    /// thread at startup. Falls back to the synchronous
+    /// finish only if the load task somehow did not land.
+    func awaitLoaded() async {
+        if isLoaded { return }
+        await loadTask?.value
+        if !isLoaded { ensureLoaded() }
+    }
+
     nonisolated static func key(kind: FavoriteCollectionKind, source: String, providerID: String) -> String {
         "\(kind.rawValue)|\(source)|\(providerID)"
     }

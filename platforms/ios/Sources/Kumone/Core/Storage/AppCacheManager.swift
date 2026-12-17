@@ -50,6 +50,14 @@ actor AppCacheManager {
 
     private let fileManager = FileManager.default
 
+    /// 文件清单短期记忆（build130）：设置页一次打开
+    /// 会按总量+4 分类连调 5 次 summary，原实现每次
+    /// 全量递归枚举 Caches（图片目录数万文件时明显
+    /// 卡顿）；5 秒内复用同一份枚举结果，清理后
+    /// 主动失效。
+    private var cachedFileList: [URL]?
+    private var cachedFileListAt: Date = .distantPast
+
     func summary() -> Summary {
         let files = cacheFiles()
         return makeSummary(files)
@@ -72,6 +80,7 @@ actor AppCacheManager {
         }
 
         let result = await clearFiles(cacheFiles(), progress: progress)
+        cachedFileList = nil
         await progress(1)
         return result
     }
@@ -91,6 +100,7 @@ actor AppCacheManager {
         }
 
         let result = await clearFiles(files(for: category), progress: progress)
+        cachedFileList = nil
         await progress(1)
         return result
     }
@@ -152,6 +162,17 @@ actor AppCacheManager {
     }
 
     private func cacheFiles() -> [URL] {
+        if let cachedFileList,
+           Date().timeIntervalSince(cachedFileListAt) < 5 {
+            return cachedFileList
+        }
+        let result = enumerateCacheFiles()
+        cachedFileList = result
+        cachedFileListAt = Date()
+        return result
+    }
+
+    private func enumerateCacheFiles() -> [URL] {
         var result: [URL] = []
         for root in cacheRoots() {
             guard fileManager.fileExists(atPath: root.path) else { continue }

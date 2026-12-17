@@ -118,6 +118,8 @@ public struct IOSMainWindow: View {
             .onChange(of: selectedTab) { newTab in
                 Haptics.tap()
                 CrashCatcher.mark("选中 tab \(String(describing: selectedTab))")
+                // 长时采样标注当前 tab（build130）。
+                DiagnosticLogStore.shared.currentTabName = String(describing: newTab)
                 // 离开搜索 tab 解除点播武装：下次进搜索页
                 // 底部先只有搜索条，点播后再出现迷你栏。
                 if newTab != .search {

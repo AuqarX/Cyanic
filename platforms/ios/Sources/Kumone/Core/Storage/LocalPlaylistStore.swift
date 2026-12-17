@@ -115,6 +115,16 @@ final class LocalPlaylistStore: ObservableObject {
         ensureLoadedForMutation()
     }
 
+    /// Async variant (build130): waits for the background
+    /// launch decode instead of forcing it onto the main
+    /// thread at startup. Falls back to the synchronous
+    /// finish only if the load task somehow did not land.
+    func awaitLoaded() async {
+        if isLoaded { return }
+        await loadTask?.value
+        if !isLoaded { ensureLoaded() }
+    }
+
     func playlist(id: UUID) -> LocalPlaylist? {
         ensureLoadedForMutation()
         return playlists.first { $0.id == id }

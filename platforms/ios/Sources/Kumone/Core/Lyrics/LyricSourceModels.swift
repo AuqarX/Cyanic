@@ -78,6 +78,11 @@ nonisolated struct LyricsSongMetadata: Hashable, Sendable {
     let album: String
     let artist: String
     let durationSeconds: Int
+    /// QQ-origin tracks carry their exact QQ numeric song ID so
+    /// the QQ lyric source can fetch by ID instead of re-searching
+    /// by metadata (build130: search misses were a false
+    /// pure-music path for QQ songs NetEase does not carry).
+    let qqSongID: Int64?
 
     init(song: Song) {
         id = song.id
@@ -85,6 +90,7 @@ nonisolated struct LyricsSongMetadata: Hashable, Sendable {
         album = song.album?.name ?? ""
         artist = song.artists.map(\.name).joined(separator: ",")
         durationSeconds = max(song.durationMS / 1_000, 0)
+        qqSongID = song.qqSongID
     }
 }
 
@@ -95,7 +101,15 @@ nonisolated struct NeteaseLyricPayload: Sendable {
     let translatedLRC: String?
     let romanizedYRC: String?
     let romanizedLRC: String?
+    /// Official instrumental flag (`pureMusic`) only. The
+    /// `nolyric` / `uncollected` flags mean NetEase has no lyric
+    /// collected for the song, which is NOT an instrumental
+    /// confirmation (build130: conflating them misjudged songs
+    /// whose lyrics exist on other sources).
     let isPureMusic: Bool
+    /// NetEase explicitly reports no collected lyric
+    /// (`nolyric` or `uncollected`).
+    let neteaseNoLyrics: Bool
 }
 
 nonisolated struct QQLyricPayload: Sendable {
@@ -103,6 +117,9 @@ nonisolated struct QQLyricPayload: Sendable {
     let lineSynchronized: String?
     let translation: String?
     let romanization: String?
+    /// QQ numeric song ID the payload was fetched for
+    /// (diagnostics only).
+    let matchedSongID: Int64?
 }
 
 enum LyricSourceError: LocalizedError {

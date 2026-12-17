@@ -773,6 +773,36 @@ struct TrackListView: View {
     #endif
     @State private var visibleCount = 0
 
+    /// 派生缓存（build130 长时退化治理）：行 playbackKey
+    /// 数组与专辑 zoom 首行集合原在 body 每次求值时
+    /// 全量重算（千首列表每次发布都付 O(n) 字符串
+    /// 构造与扫描）；改为按列表签名缓存，签名不变
+    /// 时 body 只做数组引用。签名含首/中/末三处
+    /// key 与条数，元数据补全替换整表时签名随之
+    /// 变化、缓存刷新。
+    @State private var cachedRowKeys: [String] = []
+    @State private var cachedAlbumZoomOffsets: Set<Int> = []
+    @State private var cachedDerivedSignature = ""
+
+    private func derivedSignature(for visibleTracks: [Track]) -> String {
+        guard !visibleTracks.isEmpty else {
+            return "0||||\(registersAlbumZoomSources)"
+        }
+        let count = visibleTracks.count
+        let probes = [0, count / 4, count / 2, (3 * count) / 4, count - 1]
+            .map { visibleTracks[$0].playbackKey }
+            .joined(separator: "|")
+        return "\(count)|\(probes)|\(registersAlbumZoomSources)"
+    }
+
+    private func refreshDerivedCache() {
+        let visibleTracks = displayedTracks
+        cachedRowKeys = visibleTracks.map(\.playbackKey)
+        cachedAlbumZoomOffsets = registersAlbumZoomSources
+            ? Self.firstAlbumRowOffsets(visibleTracks) : []
+        cachedDerivedSignature = derivedSignature(for: visibleTracks)
+    }
+
     private var displayedTracks: [Track] {
         guard let progressiveBatchSize, progressiveBatchSize > 0,
               selectedTrackKeys == nil else { return tracks }
@@ -860,12 +890,19 @@ struct TrackListView: View {
             let playingCurrent = playback.isPlaying && !playback.showNowPlaying
             let currentServedQuality = playback.servedQuality
             let visibleTracks = displayedTracks
-            let albumZoomOffsets = registersAlbumZoomSources
-                ? Self.firstAlbumRowOffsets(visibleTracks) : []
+            // 派生缓存（build130）：签名命中走缓存数组；
+            // 未命中（首帧/列表刚变）当场算一份保正确，
+            // .task(id:) 随后把缓存刷新到新签名。
+            let signature = derivedSignature(for: visibleTracks)
+            let cacheHit = signature == cachedDerivedSignature
+                && cachedRowKeys.count == visibleTracks.count
+            let rowKeys = cacheHit ? cachedRowKeys : visibleTracks.map(\.playbackKey)
+            let albumZoomOffsets = cacheHit ? cachedAlbumZoomOffsets
+                : (registersAlbumZoomSources ? Self.firstAlbumRowOffsets(visibleTracks) : [])
             ForEach(Array(visibleTracks.enumerated()), id: \.offset) { index, track in
                 // playbackKey 每行只算一次（构造含字典查找与
                 // 字符串分配），选择键、收藏判定与行 == 共用。
-                let rowKey = track.playbackKey
+                let rowKey = rowKeys[index]
                 HStack(spacing: 6) {
                     if let selection = selectedTrackKeys {
                         Button {
@@ -929,6 +966,12 @@ struct TrackListView: View {
                                            max(visibleCount, progressiveBatchSize) + progressiveBatchSize)
                     }
             }
+        }
+        .task(id: derivedSignature(for: displayedTracks)) {
+            // 派生缓存刷新（build130）：列表签名变化时
+            // 重算行 key 与 zoom 首行集合，body 后续
+            // 求值走缓存。
+            refreshDerivedCache()
         }
         .task(id: progressiveGrowthKey) {
             // 封面预取窗口（审计 #5d）：首批与下一批行封面

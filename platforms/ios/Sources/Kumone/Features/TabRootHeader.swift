@@ -106,7 +106,10 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
     private func largeTitle(phantom: CGFloat, progress: CGFloat) -> some View {
         HStack(alignment: .center, spacing: 12) {
             Text(title)
-                .font(AppFont.font(.largeTitle, weight: .bold))
+                // build130：tab 大标题固定系统苹方粗体，
+                // 豁免导入字体全局覆盖，显眼且与折叠
+                // 小标题同族。
+                .font(AppFont.systemFont(.largeTitle, weight: .bold))
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 12)
         }
@@ -125,7 +128,9 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
         VStack(spacing: 0) {
             Color.clear.frame(height: statusTop)
             Text(title)
-                .font(AppFont.font(.headline))
+                // build130：折叠小标题与大标题同口径，
+                // 固定系统苹方 semibold。
+                .font(AppFont.systemFont(.headline, weight: .semibold))
                 .frame(maxWidth: .infinity)
                 .frame(height: barHeight)
                 .opacity(smallTitleOpacity)

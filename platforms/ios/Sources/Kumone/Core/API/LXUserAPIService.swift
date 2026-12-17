@@ -358,6 +358,19 @@ final class LXUserAPIService: ObservableObject {
     /// the cached entry directly) so the badge's verified tier
     /// stays truthful.
     private var lateMeasuredByURL: [String: String] = [:]
+
+    /// 小字典条数上限（build130 长时退化治理）：探针/
+    /// 匹配/迟测缓存只读时判 TTL 不淘汰，长时运行
+    /// 单调增长；写入时封顶 500 条（最旧先出）。
+    private static let smallCacheCap = 500
+
+    private func trimCache<Value>(_ cache: inout [String: Value], date: (Value) -> Date) {
+        guard cache.count > Self.smallCacheCap else { return }
+        let oldest = cache.sorted { date($0.value) < date($1.value) }
+        for entry in oldest.prefix(cache.count - Self.smallCacheCap) {
+            cache[entry.key] = nil
+        }
+    }
     @Published private(set) var capabilities: [String: [String]] = [:]
     @Published private(set) var qualityCapabilities: [String: [String]] = [:]
     @Published private(set) var statusMessage = "未加载音源"
@@ -934,6 +947,14 @@ final class LXUserAPIService: ObservableObject {
         if resolveCache.count > 200 {
             resolveCache = resolveCache.filter { $0.value.expiresAt > now }
         }
+        if resolveCache.count > Self.smallCacheCap {
+            // build130：过期过滤后仍超限时按到期时间
+            // 淘汰最早到期的（直链本就短命）。
+            let oldest = resolveCache.sorted { $0.value.expiresAt < $1.value.expiresAt }
+            for entry in oldest.prefix(resolveCache.count - Self.smallCacheCap) {
+                resolveCache[entry.key] = nil
+            }
+        }
     }
 
     /// Conservative URL lifetime: a signed expiry in the query
@@ -1201,6 +1222,11 @@ final class LXUserAPIService: ObservableObject {
             switch await RemoteAudioInspector.measure(of: url, duration: duration, timeout: 5) {
             case .tier(let measured):
                 self.lateMeasuredByURL[url.absoluteString] = measured
+                if self.lateMeasuredByURL.count > Self.smallCacheCap {
+                    // 无时间戳的迟测表超限整表清空（条目
+                    // 只是徽标修正，丢了最多回退脚本标注）。
+                    self.lateMeasuredByURL.removeAll()
+                }
                 if self.lateMeasuredByURL.count > 100 {
                     self.lateMeasuredByURL = Dictionary(uniqueKeysWithValues: Array(self.lateMeasuredByURL.suffix(50)))
                 }
@@ -1813,9 +1839,11 @@ final class LXUserAPIService: ObservableObject {
                 if let matched {
                     result[platform] = matched
                     matchCache[key] = (matched, Date())
+                    trimCache(&matchCache) { $0.at }
                     matchMissCache.removeValue(forKey: key)
                 } else {
                     matchMissCache[key] = Date()
+                    trimCache(&matchMissCache) { $0 }
                 }
             }
         }
@@ -3076,12 +3104,16 @@ final class LXUserAPIService: ObservableObject {
             )
             if let measured {
                 qualityProbeCache[cacheKey] = (measured, Date())
+                trimCache(&qualityProbeCache) { $0.at }
                 return measured
             }
             // A lossless claim is a claim about the file, and the file could not be read: do not list it.
             // (Spatial / Dolby cannot be checked from the header at all; for those the label is all there is.)
             if label == "flac" || label == "flac24bit" { return nil }
-            if label != "unknown" { qualityProbeCache[cacheKey] = (label, Date()) }
+            if label != "unknown" {
+                qualityProbeCache[cacheKey] = (label, Date())
+                trimCache(&qualityProbeCache) { $0.at }
+            }
             return label
         } catch {
             DiagnosticLogStore.shared.append(

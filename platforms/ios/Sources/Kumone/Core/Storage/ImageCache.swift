@@ -12,6 +12,13 @@ actor ImageCache {
     private nonisolated(unsafe) let memory = NSCache<NSString, PlatformImage>()
     private let diskURL: URL
     private var inflight: [String: Task<PlatformImage?, Never>] = [:]
+    /// 磁盘层预算（build130 长时退化治理）：此前磁盘
+    /// 缓存只进不出、无上限，长时使用目录无限增长。
+    /// 上限 300MB，超限按修改时间从旧到新淘汰；
+    /// 每 50 次落盘检查一次（后台队列枚举，滚动
+    /// 路径零负担）。
+    private static let diskBudgetBytes: Int64 = 300 * 1024 * 1024
+    private var writesSinceTrim = 0
 
     private init() {
         memory.countLimit = 800
@@ -19,6 +26,74 @@ actor ImageCache {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         diskURL = caches.appendingPathComponent("im.missuo.Kumone/images", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskURL, withIntermediateDirectories: true)
+        // 启动时先收一遍存量超限部分（旧版本无上限
+        // 攒下的目录），后台执行不挡首帧。
+        let directory = diskURL
+        Task.detached(priority: .utility) {
+            Self.trimDiskCache(in: directory)
+        }
+    }
+
+    /// 磁盘缓存统计（诊断采样用）：文件数与总字节。
+    nonisolated static func diskStats() -> (files: Int, bytes: Int64) {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let directory = caches.appendingPathComponent("im.missuo.Kumone/images", isDirectory: true)
+        return directoryStats(directory)
+    }
+
+    nonisolated static func directoryStats(_ directory: URL) -> (files: Int, bytes: Int64) {
+        let fileManager = FileManager.default
+        guard let enumerator = fileManager.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]) else { return (0, 0) }
+        var files = 0
+        var bytes: Int64 = 0
+        for case let url as URL in enumerator {
+            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  values.isRegularFile == true else { continue }
+            files += 1
+            bytes += Int64(values.fileSize ?? 0)
+        }
+        return (files, bytes)
+    }
+
+    /// 超预算淘汰：按修改时间升序删最旧文件，直到
+    /// 回到预算内。只删缓存文件，不碰用户数据。
+    private nonisolated static func trimDiskCache(in directory: URL) {
+        let fileManager = FileManager.default
+        guard let enumerator = fileManager.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]) else { return }
+        var entries: [(url: URL, size: Int64, modified: Date)] = []
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            guard let values = try? url.resourceValues(
+                forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]),
+                  values.isRegularFile == true else { continue }
+            let size = Int64(values.fileSize ?? 0)
+            total += size
+            entries.append((url, size, values.contentModificationDate ?? .distantPast))
+        }
+        guard total > diskBudgetBytes else { return }
+        entries.sort { $0.modified < $1.modified }
+        for entry in entries {
+            if total <= diskBudgetBytes { break }
+            try? fileManager.removeItem(at: entry.url)
+            total -= entry.size
+        }
+    }
+
+    /// 落盘计数：每 50 次写触发一次后台修剪检查。
+    private func noteDiskWrite() {
+        writesSinceTrim += 1
+        guard writesSinceTrim >= 50 else { return }
+        writesSinceTrim = 0
+        let directory = diskURL
+        Task.detached(priority: .utility) {
+            Self.trimDiskCache(in: directory)
+        }
     }
 
     /// 按显示尺寸分档解码（性能治理，审计 #5）：内存缓存键
@@ -43,6 +118,16 @@ actor ImageCache {
             let fileURL = diskURL.appendingPathComponent(diskKey)
             if let data = try? Data(contentsOf: fileURL),
                let image = Self.decoded(data: data, maxPixelSize: bucket) {
+                // LRU 近似（build130 复核 P3-14）：磁盘
+                // 命中时把修改时间刷到现在（仅当已
+                // 超过一天，避免每次读都写元数据），
+                // 按修改时间淘汰时常读旧图不被误杀。
+                if let modified = (try? fileURL.resourceValues(
+                    forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                   Date().timeIntervalSince(modified) > 86_400 {
+                    try? FileManager.default.setAttributes(
+                        [.modificationDate: Date()], ofItemAtPath: fileURL.path)
+                }
                 return image
             }
             guard let (data, response) = try? await URLSession.shared.data(from: url),
@@ -57,6 +142,9 @@ actor ImageCache {
         if let result {
             memory.setObject(result, forKey: key as NSString,
                              cost: Self.pixelCost(of: result))
+            // 磁盘修剪计数（build130）：磁盘命中也计
+            // 数只会让检查略提前，修剪本身幂等。
+            noteDiskWrite()
         }
         return result
     }

@@ -129,13 +129,16 @@ final class PlaybackSnapshot: ObservableObject {
             }
             .store(in: &cancellables)
         // 队列三元组任一变化都刷新即将播放（位置+曲目序）。
+        // build130：一次加歌连发多次赋值时合并为一次
+        // 刷新（取消上一未执行任务），不再排多个 O(n)
+        // 任务在主线程叠加。
         Publishers.Merge3(
             player.$queue.map { _ in () },
             player.$effectiveOrder.map { _ in () },
             player.$currentIndex.map { _ in () }
         )
         .sink { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refreshUpcomingEntries() }
+            Task { @MainActor [weak self] in self?.scheduleUpcomingRefresh() }
         }
         .store(in: &cancellables)
         // 音质派生量（当前所选档/菜单提示）的全部输入。
@@ -171,22 +174,38 @@ final class PlaybackSnapshot: ObservableObject {
         refreshQualityDerived()
     }
 
+    private var upcomingRefreshTask: Task<Void, Never>?
+
+    private func scheduleUpcomingRefresh() {
+        upcomingRefreshTask?.cancel()
+        upcomingRefreshTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            self?.refreshUpcomingEntries()
+        }
+    }
+
+    /// 队列条目等价判定（build130）：位置 + playbackKey
+    /// （含歌名/歌手名）+ 封面 URL，覆盖行内可见
+    /// 字段；不再逐项深比较 Track 全字段（含
+    /// sourceMetadata 字典），千首队列单次刷新从
+    /// 数千次深比较降为字符串短路比较。
+    private static func queueEntriesEqual(_ lhs: [QueueEntry], _ rhs: [QueueEntry]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy { pair in
+            pair.0.position == pair.1.position
+                && pair.0.track.playbackKey == pair.1.track.playbackKey
+                && pair.0.track.album.picUrl == pair.1.track.album.picUrl
+        }
+    }
+
     private func refreshUpcomingEntries() {
         let player = PlayerService.shared
         let entries = player.upcomingEntries
-        let unchanged = entries.count == upcomingEntries.count
-            && zip(entries, upcomingEntries).allSatisfy {
-                $0.position == $1.position && $0.track == $1.track
-            }
-        if !unchanged {
+        if !Self.queueEntriesEqual(entries, upcomingEntries) {
             upcomingEntries = entries
         }
         let all = player.queueEntries
-        let allUnchanged = all.count == queueEntries.count
-            && zip(all, queueEntries).allSatisfy {
-                $0.position == $1.position && $0.track == $1.track
-            }
-        if !allUnchanged {
+        if !Self.queueEntriesEqual(all, queueEntries) {
             queueEntries = all
         }
         if currentQueuePosition != player.currentIndex {
@@ -1757,7 +1776,8 @@ struct HomeView: View {
                 tracks: likedSimilarDisplayTracks,
                 seedNames: model.likedSimilarSeedNames,
                 currentKey: playback.currentKey,
-                isPlaying: playback.isPlaying
+                isPlaying: playback.isPlaying,
+                platform: model.activePlatform
             ) { track in
                 player.play(tracks: likedSimilarDisplayTracks, source: .none,
                             startAt: track, context: nil)
@@ -1820,7 +1840,7 @@ struct HomeView: View {
 
     private var likedSectionPlaceholder: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: "根据你喜爱的歌曲推荐")
+            HomeSectionHeader(title: "根据你喜爱的歌曲推荐", platforms: [model.activePlatform])
             SkeletonView(cornerRadius: Theme.Radius.standard)
                 .frame(height: 196)
                 .padding(.horizontal, Theme.Layout.contentInset)
@@ -1830,7 +1850,7 @@ struct HomeView: View {
 
     private var playlistsSectionPlaceholder: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: "推荐歌单")
+            HomeSectionHeader(title: "推荐歌单", platforms: [model.activePlatform])
             HStack(spacing: 12) {
                 ForEach(0..<3, id: \.self) { _ in
                     VStack(alignment: .leading, spacing: 5) {
@@ -1852,7 +1872,7 @@ struct HomeView: View {
 
     private var followedSectionPlaceholder: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: "关注的歌手")
+            HomeSectionHeader(title: "关注的歌手", platforms: [model.activePlatform])
             HStack(spacing: 12) {
                 ForEach(0..<4, id: \.self) { _ in
                     VStack(spacing: 6) {
@@ -2124,7 +2144,7 @@ struct HomeView: View {
 
     private var recommendPlaylistsSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: "推荐歌单") {
+            HomeSectionHeader(title: "推荐歌单", platforms: [model.activePlatform]) {
                 NavigationLink(value: Destination.homePlaylistsAll) {
                     Text("查看全部")
                         .font(AppFont.font(size: 13, weight: .medium))
@@ -2153,7 +2173,7 @@ struct HomeView: View {
 
     private var followedArtistsSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: "关注的歌手") {
+            HomeSectionHeader(title: "关注的歌手", platforms: [model.activePlatform]) {
                 NavigationLink(value: Destination.followedArtistsAll(model.activePlatform)) {
                     Text("查看全部")
                         .font(AppFont.font(size: 13, weight: .medium))
@@ -2505,13 +2525,27 @@ struct HeroPlayCard: View {
     }
 }
 
-/// 两页统一分区头：纯文字标题 + 右侧入口（圆箭头/查看全部）。
+/// 两页统一分区头：平台图标 + 文字标题 + 右侧入口
+/// （圆箭头/查看全部）。平台图标（build130）用全软件
+/// 同源的 PlatformGlyph 模板字形（网易云螺旋音符 /
+/// QQ 圆内镂空八分音符），.primary 着色随 App 内深浅
+/// 切换；单平台分区传当前平台一枚，双平台混合分区
+/// （官方音乐动态）传两枚并排。空数组不显示图标。
 struct HomeSectionHeader<Trailing: View>: View {
     let title: LocalizedStringKey
+    var platforms: [LXCatalogPlatform] = []
     @ViewBuilder var trailing: () -> Trailing
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
+            if !platforms.isEmpty {
+                HStack(spacing: 4) {
+                    ForEach(platforms) { platform in
+                        PlatformGlyph(platform: platform, size: 20)
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
             Text(title)
                 .font(AppFont.font(.title2, weight: .semibold))
                 .foregroundStyle(.primary)
@@ -2615,6 +2649,8 @@ struct LikedSimilarPagerSection: View {
     let seedNames: [String: String]
     let currentKey: String?
     let isPlaying: Bool
+    /// 分区标题平台图标（build130）：当前平台字形。
+    let platform: LXCatalogPlatform
     let onPlay: (Track) -> Void
 
     @State private var currentPage: Int? = 0
@@ -2623,7 +2659,7 @@ struct LikedSimilarPagerSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: "根据你喜爱的歌曲推荐") {
+            HomeSectionHeader(title: "根据你喜爱的歌曲推荐", platforms: [platform]) {
                 NavigationLink(value: Destination.likedSimilarAll) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .bold))

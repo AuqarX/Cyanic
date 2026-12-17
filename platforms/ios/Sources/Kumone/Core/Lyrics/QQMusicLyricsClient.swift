@@ -13,7 +13,26 @@ nonisolated struct QQMusicLyricsClient: Sendable {
     }
 
     func lyrics(for song: LyricsSongMetadata) async throws -> QQLyricPayload {
+        // QQ-origin tracks: fetch by the track's exact QQ song
+        // ID first (build130). Metadata search is only a
+        // fallback — search misses and duration-gate rejects
+        // were a false pure-music path for QQ songs.
+        if let qqSongID = song.qqSongID {
+            let direct = QQMusicTrackMatch(
+                id: qqSongID,
+                title: song.title,
+                album: song.album,
+                artist: song.artist,
+                durationSeconds: song.durationSeconds
+            )
+            if let payload = try? await fetchPayload(for: direct) {
+                return payload
+            }
+            try Task.checkCancellation()
+        }
+
         let match: QQMusicTrackMatch
+        var searchedMatch = false
         if let stored = await matchStore.match(for: song.id),
            QQMusicLyricMatcher.isPlausible(stored, for: song) {
             match = stored
@@ -23,10 +42,33 @@ nonisolated struct QQMusicLyricsClient: Sendable {
                 throw LyricSourceError.noLyrics
             }
             match = searched
-            await matchStore.set(searched, for: song.id)
+            searchedMatch = true
         }
 
-        let primary = try await lyricResponse(for: match, requestsQRC: true)
+        let payload = try await fetchPayload(for: match)
+        // Persist the match only after it actually produced
+        // lyrics (build130): caching a match whose lyric fetch
+        // came back empty poisoned every later play.
+        if searchedMatch, song.id > 0 {
+            await matchStore.set(match, for: song.id)
+        }
+        return payload
+    }
+
+    private func fetchPayload(
+        for match: QQMusicTrackMatch
+    ) async throws -> QQLyricPayload {
+        // QRC request failure must fall back to the plain
+        // lyric request instead of failing the whole source
+        // (build130).
+        let primary: QQLyricResponse.Data
+        do {
+            primary = try await lyricResponse(for: match, requestsQRC: true)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            primary = try await lyricResponse(for: match, requestsQRC: false)
+        }
         let verbatim = primary.qrcT != 0
             ? QQMusicLyricDecoder.decode(primary.lyric)
             : nil
@@ -49,7 +91,8 @@ nonisolated struct QQMusicLyricsClient: Sendable {
             verbatim: normalized(verbatim),
             lineSynchronized: normalized(fallbackLine ?? primaryLine),
             translation: normalized(translation),
-            romanization: normalized(romanization)
+            romanization: normalized(romanization),
+            matchedSongID: match.id
         )
         guard payload.verbatim != nil || payload.lineSynchronized != nil else {
             throw LyricSourceError.noLyrics
@@ -60,14 +103,30 @@ nonisolated struct QQMusicLyricsClient: Sendable {
     private func bestMatch(
         for song: LyricsSongMetadata
     ) async throws -> QQMusicTrackMatch? {
+        var lastError: Error?
+        var sawCandidates = false
         for query in QQMusicLyricMatcher.searchQueries(for: song) {
-            let candidates = try await search(query: query)
-            if let match = QQMusicLyricMatcher.bestCandidate(
-                in: candidates,
-                for: song
-            ) {
-                return match
+            do {
+                let candidates = try await search(query: query)
+                sawCandidates = sawCandidates || !candidates.isEmpty
+                if let match = QQMusicLyricMatcher.bestCandidate(
+                    in: candidates,
+                    for: song
+                ) {
+                    return match
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // One failed query must not kill the remaining
+                // query shapes (build130).
+                lastError = error
             }
+        }
+        // Distinguish "searched, nothing matched" (empty) from
+        // "every search failed" (failed) for the verdict gate.
+        if !sawCandidates, let lastError {
+            throw lastError
         }
         return nil
     }

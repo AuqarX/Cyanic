@@ -226,6 +226,21 @@ final class LXPlaylistDetailCache {
             detail: detail,
             savedAt: Date()
         )
+        prune()
+    }
+
+    /// 条数上限（build130）：TTL 只读时判定不淘汰，
+    /// 长时浏览新歌单会驻留全量曲目数组无限累积；
+    /// 保存时清过期并封顶 30 条（最旧先出）。
+    private func prune() {
+        let now = Date()
+        entries = entries.filter { now.timeIntervalSince($0.value.savedAt) < ttl }
+        if entries.count > 30 {
+            let oldest = entries.sorted { $0.value.savedAt < $1.value.savedAt }
+            for entry in oldest.prefix(entries.count - 30) {
+                entries[entry.key] = nil
+            }
+        }
     }
 
     func isFresh(_ entry: Entry, now: Date = Date()) -> Bool {
@@ -272,6 +287,20 @@ final class NeteasePlaylistDetailCache {
               privileges: [Int: TrackPrivilege], account: String) {
         entries[key(playlistID: detail.id, account: account)] = Entry(
             detail: detail, tracks: tracks, privileges: privileges, savedAt: Date())
+        prune()
+    }
+
+    /// 条数上限（build130）：同 LXPlaylistDetailCache
+    /// 口径，保存时清过期并封顶 30 条。
+    private func prune() {
+        let now = Date()
+        entries = entries.filter { now.timeIntervalSince($0.value.savedAt) < ttl }
+        if entries.count > 30 {
+            let oldest = entries.sorted { $0.value.savedAt < $1.value.savedAt }
+            for entry in oldest.prefix(entries.count - 30) {
+                entries[entry.key] = nil
+            }
+        }
     }
 
     func isFresh(_ entry: Entry, now: Date = Date()) -> Bool {
@@ -313,6 +342,20 @@ final class AccountPlaylistTracksCache {
 
     func save(_ tracks: [Track], key: String) {
         entries[key] = Entry(tracks: tracks, savedAt: Date())
+        prune()
+    }
+
+    /// 条数上限（build130）：同 LXPlaylistDetailCache
+    /// 口径，保存时清过期并封顶 30 条。
+    private func prune() {
+        let now = Date()
+        entries = entries.filter { now.timeIntervalSince($0.value.savedAt) < ttl }
+        if entries.count > 30 {
+            let oldest = entries.sorted { $0.value.savedAt < $1.value.savedAt }
+            for entry in oldest.prefix(entries.count - 30) {
+                entries[entry.key] = nil
+            }
+        }
     }
 
     func isFresh(_ entry: Entry, now: Date = Date()) -> Bool {

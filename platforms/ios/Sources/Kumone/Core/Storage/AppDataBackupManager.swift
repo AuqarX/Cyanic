@@ -104,18 +104,26 @@ final class AppDataBackupManager: ObservableObject {
         refreshAvailability()
         guard automaticICloudBackup else { return }
         // The favorites/local-playlist stores decode off the main
-        // actor at launch; finish those loads before judging
+        // actor at launch; wait for those loads before judging
         // whether local data exists, or a still-decoding library
         // would look empty and trigger a cloud restore over it.
-        FavoritesStore.shared.ensureLoaded()
-        LocalPlaylistStore.shared.ensureLoaded()
-        // On a new device, restore first.  Otherwise the first scheduled
-        // write could replace an existing cloud snapshot with an empty local
-        // library before the user has had a chance to open Settings.
-        if isICloudAvailable, !hasLocalLibraryData, restoreFromICloud() {
-            return
+        // build130: await the background decode instead of
+        // forcing it synchronously onto the main thread at
+        // startup (the root task runs so early that the sync
+        // finish decoded the whole library on the main thread
+        // every launch, growing with library size).
+        Task { @MainActor [weak self] in
+            await FavoritesStore.shared.awaitLoaded()
+            await LocalPlaylistStore.shared.awaitLoaded()
+            guard let self, self.automaticICloudBackup else { return }
+            // On a new device, restore first.  Otherwise the first scheduled
+            // write could replace an existing cloud snapshot with an empty local
+            // library before the user has had a chance to open Settings.
+            if self.isICloudAvailable, !self.hasLocalLibraryData, self.restoreFromICloud() {
+                return
+            }
+            self.scheduleAutomaticBackup()
         }
-        scheduleAutomaticBackup()
     }
 
     func refreshAvailability() {
@@ -176,37 +184,64 @@ final class AppDataBackupManager: ObservableObject {
     func scheduleAutomaticBackup() {
         guard automaticICloudBackup else { return }
         backupTask?.cancel()
+        // build130: any UserDefaults write schedules a backup
+        // (listening stats write every 15s during playback),
+        // so enforce a 60s minimum interval between automatic
+        // backups on top of the 0.85s debounce. The encode
+        // itself now runs off the main thread (below).
+        let elapsed = lastBackupDate.map { Date().timeIntervalSince($0) } ?? .infinity
+        let delay = max(0.85, 60 - elapsed)
         backupTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 850_000_000)
+            try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
-            self.performICloudBackup()
+            await self.performICloudBackup()
         }
     }
 
-    private func performICloudBackup() {
+    private func performICloudBackup() async {
         refreshAvailability()
         guard automaticICloudBackup, isICloudAvailable else { return }
 
-        do {
-            let data = try makeBackupData()
-            guard data.count <= Self.maxKVSBytes else {
-                statusMessage = "备份超过 iCloud 快速同步容量，请使用文件导出"
-                return
-            }
-
-            isWritingBackup = true
-            NSUbiquitousKeyValueStore.default.set(data, forKey: Self.iCloudKey)
-            NSUbiquitousKeyValueStore.default.synchronize()
-            let now = Date()
-            lastBackupDate = now
-            ignoreDefaultsChangesUntil = now.addingTimeInterval(2)
-            UserDefaults.standard.set(now, forKey: Self.lastBackupKey)
-            isWritingBackup = false
-            statusMessage = "已自动备份到 iCloud"
-        } catch {
-            isWritingBackup = false
-            statusMessage = "iCloud 自动备份失败：\(error.localizedDescription)"
+        // Capture value-type snapshots on the main actor,
+        // then encode off it (build130): the full-library
+        // JSON + defaults plist encode used to run on the
+        // main thread on every defaults change, stalling
+        // scroll frames in proportion to library size.
+        await FavoritesStore.shared.awaitLoaded()
+        await LocalPlaylistStore.shared.awaitLoaded()
+        guard automaticICloudBackup, isICloudAvailable else { return }
+        let tracks = FavoritesStore.shared.tracks
+        let items = FavoritesStore.shared.items
+        let playlists = LocalPlaylistStore.shared.playlists
+        let startedAt = Date()
+        let encoded = await Task.detached(priority: .utility) {
+            try? Self.encodeBackupData(
+                tracks: tracks, items: items, playlists: playlists, pretty: false)
+        }.value
+        let encodeMilliseconds = Int(Date().timeIntervalSince(startedAt) * 1000)
+        if encodeMilliseconds >= 100 {
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "备份",
+                message: "自动备份编码耗时 \(encodeMilliseconds)ms（收藏 \(tracks.count) · 歌单 \(playlists.count)）")
         }
+        guard let data = encoded else {
+            statusMessage = "iCloud 自动备份失败：编码失败"
+            return
+        }
+        guard data.count <= Self.maxKVSBytes else {
+            statusMessage = "备份超过 iCloud 快速同步容量，请使用文件导出"
+            return
+        }
+
+        isWritingBackup = true
+        NSUbiquitousKeyValueStore.default.set(data, forKey: Self.iCloudKey)
+        NSUbiquitousKeyValueStore.default.synchronize()
+        let now = Date()
+        lastBackupDate = now
+        ignoreDefaultsChangesUntil = now.addingTimeInterval(2)
+        UserDefaults.standard.set(now, forKey: Self.lastBackupKey)
+        isWritingBackup = false
+        statusMessage = "已自动备份到 iCloud"
     }
 
     private var hasLocalLibraryData: Bool {
@@ -217,11 +252,29 @@ final class AppDataBackupManager: ObservableObject {
 
     private func makeBackupData() throws -> Data {
         // Never snapshot the stores' pre-load empty state.
+        // Manual export path (user-initiated, rare): keeps
+        // the synchronous finish and pretty-printed JSON.
         FavoritesStore.shared.ensureLoaded()
         LocalPlaylistStore.shared.ensureLoaded()
+        return try Self.encodeBackupData(
+            tracks: FavoritesStore.shared.tracks,
+            items: FavoritesStore.shared.items,
+            playlists: LocalPlaylistStore.shared.playlists,
+            pretty: true)
+    }
+
+    /// Pure encode step (build130): takes value snapshots
+    /// so the automatic path can run it detached. The
+    /// defaults snapshot is read here too — UserDefaults
+    /// is thread-safe — keeping dictionaryRepresentation
+    /// off the main thread as well.
+    private nonisolated static func encodeBackupData(
+        tracks: [Track], items: [FavoriteCollection],
+        playlists: [LocalPlaylist], pretty: Bool
+    ) throws -> Data {
         let defaults = UserDefaults.standard.dictionaryRepresentation()
         let portableSettings = defaults.filter {
-            !Self.isSensitiveKey($0.key) && !Self.isBackupInternalKey($0.key)
+            !isSensitiveKey($0.key) && !isBackupInternalKey($0.key)
         }
         let plistData = try PropertyListSerialization.data(
             fromPropertyList: portableSettings,
@@ -230,16 +283,16 @@ final class AppDataBackupManager: ObservableObject {
         )
 
         let payload = MoumusicBackupPayload(
-            schemaVersion: Self.currentSchema,
+            schemaVersion: currentSchema,
             exportedAt: Date(),
             settingsPlist: plistData,
-            favoriteTracks: FavoritesStore.shared.tracks,
-            favoriteCollections: FavoritesStore.shared.items,
-            localPlaylists: LocalPlaylistStore.shared.playlists
+            favoriteTracks: tracks,
+            favoriteCollections: items,
+            localPlaylists: playlists
         )
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
         return try encoder.encode(payload)
     }
 
@@ -258,7 +311,7 @@ final class AppDataBackupManager: ObservableObject {
         }
     }
 
-    private static func isSensitiveKey(_ key: String) -> Bool {
+    private nonisolated static func isSensitiveKey(_ key: String) -> Bool {
         let lowercased = key.lowercased()
         return ["cookie", "token", "password", "credential", "secret", "session", "p12"]
             .contains { lowercased.contains($0) }
@@ -268,7 +321,7 @@ final class AppDataBackupManager: ObservableObject {
     /// caches that do not belong in iCloud KVS. In particular, the wallpaper
     /// fallback can be hundreds of KB of Base64 and would make a valid backup
     /// exceed the KVS limit even though the actual library is small.
-    private static func isBackupInternalKey(_ key: String) -> Bool {
+    private nonisolated static func isBackupInternalKey(_ key: String) -> Bool {
         switch key {
         case "moumusic.favoriteCollections.v1",
              "moumusic.favoriteTracks.v1",

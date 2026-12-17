@@ -379,20 +379,91 @@ enum DynamicCoverResolver {
         }
     }
 
+    // MARK: - Bounded defaults stores (build130)
+
+    /// Per-song descriptor/timestamp entries used to be
+    /// one UserDefaults key per song, accumulating without
+    /// bound (expired keys were never deleted, and every
+    /// backup snapshot materialised all of them). They now
+    /// live in two bounded dictionary stores (500 entries,
+    /// oldest evicted on write); legacy per-song keys are
+    /// migrated on first read and deleted.
+    private static let descriptorStoreKey = "dynamicCover.store.v2.descriptors"
+    private static let timestampStoreKey = "dynamicCover.store.v2.timestamps"
+    private static let boundedStoreCap = 500
+    private static let storeLock = NSLock()
+
+    private static func loadDescriptorStore() -> [String: [String: Any]] {
+        UserDefaults.standard.dictionary(forKey: descriptorStoreKey) as? [String: [String: Any]] ?? [:]
+    }
+
+    private static func saveDescriptorStore(_ store: [String: [String: Any]]) {
+        UserDefaults.standard.set(store, forKey: descriptorStoreKey)
+    }
+
+    private static func pruneDescriptorStore(_ store: inout [String: [String: Any]]) {
+        let now = Date().timeIntervalSince1970
+        store = store.filter { _, fields in
+            guard let stamp = fields["stamp"] as? Double else { return false }
+            return now - stamp < sourceCacheTTL
+        }
+        if store.count > boundedStoreCap {
+            let oldest = store.sorted {
+                ($0.value["stamp"] as? Double ?? 0) < ($1.value["stamp"] as? Double ?? 0)
+            }
+            for entry in oldest.prefix(store.count - boundedStoreCap) {
+                store[entry.key] = nil
+            }
+        }
+    }
+
     private static func sourceDescriptor(_ key: String) -> [String: Any]? {
-        guard let stored = UserDefaults.standard.dictionary(forKey: key),
-              let stamp = stored["stamp"] as? Double,
-              Date().timeIntervalSince1970 - stamp < sourceCacheTTL else { return nil }
-        return stored
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        var store = loadDescriptorStore()
+        if let stored = store[key] {
+            guard let stamp = stored["stamp"] as? Double,
+                  Date().timeIntervalSince1970 - stamp < sourceCacheTTL else {
+                store[key] = nil
+                saveDescriptorStore(store)
+                return nil
+            }
+            return stored
+        }
+        // Legacy per-song key: migrate when still fresh.
+        guard let legacy = UserDefaults.standard.dictionary(forKey: key),
+              let stamp = legacy["stamp"] as? Double,
+              Date().timeIntervalSince1970 - stamp < sourceCacheTTL else {
+            UserDefaults.standard.removeObject(forKey: key)
+            return nil
+        }
+        store[key] = legacy
+        pruneDescriptorStore(&store)
+        saveDescriptorStore(store)
+        UserDefaults.standard.removeObject(forKey: key)
+        return legacy
     }
 
     private static func storeSourceDescriptor(_ key: String, fields: [String: Any]) {
         var stored = fields
         stored["stamp"] = Date().timeIntervalSince1970
-        UserDefaults.standard.set(stored, forKey: key)
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        var store = loadDescriptorStore()
+        store[key] = stored
+        pruneDescriptorStore(&store)
+        saveDescriptorStore(store)
+        UserDefaults.standard.removeObject(forKey: key)
     }
 
     private static func clearSourceDescriptor(_ key: String) {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        var store = loadDescriptorStore()
+        if store[key] != nil {
+            store[key] = nil
+            saveDescriptorStore(store)
+        }
         UserDefaults.standard.removeObject(forKey: key)
     }
 
@@ -2328,11 +2399,50 @@ enum DynamicCoverResolver {
     /// TTLs stay independent so neither changes the other's
     /// semantics.
     private static func isTimestampCached(_ key: String, ttl: TimeInterval) -> Bool {
-        let stamp = UserDefaults.standard.double(forKey: key)
-        guard stamp > 0 else { return false }
+        guard let stamp = timestampValue(key) else { return false }
         if Date().timeIntervalSince1970 - stamp < ttl { return true }
-        UserDefaults.standard.removeObject(forKey: key)
+        clearNegativeCache(key)
         return false
+    }
+
+    /// Bounded timestamp store read (build130): checks the
+    /// consolidated store first, then a legacy per-song
+    /// key (migrated on hit). Returns nil when absent.
+    private static func timestampValue(_ key: String) -> Double? {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        var store = loadTimestampStore()
+        if let stamp = store[key] {
+            return stamp
+        }
+        let legacy = UserDefaults.standard.double(forKey: key)
+        guard legacy > 0 else { return nil }
+        store[key] = legacy
+        pruneTimestampStore(&store)
+        saveTimestampStore(store)
+        UserDefaults.standard.removeObject(forKey: key)
+        return legacy
+    }
+
+    private static func loadTimestampStore() -> [String: Double] {
+        UserDefaults.standard.dictionary(forKey: timestampStoreKey) as? [String: Double] ?? [:]
+    }
+
+    private static func saveTimestampStore(_ store: [String: Double]) {
+        UserDefaults.standard.set(store, forKey: timestampStoreKey)
+    }
+
+    private static func pruneTimestampStore(_ store: inout [String: Double]) {
+        // Every timestamp TTL here is ≤ 7 days; older
+        // entries can never hit again.
+        let now = Date().timeIntervalSince1970
+        store = store.filter { now - $0.value < sourceCacheTTL }
+        if store.count > boundedStoreCap {
+            let oldest = store.sorted { $0.value < $1.value }
+            for entry in oldest.prefix(store.count - boundedStoreCap) {
+                store[entry.key] = nil
+            }
+        }
     }
 
     private static func setNegativeCache(_ key: String) {
@@ -2340,10 +2450,23 @@ enum DynamicCoverResolver {
     }
 
     private static func setTimestampCache(_ key: String) {
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key)
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        var store = loadTimestampStore()
+        store[key] = Date().timeIntervalSince1970
+        pruneTimestampStore(&store)
+        saveTimestampStore(store)
+        UserDefaults.standard.removeObject(forKey: key)
     }
 
     private static func clearNegativeCache(_ key: String) {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        var store = loadTimestampStore()
+        if store[key] != nil {
+            store[key] = nil
+            saveTimestampStore(store)
+        }
         UserDefaults.standard.removeObject(forKey: key)
     }
 
@@ -2367,12 +2490,12 @@ enum DynamicCoverResolver {
     /// file is never blocked by a cooldown.
     private static func failureCooldownRemaining(_ cacheKey: String) -> Int? {
         let now = Date().timeIntervalSince1970
-        let longStamp = UserDefaults.standard.double(forKey: failureCooldownKey(cacheKey))
-        if longStamp > 0, now - longStamp < materializeFailTTL {
+        if let longStamp = timestampValue(failureCooldownKey(cacheKey)),
+           now - longStamp < materializeFailTTL {
             return Int(materializeFailTTL - (now - longStamp))
         }
-        let shortStamp = UserDefaults.standard.double(forKey: transientCooldownKey(cacheKey))
-        if shortStamp > 0, now - shortStamp < transientFailTTL {
+        if let shortStamp = timestampValue(transientCooldownKey(cacheKey)),
+           now - shortStamp < transientFailTTL {
             return Int(transientFailTTL - (now - shortStamp))
         }
         return nil

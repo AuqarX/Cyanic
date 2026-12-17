@@ -85,7 +85,18 @@ final class NotInterestedStore: ObservableObject {
     // MARK: - 过滤判定
 
     func isTrackFiltered(_ track: Track) -> Bool {
-        if trackKeys.contains(track.normalizedForLXPlayback().playbackKey) { return true }
+        // build130：标记时存规范化 key。源已是规范形
+        // （wy/tx 且带 songmid）时原 key 即规范化
+        // key，一次查找定案，不再每调用做规范化
+        // 拷贝+构键；非规范形才走规范化复查，语义
+        // 与原实现一致。
+        if trackKeys.contains(track.playbackKey) { return true }
+        let sourceIsCanonical = ["wy", "tx"].contains(track.source?.lowercased() ?? "")
+            && track.sourceMetadata["songmid"] != nil
+        if !sourceIsCanonical,
+           trackKeys.contains(track.normalizedForLXPlayback().playbackKey) {
+            return true
+        }
         return track.artists.contains {
             artistNames.contains(Self.normalizedArtistName($0.name))
         }

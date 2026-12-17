@@ -52,6 +52,10 @@ nonisolated struct Song: Codable, Hashable, Identifiable, Sendable {
     let artists: [Artist]
     let album: Album?
     let durationMS: Int
+    /// Exact QQ numeric song ID for QQ-origin tracks, carried so
+    /// the QQ lyric source can fetch by ID (build130). Not part
+    /// of MeloX's original Song shape.
+    var qqSongID: Int64? = nil
 
     var artistText: String {
         L10n.joined(
@@ -106,6 +110,7 @@ nonisolated struct Song: Codable, Hashable, Identifiable, Sendable {
                 picUrl: track.album.picUrl
             )
         durationMS = track.durationMS
+        qqSongID = (source == "tx" && track.id > 0) ? Int64(track.id) : nil
     }
 }
 

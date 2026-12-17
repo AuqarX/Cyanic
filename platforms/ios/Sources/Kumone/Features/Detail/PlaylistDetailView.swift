@@ -28,10 +28,37 @@ final class PlaylistDetailViewModel: ObservableObject {
         self.playlistID = playlistID
     }
 
+    /// 已索引条数与末条 key（build130 增量索引）：
+    /// 分片补齐时 tracks 只追加，索引只补新片，
+    /// 不再每片全量重建（千首歌单加载期多次 O(n)
+    /// lowercased 重建）；前缀对不上（换歌单/刷新
+    /// 替换）时才全量重建。
+    private var indexedCount = 0
+    private var firstIndexedKey: String?
+    private var midIndexedKey: String?
+    private var lastIndexedKey: String?
+
     private func rebuildSearchIndex() {
-        searchIndex = tracks.map {
-            ($0.name.lowercased(), $0.artistNames.lowercased(), $0.album.name.lowercased())
+        let canAppend = tracks.count >= indexedCount
+            && (indexedCount == 0
+                || (tracks.first?.playbackKey == firstIndexedKey
+                    && tracks[indexedCount / 2].playbackKey == midIndexedKey
+                    && tracks[indexedCount - 1].playbackKey == lastIndexedKey))
+        if canAppend {
+            if tracks.count > indexedCount {
+                searchIndex += tracks[indexedCount...].map {
+                    ($0.name.lowercased(), $0.artistNames.lowercased(), $0.album.name.lowercased())
+                }
+            }
+        } else {
+            searchIndex = tracks.map {
+                ($0.name.lowercased(), $0.artistNames.lowercased(), $0.album.name.lowercased())
+            }
         }
+        indexedCount = tracks.count
+        firstIndexedKey = tracks.first?.playbackKey
+        midIndexedKey = tracks.isEmpty ? nil : tracks[tracks.count / 2].playbackKey
+        lastIndexedKey = tracks.last?.playbackKey
         cachedFilterQuery = nil
     }
 

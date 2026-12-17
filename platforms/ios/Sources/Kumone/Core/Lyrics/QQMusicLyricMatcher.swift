@@ -9,7 +9,9 @@ nonisolated enum QQMusicLyricMatcher {
         let title = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return [] }
 
-        let cleanedTitle = removingParentheticalContent(from: title)
+        let cleanedTitle = removingFeaturedSuffix(
+            from: removingParentheticalContent(from: title)
+        )
             .replacingOccurrences(
                 of: #"\s+"#,
                 with: " ",
@@ -71,7 +73,6 @@ nonisolated enum QQMusicLyricMatcher {
         let durationDelta = abs(
             candidate.durationSeconds - song.durationSeconds
         )
-        guard durationDelta <= acceptedDurationDelta else { return nil }
 
         let titleScore = titleSimilarity(candidate.title, song: song)
         guard titleScore >= 0.75 else { return nil }
@@ -82,6 +83,14 @@ nonisolated enum QQMusicLyricMatcher {
            artistScore < 0.3 {
             return nil
         }
+
+        // Exact title + exact artist may differ by more than
+        // the strict window across platforms (intro/outro
+        // trims); allow up to 15s only for that exact case
+        // (build130).
+        let exactMatch = titleScore >= 0.99 && artistScore >= 0.99
+        let durationLimit = exactMatch ? 15 : acceptedDurationDelta
+        guard durationDelta <= durationLimit else { return nil }
 
         let durationScore: Double
         switch durationDelta {
@@ -114,10 +123,14 @@ nonisolated enum QQMusicLyricMatcher {
 
         if candidate == title { return 1 }
         let candidateCleaned = normalized(
-            removingParentheticalContent(from: candidateTitle)
+            removingFeaturedSuffix(
+                from: removingParentheticalContent(from: candidateTitle)
+            )
         )
         let titleCleaned = normalized(
-            removingParentheticalContent(from: song.title)
+            removingFeaturedSuffix(
+                from: removingParentheticalContent(from: song.title)
+            )
         )
         if !candidateCleaned.isEmpty,
            !titleCleaned.isEmpty,
@@ -172,11 +185,34 @@ nonisolated enum QQMusicLyricMatcher {
     }
 
     private static func artistNames(from source: String) -> [String] {
-        source.components(
-            separatedBy: CharacterSet(charactersIn: ",，、/&")
+        let featuredSplit = source.replacingOccurrences(
+            of: #"(?i)\s+(feat\.?|ft\.?|featuring|with)\s+"#,
+            with: ",",
+            options: .regularExpression
+        )
+        return featuredSplit.components(
+            separatedBy: CharacterSet(charactersIn: ",，、/&×")
         )
         .map(normalized)
         .filter { !$0.isEmpty }
+    }
+
+    /// Strips featured-artist suffixes so "Song feat. X" and
+    /// "Song (feat. X)" compare equal to "Song" (build130).
+    private static func removingFeaturedSuffix(
+        from source: String
+    ) -> String {
+        var result = source.replacingOccurrences(
+            of: #"(?i)[\(（\[][^\]）\)]*(feat\.?|ft\.?|featuring)[^\]）\)]*[\)）\]]"#,
+            with: "",
+            options: .regularExpression
+        )
+        result = result.replacingOccurrences(
+            of: #"(?i)\s+(feat\.?|ft\.?|featuring)\s+.*$"#,
+            with: "",
+            options: .regularExpression
+        )
+        return result
     }
 
     private static func removingParentheticalContent(

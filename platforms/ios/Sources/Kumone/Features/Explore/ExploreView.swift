@@ -21,6 +21,61 @@ final class DiscoverViewModel: ObservableObject {
         "摇滚", "民谣", "电子", "轻音乐", "影视原声", "ACG",
     ]
 
+    /// 一级分类（build130）：分类玻璃横条直接露出的
+    /// 常用项；其余分类收进「更多」菜单。官方→精品
+    /// 歌单（官方精品位），与现有 13 分类命名对齐。
+    static let primaryCategories = ["推荐歌单", "精品歌单", "华语", "流行", "摇滚", "民谣"]
+    static let moreCategories = ["排行榜", "全部", "欧美", "电子", "轻音乐", "影视原声", "ACG"]
+
+    /// 一级分类在横条上的短标签（横条宽度有限）。
+    static func shortLabel(for category: String) -> String {
+        switch category {
+        case "推荐歌单": return "推荐"
+        case "精品歌单": return "精品"
+        default: return category
+        }
+    }
+
+    /// 广场排序（build130）：官方接口真实存在的只有
+    /// 最新/最热两档（网易云 order new/hot、QQ order
+    /// 2/5）；收藏最多两平台均无排序参数、摘要模型
+    /// 也无收藏数，不显示、不本地冒充。
+    enum PlazaSort: String, CaseIterable {
+        case newest
+        case hottest
+
+        var displayName: String {
+            switch self {
+            case .newest: return "最新"
+            case .hottest: return "最热"
+            }
+        }
+    }
+
+    /// 排序只对曲风分类与「全部」有概念：推荐是
+    /// 个性化、排行榜是固定榜单、精品按更新时间走，
+    /// 三者不显示排序控件（build130 查实口径）。
+    static func sortApplicable(_ category: String) -> Bool {
+        category != "推荐歌单" && category != "排行榜" && category != "精品歌单"
+    }
+
+    private static let categoryStorageKey = "discover.plaza.category"
+    private static let sortStorageKey = "discover.plaza.sort"
+
+    init() {
+        // build130：记住上次选的分类与排序，冷启动直接
+        // 停在该分类（数据按该分类加载）；存量值不在
+        // 现行分类表内时回退推荐歌单。
+        if let saved = UserDefaults.standard.string(forKey: Self.categoryStorageKey),
+           Self.categories.contains(saved) {
+            category = saved
+        }
+        if let savedSort = UserDefaults.standard.string(forKey: Self.sortStorageKey),
+           let restored = PlazaSort(rawValue: savedSort) {
+            sort = restored
+        }
+    }
+
     enum Item: Identifiable {
         case playlist(LXPlaylistSummary)
         case toplist(ToplistItem)
@@ -81,7 +136,15 @@ final class DiscoverViewModel: ObservableObject {
 
     @Published var platform: LXCatalogPlatform = .wy
     @Published var category = "推荐歌单"
+    /// 广场排序偏好（build130）：全局记一份、重启
+    /// 保留；默认最新（#123 定版口径不变）。
+    @Published var sort: PlazaSort = .newest
     @Published var items: [Item] = []
+    /// 分页加载更多状态（build130）：底部转圈/重试行
+    /// 据此呈现；hasMorePages 为假时不再触发。
+    @Published var isLoadingMore = false
+    @Published var loadMoreFailed = false
+    @Published var hasMorePages = false
     /// 曲风分类的歌曲结果（歌单为空时出歌曲）。
     @Published var tracks: [Track] = []
     @Published var phase: Phase = .loading
@@ -113,6 +176,27 @@ final class DiscoverViewModel: ObservableObject {
         var cycleReset = false
     }
 
+    /// 分页游标（build130）：与轮换状态分开记——轮换管
+    /// 刷新换批，分页管下滑续拉。按 cacheKey 存，
+    /// 切分类回来时与缓存条目同深度恢复；首屏重拉
+    /// （刷新/重验证落地）时由 fetch 结果重置。
+    private struct PaginationState {
+        var hasMore = false
+        /// 网易云曲风/全部：下一页 offset 与首屏实际
+        /// 生效的排序（new 回空兜底 hot 时续页同走
+        /// hot，避免两页排序不一致）。
+        var wyOffset = 0
+        var wyOrder = "new"
+        /// 网易云精品：下一页 lasttime 游标。
+        var wyHQBefore = 0
+        /// QQ：下一页页码（sin/cur_page 口径）。
+        var qqPage = 1
+    }
+
+    private var pagination = PaginationState()
+    private var paginationByKey: [String: PaginationState] = [:]
+    private var loadMoreTask: Task<Void, Never>?
+
     private var rotationByKey: [String: RotationState] = [:]
     private var cache: [String: [Item]] = [:]
     private var trackCache: [String: [Track]] = [:]
@@ -127,7 +211,27 @@ final class DiscoverViewModel: ObservableObject {
     private var lastHomeKey: String?
 
     private func cacheKey(_ category: String) -> String {
-        "\(platform.rawValue)|\(category)"
+        // build130：可排序分类的缓存按排序分开记，
+        // 切排序不串数据；无排序概念的分类恒用 "-"
+        // 段，排序偏好变化不冲掉其缓存。
+        let sortSegment = Self.sortApplicable(category) ? sort.rawValue : "-"
+        return "\(platform.rawValue)|\(category)|\(sortSegment)"
+    }
+
+    /// 当前展示内容的分页状态同步到发布字段（视图
+    /// 底部状态行只读这三个）。
+    private func publishPagination() {
+        hasMorePages = pagination.hasMore
+    }
+
+    /// 切分类/切排序/切平台时分页 UI 状态复位：游标
+    /// 由缓存恢复或首屏结果重置，这里只清进行中与
+    /// 失败标记并取消在途续拉。
+    private func resetPaginationUI() {
+        loadMoreTask?.cancel()
+        loadMoreTask = nil
+        isLoadingMore = false
+        loadMoreFailed = false
     }
 
     /// 发现页跟随首页选的平台（与原精选页一致）：首页平台
@@ -140,11 +244,14 @@ final class DiscoverViewModel: ObservableObject {
         self.platform = platform
         requestGeneration += 1
         loadTask?.cancel()
+        resetPaginationUI()
         // 同步进入加载态（MeloX selectCategory 的做法）：先置
         // isLoading=false 再等 Task 置 true 会闪一帧「暂无歌单」。
         if let cached = cache[cacheKey(category)] {
             items = cached
             tracks = trackCache[cacheKey(category)] ?? []
+            pagination = paginationByKey[cacheKey(category)] ?? PaginationState()
+            publishPagination()
             loadedKey = cacheKey(category)
             phase = .loaded
             contentGeneration += 1
@@ -157,6 +264,8 @@ final class DiscoverViewModel: ObservableObject {
         }
         items = []
         tracks = []
+        pagination = PaginationState()
+        publishPagination()
         loadedKey = nil
         phase = .loading
         loadTask = Task { await load(category: category) }
@@ -165,11 +274,17 @@ final class DiscoverViewModel: ObservableObject {
     func select(_ newCategory: String) {
         guard newCategory != category else { return }
         category = newCategory
+        // build130：记住上次分类，下次进发现页停在该
+        // 分类（冷启动恢复见 init）。
+        UserDefaults.standard.set(newCategory, forKey: Self.categoryStorageKey)
         requestGeneration += 1
         loadTask?.cancel()
+        resetPaginationUI()
         if let cached = cache[cacheKey(newCategory)] {
             items = cached
             tracks = trackCache[cacheKey(newCategory)] ?? []
+            pagination = paginationByKey[cacheKey(newCategory)] ?? PaginationState()
+            publishPagination()
             loadedKey = cacheKey(newCategory)
             phase = .loaded
             contentGeneration += 1
@@ -180,16 +295,52 @@ final class DiscoverViewModel: ObservableObject {
         }
         items = []
         tracks = []
+        pagination = PaginationState()
+        publishPagination()
         loadedKey = nil
         phase = .loading
         loadTask = Task { await load(category: newCategory) }
     }
 
+    /// 切排序（build130）：偏好全局记一份；当前分类
+    /// 可排序时按新排序重拉第一页（缓存命中先上屏
+    /// 再后台重验证，与切分类同口径），不可排序时
+    /// 只记偏好、当前内容不动。
+    func selectSort(_ newSort: PlazaSort) {
+        guard newSort != sort else { return }
+        sort = newSort
+        UserDefaults.standard.set(newSort.rawValue, forKey: Self.sortStorageKey)
+        guard Self.sortApplicable(category) else { return }
+        requestGeneration += 1
+        loadTask?.cancel()
+        resetPaginationUI()
+        if let cached = cache[cacheKey(category)] {
+            items = cached
+            tracks = trackCache[cacheKey(category)] ?? []
+            pagination = paginationByKey[cacheKey(category)] ?? PaginationState()
+            publishPagination()
+            loadedKey = cacheKey(category)
+            phase = .loaded
+            contentGeneration += 1
+            loadTask = Task { await load(category: category, force: true) }
+            return
+        }
+        items = []
+        tracks = []
+        pagination = PaginationState()
+        publishPagination()
+        loadedKey = nil
+        phase = .loading
+        loadTask = Task { await load(category: category) }
+    }
+
     func refresh() async {
         cache[cacheKey(category)] = nil
         trackCache[cacheKey(category)] = nil
+        paginationByKey[cacheKey(category)] = nil
         requestGeneration += 1
         loadTask?.cancel()
+        resetPaginationUI()
         phase = .loading
         // rotating=true：绕开一切缓存、真发请求并轮换到下一批；
         // await 到新数据落地（或失败兜底）才返回，转圈因此
@@ -202,6 +353,7 @@ final class DiscoverViewModel: ObservableObject {
     func retry() {
         requestGeneration += 1
         loadTask?.cancel()
+        resetPaginationUI()
         phase = .loading
         loadTask = Task { await load(category: category, force: true, rotating: true) }
     }
@@ -215,6 +367,8 @@ final class DiscoverViewModel: ObservableObject {
             if let cached = cache[key] {
                 items = cached
                 tracks = trackCache[key] ?? []
+                pagination = paginationByKey[key] ?? PaginationState()
+                publishPagination()
                 loadedKey = key
                 phase = .loaded
                 contentGeneration += 1
@@ -341,23 +495,45 @@ final class DiscoverViewModel: ObservableObject {
                     committed.cycleReset = false
                     rotationByKey[key] = committed
                 }
+                // 后台重验证只取首屏：首屏与当前深分页
+                // 内容前缀一致时保留已加载的深页与游标，
+                // 不塌回第一页（build130 复核 P2-5：深滚
+                // 后切走再切回会被重验证截断并跳变）。
+                let preservesDeepPages = !rotating
+                    && newTracks.isEmpty && tracks.isEmpty
+                    && items.count > newItems.count
+                    && Array(items.prefix(newItems.count)).map(\.id)
+                        == newItems.map(\.id)
+                if preservesDeepPages {
+                    cache[key] = items
+                    paginationByKey[key] = pagination
+                    loadedKey = key
+                    phase = .loaded
+                    return
+                }
                 // 空结果不进缓存：偶发空包不该在切回来时继续
                 // 冒充「暂无歌单」，下次进入会重新请求。
                 if !newItems.isEmpty || !newTracks.isEmpty {
                     cache[key] = newItems
                     trackCache[key] = newTracks
+                    paginationByKey[key] = result.pagination
                 }
                 let identical = newItems.map(\.id) == items.map(\.id)
                     && newTracks.map(\.id) == tracks.map(\.id)
                 if identical, !rotating {
                     // 后台重验证结果与当前一致：不递增
-                    // contentGeneration，避免网格重建闪烁。
+                    // contentGeneration，避免网格重建闪烁；
+                    // 分页游标与当前展示深度一致，不动。
                     loadedKey = key
                     phase = .loaded
                     return
                 }
                 // 数据替换带动画落地：卡片淡入/移位，刷新结果
                 // 一眼可见；排行榜内容本就稳定时靠淡入+提示反馈。
+                // 首屏落地同时重置分页游标（build130）。
+                pagination = result.pagination
+                publishPagination()
+                loadMoreFailed = false
                 withAnimation(.easeInOut(duration: 0.35)) {
                     items = newItems
                     tracks = newTracks
@@ -462,7 +638,7 @@ final class DiscoverViewModel: ObservableObject {
     }
 
     private func fetch(category: String, rotating: Bool) async throws
-        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?, pagination: PaginationState) {
         let state = rotationByKey[cacheKey(category)] ?? RotationState()
         if platform == .wy {
             return try await fetchNetease(category: category, rotating: rotating, state: state)
@@ -492,10 +668,15 @@ final class DiscoverViewModel: ObservableObject {
     /// 代次播种洗牌抽 50（个性化推荐无最新排序参数，保持
     /// 换批）；排行榜保持原样。
     private func fetchNetease(category: String, rotating: Bool, state: RotationState) async throws
-        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?, pagination: PaginationState) {
         let effectiveGeneration = rotating ? state.generation + 1 : state.generation
         var next = state
         next.generation = effectiveGeneration
+        // 个性化推荐与榜单无分页概念（build130）：
+        // personalized 无 offset、toplist 是固定列表，
+        // 分页恒耗尽；精品走 lasttime 游标、曲风走
+        // offset，见各分支。
+        var page = PaginationState()
         switch category {
         case "推荐歌单":
             if effectiveGeneration == 0 {
@@ -503,7 +684,7 @@ final class DiscoverViewModel: ObservableObject {
                     limit: 50, bypassCache: rotating)
                 LXCatalogService.logSection(.wy, page: "发现", section: "推荐歌单",
                     endpoint: "/api/personalized/playlist", count: playlists.count)
-                return (playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
+                return (playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next, page)
             }
             let pool = try await NeteaseAPI.personalizedPlaylists(
                 limit: 100, bypassCache: true)
@@ -529,12 +710,12 @@ final class DiscoverViewModel: ObservableObject {
             next.cycleReset = unseen.count < 50
             LXCatalogService.logSection(.wy, page: "发现", section: "推荐歌单",
                 endpoint: "/api/personalized/playlist(limit=100池轮换)", count: min(picked.count, 50))
-            return (Array(picked.prefix(50)), [], next)
+            return (Array(picked.prefix(50)), [], next, page)
         case "排行榜":
             let toplists = try await NeteaseAPI.toplists(bypassCache: rotating)
             LXCatalogService.logSection(.wy, page: "发现", section: "排行榜",
                 endpoint: "/api/toplist", count: toplists.count)
-            return (toplists.map(Item.toplist), [], next)
+            return (toplists.map(Item.toplist), [], next, page)
         case "精品歌单":
             // 精品官方按更新时间倒序：刷新回到第一批（游标
             // 归零）取最新更新的精品，新的在上（#123）；非刷新
@@ -546,37 +727,49 @@ final class DiscoverViewModel: ObservableObject {
             next.cycleReset = false
             if response.more == true, let lasttime = response.lasttime, lasttime > 0 {
                 next.highQualityNextBefore = lasttime
+                // build130 分页：精品续页走同一 lasttime
+                // 游标（接口既有能力），more 为假即耗尽。
+                page.hasMore = true
+                page.wyHQBefore = lasttime
             } else {
                 next.highQualityNextBefore = 0
             }
             LXCatalogService.logSection(.wy, page: "发现", section: "精品歌单",
                 endpoint: "/api/playlist/highquality/list(lasttime=\(before))",
                 count: response.playlists.count)
-            return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
+            return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next, page)
         default:
-            // 分类广场走官方最新排序（order=new）：刷新真重拉
-            // 第一页，最新更新的歌单在上（#123）；不再用最热
-            // 排序 + offset 深挖旧批。
+            // 分类广场排序（build130）：默认最新
+            // （order=new，#123 定版）；用户切最热走
+            // order=hot。刷新真重拉第一页。
+            let requestedOrder = sort == .hottest ? "hot" : "new"
             var response = try await NeteaseAPI.topPlaylists(
-                category: category, order: "new", limit: 50, offset: 0,
+                category: category, order: requestedOrder, limit: 50, offset: 0,
                 bypassCache: rotating)
-            var effectiveOrder = "new"
-            if response.playlists.isEmpty {
+            var effectiveOrder = requestedOrder
+            if response.playlists.isEmpty, requestedOrder == "new" {
                 // 最新路线偶发回空时回退最热保数据（#125）：
                 // 广场不能因排序参数问题整页空白；回退只在本
-                // 次取数生效，下次刷新仍先试最新。
+                // 次取数生效，下次刷新仍先试最新。续页与
+                // 首屏同走实际生效排序（见分页游标）。
                 response = try await NeteaseAPI.topPlaylists(
                     category: category, order: "hot", limit: 50, offset: 0,
                     bypassCache: rotating)
-                effectiveOrder = "hot（new 回空兜底）"
+                effectiveOrder = "hot"
             }
             next.topOffset = 0
             next.topTotal = response.total ?? state.topTotal
             next.cycleReset = false
+            // build130 分页：offset 按实际返回条数推进
+            // （索引口径），more 标志优先判耗尽，取不到
+            // 时以满页（50）推断还有下一页。
+            page.wyOffset = response.playlists.count
+            page.wyOrder = effectiveOrder
+            page.hasMore = response.more ?? (response.playlists.count >= 50)
             LXCatalogService.logSection(.wy, page: "发现", section: "分类歌单·\(category)",
                 endpoint: "/api/playlist/list(cat=\(category),order=\(effectiveOrder),offset=0)",
                 count: response.playlists.count)
-            return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next)
+            return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, [], next, page)
         }
     }
 
@@ -588,7 +781,7 @@ final class DiscoverViewModel: ObservableObject {
     }
 
     private func fetchRecommended(rotating: Bool, state: RotationState) async throws
-        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?, pagination: PaginationState) {
         // 空结果的重试统一在 load() 里做，这里只取一次。
         // 刷新时把轮换代次传给目录层：官方广场分页/官方日推
         // 窗口都按代次推进，连刷不重复同一批。
@@ -603,21 +796,28 @@ final class DiscoverViewModel: ObservableObject {
         LXCatalogService.logSection(platform, page: "发现", section: "推荐歌单",
             endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=1)",
             count: playlists.count)
-        return (playlists.map(Item.playlist), [], next)
+        // build130 分页：QQ 推荐续页走广场同接口
+        // page 推进（recommendedSonglists 既有分页
+        // 参数）；满页才推断还有下一页。
+        var page = PaginationState()
+        page.qqPage = 2
+        page.hasMore = playlists.count >= 30
+        return (playlists.map(Item.playlist), [], next, page)
     }
 
     private func fetchToplists(rotating: Bool, state: RotationState) async throws
-        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?, pagination: PaginationState) {
         // 刷新时绕过榜单列表缓存真发请求；榜单列表本身更新
         // 慢，内容不变属官方行为（榜单歌曲在详情页实时拉）。
+        // 榜单是固定列表，无分页（build130）。
         let charts = await LXCatalogService.officialToplists(platform: platform, fresh: rotating)
         var next = state
         next.generation = rotating ? state.generation + 1 : state.generation
-        return (charts.map(Item.playlist), [], next)
+        return (charts.map(Item.playlist), [], next, PaginationState())
     }
 
     private func fetchFeatured(rotating: Bool, state: RotationState) async throws
-        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?, pagination: PaginationState) {
         // QQ 没有网易云式精品歌单官方分类：精品位派生自
         // 官方歌单广场最新排序第一页（#123），刷新真重拉、
         // 新的在上，不再分页轮换到旧批。
@@ -631,43 +831,372 @@ final class DiscoverViewModel: ObservableObject {
         LXCatalogService.logSection(platform, page: "发现", section: "精品歌单",
             endpoint: "playlist.PlayListPlazaServer/get_playlist_by_tag(order=2,page=1)",
             count: sorted.count)
-        return (sorted.map(Item.playlist), [], next)
+        // build130 分页：QQ 精品续页走同接口 page
+        // 推进（order=2 不变，精品无排序概念）。
+        var page = PaginationState()
+        page.qqPage = 2
+        page.hasMore = sorted.count >= 30
+        return (sorted.map(Item.playlist), [], next, page)
     }
 
     private func fetchGenre(keyword: String, rotating: Bool, state: RotationState) async throws
-        -> (items: [Item], tracks: [Track], nextRotation: RotationState?) {
+        -> (items: [Item], tracks: [Track], nextRotation: RotationState?, pagination: PaginationState) {
         var next = state
         next.generation = rotating ? state.generation + 1 : state.generation
-        // 曲风分类走官方分类数据最新排序（#123）：QQ 按官方
-        // 歌单标签走广场 order=2（tagSonglists，标签缺失时
-        // 退回官方搜索）。首屏合并前两页（官方序不变），
+        // 曲风分类排序（build130）：默认最新（QQ 广场
+        // order=2，#123 定版），用户切最热走 order=5；
+        // tagSonglists 的 preferNewest 即该开关（标签
+        // 缺失退回官方搜索时搜索无排序概念、保持
+        // 搜索序）。首屏合并前两页（官方序不变），
         // 刷新真重拉第一页。
+        let preferNewest = sort == .newest
+        var page = PaginationState()
         if !rotating, state.generation == 0 {
             var merged: [LXPlaylistSummary] = []
             var seen = Set<String>()
-            for page in 1...2 {
+            var lastBatchFull = false
+            for pageIndex in 1...2 {
                 let batch = try await LXCatalogService.tagSonglists(
-                    platform: platform, category: keyword, page: page, limit: 30,
-                    preferNewest: true)
+                    platform: platform, category: keyword, page: pageIndex, limit: 30,
+                    preferNewest: preferNewest)
                 for playlist in batch where seen.insert("\(playlist.source.rawValue)|\(playlist.id)").inserted {
                     merged.append(playlist)
                 }
+                lastBatchFull = batch.count >= 30
                 if batch.count < 30 { break }
             }
+            // 首屏已合并两页：续页从第 3 页起，第二页
+            // 不满即已耗尽。
+            page.qqPage = 3
+            page.hasMore = lastBatchFull
             LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
                 endpoint: "QQ 分类歌单（标签广场优先，实际路线见目录层日志）",
                 count: merged.count)
-            return (merged.map(Item.playlist), [], next)
+            return (merged.map(Item.playlist), [], next, page)
         }
         let batch = try await LXCatalogService.tagSonglists(
             platform: platform, category: keyword, page: 1, limit: 30,
-            preferNewest: true)
+            preferNewest: preferNewest)
         next.lxPage = 1
         next.cycleReset = false
+        page.qqPage = 2
+        page.hasMore = batch.count >= 30
         LXCatalogService.logSection(platform, page: "发现", section: "分类歌单·\(keyword)",
             endpoint: "QQ 分类歌单（标签广场优先，实际路线见目录层日志）",
             count: batch.count)
-        return (batch.map(Item.playlist), [], next)
+        return (batch.map(Item.playlist), [], next, page)
+    }
+
+    // MARK: - 分页加载更多（build130）
+
+    /// 下滑到底部续拉下一页：去重追加、不动
+    /// contentGeneration（网格不重建、滚动位置不
+    /// 跳）；失败停加并置 loadMoreFailed，底部行
+    /// 给重试入口。歌曲结果形态（tracks 非空）无
+    /// 分页概念，不触发。
+    func loadMore() {
+        guard phase == .loaded, !isLoadingMore, pagination.hasMore,
+              tracks.isEmpty, loadedKey == cacheKey(category) else { return }
+        isLoadingMore = true
+        loadMoreFailed = false
+        let generation = requestGeneration
+        let targetCategory = category
+        let key = cacheKey(category)
+        loadMoreTask = Task {
+            do {
+                let batch = try await fetchNextPage(category: targetCategory)
+                guard generation == requestGeneration, category == targetCategory,
+                      loadedKey == key else {
+                    isLoadingMore = false
+                    return
+                }
+                pagination = batch.pagination
+                publishPagination()
+                let merged = Self.deduped(items + batch.items)
+                items = merged
+                cache[key] = merged
+                paginationByKey[key] = pagination
+                isLoadingMore = false
+                LXCatalogService.logSection(platform, page: "发现",
+                    section: "分类歌单·\(targetCategory)·续页",
+                    endpoint: "分页续拉", count: batch.items.count)
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    isLoadingMore = false
+                    return
+                }
+                guard generation == requestGeneration, category == targetCategory else {
+                    isLoadingMore = false
+                    return
+                }
+                // 失败停加：已加载内容原样保留，底部
+                // 重试行可再触发同一页（游标未推进）。
+                isLoadingMore = false
+                loadMoreFailed = true
+            }
+        }
+    }
+
+    /// 按当前游标取下一页。只调用接口既有分页参数
+    /// （网易云 offset/lasttime、QQ page），不改
+    /// 接口层结构与解析。
+    private func fetchNextPage(category: String) async throws
+        -> (items: [Item], pagination: PaginationState) {
+        var next = pagination
+        if platform == .wy {
+            switch category {
+            case "精品歌单":
+                let response = try await NeteaseAPI.highQualityPlaylists(
+                    category: "全部", limit: 50, before: pagination.wyHQBefore,
+                    bypassCache: true)
+                if response.more == true, let lasttime = response.lasttime,
+                   lasttime > 0, lasttime != pagination.wyHQBefore {
+                    next.wyHQBefore = lasttime
+                    next.hasMore = true
+                } else {
+                    next.hasMore = false
+                }
+                return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, next)
+            case "推荐歌单", "排行榜":
+                next.hasMore = false
+                return ([], next)
+            default:
+                let response = try await NeteaseAPI.topPlaylists(
+                    category: category, order: pagination.wyOrder, limit: 50,
+                    offset: pagination.wyOffset, bypassCache: true)
+                next.wyOffset = pagination.wyOffset + response.playlists.count
+                next.hasMore = !response.playlists.isEmpty
+                    && (response.more ?? (response.playlists.count >= 50))
+                return (response.playlists.map { Item.playlist(Self.summary(from: $0)) }, next)
+            }
+        }
+        switch category {
+        case "推荐歌单":
+            let batch = try await LXCatalogService.recommendedSonglists(
+                platform: platform, limit: 30, page: pagination.qqPage,
+                preferNewest: true)
+            next.qqPage = pagination.qqPage + 1
+            next.hasMore = batch.count >= 30
+            return (batch.map(Item.playlist), next)
+        case "精品歌单":
+            let batch = try await LXCatalogService.sortedSonglists(
+                platform: platform, category: "最新", page: pagination.qqPage,
+                limit: 30, preferNewest: true)
+            next.qqPage = pagination.qqPage + 1
+            next.hasMore = batch.count >= 30
+            return (batch.map(Item.playlist), next)
+        case "排行榜":
+            next.hasMore = false
+            return ([], next)
+        default:
+            let keyword = category == "全部" ? "热门" : category
+            let batch = try await LXCatalogService.tagSonglists(
+                platform: platform, category: keyword, page: pagination.qqPage,
+                limit: 30, preferNewest: sort == .newest)
+            next.qqPage = pagination.qqPage + 1
+            next.hasMore = batch.count >= 30
+            return (batch.map(Item.playlist), next)
+        }
+    }
+}
+
+/// 广场分类玻璃横条（build130）：与资料库分段横条
+/// 同款液态玻璃（compatGlass + 选中滑块滑动），一级
+/// 只露常用分类、其余收进「更多」菜单；右侧排序
+/// 菜单（最新/最热，官方接口真实档位）仅在可排序
+/// 分类出现。内嵌与吸顶浮动两处共用本视图，状态
+/// 全在模型里、两处同步。
+struct PlazaCategoryBar: View {
+    @ObservedObject var model: DiscoverViewModel
+    @Namespace private var thumbNamespace
+
+    private var selectedInMore: Bool {
+        DiscoverViewModel.moreCategories.contains(model.category)
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            segmentedBar
+            if DiscoverViewModel.sortApplicable(model.category) {
+                sortMenu
+            }
+        }
+    }
+
+    private var segmentedBar: some View {
+        HStack(spacing: 2) {
+            ForEach(DiscoverViewModel.primaryCategories, id: \.self) { category in
+                segmentButton(
+                    label: DiscoverViewModel.shortLabel(for: category),
+                    selected: model.category == category
+                ) {
+                    Haptics.tap()
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+                        model.select(category)
+                    }
+                }
+                .accessibilityLabel(Text(verbatim: category))
+                .accessibilityAddTraits(model.category == category ? [.isButton, .isSelected] : [.isButton])
+            }
+            moreSegment
+        }
+        .padding(3)
+        .compatGlass(in: Capsule())
+    }
+
+    private func segmentButton(label: String, selected: Bool,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(AppFont.font(size: 13, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                .frame(maxWidth: .infinity)
+                .frame(height: 32)
+                .background {
+                    if selected {
+                        Capsule()
+                            .fill(.thinMaterial)
+                            .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
+                            .matchedGeometryEffect(id: "plazaThumb", in: thumbNamespace)
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 「更多」段：点按展开其余分类菜单；当前分类在
+    /// 更多内时段面显示该分类名并带滑块，选定后
+    /// 菜单收起、段面保留分类名（横条不跳变）。
+    private var moreSegment: some View {
+        Menu {
+            ForEach(DiscoverViewModel.moreCategories, id: \.self) { category in
+                Button {
+                    Haptics.tap()
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+                        model.select(category)
+                    }
+                } label: {
+                    Label {
+                        Text(category)
+                    } icon: {
+                        Image(systemName: "checkmark")
+                            .opacity(model.category == category ? 1 : 0)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(selectedInMore ? model.category : "更多")
+                    .font(AppFont.font(size: 13, weight: selectedInMore ? .semibold : .medium))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(selectedInMore ? Color.primary : Color.secondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 32)
+            .background {
+                if selectedInMore {
+                    Capsule()
+                        .fill(.thinMaterial)
+                        .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
+                        .matchedGeometryEffect(id: "plazaThumb", in: thumbNamespace)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .accessibilityLabel(selectedInMore ? "更多分类，当前\(model.category)" : "更多分类")
+        .accessibilityAddTraits(selectedInMore ? [.isButton, .isSelected] : [.isButton])
+    }
+
+    /// 排序菜单：只有官方接口真实存在的最新/最热
+    /// 两档（收藏最多两平台均无参数，不显示）。
+    private var sortMenu: some View {
+        Menu {
+            ForEach(DiscoverViewModel.PlazaSort.allCases, id: \.self) { option in
+                Button {
+                    Haptics.tap()
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+                        model.selectSort(option)
+                    }
+                } label: {
+                    Label {
+                        Text(option.displayName)
+                    } icon: {
+                        Image(systemName: "checkmark")
+                            .opacity(model.sort == option ? 1 : 0)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(model.sort.displayName)
+                    .font(AppFont.font(size: 13, weight: .semibold))
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .compatGlass(in: Capsule())
+            .contentShape(Capsule())
+        }
+        .accessibilityLabel("排序，当前\(model.sort.displayName)")
+    }
+}
+
+/// 内嵌分类条在页面坐标系中的位置上报（吸顶判定
+/// 用）：只报 minY 变化，浮动条子树单独重算，
+/// 页面 body 不随滚动帧重跑（#120 口径，与
+/// TabRootHeader 同模式）。
+private struct PlazaBarFrameKey: PreferenceKey {
+    static let defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        value = nextValue()
+    }
+}
+
+/// 广场分类条吸顶（build130，悬浮玻璃条路线）：
+/// 内嵌条滚到折叠标题栏下沿时，同款玻璃条在栏
+/// 下方浮现钉住；滚回广场上方（内嵌条重新露出）
+/// 时浮动条消失。不用系统吸顶 Section，避免与
+/// 自绘折叠标题栏叠放打架；钉住位置按
+/// TabRootHeader 同款 statusTop/phantom 推导，
+/// 顶栏几何不动。
+struct PlazaStickyBarModifier: ViewModifier {
+    @ObservedObject var model: DiscoverViewModel
+    @State private var inlineBarFrame: CGRect = .zero
+    @Environment(\.detailTopBarInset) private var statusBarInset
+
+    /// 折叠标题栏行高（与 TabRootHeader.barHeight
+    /// 同值）：浮动条钉在其下沿 +8。
+    private let collapsedBarHeight: CGFloat = 44
+    private let pinGap: CGFloat = 8
+
+    func body(content: Content) -> some View {
+        GeometryReader { proxy in
+            let statusTop = statusBarInset ?? proxy.safeAreaInsets.top
+            let phantom = max(0, proxy.safeAreaInsets.top - statusTop)
+            let pinTop = collapsedBarHeight - phantom + pinGap
+            let pinned = inlineBarFrame != .zero && inlineBarFrame.minY < pinTop
+            ZStack(alignment: .top) {
+                content
+                PlazaCategoryBar(model: model)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                    .offset(y: pinTop + (pinned ? 0 : -10))
+                    .opacity(pinned ? 1 : 0)
+                    .allowsHitTesting(pinned)
+                    .accessibilityHidden(!pinned)
+                    .animation(.easeInOut(duration: 0.18), value: pinned)
+            }
+            .coordinateSpace(name: "discoverRoot")
+            .onPreferenceChange(PlazaBarFrameKey.self) { frame in
+                if abs(frame.minY - inlineBarFrame.minY) > 0.5
+                    || (frame == .zero) != (inlineBarFrame == .zero) {
+                    inlineBarFrame = frame
+                }
+            }
+        }
     }
 }
 
@@ -698,6 +1227,12 @@ struct DiscoverView: View {
     /// 占位，下一帧再挂载重板块（榜单卡/广场网格），
     /// 切 tab 不再等整页层级构建完才换页、两页不叠影。
     @State private var sectionsMounted = false
+    /// 广场回顶触发（build130）：「换一批」点按时递增，
+    /// ScrollViewReader 子树据此滚回广场顶部（切分类/
+    /// 切排序由模型状态变化直接触发）。
+    @State private var plazaScrollTick = 0
+
+    private static let plazaTopAnchor = "discover-plaza-top"
     /// 动态加载代次：后完成的旧轮次不得覆盖新轮次结果。
     @State private var dynamicsGeneration = 0
 
@@ -724,7 +1259,7 @@ struct DiscoverView: View {
     /// 骨架高度与真实板块一致，数据落地原地替换不跳动。
     private func shelfPlaceholder(title: LocalizedStringKey, contentHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: title)
+            HomeSectionHeader(title: title, platforms: [home.activePlatform])
             SkeletonView(cornerRadius: Theme.Radius.standard)
                 .frame(height: contentHeight - 8)
                 .padding(.horizontal, Theme.Layout.contentInset)
@@ -734,7 +1269,7 @@ struct DiscoverView: View {
 
     private var chartsPlaceholder: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: "排行榜")
+            HomeSectionHeader(title: "排行榜", platforms: [home.activePlatform])
             SkeletonView(cornerRadius: Theme.Radius.standard)
                 .frame(height: 240)
                 .padding(.horizontal, Theme.Layout.contentInset)
@@ -744,12 +1279,14 @@ struct DiscoverView: View {
 
     private var plazaPlaceholder: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HomeSectionHeader(title: "歌单广场")
-            HStack(spacing: 8) {
-                ForEach(0..<4, id: \.self) { _ in
-                    SkeletonView(cornerRadius: 17)
-                        .frame(width: 64, height: 34)
-                }
+            HomeSectionHeader(title: "歌单广场", platforms: [model.platform])
+            // build130：占位与新分类玻璃横条同形（整条
+            // 胶囊 + 右侧排序圆），落地不跳变。
+            HStack(spacing: 10) {
+                SkeletonView(cornerRadius: 19)
+                    .frame(height: 38)
+                SkeletonView(cornerRadius: 19)
+                    .frame(width: 72, height: 38)
             }
             .padding(.horizontal, Theme.Layout.contentInset)
             .padding(.vertical, 2)
@@ -760,6 +1297,7 @@ struct DiscoverView: View {
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 dynamicsSection
@@ -796,6 +1334,7 @@ struct DiscoverView: View {
                 if sectionsMounted {
                     plazaSection
                         .padding(.top, 18)
+                        .id(Self.plazaTopAnchor)
                 } else {
                     plazaPlaceholder
                         .padding(.top, 18)
@@ -804,6 +1343,20 @@ struct DiscoverView: View {
                 PlayerClearanceSpacer()
             }
             .padding(.bottom, 28)
+        }
+        // 广场分类条吸顶（build130）：悬浮玻璃条在
+        // 折叠标题栏下方钉住，判定状态在修饰符子树
+        // 内、本页 body 不随滚动帧重算。
+        .modifier(PlazaStickyBarModifier(model: model))
+        .onChange(of: model.category) { _, _ in
+            scrollToPlazaTop(proxy)
+        }
+        .onChange(of: model.sort) { _, _ in
+            scrollToPlazaTop(proxy)
+        }
+        .onChange(of: plazaScrollTick) { _, _ in
+            scrollToPlazaTop(proxy)
+        }
         }
         // 自绘大标题头：标题贴状态栏下方，滚动折叠为居中小
         // 标题栏（折叠状态在修饰符子树内，本页 body 不随
@@ -841,6 +1394,13 @@ struct DiscoverView: View {
         .onChange(of: model.contentGeneration) { _, _ in
             refreshFavoriteSnapshots()
             prefetchPlazaCovers()
+        }
+        .onChange(of: model.items.count) { _, _ in
+            // 续页落地（build130）：新一批封面提前
+            // 进缓存，滑到时直接上屏。
+            ImageCache.prefetch(
+                urls: model.items.suffix(24).compactMap(\.coverURL),
+                maxPixelSize: 512)
         }
         .onChange(of: favorites.tracks) { _, _ in refreshFavoriteSnapshots() }
         .onChange(of: cloudFavorites.keys) { _, _ in refreshFavoriteSnapshots() }
@@ -902,7 +1462,10 @@ struct DiscoverView: View {
 
     private var dynamicsSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: "官方音乐动态")
+            // build130：动态区为网易云/QQ 双平台混合流，
+            // 标题前并排两枚平台字形标明双源（其余分区
+            // 跟随当前平台一枚）。
+            HomeSectionHeader(title: "官方音乐动态", platforms: [.wy, .tx])
             if !dynamicsLoaded {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -1190,7 +1753,7 @@ struct DiscoverView: View {
 
     private var chartsSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: "排行榜") {
+            HomeSectionHeader(title: "排行榜", platforms: [home.activePlatform]) {
                 if isNetEaseCharts {
                     NavigationLink(value: Destination.toplists) {
                         Text("查看全部")
@@ -1402,7 +1965,7 @@ struct DiscoverView: View {
 
     private var newReleasesSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: "新歌首发")
+            HomeSectionHeader(title: "新歌首发", platforms: [home.activePlatform])
             HorizontalShelfRow(rowHeight: 196) {
                 if isNetEaseCharts {
                     ForEach(filteredNewAlbums) { album in
@@ -1485,63 +2048,80 @@ struct DiscoverView: View {
         .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
     }
 
+    /// 切分类/切排序/换一批后滚回广场顶部
+    /// （build130）：不带动画（与资料库切段回顶同
+    /// 口径），避免头部折叠进度逐帧经过中间值出
+    /// 现大/小标题同框。
+    private func scrollToPlazaTop(_ proxy: ScrollViewProxy) {
+        guard sectionsMounted else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            proxy.scrollTo(Self.plazaTopAnchor, anchor: .top)
+        }
+    }
+
     // MARK: - 歌单广场（分类原地切换）
 
     private var plazaSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HomeSectionHeader(title: "歌单广场") {
-                if !filteredPlazaTracks.isEmpty {
-                    Text("\(filteredPlazaTracks.count) 首")
-                        .font(AppFont.font(.caption))
-                        .foregroundStyle(.secondary)
-                } else if !filteredPlazaItems.isEmpty {
-                    Text("\(filteredPlazaItems.count) 个歌单")
-                        .font(AppFont.font(.caption))
-                        .foregroundStyle(.secondary)
+            HomeSectionHeader(title: "歌单广场", platforms: [model.platform]) {
+                HStack(spacing: 12) {
+                    if !filteredPlazaTracks.isEmpty {
+                        Text("\(filteredPlazaTracks.count) 首")
+                            .font(AppFont.font(.caption))
+                            .foregroundStyle(.secondary)
+                    } else if !filteredPlazaItems.isEmpty {
+                        Text("\(filteredPlazaItems.count) 个歌单")
+                            .font(AppFont.font(.caption))
+                            .foregroundStyle(.secondary)
+                    }
+                    shuffleButton
                 }
             }
-            categoryChips
+            PlazaCategoryBar(model: model)
+                .padding(.horizontal, Theme.Layout.contentInset)
+                // 内嵌条位置上报（吸顶判定）：坐标系
+                // 与 PlazaStickyBarModifier 的 ZStack
+                // 同名，帧变化只驱动浮动条子树。
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.preference(
+                            key: PlazaBarFrameKey.self,
+                            value: geometry.frame(in: .named("discoverRoot")))
+                    }
+                }
             plazaContent
         }
     }
 
-    private var categoryChips: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(DiscoverViewModel.categories, id: \.self) { category in
-                        let selected = category == model.category
-                        Button {
-                            Haptics.tap()
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
-                                model.select(category)
-                            }
-                        } label: {
-                            Text(category)
-                                .font(AppFont.font(size: 14, weight: .semibold))
-                                .foregroundStyle(selected ? Color.white : Color.primary.opacity(0.8))
-                                .padding(.horizontal, 14)
-                                .frame(height: 34)
-                                .background(
-                                    selected ? Theme.accent : Color.secondary.opacity(0.12),
-                                    in: Capsule()
-                                )
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .id(category)
-                        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
-                    }
+    /// 「换一批」（build130）：复用模型轮换刷新
+    /// （推荐按代次抽样避开上一批、曲风重拉当前
+    /// 排序第一页），转圈到新数据落地才停、失败
+    /// 走模型既有提示；点按即回广场顶部。
+    private var shuffleButton: some View {
+        Button {
+            Haptics.tap()
+            plazaScrollTick += 1
+            Task { await model.refresh() }
+        } label: {
+            HStack(spacing: 4) {
+                if model.isRefreshing {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 11, weight: .semibold))
                 }
-                .padding(.horizontal, Theme.Layout.contentInset)
-                .padding(.vertical, 2)
+                Text("换一批")
+                    .font(AppFont.font(size: 13, weight: .medium))
             }
-            .onChange(of: model.category) { _, category in
-                withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
-                    proxy.scrollTo(category, anchor: .center)
-                }
-            }
+            .foregroundStyle(Theme.accent)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .disabled(model.isRefreshing)
+        .accessibilityLabel("换一批歌单")
     }
 
     private var filteredPlazaTracks: [Track] {
@@ -1577,7 +2157,11 @@ struct DiscoverView: View {
                 .animation(.easeInOut(duration: 0.35), value: model.contentGeneration)
         } else if !filteredPlazaItems.isEmpty {
             CardGrid {
-                ForEach(filteredPlazaItems) { item in
+                // build130 分页：滑到尾部 8 张内预取
+                // 下一页并预加载下一屏封面，快速下滑
+                // 不白块；续页追加不递增
+                // contentGeneration，网格不重建。
+                ForEach(Array(filteredPlazaItems.enumerated()), id: \.element.id) { index, item in
                     NavigationLink(value: item.destination) {
                         CoverCardBody(
                             coverURL: item.coverURL,
@@ -1591,6 +2175,12 @@ struct DiscoverView: View {
                     .buttonStyle(.plain)
                     .collectionContextMenu(plazaMenuModel(item))
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .onAppear {
+                        if index >= filteredPlazaItems.count - 8 {
+                            prefetchPlazaCovers(from: index)
+                            model.loadMore()
+                        }
+                    }
                 }
             }
             .padding(.horizontal, Theme.Layout.contentInset)
@@ -1601,6 +2191,31 @@ struct DiscoverView: View {
             if model.phase == .loading {
                 ProgressView()
                     .frame(maxWidth: .infinity)
+            } else if model.isLoadingMore {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("加载更多…")
+                        .font(AppFont.font(.footnote))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+            } else if model.loadMoreFailed {
+                Button {
+                    model.loadMore()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("加载失败，点击重试")
+                            .font(AppFont.font(.footnote, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.accent)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
             }
         } else {
             switch model.phase {
@@ -1632,7 +2247,17 @@ struct DiscoverView: View {
     }
 
     private func prefetchPlazaCovers() {
-        ImageCache.prefetch(urls: model.items.prefix(12).compactMap(\.coverURL), maxPixelSize: 512)
+        // 首屏两屏量（build130）：网格双列，一屏约
+        // 8 张，预取 24 张覆盖首屏加下一屏。
+        ImageCache.prefetch(urls: model.items.prefix(24).compactMap(\.coverURL), maxPixelSize: 512)
+    }
+
+    /// 下一屏封面预加载（build130）：滑到尾部预取
+    /// 区时把后续 16 张封面提前进缓存（图片管线
+    /// 自带并发上限与在途合并），快速下滑不白块。
+    private func prefetchPlazaCovers(from index: Int) {
+        let upcoming = model.items.dropFirst(index).prefix(16)
+        ImageCache.prefetch(urls: upcoming.compactMap(\.coverURL), maxPixelSize: 512)
     }
 
     // MARK: - 热门歌手
@@ -1643,7 +2268,7 @@ struct DiscoverView: View {
 
     private var hotArtistsSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HomeSectionHeader(title: "热门歌手")
+            HomeSectionHeader(title: "热门歌手", platforms: [home.activePlatform])
             HorizontalShelfRow(rowHeight: 108) {
                 if isNetEaseCharts {
                     ForEach(home.topArtists) { artist in

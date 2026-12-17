@@ -47,6 +47,22 @@ final class PendingFavoriteSyncStore: ObservableObject {
     private var retryingPlatforms: Set<LXCatalogPlatform> = []
     private var cancellables: Set<AnyCancellable> = []
 
+    /// 队列上限（build130 长时退化治理）：官方同步
+    /// 持续失败时意图只进不出，封顶 2000 条、90 天
+    /// TTL；超限丢最旧的重试意图并记诊断日志——
+    /// 本地收藏本体在 FavoritesStore 不受影响，对账
+    /// 重试仍可按本地意图补加。
+    private static let maxEntries = 2000
+    private static let entryTTL: TimeInterval = 90 * 24 * 3600
+
+    /// 重试批量清除（build130）：retry 期间成功条目
+    /// 先攒键、结束统一移除+落盘，避免每清一条就
+    /// 发布一次、触发资料库派生缓存全量重算 N 次。
+    private var batchingClearDepth = 0
+    private var pendingClears: [(key: String, liked: Bool)] = []
+
+    private var persistTask: Task<Void, Never>?
+
     private init() {
         if let data = UserDefaults.standard.data(forKey: storageKey),
            let saved = try? JSONDecoder().decode([Entry].self, from: data) {
@@ -54,6 +70,7 @@ final class PendingFavoriteSyncStore: ObservableObject {
             // 加载时丢弃（平台 rawValue 已不在枚举内即丢弃）；
             // 本地收藏本身在 FavoritesStore，不受影响。
             entries = saved.filter { LXCatalogPlatform(rawValue: $0.source) != nil }
+            pruneEntries()
             if entries.count != saved.count { persist() }
             // init 内赋值不触发 didSet，索引手动补建。
             rebuildIntentIndex()
@@ -102,7 +119,31 @@ final class PendingFavoriteSyncStore: ObservableObject {
     private func upsert(_ entry: Entry) {
         entries.removeAll { $0.entityKey == entry.entityKey }
         entries.append(entry)
+        pruneEntries()
         persist()
+    }
+
+    /// 上限与 TTL 修剪（build130）：先删过期，再按
+    /// 更新时间从旧到新删到上限内；丢弃只丢重试
+    /// 意图并记诊断日志，本地收藏本体不动。
+    private func pruneEntries() {
+        let cutoff = Date().addingTimeInterval(-Self.entryTTL)
+        var dropped = 0
+        let before = entries.count
+        entries.removeAll { $0.updatedAt < cutoff }
+        dropped += before - entries.count
+        if entries.count > Self.maxEntries {
+            let sorted = entries.sorted { $0.updatedAt < $1.updatedAt }
+            let excess = entries.count - Self.maxEntries
+            let dropKeys = Set(sorted.prefix(excess).map(\.entityKey))
+            entries.removeAll { dropKeys.contains($0.entityKey) }
+            dropped += excess
+        }
+        if dropped > 0 {
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "收藏同步",
+                message: "待同步队列修剪 \(dropped) 条（上限 \(Self.maxEntries) / 90 天）")
+        }
     }
 
     func clear(_ track: Track) {
@@ -121,9 +162,23 @@ final class PendingFavoriteSyncStore: ObservableObject {
         if entries.count != before { persist() }
     }
 
+    /// 落盘合并（build130）：500ms 防抖后后台编码写
+    /// defaults，不再每次变更在主线程全量编码。
+    /// 进程被杀时最多丢 500ms 内的队列变更，本地
+    /// 收藏本体另有落盘、对账重试可补加。
     private func persist() {
-        if let data = try? JSONEncoder().encode(entries) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+        persistTask?.cancel()
+        let snapshot = entries
+        let key = storageKey
+        persistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let self else { return }
+            self.persistTask = nil
+            Task.detached(priority: .utility) {
+                if let data = try? JSONEncoder().encode(snapshot) {
+                    UserDefaults.standard.set(data, forKey: key)
+                }
+            }
         }
     }
 
@@ -176,11 +231,33 @@ final class PendingFavoriteSyncStore: ObservableObject {
     }
 
     private func clearIfUnchanged(_ entry: Entry) {
+        if batchingClearDepth > 0 {
+            // 批量模式：先记键，retry 结束时统一按
+            // 「意图未被改」条件移除（见 applyPendingClears）。
+            pendingClears.append((entry.entityKey, entry.liked))
+            return
+        }
         if let current = entries.first(where: { $0.entityKey == entry.entityKey }),
            current.liked == entry.liked {
             entries.removeAll { $0.entityKey == entry.entityKey }
             persist()
         }
+    }
+
+    /// 批量清除落地（build130）：一次移除+一次落盘，
+    /// 只发布一次 entries 变化。
+    private func applyPendingClears() {
+        guard !pendingClears.isEmpty else { return }
+        let clears = pendingClears
+        pendingClears.removeAll()
+        let clearByKey = Dictionary(clears.map { ($0.key, $0.liked) },
+                                    uniquingKeysWith: { _, latest in latest })
+        let before = entries.count
+        entries.removeAll { entry in
+            guard let liked = clearByKey[entry.entityKey] else { return false }
+            return entry.liked == liked
+        }
+        if entries.count != before { persist() }
     }
 
     /// 官方镜像是否已与意图一致（曲目看云端索引，实体看
@@ -245,8 +322,16 @@ final class PendingFavoriteSyncStore: ObservableObject {
                                   liked: true, updatedAt: Date()))
             }
         }
+        // 批量清除（build130）：整轮重试只在结束时
+        // 发布一次 entries 变化，资料库派生缓存不再
+        // 被逐条清除触发全量重算。
+        batchingClearDepth += 1
         for entry in work {
             _ = await performSync(entry)
+        }
+        batchingClearDepth -= 1
+        if batchingClearDepth == 0 {
+            applyPendingClears()
         }
     }
 }

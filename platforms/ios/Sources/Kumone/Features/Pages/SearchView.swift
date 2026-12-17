@@ -1222,19 +1222,45 @@ struct SearchView: View {
 
     // MARK: - Scroll container
 
+    /// 结果页顶部锚点（build130）：综合页点分区箭头（或
+    /// 切分类）跳到分类界面时滚回顶部，不从中间看起。
+    private static let resultsTopAnchor = "search-results-top"
+
     @ViewBuilder
     private var searchScrollView: some View {
-        let scroll = ScrollView {
-            LazyVStack(alignment: .leading, spacing: 22) {
-                if trimmedQuery.isEmpty {
-                    rootContent
-                } else {
-                    resultsContent
+        let scroll = ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    Color.clear
+                        .frame(height: 0)
+                        // 抵消 LazyVStack spacing 22：零高
+                        // 锚点不应把内容整体下移（build130
+                        // 复核 P3-11）。
+                        .padding(.bottom, -22)
+                        .id(Self.resultsTopAnchor)
+                    if trimmedQuery.isEmpty {
+                        rootContent
+                    } else {
+                        resultsContent
+                    }
+                    PlayerClearanceSpacer()
                 }
-                PlayerClearanceSpacer()
+                .padding(.top, 8)
+                .padding(.bottom, 24)
             }
-            .padding(.top, 8)
-            .padding(.bottom, 24)
+            .onChange(of: model.tab) { _, _ in
+                // build130：四分区箭头与分类滑块都只改
+                // model.tab，统一在此回顶；分类数据已在
+                // 模型内，回顶同帧换内容不闪白。瞬间跳
+                // 转不用动画，避免懒加载高度变化中途
+                // 落点漂移。
+                guard !trimmedQuery.isEmpty else { return }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    proxy.scrollTo(Self.resultsTopAnchor, anchor: .top)
+                }
+            }
         }
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .top) {
