@@ -2733,19 +2733,29 @@ final class PlayerService {
     @ObservationIgnored private var startScrobbled = false
     @ObservationIgnored private var listeningSeconds: TimeInterval = 0
     @ObservationIgnored private var listeningAnchor: TimeInterval?
-    @ObservationIgnored private var listeningStartTask: Task<(trackID: Int, sourceID: Int)?, Never>?
+    @ObservationIgnored private var listeningStartTask: Task<NeteaseNCBLSong?, Never>?
     @ObservationIgnored private var listeningFinishTask: Task<Void, Never>?
     /// Seconds of the current listening session already sent to NetEase
     /// (pause/background segments report incrementally; the final settle
     /// only sends the remainder, so a session is never double-counted).
     @ObservationIgnored private var listeningReportedSeconds: Int = 0
-    /// Segments whose scrobble failed even after the silent retry.
-    /// Each carries its own track/source pair, so a later flush can
-    /// re-send it without touching the then-current session. Capped
-    /// so a long outage cannot grow this without bound.
-    @ObservationIgnored private var pendingScrobbleSegments: [(
-        trackID: Int, sourceID: Int, seconds: Int, interrupted: Bool
-    )] = []
+    /// Segments whose NCBL settle failed even after the silent
+    /// retry. Each carries its own song payload, so a later flush
+    /// can re-send it without touching the then-current session.
+    /// Capped so a long outage cannot grow this without bound.
+    @ObservationIgnored private var pendingScrobbleSegments: [PendingScrobbleSegment] = []
+
+    private struct PendingScrobbleSegment: Sendable {
+        let song: NeteaseNCBLSong
+        let seconds: Int
+        let interrupted: Bool
+
+        init(song: NeteaseNCBLSong, seconds: Int, interrupted: Bool) {
+            self.song = song
+            self.seconds = seconds
+            self.interrupted = interrupted
+        }
+    }
     @ObservationIgnored private var runtimeStarted = false
 
     private init() {
@@ -5880,29 +5890,56 @@ final class PlayerService {
     // MARK: - Scrobble
 
 #if os(iOS)
-    /// NetEase scrobble target for a playing track: the NetEase song id
-    /// plus its album id (the sourceId fallback). Non-NetEase tracks
-    /// (LX-resolved or aggregate playback) resolve through the same
-    /// metadata match used for lyrics, so they still scrobble.
-    private func neteaseScrobbleTarget(
-        for track: Track
-    ) async -> (trackID: Int, albumID: Int)? {
+    /// NetEase track an NCBL report should name for a playing
+    /// track: the track itself for NetEase playback, otherwise the
+    /// metadata-matched NetEase song (the same match lyrics use),
+    /// so LX/aggregate playback still reports against the real
+    /// catalogue entry with its true duration and fee.
+    private func neteaseScrobbleTarget(for track: Track) async -> Track? {
         if (track.source ?? track.sourceMetadata["source"] ?? "wy") == "wy" {
-            return (trackID: track.id, albumID: track.album.id)
+            return track
         }
-        let matched = try? await NeteaseAPI.matchingSong(
+        return try? await NeteaseAPI.matchingSong(
             for: track, limit: 12, requireDuration: false
         )
-        guard let matched else { return nil }
-        return (trackID: matched.id, albumID: matched.album.id)
     }
 
 
 #endif
 
+    /// Builds the NCBL song payload from the resolved NetEase
+    /// track: queue source first, album id as the sourceId
+    /// fallback so search / single-song / FM playback never
+    /// reports sourceId 0; bitrate/level describe the stream
+    /// actually served.
+    private func ncblSong(for neteaseTrack: Track, queueSourceID: Int) -> NeteaseNCBLSong {
+        let tier = currentServedQuality ?? requestedQualityTier ?? .exhigh
+        return NeteaseNCBLSong(
+            trackID: neteaseTrack.id,
+            sourceID: queueSourceID > 0 ? queueSourceID : neteaseTrack.album.id,
+            sourceName: "list",
+            durationSeconds: max(0, neteaseTrack.durationMS / 1_000),
+            bitrateKbps: Self.ncblBitrateKbps(for: tier),
+            level: tier.neteaseLevel,
+            fee: neteaseTrack.fee,
+            vipType: String(AccountStore.shared.profile?.vipType ?? 0))
+    }
+
+    private static func ncblBitrateKbps(for tier: AudioQuality) -> Int {
+        switch tier {
+        case .standard: return 128
+        case .higher: return 192
+        case .exhigh: return 320
+        case .lossless, .atmos, .dolby, .surround: return 999
+        case .hires, .master: return 2_400
+        }
+    }
+
+
+
     /// Pause/background settle: report the not-yet-reported segment as an
     /// `interrupt` play event but keep the session open, so resuming
-    /// continues the same session (no duplicate startplay, no lost tail
+    /// continues the same session (no duplicate start report, no lost tail
     /// if the app is killed while paused).
     private func settlePausedListeningSession() {
         guard !isPlaying, currentTrack != nil, !scrobbled else { return }
@@ -5943,26 +5980,20 @@ final class PlayerService {
             // 后分片执行；与上一首收尾的链式顺序
             // （先收尾、后开始）与上报内容不变。
             try? await Task.sleep(for: TrackChangeSlice.scrobbleStart)
-            guard !Task.isCancelled else { return nil }
+            guard !Task.isCancelled, let self else { return nil }
 #if os(iOS)
-            guard let target = await self?.neteaseScrobbleTarget(for: track) else {
+            guard let neteaseTrack = await self.neteaseScrobbleTarget(for: track) else {
                 return nil
             }
-            let trackID = target.trackID
-            // Queue source first; album id as the fallback so search,
-            // single-song and FM playback never report sourceId 0.
-            let sourceID = queueSourceID > 0 ? queueSourceID : target.albumID
 #else
-            let trackID = track.id
-            let sourceID = queueSourceID > 0 ? queueSourceID : track.album.id
+            let neteaseTrack = track
 #endif
+            let song = self.ncblSong(for: neteaseTrack, queueSourceID: queueSourceID)
             // A transport failure may follow a successful server write; do not retry.
-            _ = await NeteaseAPI.scrobbleStart(trackID: trackID, sourceID: sourceID)
-            // Carry the resolved pair so a later finish never reads a
-            // sourceID that a track change has already reset.
-            let resolved: (trackID: Int, sourceID: Int) = (
-                trackID: trackID, sourceID: sourceID)
-            return resolved
+            _ = await NeteaseAPI.reportPlaybackStart(song: song)
+            // Carry the resolved payload so a later finish never
+            // reads state a track change has already reset.
+            return song
         }
     }
 
@@ -5979,7 +6010,7 @@ final class PlayerService {
                 }
             }
 #endif
-            guard let resolved = await startTask.value else {
+            guard let song = await startTask.value else {
                 ListeningSyncStore.shared.recordFailure()
                 return
             }
@@ -5992,79 +6023,103 @@ final class PlayerService {
                 ListeningSyncStore.shared.markSignedOut()
                 return
             }
-            let trackID = resolved.trackID
-            let sourceID = resolved.sourceID
             // Flush segments left over from earlier failures first;
             // each gets one attempt here and stays queued on failure.
-            let pending: [(
-                trackID: Int, sourceID: Int, seconds: Int, interrupted: Bool
-            )] = await MainActor.run {
+            let pending = await MainActor.run {
                 self?.takePendingScrobbleSegments() ?? []
             }
             for segment in pending {
-                let flushed = await NeteaseAPI.scrobbleFinish(
-                    trackID: segment.trackID, sourceID: segment.sourceID,
-                    seconds: segment.seconds, interrupted: segment.interrupted)
-                if flushed {
+                let outcome = await NeteaseAPI.reportPlaybackFinish(
+                    song: segment.song, playedSeconds: segment.seconds,
+                    interrupted: segment.interrupted, confirmReadback: true)
+                if outcome != .failed {
                     ListeningSyncStore.shared.record(seconds: segment.seconds)
+                    await MainActor.run {
+                        self?.addDailyReportedSeconds(segment.seconds)
+                    }
                 } else {
                     await MainActor.run {
                         self?.queuePendingScrobbleSegment(segment)
                     }
                 }
             }
-            var accepted = await NeteaseAPI.scrobbleFinish(
-                trackID: trackID, sourceID: sourceID,
-                seconds: seconds, interrupted: interrupted)
-            if !accepted {
+            var outcome = await NeteaseAPI.reportPlaybackFinish(
+                song: song, playedSeconds: seconds,
+                interrupted: interrupted, confirmReadback: true)
+            if outcome == .failed {
                 // One silent retry; the diagnostic log carries both
                 // attempts. No user-facing toast for a stats sync.
                 try? await Task.sleep(for: .seconds(3))
                 if AccountStore.shared.isLoggedIn {
-                    accepted = await NeteaseAPI.scrobbleFinish(
-                        trackID: trackID, sourceID: sourceID,
-                        seconds: seconds, interrupted: interrupted)
+                    outcome = await NeteaseAPI.reportPlaybackFinish(
+                        song: song, playedSeconds: seconds,
+                        interrupted: interrupted, confirmReadback: true)
                 }
             }
-            if accepted {
+            if outcome != .failed {
                 ListeningSyncStore.shared.record(seconds: seconds)
+                await MainActor.run {
+                    self?.addDailyReportedSeconds(seconds)
+                }
                 if let uid = AccountStore.shared.profile?.userId {
                     await ListeningSyncStore.shared.refreshRemoteRecords(uid: uid)
                 }
             } else {
                 ListeningSyncStore.shared.recordFailure()
-                let failedSegment: (
-                    trackID: Int, sourceID: Int, seconds: Int, interrupted: Bool
-                ) = (
-                    trackID: trackID, sourceID: sourceID,
-                    seconds: seconds, interrupted: interrupted)
+                let failedSegment = PendingScrobbleSegment(
+                    song: song, seconds: seconds, interrupted: interrupted)
                 await MainActor.run {
                     self?.queuePendingScrobbleSegment(failedSegment)
                 }
                 DiagnosticLogStore.shared.append(
                     level: .warning, category: "网易云时长",
                     message: "听歌时长上报重试后仍未确认，已排队待补报",
-                    detail: "trackID=\(trackID) sourceId=\(sourceID) seconds=\(seconds) interrupted=\(interrupted)", runCategory: .network)
+                    detail: "trackID=\(song.trackID) sourceId=\(song.sourceID) seconds=\(seconds) interrupted=\(interrupted)", runCategory: .network)
             }
         }
     }
 
-    private func takePendingScrobbleSegments() -> [(
-        trackID: Int, sourceID: Int, seconds: Int, interrupted: Bool
-    )] {
+    private func takePendingScrobbleSegments() -> [PendingScrobbleSegment] {
         let segments = pendingScrobbleSegments
         pendingScrobbleSegments = []
         return segments
     }
 
-    private func queuePendingScrobbleSegment(
-        _ segment: (trackID: Int, sourceID: Int, seconds: Int, interrupted: Bool)
-    ) {
+    private func queuePendingScrobbleSegment(_ segment: PendingScrobbleSegment) {
         pendingScrobbleSegments.append(segment)
         if pendingScrobbleSegments.count > 20 {
             pendingScrobbleSegments.removeFirst(
                 pendingScrobbleSegments.count - 20)
         }
+    }
+
+    // MARK: - Daily reporting ceiling
+
+    /// The official ledger credits at most 24 hours per day.
+    /// Track the seconds already accepted today (Asia/Shanghai)
+    /// so reporting never crosses that ceiling; segments beyond
+    /// it are truncated, and fully-exhausted days skip reporting.
+    private static let dailyReportedSecondsLimit = 24 * 3_600
+
+    private func dailyReportedSeconds() -> Int {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: "netease.ncblDailyDate") == Self.dailyDateKey() else {
+            return 0
+        }
+        return defaults.integer(forKey: "netease.ncblDailySeconds")
+    }
+
+    private func addDailyReportedSeconds(_ seconds: Int) {
+        let defaults = UserDefaults.standard
+        defaults.set(Self.dailyDateKey(), forKey: "netease.ncblDailyDate")
+        defaults.set(dailyReportedSeconds() + seconds, forKey: "netease.ncblDailySeconds")
+    }
+
+    private static func dailyDateKey() -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        let parts = calendar.dateComponents([.year, .month, .day], from: Date())
+        return "\(parts.year ?? 0)-\(parts.month ?? 0)-\(parts.day ?? 0)"
     }
 
     /// Reports the not-yet-reported listening segment. `completed` marks
@@ -6095,14 +6150,30 @@ final class PlayerService {
             if final { scrobbled = true }
             return
         }
+        // 官方每日收听时长上限 24 小时：本段按今日剩余额度截断，
+        // 额度耗尽则整段不报（只记诊断日志，不阻塞播放）。
+        let dailyAllowance = Self.dailyReportedSecondsLimit - dailyReportedSeconds()
+        guard dailyAllowance > 0 else {
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "网易云时长",
+                message: "今日上报已达 24 小时上限，跳过本段",
+                detail: "trackID=\(track.id) segment=\(segment)", runCategory: .network)
+            listeningReportedSeconds += segment
+            if final {
+                scrobbled = true
+                listeningAnchor = nil
+            }
+            return
+        }
+        let reportSegment = min(segment, dailyAllowance)
         // 把「曲库时长 / 实际音频时长 / 上报秒数」写进日志：用户反馈
         // 「时长没加」时，可以直接看出是媒体只有 30 秒还是上报被拒。
         DiagnosticLogStore.shared.append(
             level: .info, category: "网易云时长",
-            message: "准备上报《\(track.name)》\(segment) 秒",
+            message: "准备上报《\(track.name)》\(reportSegment) 秒",
             detail: [
                 "已播放：\(played) 秒",
-                "本段上报：\(segment) 秒（此前已报 \(listeningReportedSeconds) 秒）",
+                "本段上报：\(reportSegment) 秒（此前已报 \(listeningReportedSeconds) 秒）",
                 "曲库时长：\(total) 秒",
                 String(format: "实际音频：%.1f 秒", mediaSeconds),
                 "是否播完：\(completed ? "是" : "否")",
@@ -6113,7 +6184,7 @@ final class PlayerService {
             scrobbled = true
             listeningAnchor = nil
         }
-        syncListeningFinish(seconds: segment, interrupted: !completed)
+        syncListeningFinish(seconds: reportSegment, interrupted: !completed)
     }
 
     // MARK: - Persistence

@@ -191,6 +191,8 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
     private let session: URLSession
     private let syntheticDeviceID: String
     private let syntheticWNMCID: String
+    private let syntheticNMTID: String
+    private let syntheticNuid: String
 
     private let cookieLock = NSLock()
     private var cookies: [String: String] = [:]
@@ -224,6 +226,17 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         }
         syntheticWNMCID = Self.persistedSyntheticValue(key: "netease.syntheticWNMCID") {
             "\(Self.randomString(length: 6, characters: "abcdefghijklmnopqrstuvwxyz")).\(Self.timestampMilliseconds).01.0"
+        }
+        // NMTID / _ntes_nuid are device fingerprints the official
+        // clients keep stable for the life of an install. Regenerating
+        // them per request (the previous behaviour) makes every call
+        // look like a brand-new device, so persist one value each and
+        // reuse it on every channel (weapi, eapi login, NCBL).
+        syntheticNMTID = Self.persistedSyntheticValue(key: "netease.syntheticNMTID") {
+            Self.randomHex(byteCount: 16)
+        }
+        syntheticNuid = Self.persistedSyntheticValue(key: "netease.syntheticNuid") {
+            Self.randomHex(byteCount: 32)
         }
 
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -373,6 +386,217 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
             }
         }
         throw NeteaseAPIError.decoding("invalid response")
+    }
+
+    /// Raw-data variant of `eapi` for endpoints whose response
+    /// shape is not publicly documented (the caller parses the
+    /// JSON defensively). Cookies are still absorbed and the
+    /// rate-limit gate still observes the business code.
+    func eapiData(
+        _ uri: String,
+        data: [String: Any] = [:],
+        authenticated: Bool = false,
+        bypassCache: Bool = false
+    ) async throws -> Data {
+        let path = uri.replacingOccurrences(of: "/api/", with: "/eapi/")
+        guard let url = URL(string: "https://interface.music.163.com\(path)") else {
+            throw NeteaseAPIError.decoding("request encoding")
+        }
+        var requestData = data
+        let header = eapiHeader(
+            requiresCheckToken: false, authenticated: authenticated, cookieOS: nil)
+        requestData["header"] = header
+        requestData["e_r"] = false
+        let json = try jsonString(requestData)
+        let message = "nobody\(uri)use\(json)md5forencrypt"
+        let digest = Insecure.MD5.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+        let payload = "\(uri)-36cd479b6b5-\(json)-36cd479b6b5-\(digest)"
+        let params = try aesECB(Data(payload.utf8), key: "e82ckenh8dichen8")
+            .map { String(format: "%02X", $0) }
+            .joined()
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpShouldHandleCookies = false
+        request.timeoutInterval = 15
+        if bypassCache {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue(
+            authenticated
+                ? "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
+                : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
+            forHTTPHeaderField: "User-Agent")
+        request.setValue(
+            authenticated ? encodedCookieHeader(header) : cookieHeader(os: "ios", appVersion: "9.0.90"),
+            forHTTPHeaderField: "Cookie")
+        request.httpBody = Self.formEncodedData(["params": params])
+        try await Self.requestSemaphore.acquire()
+        do {
+            let (body, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse {
+                absorbSetCookies(from: http, url: url)
+                guard (200..<300).contains(http.statusCode) else {
+                    if http.statusCode == 405 {
+                        await NeteaseRateLimitGate.shared.noteRateLimited()
+                    }
+                    throw NeteaseAPIError.http(http.statusCode)
+                }
+            }
+            if let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let code = Self.businessCode(from: object["code"]) {
+                if code == 405 {
+                    await NeteaseRateLimitGate.shared.noteRateLimited()
+                } else if (200..<300).contains(code) {
+                    await NeteaseRateLimitGate.shared.noteSuccess()
+                }
+            }
+            await Self.requestSemaphore.release()
+            return body
+        } catch {
+            await Self.requestSemaphore.release()
+            throw error
+        }
+    }
+
+    // MARK: - Desktop (PC) profile
+
+    /// The one desktop-client identity shared by QR login and NCBL
+    /// playback reporting, so the login session and the reporting
+    /// device record describe the same PC client. Values mirror the
+    /// community-verified desktop profile (api-enhanced
+    /// `util/ncbl.js` defaults / `osMap.pc`).
+    enum DesktopProfile {
+        static let version = "3.1.35"
+        static let versionCode = "205293"
+        static let appVersion = "3.1.35.205293"
+        static let os = "pc"
+        static let osVersion = "Microsoft-Windows-10-Professional-build-19045-64bit"
+        static let channel = "netease"
+        static let userAgent =
+            "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.35"
+        /// Fallback `clientSign` when the jar carries none (the
+        /// community desktop profile constant).
+        static let fallbackClientSign =
+            "18:C0:4D:B9:8F:FE@@@453832335F384641365F424635335F303030315F303031425F343434415F343643365F333638332@@@@@@6ff673ef74955b38bce2fa8562d95c976ed4758b1227c4e9ee345987cee17bc9"
+    }
+
+    /// Ordered desktop cookie pairs for NCBL meta/Cookie use, or nil
+    /// when the jar has no MUSIC_U (signed out). Jar values win;
+    /// missing device fields fall back to the persisted synthetic
+    /// identity so the profile is identical across launches.
+    func desktopCookiePairs() -> [(key: String, value: String)]? {
+        let values = cookieValues
+        guard let musicU = nonEmpty(values["MUSIC_U"]) else { return nil }
+        let nuid = nonEmpty(values["_ntes_nuid"]) ?? syntheticNuid
+        return [
+            ("JSESSIONID-WYYY", values["JSESSIONID-WYYY"] ?? ""),
+            ("MUSIC_U", musicU),
+            ("NMTID", nonEmpty(values["NMTID"]) ?? syntheticNMTID),
+            ("WEVNSM", nonEmpty(values["WEVNSM"]) ?? "1.0.0"),
+            ("WNMCID", nonEmpty(values["WNMCID"]) ?? syntheticWNMCID),
+            ("__csrf", csrfToken),
+            ("__remember_me", "true"),
+            ("_iuqxldmzr_", "33"),
+            ("_ntes_nnid", nonEmpty(values["_ntes_nnid"]) ?? "\(nuid),\(Self.timestampMilliseconds)"),
+            ("_ntes_nuid", nuid),
+            ("appver", DesktopProfile.appVersion),
+            ("channel", DesktopProfile.channel),
+            ("clientSign", nonEmpty(values["clientSign"]) ?? DesktopProfile.fallbackClientSign),
+            ("deviceId", nonEmpty(values["deviceId"]) ?? syntheticDeviceID),
+            ("mode", values["mode"] ?? ""),
+            ("ntes_kaola_ad", "1"),
+            ("os", DesktopProfile.os),
+            ("osver", DesktopProfile.osVersion),
+        ]
+    }
+
+    /// eapi over the desktop-client profile, used by QR login
+    /// (`type=3` desktop channel). The session cookies the server
+    /// issues are absorbed into the jar by `send`, and the eapi
+    /// header carries the same deviceId the NCBL reporter uses, so
+    /// the login session and the playback device record agree.
+    func eapiDesktopLogin<Response: Decodable>(
+        _ uri: String,
+        data: [String: Any] = [:]
+    ) async throws -> Response {
+        let path = uri.replacingOccurrences(of: "/api/", with: "/eapi/")
+        guard let url = URL(string: "https://interface.music.163.com\(path)") else {
+            throw NeteaseAPIError.decoding("request encoding")
+        }
+        for attempt in 0..<2 {
+            var requestData = data
+            requestData["header"] = desktopEapiHeader()
+            requestData["e_r"] = false
+            let json = try jsonString(requestData)
+            let message = "nobody\(uri)use\(json)md5forencrypt"
+            let digest = Insecure.MD5.hash(data: Data(message.utf8)).map { String(format: "%02x", $0) }.joined()
+            let payload = "\(uri)-36cd479b6b5-\(json)-36cd479b6b5-\(digest)"
+            let params = try aesECB(Data(payload.utf8), key: "e82ckenh8dichen8")
+                .map { String(format: "%02X", $0) }
+                .joined()
+            do {
+                return try await send(
+                    url: url,
+                    form: ["params": params],
+                    userAgent: DesktopProfile.userAgent,
+                    cookieHeaderOverride: desktopCookieHeader()
+                )
+            } catch NeteaseAPIError.emptyResponse(let statusCode) {
+                guard attempt == 0 else {
+                    throw NeteaseAPIError.emptyResponse(statusCode)
+                }
+                try await Task.sleep(for: .milliseconds(180))
+            }
+        }
+        throw NeteaseAPIError.decoding("invalid response")
+    }
+
+    private func desktopEapiHeader() -> [String: String] {
+        let values = cookieValues
+        var header: [String: String] = [
+            "osver": DesktopProfile.osVersion,
+            "deviceId": nonEmpty(values["deviceId"]) ?? syntheticDeviceID,
+            "os": DesktopProfile.os,
+            "appver": DesktopProfile.appVersion,
+            "versioncode": DesktopProfile.versionCode,
+            "mobilename": "",
+            "buildver": String(Int(Date().timeIntervalSince1970)),
+            "resolution": "1920x1080",
+            "__csrf": csrfToken,
+            "channel": DesktopProfile.channel,
+            "requestId": "\(Self.timestampMilliseconds)_\(Self.randomDigits(length: 4))",
+        ]
+        if let musicU = values["MUSIC_U"] {
+            header["MUSIC_U"] = musicU
+        }
+        return header
+    }
+
+    private func desktopCookieHeader() -> String {
+        let values = cookieValues
+        let nuid = nonEmpty(values["_ntes_nuid"]) ?? syntheticNuid
+        let pairs: [(String, String)] = [
+            ("__remember_me", "true"),
+            ("ntes_kaola_ad", "1"),
+            ("_ntes_nuid", nuid),
+            ("_ntes_nnid", nonEmpty(values["_ntes_nnid"]) ?? "\(nuid),\(Self.timestampMilliseconds)"),
+            ("WNMCID", nonEmpty(values["WNMCID"]) ?? syntheticWNMCID),
+            ("WEVNSM", nonEmpty(values["WEVNSM"]) ?? "1.0.0"),
+            ("osver", DesktopProfile.osVersion),
+            ("deviceId", nonEmpty(values["deviceId"]) ?? syntheticDeviceID),
+            ("os", DesktopProfile.os),
+            ("channel", DesktopProfile.channel),
+            ("appver", DesktopProfile.appVersion),
+            ("NMTID", nonEmpty(values["NMTID"]) ?? syntheticNMTID),
+        ]
+        var merged: [String: String] = [:]
+        for (key, value) in pairs { merged[key] = value }
+        if let musicU = values["MUSIC_U"] { merged["MUSIC_U"] = musicU }
+        if !csrfToken.isEmpty { merged["__csrf"] = csrfToken }
+        return merged.keys.sorted().map { key in
+            "\(Self.encodeURIComponent(key))=\(Self.encodeURIComponent(merged[key] ?? ""))"
+        }.joined(separator: "; ")
     }
 
     func weapi<Response: Decodable>(
@@ -639,12 +863,11 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
     private func processedWeapiCookieHeader(for uri: String) -> String {
         var values = cookieValues
         let profile = Self.weapiCookieProfile(for: values["os"])
-        let generatedNuid = Self.randomHex(byteCount: 32)
 
         values["__remember_me"] = "true"
         values["ntes_kaola_ad"] = "1"
-        setDefault("_ntes_nuid", value: generatedNuid, in: &values)
-        setDefault("_ntes_nnid", value: "\(generatedNuid),\(Self.timestampMilliseconds)", in: &values)
+        setDefault("_ntes_nuid", value: syntheticNuid, in: &values)
+        setDefault("_ntes_nnid", value: "\(syntheticNuid),\(Self.timestampMilliseconds)", in: &values)
         setDefault("WNMCID", value: syntheticWNMCID, in: &values)
         setDefault("WEVNSM", value: "1.0.0", in: &values)
         setDefault("osver", value: profile.osVersion, in: &values)
@@ -652,10 +875,10 @@ final class MeloXNeteaseDirectClient: @unchecked Sendable {
         setDefault("os", value: profile.os, in: &values)
         setDefault("channel", value: profile.channel, in: &values)
         setDefault("appver", value: profile.appVersion, in: &values)
-
-        if !uri.contains("login") {
-            values["NMTID"] = Self.randomHex(byteCount: 16)
-        }
+        // NMTID stays fixed for the life of the install (jar value
+        // wins); a fresh fingerprint per request is a negative
+        // device-consistency signal.
+        setDefault("NMTID", value: syntheticNMTID, in: &values)
 
         return values.keys.sorted().map { key in
             "\(Self.encodeURIComponent(key))=\(Self.encodeURIComponent(values[key] ?? ""))"

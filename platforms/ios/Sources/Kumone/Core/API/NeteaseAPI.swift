@@ -185,8 +185,14 @@ enum NeteaseAPI {
     }
 
     static func qrKey() async throws -> String {
-        let response: QRKeyResponse = try await client.weapi(
-            "/api/login/qrcode/unikey", data: ["type": 1]
+        // Desktop-client QR channel (`type=3` over eapi with the PC
+        // profile): the phone prompt reads as a PC login and the
+        // issued session is bound to the same desktop device
+        // identity the NCBL reporter uses. The old weapi `type=1`
+        // channel issues a web session and now trips risk control
+        // (-462/8821) on scan.
+        let response: QRKeyResponse = try await client.eapiDesktopLogin(
+            "/api/login/qrcode/unikey", data: ["type": 3]
         )
         try validate(response.code)
         return response.unikey
@@ -206,10 +212,14 @@ enum NeteaseAPI {
     /// Codes: 800 expired · 801 waiting · 802 scanned · 803 success.
     /// On 803 the auth cookies arrive via Set-Cookie and are absorbed by the client.
     static func qrCheck(unikey: String) async throws -> QRCheckResponse {
-        try await client.weapi(
+        let response: QRCheckResponse = try await client.eapiDesktopLogin(
             "/api/login/qrcode/client/login",
-            data: ["key": unikey, "type": 1]
+            data: ["key": unikey, "type": 3]
         )
+        if response.code == 803 {
+            UserDefaults.standard.set("qr-pc", forKey: "netease.loginChannel")
+        }
+        return response
     }
 
     /// Sends an SMS verification code for phone-number login
@@ -226,7 +236,11 @@ enum NeteaseAPI {
     }
 
     /// Phone-number login with an SMS code (upstream: `/api/w/login/cellphone`).
-    /// Auth cookies arrive via Set-Cookie.
+    /// Auth cookies arrive via Set-Cookie. The cellphone endpoint
+    /// is shared by web and PC (`secrete` already requests the PC
+    /// login channel); the weapi cookie profile presents the PC
+    /// device identity, and the NCBL reporter works with the
+    /// issued MUSIC_U either way.
     static func loginCellphone(phone: String, captcha: String, countryCode: String = "86") async throws {
         let response: MeloXAPIStatusResponse = try await client.weapi(
             "/api/w/login/cellphone",
@@ -241,6 +255,7 @@ enum NeteaseAPI {
         guard client.isLoggedIn else {
             throw NeteaseAPIError.business(code: -1, message: String(localized: "登录失败，请重试"))
         }
+        UserDefaults.standard.set("sms-weapi", forKey: "netease.loginChannel")
     }
 
     static func logout() async {
@@ -478,120 +493,65 @@ enum NeteaseAPI {
         try validate(response.code, message: response.message)
     }
 
-    /// MeloX's playback reporting: both `startplay` and `play` weblogs go
-    /// to the client-log endpoint over authenticated eapi with an OSX
-    /// client cookie. `startplay` writes the song into 最近播放; `play`
-    /// carries the elapsed listening time.
+    // MARK: - Playback reporting (NCBL)
+
+    /// NCBL `_plv` start report. Playback history and the
+    /// cumulative listening-duration ledger are fed by the desktop
+    /// client's NCBL channel, not by the weblog events this app
+    /// used before; see `NeteaseNCBL.swift`.
     @discardableResult
-    static func scrobbleStart(trackID: Int, sourceID: Int) async -> Bool {
-        await submitPlaybackLog(action: "startplay", fields: [
-            "id": String(trackID),
-            "type": "song",
-            "mainsite": "1",
-            "mainsiteWeb": "1",
-            "content": "id=\(sourceID)",
-        ])
+    static func reportPlaybackStart(song: NeteaseNCBLSong) async -> Bool {
+        await NeteaseNCBLReporter.reportStart(song: song)
     }
 
-    /// Sends a `play` weblog with elapsed listening time over **weapi**,
-    /// matching MeloX's `recordPlaybackDuration` and the public
-    /// NeteaseCloudMusicApi `scrobble.js` shape. The previous build sent
-    /// this event through the eapi clientlog channel (which only feeds
-    /// 最近播放): the server answered 200 and the day view moved, but the
-    /// cumulative listening total never credited. Field types follow
-    /// MeloX exactly (numeric id/sourceId/time/mainsite, empty content);
-    /// `end` is `playend` for a natural finish and `interrupt` when the
-    /// listener skipped or paused mid-track.
-    @discardableResult
-    static func scrobbleFinish(
-        trackID: Int, sourceID: Int, seconds: Int, interrupted: Bool = false
-    ) async -> Bool {
-        guard seconds > 0 else { return false }
-        let fields: [String: Any] = [
-            "download": 0,
-            "end": interrupted ? "interrupt" : "playend",
-            "id": trackID,
-            "sourceId": sourceID,
-            "time": seconds,
-            "type": "song",
-            "wifi": 0,
-            "source": "list",
-            "mainsite": 1,
-            "content": "",
-        ]
-        guard let logsJSON = playbackLogJSON(action: "play", fields: fields) else {
-            return false
-        }
-        do {
-            let response: MeloXAPIStatusResponse = try await client.weapi(
-                "/api/feedback/weblog",
-                data: ["logs": logsJSON],
-                retryEmptyResponse: false
-            )
-            await logPlaybackResult(
-                code: response.code, channel: "weapi", logsJSON: logsJSON)
-            return response.code == 200
-        } catch {
-            await logPlaybackFailure(
-                error: error, channel: "weapi", logsJSON: logsJSON)
-            return false
-        }
+    /// NCBL `_pld` settle report for one listened segment, with a
+    /// 最近播放 readback confirming the play landed. Returns the
+    /// three-state outcome (accepted / confirmed / unconfirmed /
+    /// failed) for the caller's retry decision.
+    static func reportPlaybackFinish(
+        song: NeteaseNCBLSong,
+        playedSeconds: Int,
+        interrupted: Bool,
+        confirmReadback: Bool
+    ) async -> NeteaseNCBLOutcome {
+        await NeteaseNCBLReporter.reportFinish(
+            song: song, playedSeconds: playedSeconds,
+            interrupted: interrupted, confirmReadback: confirmReadback)
     }
 
-    private static func playbackLogJSON(action: String, fields: [String: Any]) -> String? {
-        let logs: [[String: Any]] = [["action": action, "json": fields]]
-        guard let logsData = try? JSONSerialization.data(withJSONObject: logs) else {
+    /// Cumulative listening duration from the official account
+    /// ledger (`/api/content/activity/listen/data/total`), used to
+    /// log the credited total alongside NCBL confirmations. The
+    /// response shape is not publicly documented, so decoding is
+    /// defensive: any numeric `total`/`duration`/`time` field (in
+    /// seconds) is accepted, and anything else yields nil.
+    static func listenDataTotalSeconds() async -> Int? {
+        guard let data = try? await client.eapiData(
+            "/api/content/activity/listen/data/total",
+            authenticated: true, bypassCache: true
+        ), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        return String(data: logsData, encoding: .utf8)
-    }
-
-    private static func logPlaybackResult(
-        code: Int, channel: String, logsJSON: String
-    ) async {
-        await MainActor.run {
-            DiagnosticLogStore.shared.append(
-                level: code == 200 ? .info : .warning,
-                category: "网易云时长",
-                message: code == 200 ? "播放上报已接收" : "播放上报被网易云拒绝",
-                detail: "channel=\(channel) code=\(code)\n\(logsJSON)", runCategory: .network)
+        func findTotal(_ value: Any, depth: Int) -> Int? {
+            guard depth <= 4 else { return nil }
+            if let dict = value as? [String: Any] {
+                for key in ["total", "duration", "time", "listenTime", "totalTime"] {
+                    if let number = dict[key] as? NSNumber {
+                        return number.intValue
+                    }
+                }
+                for nested in dict.values {
+                    if let found = findTotal(nested, depth: depth + 1) { return found }
+                }
+            }
+            if let array = value as? [Any] {
+                for element in array {
+                    if let found = findTotal(element, depth: depth + 1) { return found }
+                }
+            }
+            return nil
         }
-    }
-
-    private static func logPlaybackFailure(
-        error: Error, channel: String, logsJSON: String
-    ) async {
-        await MainActor.run {
-            DiagnosticLogStore.shared.append(
-                level: .warning, category: "网易云时长",
-                message: "听歌时长上报失败",
-                detail: "channel=\(channel)\n\(error.localizedDescription)\n\(logsJSON)", runCategory: .network)
-        }
-    }
-
-    private static func submitPlaybackLog(
-        action: String,
-        fields: [String: Any]
-    ) async -> Bool {
-        guard let logsJSON = playbackLogJSON(action: action, fields: fields) else {
-            return false
-        }
-        do {
-            let response: MeloXAPIStatusResponse = try await client.eapi(
-                "/api/feedback/weblog",
-                data: ["logs": logsJSON],
-                authenticated: true,
-                domain: "https://clientlog.music.163.com",
-                cookieOS: "osx"
-            )
-            await logPlaybackResult(
-                code: response.code, channel: "eapi-clientlog", logsJSON: logsJSON)
-            return response.code == 200
-        } catch {
-            await logPlaybackFailure(
-                error: error, channel: "eapi-clientlog", logsJSON: logsJSON)
-            return false
-        }
+        return findTotal(object, depth: 0)
     }
 
     // MARK: - Playlists

@@ -559,7 +559,7 @@ final class ListeningSyncStore {
     /// Keeps a failed server submission out of the local aggregate. This is
     /// intentionally separate from `record`: the UI must not claim that a
     /// listening interval was synced when NetEase rejected or never received
-    /// the weblog request.
+    /// the NCBL report.
     func recordFailure() {
         guard AccountStore.shared.isLoggedIn else {
             markSignedOut()
