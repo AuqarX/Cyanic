@@ -672,7 +672,7 @@ struct MelismaStageSurface {
     /// 舞台背景参数映射与流体背景样式同口径（色彩/
     /// 动态速度/画质/音乐响应）；背景隔帧渲染（stride
     /// 2）与歌词帧率分工。减少动态效果时流动归零。
-    private var stageConfiguration: MelismaStageConfiguration {
+    @MainActor private var stageConfiguration: MelismaStageConfiguration {
         var backdrop = BackdropConfiguration.standard
         backdrop.saturation =
             Float(settings.playerBackgroundSaturation) * 1.8
