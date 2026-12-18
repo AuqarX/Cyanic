@@ -751,10 +751,4 @@ final class AutoMixDeckTransitionController {
         onTransitionProgress?(progress)
     }
 
-    private func normalizedRate(
-        _ rate: Double
-    ) -> Float {
-        Float(min(max(rate, 0.5), 2))
-    }
-
 }

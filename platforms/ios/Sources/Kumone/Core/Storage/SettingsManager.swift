@@ -78,19 +78,6 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// The tier's nominal bitrate for panel titles when the
-    /// source reported none; spatial and hi-res tiers have no
-    /// single nominal rate and show the name alone.
-    var nominalBitrate: Int? {
-        switch self {
-        case .standard: return 128_000
-        case .higher: return 192_000
-        case .exhigh: return 320_000
-        case .lossless: return 1_411_000
-        case .master, .atmos, .dolby, .surround, .hires: return nil
-        }
-    }
-
     /// Technical label shown in the picker. It never claims a tier that the
     /// active source did not advertise.
     var sourceDisplayName: String {
@@ -106,26 +93,6 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// The tier's name on the song's own platform (QQ 臻品 ...); NetEase and
-    /// anything else keep the app's generic names.
-    func platformLabel(_ source: String?) -> String {
-        switch (source ?? "").lowercased() {
-        case "tx", "qq", "qqmusic", "qq-music":
-            switch self {
-            case .master: return "臻品母带"
-            case .atmos: return "臻品全景声"
-            case .dolby: return "杜比全景声"
-            case .surround: return "臻品全景声 5.1"
-            case .hires: return "Hi-Res 臻品音质"
-            case .lossless: return "SQ 无损品质"
-            case .exhigh, .higher: return "HQ 高品质"
-            case .standard: return "标准音质"
-            }
-        default:
-            return sourceDisplayName
-        }
-    }
-
     init?(lxType: String) {        switch lxType.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) {
         case "master", "jymaster", "master_quality", "master-quality": self = .master
         case "atmos", "immersive": self = .atmos
@@ -136,13 +103,6 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
         case "flac", "lossless", "ape": self = .lossless
         case "flac24bit", "flac24", "hires", "highres": self = .hires
         default: return nil
-        }
-    }
-
-    var isPlatformSpecific: Bool {
-        switch self {
-        case .master, .atmos, .dolby, .surround: return true
-        default: return false
         }
     }
 
@@ -160,30 +120,6 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
     /// sliders, which both list tiers from lowest to highest.
     static var tiersLowToHigh: [AudioQuality] {
         [.standard, .exhigh, .lossless, .hires, .surround, .dolby, .atmos, .master]
-    }
-
-    /// Short label that fits under a slider stop.
-    var shortName: String {
-        switch self {
-        case .master: return "母带"
-        case .atmos: return "高清臻音"
-        case .dolby: return "杜比"
-        case .surround: return "环绕声"
-        case .hires: return "Hi-Res"
-        case .lossless: return "无损"
-        case .exhigh, .higher: return "320k"
-        case .standard: return "128k"
-        }
-    }
-
-    /// These tiers are not treated as available NetEase account privileges
-    /// for a non-VIP account. A third-party LX source may still advertise one
-    /// of them, but the player must label that route explicitly.
-    var requiresNeteaseVIP: Bool {
-        switch self {
-        case .master, .atmos, .dolby, .surround, .hires: return true
-        default: return false
-        }
     }
 
     /// NetEase's official account endpoint uses different level names from
@@ -238,36 +174,6 @@ enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
         return rawValue.uppercased()
     }
 
-    static func isUnknownResolvedQuality(_ rawValue: String?) -> Bool {
-        rawValue?.lowercased() == "unknown" || rawValue == nil
-    }
-
-    /// Returns a comparable rank for a provider-reported result.  This is
-    /// intentionally separate from the request enum because providers may
-    /// return a concrete bitrate such as 192k that is not a selectable tier.
-    static func resolvedRank(_ rawValue: String?) -> Int? {
-        guard let rawValue = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawValue.isEmpty,
-              rawValue.lowercased() != "unknown" else {
-            return nil
-        }
-        if let quality = AudioQuality(lxType: rawValue) {
-            switch quality {
-            case .master: return 900
-            case .atmos: return 850
-            case .dolby: return 840
-            case .surround: return 830
-            case .hires: return 800
-            case .lossless: return 700
-            case .exhigh, .higher: return 320
-            case .standard: return 128
-            }
-        }
-        let numeric = rawValue.lowercased()
-            .replacingOccurrences(of: "kbps", with: "")
-            .replacingOccurrences(of: "k", with: "")
-        return Int(numeric)
-    }
 }
 
 /// Selects which authorized playback route is attempted first on iOS.
@@ -304,7 +210,6 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable {
         }
     }
 
-    var explanation: String { summary }
 }
 
 /// The expected quality on one kind of network (Coda
@@ -486,7 +391,6 @@ final class SettingsManager {
         static let profileImmersiveBackground = "settings.profileImmersiveBackground"
         #endif
         static let volume = "settings.volume"
-        static let fmMode = "settings.fmMode"
             static let desktopLyrics = "settings.showDesktopLyrics"
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
         static let homeRecommendationMode = "settings.homeRecommendationMode"
@@ -541,18 +445,6 @@ final class SettingsManager {
         set { desiredQualityTierWifi = DesiredQualityTier(legacyQuality: newValue, alwaysHighest: false) }
     }
 
-    /// Playback tier on Wi-Fi / wired / unknown networks.
-    var wifiAudioQuality: AudioQuality {
-        get { desiredQualityTierWifi.requestedQuality }
-        set { desiredQualityTierWifi = DesiredQualityTier(legacyQuality: newValue, alwaysHighest: false) }
-    }
-
-    /// Playback tier on cellular data.
-    var cellularAudioQuality: AudioQuality {
-        get { desiredQualityTierCellular.requestedQuality }
-        set { desiredQualityTierCellular = DesiredQualityTier(legacyQuality: newValue, alwaysHighest: false) }
-    }
-
     /// 「总是最高」: both networks at the `.highest` stop.
     var alwaysHighestQuality: Bool {
         get { desiredQualityTierWifi == .highest && desiredQualityTierCellular == .highest }
@@ -582,21 +474,6 @@ final class SettingsManager {
     /// network's desired tier (`.highest` requests through master).
     var effectiveAudioQuality: AudioQuality {
         desiredQualityTier.requestedQuality
-    }
-
-    /// The tier stored for the network currently in use.
-    var currentNetworkQuality: AudioQuality {
-        desiredQualityTier.requestedQuality
-    }
-
-    /// Applies a concrete tier picked for the current song: writes
-    /// it to the current network's desired tier (a spatial pick
-    /// lands on Hi-Res with 优先全景声 on).
-    func applyQualityChoice(_ quality: AudioQuality) {
-        let tier = quality.menuTier
-        if DesiredQualityTier.isSpatial(tier) { preferSpatialAudio = true }
-        setDesiredQualityTier(DesiredQualityTier(legacyQuality: tier, alwaysHighest: false),
-                              metered: isCellularConnection)
     }
 
     /// Restores a legacy preferred tier only when the desired

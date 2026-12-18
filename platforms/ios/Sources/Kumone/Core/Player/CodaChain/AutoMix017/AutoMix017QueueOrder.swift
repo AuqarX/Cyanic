@@ -44,10 +44,6 @@ enum AutoMix017QueueOrder {
         /// Cost subtracted per lost round, so no candidate is
         /// starved forever by a marginally better rival.
         var agingPerRound = 0.05
-        /// A candidate at or below this cost is "good enough":
-        /// the pick stops escalating analysis rounds (build-145's
-        /// satisficing tier).
-        var satisfyingCost = 0.35
 
         static let standard = Config()
     }
@@ -96,14 +92,6 @@ enum AutoMix017QueueOrder {
                      candidates: [Candidate],
                      config: Config = .standard) -> ScoredCandidate? {
         score(outgoing: outgoing, candidates: candidates, config: config).first
-    }
-
-    /// Whether the best scored candidate is good enough to stop
-    /// paying for more analyses this round.
-    static func isSatisfying(_ scored: ScoredCandidate?,
-                             config: Config = .standard) -> Bool {
-        guard let scored else { return false }
-        return scored.cost <= config.satisfyingCost
     }
 
     // MARK: - Cost terms

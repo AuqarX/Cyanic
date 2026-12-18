@@ -1018,34 +1018,6 @@ final class SpectrumBarsView: PlatformView {
 
 // MARK: - Track list
 
-#if os(iOS)
-struct TrackBatchDownloadButton: View {
-    let tracks: [Track]
-    @State private var showBatchDownload = false
-
-    var body: some View {
-        if tracks.count > 1 {
-            Button {
-                showBatchDownload = true
-            } label: {
-                Label("批量下载", systemImage: "arrow.down.circle")
-                    .font(AppFont.font(.footnote, weight: .medium))
-                    .padding(.horizontal, Theme.Spacing.lg)
-                    .padding(.vertical, Theme.Spacing.sm)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous)
-                            .strokeBorder(.primary.opacity(0.28), lineWidth: 1)
-                    }
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .sheet(isPresented: $showBatchDownload) {
-                DownloadOptionsSheet(tracks: tracks)
-            }
-        }
-    }
-}
-#endif
 
 /// Finds the `ordinal`-th (1-based) occurrence of `key` in a
 /// queue list, for occurrence-accurate starts from filtered

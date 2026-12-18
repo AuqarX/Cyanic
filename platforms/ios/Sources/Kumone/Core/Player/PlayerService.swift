@@ -1711,7 +1711,7 @@ final class PlayerService {
         }
     }
 
-    // MARK: Stream switching (quality picker / selectQuality)
+    // MARK: Stream switching (quality picker)
 
     /// Lands a different stream of the current song at the
     /// live position (Coda's `switchStream`): on failure the
@@ -1895,19 +1895,6 @@ final class PlayerService {
         }
     }
 #endif
-
-    /// In-player tier pick (Coda `switchAudioQuality`): the
-    /// desired tier moves and the playing song follows at the
-    /// live position; offline or still-loading picks only
-    /// save the preference.
-    func selectQuality(_ quality: AudioQuality) {
-        Task { @MainActor [weak self] in
-            guard let self, let track = self.currentTrack else { return }
-            await self.selectQualityAndWait(
-                quality, alwaysHighest: SettingsManager.shared.alwaysHighestQuality,
-                track: track)
-        }
-    }
 
     @discardableResult
     func selectQualityAndWait(_ quality: AudioQuality, alwaysHighest: Bool,
@@ -2608,13 +2595,11 @@ final class PlayerService {
     /// 时序：出声后 打卡收尾 +350ms → 打卡开始
     /// +500ms（链内）→ LX 预解析下一首 +700ms →
     /// 动态封面合成 +1200ms（NowPlayingManager 前
-    /// 台分片）→ 音乐缓存落盘 +1800ms → LX 预解析
-    /// 下下首 +2600ms。
+    /// 台分片）→ LX 预解析下下首 +2600ms。
     private enum TrackChangeSlice {
         static let scrobbleFinish: Duration = .milliseconds(350)
         static let scrobbleStart: Duration = .milliseconds(500)
         static let preResolveNext: Duration = .milliseconds(700)
-        static let musicCache: Duration = .milliseconds(1800)
         /// 第二片在第一片后追加等待（累计出声后
         /// 约 +2600ms）。
         static let preResolveSecond: Duration = .milliseconds(1900)

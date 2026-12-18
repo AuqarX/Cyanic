@@ -144,25 +144,6 @@ struct CodaChainByteBuffer {
         return T(codaChainData: storage[index ..< index + sizeOfInteger]).bigEndian
     }
 
-    // Read a float value from the buffer
-    mutating func getFloat() throws -> Float {
-        let sizeOfFloat = MemoryLayout<UInt32>.size
-        guard sizeOfFloat <= bytesAvailable else {
-            throw CodaChainByteBuffer.Error.eof
-        }
-        offset += sizeOfFloat
-        return Float(codaChainData: Data(storage.subdata(in: offset - sizeOfFloat ..< offset).reversed()))
-    }
-
-    // Read a double value from the buffer
-    mutating func getDouble() throws -> Double {
-        let sizeOfDouble = MemoryLayout<UInt64>.size
-        guard sizeOfDouble <= bytesAvailable else {
-            throw CodaChainByteBuffer.Error.eof
-        }
-        offset += sizeOfDouble
-        return Double(codaChainData: Data(storage.subdata(in: offset - sizeOfDouble ..< offset).reversed()))
-    }
 }
 
 // Integer/Data conversion helpers. Members are CodaChain-prefixed: the

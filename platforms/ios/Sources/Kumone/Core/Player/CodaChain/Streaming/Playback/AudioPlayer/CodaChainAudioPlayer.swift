@@ -298,25 +298,6 @@ final class CodaChainAudioPlayer {
         }
     }
 
-    public func playNextInQueue() {
-        checkRenderWaitingAndNotifyIfNeeded()
-        serializationQueue.sync {
-            if entriesQueue.count(for: .upcoming) > 0 {
-                playerContext.setInternalState(to: .pendingNext)
-            }
-            do {
-                try self.startEngineIfNeeded()
-            } catch {
-                self.raiseUnexpected(error: .audioSystemError(.engineFailure))
-            }
-        }
-
-        sourceQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.processSource()
-        }
-    }
-
     /// Queues the specified URL
     ///
     /// - Parameter url: A `URL` specifying the audio content to be played.
@@ -343,22 +324,6 @@ final class CodaChainAudioPlayer {
     public func queue(source: CodaChainCoreAudioStreamSource, entryId: String, format: AVAudioFormat) {
         let audioEntry = CodaChainAudioEntry(source: source, entryId: CodaChainAudioEntryId(id: entryId), outputAudioFormat: format)
         queue(audioEntry: audioEntry)
-    }
-
-    public func removeFromQueue(url: URL) {
-        serializationQueue.sync {
-            if let item = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == url.absoluteString }) {
-                entriesQueue.remove(item: item, type: .upcoming)
-
-                if playerContext.audioPlayingEntry?.id.id == item.id.id {
-                    stop(clearQueue: false)
-                }
-            }
-        }
-        checkRenderWaitingAndNotifyIfNeeded()
-        sourceQueue.async { [weak self] in
-            self?.processSource()
-        }
     }
 
     /// Queues the specified URL
@@ -525,15 +490,6 @@ final class CodaChainAudioPlayer {
         customAttachedNodes.removeAll(where: { $0 == node })
         audioEngine.detach(node)
         reattachCustomNodes()
-    }
-
-    /// Detaches the given `AVAudioNode`s from the engine
-    /// - Parameter node: An array of `AVAudioNode` instances
-    public func detachCustomAttachedNodes() {
-        for node in customAttachedNodes {
-            audioEngine.detach(node)
-        }
-        attachAndConnectDefaultNodes()
     }
 
     /// Rebuilds the output graph after an audio-route change

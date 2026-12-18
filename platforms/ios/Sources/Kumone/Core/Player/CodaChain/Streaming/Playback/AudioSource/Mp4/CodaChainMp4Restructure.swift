@@ -44,7 +44,6 @@ enum CodaChainAtoms {
     static var stco: Int { fourCcToInt("stco") }
     static var co64: Int { fourCcToInt("c064") }
 
-    static var atomPreampleSize: Int = 8
 
     static func fourCcToInt(_ fourCc: String) -> Int {
         let data = fourCc.data(using: .ascii)!

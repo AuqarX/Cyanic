@@ -29,9 +29,6 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
     private var endedFlag = false
     /// The `identifier` handed to `load` (a Cyanic `playbackKey`).
     private(set) var identifier: String?
-    /// Coda's numeric identifier, derived when the playbackKey
-    /// carries one; kept for the Coda-shaped surface.
-    var itemIdentifier: Int? { identifier.flatMap { Int($0) } }
 
     /// Facade-facing deck state (`CodaChainDeck` contract): Coda's
     /// four playback states plus the ended/failed/ready outcomes
@@ -263,13 +260,6 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
         player?.resume()
         // resume() can fail while the system audio session is unavailable.
         // Only report playing once the underlying player accepted the resume.
-        if isReady, let player, player.state != .paused { transition(to: .playing) }
-    }
-
-    /// Resumes without the restart `play()` gives a finished item.
-    func resumeInPlace() {
-        wantsPlayback = true
-        player?.resume()
         if isReady, let player, player.state != .paused { transition(to: .playing) }
     }
 

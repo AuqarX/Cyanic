@@ -1507,9 +1507,6 @@ extension IOSMainWindow {
         .init(tab: .profile, title: "我的", icon: "person.crop.circle"),
     ]
 
-    private var barItems: [BarItem] {
-        Self.tabItems
-    }
 }
 
 extension Notification.Name {

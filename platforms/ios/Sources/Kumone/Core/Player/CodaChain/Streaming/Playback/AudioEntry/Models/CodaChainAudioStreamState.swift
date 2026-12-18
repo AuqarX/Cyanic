@@ -18,5 +18,4 @@ final class CodaChainAudioStreamState {
     var dataPacketOffset: UInt64?
     var dataPacketCount: Double = 0
     var packetTableInfo: AudioFilePacketTableInfo?
-    var streamFormat = AudioStreamBasicDescription()
 }

@@ -115,26 +115,6 @@ final class CodaChainCustomSourceResults {
         }
     }
 
-    /// Every fresh found address for the song, best tier first —
-    /// the source picker's custom rows without asking anything.
-    func foundStreams(_ query: AudioSourceQuery) -> [(pin: CustomSourcePin, found: Found)] {
-        let now = Date()
-        return records.compactMap { key, record -> (pin: CustomSourcePin, found: Found)? in
-            guard key.playbackKey == query.playbackKey, record.expiry > now,
-                  case .found(let found) = record.outcome else { return nil }
-            let pin = found.stream.pin ?? CustomSourcePin(
-                sourceID: key.sourceID,
-                sourceName: CodaChainCustomSourceStore.shared.sources
-                    .first(where: { $0.id == key.sourceID })?.name ?? key.sourceID,
-                platform: key.platform, token: key.token)
-            guard !hasFailedPlaying(query, pin) else { return nil }
-            return (pin, found)
-        }.sorted {
-            AudioSourceTiers.rank($0.found.stream.quality ?? .standard)
-                > AudioSourceTiers.rank($1.found.stream.quality ?? .standard)
-        }
-    }
-
     // MARK: - Writing
 
     func record(_ query: AudioSourceQuery, _ pin: CustomSourcePin, _ outcome: Outcome) {

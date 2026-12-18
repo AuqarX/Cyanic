@@ -119,11 +119,6 @@ final class LXHostCoordinator {
         }
     }
 
-    var hasReadyHost: Bool {
-        let store = CodaChainCustomSourceStore.shared
-        return store.enabledSources.contains { store.statuses[$0.id] == .ready }
-    }
-
     // MARK: - Custom resolution (Coda CustomAudioSource, adapted)
 
     /// One script on one platform. It answers in every round its

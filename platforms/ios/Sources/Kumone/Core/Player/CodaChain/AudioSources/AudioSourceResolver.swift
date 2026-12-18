@@ -5,8 +5,8 @@ import os.log
 // 移植自 Coda 0.1.7 `AudioSourceResolver.swift`（含 QualityRace、
 // TimeoutGate、AudioSourceFailureMemory）。适配点：
 // - 平台集合按 Cyanic 口径（wy / tx 登录平台 + kg / kw 搜索源），
-//   无汽水整文件源；`wholeFileTimeout` 保留给需整文件下载的加密流。
-// - 档位 rank 走 `AudioSourceTiers.rank`（与 Cyanic resolvedRank 对齐）。
+//   无汽水整文件源。
+// - 档位 rank 走 `AudioSourceTiers.rank`。
 // - Goal.current 读 Cyanic SettingsManager（effectiveAudioQuality /
 //   alwaysHighestQuality）；空间混音档 = surround / dolby / atmos。
 
@@ -40,8 +40,6 @@ enum AudioSourceResolver {
     static let sourceTimeout: TimeInterval = 10
     /// Imported scripts load, search and call their own servers in turn.
     static let importedTimeout: TimeInterval = 25
-    /// A source that fetches and decrypts the whole file before answering.
-    static let wholeFileTimeout: TimeInterval = 20
 
     /// How many winning streams that cannot be decrypted are set
     /// aside, one after another, before the song gives up.

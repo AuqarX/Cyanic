@@ -14,10 +14,6 @@ import AVFoundation
 import Foundation
 import Network
 
-enum CodaChainRemoteAudioSourceError: Error {
-    case mp4NotSeekable
-}
-
 class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
     public weak var delegate: CodaChainAudioStreamSourceDelegate?
 

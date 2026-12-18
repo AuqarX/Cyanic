@@ -33,7 +33,6 @@ enum PlaybackJournal {
 
     static func note(_ message: String) {
         log.log("\(message, privacy: .public)")
-        tap.deliver(message)
         // Cyanic adaptation: seam lines also land in the in-app
         // diagnostic journal (category 自动过渡）, where the
         // previous planner's transition lines lived, so a field
@@ -43,77 +42,5 @@ enum PlaybackJournal {
                 level: .info, category: "自动过渡",
                 message: "Coda AutoMix", detail: message)
         }
-    }
-
-    // MARK: - Capture, for tests
-
-    /// A tap on the journal, so a test can assert on the lines a seam wrote —
-    /// including the ones it must *not* write.
-    ///
-    /// The journal is the only record of several things the engine does and
-    /// nothing else observes (a ride release runs on a deck timer, outlives its
-    /// transition and touches no state a snapshot exposes once it lands), so
-    /// "did the engine say it did this, and did it say it exactly once" is a
-    /// real assertion with no other way to make it. Locked rather than
-    /// queue-confined because journal lines come from the engine's serial queue
-    /// while the test reads from its own thread; nil is the shipping state and
-    /// costs one uncontended lock per line, which is a handful per seam.
-    final class Tap: @unchecked Sendable {
-        private let lock = NSLock()
-        private var sink: (([String]) -> Void)?
-        private var lines: [String] = []
-
-        fileprivate func deliver(_ message: String) {
-            lock.lock()
-            if sink != nil { lines.append(message) }
-            lock.unlock()
-        }
-
-        /// Run `body` with the journal captured, and hand back everything it
-        /// wrote. Not re-entrant, and deliberately not: two overlapping
-        /// captures would each see the other's lines.
-        func capture<T>(_ body: () throws -> T) rethrows -> (result: T, lines: [String]) {
-            begin()
-            defer { end() }
-            let result = try body()
-            return (result, captured())
-        }
-
-        /// The same for a body that awaits. The capture ends when the await
-        /// returns, so a test that gives up on stuck work stops capturing too,
-        /// rather than leaving the tap to be closed whenever that work ends.
-        func capture<T>(_ body: () async throws -> T) async rethrows -> (result: T, lines: [String]) {
-            begin()
-            defer { end() }
-            let result = try await body()
-            return (result, captured())
-        }
-
-        private func begin() {
-            lock.lock()
-            lines = []
-            sink = { _ in }
-            lock.unlock()
-        }
-
-        private func end() {
-            lock.lock()
-            sink = nil
-            lock.unlock()
-        }
-
-        private func captured() -> [String] {
-            lock.lock()
-            defer { lock.unlock() }
-            return lines
-        }
-    }
-
-    static let tap = Tap()
-
-    /// `a=×1.0000 b=×1.0630` — the two rates, on every line where a stuck one
-    /// would be the story.
-    static func rates(_ a: Float, _ b: Float) -> String {
-        String(format: "a=×%.4f b=×%.4f", a, b)
     }
 }

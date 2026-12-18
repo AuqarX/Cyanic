@@ -90,24 +90,6 @@ nonisolated struct AutoMix017TrackAnalysis: Codable, Sendable {
         )
     }
 
-    func beatActivation(
-        at absoluteTime: TimeInterval
-    ) -> Float {
-        value(
-            in: modelBeatActivations,
-            at: absoluteTime
-        )
-    }
-
-    func downbeatActivation(
-        at absoluteTime: TimeInterval
-    ) -> Float {
-        value(
-            in: modelDownbeatActivations,
-            at: absoluteTime
-        )
-    }
-
     private func value(
         in values: [Float],
         at absoluteTime: TimeInterval,
@@ -375,22 +357,6 @@ actor AutoMix017AudioAnalyzer {
         cachedAnalyses = cachedAnalyses.filter { $0.key.trackKey != request.trackKey }
         cachedAnalysisOrder.removeAll { $0.trackKey == request.trackKey }
         return analysis
-    }
-
-    func clearCache() {
-        cachedAnalyses.removeAll()
-        cachedAnalysisOrder.removeAll()
-        cachedFullTrackAnalyses.removeAll()
-        cachedFullTrackOrder.removeAll()
-        stagedSourceURLs.removeAll()
-        stagedSourceOrder.removeAll()
-        try? FileManager.default.removeItem(
-            at: stagingDirectory
-        )
-        try? FileManager.default.createDirectory(
-            at: stagingDirectory,
-            withIntermediateDirectories: true
-        )
     }
 
     private func analyze(

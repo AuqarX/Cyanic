@@ -143,16 +143,6 @@ enum CodaChainResolveError: Error, LocalizedError, Sendable {
         return false
     }
 
-    /// Whether asking the same source again could plausibly work:
-    /// an expired signature or a transient network failure, yes;
-    /// no permission or no match, no.
-    var isRetryable: Bool {
-        switch kind {
-        case .signatureExpired, .network, .timeout: return true
-        default: return false
-        }
-    }
-
     var errorDescription: String? {
         switch self {
         case .signatureExpired(let source, let reason):
@@ -319,10 +309,6 @@ final class CodaChainSourceResolver {
                                          upcoming: upcoming, quality: quality)
             },
             held: held)
-    }
-
-    func cancelPrefetch() {
-        prefetcher.cancel()
     }
 
     /// The own platform's official tiers for the picker.

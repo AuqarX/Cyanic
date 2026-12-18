@@ -21,28 +21,6 @@ struct QualityPickerCurrentState {
     var servedBitrate: Int?
 }
 
-/// One row the picker renders (Coda's `SourceOptionLabel`
-/// input): a tier, its marks, and the pick it lands.
-struct QualityPickerOption: Identifiable, Hashable {
-    var id: String
-    var option: SourceQualityOption
-    var choice: PlaybackSourceChoice
-    var isCurrent = false
-    var isBest = false
-    /// The row's check against the playing file's measured
-    /// bitrate (only the current row is checked).
-    var checked: SourceQualityOption?
-
-    var title: String { option.title }
-    var detail: String? { option.detail }
-    var isAvailable: Bool { option.available }
-    /// The red line: the row's own warning, checked when this
-    /// row is the one playing.
-    var warning: String? { (checked ?? option).warning }
-    /// A refusal line, red under the row.
-    var unavailableReason: String? { option.unavailableReason }
-}
-
 /// The account line above the official tiers (Coda's
 /// `PlaybackSourceAccountHeader` input).
 struct QualityPickerAccount {
@@ -51,14 +29,6 @@ struct QualityPickerAccount {
     var avatarURL: URL?
     var memberBadge: String?
     var isLoggedIn: Bool
-}
-
-/// The picker's sections, fetched separately (Coda's
-/// official/platform/local split).
-struct QualityPickerSections {
-    var official: PlaybackSourceResolver.SectionResult = .init()
-    var platforms: [AudioSourceID: PlaybackSourceResolver.SectionResult] = [:]
-    var local: [SourceQualityOption] = []
 }
 
 /// The bridge between the picker and the player: the picker

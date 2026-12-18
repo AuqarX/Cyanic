@@ -58,10 +58,6 @@ struct SourceOptionLabel: View {
                     .font(AppFont.font(.body, weight: .semibold))
                     .foregroundStyle(.red)
                     .accessibilityLabel("切换失败")
-            } else if false {
-                Image(systemName: "checkmark")
-                    .font(AppFont.font(.body, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
             } else if isAvailable {
                 Image(systemName: "chevron.right")
                     .font(AppFont.font(.caption, weight: .semibold))

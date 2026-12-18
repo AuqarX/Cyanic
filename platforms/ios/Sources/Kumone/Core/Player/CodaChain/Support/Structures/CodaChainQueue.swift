@@ -87,11 +87,6 @@ final class CodaChainQueue<Element: Equatable>: Sequence, CustomDebugStringConve
         return _storage.remove(at: index)
     }
 
-    /// Retrieves the last item
-    func peek() -> Element? {
-        _storage.last
-    }
-
     /// Revoves all elements
     func removeAll() {
         _storage.removeAll()

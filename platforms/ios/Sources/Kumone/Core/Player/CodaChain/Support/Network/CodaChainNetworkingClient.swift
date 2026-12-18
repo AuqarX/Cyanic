@@ -11,11 +11,6 @@
 
 import Foundation
 
-enum CodaChainDataStreamError: Error {
-    case unknown
-    case sessionDeinit
-}
-
 enum CodaChainNetworkError: LocalizedError, Equatable {
     case failure(Error)
     case serverError
@@ -149,11 +144,6 @@ extension CodaChainNetworkingClient: CodaChainStreamTaskProvider {
         }
     }
 
-    func sessionTask(for stream: CodaChainNetworkDataStream) -> URLSessionTask? {
-        tasksLock.withLock {
-            tasks[stream] ?? nil
-        }
-    }
 }
 
 // MARK: Helper

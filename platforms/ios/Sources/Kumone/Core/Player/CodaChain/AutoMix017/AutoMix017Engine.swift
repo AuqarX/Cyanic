@@ -74,7 +74,6 @@ final class AutoMix017Engine {
     var sourceURL: URL? { activeDeck.sourceURL }
     var channelCount: AVAudioChannelCount { activeDeck.channelCount }
     var currentPlaybackTime: TimeInterval? { activeDeck.currentPlaybackTime }
-    var expectsPlaybackToContinue: Bool { wantsPlayback }
 
     func playbackDuration(referenceDuration: TimeInterval) -> TimeInterval? {
         activeDeck.playbackDuration(referenceDuration: referenceDuration)
