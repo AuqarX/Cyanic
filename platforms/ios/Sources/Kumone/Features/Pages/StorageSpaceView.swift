@@ -17,11 +17,21 @@ struct StorageSpaceView: View {
     private enum ConfirmAction: Identifiable {
         case clearDataCache
         case clearMusicCache
+        case clearAnalysisCache
 
         var id: String {
             switch self {
             case .clearDataCache: return "data"
             case .clearMusicCache: return "music"
+            case .clearAnalysisCache: return "analysis"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .clearDataCache: return "清理数据缓存？"
+            case .clearMusicCache: return "清理音乐缓存？"
+            case .clearAnalysisCache: return "清理分析缓存？"
             }
         }
     }
@@ -56,7 +66,7 @@ struct StorageSpaceView: View {
         }) {
             DownloadsView()
         }
-        .alert(Text(confirmAction == .clearMusicCache ? "清理音乐缓存？" : "清理数据缓存？"),
+        .alert(Text(confirmAction?.title ?? "清理缓存？"),
                isPresented: Binding(
                    get: { confirmAction != nil },
                    set: { if !$0 { confirmAction = nil } }),
@@ -67,6 +77,7 @@ struct StorageSpaceView: View {
                     switch action {
                     case .clearDataCache: await clearDataCache()
                     case .clearMusicCache: await clearMusicCache()
+                    case .clearAnalysisCache: await clearAnalysisCache()
                     }
                 }
             }
@@ -76,6 +87,8 @@ struct StorageSpaceView: View {
                 Text("将删除图片、目录与临时数据缓存，清理后不会影响正常使用。")
             case .clearMusicCache:
                 Text("将删除全部已缓存的歌曲文件，之后听歌会重新联网加载。已下载的歌曲不受影响。")
+            case .clearAnalysisCache:
+                Text("将删除歌曲的节拍与 AutoMix 分析结果，之后播放时会自动重新分析。歌曲文件不受影响。")
             }
         }
         .alert(Text(explanation?.title ?? "说明"),
@@ -161,6 +174,8 @@ struct StorageSpaceView: View {
             Divider().padding(.vertical, Theme.Spacing.page)
             musicCacheRow
             Divider().padding(.vertical, Theme.Spacing.page)
+            analysisCacheRow
+            Divider().padding(.vertical, Theme.Spacing.page)
             downloadsRow
             Divider().padding(.vertical, Theme.Spacing.page)
             customRow
@@ -239,6 +254,26 @@ struct StorageSpaceView: View {
         default:
             return limitOption.displayName
         }
+    }
+
+    private var analysisCacheRow: some View {
+        storageRow(
+            title: "分析缓存",
+            sizeText: analysisSizeText,
+            description: "歌曲的节拍与 AutoMix 分析结果，与歌曲文件分开存放，清理歌曲缓存不会删除它。",
+            explanation: Explanation(
+                id: "analysis", title: "分析缓存",
+                message: "播放时生成的节拍、响度与能量分析保存在独立目录，有自己的容量上限（64 MB），按最近使用顺序保留。清理音乐缓存不会删除分析结果，清理分析缓存也不会删除歌曲文件；分析被清理后，下次播放会自动重新分析。")
+        ) {
+            clearButton(enabled: (snapshot?.analysisCacheBytes ?? 0) > 0) {
+                confirmAction = .clearAnalysisCache
+            }
+        }
+    }
+
+    private var analysisSizeText: String {
+        guard let snapshot else { return "计算中…" }
+        return "\(StorageSpaceManager.formatBytes(snapshot.analysisCacheBytes))（\(snapshot.analysisCount) 首）"
     }
 
     private var downloadsRow: some View {
@@ -383,6 +418,21 @@ struct StorageSpaceView: View {
             cleared > 0
                 ? "数据缓存已清理 \(StorageSpaceManager.formatBytes(cleared))"
                 : "数据缓存已清理",
+            kind: .success)
+    }
+
+    private func clearAnalysisCache() async {
+        guard !isWorking else { return }
+        isWorking = true
+        let before = snapshot?.analysisCacheBytes ?? 0
+        await StorageSpaceManager.shared.clearAnalysisCache()
+        await reload(force: true)
+        isWorking = false
+        let cleared = max(0, before - (snapshot?.analysisCacheBytes ?? 0))
+        FeedbackCenter.shared.show(
+            cleared > 0
+                ? "分析缓存已清理 \(StorageSpaceManager.formatBytes(cleared))"
+                : "分析缓存已清理",
             kind: .success)
     }
 

@@ -29,6 +29,8 @@ actor StorageSpaceManager {
         let dataCacheBytes: Int64
         let musicCacheBytes: Int64
         let musicSongCount: Int
+        let analysisCacheBytes: Int64
+        let analysisCount: Int
         let downloadsBytes: Int64
         let customBytes: Int64
         let necessaryBytes: Int64
@@ -127,7 +129,10 @@ actor StorageSpaceManager {
             options: [.skipsHiddenFiles]) {
             for child in children {
                 let name = child.lastPathComponent.lowercased()
-                guard name != "musiccache" else { continue }
+                // Music cache and analysis cache are their
+                // own categories (Coda borrow #7 decoupling).
+                guard name != "musiccache",
+                      name != AnalysisCacheStore.directoryName else { continue }
                 if name.contains("cache") || name.contains("temp") || name == "tmp" {
                     dataCache += size(of: child)
                 }
@@ -137,6 +142,15 @@ actor StorageSpaceManager {
             dataCache += size(of: group.appendingPathComponent(
                 "LyricsLiveActivityArtwork", isDirectory: true))
         }
+
+        // 分析缓存（与音频缓存解耦，独立目录与上限）
+        let analysisDir = echoSupport.appendingPathComponent(
+            AnalysisCacheStore.directoryName, isDirectory: true)
+        let analysisBytes = size(of: analysisDir)
+        let analysisCount = ((try? fm.contentsOfDirectory(
+            at: analysisDir, includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles])) ?? [])
+            .filter { $0.pathExtension.lowercased() == "json" }.count
 
         // 下载的资源
         let downloads = size(of: echoSupport.appendingPathComponent("Downloads", isDirectory: true))
@@ -149,7 +163,7 @@ actor StorageSpaceManager {
         // 总占用与必要文件（差额保证五类相加等于总数）
         var total = size(of: bundle) + size(of: documents) + size(of: library) + size(of: tmp)
         if let group { total += size(of: group) }
-        let accounted = dataCache + musicBytes + downloads + customBytes
+        let accounted = dataCache + musicBytes + analysisBytes + downloads + customBytes
         let necessary = max(0, total - accounted)
         // Reconcile: if category paths ever overlap the container
         // walk, keep the headline equal to the row sum.
@@ -164,6 +178,8 @@ actor StorageSpaceManager {
             dataCacheBytes: dataCache,
             musicCacheBytes: musicBytes,
             musicSongCount: musicSongs,
+            analysisCacheBytes: analysisBytes,
+            analysisCount: analysisCount,
             downloadsBytes: downloads,
             customBytes: customBytes,
             necessaryBytes: necessary,
@@ -255,6 +271,15 @@ actor StorageSpaceManager {
                 at: group.appendingPathComponent(
                     "LyricsLiveActivityArtwork", isDirectory: true))
         }
+        invalidate()
+    }
+
+    /// Clears the analysis cache only (memory timelines,
+    /// persisted analyses, analyzer segment caches). Audio
+    /// files in the music cache and downloads are untouched;
+    /// tracks simply re-analyze on next play.
+    func clearAnalysisCache() async {
+        await BeatAnalysisService.shared.clearCache()
         invalidate()
     }
 

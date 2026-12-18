@@ -60,6 +60,25 @@ actor BeatAnalysisService {
             return cached
         }
 
+        // Disk tier (Coda borrow #7): analyses persist in
+        // their own store, decoupled from the audio cache,
+        // so a relaunch reuses the timeline without
+        // re-decoding. An entry that no longer builds a
+        // timeline is dropped and analyzed fresh.
+        if let stored = await AnalysisCacheStore.shared.load(
+            songKey: songKey,
+            durationMilliseconds: cacheKey.durationMilliseconds
+        ) {
+            if let timeline = PlaybackBeatTimeline(analysis: stored) {
+                storeTimeline(timeline, for: cacheKey)
+                return timeline
+            }
+            await AnalysisCacheStore.shared.remove(
+                songKey: songKey,
+                durationMilliseconds: cacheKey.durationMilliseconds
+            )
+        }
+
         let request = AutoMixAnalysisRequest(
             songKey: songKey,
             sourceURL: sourceURL,
@@ -73,6 +92,11 @@ actor BeatAnalysisService {
         ) else {
             throw AutoMixAnalysisError.invalidModelOutput
         }
+        await AnalysisCacheStore.shared.store(
+            analysis,
+            songKey: songKey,
+            durationMilliseconds: cacheKey.durationMilliseconds
+        )
         storeTimeline(timeline, for: cacheKey)
         return timeline
     }
@@ -80,6 +104,7 @@ actor BeatAnalysisService {
     func clearCache() async {
         cachedTimelines.removeAll()
         timelineCacheOrder.removeAll()
+        await AnalysisCacheStore.shared.clear()
         await analyzer.clearCache()
     }
 

@@ -189,6 +189,22 @@ nonisolated struct BeatNetFeatureStatistics:
             )
             : 0
     }
+
+    /// Rebuilds statistics from persisted values
+    /// (AnalysisCacheStore round-trip).
+    init(
+        maximum: Float,
+        mean: Float,
+        nonzeroValueCount: Int,
+        finiteValueCount: Int,
+        valueCount: Int
+    ) {
+        self.maximum = maximum
+        self.mean = mean
+        self.nonzeroValueCount = nonzeroValueCount
+        self.finiteValueCount = finiteValueCount
+        self.valueCount = valueCount
+    }
 }
 
 nonisolated struct AutoMixPairAnalysis: Sendable {
