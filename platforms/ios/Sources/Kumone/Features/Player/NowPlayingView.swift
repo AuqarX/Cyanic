@@ -1685,7 +1685,7 @@ private struct LyricsTranslationToggleButton: View {
                 // 右气泡实心+文镂空；描边版右气泡改描边+文
                 // 描边），字形宽占圆径 0.72（图5 量测），
                 // 画布内占比 0.86，故图框 37pt。
-                PlayerCircleGlyph {
+                PlayerCircleGlyph(surface: .material) {
                     Image(enabled ? "TranslateGlyphFilled" : "TranslateGlyphOutline")
                         .resizable()
                         .scaledToFit()
@@ -1704,9 +1704,9 @@ private struct LyricsTranslationToggleButton: View {
 
 }
 
-/// 播放页圆钮表面：星星与 ••• 用静态材质，省去玻璃的
-/// 折射与交互形变成本；翻译开关保留液态玻璃；plain
-/// 仅供隐藏圆底的星星态。
+/// 播放页圆钮表面：星星、••• 与翻译开关用静态材质
+///（磨砂玻璃），省去玻璃的折射与交互形变成本；plain
+/// 仅供隐藏圆底的星星态；glass 保留供后续面选用。
 private enum PlayerCircleSurface {
     case glass
     case material
@@ -1718,7 +1718,7 @@ private enum PlayerCircleSurface {
 ///（#97 真机量测：旧实现星星圆 33pt、••• 玻璃圆实际
 /// 渲染 44pt，两圆不等大）。
 private struct PlayerCircleGlyph<Content: View>: View {
-    var surface: PlayerCircleSurface = .glass
+    var surface: PlayerCircleSurface = .material
     var fillOpacity: Double = 0.14
     @ViewBuilder var content: Content
 
