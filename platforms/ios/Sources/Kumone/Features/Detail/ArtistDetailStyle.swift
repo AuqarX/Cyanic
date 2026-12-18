@@ -574,10 +574,21 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
     /// 后旧图串帧。
     @State private var prebaked: PlatformImage?
     @State private var prebakedKey: String?
+    /// 模糊缓存键的状态缓存（perf fix 12）：键构造含
+    /// URL 身份归一（正则解析），原在每帧 body 里经
+    /// usablePrebaked 与 .task(id:) 各算一遍；改在几
+    /// 何量测落定与封面变化时算一次存状态，滚动帧
+    /// 只读。
+    @State private var resolvedBlurKey: String?
 
-    private var blurKey: String? {
-        guard let coverURL, width > 0, height > 0 else { return nil }
-        return HeroBlurCache.shared.key(
+    private var blurKey: String? { resolvedBlurKey }
+
+    private func refreshBlurKey() {
+        guard let coverURL, width > 0, height > 0 else {
+            resolvedBlurKey = nil
+            return
+        }
+        resolvedBlurKey = HeroBlurCache.shared.key(
             for: coverURL,
             displaySize: CGSize(width: width, height: height),
             scale: displayScale)
@@ -652,9 +663,31 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
         return min(-delta * 0.35, height * 0.25)
     }
 
+    /// 联动快照（perf fix 12）：一帧内全部联动量只
+    /// 算一次。原 body 经 opacity、overlay 条件、
+    /// scaleEffect、offset 与 allowsHitTesting 反复
+    /// 求值 fade/blur/scale/offset 计算属性，pow 与
+    /// smoothstep 每帧重复数遍；快照后每帧一遍，
+    /// 数值与定版公式逐项一致。
+    private struct Linkage {
+        var fadeProgress: CGFloat
+        var blurProgress: CGFloat
+        var scale: CGFloat
+        var offsetY: CGFloat
+    }
+
+    private var linkage: Linkage {
+        Linkage(
+            fadeProgress: fadeProgress,
+            blurProgress: blurProgress,
+            scale: scale,
+            offsetY: offsetY)
+    }
+
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
+            let link = linkage
             // 先量后变换：几何量测挂在变换之前，
             // 量得的恒为布局帧，不被自身缩放/偏移污染。
             content
@@ -662,8 +695,10 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                     proxy.frame(in: .scrollView(axis: .vertical))
                 } action: { frame in
                     if baseline == nil { baseline = frame.minY }
+                    var sizeChanged = false
                     if abs(height - frame.height) > 0.5 {
                         height = frame.height
+                        sizeChanged = true
                         // 布局落定（封面加载、旋转）时重采
                         // 基线：高度变化伴随的顶边位移不是
                         // 滚动位移，基线须跟随新布局，否则
@@ -673,7 +708,9 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                     }
                     if abs(width - frame.width) > 0.5 {
                         width = frame.width
+                        sizeChanged = true
                     }
+                    if sizeChanged { refreshBlurKey() }
                     // 写入饱和钳制（详情页滑动治理）：变换在
                     // delta ≤ -0.85 图高时全部饱和（溶入
                     // 0.80 完成、位移封顶 0.714、缩放 0.5），
@@ -700,12 +737,12 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                 // 度，两层同乘 (1 - fadeProgress) 溶入
                 // 背景。静止时模糊进度为零，模糊层不
                 // 挂载，首帧无额外图层成本。
-                .opacity((1 - blurProgress) * (1 - fadeProgress))
+                .opacity((1 - link.blurProgress) * (1 - link.fadeProgress))
                 .overlay {
                     // 溶入完成（fadeProgress = 1）后两层
                     // 不透明度恒 0，模糊层整层卸下，不再
                     // 参与后续滚动帧的图层合成。
-                    if blurProgress > 0.001, fadeProgress < 0.999 {
+                    if link.blurProgress > 0.001, link.fadeProgress < 0.999 {
                         Group {
                             if let usablePrebaked, let blurredContent {
                                 blurredContent(usablePrebaked)
@@ -725,11 +762,12 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                                 content.blur(radius: HeroBlurCache.blurRadius)
                             }
                         }
-                        .opacity(blurProgress * (1 - fadeProgress))
+                        .opacity(link.blurProgress * (1 - link.fadeProgress))
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                     }
                 }
+                .onChange(of: coverURL) { _, _ in refreshBlurKey() }
                 .task(id: blurKey) {
                     guard let coverURL, let blurKey else { return }
                     if let hit = HeroBlurCache.shared.cachedImage(forKey: blurKey) {
@@ -745,9 +783,9 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                     prebaked = image
                     prebakedKey = blurKey
                 }
-                .scaleEffect(scale, anchor: .center)
-                .offset(y: offsetY)
-                .allowsHitTesting(fadeProgress < 0.5)
+                .scaleEffect(link.scale, anchor: .center)
+                .offset(y: link.offsetY)
+                .allowsHitTesting(link.fadeProgress < 0.5)
         } else {
             // 旧系统无滚动几何量测：大图保持原样随内容滚动。
             content
@@ -812,6 +850,8 @@ private struct DetailHeroFadeModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
+            // 淡出进度一帧只算一次（perf fix 12）。
+            let fade = fadeProgress
             content
                 .onGeometryChange(for: FrameSample.self) { proxy in
                     FrameSample(
@@ -848,9 +888,9 @@ private struct DetailHeroFadeModifier: ViewModifier {
                         scrollMinY = storedScrollMinY
                     }
                 }
-                .opacity(1 - fadeProgress)
-                .offset(y: -lift * fadeProgress)
-                .allowsHitTesting(fadeProgress < 0.4)
+                .opacity(1 - fade)
+                .offset(y: -lift * fade)
+                .allowsHitTesting(fade < 0.4)
         } else {
             // 旧系统无滚动几何量测：保持原样随内容滚动。
             content
@@ -937,9 +977,23 @@ private struct DetailHeroTitleMorphModifier: ViewModifier {
         return (targetX - baselineGlobalMidX) * travel
     }
 
+    /// 形变快照（perf fix 12）：一帧只算一次
+    /// screenTop/travel，body 四处变换共用。
+    private struct Morph {
+        var travel: CGFloat
+        var crossfade: CGFloat
+        var offsetX: CGFloat
+        var offsetY: CGFloat
+    }
+
+    private var morph: Morph {
+        Morph(travel: travel, crossfade: crossfade, offsetX: offsetX, offsetY: offsetY)
+    }
+
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
+            let morphSnapshot = morph
             content
                 .onScrollGeometryChange(for: CGFloat.self, of: { geometry in
                     geometry.contentOffset.y + geometry.contentInsets.top
@@ -1002,10 +1056,10 @@ private struct DetailHeroTitleMorphModifier: ViewModifier {
                 }
                 .preference(key: DetailHeroTitleRestingTopKey.self,
                             value: baselineScrollMinY == nil ? nil : baselineGlobalMinY)
-                .scaleEffect(1 - (1 - targetScale) * travel, anchor: .center)
-                .offset(x: offsetX, y: offsetY)
-                .opacity(1 - crossfade)
-                .allowsHitTesting(crossfade < 0.4)
+                .scaleEffect(1 - (1 - targetScale) * morphSnapshot.travel, anchor: .center)
+                .offset(x: morphSnapshot.offsetX, y: morphSnapshot.offsetY)
+                .opacity(1 - morphSnapshot.crossfade)
+                .allowsHitTesting(morphSnapshot.crossfade < 0.4)
         } else {
             content
         }
@@ -2428,6 +2482,11 @@ struct ArtistAllSongsView: View {
     var pageLoader: ((Int) async -> (tracks: [Track], total: Int?, exhausted: Bool, rawCount: Int))?
 
     @State private var allTracks: [Track] = []
+    /// Incremental dedup set (perf fix 2.16): seeded once
+    /// and extended per page, instead of rebuilding a Set
+    /// over every loaded track on each page (O(n²) key
+    /// constructions across pages).
+    @State private var seenTrackKeys: Set<String> = []
     @State private var loadedTotal: Int?
     @State private var isLoadingMore = false
     @State private var exhausted = false
@@ -2536,6 +2595,7 @@ struct ArtistAllSongsView: View {
         .task {
             guard !didSeed else { return }
             allTracks = tracks
+            seenTrackKeys = Set(tracks.map(\.playbackKey))
             loadedTotal = totalCount
             nextOffset = tracks.count
             didSeed = true
@@ -2594,8 +2654,7 @@ struct ArtistAllSongsView: View {
         // songcount，截断会丢版本行尾部）。
         nextOffset += page.rawCount > 0 ? page.rawCount : page.tracks.count
         if let total = page.total { loadedTotal = total }
-        var seen = Set(allTracks.map(\.playbackKey))
-        let fresh = page.tracks.filter { seen.insert($0.playbackKey).inserted }
+        let fresh = page.tracks.filter { seenTrackKeys.insert($0.playbackKey).inserted }
         allTracks.append(contentsOf: fresh)
         if page.exhausted || page.tracks.isEmpty {
             exhausted = true
@@ -2621,6 +2680,9 @@ struct ArtistAlbumGridView: View {
     var pageLoader: ((Int) async -> (albums: [AlbumSummary], total: Int?, exhausted: Bool, rawCount: Int))? = nil
 
     @State private var allAlbums: [AlbumSummary] = []
+    /// Incremental dedup set (perf fix 2.16), album twin
+    /// of the track page's `seenTrackKeys`.
+    @State private var seenAlbumIDs: Set<Int> = []
     @State private var loadedTotal: Int?
     @State private var isLoadingMore = false
     @State private var exhausted = false
@@ -2697,6 +2759,7 @@ struct ArtistAlbumGridView: View {
         .task {
             guard !didSeed else { return }
             allAlbums = albums
+            seenAlbumIDs = Set(albums.map(\.id))
             loadedTotal = totalCount
             nextOffset = seedRawOffset
             didSeed = true
@@ -2752,8 +2815,7 @@ struct ArtistAlbumGridView: View {
         // 过滤丢弃的行不造成跳页或重复页。
         nextOffset += page.rawCount > 0 ? page.rawCount : page.albums.count
         if let total = page.total { loadedTotal = total }
-        var seen = Set(allAlbums.map(\.id))
-        let fresh = page.albums.filter { seen.insert($0.id).inserted }
+        let fresh = page.albums.filter { seenAlbumIDs.insert($0.id).inserted }
         allAlbums.append(contentsOf: fresh)
         if page.exhausted || page.rawCount == 0 {
             exhausted = true

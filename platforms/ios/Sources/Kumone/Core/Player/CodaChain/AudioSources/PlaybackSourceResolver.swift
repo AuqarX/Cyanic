@@ -108,7 +108,7 @@ enum NeteaseRefusal {
 /// preview comes last. Every source that fails leaves a reason.
 @MainActor
 enum PlaybackSourceResolver {
-    struct Resolution {
+    struct Resolution: Sendable {
         var source: ResolvedSource?
         var attemptedSources: Set<AudioSourceID> = []
         var failure = PlaybackFailure()
@@ -121,10 +121,35 @@ enum PlaybackSourceResolver {
     /// beat it, rather than the rest of the race's window.
     static let catchUp: TimeInterval = 2.5
 
+    // MARK: - Resolve merging (perf fix 6.1)
+
+    /// The three pre-resolve paths (LX gate task, PlayerService
+    /// direct resolve, queue prefetcher) used to race the same
+    /// next track independently. Resolves now merge here: one
+    /// in-flight race per merge key, and a successful full
+    /// result is reused for a short TTL. Only duplicate asks
+    /// disappear — the race itself, its result, and start
+    /// latency are unchanged.
+    private struct MergeKey: Hashable {
+        let playbackKey: String
+        let menuTier: String
+        let mode: String
+        /// playback and prefetch share the "playable" class
+        /// (their races are identical; the best-offer record
+        /// is applied per caller after the shared result).
+        /// download and qualityProbe keep their own classes.
+        let purposeClass: String
+        let excluded: String
+        let goal: String
+        let offline: Bool
+    }
+
+    private static var inFlightResolves: [MergeKey: Task<Resolution, Never>] = [:]
+    private static var recentResults: [MergeKey: (resolution: Resolution, validUntil: Date)] = [:]
+
     static func resolve(_ track: Track, quality: AudioQuality,
                         purpose: CodaChainResolvePurpose = .playback,
                         excluding excluded: Set<AudioSourceID> = []) async -> Resolution {
-        let start = Date()
         let goal = QualityRace.Goal.current
         // A tier named for this song (a panel pick) is judged
         // strictly — picking master waits for the master round
@@ -135,14 +160,101 @@ enum PlaybackSourceResolver {
             wanted: quality, strict: true,
             spatial: QualityRace.Goal.spatialTiers.contains(quality))
         let mode = SettingsManager.shared.playbackSourceMode
+        let purposeClass: String
+        switch purpose {
+        case .playback, .prefetch: purposeClass = "playable"
+        case .download: purposeClass = "download"
+        case .qualityProbe: purposeClass = "probe"
+        }
+        let key = MergeKey(
+            playbackKey: track.playbackKey,
+            menuTier: quality.menuTier.rawValue,
+            mode: mode.rawValue,
+            purposeClass: purposeClass,
+            excluded: excluded.map(\.rawValue).sorted().joined(separator: ","),
+            goal: "\(wanted.wanted.rawValue)|\(wanted.strict)|\(wanted.spatial)",
+            offline: SettingsManager.shared.isOffline)
+
+        if let recent = recentResults[key], Date() < recent.validUntil {
+            await recordBestOfferIfNeeded(
+                track: track, purpose: purpose, excluded: excluded,
+                wanted: wanted, resolution: recent.resolution)
+            return recent.resolution
+        }
+        if let running = inFlightResolves[key] {
+            let resolution = await running.value
+            await recordBestOfferIfNeeded(
+                track: track, purpose: purpose, excluded: excluded,
+                wanted: wanted, resolution: resolution)
+            return resolution
+        }
+        let task = Task {
+            await resolveUnmerged(
+                track, quality: quality, purpose: purpose,
+                excluding: excluded, wanted: wanted, mode: mode)
+        }
+        inFlightResolves[key] = task
+        let resolution = await task.value
+        inFlightResolves[key] = nil
+        if let source = resolution.source, !source.isTrial {
+            let validUntil = min(
+                Date().addingTimeInterval(60),
+                source.expiresAt?.addingTimeInterval(-10) ?? .distantFuture)
+            if validUntil > Date() {
+                recentResults[key] = (resolution, validUntil)
+                pruneRecentResults()
+            }
+        }
+        await recordBestOfferIfNeeded(
+            track: track, purpose: purpose, excluded: excluded,
+            wanted: wanted, resolution: resolution)
+        return resolution
+    }
+
+    private static func pruneRecentResults() {
+        let now = Date()
+        recentResults = recentResults.filter { $0.value.validUntil > now }
+    }
+
+    /// A fresh full resolution records the best offer, so a
+    /// local copy that good need not race next time. Only an
+    /// unexcluded, full-length playback resolution counts.
+    /// Applied per caller so a playback caller joining a
+    /// prefetch-started race still records it.
+    private static func recordBestOfferIfNeeded(
+        track: Track, purpose: CodaChainResolvePurpose,
+        excluded: Set<AudioSourceID>, wanted: QualityRace.Goal,
+        resolution: Resolution) async {
+        guard purpose == .playback, excluded.isEmpty,
+              let source = resolution.source, !source.isTrial else { return }
+        await BestOfferMemory.shared.record(
+            playbackKey: track.playbackKey, goal: wanted,
+            best: source.qualityToken ?? source.quality?.lxType)
+    }
+
+    private static func resolveUnmerged(
+        _ track: Track, quality: AudioQuality,
+        purpose: CodaChainResolvePurpose,
+        excluding excluded: Set<AudioSourceID>,
+        wanted: QualityRace.Goal, mode: PlaybackSourceMode) async -> Resolution {
+        let start = Date()
         let query = AudioSourceQuery(track: track)
         var resolution = Resolution()
         resolution.failure.platform = query.origin?.displayName
 
+        // Local copies are judged once per resolve and handed
+        // down (perf fix 1.5): the offline answer, the local
+        // gate and the post-race better-copy check used to
+        // re-scan the cache three times.
+        let localCopies = purpose == .qualityProbe
+            ? []
+            : await CodaChainCacheBridge.shared.localCopies(for: track)
+
         // Offline: a local copy at any tier, else the network
         // reason — no race is started without a network.
         if SettingsManager.shared.isOffline, purpose != .qualityProbe {
-            if let local = await anyLocalAnswer(track: track, quality: quality) {
+            if let local = await anyLocalAnswer(
+                track: track, quality: quality, copies: localCopies) {
                 resolution.source = local.source
                 resolution.attemptedSources = [local.source.sourceID]
                 logEnd(track: track, chosen: "\(local.source.sourceID.rawValue) local",
@@ -158,7 +270,9 @@ enum PlaybackSourceResolver {
         // 1) Local copies first: a copy meeting the goal (or the
         // best-offer floor) plays without a race.
         if purpose != .qualityProbe,
-           let local = await localAnswer(track: track, quality: quality, goal: wanted, mode: mode) {
+           let local = await localAnswer(
+            track: track, quality: quality, goal: wanted, mode: mode,
+            copies: localCopies) {
             resolution.source = local.source
             resolution.attemptedSources = [local.source.sourceID]
             logEnd(track: track, chosen: "\(local.source.sourceID.rawValue) local",
@@ -237,18 +351,9 @@ enum PlaybackSourceResolver {
         // instead (the race may have settled below it).
         if purpose != .qualityProbe,
            let better = await betterLocalCopy(
-            track: track, quality: quality, than: resolution.source) {
+            track: track, quality: quality, than: resolution.source,
+            copies: localCopies) {
             resolution.source = better
-        }
-
-        // A fresh full resolution records the best offer, so a
-        // local copy that good need not race next time. Only an
-        // unexcluded, full-length playback resolution counts.
-        if purpose == .playback, excluded.isEmpty,
-           let source = resolution.source, !source.isTrial {
-            await BestOfferMemory.shared.record(
-                playbackKey: track.playbackKey, goal: wanted,
-                best: source.qualityToken ?? source.quality?.lxType)
         }
 
         finish(&resolution, track: track, start: start)
@@ -263,9 +368,9 @@ enum PlaybackSourceResolver {
 
     private static func localAnswer(track: Track, quality: AudioQuality,
                                     goal: QualityRace.Goal,
-                                    mode: PlaybackSourceMode) async -> LocalAnswer? {
+                                    mode: PlaybackSourceMode,
+                                    copies: [CodaChainCacheBridge.LocalCopy]) async -> LocalAnswer? {
         let bridge = CodaChainCacheBridge.shared
-        let copies = await bridge.localCopies(for: track)
         guard let copy = copies.first(where: {
             Self.localPlays(copy: $0, goal: goal, floor: nil)
         }) ?? copies.first else { return nil }
@@ -292,9 +397,10 @@ enum PlaybackSourceResolver {
 
     /// Any local copy at all (the offline answer).
     private static func anyLocalAnswer(track: Track,
-                                       quality: AudioQuality) async -> LocalAnswer? {
+                                       quality: AudioQuality,
+                                       copies: [CodaChainCacheBridge.LocalCopy]) async -> LocalAnswer? {
         let bridge = CodaChainCacheBridge.shared
-        guard let copy = await bridge.localCopies(for: track).first else { return nil }
+        guard let copy = copies.first else { return nil }
         let sourceID: AudioSourceID = copy.isDownload ? .local : .cache
         return LocalAnswer(source: await bridge.resolvedSource(
             from: ResolvedAudioSource(id: sourceID, stream: copy.stream),
@@ -304,9 +410,9 @@ enum PlaybackSourceResolver {
     /// The best local copy when it outranks the race's answer
     /// (or the race found nothing).
     private static func betterLocalCopy(track: Track, quality: AudioQuality,
-                                        than winner: ResolvedSource?) async -> ResolvedSource? {
+                                        than winner: ResolvedSource?,
+                                        copies: [CodaChainCacheBridge.LocalCopy]) async -> ResolvedSource? {
         let bridge = CodaChainCacheBridge.shared
-        let copies = await bridge.localCopies(for: track)
         guard let copy = copies.max(by: {
             AudioSourceTiers.rank($0.stream.quality ?? .standard)
                 < AudioSourceTiers.rank($1.stream.quality ?? .standard)

@@ -229,6 +229,31 @@ actor MusicCacheManager {
 
     private let fileManager = FileManager.default
     private var entries: [String: Entry] = [:]
+    /// playbackKey → entry ids (perf fix 1.5): a local-copy
+    /// lookup answers every stored tier in one index hit
+    /// instead of probing eight tier keys. Ids resolve
+    /// through `entries` at query time, so timestamp-only
+    /// updates (markPlayed) never stale the index.
+    private var entryIDsByPlaybackKey: [String: [String]] = [:]
+    /// Files already proven playable, by file name (perf
+    /// fix 1.5): a file whose size and modification stamp
+    /// still match its validation skips the AVAsset probe.
+    /// Registration validates before entry creation, so a
+    /// freshly cached file is stamped then and never pays
+    /// the probe on its first play.
+    private struct ValidationStamp: Equatable {
+        let byteCount: Int64
+        let modified: Date?
+    }
+    private var validatedStamps: [String: ValidationStamp] = [:]
+    /// Manifest writes run on this serial queue (perf fix
+    /// 1.4): encode+write no longer block the actor, and
+    /// the queue preserves write order.
+    private let saveQueue = DispatchQueue(
+        label: "cyanic.music-cache.manifest", qos: .utility)
+    /// Pending debounced manifest write for timestamp-only
+    /// changes (markPlayed).
+    private var pendingSaveTask: Task<Void, Never>?
     private var loaded = false
     private var inFlight: Set<String> = []
     private var pendingDownloads: [String: PendingCacheDownload] = [:]
@@ -292,24 +317,58 @@ actor MusicCacheManager {
         ensureLoaded()
         let id = Self.entryID(playbackKey: track.playbackKey, quality: requestedQuality)
         guard let entry = entries[id] else { return nil }
+        return await validatedEntry(entry)
+    }
+
+    /// Every validated cache entry for the song across stored
+    /// tiers, in one index lookup (perf fix 1.5). The local
+    /// copy check used to probe each of the eight tier keys
+    /// separately, paying an AVAsset load per stored tier on
+    /// every resolve.
+    func entries(playbackKey: String) async -> [Entry] {
+        ensureLoaded()
+        var result: [Entry] = []
+        for id in entryIDsByPlaybackKey[playbackKey] ?? [] {
+            guard let entry = entries[id] else { continue }
+            if let validated = await validatedEntry(entry) {
+                result.append(validated)
+            }
+        }
+        return result
+    }
+
+    /// Validates one entry's file: size must match, and the
+    /// AVAsset playability probe runs only when the file's
+    /// stamp differs from its last validation (perf fix
+    /// 1.5). A missing, empty, or unplayable file drops the
+    /// entry so playback re-resolves instead of starting
+    /// from a broken file.
+    private func validatedEntry(_ entry: Entry) async -> Entry? {
         let url = Self.cacheDirectory.appendingPathComponent(entry.fileName)
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        let values = try? url.resourceValues(
+            forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let size = values?.fileSize ?? 0
         guard size > 0, Int64(size) == entry.byteCount else {
             remove(entry)
             return nil
         }
-        let asset = AVURLAsset(url: url)
-        let playable = (try? await asset.load(.isPlayable)) ?? false
-        let duration = (try? await asset.load(.duration).seconds) ?? 0
-        guard playable, duration > 0, duration.isFinite else {
-            remove(entry)
-            return nil
+        let stamp = ValidationStamp(
+            byteCount: entry.byteCount, modified: values?.contentModificationDate)
+        if validatedStamps[entry.fileName] != stamp {
+            let asset = AVURLAsset(url: url)
+            let playable = (try? await asset.load(.isPlayable)) ?? false
+            let duration = (try? await asset.load(.duration).seconds) ?? 0
+            guard playable, duration > 0, duration.isFinite else {
+                remove(entry)
+                return nil
+            }
+            validatedStamps[entry.fileName] = stamp
         }
         // Re-check after the awaits: a clear or trim may have
         // removed (or replaced) the entry while the asset was
         // loading; only the exact same file may be returned.
-        guard entries[id]?.fileName == entry.fileName else { return nil }
-        return entry
+        guard entries[entry.id]?.fileName == entry.fileName else { return nil }
+        return entries[entry.id] ?? entry
     }
 
     /// Any validated cached file for the track, regardless of
@@ -317,7 +376,8 @@ actor MusicCacheManager {
     /// cached track never pays a second whole-file download.
     func anyCachedFileURL(playbackKey: String) -> URL? {
         ensureLoaded()
-        for entry in entries.values where entry.playbackKey == playbackKey {
+        for id in entryIDsByPlaybackKey[playbackKey] ?? [] {
+            guard let entry = entries[id] else { continue }
             let url = Self.cacheDirectory.appendingPathComponent(entry.fileName)
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
             if size > 0, Int64(size) == entry.byteCount {
@@ -325,6 +385,28 @@ actor MusicCacheManager {
             }
         }
         return nil
+    }
+
+    // MARK: - Playback-key index
+
+    private func rebuildPlaybackKeyIndex() {
+        entryIDsByPlaybackKey = Dictionary(
+            grouping: entries.values, by: \.playbackKey
+        ).mapValues { $0.map(\.id) }
+    }
+
+    private func indexInsert(_ entry: Entry) {
+        if entryIDsByPlaybackKey[entry.playbackKey]?.contains(entry.id) != true {
+            entryIDsByPlaybackKey[entry.playbackKey, default: []].append(entry.id)
+        }
+    }
+
+    private func indexRemove(_ entry: Entry) {
+        entryIDsByPlaybackKey[entry.playbackKey]?.removeAll { $0 == entry.id }
+        if entryIDsByPlaybackKey[entry.playbackKey]?.isEmpty == true {
+            entryIDsByPlaybackKey[entry.playbackKey] = nil
+        }
+        validatedStamps[entry.fileName] = nil
     }
 
     nonisolated func fileURL(for entry: Entry) -> URL {
@@ -336,7 +418,10 @@ actor MusicCacheManager {
         guard var stored = entries[entry.id] else { return }
         stored.lastPlayedAt = Date()
         entries[entry.id] = stored
-        save()
+        // Timestamp-only change: the manifest write is
+        // debounced instead of re-encoding the whole list
+        // on every cached play (perf fix 1.4).
+        scheduleSave()
     }
 
     func summary() -> Summary {
@@ -820,7 +905,7 @@ actor MusicCacheManager {
             return
         }
         let now = Date()
-        entries[entryID] = Entry(
+        let registered = Entry(
             id: entryID,
             playbackKey: pending.playbackKey,
             title: pending.title,
@@ -836,6 +921,15 @@ actor MusicCacheManager {
             createdAt: now,
             lastPlayedAt: now
         )
+        entries[entryID] = registered
+        indexInsert(registered)
+        // The staging file passed the playability probe
+        // above and the move preserves its bytes: stamp it
+        // validated so the first play skips the probe.
+        let modified = (try? destination.resourceValues(
+            forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        validatedStamps[fileName] = ValidationStamp(
+            byteCount: Int64(size), modified: modified)
         save()
         trim(protectedPlaybackKey: pending.playbackKey)
     }
@@ -909,6 +1003,7 @@ actor MusicCacheManager {
             try? fileManager.removeItem(
                 at: Self.cacheDirectory.appendingPathComponent(candidate.fileName))
             entries[candidate.id] = nil
+            indexRemove(candidate)
             total -= candidate.byteCount
             removed = true
         }
@@ -962,6 +1057,9 @@ actor MusicCacheManager {
             removedBytes += entry.byteCount
         }
         entries = kept
+        rebuildPlaybackKeyIndex()
+        let keptFileNames = Set(kept.values.map(\.fileName))
+        validatedStamps = validatedStamps.filter { keptFileNames.contains($0.key) }
         // Sweep staging leftovers and orphans in the same pass,
         // keeping the manifest and protected files.
         let keptNames = Set(kept.values.map(\.fileName))
@@ -1003,6 +1101,7 @@ actor MusicCacheManager {
             referenced.insert(entry.fileName)
         }
         entries = kept
+        rebuildPlaybackKeyIndex()
         // 后台下载对账（Coda 借鉴 #5）：载入待入册
         // 记录；暂存文件已到位的立即入册，超过 24
         // 小时仍无暂存文件的记录丢弃（直链多已
@@ -1056,14 +1155,33 @@ actor MusicCacheManager {
         // exact file; a same-id replacement must survive.
         if entries[entry.id]?.fileName == entry.fileName {
             entries[entry.id] = nil
+            indexRemove(entry)
+        } else {
+            validatedStamps[entry.fileName] = nil
         }
         save()
     }
 
+    /// Debounced manifest write for timestamp-only changes
+    /// (perf fix 1.4): coalesces for 2 s, then writes the
+    /// latest snapshot through `save()`.
+    private func scheduleSave() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            self.save()
+        }
+    }
+
     private func save() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
         let snapshot = Array(entries.values)
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? data.write(to: Self.manifestURL, options: .atomic)
+        saveQueue.async {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: Self.manifestURL, options: .atomic)
+        }
     }
 }
 #endif

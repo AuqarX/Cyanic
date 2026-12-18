@@ -63,6 +63,16 @@ final class AutoMixDeckTransitionController {
         var tailErrorSeconds: TimeInterval?
         var lastProgress = 0.0
         var lastPublishedProgress = 0.0
+        /// Per-deck progress, tracked separately so one
+        /// deck's position going missing (or freezing)
+        /// cannot freeze the other's: completion is judged
+        /// per deck (see `shouldFinish`), while the
+        /// displayed progress stays the lesser of the two.
+        var lastOutgoingProgress = 0.0
+        var lastIncomingProgress = 0.0
+        /// Wall-clock anchor (`systemUptime`) for the
+        /// overrun arm of `shouldFinish`.
+        let startedUptime: TimeInterval
 
         init(
             identifier: String,
@@ -75,7 +85,8 @@ final class AutoMixDeckTransitionController {
                 TimeInterval,
             staging: AutoMix017GainStaging,
             seamCompensation: TimeInterval,
-            eqEnabled: Bool
+            eqEnabled: Bool,
+            startedUptime: TimeInterval
         ) {
             self.identifier = identifier
             self.outgoingDeckIndex =
@@ -90,6 +101,7 @@ final class AutoMixDeckTransitionController {
             self.staging = staging
             self.seamCompensation = seamCompensation
             self.eqEnabled = eqEnabled
+            self.startedUptime = startedUptime
         }
     }
 
@@ -343,7 +355,9 @@ final class AutoMixDeckTransitionController {
                         .incomingStartTime,
             staging: prepared.staging,
             seamCompensation: prepared.seamCompensation,
-            eqEnabled: prepared.eqEnabled
+            eqEnabled: prepared.eqEnabled,
+            startedUptime:
+                ProcessInfo.processInfo.systemUptime
         )
         preparedTransition = nil
         activeTransition = transition
@@ -440,7 +454,19 @@ final class AutoMixDeckTransitionController {
                 )
                 self.handoffIfNeeded(current, progress: progress)
                 guard self.activeTransition === current else { return }
-                if progress >= 1 {
+                // The incoming deck died before taking over:
+                // the seam cannot run, so degrade instead of
+                // spinning the envelope on a dead deck (the
+                // outgoing deck's own failure completes the
+                // hand-over instead — see `shouldFinish`).
+                if !current.hasHandedOff,
+                   self.decks[current.incomingDeckIndex].state == .failed {
+                    self.failActiveTransition(
+                        current,
+                        error: self.decks[current.incomingDeckIndex].error)
+                    return
+                }
+                if self.shouldFinish(current, progress: progress) {
                     self.finish(
                         current,
                         wantsPlayback:
@@ -458,54 +484,68 @@ final class AutoMixDeckTransitionController {
     private func currentProgress(
         for transition: ActiveTransition
     ) -> Double {
-        guard let outgoingPosition = decks[
-                  transition.outgoingDeckIndex
-              ].currentPlaybackTime,
-              let incomingPosition = decks[
-                  transition.incomingDeckIndex
-              ].currentPlaybackTime else {
-            return transition.lastProgress
+        // Each deck's progress advances on its own clock:
+        // a missing position (seek/load window, a deck
+        // that stopped reporting) holds that deck's last
+        // value instead of freezing both — the old
+        // all-or-nothing guard froze the pair at whatever
+        // percent the first missing position caught
+        // (build-149's stuck 97%), with the envelope
+        // spinning forever behind a song already handed
+        // over. The displayed progress stays the lesser
+        // of the two, so the fade shape is unchanged
+        // while both decks report.
+        if let outgoingPosition = decks[
+            transition.outgoingDeckIndex
+        ].currentPlaybackTime {
+            transition.lastOutgoingProgress = max(
+                transition.lastOutgoingProgress,
+                AutoMixTempoEnvelope.progress(
+                    forContentDuration:
+                        max(
+                            outgoingPosition
+                                - transition
+                                    .outgoingStartPosition,
+                            0
+                        ),
+                    wallClockDuration:
+                        transition.plan.duration,
+                    startRate: 1,
+                    endRate:
+                        transition.plan
+                            .outgoingEndPlaybackRate
+                )
+            )
         }
-
-        let outgoingProgress =
-            AutoMixTempoEnvelope.progress(
-                forContentDuration:
-                    max(
-                        outgoingPosition
-                            - transition
-                                .outgoingStartPosition,
-                        0
-                    ),
-                wallClockDuration:
-                    transition.plan.duration,
-                startRate: 1,
-                endRate:
-                    transition.plan
-                        .outgoingEndPlaybackRate
+        if let incomingPosition = decks[
+            transition.incomingDeckIndex
+        ].currentPlaybackTime {
+            transition.lastIncomingProgress = max(
+                transition.lastIncomingProgress,
+                AutoMixTempoEnvelope.progress(
+                    forContentDuration:
+                        max(
+                            incomingPosition
+                                - transition
+                                    .incomingStartPosition,
+                            0
+                        ),
+                    wallClockDuration:
+                        transition.plan.duration,
+                    startRate:
+                        transition.plan
+                            .incomingStartPlaybackRate,
+                    endRate: 1
+                )
             )
-        let incomingProgress =
-            AutoMixTempoEnvelope.progress(
-                forContentDuration:
-                    max(
-                        incomingPosition
-                            - transition
-                                .incomingStartPosition,
-                        0
-                    ),
-                wallClockDuration:
-                    transition.plan.duration,
-                startRate:
-                    transition.plan
-                        .incomingStartPlaybackRate,
-                endRate: 1
-            )
+        }
         transition.lastProgress = max(
             transition.lastProgress,
             min(
                 max(
                     min(
-                        outgoingProgress,
-                        incomingProgress
+                        transition.lastOutgoingProgress,
+                        transition.lastIncomingProgress
                     ),
                     0
                 ),
@@ -513,6 +553,66 @@ final class AutoMixDeckTransitionController {
             )
         )
         return transition.lastProgress
+    }
+
+    /// Completion is judged by the hand-over, never by
+    /// the displayed percent reaching 100. The displayed
+    /// progress is the lesser deck's, and the outgoing
+    /// deck is *meant* to stop: a late start (poll
+    /// latency, negative seam compensation) or a stream
+    /// shorter than its catalog duration leaves it short
+    /// of its content end, and its EOF rescue
+    /// (`finishIfOutgoingEnded`) depends on the deck's
+    /// finish callback passing its entry/reason guards.
+    /// Any miss froze the pair below 1 with the incoming
+    /// song already playing as the main deck. So: the
+    /// outgoing deck reaching a terminal state, or —
+    /// once handed over — the incoming deck reaching
+    /// its planned content end, completes the
+    /// transition; the wall-clock arm bounds a pair
+    /// whose decks both froze after the hand-over.
+    private func shouldFinish(
+        _ transition: ActiveTransition,
+        progress: Double
+    ) -> Bool {
+        if progress >= 1 { return true }
+        let outgoingState =
+            decks[transition.outgoingDeckIndex].state
+        if outgoingState == .ended
+            || outgoingState == .failed
+            || outgoingState == .idle {
+            return true
+        }
+        guard transition.hasHandedOff else { return false }
+        if transition.lastIncomingProgress >= 1 {
+            return true
+        }
+        let elapsed =
+            ProcessInfo.processInfo.systemUptime
+            - transition.startedUptime
+        return elapsed > transition.plan.duration + 2
+    }
+
+    /// The incoming deck failed before the hand-over:
+    /// retain the outgoing deck (`cancel` keeps it while
+    /// `hasHandedOff` is false) and report the
+    /// preparation failure, so the coordinator degrades
+    /// (fresh-URL retry, then the single-deck fallback)
+    /// and the host clears its transition UI. The old
+    /// path swallowed this failure entirely —
+    /// `failPrepared` only knew prepared transitions —
+    /// leaving the envelope spinning on a dead deck.
+    private func failActiveTransition(
+        _ transition: ActiveTransition,
+        error: Error?
+    ) {
+        guard activeTransition === transition else { return }
+        let identifier = transition.identifier
+        cancel(wantsPlayback: wantsPlayback)
+        onPreparationFailed?(
+            identifier,
+            AutoMixPreparationError.itemFailed(error)
+        )
     }
 
     private func outgoingRate(
@@ -600,6 +700,32 @@ final class AutoMixDeckTransitionController {
         on deckIndex: Int,
         error: Error?
     ) {
+        // A deck failure during a running transition
+        // lands here too (the engine routes non-active
+        // deck failures to this entry). The outgoing
+        // deck failing completes the hand-over — the
+        // incoming deck already carries (or is about to
+        // carry) playback; the incoming deck failing
+        // before the hand-over degrades the seam. The
+        // old prepared-only guard swallowed both,
+        // freezing progress below 1 forever.
+        if let activeTransition {
+            if deckIndex
+                == activeTransition.outgoingDeckIndex {
+                finish(
+                    activeTransition,
+                    wantsPlayback: wantsPlayback
+                )
+            } else if deckIndex
+                == activeTransition.incomingDeckIndex,
+                !activeTransition.hasHandedOff {
+                failActiveTransition(
+                    activeTransition,
+                    error: error
+                )
+            }
+            return
+        }
         guard let preparedTransition,
               preparedTransition.deckIndex
                 == deckIndex else {

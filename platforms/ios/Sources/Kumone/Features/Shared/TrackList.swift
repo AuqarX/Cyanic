@@ -792,7 +792,6 @@ final class SpectrumBarsView: PlatformView {
         + CGFloat(AudioSpectrum.bandCount - 1) * spacing
 
     private var bars: [CALayer] = []
-    private var timer: Timer?
     private var startedAt = CACurrentMediaTime()
     #if os(iOS)
     private var lifecycleObservers: [NSObjectProtocol] = []
@@ -885,7 +884,9 @@ final class SpectrumBarsView: PlatformView {
                 Task { @MainActor in AudioSpectrum.shared.noteBarsAnimating(-1) }
             }
         }
-        timer?.invalidate()
+        // The shared clock holds subscribers weakly and
+        // prunes dead ones on its next tick, so deinit
+        // needs no unsubscribe.
         #if os(iOS)
         for observer in lifecycleObservers {
             NotificationCenter.default.removeObserver(observer)
@@ -938,26 +939,21 @@ final class SpectrumBarsView: PlatformView {
     }
 
     private func start() {
-        guard timer == nil else { return }
         startedAt = CACurrentMediaTime()
-        // Common mode so the bars keep moving while a list is being scrolled.
-        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+        MainActor.assumeIsolated {
+            SpectrumBarsClock.shared.subscribe(self)
         }
-        // 允许系统合并唤醒：条动画对 10 ms 级抖动不敏感。
-        timer.tolerance = 0.01
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
     }
 
     private func stop() {
-        timer?.invalidate()
-        timer = nil
+        MainActor.assumeIsolated {
+            SpectrumBarsClock.shared.unsubscribe(self)
+        }
         applyStaticPose()
     }
 
     @MainActor
-    private func tick() {
+    fileprivate func tick() {
         let spectrum = AudioSpectrum.shared
         let live: Bool
         switch spectrum.tapState {
@@ -1016,6 +1012,83 @@ final class SpectrumBarsView: PlatformView {
     }
 }
 
+/// One 30 Hz clock for every playing-indicator bars view
+/// (heat fix H03): list + queue panel + mini surfaces used
+/// to stack two or three per-instance timers. Subscribers
+/// are held weakly; the timer runs only while at least
+/// one bars view is animating and the app is foregrounded.
+@MainActor
+private final class SpectrumBarsClock {
+    static let shared = SpectrumBarsClock()
+
+    private final class WeakBox {
+        weak var view: SpectrumBarsView?
+        init(_ view: SpectrumBarsView) { self.view = view }
+    }
+
+    private var subscribers: [WeakBox] = []
+    private var timer: Timer?
+    #if os(iOS)
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    #endif
+
+    private init() {
+        #if os(iOS)
+        let center = NotificationCenter.default
+        lifecycleObservers.append(center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stopTimer() }
+        })
+        lifecycleObservers.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.startTimerIfNeeded() }
+        })
+        #endif
+    }
+
+    func subscribe(_ view: SpectrumBarsView) {
+        guard !subscribers.contains(where: { $0.view === view }) else { return }
+        subscribers.append(WeakBox(view))
+        startTimerIfNeeded()
+    }
+
+    func unsubscribe(_ view: SpectrumBarsView) {
+        subscribers.removeAll { $0.view === view || $0.view == nil }
+        if subscribers.isEmpty { stopTimer() }
+    }
+
+    private func startTimerIfNeeded() {
+        guard timer == nil, !subscribers.isEmpty else { return }
+        // Common mode so the bars keep moving while a list
+        // is being scrolled.
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        // 允许系统合并唤醒：条动画对 10 ms 级抖动不敏感。
+        timer.tolerance = 0.01
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func tick() {
+        subscribers.removeAll { $0.view == nil }
+        if subscribers.isEmpty {
+            stopTimer()
+            return
+        }
+        for box in subscribers {
+            box.view?.tick()
+        }
+    }
+}
+
 // MARK: - Track list
 
 
@@ -1069,23 +1142,32 @@ func occurrenceOrdinals(for tracks: [Track]) -> [Int] {
 /// 只高亮一处，不再同曲多处同亮。无当前曲返回 nil。
 @MainActor
 func currentOccurrenceOrdinal(queue: [Track]) -> Int? {
+    currentOccurrenceOrdinal(queue: queue, queueKeys: queue.map(\.playbackKey))
+}
+
+/// Keys-precomputed form (perf fix 2.4): probes and the
+/// occurrence count read the key array instead of
+/// constructing playbackKeys per element per body pass.
+@MainActor
+func currentOccurrenceOrdinal(queue: [Track], queueKeys: [String]) -> Int? {
     guard let currentKey = PlayerService.shared.currentTrack?.playbackKey else { return nil }
     let player = PlayerService.shared
     let playingQueue = player.queue
     guard playingQueue.count == queue.count, !queue.isEmpty,
+          queueKeys.count == queue.count,
           player.effectiveOrder.indices.contains(player.currentIndex) else {
         return 1
     }
     let probes = [0, queue.count / 2, queue.count - 1]
-    guard probes.allSatisfy({ playingQueue[$0].playbackKey == queue[$0].playbackKey }) else {
+    guard probes.allSatisfy({ playingQueue[$0].playbackKey == queueKeys[$0] }) else {
         return 1
     }
     let originalIndex = player.effectiveOrder[player.currentIndex]
-    guard queue.indices.contains(originalIndex),
-          queue[originalIndex].playbackKey == currentKey else {
+    guard queueKeys.indices.contains(originalIndex),
+          queueKeys[originalIndex] == currentKey else {
         return 1
     }
-    return queue[0...originalIndex].filter { $0.playbackKey == currentKey }.count
+    return queueKeys[0...originalIndex].filter { $0 == currentKey }.count
 }
 
 struct TrackListView: View {
@@ -1149,138 +1231,221 @@ struct TrackListView: View {
     #endif
     @State private var visibleCount = 0
 
-    /// 派生缓存（build130 长时退化治理）：行 playbackKey
-    /// 数组、出现序标识、可播出现序与专辑 zoom 首行
-    /// 集合原在 body 每次求值时全量重算（千首列表
-    /// 每次发布都付 O(n) 字符串构造与扫描）；改为按
-    /// 派生指纹缓存，指纹不变时 body 只做数组引用。
-    /// 指纹逐曲混入 playbackKey 全部构成字段、专辑
-    /// id 与可播输入（含 privilege 值），中段任意
-    /// 位置替换或可播性翻转都会改变指纹；构成字段
-    /// 直接入哈希，不构造 playbackKey 字符串，千首
-    /// 列表单次指纹仍是无分配的字段扫描。
-    @State private var cachedRowKeys: [String] = []
-    /// 行出现序标识与可播出现序（#137 C4）：与
-    /// cachedRowKeys 同签名缓存，行身份与当前曲
-    /// 高亮都按出现序走。
-    @State private var cachedRowIDs: [String] = []
-    @State private var cachedPlayableOrdinals: [Int] = []
-    @State private var cachedAlbumZoomOffsets: Set<Int> = []
-
     private struct RowRef: Identifiable {
         let offset: Int
         let id: String
     }
 
-    /// 派生指纹（详情页滑动治理）：派生缓存的全部
-    /// 决定项逐曲混入（播放键构成、专辑 id、可播
-    /// 输入含 privilege 值与内嵌 privilege、队列
-    /// 上下文逐曲播放键构成与可播输入、可播全局
-    /// 量），任一决定项变化必改指纹（64 位哈希
-    /// 概率相等，碰撞概率约 2^-64/次比较）；逐曲
-    /// 只做字段哈希与一次 privilege 字典查找，不
-    /// 构造 playbackKey 字符串、不逐曲扫描 LX 选
-    /// 中源。body 以指纹命中走缓存数组，未命中
-    /// 当场算一份保正确，.task 以同指纹为 id
-    /// 刷新缓存。
-    @State private var cachedFingerprint = Int.min
-    /// 枚举行引用与可播队列同缓存：body 不再每次
-    /// 分配 enumerated 数组、过滤全量队列。
-    @State private var cachedRowRefs: [RowRef] = []
-    @State private var cachedPlayableQueue: [Track] = []
-
-    private func derivedFingerprint(for visibleTracks: [Track], flags: PlayabilityFlags) -> Int {
-        var hasher = Hasher()
-        hasher.combine(visibleTracks.count)
-        hasher.combine(registersAlbumZoomSources)
-        hasher.combine(flags.lxSelected)
-        hasher.combine(flags.modeUsesCustom)
-        hasher.combine(flags.isLoggedIn)
-        hasher.combine(flags.vipType)
-        for track in visibleTracks {
-            // playbackKey 构成：来源（source 优先于
-            // sourceMetadata["source"]）、平台曲目 id
-            // （songmid/songId/hash/copyrightId 优先于
-            // 数字 id）、歌名、歌手名序。逐项原样混入。
-            hasher.combine(track.source)
-            hasher.combine(track.sourceMetadata["source"])
-            hasher.combine(track.id)
-            hasher.combine(track.sourceMetadata["songmid"])
-            hasher.combine(track.sourceMetadata["songId"])
-            hasher.combine(track.sourceMetadata["hash"])
-            hasher.combine(track.sourceMetadata["copyrightId"])
-            hasher.combine(track.name)
-            hasher.combine(track.artists.count)
-            for artist in track.artists {
-                hasher.combine(artist.name)
-            }
-            // zoom 首行集合的决定项：专辑 id 序。
-            hasher.combine(track.album.id)
-            // 可播出现序的决定项：曲目自带 fee/
-            // noCopyright/内嵌 privilege 与 privilege
-            // 表值（TrackPrivilege 为 Hashable，整值
-            // 混入，值变化必改指纹）。
-            hasher.combine(track.fee)
-            hasher.combine(track.noCopyright)
-            hasher.combine(track.embeddedPrivilege)
-            hasher.combine(privileges[track.id])
-        }
-        // 队列上下文（可播队列缓存的决定项）：页内
-        // 搜索过滤时展示列表不变而完整队列仍在
-        // 补齐；逐曲混入与可见循环相同的播放键
-        // 构成与可播输入（出现序按 key 计数，key
-        // 变化必改指纹），队列中段变化必改指纹。
-        let queueContext = queueTracks ?? tracks
-        hasher.combine(queueContext.count)
-        for track in queueContext {
-            hasher.combine(track.source)
-            hasher.combine(track.sourceMetadata["source"])
-            hasher.combine(track.id)
-            hasher.combine(track.sourceMetadata["songmid"])
-            hasher.combine(track.sourceMetadata["songId"])
-            hasher.combine(track.sourceMetadata["hash"])
-            hasher.combine(track.sourceMetadata["copyrightId"])
-            hasher.combine(track.name)
-            hasher.combine(track.artists.count)
-            for artist in track.artists {
-                hasher.combine(artist.name)
-            }
-            hasher.combine(track.album.id)
-            hasher.combine(track.fee)
-            hasher.combine(track.noCopyright)
-            hasher.combine(track.embeddedPrivilege)
-            hasher.combine(privileges[track.id])
-        }
-        return hasher.finalize()
+    /// 派生数据（perf fix 2.1–2.4）：行 key、出现序
+    /// 标识、可播出现序、zoom 首行、行引用、可播队列
+    /// 与其 key 数组、碟号，全部由引用型 memo 按廉价
+    /// 版本键缓存。body 每次求值只算版本键（逐曲整
+    /// 数混合 + 五点探针哈希，无字典查找与字符串构
+    /// 造）；版本不变时只读缓存，版本变化时在 body
+    /// 内同步算一次并写入 memo——派生只有一个所有
+    /// 者，不再 body 与 .task 各算一遍。当前曲出现序
+    /// 同入 memo，按 (当前曲 key、播放下标、队列探
+    /// 针、版本键) 缓存。
+    private struct DerivedData {
+        var rowKeys: [String] = []
+        var rowIDs: [String] = []
+        var playableOrdinals: [Int] = []
+        /// 每行截至该行的同 key 可播出现计数（点播
+        /// 定位用，含不可播行的前缀计数）。
+        var playablePrefixOrdinals: [Int] = []
+        var albumZoomOffsets: Set<Int> = []
+        var rowRefs: [RowRef] = []
+        var playableQueue: [Track] = []
+        var playableQueueKeys: [String] = []
+        var discNumbers: [Int] = []
     }
 
-    /// 可播出现序（#137 C4）：每行是同 key 可播出现
-    /// 中的第几处（不可播行为 0），与播放队列的
-    /// 出现序同口径，供当前曲高亮定位。
-    private func playableOrdinals(for visibleTracks: [Track], flags: PlayabilityFlags) -> [Int] {
+    private struct DerivedVersionKey: Equatable {
+        var visibleMix: Int
+        var queueMix: Int
+        var probeHash: Int
+        var privilegesHash: Int
+        var lxSelected: Bool
+        var modeUsesCustom: Bool
+        var isLoggedIn: Bool
+        var vipType: Int
+        var registersAlbumZoomSources: Bool
+        var groupsByDisc: Bool
+        var isAlbumTrackStyle: Bool
+    }
+
+    private final class DerivedMemo {
+        var key: DerivedVersionKey?
+        var data = DerivedData()
+        var ordinalKey: OrdinalKey?
+        var ordinal: Int?
+
+        struct OrdinalKey: Equatable {
+            var currentKey: String
+            var currentIndex: Int
+            var queueCount: Int
+            var probeHash: Int
+            var version: DerivedVersionKey
+        }
+    }
+
+    @State private var derivedMemo = DerivedMemo()
+
+    /// 廉价版本键（perf fix 2.1）：逐曲只做位置加权
+    /// 整数混合（id、歌名字节数、歌手数、专辑 id、
+    /// fee、曲号、碟号字节数、元数据条数），重排、
+    /// 增删、中段替换都会改变混合值；五点探针再对
+    /// 播放键构成与可播输入做全字段哈希，覆盖探针
+    /// 位的元数据变化。原指纹逐曲约 17 次 combine
+    /// 加 5 次字典查找、可见与队列两遍，千首列表
+    /// 每次 body 求值约 3.4 万次 combine；版本键同
+    /// 规模下只是整数运算与十次探针查找。
+    private func derivedVersionKey(
+        visibleTracks: [Track], flags: PlayabilityFlags) -> DerivedVersionKey {
+        func mix(_ list: [Track]) -> Int {
+            var value = list.count
+            for (index, track) in list.enumerated() {
+                var field = track.id &* 31
+                field &+= track.name.utf8.count &* 7
+                field &+= track.artists.count &* 13
+                field &+= track.album.id &* 17
+                field &+= track.fee &* 19
+                field &+= track.trackNo &* 23
+                field &+= (track.disc?.utf8.count ?? -1) &* 29
+                field &+= track.sourceMetadata.count &* 37
+                // Playback-key identity + playability inputs:
+                // a same-shape mid-list swap (same id, same
+                // name length, enriched metadata) must move
+                // the version key or derived rows go stale.
+                field &+= (track.source?.hashValue ?? 0) &* 41
+                field &+= (track.sourceMetadata["songmid"]?.hashValue ?? 0) &* 43
+                field &+= (track.sourceMetadata["songId"]?.hashValue ?? 0) &* 47
+                field &+= (track.sourceMetadata["hash"]?.hashValue ?? 0) &* 53
+                field &+= (track.sourceMetadata["copyrightId"]?.hashValue ?? 0) &* 59
+                field &+= (track.noCopyright ? 1 : 0) &* 61
+                field &+= (track.embeddedPrivilege?.hashValue ?? 0) &* 67
+                value = value &* 131 &+ field &* (index + 1)
+            }
+            return value
+        }
+        var probeHasher = Hasher()
+        func probes(_ list: [Track]) {
+            guard !list.isEmpty else { return }
+            let positions = [0, list.count / 4, list.count / 2,
+                             (list.count * 3) / 4, list.count - 1]
+            for position in positions {
+                let track = list[position]
+                probeHasher.combine(track.source)
+                probeHasher.combine(track.sourceMetadata["source"])
+                probeHasher.combine(track.id)
+                probeHasher.combine(track.sourceMetadata["songmid"])
+                probeHasher.combine(track.sourceMetadata["songId"])
+                probeHasher.combine(track.sourceMetadata["hash"])
+                probeHasher.combine(track.sourceMetadata["copyrightId"])
+                probeHasher.combine(track.name)
+                probeHasher.combine(track.artists.count)
+                for artist in track.artists {
+                    probeHasher.combine(artist.name)
+                }
+                probeHasher.combine(track.album.id)
+                probeHasher.combine(track.fee)
+                probeHasher.combine(track.noCopyright)
+                probeHasher.combine(track.embeddedPrivilege)
+                probeHasher.combine(track.trackNo)
+                probeHasher.combine(track.disc)
+                probeHasher.combine(privileges[track.id])
+            }
+        }
+        let queueContext = queueTracks ?? tracks
+        probes(visibleTracks)
+        probes(queueContext)
+        var privilegesHasher = Hasher()
+        privilegesHasher.combine(privileges.count)
+        for (id, privilege) in privileges {
+            privilegesHasher.combine(id)
+            privilegesHasher.combine(privilege)
+        }
+        return DerivedVersionKey(
+            visibleMix: mix(visibleTracks),
+            queueMix: mix(queueContext),
+            probeHash: probeHasher.finalize(),
+            privilegesHash: privilegesHasher.finalize(),
+            lxSelected: flags.lxSelected,
+            modeUsesCustom: flags.modeUsesCustom,
+            isLoggedIn: flags.isLoggedIn,
+            vipType: flags.vipType,
+            registersAlbumZoomSources: registersAlbumZoomSources,
+            groupsByDisc: groupsByDisc,
+            isAlbumTrackStyle: style == .albumTrack)
+    }
+
+    /// 派生计算单所有者（perf fix 2.2）：版本变化时
+    /// 算一次并写入 memo，body 与 .task 不再各算一
+    /// 遍。行 key 只构造一次，出现序、可播出现序与
+    /// 前缀计数同遍产出；碟号（2.3）与可播队列 key
+    /// 数组同入缓存。
+    private func computeDerived(
+        visibleTracks: [Track], flags: PlayabilityFlags) -> DerivedData {
+        var data = DerivedData()
+        data.rowKeys = visibleTracks.map(\.playbackKey)
         var counts: [String: Int] = [:]
-        return visibleTracks.map { track in
-            guard playability(of: track, flags: flags) == .playable else { return 0 }
-            let key = track.playbackKey
+        var playableCounts: [String: Int] = [:]
+        data.rowIDs.reserveCapacity(visibleTracks.count)
+        data.playableOrdinals.reserveCapacity(visibleTracks.count)
+        data.playablePrefixOrdinals.reserveCapacity(visibleTracks.count)
+        for (index, track) in visibleTracks.enumerated() {
+            let key = data.rowKeys[index]
             let ordinal = (counts[key] ?? 0) + 1
             counts[key] = ordinal
-            return ordinal
+            data.rowIDs.append("\(key)#\(ordinal)")
+            if playability(of: track, flags: flags) == .playable {
+                let playableOrdinal = (playableCounts[key] ?? 0) + 1
+                playableCounts[key] = playableOrdinal
+                data.playableOrdinals.append(playableOrdinal)
+            } else {
+                data.playableOrdinals.append(0)
+            }
+            data.playablePrefixOrdinals.append(playableCounts[key] ?? 0)
         }
-    }
-
-    private func refreshDerivedCache() {
-        let visibleTracks = displayedTracks
-        let flags = playabilityFlags
-        cachedRowKeys = visibleTracks.map(\.playbackKey)
-        cachedRowIDs = occurrenceRowIDs(for: visibleTracks)
-        cachedPlayableOrdinals = playableOrdinals(for: visibleTracks, flags: flags)
-        cachedAlbumZoomOffsets = registersAlbumZoomSources
+        data.albumZoomOffsets = registersAlbumZoomSources
             ? Self.firstAlbumRowOffsets(visibleTracks) : []
-        cachedRowRefs = cachedRowIDs.enumerated().map { RowRef(offset: $0.offset, id: $0.element) }
-        cachedPlayableQueue = (queueTracks ?? tracks).filter {
+        data.rowRefs = data.rowIDs.enumerated().map {
+            RowRef(offset: $0.offset, id: $0.element)
+        }
+        data.playableQueue = (queueTracks ?? tracks).filter {
             playability(of: $0, flags: flags) == .playable
         }
-        cachedFingerprint = derivedFingerprint(for: visibleTracks, flags: flags)
+        data.playableQueueKeys = data.playableQueue.map(\.playbackKey)
+        data.discNumbers = groupsByDisc && style == .albumTrack
+            ? displayedDiscNumbers(visibleTracks: visibleTracks) : []
+        return data
+    }
+
+    /// 当前曲出现序 memo（perf fix 2.4）：只随当前曲、
+    /// 播放下标、队列探针与派生版本变化，body 求值
+    /// 不再线性构造 playbackKey。
+    private func memoizedCurrentOrdinal(
+        derived: DerivedData, versionKey: DerivedVersionKey) -> Int? {
+        guard let currentKey = player.currentTrack?.playbackKey else { return nil }
+        var probeHasher = Hasher()
+        probeHasher.combine(player.queue.count)
+        if !player.queue.isEmpty {
+            for position in [0, player.queue.count / 2, player.queue.count - 1] {
+                probeHasher.combine(player.queue[position].playbackKey)
+            }
+        }
+        let key = DerivedMemo.OrdinalKey(
+            currentKey: currentKey,
+            currentIndex: player.currentIndex,
+            queueCount: player.queue.count,
+            probeHash: probeHasher.finalize(),
+            version: versionKey)
+        if derivedMemo.ordinalKey == key { return derivedMemo.ordinal }
+        let ordinal = currentOccurrenceOrdinal(
+            queue: derived.playableQueue, queueKeys: derived.playableQueueKeys)
+        derivedMemo.ordinalKey = key
+        derivedMemo.ordinal = ordinal
+        return ordinal
     }
 
     private var displayedTracks: [Track] {
@@ -1367,12 +1532,18 @@ struct TrackListView: View {
     }
 
     var body: some View {
-        // 展示列表、可播全局量与派生指纹在 body 顶层
-        // 算一次，行区与 .task(id:) 共用，不再各算
-        // 一遍（详情页滑动治理）。
+        // 派生数据按廉价版本键走 memo（perf fix
+        // 2.1–2.4）：版本不变时 body 只读缓存，版本
+        // 变化时在此算一次并写入 memo。
         let visibleTracks = displayedTracks
         let flags = playabilityFlags
-        let fingerprint = derivedFingerprint(for: visibleTracks, flags: flags)
+        let versionKey = derivedVersionKey(visibleTracks: visibleTracks, flags: flags)
+        if derivedMemo.key != versionKey {
+            derivedMemo.data = computeDerived(visibleTracks: visibleTracks, flags: flags)
+            derivedMemo.key = versionKey
+            derivedMemo.ordinalKey = nil
+        }
+        let derived = derivedMemo.data
         // 根容器改 LazyVStack 直挂（审计 #6）：汇总行与歌曲
         // 行同栈懒加载，不再 VStack 包 LazyVStack 打折。
         LazyVStack(spacing: Theme.Spacing.micro) {
@@ -1413,34 +1584,18 @@ struct TrackListView: View {
             let currentKey = player.currentTrack?.playbackKey
             let playingCurrent = player.isPlaying && !player.showNowPlaying
             let currentServedQuality = player.servedQuality
-            // 派生缓存（build130 + 详情页滑动治理）：
-            // 指纹命中走缓存数组（枚举行引用与可播
-            // 队列同缓存，body 不再分配 enumerated
-            // 数组、不再过滤全量队列）；未命中（首帧/
-            // 列表刚变）当场算一份保正确，.task(id:
-            // 指纹) 随后刷新缓存。
-            let cacheHit = fingerprint == cachedFingerprint
-                && cachedRowKeys.count == visibleTracks.count
-                && cachedRowIDs.count == visibleTracks.count
-                && cachedPlayableOrdinals.count == visibleTracks.count
-                && cachedRowRefs.count == visibleTracks.count
-            let rowKeys = cacheHit ? cachedRowKeys : visibleTracks.map(\.playbackKey)
-            let rowIDs = cacheHit ? cachedRowIDs : occurrenceRowIDs(for: visibleTracks)
-            let rowPlayableOrdinals = cacheHit ? cachedPlayableOrdinals
-                : playableOrdinals(for: visibleTracks, flags: flags)
-            let albumZoomOffsets = cacheHit ? cachedAlbumZoomOffsets
-                : (registersAlbumZoomSources ? Self.firstAlbumRowOffsets(visibleTracks) : [])
-            let rowRefs = cacheHit ? cachedRowRefs
-                : rowIDs.enumerated().map { RowRef(offset: $0.offset, id: $0.element) }
+            let rowKeys = derived.rowKeys
+            let rowPlayableOrdinals = derived.playableOrdinals
+            let albumZoomOffsets = derived.albumZoomOffsets
+            let rowRefs = derived.rowRefs
             // 当前曲出现序（#137 C4）：高亮只落在真正
             // 正在播的那一处出现，重复曲目不再多处同亮。
-            let currentOrdinal = currentOccurrenceOrdinal(
-                queue: cacheHit ? cachedPlayableQueue : playableQueueTracks)
-            // 分碟（#138 C5）：碟号按完整上下文曲目表
-            // 计算再映射到展示行（页内搜索过滤后碟号
-            // 不漂移）；多碟才插标题行。
-            let discNumbers = groupsByDisc && style == .albumTrack
-                ? displayedDiscNumbers(visibleTracks: visibleTracks) : []
+            let currentOrdinal = memoizedCurrentOrdinal(
+                derived: derived, versionKey: versionKey)
+            // 分碟（#138 C5）：碟号已随派生缓存（按完
+            // 整上下文曲目表计算再映射到展示行，页内
+            // 搜索过滤后碟号不漂移）；多碟才插标题行。
+            let discNumbers = derived.discNumbers
             let isMultiDisc = Set(discNumbers).count > 1
                 || (discNumbers.max() ?? 1) > 1
             // 行身份用出现序标识（#137 C4）：旧写法以
@@ -1504,8 +1659,9 @@ struct TrackListView: View {
                         allowsSwipeActions: allowsSwipeActions && selectedTrackKeys == nil,
                         onToggleFavorite: { toggleTrackFavoriteWithToast(track) }
                     ) {
-                        player.play(tracks: playableQueueTracks, source: source,
-                                    startAtIndex: queueStartIndex(forDisplayIndex: index),
+                        player.play(tracks: derived.playableQueue, source: source,
+                                    startAtIndex: queueStartIndex(
+                                        forDisplayIndex: index, derived: derived),
                                     context: context)
                     }
                     .equatable()
@@ -1540,12 +1696,6 @@ struct TrackListView: View {
                                            max(visibleCount, progressiveBatchSize) + progressiveBatchSize)
                     }
             }
-        }
-        .task(id: fingerprint) {
-            // 派生缓存刷新（build130）：指纹变化时
-            // 重算行 key、zoom 首行集合与可播队列，
-            // body 后续求值走缓存。
-            refreshDerivedCache()
         }
         .task(id: progressiveGrowthKey) {
             // 封面预取窗口（审计 #5d）：首批与下一批行封面
@@ -1640,33 +1790,30 @@ struct TrackListView: View {
         ImageCache.prefetch(urls: urls, maxPixelSize: 160)
     }
 
-    /// The queue a row tap builds: the full context list (or
-    /// the display list when no separate context was passed),
-    /// minus unplayable tracks — the same playability filter
-    /// the queue always went through.
-    private var playableQueueTracks: [Track] {
-        let flags = playabilityFlags
-        return (queueTracks ?? tracks).filter { playability(of: $0, flags: flags) == .playable }
-    }
-
     /// Maps a tapped display row to its occurrence in the
-    /// playable queue. Occurrences are counted by playbackKey
-    /// in display order; a filter matches every occurrence of
-    /// a key or none (its predicates read the same fields the
-    /// key is built from), so the display ordinal equals the
-    /// queue ordinal even under an active search filter.
-    private func queueStartIndex(forDisplayIndex index: Int) -> Int? {
-        let flags = playabilityFlags
-        let queue = playableQueueTracks
-        guard tracks.indices.contains(index), !queue.isEmpty else { return nil }
-        let key = tracks[index].playbackKey
-        var ordinal = 0
-        for displayIndex in 0...index
-        where tracks[displayIndex].playbackKey == key
-            && playability(of: tracks[displayIndex], flags: flags) == .playable {
-            ordinal += 1
+    /// playable queue, from the derived cache (perf fix
+    /// 2.2): the row key and its playable prefix ordinal
+    /// come from the memo, and the queue scan compares
+    /// cached keys — a tap constructs no playbackKeys and
+    /// re-filters nothing. Occurrences are counted by
+    /// playbackKey in display order; a filter matches
+    /// every occurrence of a key or none (its predicates
+    /// read the same fields the key is built from), so
+    /// the display ordinal equals the queue ordinal even
+    /// under an active search filter.
+    private func queueStartIndex(forDisplayIndex index: Int,
+                                 derived: DerivedData) -> Int? {
+        guard derived.rowKeys.indices.contains(index),
+              !derived.playableQueue.isEmpty else { return nil }
+        let key = derived.rowKeys[index]
+        let ordinal = derived.playablePrefixOrdinals[index]
+        var seen = 0
+        for (queueIndex, queueKey) in derived.playableQueueKeys.enumerated()
+        where queueKey == key {
+            seen += 1
+            if seen == ordinal { return queueIndex }
         }
-        return queueOccurrenceIndex(queue: queue, key: key, ordinal: ordinal)
+        return derived.playableQueueKeys.firstIndex(of: key) ?? 0
     }
 
     /// 可播判定全局量（详情页滑动治理）：LX 选中源

@@ -1,4 +1,68 @@
-﻿import SwiftUI
+import Observation
+import SwiftUI
+
+// MARK: - Shared cover rotation phase
+
+/// One 4 s phase clock for every rotating cover (heat
+/// fix H05): home cards and imported-playlist cells used
+/// to run one sleep loop per grid cell. Views retain the
+/// clock while visible and read `phase`; a single timer
+/// advances the phase for all of them, and it stops in
+/// the background or when nothing retains it.
+@MainActor
+@Observable
+final class CoverRotationClock {
+    static let shared = CoverRotationClock()
+
+    private(set) var phase = 0
+
+    @ObservationIgnored private var retainCount = 0
+    @ObservationIgnored private var timer: Timer?
+    #if os(iOS)
+    @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
+    #endif
+
+    private init() {
+        #if os(iOS)
+        let center = NotificationCenter.default
+        lifecycleObservers.append(center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stopTimer() }
+        })
+        lifecycleObservers.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.startTimerIfNeeded() }
+        })
+        #endif
+    }
+
+    func retain() {
+        retainCount += 1
+        startTimerIfNeeded()
+    }
+
+    func release() {
+        retainCount = max(0, retainCount - 1)
+        if retainCount == 0 { stopTimer() }
+    }
+
+    private func startTimerIfNeeded() {
+        guard timer == nil, retainCount > 0 else { return }
+        let timer = Timer(timeInterval: 4, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.phase += 1 }
+        }
+        timer.tolerance = 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
 
 // MARK: - Skeletons
 

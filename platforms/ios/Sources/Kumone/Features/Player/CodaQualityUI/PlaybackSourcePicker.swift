@@ -187,12 +187,68 @@ struct PlaybackSourcePicker: View {
         var preference: Int
     }
 
+    /// bestChoice memo (perf fix 2.17): the candidate scan
+    /// ran on every access — header, best section and
+    /// every option row, per body pass, while search
+    /// answers stream in. The memo keys on a cheap hash
+    /// of everything the scan reads; unchanged inputs
+    /// return the cached candidate.
+    private final class BestChoiceMemo {
+        var key: Int?
+        var value: BestCandidate?
+    }
+
+    @State private var bestChoiceMemo = BestChoiceMemo()
+
+    private var bestChoiceCacheKey: Int {
+        var hasher = Hasher()
+        func combineOptions(_ options: [SourceQualityOption]) {
+            hasher.combine(options.count)
+            for option in options {
+                hasher.combine(option.id)
+                hasher.combine(option.effectiveQuality.rawValue)
+                hasher.combine(option.available)
+                hasher.combine(option.sourceID.rawValue)
+            }
+        }
+        combineOptions(localOptions)
+        switch officialState {
+        case .loaded(let result): combineOptions(result.options)
+        case .loading: hasher.combine(1)
+        case .restricted: hasher.combine(2)
+        case .failed: hasher.combine(3)
+        }
+        for id in platformIDs {
+            hasher.combine(id.rawValue)
+            switch platformStates[id] ?? .loading {
+            case .loaded(let result): combineOptions(result.options)
+            case .loading: hasher.combine(1)
+            case .restricted: hasher.combine(2)
+            case .failed: hasher.combine(3)
+            }
+        }
+        hasher.combine(search?.bestPin)
+        hasher.combine(current.servingSourceID?.rawValue)
+        hasher.combine(current.quality?.rawValue)
+        hasher.combine(current.servingPin)
+        return hasher.finalize()
+    }
+
     private var isComparing: Bool {
         if case .loading = officialState { return true }
         return platformStates.values.contains { $0 == .loading }
     }
 
     private var bestChoice: BestCandidate? {
+        let key = bestChoiceCacheKey
+        if bestChoiceMemo.key == key { return bestChoiceMemo.value }
+        let value = computeBestChoice()
+        bestChoiceMemo.key = key
+        bestChoiceMemo.value = value
+        return value
+    }
+
+    private func computeBestChoice() -> BestCandidate? {
         var candidates: [BestCandidate] = []
         for option in localOptions {
             candidates.append(BestCandidate(
@@ -203,12 +259,14 @@ struct PlaybackSourcePicker: View {
                 preference: Self.preference(option.effectiveQuality)))
         }
         if case .loaded(let result) = officialState {
+            // The origin query is built once, not per option.
+            let origin = AudioSourceQuery(track: track).origin
             for option in result.options where option.available {
                 candidates.append(BestCandidate(
                     choice: .official(option.quality),
                     quality: option.effectiveQuality,
-                    label: "\(AudioSourceQuery(track: track).origin?.displayName ?? "官方") · \(option.title)",
-                    isCurrent: current.servingSourceID == AudioSourceQuery(track: track).origin
+                    label: "\(origin?.displayName ?? "官方") · \(option.title)",
+                    isCurrent: current.servingSourceID == origin
                         && current.quality == option.effectiveQuality,
                     preference: Self.preference(option.effectiveQuality)))
             }

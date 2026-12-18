@@ -78,7 +78,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
     }
 
     static let maximumScriptSize = 5 * 1024 * 1024
-    private static let log = Logger(subsystem: "cyanic.custom-source", category: "store")
+    private nonisolated static let log = Logger(subsystem: "cyanic.custom-source", category: "store")
 
     @Published private(set) var sources: [CodaChainCustomSource] = []
     @Published private(set) var statuses: [String: Status] = [:]
@@ -92,22 +92,156 @@ final class CodaChainCustomSourceStore: ObservableObject {
     /// Finishes only once the runtime is registered, so every waiter can use it.
     private var loading: [String: (token: UUID, task: Task<LXScriptRuntime.Capabilities, Error>)] = [:]
     private let fileURL: URL
+    /// Split storage (perf fix 1.2): `index.json` holds the
+    /// metadata (kilobytes, read synchronously in init) and
+    /// each script lives in `scripts/<id>.js`, read on demand
+    /// in the background when its host first loads. The old
+    /// single `sources.json` (scripts inline, megabytes) is
+    /// kept untouched as a fallback and decoded in the
+    /// background once, on the first launch after the split.
+    private let indexURL: URL
+    private let scriptsDirectory: URL
+    /// Sources whose script text is in memory.
+    private var loadedScriptIDs: Set<String> = []
+    /// Sources whose script file still needs writing.
+    private var dirtyScriptIDs: Set<String> = []
+    /// The one-time background decode of the pre-split file.
+    private var initialLoadTask: Task<Void, Never>?
+    /// Pending debounced save (perf fix 1.1).
+    private var saveTask: Task<Void, Never>?
+
+    /// The on-disk metadata shape: everything but the script.
+    private struct StoredMetadata: Codable, Sendable {
+        let id: String
+        var name: String
+        var summary: String
+        var version: String
+        var author: String
+        var homepage: String
+        var sourceURL: String?
+        var isEnabled: Bool
+        var importedAt: Date
+        var capabilities: [String: [String]]?
+
+        init(_ source: CodaChainCustomSource) {
+            id = source.id
+            name = source.name
+            summary = source.summary
+            version = source.version
+            author = source.author
+            homepage = source.homepage
+            sourceURL = source.sourceURL
+            isEnabled = source.isEnabled
+            importedAt = source.importedAt
+            capabilities = source.capabilities
+        }
+
+        var source: CodaChainCustomSource {
+            CodaChainCustomSource(
+                id: id, name: name, summary: summary, version: version,
+                author: author, homepage: homepage, script: "",
+                sourceURL: sourceURL, isEnabled: isEnabled,
+                importedAt: importedAt, capabilities: capabilities)
+        }
+    }
 
     init(fileURL: URL = CodaChainCustomSourceStore.defaultFileURL) {
         self.fileURL = fileURL
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            if let data = try? Data(contentsOf: fileURL),
-               let stored = try? JSONDecoder().decode([CodaChainCustomSource].self, from: data) {
-                sources = Self.enabledFirst(stored)
+        let directory = fileURL.deletingLastPathComponent()
+        indexURL = directory.appendingPathComponent("index.json")
+        scriptsDirectory = directory.appendingPathComponent("scripts", isDirectory: true)
+        if let data = try? Data(contentsOf: indexURL),
+           let stored = try? JSONDecoder().decode([StoredMetadata].self, from: data) {
+            // Steady state: metadata only, scripts stay on
+            // disk until a host needs them.
+            sources = Self.enabledFirst(stored.map(\.source))
+        } else {
+            // Pre-split install (or first launch): decode
+            // the old file off the main actor, then publish
+            // and write the split layout. Host loads wait
+            // for this through `waitForInitialLoad`.
+            initialLoadTask = Task { [weak self] in
+                await self?.loadLegacyInBackground()
             }
-        } else if let migrated = Self.migrateLegacySources() {
-            sources = migrated
-            save()
+        }
+    }
+
+    /// One-time background decode of the pre-split storage
+    /// (`sources.json`, else the retired LX store's file).
+    private func loadLegacyInBackground() async {
+        let legacyURL = fileURL
+        let decoded: (sources: [CodaChainCustomSource], fromRetiredStore: Bool)? =
+            await Task.detached(priority: .utility) {
+                if let data = try? Data(contentsOf: legacyURL),
+                   let stored = try? JSONDecoder().decode(
+                    [CodaChainCustomSource].self, from: data) {
+                    return (Self.enabledFirst(stored), false)
+                }
+                if let migrated = Self.migrateLegacySources() {
+                    return (migrated, true)
+                }
+                return nil
+            }.value
+        initialLoadTask = nil
+        guard let decoded else { return }
+        // An import may have landed while decoding: in-memory
+        // sources win by id and by name, decoded ones fill in.
+        let existingIDs = Set(sources.map(\.id))
+        let existingNames = Set(sources.map(\.name))
+        let filling = decoded.sources.filter {
+            !existingIDs.contains($0.id) && !existingNames.contains($0.name)
+        }
+        sources = Self.enabledFirst(sources + filling)
+        loadedScriptIDs.formUnion(filling.map(\.id))
+        dirtyScriptIDs.formUnion(filling.map(\.id))
+        save()
+        if decoded.fromRetiredStore {
             DiagnosticLogStore.shared.append(
                 level: .info, category: "LX 音源",
                 message: "旧音源已迁移到自定义源管理",
-                detail: "共 \(migrated.count) 个，其中启用 \(migrated.filter(\.isEnabled).count) 个；旧文件保留未删", runCategory: .source)
+                detail: "共 \(decoded.sources.count) 个，其中启用 \(decoded.sources.filter(\.isEnabled).count) 个；旧文件保留未删", runCategory: .source)
         }
+    }
+
+    /// True while the launch-time script decode is still
+    /// running; readyHosts counts it as loading so a cold
+    /// start does not read an empty source list as "no
+    /// custom sources".
+    var initialLoadInFlight: Bool { initialLoadTask != nil }
+
+    private func waitForInitialLoad() async {
+        await initialLoadTask?.value
+    }
+
+    /// Loads one source's script text from its file, in the
+    /// background, the first time its host is needed.
+    private func ensureScriptLoaded(_ id: String) async {
+        guard !loadedScriptIDs.contains(id),
+              sources.contains(where: { $0.id == id }) else { return }
+        let url = scriptsDirectory.appendingPathComponent(
+            Self.scriptFileName(for: id))
+        let text = await Task.detached(priority: .utility) {
+            try? String(contentsOf: url, encoding: .utf8)
+        }.value
+        guard let text, let index = sources.firstIndex(where: { $0.id == id })
+        else { return }
+        sources[index].script = text
+        loadedScriptIDs.insert(id)
+    }
+
+    /// Deterministic per-source script file name: sanitized
+    /// id plus a hash suffix so distinct ids never collide.
+    private nonisolated static func scriptFileName(for id: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in id.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        let sanitized = id.unicodeScalars.map { scalar -> Character in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_"
+                ? Character(scalar) : "_"
+        }
+        return "\(String(sanitized.prefix(48)))-\(String(hash, radix: 16)).js"
     }
 
     private nonisolated static var defaultFileURL: URL {
@@ -124,7 +258,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
     }
 
     /// Enabled sources first, each group keeping its relative order.
-    private static func enabledFirst(_ sources: [CodaChainCustomSource]) -> [CodaChainCustomSource] {
+    private nonisolated static func enabledFirst(_ sources: [CodaChainCustomSource]) -> [CodaChainCustomSource] {
         sources.filter(\.isEnabled) + sources.filter { !$0.isEnabled }
     }
 
@@ -156,7 +290,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
     /// interleaved position is not kept. The legacy file stays on
     /// disk as a fallback. Returns nil when there is nothing to
     /// migrate (no legacy file, or it does not decode).
-    private static func migrateLegacySources() -> [CodaChainCustomSource]? {
+    private nonisolated static func migrateLegacySources() -> [CodaChainCustomSource]? {
         let legacyURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("EchoMusic", isDirectory: true)
             .appendingPathComponent("lx-sources.json")
@@ -293,6 +427,8 @@ final class CodaChainCustomSourceStore: ObservableObject {
             sources.append(source)
         }
         sources = Self.enabledFirst(sources)
+        loadedScriptIDs.insert(source.id)
+        dirtyScriptIDs.insert(source.id)
         unload(source.id)
         save()
         return source
@@ -387,8 +523,15 @@ final class CodaChainCustomSourceStore: ObservableObject {
         }
         unload(id)
         sources.removeAll { $0.id == id }
+        loadedScriptIDs.remove(id)
+        dirtyScriptIDs.remove(id)
         statuses[id] = nil
         updateNotices[id] = nil
+        let scriptURL = scriptsDirectory.appendingPathComponent(
+            Self.scriptFileName(for: id))
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: scriptURL)
+        }
         save()
     }
 
@@ -403,6 +546,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
 
     /// Loads every enabled script so the settings page can show what each offers.
     func loadEnabled() async {
+        await waitForInitialLoad()
         await withTaskGroup(of: Void.self) { group in
             for source in enabledSources where runtimes[source.id] == nil && loading[source.id] == nil {
                 group.addTask { _ = try? await self.capabilities(of: source.id) }
@@ -454,7 +598,20 @@ final class CodaChainCustomSourceStore: ObservableObject {
     @discardableResult
     private func capabilities(of id: String) async throws -> LXScriptRuntime.Capabilities {
         if let pending = loading[id] { return try await pending.task.value }
-        guard let source = sources.first(where: { $0.id == id }) else { throw LXScriptRuntime.RuntimeError.notLoaded }
+        // Mark loading before the awaits below: readyHosts
+        // polls statuses, and an idle status during the
+        // initial-load/script-read window read as "not
+        // loading" and returned no hosts at cold start.
+        if statuses[id] == nil || statuses[id] == .idle { statuses[id] = .loading }
+        await waitForInitialLoad()
+        await ensureScriptLoaded(id)
+        // Re-check after the awaits: a concurrent caller may
+        // have started the load while this one waited.
+        if let pending = loading[id] { return try await pending.task.value }
+        guard let source = sources.first(where: { $0.id == id }) else {
+            if statuses[id] == .loading { statuses[id] = .idle }
+            throw LXScriptRuntime.RuntimeError.notLoaded
+        }
         if runtimes[id] != nil { return source.capabilities ?? [:] }
 
         let runtime = LXScriptRuntime(name: source.name)
@@ -517,7 +674,10 @@ final class CodaChainCustomSourceStore: ObservableObject {
             }
             if let index = sources.firstIndex(where: { $0.id == id }), sources[index].capabilities != capabilities {
                 sources[index].capabilities = capabilities
-                save()
+                // Capability write-backs only touch the
+                // metadata index; they coalesce for 2 s
+                // instead of rewriting on every script load.
+                scheduleSave(after: .seconds(2))
             }
             return capabilities
         } catch {
@@ -545,12 +705,55 @@ final class CodaChainCustomSourceStore: ObservableObject {
         updateNotices[id] = nil
     }
 
+    /// Structural saves coalesce briefly, then write off
+    /// the main actor (perf fix 1.1): the metadata index
+    /// (kilobytes) plus only the script files that changed.
+    /// The old save encoded every script on the main actor
+    /// — megabytes per capability landing.
     private func save() {
-        do {
-            let data = try JSONEncoder().encode(sources)
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            Self.log.error("save error=\(error.localizedDescription, privacy: .public)")
+        scheduleSave(after: .milliseconds(300))
+    }
+
+    private func scheduleSave(after delay: Duration) {
+        saveTask?.cancel()
+        let metadata = sources.map(StoredMetadata.init)
+        let dirtyScripts: [String: String] = Dictionary(
+            sources
+                .filter { dirtyScriptIDs.contains($0.id) }
+                .map { ($0.id, $0.script) },
+            uniquingKeysWith: { _, new in new })
+        let indexURL = indexURL
+        let scriptsDirectory = scriptsDirectory
+        saveTask = Task.detached(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            do {
+                if !dirtyScripts.isEmpty {
+                    try FileManager.default.createDirectory(
+                        at: scriptsDirectory, withIntermediateDirectories: true)
+                    for (id, script) in dirtyScripts {
+                        let url = scriptsDirectory.appendingPathComponent(
+                            Self.scriptFileName(for: id))
+                        try Data(script.utf8).write(to: url, options: .atomic)
+                    }
+                }
+                let data = try JSONEncoder().encode(metadata)
+                try data.write(to: indexURL, options: .atomic)
+            } catch {
+                Self.log.error("save error=\(error.localizedDescription, privacy: .public)")
+                return
+            }
+            await self?.markScriptsWritten(dirtyScripts)
+        }
+    }
+
+    /// Clears dirty marks for scripts whose in-memory text
+    /// still matches what was written (a newer edit during
+    /// the write keeps its dirty mark for the next save).
+    private func markScriptsWritten(_ written: [String: String]) {
+        for (id, script) in written
+        where sources.first(where: { $0.id == id })?.script == script {
+            dirtyScriptIDs.remove(id)
         }
     }
 

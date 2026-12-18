@@ -25,10 +25,27 @@ final class CodaChainCacheBridge {
 
     // MARK: - Local sources
 
+    /// Measured tier per cache file (perf fix 1.5): cache
+    /// files are immutable (UUID names), so the file-header
+    /// tier read runs once per file instead of once per
+    /// resolve. Keyed by file name + byte count.
+    private var measuredLevels: [String: AudioQuality?] = [:]
+
+    private func measuredLevel(for entry: MusicCacheManager.Entry,
+                               url: URL, reported: AudioQuality?) -> AudioQuality? {
+        let key = "\(entry.fileName)|\(entry.byteCount)"
+        if let cached = measuredLevels[key] { return cached }
+        let measured = CodaChainAudioQualityCheck.localLevel(url: url, reported: reported)
+        if measuredLevels.count > 1024 { measuredLevels.removeAll() }
+        measuredLevels.updateValue(measured, forKey: key)
+        return measured
+    }
+
     /// The downloaded file as a local stream, when the track has one.
     func downloadedSource(for track: Track) async -> AudioSourceStream? {
-        guard let record = DownloadManager.shared.record(for: track),
-              FileManager.default.fileExists(atPath: record.fileURL.path) else {
+        // record(for:) carries the file-presence cache
+        // (perf fix 1.6); a second stat here would defeat it.
+        guard let record = DownloadManager.shared.record(for: track) else {
             return nil
         }
         let tier = AudioQuality(lxType: record.quality)
@@ -163,14 +180,15 @@ extension CodaChainCacheBridge {
                 cachedFrom: nil, cachedQuality: nil, entry: nil))
         }
         var bestCached: LocalCopy?
-        for tier in AudioQuality.tiersLowToHigh {
-            guard let entry = await cachedEntry(for: track, requestedQuality: tier)
-            else { continue }
+        // One index lookup returns every stored tier (perf
+        // fix 1.5); the eight-tier probe loop is gone.
+        let cachedEntries = await MusicCacheManager.shared.entries(
+            playbackKey: track.playbackKey)
+        for entry in cachedEntries {
             let url = MusicCacheManager.shared.fileURL(for: entry)
             let reported = AudioQuality(lxType: entry.servedQuality ?? "")
                 ?? AudioQuality(rawValue: entry.quality)
-            let measured = CodaChainAudioQualityCheck.localLevel(
-                url: url, reported: reported)
+            let measured = measuredLevel(for: entry, url: url, reported: reported)
             let stream = AudioSourceStream(
                 url: url, quality: measured,
                 qualityToken: entry.servedQuality ?? measured?.lxType,

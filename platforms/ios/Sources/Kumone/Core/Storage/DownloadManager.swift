@@ -43,6 +43,37 @@ final class DownloadManager: NSObject {
     private func rebuildRecordIndex() {
         recordIndex = Dictionary(records.map { ($0.id, $0) },
                                  uniquingKeysWith: { first, _ in first })
+        // Records only enter `records` after their file is
+        // on disk (manifest load filters missing files,
+        // download completion inserts after the move), so
+        // presence seeds as true; the 60 s re-stat in
+        // `fileExists(for:)` covers external deletion.
+        let now = ProcessInfo.processInfo.systemUptime
+        for record in records where filePresence[record.fileName] == nil {
+            filePresence[record.fileName] = (true, now)
+        }
+    }
+
+    /// File-presence cache (perf fix 1.6): `record(for:)`
+    /// used to stat the file on every hit. Presence is
+    /// known at load (the manifest load filters missing
+    /// files) and at download completion (the record is
+    /// inserted after the file lands), so hits trust the
+    /// cache; an entry older than 60 s re-stats once, and
+    /// delete/load invalidate explicitly.
+    @ObservationIgnored private var filePresence:
+        [String: (exists: Bool, checkedAt: TimeInterval)] = [:]
+    private static let presenceLifetime: TimeInterval = 60
+
+    private func fileExists(for record: Record) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = filePresence[record.fileName],
+           now - cached.checkedAt < Self.presenceLifetime {
+            return cached.exists
+        }
+        let exists = FileManager.default.fileExists(atPath: record.fileURL.path)
+        filePresence[record.fileName] = (exists, now)
+        return exists
     }
     private(set) var activeDownloads: [String: ActiveDownload] = [:]
     /// False until the download manifest has been read and
@@ -135,17 +166,24 @@ final class DownloadManager: NSObject {
     }
 
     func record(for track: Track) -> Record? {
+        record(forPlaybackKey: track.normalizedForLXPlayback().playbackKey)
+    }
+
+    /// Key-based lookup for callers already holding the
+    /// normalized playback key (perf fix 1.6): skips the
+    /// normalize+key construction and, on a fresh presence
+    /// entry, the file stat.
+    func record(forPlaybackKey key: String) -> Record? {
         ensureLoaded()
-        let key = track.normalizedForLXPlayback().playbackKey
         if let indexed = recordIndex[key] {
-            if FileManager.default.fileExists(atPath: indexed.fileURL.path) {
+            if fileExists(for: indexed) {
                 return indexed
             }
             // 索引首条文件缺失（同 id 重复下载的旧
             // 记录）：回退同 id 找文件仍在的一条，
             // 与原线性 first 语义一致。
             return records.first {
-                $0.id == key && FileManager.default.fileExists(atPath: $0.fileURL.path)
+                $0.id == key && fileExists(for: $0)
             }
         }
         return nil
@@ -241,9 +279,20 @@ final class DownloadManager: NSObject {
                 if let decryptor = resource.decryptor {
                     // An encrypted download is stored decrypted
                     // (the key trailer is kept, as Coda keeps it).
-                    _ = try CodaChainEncryptedAudio.decryptFile(
-                        temporaryURL, to: destination, decryptor: decryptor,
-                        keepsTrailer: true)
+                    // The whole-file decrypt runs detached (perf
+                    // fix 5.9), mirroring the playback path: on
+                    // the main actor it froze the UI for the
+                    // duration of a lossless decrypt.
+                    let decrypt = Task.detached(priority: .userInitiated) {
+                        try CodaChainEncryptedAudio.decryptFile(
+                            temporaryURL, to: destination, decryptor: decryptor,
+                            keepsTrailer: true)
+                    }
+                    _ = try await withTaskCancellationHandler {
+                        try await decrypt.value
+                    } onCancel: {
+                        decrypt.cancel()
+                    }
                     try? FileManager.default.removeItem(at: temporaryURL)
                 } else {
                     try FileManager.default.moveItem(at: temporaryURL, to: destination)
@@ -296,6 +345,7 @@ final class DownloadManager: NSObject {
         lastProgressPublish[record.id] = nil
         activeDownloads[record.id] = nil
         try? FileManager.default.removeItem(at: record.fileURL)
+        filePresence[record.fileName] = nil
         records.removeAll { $0.id == record.id }
         save()
     }

@@ -2309,6 +2309,12 @@ struct SearchView: View {
                               style: .search,
                               showsSummary: false,
                               showsBatchDownload: false,
+                              // Progressive rendering (perf fix
+                              // 2.15): paged results paint in
+                              // batches of 80 like playlist
+                              // detail; the play queue still
+                              // uses the full song list.
+                              progressiveBatchSize: 80,
                               registersAlbumZoomSources: true,
                               showsDestinationEntries: true)
                     .padding(.horizontal, Theme.Layout.contentInset - 10)

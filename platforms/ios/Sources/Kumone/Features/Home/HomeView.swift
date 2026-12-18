@@ -1327,13 +1327,12 @@ struct HomeView: View {
     /// 上次功能卡封面加载的输入签名：切 tab 回来输入没变时
     /// 不再重复拉 FM/红心封面请求。
     @State private var lastCoverSignature = ""
-    @State private var officialFollowedArtists: [OfficialCollectionsService.ArtistItem] = []
-    /// 关注歌手首轮派生是否完成（#123）：完成前板块以
-    /// 等高占位顶位，完成且无关注时板块收起。
-    @State private var followedSettled = false
-    /// 关注歌手派生结果缓存（审计 #4 口径）：输入变化时
-    /// 重算，body 不现算合并/排序。
-    @State private var followedEntries: [FollowedArtistEntry] = []
+    /// 关注歌手板块是否已落定且为空（perf fix 2.14
+    /// 子视图拆分）：板块的官方拉取、合并派生与占位
+    /// 判定全部收进 HomeFollowedArtistsSection 子视
+    /// 图，本页只读这一位聚合状态供底部空态判定，
+    /// 关注数据的变化不再整页重算。
+    @State private var followedEmptyAndSettled = false
     /// 推荐歌单横滑排派生缓存（LX 去重结果）。
     @State private var lxShelfPlaylists: [LXPlaylistSummary] = []
     /// 上次心动种子：心动播放中再点心动卡换种子时避开同一颗。
@@ -1374,12 +1373,8 @@ struct HomeView: View {
             // .task(id: homeTaskID)（出现与键变化都会跑），
             // 不再在 onAppear 里重复触发一轮。
             StartupTiming.markFirstFrame()
-            // 首帧即派生关注歌手（本地收藏同步可算），
-            // 关注板块首帧有数据、不等加载完成才出现。
-            refreshFollowedEntries()
-            // 从「我的」页登录回来时官方关注歌手可能已变化：
-            // 出现时补拉一次（内部按平台校验、失败只用本地）。
-            Task { await loadOfficialFollowedArtists() }
+            // 关注歌手派生与官方补拉在子视图内随其出现
+            // 执行（perf fix 2.14）。
         }
         .refreshable {
             await loadCurrentHome(force: true)
@@ -1388,15 +1383,6 @@ struct HomeView: View {
             // 红心相似）全部落地后转圈才结束，不再转圈
             // 停后分区跳变。
             await model.awaitDeferredExtras()
-        }
-        .onChange(of: favorites.items) { _, _ in refreshFollowedEntries() }
-        .onChange(of: officialFollowedArtists) { _, _ in refreshFollowedEntries() }
-        .onChange(of: player.recentArtistNames) { _, _ in refreshFollowedEntries() }
-        .onChange(of: model.activePlatform) { _, _ in
-            // 切平台后关注板块回到 pending：官方关注落地前
-            // 以等高占位顶位，不先收起后插入跳动。
-            followedSettled = false
-            refreshFollowedEntries()
         }
         .onChange(of: lxShelfCacheKey) { _, _ in refreshLXShelfPlaylists() }
         .onChange(of: notInterested.playlistKeys) { _, _ in refreshLXShelfPlaylists() }
@@ -1436,14 +1422,13 @@ struct HomeView: View {
                              mode: settings.homeRecommendationMode,
                              platform: settings.homeRecommendationPlatform)
         }
-        // 功能卡轮播封面与官方关注歌手是装饰性/分区数据：
-        // 后台补齐即可，不阻塞本轮加载完成。
+        // 功能卡轮播封面是装饰性数据：后台补齐即可，
+        // 不阻塞本轮加载完成。官方关注歌手由子视图在
+        // 平台/加载状态变化时自拉（perf fix 2.14）。
         Task { await loadRotatingCovers() }
-        Task { await loadOfficialFollowedArtists() }
         // 派生缓存首帧兜底：数据已在手时 onChange 不会再
         // 触发，加载完成后主动刷一次。
         refreshLXShelfPlaylists()
-        refreshFollowedEntries()
     }
 
     /// Live song art for LX 漫游 and 心动模式. Does not start playback.
@@ -1561,16 +1546,16 @@ struct HomeView: View {
                 .padding(.top, Theme.Spacing.xxl)
         }
 
-        if !followedEntries.isEmpty {
-            followedArtistsSection
-                .padding(.top, Theme.Spacing.xxl)
-        } else if followedSectionPending {
-            followedSectionPlaceholder
-                .padding(.top, Theme.Spacing.xxl)
-        }
+        // 关注歌手板块（perf fix 2.14 子视图拆分）：
+        // 官方关注 ∪ 本地关注的派生与占位判定在子视图
+        // 内完成，占位/收起口径与原内联实现一致。
+        HomeFollowedArtistsSection(
+            emptyAndSettled: $followedEmptyAndSettled,
+            platform: model.activePlatform,
+            homeLoaded: model.state == .loaded)
 
-        if likedSimilarDisplayTracks.isEmpty, !hasRecommendPlaylists, followedEntries.isEmpty,
-           !likedSectionPending, !playlistsSectionPending, !followedSectionPending {
+        if likedSimilarDisplayTracks.isEmpty, !hasRecommendPlaylists, followedEmptyAndSettled,
+           !likedSectionPending, !playlistsSectionPending {
             EmptyStateView(icon: "music.note.list", title: "暂无推荐内容，下拉刷新")
                 .frame(minHeight: 260)
         }
@@ -1597,10 +1582,6 @@ struct HomeView: View {
 
     private var playlistsSectionPending: Bool {
         model.state != .loaded || model.corePending || model.deferredPending
-    }
-
-    private var followedSectionPending: Bool {
-        !followedSettled
     }
 
     private var likedSectionPlaceholder: some View {
@@ -1640,25 +1621,7 @@ struct HomeView: View {
     }
 
     private var followedSectionPlaceholder: some View {
-        SkeletonTimelineScope {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            HomeSectionHeader(title: "关注的歌手", platforms: [model.activePlatform])
-            HStack(spacing: Theme.Spacing.xl) {
-                ForEach(0..<4, id: \.self) { _ in
-                    VStack(spacing: Theme.Spacing.sm) {
-                        SkeletonView(cornerRadius: 42)
-                            .frame(width: 84, height: 84)
-                        SkeletonView(cornerRadius: Theme.Radius.badge)
-                            .frame(width: 56, height: 12)
-                    }
-                }
-            }
-            .frame(height: 122, alignment: .top)
-            .clipped()
-            .padding(.horizontal, Theme.Layout.contentInset)
-            .padding(.vertical, Theme.Spacing.xs)
-        }
-        }
+        HomeFollowedArtistsSection.placeholder(platform: model.activePlatform)
     }
 
     private var likedSimilarDisplayTracks: [Track] {
@@ -1951,79 +1914,9 @@ struct HomeView: View {
         ImageCache.prefetch(urls: urls, maxPixelSize: 480)
     }
 
-    /// 关注歌手头像窗口预取（#137）：当前格之后 16 个
-    /// 头像提前进缓存，横滑到下一屏不闪块。
-    private func prefetchFollowedAvatars(from index: Int) {
-        let window = followedEntries.dropFirst(index + 1).prefix(16)
-        let urls = window.compactMap { $0.avatarURL?.resizedImageURL(256) }
-        ImageCache.prefetch(urls: urls, maxPixelSize: 256)
-    }
-
-    // MARK: - 关注的歌手
-
-    private var followedArtistsSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            HomeSectionHeader(title: "关注的歌手", platforms: [model.activePlatform]) {
-                NavigationLink(value: Destination.followedArtistsAll(model.activePlatform)) {
-                    Text("查看全部")
-                        .font(AppFont.font(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-            HorizontalShelfRow(rowHeight: 122) {
-                ForEach(Array(followedEntries.enumerated()), id: \.element.id) { index, entry in
-                    NavigationLink(value: entry.destination) {
-                        ArtistCircleCell(
-                            name: entry.name,
-                            avatarURL: entry.avatarURL?.resizedImageURL(256),
-                            subtitle: entry.subtitle,
-                            zoomSourceID: entry.destination.zoomSourceID,
-                            avatarSize: 84
-                        )
-                        .equatable()
-                    }
-                    .buttonStyle(.plain)
-                    .artistContextMenu(followedArtistMenuModel(entry))
-                    .onAppear { prefetchFollowedAvatars(from: index) }
-                }
-            }
-        }
-    }
-
-    /// 关注歌手长按菜单（歌手菜单统一轮）：内容与歌手
-    /// 详情 ••• 一致，关注状态现读本地优先快照。
-    private func followedArtistMenuModel(_ entry: FollowedArtistEntry) -> ArtistMenuModel {
-        FollowedArtistEntry.menuModel(entry: entry, platform: model.activePlatform) {
-            await loadOfficialFollowedArtists()
-        }
-    }
-
-    private func loadOfficialFollowedArtists() async {
-        let platform = model.activePlatform
-        guard OfficialCollectionsService.hasOfficialAccount(platform),
-              OfficialCollectionsService.isLoggedIn(platform) else {
-            if !officialFollowedArtists.isEmpty { officialFollowedArtists = [] }
-            followedSettled = true
-            return
-        }
-        let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
-        guard model.activePlatform == platform else { return }
-        officialFollowedArtists = loaded?.artists ?? []
-        followedSettled = true
-    }
-
-    /// 关注歌手合并口径与资料库歌手段一致（官方在前、本地
-    /// 在后、待删意图不显示、按平台|id 去重），只取当前
-    /// 平台；排序按最近播放的歌手顺序。结果缓存在
-    /// followedEntries，输入变化时由 onChange 重算。
-    private func refreshFollowedEntries() {
-        followedEntries = FollowedArtistEntry.merged(
-            platform: model.activePlatform,
-            official: officialFollowedArtists,
-            favoriteItems: favorites.items,
-            recentNames: player.recentArtistNames)
-    }
+    // 关注歌手板块（预取/横滑排/菜单/官方拉取/派生）
+    // 已拆为 HomeFollowedArtistsSection 子视图（perf
+    // fix 2.14），见文件后部。
 
 #if os(macOS)
     private var homePlatformPicker: some View {
@@ -2114,6 +2007,157 @@ struct HomeView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+/// 关注歌手板块子视图（perf fix 2.14 整页重绘收窄
+/// 示范）：官方关注拉取、合并派生、占位判定与横滑
+/// 排全部收在本子视图内。父页只经 emptyAndSettled
+/// 一位绑定读「已落定且为空」供底部空态判定；收藏
+/// 变化、官方落地、最近播放变化只失效本子视图，
+/// 不再整页重算。占位/收起/数据口径与原内联实现
+/// 逐项一致。
+private struct HomeFollowedArtistsSection: View {
+    @Binding var emptyAndSettled: Bool
+    let platform: LXCatalogPlatform
+    /// 首页加载是否完成：完成时补拉官方关注（原父页
+    /// 在 loadCurrentHome 收尾触发的同一次拉取）。
+    let homeLoaded: Bool
+
+    private var favorites = FavoritesStore.shared
+    private var player: PlayerService { PlayerService.shared }
+
+    @State private var officialFollowedArtists: [OfficialCollectionsService.ArtistItem] = []
+    /// 首轮派生是否完成（#123）：完成前以等高占位顶
+    /// 位，完成且无关注时板块收起。
+    @State private var followedSettled = false
+    /// 合并派生结果缓存：输入变化时重算，body 不现算。
+    @State private var followedEntries: [FollowedArtistEntry] = []
+
+    var body: some View {
+        Group {
+            if !followedEntries.isEmpty {
+                section
+                    .padding(.top, Theme.Spacing.xxl)
+            } else if !followedSettled {
+                Self.placeholder(platform: platform)
+                    .padding(.top, Theme.Spacing.xxl)
+            }
+        }
+        .onAppear {
+            // 首帧即派生（本地收藏同步可算），板块首帧
+            // 有数据；官方关注由下方 .task 在每次出现时
+            // 补拉（从「我的」页登录回来同样覆盖）。
+            refreshFollowedEntries()
+        }
+        .task(id: "\(platform.rawValue)|\(homeLoaded)") {
+            await loadOfficialFollowedArtists()
+        }
+        .onChange(of: favorites.items) { _, _ in refreshFollowedEntries() }
+        .onChange(of: officialFollowedArtists) { _, _ in refreshFollowedEntries() }
+        .onChange(of: player.recentArtistNames) { _, _ in refreshFollowedEntries() }
+        .onChange(of: platform) { _, _ in
+            // 切平台后回到 pending：官方关注落地前以等
+            // 高占位顶位，不先收起后插入跳动。
+            followedSettled = false
+            refreshFollowedEntries()
+        }
+        .onChange(of: followedEntries.isEmpty && followedSettled) { _, value in
+            emptyAndSettled = value
+        }
+    }
+
+    private var section: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            HomeSectionHeader(title: "关注的歌手", platforms: [platform]) {
+                NavigationLink(value: Destination.followedArtistsAll(platform)) {
+                    Text("查看全部")
+                        .font(AppFont.font(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            HorizontalShelfRow(rowHeight: 122) {
+                ForEach(Array(followedEntries.enumerated()), id: \.element.id) { index, entry in
+                    NavigationLink(value: entry.destination) {
+                        ArtistCircleCell(
+                            name: entry.name,
+                            avatarURL: entry.avatarURL?.resizedImageURL(256),
+                            subtitle: entry.subtitle,
+                            zoomSourceID: entry.destination.zoomSourceID,
+                            avatarSize: 84
+                        )
+                        .equatable()
+                    }
+                    .buttonStyle(.plain)
+                    .artistContextMenu(followedArtistMenuModel(entry))
+                    .onAppear { prefetchFollowedAvatars(from: index) }
+                }
+            }
+        }
+    }
+
+    static func placeholder(platform: LXCatalogPlatform) -> some View {
+        SkeletonTimelineScope {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            HomeSectionHeader(title: "关注的歌手", platforms: [platform])
+            HStack(spacing: Theme.Spacing.xl) {
+                ForEach(0..<4, id: \.self) { _ in
+                    VStack(spacing: Theme.Spacing.sm) {
+                        SkeletonView(cornerRadius: 42)
+                            .frame(width: 84, height: 84)
+                        SkeletonView(cornerRadius: Theme.Radius.badge)
+                            .frame(width: 56, height: 12)
+                    }
+                }
+            }
+            .frame(height: 122, alignment: .top)
+            .clipped()
+            .padding(.horizontal, Theme.Layout.contentInset)
+            .padding(.vertical, Theme.Spacing.xs)
+        }
+        }
+    }
+
+    /// 关注歌手头像窗口预取（#137）：当前格之后 16 个
+    /// 头像提前进缓存，横滑到下一屏不闪块。
+    private func prefetchFollowedAvatars(from index: Int) {
+        let window = followedEntries.dropFirst(index + 1).prefix(16)
+        let urls = window.compactMap { $0.avatarURL?.resizedImageURL(256) }
+        ImageCache.prefetch(urls: urls, maxPixelSize: 256)
+    }
+
+    /// 关注歌手长按菜单（歌手菜单统一轮）：内容与歌手
+    /// 详情 ••• 一致，关注状态现读本地优先快照。
+    private func followedArtistMenuModel(_ entry: FollowedArtistEntry) -> ArtistMenuModel {
+        FollowedArtistEntry.menuModel(entry: entry, platform: platform) {
+            await loadOfficialFollowedArtists()
+        }
+    }
+
+    private func loadOfficialFollowedArtists() async {
+        let platform = platform
+        guard OfficialCollectionsService.hasOfficialAccount(platform),
+              OfficialCollectionsService.isLoggedIn(platform) else {
+            if !officialFollowedArtists.isEmpty { officialFollowedArtists = [] }
+            followedSettled = true
+            return
+        }
+        let loaded = try? await OfficialCollectionsService.loadCollections(platform: platform)
+        guard self.platform == platform else { return }
+        officialFollowedArtists = loaded?.artists ?? []
+        followedSettled = true
+    }
+
+    /// 关注歌手合并口径与资料库歌手段一致（官方在前、
+    /// 本地在后、待删意图不显示、按平台|id 去重），只
+    /// 取当前平台；排序按最近播放的歌手顺序。
+    private func refreshFollowedEntries() {
+        followedEntries = FollowedArtistEntry.merged(
+            platform: platform,
+            official: officialFollowedArtists,
+            favoriteItems: favorites.items,
+            recentNames: player.recentArtistNames)
     }
 }
 
@@ -3259,26 +3303,39 @@ struct CoverCardBody: View {
 
 private struct RotatingCover: View {
     let urls: [URL]
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var index = 0
+    /// Shared 4 s phase (heat fix H05): every rotating
+    /// cover advances on the one CoverRotationClock timer
+    /// instead of running its own sleep loop per card.
+    @State private var rotationClock = CoverRotationClock.shared
+    @State private var rotationRetained = false
 
     var body: some View {
+        let index = urls.isEmpty ? 0 : rotationClock.phase % urls.count
         CachedAsyncImage(url: urls.indices.contains(index) ? urls[index] : urls.first, maxPixelSize: 512)
             .id(index)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
-            // scenePhase 进 task id：进后台直接取消轮换任务
-            // （.task 不随后台取消，此前后台仍每 4 秒切图），
-            // 回前台重启。
-            .task(id: urls.map(\.absoluteString).joined(separator: "|") + "|\(scenePhase == .active)") {
-                index = 0
-                guard urls.count > 1, scenePhase == .active else { return }
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
-                    guard !Task.isCancelled, urls.count > 1 else { return }
-                    withAnimation(Theme.Animation.emphasis) {
-                        index = (index + 1) % urls.count
-                    }
+            .animation(Theme.Animation.emphasis, value: index)
+            .onAppear {
+                if urls.count > 1, !rotationRetained {
+                    rotationRetained = true
+                    rotationClock.retain()
+                }
+            }
+            .onDisappear {
+                if rotationRetained {
+                    rotationRetained = false
+                    rotationClock.release()
+                }
+            }
+            .onChange(of: urls.count > 1) { _, rotates in
+                // 封面数在屏上跨过 1 时同步 retain 配对。
+                if rotates, !rotationRetained {
+                    rotationRetained = true
+                    rotationClock.retain()
+                } else if !rotates, rotationRetained {
+                    rotationRetained = false
+                    rotationClock.release()
                 }
             }
     }

@@ -1145,9 +1145,11 @@ final class PlayerService {
             level: .info, category: "播放链",
             message: "CodaChain 播放链已加载",
             detail: "Coda 0.1.7 Streaming 流式管线 + LXHostPreload + AutoMix017（AGPL-3.0），双 deck 引擎驱动", runCategory: .playback)
-#if os(iOS)
-        CodaChainSourceResolver.shared.warmUpLXHosts()
-#endif
+        // LX host warm-up is not done here (perf fix 4.2):
+        // the 1200 ms cold-start tier in IOSMainWindow owns
+        // it, so script loading stays out of the first-frame
+        // window. A tap before the tier lands waits on the
+        // host-readiness gate in the resolve path.
     }
 
     /// Installs or removes the engine spectrum tap to
@@ -1273,11 +1275,12 @@ final class PlayerService {
             discard: { [weak self] source in
                 self?.discardIncomingForAutoMix(source)
             })
-        coordinator.onTransitionBegan = { [weak self] _, _ in
+        coordinator.onTransitionBegan = { [weak self] context, plan in
             guard let self else { return }
             self.transitionBeganGeneration = self.resolveGeneration
             self.beginHandoffBackgroundTask(reason: "自动过渡")
-            self.autoMixTransition.begin(title: nil)
+            self.autoMixTransition.begin(title: context.incoming.name)
+            self.armPillWatchdog(context: context, plan: plan)
         }
         coordinator.onTransitionProgress = { [weak self] fraction in
             self?.autoMixTransition.update(fraction: fraction)
@@ -1286,6 +1289,7 @@ final class PlayerService {
             self?.adoptAutoMixHandoff(context)
         }
         coordinator.onTransitionCompleted = { [weak self] context in
+            self?.clearPillWatchdog()
             self?.autoMixTransition.end()
             self?.completeAutoMixHandoff(context)
         }
@@ -1294,6 +1298,7 @@ final class PlayerService {
             // or its completion was dropped: clear the mix pill
             // so the quality capsule comes back.
             guard let self, self.autoMixTransition.isActive else { return }
+            self.clearPillWatchdog()
             self.autoMixTransition.end()
             DiagnosticLogStore.shared.append(
                 level: .info, category: "自动过渡",
@@ -1334,8 +1339,19 @@ final class PlayerService {
             case .ready(let gated):
                 resolved = gated
             case .pending, .missed:
-                resolved = try await CodaChainSourceResolver.shared.resolve(
-                    track: track, quality: quality, purpose: .prefetch)
+                // Same merge discipline as performPreResolve
+                // (perf fix 6.1): await the gate task, else
+                // resolve directly at prefetch priority.
+                if let gated = await LXHostCoordinator.shared.awaitPreResolve(
+                    track: track, quality: quality) {
+                    resolved = gated
+                } else {
+                    resolved = try await CodaChainCustomSourcePriority.$current
+                        .withValue(.prefetch) {
+                            try await CodaChainSourceResolver.shared.resolve(
+                                track: track, quality: quality, purpose: .prefetch)
+                        }
+                }
             }
         }
         let incoming = AutoMix017IncomingSource(
@@ -2094,6 +2110,11 @@ final class PlayerService {
     /// (writers, lease, prepared answers). The next start
     /// loads onto a clean engine.
     private func stopChain() {
+        // The chain is being torn down: settle the
+        // coordinator and the mix pill with it, not just
+        // the decks (idempotent for callers that already
+        // cancelled the transition).
+        cancelTransition()
         autoMixEngine.clear()
         currentLoadedSource = nil
         currentResolvedURL = nil
@@ -3130,6 +3151,7 @@ final class PlayerService {
         // pre-resolve the next track inside the last 20 s, arm the
         // end watchdog inside the last 3 s.
         updateHandoffPreparation(position: seconds)
+        updateAutoMixPillWatchdog(position: seconds)
 
         // The scrubber does not need per-tick publishes. Half a
         // second is still smoother than the eye needs. While a seek
@@ -4316,6 +4338,30 @@ final class PlayerService {
     /// resolveGeneration whose transition already began, so
     /// the per-tick trigger fires once per track.
     @ObservationIgnored private var transitionBeganGeneration = -1
+    /// Mix-pill watchdog anchors, captured when a
+    /// transition begins. The pill must never outlive
+    /// its transition: the position tick force-settles
+    /// it (through `cancelTransition`) when the engine
+    /// already finished, the current song left the
+    /// transition's pair, playback ran past the seam
+    /// window, or the percent stopped moving past the
+    /// plan's own duration. This is the backstop behind
+    /// the controller's hand-over-based completion —
+    /// build-149 stranded the pill at 97% with the next
+    /// song already playing normally.
+    @ObservationIgnored private var pillWatchdogContext: PreparedAutoMix017Context?
+    @ObservationIgnored private var pillWatchdogOutgoingKey: String?
+    @ObservationIgnored private var pillWatchdogTargetKey: String?
+    @ObservationIgnored private var pillWatchdogPlanDuration: TimeInterval = 0
+    @ObservationIgnored private var pillWatchdogOutgoingWindowEnd: TimeInterval = 0
+    @ObservationIgnored private var pillWatchdogIncomingWindowEnd: TimeInterval = 0
+    @ObservationIgnored private var pillWatchdogBeganAt: Date?
+    @ObservationIgnored private var pillWatchdogLastPercent: Int?
+    /// When the displayed percent last changed, counted
+    /// in playing time only (a pause or interruption
+    /// freezes the percent legitimately and must not
+    /// trip the watchdog on resume).
+    @ObservationIgnored private var pillWatchdogPercentStaleSince: Date?
     /// The transition trigger consumed the sleep timer's
     /// end-of-track stop; the natural end must honour it.
     @ObservationIgnored private var sleepStopAtTrackEnd = false
@@ -4351,7 +4397,121 @@ final class PlayerService {
         autoMixCoordinator.cancel()
         // Belt and braces: whatever path tore the transition
         // down, the mix pill must not outlive it.
+        clearPillWatchdog()
         autoMixTransition.end()
+    }
+
+    /// Captures the running transition's identity and
+    /// seam window for the pill watchdog.
+    private func armPillWatchdog(
+        context: PreparedAutoMix017Context,
+        plan: AutoMixTransitionPlan
+    ) {
+        pillWatchdogContext = context
+        pillWatchdogOutgoingKey = context.outgoingKey
+        pillWatchdogTargetKey = context.incoming.playbackKey
+        pillWatchdogPlanDuration = plan.duration
+        pillWatchdogOutgoingWindowEnd = plan.outgoingStartTime
+            + AutoMixTempoEnvelope.contentDuration(
+                wallClockDuration: plan.duration,
+                startRate: 1,
+                endRate: plan.outgoingEndPlaybackRate)
+        pillWatchdogIncomingWindowEnd = plan.incomingStartTime
+            + AutoMixTempoEnvelope.contentDuration(
+                wallClockDuration: plan.duration,
+                startRate: plan.incomingStartPlaybackRate,
+                endRate: 1)
+        pillWatchdogBeganAt = Date()
+        pillWatchdogLastPercent = autoMixTransition.percent
+        pillWatchdogPercentStaleSince = nil
+    }
+
+    private func clearPillWatchdog() {
+        pillWatchdogContext = nil
+        pillWatchdogOutgoingKey = nil
+        pillWatchdogTargetKey = nil
+        pillWatchdogBeganAt = nil
+        pillWatchdogLastPercent = nil
+        pillWatchdogPercentStaleSince = nil
+    }
+
+    /// Pill watchdog, driven by the position tick. The
+    /// controller now completes on the hand-over itself,
+    /// so this only fires when a completion was dropped
+    /// somewhere above it — but a stranded pill blocks
+    /// the quality capsule, so the backstop is
+    /// unconditional. Settling goes through
+    /// `cancelTransition` (which retains the handed-off
+    /// deck), plus the normal completion settle when
+    /// the incoming song was already adopted, so the
+    /// outgoing deck's cache resources never leak.
+    private func updateAutoMixPillWatchdog(position: TimeInterval) {
+        guard autoMixTransition.isActive else {
+            if pillWatchdogBeganAt != nil { clearPillWatchdog() }
+            return
+        }
+        guard let beganAt = pillWatchdogBeganAt else {
+            // Pill active without anchors (a begin path
+            // that skipped arming): anchor now so the
+            // engine-inactive arm can still settle it.
+            pillWatchdogBeganAt = Date()
+            pillWatchdogLastPercent = autoMixTransition.percent
+            return
+        }
+        let now = Date()
+        // Percent-stale tracking in playing time only.
+        if isPlaying, autoMixTransition.percent == pillWatchdogLastPercent {
+            if pillWatchdogPercentStaleSince == nil {
+                pillWatchdogPercentStaleSince = now
+            }
+        } else {
+            pillWatchdogLastPercent = autoMixTransition.percent
+            pillWatchdogPercentStaleSince = nil
+        }
+        guard isPlaying else { return }
+        let elapsed = now.timeIntervalSince(beganAt)
+        let stale = pillWatchdogPercentStaleSince
+            .map { now.timeIntervalSince($0) } ?? 0
+        let currentKey = currentTrack?.playbackKey
+        var reason: String?
+        if !autoMixEngine.isTransitionActive, elapsed > 1 {
+            reason = "引擎过渡已结束但 pill 未清零"
+        } else if let currentKey,
+                  let targetKey = pillWatchdogTargetKey,
+                  currentKey != targetKey,
+                  currentKey != pillWatchdogOutgoingKey {
+            reason = "当前曲已不是过渡目标曲"
+        } else if let targetKey = pillWatchdogTargetKey,
+                  currentKey == targetKey, stale >= 2,
+                  position >= pillWatchdogIncomingWindowEnd + 1 {
+            reason = "播放位置已越过过渡窗终点"
+        } else if let outgoingKey = pillWatchdogOutgoingKey,
+                  currentKey == outgoingKey, stale >= 2,
+                  position >= pillWatchdogOutgoingWindowEnd + 1 {
+            reason = "播放位置已越过过渡窗终点"
+        } else if elapsed > pillWatchdogPlanDuration + 2, stale >= 2 {
+            reason = "过渡超过计划时长未完成"
+        } else if stale > pillWatchdogPlanDuration + 2 {
+            reason = "percent 长时间未更新"
+        }
+        guard let reason else { return }
+        let percent = autoMixTransition.percent ?? 0
+        let adoptedContext = currentKey == pillWatchdogTargetKey
+            ? pillWatchdogContext : nil
+        DiagnosticLogStore.shared.append(
+            level: .warning, category: "自动过渡",
+            message: "AutoMix pill 看门狗清零：\(reason)",
+            detail: [
+                "percent \(percent)%",
+                String(format: "计划时长 %.1f 秒，已持续 %.1f 秒，percent 停滞 %.1f 秒",
+                       pillWatchdogPlanDuration, elapsed, stale),
+                "目标曲《\(pillWatchdogContext?.incoming.name ?? "-")》，当前曲《\(currentTrack?.name ?? "-")》",
+                String(format: "位置 %.1f 秒", position),
+            ].joined(separator: "，"), runCategory: .playback)
+        cancelTransition()
+        if let adoptedContext {
+            completeAutoMixHandoff(adoptedContext)
+        }
     }
 
     /// Track-start warm-up: resolve + analyze the next seam
@@ -4780,8 +4940,7 @@ final class PlayerService {
 #if os(iOS)
         let quality = SettingsManager.shared.effectiveAudioQuality
         let resolved: ResolvedSource
-        if let record = DownloadManager.shared.record(for: candidate),
-           FileManager.default.fileExists(atPath: record.fileURL.path) {
+        if let record = DownloadManager.shared.record(for: candidate) {
             _ = await autoMixCoordinator.analysis(
                 for: candidate,
                 source: AutoMix017PlaybackSource(
@@ -4792,8 +4951,11 @@ final class PlayerService {
             return
         }
         guard configuration.analyzesStreamingTracks else { return }
-        guard let resolvedSource = try? await CodaChainSourceResolver.shared.resolve(
-            track: candidate, quality: quality, purpose: .prefetch) else { return }
+        guard let resolvedSource = try? await CodaChainCustomSourcePriority.$current
+            .withValue(.prefetch) {
+                try await CodaChainSourceResolver.shared.resolve(
+                    track: candidate, quality: quality, purpose: .prefetch)
+            } else { return }
         resolved = resolvedSource
         _ = await autoMixCoordinator.analysis(
             for: candidate,
@@ -5109,9 +5271,21 @@ final class PlayerService {
         case .ready(let gated):
             resolved = gated
         case .pending, .missed:
+            // Wait for the gate's own resolve first (perf
+            // fix 6.1); only when it produced nothing does
+            // the direct resolve run, at prefetch priority
+            // so its merge key matches the other paths.
+            if let gated = await LXHostCoordinator.shared.awaitPreResolve(
+                track: next, quality: requested) {
+                resolved = gated
+                break
+            }
             do {
-                resolved = try await CodaChainSourceResolver.shared.resolve(
-                    track: next, quality: requested, purpose: .prefetch)
+                resolved = try await CodaChainCustomSourcePriority.$current
+                    .withValue(.prefetch) {
+                        try await CodaChainSourceResolver.shared.resolve(
+                            track: next, quality: requested, purpose: .prefetch)
+                    }
             } catch {
                 if preResolveTargetKey == key {
                     recordResolveDuration(Date().timeIntervalSince(startedAt))
@@ -5213,6 +5387,11 @@ final class PlayerService {
     /// handoff background task all settle together so the system
     /// surfaces never claim playback that is not happening.
     private func stopAfterPlaybackFailure() {
+        // Playback stopped for good: a transition in
+        // flight is over too — its pill must not strand
+        // over the capsule in the stopped state (the
+        // watchdog only runs while playing).
+        cancelTransition()
         isPlaying = false
         handoffAwaitingFirstAudio = false
         NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)

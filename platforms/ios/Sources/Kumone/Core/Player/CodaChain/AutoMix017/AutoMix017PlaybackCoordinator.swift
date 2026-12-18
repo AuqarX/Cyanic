@@ -571,10 +571,18 @@ final class AutoMix017PlaybackCoordinator {
         engine.onAutoMixTransitionCompleted = { [weak self] identifier in
             guard let self, let context = self.preparedContext, context.incoming.playbackKey == identifier else {
                 // A completion we cannot match (context already
-                // dropped by a cancel) must still clear the
-                // host's transition UI.
-                if let self, self.transitionHasBegun {
+                // dropped by a cancel, or an identifier drift)
+                // must still clear the host's transition UI.
+                // Fire the ended signal unconditionally: the
+                // host guards on its pill being active, so a
+                // duplicate ended is harmless, while gating
+                // on our own `transitionHasBegun` strands the
+                // pill whenever the two flags desync.
+                if let self {
+                    PlaybackJournal.note(
+                        "automix017 unmatched completion \(identifier): clearing transition UI")
                     self.transitionHasBegun = false
+                    self.hasHandedOff = false
                     self.onTransitionEnded?()
                 }
                 return

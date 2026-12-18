@@ -5,8 +5,11 @@ import UniformTypeIdentifiers
 struct ImportedPlaylistCover: View {
     let playlist: LocalPlaylist
     var size: CGFloat = 68
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var index = 0
+    /// Shared 4 s phase (heat fix H05): all cells advance
+    /// on the one CoverRotationClock timer instead of one
+    /// sleep loop per cell.
+    @State private var rotationClock = CoverRotationClock.shared
+    @State private var rotationRetained = false
 
     private var covers: [URL] {
         var seen = Set<String>()
@@ -24,6 +27,7 @@ struct ImportedPlaylistCover: View {
     }
 
     var body: some View {
+        let index = covers.isEmpty ? 0 : rotationClock.phase % covers.count
         ZStack(alignment: .bottomTrailing) {
             CachedAsyncImage(url: covers.indices.contains(index) ? covers[index] : nil, animated: false)
                 .frame(width: size, height: size)
@@ -45,14 +49,26 @@ struct ImportedPlaylistCover: View {
             }
         }
         .frame(width: size, height: size)
-        // scenePhase 进 task id：进后台直接取消轮换任务
-        // （多格实例叠加时每格都在切图），回前台重启。
-        .task(id: covers.map(\.absoluteString).joined(separator: "|") + "|\(scenePhase == .active)") {
-            guard covers.count > 1, scenePhase == .active else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(4))
-                guard !Task.isCancelled else { return }
-                index = (index + 1) % max(covers.count, 1)
+        .onAppear {
+            if covers.count > 1, !rotationRetained {
+                rotationRetained = true
+                rotationClock.retain()
+            }
+        }
+        .onDisappear {
+            if rotationRetained {
+                rotationRetained = false
+                rotationClock.release()
+            }
+        }
+        .onChange(of: covers.count > 1) { _, rotates in
+            // 封面数在屏上跨过 1 时同步 retain 配对。
+            if rotates, !rotationRetained {
+                rotationRetained = true
+                rotationClock.retain()
+            } else if !rotates, rotationRetained {
+                rotationRetained = false
+                rotationClock.release()
             }
         }
     }

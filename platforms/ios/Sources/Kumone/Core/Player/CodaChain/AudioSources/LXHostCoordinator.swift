@@ -87,7 +87,7 @@ final class LXHostCoordinator {
         let deadline = Date().addingTimeInterval(budget)
         while true {
             var ready: [HostEntry] = []
-            var loading = false
+            var loading = store.initialLoadInFlight
             for source in store.enabledSources {
                 switch store.statuses[source.id] ?? .idle {
                 case .ready:
@@ -808,6 +808,26 @@ final class LXHostCoordinator {
         // resolve is still running: the fallback fade locks now,
         // and a late answer only helps the next handoff.
         return .missed
+    }
+
+    /// Waits for the gate's in-flight pre-resolve instead of
+    /// starting a second direct resolve (perf fix 6.1): the
+    /// pending answer lands in `preResolved` for the gate's
+    /// next question either way. Returns nil when no gate
+    /// task is running or it produced nothing.
+    func awaitPreResolve(track: Track, quality: AudioQuality) async -> ResolvedSource? {
+        let key = preResolveKey(track: track, quality: quality)
+        if let resolved = preResolved[key] {
+            preResolved[key] = nil
+            return resolved
+        }
+        guard let task = preResolveTasks[key] else { return nil }
+        _ = await task.value
+        if let resolved = preResolved[key] {
+            preResolved[key] = nil
+            return resolved
+        }
+        return nil
     }
 
     func cancelPreResolve(track: Track, quality: AudioQuality) {

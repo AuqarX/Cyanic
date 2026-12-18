@@ -46,6 +46,14 @@ final class FloatingLyricsController: NSObject {
     @ObservationIgnored
     private var lastPresentation: FloatingLyricsPresentation?
 
+    /// Whether the last rendered frame is syllable-driven
+    /// (word-by-word highlight moves inside a line). Static
+    /// frames only change on line changes, so the monitor
+    /// polls them at 10 Hz and skips the offscreen render
+    /// entirely until the line moves (heat fix H43).
+    @ObservationIgnored
+    private var lastFrameWasSyllableDriven = false
+
     @ObservationIgnored
     private var lastPlaybackState: PlaybackState?
 
@@ -258,6 +266,28 @@ final class FloatingLyricsController: NSObject {
     private func refreshFrame(force: Bool = false) {
         let presentation = makePresentation()
         guard force || presentation != lastPresentation else { return }
+        // Dirty-render gate (heat fix H43): `playbackTime`
+        // changes every tick, so the equality check above
+        // almost never skips. When nothing but the clock
+        // moved and the frame is not syllable-driven, the
+        // rendered pixels are identical — skip the
+        // ImageRenderer pass until the line changes.
+        let syllableDriven = presentation.currentLine?.isSyllableSynced == true
+            || presentation.usesPseudoTiming
+        // The focus line's 0.36 s entry animation is driven
+        // by playbackTime, which sameVisualFrame ignores:
+        // frames inside the entry window are animated and
+        // must not be gated away, or the line freezes
+        // mid-entry.
+        let inEntryWindow = presentation.currentLine.map {
+            presentation.playbackTime - $0.time < 0.4
+        } ?? false
+        if !force, !syllableDriven, !inEntryWindow,
+           let last = lastPresentation,
+           Self.sameVisualFrame(presentation, last) {
+            return
+        }
+        lastFrameWasSyllableDriven = syllableDriven
 
         let sampleBufferRenderer = prepareSampleBufferRenderer()
         guard sampleBufferRenderer.isReadyForMoreMediaData else {
@@ -339,14 +369,36 @@ final class FloatingLyricsController: NSObject {
     private var frameUpdateInterval: TimeInterval {
         if isActive, player.isPlaying {
             // PiP 帧是 ImageRenderer 离屏逐帧渲染的，成本随帧率
-            // 线性涨：跟随歌词刷新率设置，但封顶 60fps 保功耗；
-            // 主界面走原生最高帧率不受此限。
+            // 线性涨（heat fix H43）：逐字驱动帧封顶 30fps
+            // （逐字高亮在 30fps 下仍平滑），静态帧只按
+            // 10Hz 轮询行变化、命中脏门控才重绘；主界面
+            // 走原生最高帧率不受此限。
+            guard lastFrameWasSyllableDriven else { return 0.1 }
             return max(
                 settings.lyricsRefreshRate.minimumInterval,
-                1.0 / 60.0
+                1.0 / 30.0
             )
         }
         return isActive ? 0.25 : 0.8
+    }
+
+    /// Visual identity of a PiP frame, ignoring the clock:
+    /// two presentations with the same song, lines, and
+    /// styling render identical pixels when neither is
+    /// syllable-driven.
+    private static func sameVisualFrame(
+        _ lhs: FloatingLyricsPresentation,
+        _ rhs: FloatingLyricsPresentation) -> Bool {
+        lhs.songID == rhs.songID
+            && lhs.title == rhs.title
+            && lhs.artist == rhs.artist
+            && lhs.currentLine == rhs.currentLine
+            && lhs.upcomingLines == rhs.upcomingLines
+            && lhs.fallbackText == rhs.fallbackText
+            && lhs.isPlaying == rhs.isPlaying
+            && lhs.usesPseudoTiming == rhs.usesPseudoTiming
+            && lhs.showsTranslation == rhs.showsTranslation
+            && lhs.fontScale == rhs.fontScale
     }
 
     private func refreshArtworkIfNeeded() {

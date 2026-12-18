@@ -17,7 +17,7 @@ import os.log
 actor BestOfferMemory {
     static let shared = BestOfferMemory()
 
-    struct Offer: Codable, Equatable {
+    struct Offer: Codable, Equatable, Sendable {
         var wantedRaw: String
         var strict: Bool
         var spatial: Bool
@@ -47,14 +47,24 @@ actor BestOfferMemory {
 
     private var offers: [String: Offer] = [:]
     private let fileURL: URL?
-    private static let log = Logger(subsystem: "cyanic.audio-source", category: "best-offer")
+    /// Pending debounced write (perf fix 1.3): a burst of
+    /// records coalesces into one encode+write, mirroring
+    /// `CodaChainCustomSourceStats.scheduleSave`.
+    private var saveTask: Task<Void, Never>?
+    private nonisolated static let log = Logger(subsystem: "cyanic.audio-source", category: "best-offer")
 
     /// - Parameter fileURL: nil keeps the answers in memory only (tests).
     init(fileURL: URL? = BestOfferMemory.defaultFileURL, now: Date = Date()) {
         self.fileURL = fileURL
-        if let fileURL, let data = try? Data(contentsOf: fileURL),
-           let stored = try? JSONDecoder().decode([String: Offer].self, from: data) {
-            offers = stored.filter { now.timeIntervalSince($0.value.checkedAt) < Self.lifetime }
+        if let fileURL {
+            // The directory is created once here, not on
+            // every save (perf fix 1.3).
+            try? FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let data = try? Data(contentsOf: fileURL),
+               let stored = try? JSONDecoder().decode([String: Offer].self, from: data) {
+                offers = stored.filter { now.timeIntervalSince($0.value.checkedAt) < Self.lifetime }
+            }
         }
     }
 
@@ -73,7 +83,7 @@ actor BestOfferMemory {
                 .prefix(offers.count - Self.capacity)
             for (key, _) in oldest { offers[key] = nil }
         }
-        save()
+        scheduleSave()
     }
 
     /// The lowest rank a local copy needs to be as good as anything
@@ -100,17 +110,35 @@ actor BestOfferMemory {
 
     func removeAll() {
         offers.removeAll()
-        save()
+        persist()
     }
 
-    private func save() {
+    /// Debounced write (perf fix 1.3): every successful
+    /// resolution used to re-encode and rewrite the whole
+    /// offer table inside the actor, queueing floor/bestOffer
+    /// lookups behind it. Records now coalesce for 2 s and
+    /// the encode+write runs detached, so the actor stays
+    /// free for lookups.
+    private func scheduleSave() {
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            self.persist()
+        }
+    }
+
+    private func persist() {
+        saveTask?.cancel()
+        saveTask = nil
         guard let fileURL else { return }
-        do {
-            try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(offers).write(to: fileURL, options: .atomic)
-        } catch {
-            Self.log.error("save best offers error=\(error.localizedDescription, privacy: .public)")
+        let snapshot = offers
+        Task.detached(priority: .utility) {
+            do {
+                try JSONEncoder().encode(snapshot).write(to: fileURL, options: .atomic)
+            } catch {
+                Self.log.error("save best offers error=\(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 }
