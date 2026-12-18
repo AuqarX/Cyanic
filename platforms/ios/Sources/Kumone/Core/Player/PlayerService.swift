@@ -3814,8 +3814,8 @@ final class PlayerService {
         guard !isFMMode || !isPlaying else { return }
 #if os(iOS)
         if SettingsManager.shared.homeRecommendationMode == .lx,
-           LXSourceStore.shared.selectedSource == nil {
-            FeedbackCenter.shared.show("请先在设置 → 自定义音源中启用一个音源", kind: .failure)
+           !CodaChainCustomSourceStore.shared.hasEnabledSources {
+            FeedbackCenter.shared.show("请先在设置 → 自定义源管理中启用一个音源", kind: .failure)
             return
         }
 #endif
@@ -3871,8 +3871,8 @@ final class PlayerService {
     private func fmAdvance() async {
 #if os(iOS)
         if SettingsManager.shared.homeRecommendationMode == .lx {
-            guard LXSourceStore.shared.selectedSource != nil else {
-                FeedbackCenter.shared.show("请先在设置 → 自定义音源中启用一个音源", kind: .failure)
+            guard CodaChainCustomSourceStore.shared.hasEnabledSources else {
+                FeedbackCenter.shared.show("请先在设置 → 自定义源管理中启用一个音源", kind: .failure)
                 endHandoffBackgroundTask(reason: "漫游取歌失败")
                 return
             }

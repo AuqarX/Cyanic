@@ -6,8 +6,9 @@ import Observation
 /// scripts. A sync lists the repository's `.js` files through
 /// GitHubFetchService (direct/proxy/jsDelivr channels), downloads
 /// the ones that look like LX sources, and applies them through
-/// LXSourceStore: known sources update in place, new ones join
-/// enabled at the end of the priority list.
+/// CodaChainCustomSourceStore: known sources update in place,
+/// new ones join enabled. (Cyanic-only feature — Coda has no
+/// repository subscriptions — kept on the new store's upsert.)
 ///
 /// The type and the members the app shell touches are public:
 /// KumoneIOSApp (background-task registration, foreground
@@ -260,27 +261,27 @@ public final class LXGitHubSubscriptionStore {
 
         // Repositories carry build scripts and demos too; only
         // files that look like LX sources take part in the sync.
-        let header = LXSourceStore.shared.parsedHeader(of: script)
+        let header = CodaChainCustomSourceStore.shared.parsedHeader(of: script)
         guard script.lowercased().contains("lx") || !header.name.isEmpty else { return summary }
-        guard LXSourceStore.shared.isRecognizedLXScript(script) else {
+        guard CodaChainCustomSourceStore.shared.isRecognizedLXScript(script) else {
             summary.failed += 1
             summary.failures.append("\(path)：不是可识别的 LX 音源")
             return summary
         }
 
         do {
-            switch try LXSourceStore.shared.applySubscriptionScript(script: script, sourceURL: canonical) {
+            switch try CodaChainCustomSourceStore.shared.applySubscriptionScript(script: script, sourceURL: canonical) {
             case .added: summary.added += 1
             case .updated: summary.updated += 1
             case .unchanged: summary.unchanged += 1
             }
-            if let matched = LXSourceStore.shared.source(matchingCanonicalURL: canonical, name: header.name) {
+            if let matched = CodaChainCustomSourceStore.shared.source(matchingCanonicalURL: canonical, name: header.name) {
                 pendingUpdates[matched.id] = nil
             }
         } catch {
             summary.failed += 1
             summary.failures.append("\(path)：\(error.localizedDescription)")
-            if let matched = LXSourceStore.shared.source(matchingCanonicalURL: canonical, name: header.name),
+            if let matched = CodaChainCustomSourceStore.shared.source(matchingCanonicalURL: canonical, name: header.name),
                matched.script != script {
                 pendingUpdates[matched.id] = PendingUpdate(
                     sourceID: matched.id, sourceName: matched.name,
@@ -297,7 +298,7 @@ public final class LXGitHubSubscriptionStore {
     /// downloaded. Runs when the user opens the source page.
     func checkPendingUpdates() async {
         guard !isSyncing else { return }
-        let installed = LXSourceStore.shared.sources.compactMap { source -> (LXSourceStore.Source, String)? in
+        let installed = CodaChainCustomSourceStore.shared.sources.compactMap { source -> (CodaChainCustomSource, String)? in
             guard let url = source.sourceURL else { return nil }
             return (source, GitHubFetchService.canonicalURLString(url))
         }
@@ -319,7 +320,7 @@ public final class LXGitHubSubscriptionStore {
                     // Surface the prompt either way: for an enabled
                     // subscription the next sync would apply it, but
                     // the user can pull it immediately from here.
-                    let header = LXSourceStore.shared.parsedHeader(of: script)
+                    let header = CodaChainCustomSourceStore.shared.parsedHeader(of: script)
                     pendingUpdates[source.id] = PendingUpdate(
                         sourceID: source.id, sourceName: source.name,
                         newVersion: header.version, scriptURL: canonical
@@ -332,22 +333,22 @@ public final class LXGitHubSubscriptionStore {
     /// Applies the pending update (or a plain re-download) for one
     /// source. Throws with a readable reason on failure.
     func updateSingleSource(sourceID: String) async throws {
-        guard let source = LXSourceStore.shared.sources.first(where: { $0.id == sourceID }) else {
-            throw LXSourceStore.ImportError.invalidScript
+        guard let source = CodaChainCustomSourceStore.shared.sources.first(where: { $0.id == sourceID }) else {
+            throw CodaChainCustomSourceStore.ImportError.notScript
         }
         if let pending = pendingUpdates[sourceID] {
             guard let pendingURL = URL(string: pending.scriptURL) else {
-                throw LXSourceStore.ImportError.invalidURL
+                throw CodaChainCustomSourceStore.ImportError.invalidURL
             }
             let data = try await GitHubFetchService.fetch(url: pendingURL)
             guard data.count <= Self.maximumScriptBytes,
                   let script = String(data: data, encoding: .utf8) else {
-                throw LXSourceStore.ImportError.tooLarge
+                throw CodaChainCustomSourceStore.ImportError.tooLarge
             }
-            _ = try LXSourceStore.shared.applySubscriptionScript(script: script, sourceURL: pending.scriptURL)
+            _ = try CodaChainCustomSourceStore.shared.applySubscriptionScript(script: script, sourceURL: pending.scriptURL)
             pendingUpdates[sourceID] = nil
         } else {
-            try await LXSourceStore.shared.redownload(source)
+            try await CodaChainCustomSourceStore.shared.redownload(source)
         }
     }
 

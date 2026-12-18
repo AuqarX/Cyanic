@@ -25,7 +25,7 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
     private init() {}
 
     var hasCustomSources: Bool {
-        !LXSourceStore.shared.playbackSources.isEmpty
+        CodaChainCustomSourceStore.shared.hasEnabledSources
     }
 
     // MARK: - Current state
@@ -77,7 +77,7 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
     // MARK: - Tiers
 
     func availableQualities(track: Track) async -> [QualityPickerOption] {
-        let options = await resolver.availableQualities(track: track)
+        let options = await resolver.availableQualities(track: track, forPicker: true)
         return options.map { marked($0, track: track) }
     }
 
@@ -90,7 +90,7 @@ final class CodaChainQualityPickerDataSource: QualityPickerDataSource {
         // the custom (LX script) probe runs here, on the user's
         // 「查询其余」 tap. The panel replaces its rows with the
         // returned list, so this returns the merged full set.
-        async let base = resolver.availableQualities(track: track)
+        async let base = resolver.availableQualities(track: track, forPicker: true)
         async let custom = resolver.customQualities(track: track)
         var merged: [SourceQualityOption] = []
         var seen = Set<String>()

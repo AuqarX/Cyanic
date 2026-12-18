@@ -53,7 +53,7 @@ struct SettingsView: View {
     private var account = AccountStore.shared
 #if os(iOS)
     @Environment(\.dismiss) private var dismiss
-    @State private var lxStore = LXSourceStore.shared
+    @ObservedObject private var customSources = CodaChainCustomSourceStore.shared
     @Environment(QQMusicSessionStore.self) private var qqMusic
     @Bindable private var backgroundStore = BackgroundImageStore.shared
 #endif
@@ -1081,7 +1081,7 @@ struct SettingsView: View {
         settingsGroupCard("音乐插件源") {
 #if os(iOS)
             sourceManagerRow
-            Text("自定义音源是独立页面：可导入脚本、按优先级排序、订阅 GitHub 音源仓库并更新。")
+            Text("自定义源管理是独立页面：可导入脚本、订阅 GitHub 音源仓库并更新。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
 #endif
@@ -1725,7 +1725,7 @@ struct SettingsView: View {
 #if os(iOS)
         .sheet(isPresented: $showSourceManager) {
             NavigationStack {
-                LXSourceManagerView()
+                CodaChainCustomSourcesView()
                     .background(FullScreenPopGestureInstaller())
             }
         }
@@ -1816,11 +1816,11 @@ struct SettingsView: View {
             showSourceManager = true
         } label: {
             HStack {
-                Label("自定义音源", systemImage: "waveform.badge.plus")
+                Label("自定义源管理", systemImage: "waveform.badge.plus")
                 Spacer()
-                Text(lxStore.sources.isEmpty
+                Text(customSources.sources.isEmpty
                      ? "未导入"
-                     : "\(lxStore.playbackSources.count) / \(lxStore.sources.count) 已启用")
+                     : "\(customSources.enabledSources.count) / \(customSources.sources.count) 已启用")
                     .font(AppFont.font(.subheadline))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

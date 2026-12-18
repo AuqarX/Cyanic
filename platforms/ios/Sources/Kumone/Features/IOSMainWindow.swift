@@ -274,7 +274,7 @@ public struct IOSMainWindow: View {
 
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(1200))
-            _ = await LXUserAPIService.shared.checkSelectedSource()
+            LXHostCoordinator.shared.warmUp()
         }
 
         Task { @MainActor in

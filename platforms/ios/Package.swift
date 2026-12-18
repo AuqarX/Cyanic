@@ -25,7 +25,6 @@ let package = Package(
             path: "Sources/Kumone",
             exclude: ["Resources", "BeatNet-NOTICE.md", "Features/Player/MeloXLyrics/Skyline", "Features/Player/MeloXLyrics/EVA", "Features/Player/MeloXLyrics/TextPV", "Features/Player/MeloXLyrics/FloatingLyrics/FloatingLyricsButton.swift", "Features/Player/MeloXLyrics/Shared/LyricAnnotationLayout.swift"],
             resources: [
-                .copy("LXUserAPIPreload.js"),
                 .copy("Fonts"),
                 .copy("BeatNetBDA.mlpackage"),
                 .copy("Core/Player/CodaChain/AutoMix017/BeatNet"),

@@ -310,15 +310,15 @@ struct LocalAudioSource: AudioSource {
 }
 
 /// The user's imported LX custom sources, as one external source.
-/// Resolution runs on the preloaded hosts (`LXHostCoordinator`);
-/// when no host is ready in budget it falls back to Cyanic's
-/// existing LX layer (`LXUserAPIService`), whose resident engines
-/// share the same user scripts and configuration format.
+/// Resolution runs on the preloaded hosts (`LXHostCoordinator`)
+/// over the scripts in `CodaChainCustomSourceStore`. A host
+/// failure fails as the custom sources themselves (Coda
+/// semantics): there is no second LX layer behind them.
 struct LXCustomAudioSource: AudioSource {
     let id = AudioSourceID.custom
 
     func isAvailable() async -> Bool {
-        await MainActor.run { !LXSourceStore.shared.playbackSources.isEmpty }
+        await MainActor.run { CodaChainCustomSourceStore.shared.hasEnabledSources }
     }
 
     func isSignedIn() async -> Bool { false }
@@ -344,37 +344,8 @@ struct LXCustomAudioSource: AudioSource {
 
     func resolve(_ query: AudioSourceQuery, goal: QualityRace.Goal,
                  within deadline: QualityRace.Deadline?) async throws -> AudioSourceStream? {
-        do {
-            if let stream = try await LXHostCoordinator.shared.customResolve(
-                query: query, goal: goal, within: deadline) {
-                return stream
-            }
-        } catch let error as CodaChainResolveError where error.isCancelled {
-            throw error
-        } catch {
-            // Hosts not ready / script failure: the existing LX layer
-            // (same scripts, resident engines) is the fallback, so a
-            // cold host never makes the song unplayable.
-            await MainActor.run {
-                DiagnosticLogStore.shared.append(
-                    level: .warning, category: "音源解析",
-                    message: "LX 宿主未就绪，回退现有 LX 解析层",
-                    detail: "《\(query.title)》：\(error.localizedDescription)")
-            }
-        }
-        guard !Task.isCancelled else { throw CancellationError() }
-        // The legacy layer speaks `AudioQuality.rawValue`
-        // (`master`), not LX tokens (`jymaster`): passing the
-        // token used to fall through to 320k and cap the
-        // fallback below master.
-        let resolved = try await LXUserAPIService.shared.resolveMusicURL(
-            for: query.track, quality: goal.wanted.rawValue, forceThirdParty: true)
-        let served = AudioQuality(lxType: resolved.quality)
-        return AudioSourceStream(
-            url: resolved.url, quality: served, qualityToken: resolved.quality,
-            title: served.map { SourceQualityOption.unifiedTitle(quality: $0) },
-            format: resolved.url.pathExtension.isEmpty ? nil : resolved.url.pathExtension,
-            isTrial: resolved.quality == "preview")
+        try await LXHostCoordinator.shared.customResolve(
+            query: query, goal: goal, within: deadline)
     }
 
     func qualityOptions(_ query: AudioSourceQuery) async throws -> [SourceQualityOption] {

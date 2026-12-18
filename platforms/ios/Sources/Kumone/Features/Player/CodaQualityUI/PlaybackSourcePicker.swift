@@ -2,10 +2,13 @@
 import SwiftUI
 
 /// 音源优选 (Coda `PlaybackSourcePicker`), opened from the
-/// outlined quality capsule under the scrubber: the current
+/// liquid-glass quality capsule under the scrubber: the current
 /// playback, the source mode and desired quality, the song's
-/// local copies, its own platform's tiers, every other
-/// platform's tiers, and the custom sources' answers. Picking a
+/// local copies, its own platform's tiers, the other account
+/// platform's tiers, and the custom sources' answers. 酷狗/酷我
+/// have no panel sections (user, 2026-12-18) — they stay
+/// search-aggregate and playback-race sources, just not panel
+/// rows. Picking a
 /// row moves playback there at the current position; the best
 /// is marked. All data comes through `QualityPickerDataSource`.
 struct PlaybackSourcePicker: View {
@@ -90,7 +93,9 @@ struct PlaybackSourcePicker: View {
                     }
                 }
                 localSection
-                officialSection
+                if showsOfficialSection {
+                    officialSection
+                }
                 ForEach(platformSourceIDs, id: \.self) { id in platformSection(id) }
                 if dataSource.hasCustomSources {
                     customSection
@@ -316,8 +321,8 @@ struct PlaybackSourcePicker: View {
             return "当前播放的已经是比对出的最佳音质，无需切换。"
         }
         return dataSource.hasCustomSources
-            ? "比对本地文件、各已启用平台与已查到的自定义音源结果，切换到实际音质最高的一个，只影响当前歌曲；音质相同时响应更快的优先，其次本地文件。自定义音源不会自动发出请求，可点右上角「查询其余」补全。"
-            : "比对本地文件与各已启用平台的结果，切换到实际音质最高的一个，只影响当前歌曲。音质相同时响应更快的优先，其次本地文件。"
+            ? "比对本地文件、网易云与 QQ 音乐及已查到的自定义音源结果，切换到实际音质最高的一个，只影响当前歌曲；音质相同时响应更快的优先，其次本地文件。自定义音源不会自动发出请求，可点右上角「查询其余」补全。"
+            : "比对本地文件与网易云、QQ 音乐的结果，切换到实际音质最高的一个，只影响当前歌曲。音质相同时响应更快的优先，其次本地文件。"
     }
 
     private var isComparing: Bool {
@@ -330,10 +335,19 @@ struct PlaybackSourcePicker: View {
         AudioSourceQuery(track: track).origin ?? .netease
     }
 
+    /// The own-platform section shows while loading (it hosts
+    /// the progress and failure states) and for the two account
+    /// platforms. A 酷狗/酷我-origin song lists 网易云/QQ as
+    /// platform sections instead — no 酷狗/酷我 section exists.
+    private var showsOfficialSection: Bool {
+        loadState != .loaded || ownSourceID == .netease || ownSourceID == .qq
+    }
+
     private var platformSourceIDs: [AudioSourceID] {
         var seen = Set<AudioSourceID>()
         var ids: [AudioSourceID] = []
-        for option in options where !option.isLocal && option.sourceID != ownSourceID && option.sourceID != .custom {
+        for option in options where !option.isLocal && option.sourceID != ownSourceID && option.sourceID != .custom
+            && option.sourceID != .kugou && option.sourceID != .kuwo {
             if seen.insert(option.sourceID).inserted { ids.append(option.sourceID) }
         }
         return ids

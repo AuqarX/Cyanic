@@ -2,8 +2,9 @@ import Foundation
 
 /// Echo platform lyric supply feeding the MeloX engine when MeloX's own
 /// sources (NetEase / AMLL TTML / QQ Music / custom source) find nothing:
-/// LX user-API scripts, LX catalogues (QQ / NetEase) and
-/// cross-platform catalogue matches. All texts are parsed with MeloX's
+/// LX custom-source scripts (through the CodaChain hosts), LX
+/// catalogues (QQ / NetEase) and cross-platform catalogue matches.
+/// All texts are parsed with MeloX's
 /// `LyricParser`; LX verbatim payloads
 /// (`[mm:ss.xxx]<offsetMs,durMs>word`) are first converted to
 /// NetEase YRC so MeloX's syllable parser can read them.
@@ -12,8 +13,7 @@ nonisolated enum EchoPlatformLyricsFallback {
         let sourceKey = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
         #if os(iOS)
         if !sourceKey.isEmpty,
-           await LXSourceStore.shared.selectedSource != nil,
-           let lx = try? await LXUserAPIService.shared.resolveLyrics(for: track) {
+           let lx = await LXHostCoordinator.shared.resolveLyrics(for: track) {
             let lines = parse(
                 lyric: lx.lyric, tlyric: lx.tlyric, rlyric: lx.rlyric,
                 lxlyric: lx.lxlyric, yrc: lx.yrc)

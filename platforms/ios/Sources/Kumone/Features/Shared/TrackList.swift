@@ -1306,9 +1306,6 @@ struct TrackListView: View {
     private var favorites = FavoritesStore.shared
     private var cloudFavorites = CloudFavoriteStore.shared
     private var pendingSync = PendingFavoriteSyncStore.shared
-    #if os(iOS)
-    private var lxStore = LXSourceStore.shared
-    #endif
 
     init(
         tracks: [Track],
@@ -1669,7 +1666,7 @@ struct TrackListView: View {
     private var playabilityFlags: PlayabilityFlags {
         var flags = PlayabilityFlags()
         #if os(iOS)
-        flags.lxSelected = lxStore.selectedSource != nil
+        flags.lxSelected = CodaChainCustomSourceStore.shared.hasEnabledSources
         #endif
         flags.unblock = SettingsManager.shared.enableUnblock
         flags.isLoggedIn = account.isLoggedIn

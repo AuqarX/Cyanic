@@ -329,8 +329,8 @@ final class CodaChainSourceResolver {
     /// picker: the track's own platform's official tiers first
     /// (per-song, from the platform's own answers), then the other
     /// sources'. Tiers a source refuses carry the reason.
-    func availableQualities(track: Track) async -> [SourceQualityOption] {
-        await PlaybackSourceResolver.availableQualities(track: track)
+    func availableQualities(track: Track, forPicker: Bool = false) async -> [SourceQualityOption] {
+        await PlaybackSourceResolver.availableQualities(track: track, forPicker: forPicker)
     }
 
     /// Custom (LX script) tiers only, probed on demand for the

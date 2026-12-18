@@ -3,12 +3,12 @@ import SwiftUI
 
 /// Source-only recommendation surface.
 ///
-/// The LX User API bridge deliberately does not invent a catalogue API. This
-/// page therefore recommends tracks the user has actually imported locally,
-/// while playback, lyrics and artwork still come from the selected LX source.
+/// The custom-source bridge deliberately does not invent a catalogue API.
+/// This page therefore recommends tracks the user has actually imported
+/// locally, while playback, lyrics and artwork still come from the
+/// enabled custom sources.
 struct RecommendationView: View {
-    @State private var sourceStore = LXSourceStore.shared
-    @State private var sourceAPI = LXUserAPIService.shared
+    @ObservedObject private var customSources = CodaChainCustomSourceStore.shared
     @State private var playlists = LocalPlaylistStore.shared
     private var player: PlayerService { PlayerService.shared }
     @State private var showSourceManager = false
@@ -54,10 +54,10 @@ struct RecommendationView: View {
             }
         }
         .sheet(isPresented: $showSourceManager) {
-            NavigationStack { LXSourceManagerView() }
+            NavigationStack { CodaChainCustomSourcesView() }
         }
         .task {
-            sourceAPI.ensureSelectedSourceLoaded()
+            LXHostCoordinator.shared.warmUp()
         }
     }
 
@@ -65,7 +65,7 @@ struct RecommendationView: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             Text("欢迎回来")
                 .font(AppFont.font(.largeTitle, weight: .bold))
-            Text("来自你的歌单和当前 LX 音源")
+            Text("来自你的歌单和当前自定义音源")
                 .font(AppFont.font(.subheadline))
                 .foregroundStyle(.secondary)
         }
@@ -153,13 +153,23 @@ struct RecommendationView: View {
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
+    private var sourceStatusText: String {
+        if customSources.sources.isEmpty {
+            return "还没有导入音源脚本，点右上角「管理音源」导入后即可解析播放。"
+        }
+        if customSources.enabledSources.isEmpty {
+            return "已导入 \(customSources.sources.count) 个音源，但还没有启用，点右上角「管理音源」打开开关。"
+        }
+        return "已启用 \(customSources.enabledSources.count) 个音源，按音源列表顺序尝试解析。"
+    }
+
     private var sourceExplanation: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             Label("播放音源", systemImage: "waveform")
                 .font(AppFont.font(.headline))
-            Text(sourceStore.selectedSource?.name ?? "尚未选择 LX 音源")
+            Text(customSources.enabledSources.first?.name ?? "尚未启用自定义音源")
                 .font(AppFont.font(.subheadline, weight: .semibold))
-            Text(sourceAPI.statusMessage)
+            Text(sourceStatusText)
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

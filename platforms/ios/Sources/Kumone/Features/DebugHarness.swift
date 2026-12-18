@@ -39,17 +39,17 @@ enum DebugHarness {
         for key in ["moumusic.debugSourceURL2", "moumusic.debugSourceURL"] {
             guard let urlText = defaults.string(forKey: key) else { continue }
             do {
-                let before = Set(LXSourceStore.shared.sources.map(\.id))
-                try await LXSourceStore.shared.importOnlineScript(urlText)
-                let added = LXSourceStore.shared.sources.first { !before.contains($0.id) }
-                if let id = added?.id { LXSourceStore.shared.select(id) }
+                let before = Set(CodaChainCustomSourceStore.shared.sources.map(\.id))
+                _ = try await CodaChainCustomSourceStore.shared.importOnline(urlText)
+                let added = CodaChainCustomSourceStore.shared.sources.first { !before.contains($0.id) }
+                if let id = added?.id { CodaChainCustomSourceStore.shared.setEnabled(id, true) }
                 note("source imported: \(added?.name ?? "?")")
             } catch {
                 note("source import FAILED: \(error.localizedDescription)")
                 return
             }
         }
-        note("enabled order: " + LXSourceStore.shared.playbackSources.map(\.name).joined(separator: " > "))
+        note("enabled order: " + CodaChainCustomSourceStore.shared.enabledSources.map(\.name).joined(separator: " > "))
         // -moumusic.debugExplore tx,...: drive the Explore view model (load, then pull-to-refresh) per platform and
         // note whether the songs / playlists changed.
         if let exploreList = defaults.string(forKey: "moumusic.debugExplore") {

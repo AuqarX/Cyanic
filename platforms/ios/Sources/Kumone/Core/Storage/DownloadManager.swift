@@ -3,9 +3,11 @@ import Combine
 import Observation
 import Foundation
 
-/// Downloads audio through the selected LX User API.  A download is resolved
-/// at the quality chosen by the user; the provider's returned quality is
-/// stored so the library never claims a quality the source did not serve.
+/// Downloads audio through the user's imported custom sources
+/// only (Coda's download path): the CodaChain resolver asks the
+/// scripts at the quality chosen by the user, and the served
+/// quality token is stored so the library never claims a quality
+/// the source did not serve.
 @MainActor
 @Observable
 final class DownloadManager: NSObject {
@@ -151,9 +153,15 @@ final class DownloadManager: NSObject {
                 self.tasks[key] = nil
             }
             do {
-                let resolved = try await LXUserAPIService.shared.resolveDownloadURL(
-                    for: normalized, quality: requestedQuality.rawValue)
-                let (temporaryURL, response) = try await self.downloadFile(from: resolved.url,
+                guard CodaChainCustomSourceStore.shared.hasEnabledSources else {
+                    throw DownloadError.noCustomSource
+                }
+                let stream = try await LXCustomAudioSource().resolve(
+                    AudioSourceQuery(track: normalized), quality: requestedQuality)
+                guard let stream, !stream.isTrial else {
+                    throw DownloadError.noStream
+                }
+                let (temporaryURL, response) = try await self.downloadFile(from: stream.url,
                                                                             key: key)
                 if let response = response as? HTTPURLResponse,
                    !(200..<300).contains(response.statusCode) {
@@ -162,12 +170,13 @@ final class DownloadManager: NSObject {
 
                 try FileManager.default.createDirectory(at: Self.downloadDirectory,
                                                          withIntermediateDirectories: true)
-                let ext = Self.fileExtension(for: resolved.url)
+                let ext = Self.fileExtension(for: stream.url, format: stream.format)
                 let fileName = "\(UUID().uuidString).\(ext)"
                 let destination = Self.downloadDirectory.appendingPathComponent(fileName)
                 try? FileManager.default.removeItem(at: destination)
                 try FileManager.default.moveItem(at: temporaryURL, to: destination)
-                let item = Record(id: key, track: normalized, quality: resolved.quality,
+                let item = Record(id: key, track: normalized,
+                                  quality: stream.qualityToken ?? stream.quality?.lxType ?? requestedQuality.lxType,
                                   fileName: fileName, createdAt: Date())
                 records.insert(item, at: 0)
                 save()
@@ -187,10 +196,12 @@ final class DownloadManager: NSObject {
 
     func availableQualities(for track: Track) async -> [AudioQuality] {
         let normalized = track.normalizedForLXPlayback()
-        let names = Set(await LXUserAPIService.shared.availableQualityNames(for: normalized))
+        let options = (try? await LXCustomAudioSource().qualityOptions(
+            AudioSourceQuery(track: normalized))) ?? []
         var seenTypes = Set<String>()
-        let result = AudioQuality.allCases.filter {
-            names.contains($0.lxType) && seenTypes.insert($0.lxType).inserted
+        let result = AudioQuality.allCases.filter { quality in
+            options.contains { $0.quality == quality }
+                && seenTypes.insert(quality.lxType).inserted
         }
         return result.isEmpty ? [.standard] : result
     }
@@ -233,19 +244,25 @@ final class DownloadManager: NSObject {
         }
     }
 
-    private static func fileExtension(for url: URL) -> String {
+    private static func fileExtension(for url: URL, format: String?) -> String {
+        let known = ["mp3", "m4a", "flac", "wav", "aac", "ogg", "opus"]
+        if let format, known.contains(format.lowercased()) { return format.lowercased() }
         let ext = url.pathExtension.lowercased()
-        return ["mp3", "m4a", "flac", "wav", "aac", "ogg", "opus"].contains(ext) ? ext : "m4a"
+        return known.contains(ext) ? ext : "m4a"
     }
 
     private enum DownloadError: LocalizedError {
         case http(Int)
         case temporaryFile
+        case noCustomSource
+        case noStream
 
         var errorDescription: String? {
             switch self {
             case .http(let status): return "服务器返回 HTTP \(status)"
             case .temporaryFile: return "无法保存下载文件"
+            case .noCustomSource: return "没有可用的音源，请先在自定义源管理中导入并启用音源"
+            case .noStream: return "音源没有返回可下载的地址"
             }
         }
     }

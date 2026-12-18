@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// The outlined quality capsule centred under the scrubber
-/// (Coda `NowPlayingQualityControl`): the tier actually served,
+/// The liquid-glass quality capsule centred under the scrubber
+/// (Coda `NowPlayingQualityControl`, material per the user's
+/// 2026-12-18 call): the tier actually served,
 /// with the wave mark from lossless up. A source that does not
 /// report its encoding shows 「音质」 — the control stays
 /// available without presenting the preference as fact. Tapping
@@ -61,9 +62,11 @@ struct NowPlayingQualityCapsule: View {
                 .foregroundStyle(.white.opacity(0.70))
                 .padding(.horizontal, 7)
                 .frame(height: 21)
-                .overlay {
-                    Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.75)
-                }
+                // System liquid glass (`.glassEffect` through the
+                // project wrapper, as on the mini player): only
+                // the material changed — text, layout and hit
+                // area are the outlined capsule's.
+                .compatGlass(interactive: true, flattenOnWallpaper: false, in: Capsule())
                 .fixedSize(horizontal: true, vertical: false)
                 // Taps count only on the drawn capsule, not the
                 // wider 44pt row slot (iOS 16 finger-radius note

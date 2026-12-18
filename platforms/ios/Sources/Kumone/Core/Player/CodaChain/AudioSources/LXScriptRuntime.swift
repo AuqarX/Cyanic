@@ -12,6 +12,15 @@ import Security
 /// init/call timeouts). Bridge keys are namespaced `__cyanic_*`
 /// to pair with the ported `LXHostPreload`.
 ///
+/// Cyanic extension (Coda asks scripts for playback addresses
+/// only): the LX `lyric` action. A script that declares `lyric`
+/// for a platform in its `inited` sources can be asked for that
+/// song's lyrics through `lyric(platform:musicInfo:)`; the answer
+/// is normalized by `LXHostPreload` to the LX lyric fields
+/// (`lyric` / `tlyric` / `rlyric` / `lxlyric`, plus a `yrc` /
+/// `url` passthrough). Scripts that declare no lyric action are
+/// never asked.
+///
 /// Runs one imported LX Music custom-source script in its own JavaScript
 /// context. The script only sees `globalThis.lx` from `LXHostPreload`; network
 /// access goes through an ephemeral, cookie-free session owned here.
@@ -62,6 +71,10 @@ final class LXScriptRuntime: @unchecked Sendable {
     private var context: JSContext?
     private var initContinuation: CheckedContinuation<Capabilities, Error>?
     private var calls: [String: CheckedContinuation<String, Error>] = [:]
+    private var lyricCalls: [String: CheckedContinuation<[String: String], Error>] = [:]
+    /// Platforms whose `inited` source declares the `lyric` action.
+    /// Written on `queue` at init; read through `queue.sync`.
+    private var lyricPlatforms: Set<String> = []
     private var tasks: [String: URLSessionTask] = [:]
     private var isClosed = false
 
@@ -142,6 +155,48 @@ final class LXScriptRuntime: @unchecked Sendable {
         }
     }
 
+    /// Whether the loaded script declares the `lyric` action for
+    /// `platform`. False before the script's `inited` lands.
+    func supportsLyric(platform: String) -> Bool {
+        queue.sync { lyricPlatforms.contains(platform) }
+    }
+
+    /// Every platform the loaded script declares `lyric` for.
+    func lyricPlatformsSnapshot() -> Set<String> {
+        queue.sync { lyricPlatforms }
+    }
+
+    /// Asks the script for a song's lyrics (LX `lyric` action).
+    /// Returns the normalized lyric fields; throws when the script
+    /// does not declare `lyric` for the platform.
+    func lyric(platform: String, musicInfo: [String: Any]) async throws -> [String: String] {
+        guard supportsLyric(platform: platform) else {
+            throw RuntimeError.script(String(localized: "脚本没有声明歌词接口"))
+        }
+        let id = UUID().uuidString
+        let payload: [String: Any] = [
+            "id": id, "source": platform, "action": "lyric",
+            "info": ["type": "lyric", "musicInfo": musicInfo],
+        ]
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[String: String], Error>) in
+                queue.async { [self] in
+                    guard context != nil, !isClosed else {
+                        continuation.resume(throwing: RuntimeError.notLoaded)
+                        return
+                    }
+                    lyricCalls[id] = continuation
+                    callJS("call", payload)
+                    queue.asyncAfter(deadline: .now() + Self.callTimeout) { [weak self] in
+                        self?.finishLyricCall(id, .failure(RuntimeError.requestTimedOut))
+                    }
+                }
+            }
+        } onCancel: {
+            queue.async { [weak self] in self?.finishLyricCall(id, .failure(CancellationError())) }
+        }
+    }
+
     /// Stops every request and releases the context.
     func close() {
         queue.async { [self] in
@@ -150,6 +205,7 @@ final class LXScriptRuntime: @unchecked Sendable {
             tasks.removeAll()
             finishInit(.failure(RuntimeError.notLoaded))
             for id in Array(calls.keys) { finishCall(id, .failure(RuntimeError.notLoaded)) }
+            for id in Array(lyricCalls.keys) { finishLyricCall(id, .failure(RuntimeError.notLoaded)) }
             context = nil
         }
     }
@@ -159,12 +215,19 @@ final class LXScriptRuntime: @unchecked Sendable {
     private func finishInit(_ result: Result<Capabilities, Error>) {
         guard let continuation = initContinuation else { return }
         initContinuation = nil
-        if case .failure = result { context = nil }
+        if case .failure = result {
+            context = nil
+            lyricPlatforms = []
+        }
         continuation.resume(with: result)
     }
 
     private func finishCall(_ id: String, _ result: Result<String, Error>) {
         calls.removeValue(forKey: id)?.resume(with: result)
+    }
+
+    private func finishLyricCall(_ id: String, _ result: Result<[String: String], Error>) {
+        lyricCalls.removeValue(forKey: id)?.resume(with: result)
     }
 
     private func takeException(_ context: JSContext) -> String? {
@@ -236,16 +299,31 @@ final class LXScriptRuntime: @unchecked Sendable {
         case "inited":
             let sources = data["sources"] as? [String: Any] ?? [:]
             var capabilities: Capabilities = [:]
+            var lyricPlatforms: Set<String> = []
             for (platform, value) in sources {
-                guard let value = value as? [String: Any],
-                      (value["actions"] as? [String] ?? []).contains("musicUrl") else { continue }
-                capabilities[platform] = value["qualitys"] as? [String] ?? []
+                guard let value = value as? [String: Any] else { continue }
+                let actions = value["actions"] as? [String] ?? []
+                if actions.contains("musicUrl") {
+                    capabilities[platform] = value["qualitys"] as? [String] ?? []
+                }
+                if actions.contains("lyric") {
+                    lyricPlatforms.insert(platform)
+                }
             }
+            self.lyricPlatforms = lyricPlatforms
             finishInit(.success(capabilities))
         case "reply":
             guard let id = data["id"] as? String else { return }
-            if data["ok"] as? Bool == true, let url = data["url"] as? String {
+            if data["ok"] as? Bool == true, let lyric = data["lyric"] as? [String: Any] {
+                var fields: [String: String] = [:]
+                for (key, value) in lyric {
+                    if let text = value as? String { fields[key] = text }
+                }
+                finishLyricCall(id, .success(fields))
+            } else if data["ok"] as? Bool == true, let url = data["url"] as? String {
                 finishCall(id, .success(url))
+            } else if lyricCalls[id] != nil {
+                finishLyricCall(id, .failure(RuntimeError.script(data["error"] as? String ?? String(localized: "音源没有返回歌词"))))
             } else {
                 finishCall(id, .failure(RuntimeError.script(data["error"] as? String ?? String(localized: "音源没有返回有效地址"))))
             }

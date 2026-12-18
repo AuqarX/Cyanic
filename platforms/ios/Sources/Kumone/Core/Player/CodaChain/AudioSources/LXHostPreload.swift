@@ -10,10 +10,14 @@ import Foundation
 /// surface (`globalThis.lx`, EVENT_NAMES, request/on/send/utils,
 /// version 2.0.0, env mobile) is identical, so user scripts run
 /// unchanged; only the private bridge keys are namespaced
-/// (`__cyanic_*`) so this host coexists with Cyanic's existing
-/// `LXUserAPIPreload.js` (`__lx_native_call__`) in the same app.
-/// The host is evaluated once per script at preload time
-/// (`LXHostCoordinator.warmUp`), never on the tap path.
+/// (`__cyanic_*`). The host is evaluated once per script at
+/// preload time (`LXHostCoordinator.warmUp`), never on the tap
+/// path.
+///
+/// Cyanic extension: the `lyric` action (Coda's host answers
+/// `musicUrl` only). Scripts declaring `lyric` in their `inited`
+/// sources get lyric calls; answers are normalized with LX
+/// Music's own lyric length checks (see `handleCall`).
 ///
 /// Written for Coda after the protocol LX Music defines for custom sources
 /// (lyswhut/lx-music-mobile, Apache-2.0); no upstream code is copied.
@@ -208,6 +212,44 @@ globalThis.__cyanic_setup__ = (key, scriptInfo) => {
     try {
       source = sourceKeys[source] || source
       Promise.resolve(requestHandler.call(globalThis.lx, { source, action, info })).then(result => {
+        if (action === 'lyric') {
+          // LX lyric answers arrive as a bare string, an object of
+          // lyric fields, or either wrapped in `data`. Normalize to
+          // the LX fields with LX Music's own length checks
+          // (verifyLyricInfo): the lyric itself must fit 51200
+          // chars, translations/romanizations 5120, the verbatim
+          // lxlyric 8192 — overlong optional fields drop to null
+          // instead of failing the whole answer. `yrc` and a lyric
+          // file URL ride along for the host to use.
+          const pick = (o, keys) => {
+            for (const k of keys) {
+              const v = o && o[k]
+              if (typeof v === 'string' && v.trim()) return v
+              if (v && typeof v === 'object' && typeof v.lyric === 'string' && v.lyric.trim()) return v.lyric
+            }
+            return null
+          }
+          let o = result
+          if (typeof o === 'string') o = { lyric: o }
+          else if (o && typeof o === 'object' && typeof o.data === 'string') o = { lyric: o.data }
+          else if (o && typeof o === 'object' && o.data && typeof o.data === 'object') o = o.data
+          if (!o || typeof o !== 'object') throw new Error('Invalid lyric response')
+          const lyric = pick(o, ['lyric', 'lrc', 'lyricText', 'content', 'text'])
+          const yrc = pick(o, ['yrc', 'verbatim', 'wordLyric'])
+          const url = pick(o, ['lrcUrl', 'lyricUrl', 'url'])
+          if (!lyric && !yrc && !url) throw new Error('Lyric is empty')
+          if (lyric && lyric.length > 51200) throw new Error('Lyric too long')
+          const capped = (v, n) => (v == null || v.length >= n ? null : v)
+          send('reply', { id, ok: true, lyric: {
+            lyric,
+            tlyric: capped(pick(o, ['tlyric', 'translation', 'translatedLyric']), 5120),
+            rlyric: capped(pick(o, ['rlyric', 'romalrc', 'romaji']), 5120),
+            lxlyric: capped(pick(o, ['lxlyric']), 8192),
+            yrc: yrc && yrc.length <= 200000 ? yrc : null,
+            url: url && url.length <= 4096 ? url : null,
+          } })
+          return
+        }
         if (action !== 'musicUrl') throw new Error('Unsupported action')
         if (typeof result !== 'string' || result.length > 4096 || !/^https?:/i.test(result)) {
           let seen

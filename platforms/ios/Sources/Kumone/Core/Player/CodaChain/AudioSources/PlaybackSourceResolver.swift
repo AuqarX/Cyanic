@@ -437,8 +437,15 @@ enum PlaybackSourceResolver {
     /// probes are slow and can hang, so the picker asks for them
     /// separately (`customQualities`) only when the user taps
     /// 「查询其余」.
-    static func availableQualities(track: Track) async -> [SourceQualityOption] {
+    ///
+    /// `forPicker` is the 音源优选 panel's scope (user,
+    /// 2026-12-18): the panel shows no 酷狗/酷我 sections, so it
+    /// neither lists nor probes them. The playback race builds
+    /// its candidates separately (`platformCandidates` with the
+    /// mode's exclusion set) and is untouched by this flag.
+    static func availableQualities(track: Track, forPicker: Bool = false) async -> [SourceQualityOption] {
         let query = AudioSourceQuery(track: track)
+        let panelExcluded: Set<AudioSourceID> = forPicker ? [.kugou, .kuwo] : []
         var options: [SourceQualityOption] = []
         var seen = Set<String>()
         func add(_ new: [SourceQualityOption]) {
@@ -446,10 +453,11 @@ enum PlaybackSourceResolver {
                 options.append(option)
             }
         }
-        if let own = AudioSourceResolver.ownPlatformSource(query) {
+        if let own = AudioSourceResolver.ownPlatformSource(query),
+           !panelExcluded.contains(own.id) {
             add(await optionsOrGreyed(source: own, query: query))
         }
-        for source in await AudioSourceResolver.platformCandidates(query, excluding: []) {
+        for source in await AudioSourceResolver.platformCandidates(query, excluding: panelExcluded) {
             add(await optionsOrGreyed(source: source, query: query))
         }
         add((try? await LocalAudioSource().qualityOptions(query)) ?? [])
