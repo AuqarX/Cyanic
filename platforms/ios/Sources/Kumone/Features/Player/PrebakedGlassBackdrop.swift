@@ -100,7 +100,7 @@ final class PrebakedArtworkBlurCache: @unchecked Sendable {
 /// 磨砂玻璃面：预烘焙模糊封面（静态纹理）+
 /// ultraThinMaterial + 描边。烘焙未就绪或无封面
 /// 时回落纯材质（与星星/••• 材质圆同口径）。
-struct PrebakedFrostedGlass<S: Shape>: ViewModifier {
+struct PrebakedFrostedGlass<S: InsettableShape>: ViewModifier {
     let artworkImage: PlatformImage?
     let artworkKey: String?
     let shape: S
@@ -145,7 +145,7 @@ extension View {
     func prebakedFrostedGlass(
         artworkImage: PlatformImage?,
         artworkKey: String?,
-        in shape: some Shape
+        in shape: some InsettableShape
     ) -> some View {
         modifier(
             PrebakedFrostedGlass(
