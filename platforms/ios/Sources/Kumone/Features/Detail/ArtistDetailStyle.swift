@@ -598,10 +598,10 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
     /// 滚动进度（图高比）：新参考视频（4814611c）逐帧
     /// 量测标定——大图中心位移约为内容位移的 65%；
     /// 缩放比：15% 图高时 0.94、33% 时 0.56、45% 时
-    /// 0.43、57% 时溶入背景；模糊：15% 时仍锐利、
-    /// 33% 时已全糊（字母带拉普拉斯方差 541→32）；
-    /// 不透明度：33% 时约 0.85、45% 时约 0.65、
-    /// 57% 时约 0.1（余下为背景光晕）。
+    /// 0.43、57% 时溶入背景。模糊与溶入时序 2026-12-18
+    /// 用户定版放慢：溶入进程慢于滑动速度（约 0.65–0.7
+    /// 倍），封面滞后消失——内容滑至一半时封面仍清晰
+    /// 可辨、接近折叠完成才完全溶入。
     private var scrollFraction: CGFloat {
         guard height > 0, delta < 0 else { return 0 }
         return -delta / height
@@ -612,11 +612,15 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
         return v * v * (3 - 2 * v)
     }
 
-    /// 溶入背景进度：35% 图高起、60% 时完成。
-    private var fadeProgress: CGFloat { smooth((scrollFraction - 0.35) / 0.25) }
+    /// 溶入背景进度：45% 图高起、80% 时完成（原
+    /// 35% 起、60% 完成；区间 0.25→0.35 拉长约 1.4
+    /// 倍，溶入速度约滑动的 0.71 倍）。
+    private var fadeProgress: CGFloat { smooth((scrollFraction - 0.45) / 0.35) }
 
-    /// 模糊交叉进度：12% 图高起、37% 时全糊。
-    private var blurProgress: CGFloat { reduceMotion ? 0 : smooth((scrollFraction - 0.12) / 0.25) }
+    /// 模糊交叉进度：25% 图高起、63% 时全糊（原
+    /// 12% 起、37% 全糊；与溶入同步后置，速度约
+    /// 滑动的 0.66 倍）。
+    private var blurProgress: CGFloat { reduceMotion ? 0 : smooth((scrollFraction - 0.25) / 0.38) }
 
     private var scale: CGFloat {
         if reduceMotion { return 1 }
@@ -665,8 +669,8 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                         width = frame.width
                     }
                     // 写入饱和钳制（详情页滑动治理）：变换在
-                    // delta ≤ -0.75 图高时全部饱和（溶入
-                    // 0.6、位移封顶 0.714、缩放 0.5），
+                    // delta ≤ -0.85 图高时全部饱和（溶入
+                    // 0.80 完成、位移封顶 0.714、缩放 0.5），
                     // 过冲侧在 1.0 图高封顶（放大 1.35、
                     // 钉顶位移恒等段）；钳制后大图滚出
                     // 屏幕的整段列表滚动不再逐帧写状态
@@ -674,7 +678,7 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                     var storedMinY = frame.minY
                     if let baseline, height > 0 {
                         storedMinY = min(
-                            max(storedMinY, baseline - height * 0.75),
+                            max(storedMinY, baseline - height * 0.85),
                             baseline + height)
                     }
                     if abs((minY ?? storedMinY) - storedMinY) > 0.5 {
