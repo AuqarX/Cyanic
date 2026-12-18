@@ -1536,6 +1536,15 @@ final class LXUserAPIService {
                 // tier, and re-asking it only burns each tier's
                 // slice. The 128k last resort still includes it.
                 if !includeTimedOut, (timeoutCounts[index] ?? 0) >= 2 { continue }
+                // 失败记忆 bench（Coda 借鉴 #3）：同歌同源
+                // 同平台跨轮次失败达阈值的候选在早期阶段
+                // 跳过，128k 兜底（includeTimedOut）仍
+                // 可尝试；成功即清除记忆。
+                if !includeTimedOut,
+                   LXFailureMemoryStore.shared.isBenched(
+                       sourceID: candidate.engine.sourceID,
+                       platform: candidate.platform,
+                       trackKey: track.playbackKey) { continue }
                 let undeclaredTry = !candidate.supportedQualities.isEmpty
                     && !candidate.declaredQualities.contains(tier)
                 requests.append(SlotRequest(
@@ -1568,6 +1577,14 @@ final class LXUserAPIService {
                 attempts.append(contentsOf: outcome.attemptLines)
                 measureMsTotal += outcome.measureMs
                 let candidate = candidates[outcome.candidateIndex]
+                // 任一可播放结果（满足/降级/未知档）都
+                // 清除该候选的失败记忆（Coda 借鉴 #3）。
+                if outcome.kind != .failed {
+                    LXFailureMemoryStore.shared.recordSuccess(
+                        sourceID: candidate.engine.sourceID,
+                        platform: candidate.platform,
+                        trackKey: track.playbackKey)
+                }
                 switch outcome.kind {
                 case .satisfied:
                     guard let url = outcome.url, let effective = outcome.effectiveQuality else { continue }
@@ -1623,6 +1640,10 @@ final class LXUserAPIService {
                             deadCandidates.insert(outcome.candidateIndex)
                         }
                         lastFailureByCandidate[outcome.candidateIndex] = message
+                        LXFailureMemoryStore.shared.recordFailure(
+                            sourceID: candidate.engine.sourceID,
+                            platform: candidate.platform,
+                            trackKey: track.playbackKey)
                     }
                 }
             }
