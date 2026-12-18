@@ -28,6 +28,7 @@ let package = Package(
                 .copy("LXUserAPIPreload.js"),
                 .copy("Fonts"),
                 .copy("BeatNetBDA.mlpackage"),
+                .copy("Core/Player/CodaChain/AutoMix017/BeatNet"),
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5),

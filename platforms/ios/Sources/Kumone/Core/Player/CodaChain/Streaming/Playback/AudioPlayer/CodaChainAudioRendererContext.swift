@@ -1,0 +1,103 @@
+// CodaChain port for Cyanic — adapted from Coda 0.1.7 (commit 1e8deb6).
+// Source: Sources/Coda/Core/Player/Streaming/Playback/AudioPlayer/AudioRendererContext.swift
+// Port notes: top-level types renamed with the CodaChain prefix so the new
+// chain coexists with Cyanic's existing player until integration removes it.
+// Original attribution below is preserved verbatim.
+//
+//
+//  Created by Dimitrios Chatzieleftheriou on 10/06/2020.
+//  Copyright © 2020 Decimal. All rights reserved.
+//
+
+import AVFoundation
+import CoreAudio
+
+var maxFramesPerSlice: AVAudioFrameCount = 8192
+
+final class CodaChainAudioRendererContext {
+    let waiting = CodaChainAtomic<Bool>(false)
+
+    let lock = CodaChainUnfairLock()
+
+    let bufferContext: CodaChainBufferContext
+
+    let audioBuffer: AudioBuffer
+    let inOutAudioBufferList: UnsafeMutablePointer<AudioBufferList>
+
+    /// What the engine pulls its input from. It needs its own storage: the time
+    /// pitch unit asks for more frames than the hardware does (512 for a 471
+    /// frame slice), so the input cannot be staged in the hardware's buffer.
+    let inputAudioBufferList: UnsafeMutablePointer<AudioBufferList>
+    let inputFrameCapacity: AVAudioFrameCount = maxFramesPerSlice * 4
+
+    let packetsSemaphore = DispatchSemaphore(value: 0)
+
+    let framesRequiredToStartPlaying: Double
+    let framesRequiredAfterRebuffering: Double
+    let framesRequiredForDataAfterSeekPlaying: Double
+
+    let waitingForDataAfterSeekFrameCount = CodaChainAtomic<Int32>(0)
+
+    private let configuration: CodaChainAudioPlayerConfiguration
+
+    init(configuration: CodaChainAudioPlayerConfiguration, outputAudioFormat: AVAudioFormat) {
+        self.configuration = configuration
+
+        let canonicalStream = outputAudioFormat.basicStreamDescription
+
+        framesRequiredToStartPlaying = Double(canonicalStream.mSampleRate) * Double(configuration.secondsRequiredToStartPlaying)
+        framesRequiredAfterRebuffering = Double(canonicalStream.mSampleRate) * Double(configuration.secondsRequiredToStartPlayingAfterBufferUnderrun)
+        framesRequiredForDataAfterSeekPlaying = Double(canonicalStream.mSampleRate) * Double(configuration.gracePeriodAfterSeekInSeconds)
+
+        let dataByteSize = Int(canonicalStream.mSampleRate * configuration.bufferSizeInSeconds) * Int(canonicalStream.mBytesPerFrame)
+        inOutAudioBufferList = allocateBufferList(dataByteSize: dataByteSize)
+
+        inOutAudioBufferList[0].mBuffers.mNumberChannels = canonicalStream.mChannelsPerFrame
+        audioBuffer = inOutAudioBufferList[0].mBuffers
+
+        inputAudioBufferList = allocateBufferList(
+            dataByteSize: Int(inputFrameCapacity) * Int(canonicalStream.mBytesPerFrame))
+        inputAudioBufferList[0].mBuffers.mNumberChannels = canonicalStream.mChannelsPerFrame
+
+        let bufferTotalFrameCount = UInt32(dataByteSize) / canonicalStream.mBytesPerFrame
+
+        bufferContext = CodaChainBufferContext(sizeInBytes: canonicalStream.mBytesPerFrame,
+                                      totalFrameCount: bufferTotalFrameCount)
+    }
+
+    func fillSilenceAudioBuffer() {
+        let count = Int(bufferContext.totalFrameCount * bufferContext.sizeInBytes)
+        memset(audioBuffer.mData, 0, count)
+    }
+
+    /// Deallocates buffer resources
+    func clean() {
+        inOutAudioBufferList.deallocate()
+        audioBuffer.mData?.deallocate()
+        inputAudioBufferList[0].mBuffers.mData?.deallocate()
+        inputAudioBufferList.deallocate()
+    }
+
+    /// Resets the `CodaChainBufferContext`
+    func resetBuffers() {
+        lock.lock(); defer { lock.unlock() }
+        bufferContext.frameStartIndex = 0
+        bufferContext.frameUsedCount = 0
+    }
+}
+
+/// Allocates a buffer list
+///
+/// - parameter dataByteSize: An `Int` value indicating the size that the buffer will hold
+/// - Returns: An `UnsafeMutablePointer<AudioBufferList>` object
+private func allocateBufferList(dataByteSize: Int) -> UnsafeMutablePointer<AudioBufferList> {
+    let _bufferList = AudioBufferList.allocate(maximumBuffers: 1)
+
+    _bufferList[0].mDataByteSize = UInt32(dataByteSize)
+    let alignment = MemoryLayout<UInt8>.alignment
+    let mData = UnsafeMutableRawPointer.allocate(byteCount: dataByteSize, alignment: alignment)
+    _bufferList[0].mData = mData
+    _bufferList[0].mNumberChannels = 2
+
+    return _bufferList.unsafeMutablePointer
+}

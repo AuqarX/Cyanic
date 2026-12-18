@@ -130,7 +130,8 @@ enum RightPanel {
 }
 
 /// The playback engine: queue, shuffle/repeat, personal FM, URL resolution,
-/// lyrics, scrobbling. Modeled on YesPlayMusic's Player class, backed by AVPlayer.
+/// lyrics, scrobbling. Modeled on YesPlayMusic's Player class, backed by
+/// the CodaChain (Coda 0.1.7 streaming engine + AutoMix017).
 /// High-frequency playback position, isolated so per-tick updates only
 /// re-render the scrubbers/lyrics that observe it — not every view holding
 /// the PlayerService.
@@ -248,10 +249,9 @@ final class PlayerService {
     /// any tier); the only cap left is the per-track compat fallback
     /// after an engine-chain failure.
     private(set) var requestedQualityTier: AudioQuality?
-    /// True when the engine chain failed for this track and the compat
-    /// fallback (AVPlayer + processing tap) capped the request to a
-    /// tappable 320k tier. The badge shows the tier really playing; the
-    /// menu hint explains the fallback.
+    /// Kept for the badge log's shape: the CodaChain decodes
+    /// every tier on its own chain, so no processing cap ever
+    /// applies anymore and this stays false.
     private(set) var qualityCappedForProcessing = false
     /// The route that supplied the playable URL for the current track. This
     /// is intentionally separate from `servedQuality`: a third-party source
@@ -334,36 +334,29 @@ final class PlayerService {
         }
     }
 
-    /// AutoMix master switch (Coda borrow #9): the queue
-    /// capsule and 设置 → AutoMix share
-    /// `AutoMixSettingsStore.enabled`; this setter is the
-    /// single write path so switching off also settles any
-    /// in-flight transition. The old crossfade state and
-    /// its 1–12 s duration setting are deleted.
+    /// AutoMix master switch: the queue capsule and
+    /// 设置 → AutoMix share `AutoMix017Preferences.isEnabled`
+    /// (the same `automix.enabled` key the retired store
+    /// wrote); this setter is the single write path so
+    /// switching off also settles any in-flight transition
+    /// and re-applies the resident loudness trim under the
+    /// new switch state.
     func setAutoMixEnabled(_ enabled: Bool) {
-        AutoMixSettingsStore.shared.enabled = enabled
-        if !enabled { cancelTransition() }
-        // Resident gain follows the switch: off returns
-        // the deck home to unity, on re-applies the
-        // current track's resident level when known.
-        updatePrimaryHomeGain(analysis: transitionOutgoingAnalysis)
-#if os(iOS)
-        if enabled, transitionOutgoingAnalysis == nil, let track = currentTrack {
-            applyCachedResidentGain(track: track)
+        AutoMix017Preferences.shared.isEnabled = enabled
+        autoMixEnabled = enabled
+        if !enabled {
+            cancelTransition()
+        } else {
+            autoMixCoordinator.configurationDidChange()
         }
-#endif
-        // AutoMix needs the dual-deck engine chain; switching
-        // it on mid-track moves the current song onto that
-        // chain at the live position, switching it off moves
-        // back when no processing keeps the engine chain.
-#if os(iOS)
-        reconcileProcessingBackend()
-#endif
+        applyResidentTrimFromDisk()
     }
 
-    var autoMixEnabled: Bool {
-        AutoMixSettingsStore.shared.enabled
-    }
+    /// Stored mirror of `AutoMix017Preferences.isEnabled` so
+    /// `@Observable` views (the playback-page capsule) track
+    /// the toggle; every write goes through
+    /// `setAutoMixEnabled`, which keeps the two in step.
+    private(set) var autoMixEnabled = AutoMix017Preferences.shared.isEnabled
 
     // MARK: - Output route perception
 
@@ -474,11 +467,11 @@ final class PlayerService {
         didSet {
 #if os(iOS)
             // iOS output volume is owned by the system. The visible control
-            // is MPVolumeView; keep AVPlayer at unity gain so it cannot cap
-            // the system volume behind the user's back.
-            engine.volume = 1
+            // is MPVolumeView; the chain stays at the fade gain so it
+            // cannot cap the system volume behind the user's back.
+            applyChainVolume()
 #else
-            engine.volume = volume
+            applyChainVolume()
             UserDefaults.standard.set(volume, forKey: "player.volume")
 #endif
         }
@@ -780,59 +773,6 @@ final class PlayerService {
         return AudioQuality(lxType: servedQuality)
     }
 
-    /// Badge text for the player quality capsule. Both player
-    /// surfaces read this one value so they can never diverge:
-    /// the served tier's display name, or 检测中 before the resolve
-    /// (and its measurement) settles.
-    var servedQualityBadgeText: String {
-        // Preview streams (build131 aggregate fallback) are
-        // labelled 试听, never a measured tier: the 30-second
-        // identity outranks whatever bitrate the file has.
-        if servedQualityTrackKey == currentTrack?.playbackKey,
-           servedQuality == "preview" {
-            return "试听"
-        }
-        return currentServedQuality?.sourceDisplayName ?? "检测中"
-    }
-
-    /// Persistent explanation shown in the quality menu when the
-    /// playing tier differs from the selection, so a transient toast
-    /// is not the only place the mismatch is explained. Anchored to
-    /// the resolve-time snapshots: the compat-fallback cap after an
-    /// engine-chain failure, then a source downgrade against the
-    /// requested tier, then selection drift (settings or network
-    /// changed after this stream resolved). Processing itself never
-    /// lowers the tier anymore — the engine chain decodes any tier.
-    var qualityPlaybackNotice: String? {
-        guard currentTrack != nil else { return nil }
-        if servedQualityTrackKey == currentTrack?.playbackKey,
-           servedQuality == "preview" {
-            return "当前为 30 秒试听片段，未找到可播放的完整音源"
-        }
-        guard let served = currentServedQuality else {
-            // Still resolving this track: say so instead of leaving
-            // the checkmark next to a 检测中 badge unexplained. A
-            // failed resolve stops playback, so no hint then.
-            return isPlaying ? "正在按所选音质解析当前歌曲…" : nil
-        }
-        let servedRank = Self.qualityTierRank(served)
-        let selection = qualitySelectionTier ?? currentQuality
-        if qualityCappedForProcessing,
-           servedRank > Self.qualityTierRank(selection) {
-            return "引擎链失败，已回退兼容模式：本曲当前按 \(served.sourceDisplayName) 播放以保证处理生效，所选「\(selection.displayName)」将在下一首恢复"
-        }
-        if let requested = requestedQualityTier,
-           servedRank > Self.qualityTierRank(requested) {
-            return "这首歌没有「\(requested.displayName)」音源，当前按 \(served.sourceDisplayName) 播放"
-        }
-        let liveSelection = currentQuality
-        if servedRank > Self.qualityTierRank(liveSelection) {
-            let requestedName = requestedQualityTier?.displayName ?? served.displayName
-            return "当前歌曲以「\(requestedName)」播放；所选「\(liveSelection.displayName)」将在下一首生效"
-        }
-        return nil
-    }
-
     /// Position in the highest-to-lowest quality order (smaller =
     /// better), compared by LX type so the legacy 320k alias
     /// (.higher) ranks with .exhigh. Platform-independent twin of
@@ -949,685 +889,1202 @@ final class PlayerService {
         )
     }
 
+    // MARK: - CodaChain playback chain (Coda 0.1.7)
+    //
+    // The whole playback backend is Coda 0.1.7's chain: the
+    // streaming engine (`CodaChainEngine`, two decks over
+    // `CodaChainAudioPlayer`) driven through the AutoMix017
+    // engine/coordinator pair, fed by `CodaChainSourceResolver`
+    // (official accounts + LX scripts + local files racing under
+    // the source-mode rules). The retired AVPlayer/EngineAudioPlayer
+    // dual chain, its byte-mirror loader and the pre-resolve
+    // standby probe are gone; the service-level flow follows
+    // Coda's `PlayerService`: resolve → open (with a whole-file
+    // retry for parser-class failures) → publish, and source
+    // switches land at the live position with rollback to the
+    // previous stream on failure.
+
+    @ObservationIgnored private let chainEngine = CodaChainEngine()
+    @ObservationIgnored private lazy var autoMixEngine = AutoMix017Engine(facade: chainEngine)
+    @ObservationIgnored private let autoMixAnalyzer = AutoMix017AudioAnalyzer()
+    @ObservationIgnored private lazy var autoMixCoordinator = makeAutoMixCoordinator()
+
+    /// One opened stream, in the shape the service publishes
+    /// from. iOS builds it from `ResolvedSource`; macOS (where
+    /// the AudioSources layer is not compiled) builds it from
+    /// the desktop official/unblock resolve.
+    private struct LoadedSource {
+        var url: URL
+        var headers: [String: String] = [:]
+        var quality: AudioQuality?
+        var qualityToken: String?
+        var bitrate: Int?
+        var format: String?
+        var sourceLabel: String
+        /// Catalogue platform code of the serving source, for
+        /// lyric realignment against the served cut.
+        var platformCode: String = "wy"
+        var isLocal: Bool
+        var isTrial: Bool
+
+        /// The LX type the badge publishes for this stream.
+        var displayRaw: String? {
+            if isTrial { return "preview" }
+            return qualityToken ?? quality?.lxType
+        }
+
 #if os(iOS)
-    // MARK: - Playback backends (AVPlayer chain / engine chain)
+        init(resolved: ResolvedSource) {
+            url = resolved.url
+            headers = resolved.headers
+            quality = resolved.quality
+            qualityToken = resolved.qualityToken
+            bitrate = resolved.bitrate
+            format = resolved.format
+            sourceLabel = resolved.displayName
+            platformCode = resolved.pin?.platform
+                ?? resolved.sourceID.platformCode ?? "wy"
+            isLocal = resolved.isLocal
+            isTrial = resolved.isTrial
+        }
+#endif
+    }
 
-    /// Which chain is producing audio for the current track. Processing
-    /// (EQ / balance / vocal separation) runs on the engine chain, which
-    /// decodes any tier itself; everything else stays on AVPlayer.
-    private enum PlaybackBackend { case avPlayer, engine }
-
-    @ObservationIgnored private var activeBackend: PlaybackBackend = .avPlayer
-    @ObservationIgnored private var enginePlayer: EngineAudioPlayer?
-    /// Tracks whose engine chain failed this session: they stay on the
-    /// AVPlayer compat chain (with the old 320k cap) so a broken stream
-    /// cannot loop between chains. Scoped per track, session-only.
-    @ObservationIgnored private var engineFallbackTrackKeys: Set<String> = []
-    /// Generation that already spent its one engine-chain
-    /// retry after a fallback mark (build144: the mark
-    /// parked the outgoing track on AVPlayer for the
-    /// whole song, so the dual-deck overlap could never
-    /// arm). One retry per generation, inside the
-    /// prepare window; a second failure re-marks.
-    @ObservationIgnored private var engineFallbackRetryGeneration = -1
-    /// URL the current track resolved to; chain switches reuse it so a
-    /// processing toggle never needs a re-resolve.
+    @ObservationIgnored private var currentLoadedSource: LoadedSource?
+    /// URL of the stream currently loaded on the chain
+    /// (PlayerStore's beat analysis reads it).
     @ObservationIgnored private var currentResolvedURL: URL?
-    /// Read-only view of the current track's resolved source URL
-    /// for backdrop beat analysis; nil until a track resolves.
     var currentAudioSourceURL: URL? { currentResolvedURL }
-    @ObservationIgnored private var engineTickerTask: Task<Void, Never>?
-    /// Stall backstop for the engine chain: the pump's buffering events
-    /// cannot fire while a reader pull is blocked on the network, so the
-    /// position ticker also watches for a frozen position.
-    @ObservationIgnored private var engineStallPosition: TimeInterval = -1
-    @ObservationIgnored private var engineStallSince: Date?
-    /// True after the engine chain reported end-of-track; the ticker
-    /// must not republish the end position over the queue-end reset.
-    @ObservationIgnored private var enginePlaybackEnded = false
-    /// True while the ticker's stall backstop (not a pump event) owns
-    /// the buffering flag, so only it clears what it set.
-    @ObservationIgnored private var engineStallBuffering = false
-
-    /// The chain a track should play on right now: engine whenever
-    /// processing would audibly change the samples or AutoMix is
-    /// on (its overlap needs two decks on one render clock),
-    /// AVPlayer otherwise (including per-track compat fallback
-    /// after an engine failure).
-    private func desiredBackend(for track: Track) -> PlaybackBackend {
-        if engineFallbackTrackKeys.contains(track.playbackKey) { return .avPlayer }
-        if MoumusicEqualizer.shared.isAudiblyProcessing { return .engine }
-        if AutoMixSettingsStore.shared.enabled { return .engine }
-        return .avPlayer
-    }
-
-    /// Entry point kept for the processing controls (EQ toggle, balance
-    /// slider, vocal fader): processing state may have changed, so make
-    /// sure the playing chain matches. Idempotent — the equalizer's
-    /// flip notification calls the same reconcile, and a matching chain
-    /// is a no-op (engine EQ parameters sync live via Combine).
-    func restartCurrentForAudioProcessing() {
-        reconcileProcessingBackend()
-    }
-
-    private func reconcileProcessingBackend() {
-        // Mid-resolve there is nothing to switch yet: the load picks
-        // the desired chain when it lands, and the load/probe settle
-        // hooks reconcile again for flips that happened meanwhile.
-        guard let track = currentTrack, let url = currentResolvedURL,
-              backendHasItem else { return }
-        let desired = desiredBackend(for: track)
-        guard desired != activeBackend else { return }
-        switchBackend(to: desired, track: track, url: url)
-    }
-
-    /// Plan-ready hook (build144): a transition plan
-    /// locking in is the last reliable moment to notice
-    /// the outgoing track is not on the chain the plan
-    /// needs. Reconcile catches switch flips the
-    /// mid-resolve guard swallowed; the fallback retry
-    /// gives a track whose engine chain failed earlier
-    /// this session one more engine attempt while the
-    /// prepare window still has room to arm the overlap.
-    private func onTransitionPlanReady() {
+    /// The source identity serving the current stream, for the
+    /// quality picker's exact current-row match.
 #if os(iOS)
-        reconcileProcessingBackend()
-        retryEngineChainIfNeeded()
+    private(set) var servingSourceID: AudioSourceID?
+#endif
+    /// A source switch is landing (the picker shows it).
+    private(set) var isSwitchingSource = false
+    /// Bitrate of the serving stream when the source reported
+    /// one (the picker's header line).
+    var currentServedBitrate: Int? {
+        guard servedQualityTrackKey == currentTrack?.playbackKey else { return nil }
+        return currentLoadedSource?.bitrate
+    }
+    /// Fade gain applied on top of the chain volume (1 = unity;
+    /// on iOS the system owns output volume, fades dip below
+    /// unity briefly; on macOS it multiplies `volume`).
+    @ObservationIgnored private var chainFadeGain: Float = 1
+    /// A chain load is in flight (start, switch or retry): the
+    /// position tick keeps buffering honest meanwhile.
+    @ObservationIgnored private var chainLoadInFlight = false
+    /// Consecutive stream-failure re-resolves for the current
+    /// start (the old four-round bad-source budget).
+    @ObservationIgnored private var streamFailureRounds = 0
+    /// Last configuration the coordinator was armed with; a
+    /// change re-arms the seam (item ⑬).
+    @ObservationIgnored private var lastAutoMixConfiguration: AutoMix017Configuration?
+    /// Single-deck fallback armed by the coordinator, executed
+    /// at the plan's seam point by the position tick.
+    @ObservationIgnored private var pendingSingleDeckFallback:
+        (context: PreparedAutoMix017Context, generation: Int)?
+    @ObservationIgnored private var singleDeckFadeInFlight = false
+    /// Smart-order pick bookkeeping: one pick per track start.
+    @ObservationIgnored private var orderPickGeneration = -1
+    @ObservationIgnored private var orderWarmTask: Task<Void, Never>?
+    /// Cache limit last folded into the engine settings.
+    @ObservationIgnored private var chainSettingsCacheLimit: Int64 = -1
+    @ObservationIgnored private var positionTickerTask: Task<Void, Never>?
+    @ObservationIgnored private var tickerGeneration = 0
+    /// Frozen-position buffering backstop (the chain reports
+    /// `.loading` itself; this covers a deck whose position
+    /// stops without a state change).
+    @ObservationIgnored private var chainStallPosition: TimeInterval = -1
+    @ObservationIgnored private var chainStallSince: Date?
+    @ObservationIgnored private var chainStallBuffering = false
+    @ObservationIgnored private var chainPlaybackEnded = false
+    @ObservationIgnored fileprivate var stallAnchorWall: Date?
+    @ObservationIgnored fileprivate var stallAnchorPosition: TimeInterval = -1
+    @ObservationIgnored fileprivate var stallRecoverySuppressedUntil: Date = .distantPast
+    @ObservationIgnored fileprivate var lastPrepareDuration: TimeInterval = 0
+    @ObservationIgnored private var resolveDurationSamples: [TimeInterval] = []
+
+#if os(iOS)
+    @ObservationIgnored private var currentResolvedSource: ResolvedSource?
+    /// Cache lease held for the playing cached file; its
+    /// playbackKey is the protected key cache trims must keep.
+    @ObservationIgnored private var currentCacheLease: CodaChainCacheLease?
+    @ObservationIgnored private var activeCacheWriter: CodaChainStreamingAudioCacheWriter?
+    @ObservationIgnored private var standbyCacheWriter: CodaChainStreamingAudioCacheWriter?
+    /// Resolved incoming sources by coordinator source identity,
+    /// held between the coordinator's resolve and the hand-over
+    /// adoption (or its discard).
+    @ObservationIgnored private var incomingResolvedSources:
+        [ObjectIdentifier: ResolvedSource] = [:]
+    /// A next track resolved ahead of its start by the handoff
+    /// preparation; consumed by the start (or the coordinator's
+    /// resolve) when it still matches the request.
+    private struct PreparedNextResolved {
+        let trackKey: String
+        let requestedQuality: AudioQuality
+        let sourceMode: PlaybackSourceMode
+        let resolved: ResolvedSource
+        let preparedAt: Date
+        var isFresh: Bool { Date().timeIntervalSince(preparedAt) < 150 }
+    }
+    @ObservationIgnored private var preparedNextResolved: PreparedNextResolved?
+#endif
+
+    /// The playbackKey cache maintenance must never evict: the
+    /// playing file's lease key, else the current track's.
+    var protectedCachePlaybackKey: String? {
+#if os(iOS)
+        currentCacheLease?.playbackKey ?? currentTrack?.playbackKey
+#else
+        currentTrack?.playbackKey
 #endif
     }
 
-    private func retryEngineChainIfNeeded() {
-#if os(iOS)
-        guard AutoMixSettingsStore.shared.enabled,
-              activeBackend == .avPlayer, isPlaying, backendHasItem,
-              !engineTransitionScheduled, !engineTransitionAdopted,
-              engineFallbackRetryGeneration != resolveGeneration,
-              let track = currentTrack,
-              engineFallbackTrackKeys.contains(track.playbackKey),
-              let planned = transitionPlan,
-              transitionPlanGeneration == resolveGeneration else { return }
-        let remaining = max(duration - livePlaybackTime, 0)
-        guard remaining > planTriggerRemaining(planned) + 15 else { return }
-        engineFallbackRetryGeneration = resolveGeneration
-        engineFallbackTrackKeys.remove(track.playbackKey)
+    // MARK: Chain setup
+
+    /// Wires the chain once at runtime start: engine settings,
+    /// effect nodes, spectrum feed, engine/coordinator
+    /// callbacks, the position ticker, the AutoMix017
+    /// self-checks and the LX host warm-up.
+    private func setupChain() {
+        refreshChainSettings(force: true)
+        chainEngine.effectNodeFactory = { CodaChainEffectNodeFactory.shared.makeNodes() }
+        autoMixEngine.sampleSink = AudioSpectrum.shared.makeEngineTapFeed()
+        bindChainEvents()
+        _ = autoMixCoordinator
+        startPositionTicker()
+        let check = AutoMix017SelfChecks.runSelfChecks()
+        DiagnosticLogStore.shared.append(
+            level: check.passed == check.total ? .info : .warning,
+            category: "自动过渡",
+            message: "AutoMix017 自检 \(check.passed)/\(check.total) 通过",
+            detail: check.failures.isEmpty
+                ? "Coda 0.1.7 规划器/过渡控制器/协调器 15 项等价物自检"
+                : "未通过：\(check.failures.joined(separator: "；"))")
         DiagnosticLogStore.shared.append(
             level: .info, category: "播放链",
-            message: "引擎链重试：《\(track.name)》",
-            detail: String(
-                format: "本曲此前引擎链失败已回退兼容模式；AutoMix 计划已就绪且剩余 %.0f 秒，清除回退标记重试引擎链一次，再失败则本曲不再重试。",
-                remaining))
-        reconcileProcessingBackend()
+            message: "CodaChain 播放链已加载",
+            detail: "Coda 0.1.7 Streaming 流式管线 + LXHostPreload + AutoMix017（AGPL-3.0），双 deck 引擎驱动")
+#if os(iOS)
+        CodaChainSourceResolver.shared.warmUpLXHosts()
 #endif
     }
 
-    /// Moves the current track to the other chain at the current
-    /// position. The old chain stops before the new one starts, so the
-    /// two never overlap; the position error is the new chain's start
-    /// anchor (exact for the engine reader, seek-landed for AVPlayer).
-    private func switchBackend(to backend: PlaybackBackend, track: Track, url: URL) {
-        // A chain switch stops the engine player (both decks);
-        // settle any deck transition first so the switch lands
-        // on the audible track at unity deck gain.
-        if engineTransitionActive { settleEngineTransition(cancelled: true) }
-        let position = livePlaybackTime
-        let wasPlaying = isPlaying
-        let generation = resolveGeneration
-        DiagnosticLogStore.shared.append(
-            level: .info, category: "播放链",
-            message: "处理开关切换播放链：《\(track.name)》→ \(backend == .engine ? "engine" : "player")",
-            detail: String(format: "切换位置 %.1f 秒，%@播放", position, wasPlaying ? "继续" : "保持暂停"))
-        if activeBackend == .engine {
-            enginePlayer?.stop()
-            engineTickerTask?.cancel()
-            engineTickerTask = nil
-        } else {
-            detachAVPlayerItem()
+    /// Folds the music-cache limit into the engine settings
+    /// (cache switch + per-file cap). The user agent stays the
+    /// chain default (the LX agent the CDNs expect) and the
+    /// output sample-rate cap stays off — Cyanic has no such
+    /// setting, so the chain keeps Coda's behaviour.
+    private func refreshChainSettings(force: Bool = false) {
+        Task { @MainActor [weak self] in
+            let limit = await MusicCacheManager.shared.effectiveLimitBytes()
+            guard let self, force || limit != self.chainSettingsCacheLimit else { return }
+            self.chainSettingsCacheLimit = limit
+            var settings = self.chainEngine.settings
+            settings.enableAudioCache = limit > 0
+            settings.maximumCacheFileBytes = limit > 0
+                ? min(limit, 512_000_000) : 512_000_000
+            self.chainEngine.settings = settings
         }
-        // Seek state belongs to the old chain; void its callbacks the
-        // same way a track change does.
-        seekGeneration &+= 1
+    }
+
+    private func bindChainEvents() {
+        autoMixEngine.onStateChanged = { [weak self] in
+            self?.handleChainStateChanged()
+        }
+        autoMixEngine.onSeekCompleted = { [weak self] in
+            self?.handleChainSeekCompleted()
+        }
+        autoMixEngine.onEnded = { [weak self] in
+            self?.handleChainEnded()
+        }
+        autoMixEngine.onFailure = { [weak self] error in
+            self?.handleChainFailure(error)
+        }
+    }
+
+    private func handleChainStateChanged() {
+        let state = autoMixEngine.state
+        if state == .playing {
+            chainPlaybackEnded = false
+            if !chainLoadInFlight { isBuffering = false }
+            handoffFirstAudioReached()
+            if !isScrubbing, lyricSeekTarget == nil {
+                lyricSeekRevision &+= 1
+                updateSystemLyric()
+            }
+        } else if state == .loading {
+            isBuffering = true
+        } else if state == .paused || state == .ready {
+            isBuffering = false
+        }
+        updateListeningTime()
+    }
+
+    private func handleChainEnded() {
+        chainPlaybackEnded = true
+        // A hand-over in flight owns the end: the controller
+        // finishes the outgoing deck itself and the incoming
+        // song is already adopted; advancing here would skip it.
+        if autoMixCoordinator.isEngaged { return }
+        handleItemEnded()
+    }
+
+    private func handleChainSeekCompleted() {
+        guard seekInFlight else { return }
         seekInFlight = false
-        queuedSeekTarget = nil
-        pendingSeek = nil
-        lyricSeekTarget = nil
-        enginePlaybackEnded = false
-        let staleSeekCompletions = queuedSeekCompletions
-        queuedSeekCompletions = []
-        staleSeekCompletions.forEach { $0() }
-        activeBackend = backend
-        progress = position
-        persistPosition(position)
-        lyricSeekRevision &+= 1
-        switch backend {
-        case .engine:
-            loadEngineChain(track: track, url: url, generation: generation,
-                            startAt: position, autoplay: wasPlaying)
-        case .avPlayer:
-            loadAVPlayerChain(track: track, url: url, generation: generation,
-                              startAt: position, autoplay: wasPlaying)
+        seekRetryCount = 0
+        if queuedSeekTarget == nil {
+            if let pending = lyricSeekTarget {
+                let landed = backendPosition
+                let resolved = landed.isFinite ? landed : pending.target
+                lyricSeekTarget = nil
+                progress = resolved
+                lyricSeekRevision &+= 1
+                beginSeekVerification(landed: resolved)
+                updateSystemLyric()
+                persistPosition(resolved)
+            }
+            let completions = queuedSeekCompletions
+            queuedSeekCompletions = []
+            completions.forEach { $0() }
+            restoreAudioAfterSeek()
         }
-        updateSystemLyric()
+        drainSeek()
+        updateListeningTime()
     }
 
-    /// Starts the engine chain for an already-resolved URL. Used by the
-    /// resolve path (fresh track) and by chain switches alike.
-    private func loadEngineChain(track: Track, url: URL, generation: Int,
-                                 startAt: TimeInterval, autoplay: Bool,
-                                 fadeIn: Bool = false) {
-        activeBackend = .engine
-        let player = enginePlayer ?? makeEnginePlayer()
-        enginePlayer = player
-        // The deck home in force already reserves the
-        // headroom (or is unity at a fresh start, where
-        // startPlaying zeroed the make-up); land the
-        // matching make-up with the chain switch so the
-        // level carries across chains.
-        player.setMasterMakeupDB(
-            primaryDeckHomeGain < 1 || primaryTrimGain != 1
-                ? masterMakeupTargetDB : player.masterMakeupDB)
-        isBuffering = true
-        engineStallPosition = -1
-        engineStallSince = nil
-        engineStallBuffering = false
-        enginePlaybackEnded = false
-        // Fresh-track starts fade in like the AVPlayer path; chain
-        // switches continue at full gain. A transition ramp
-        // in flight owns the gain instead (review P2-10).
-        if transitionOwnsGain {
-            player.setGain(primaryDeckHomeGain)
-        } else if fadeIn, fadeEnabled {
-            player.setGain(0)
+    // MARK: Coordinator wiring
+
+    private func makeAutoMixCoordinator() -> AutoMix017PlaybackCoordinator {
+        let coordinator = AutoMix017PlaybackCoordinator(
+            engine: autoMixEngine,
+            analyzer: autoMixAnalyzer,
+            resolve: { [weak self] track in
+                guard let self else { throw CancellationError() }
+                return try await self.resolveIncomingForAutoMix(track)
+            },
+            discard: { [weak self] source in
+                self?.discardIncomingForAutoMix(source)
+            })
+        coordinator.onTransitionBegan = { [weak self] _, _ in
+            guard let self else { return }
+            self.transitionBeganGeneration = self.resolveGeneration
+            self.beginHandoffBackgroundTask(reason: "自动过渡")
         }
+        coordinator.onPlaybackHandoff = { [weak self] context in
+            self?.adoptAutoMixHandoff(context)
+        }
+        coordinator.onTransitionCompleted = { [weak self] context in
+            self?.completeAutoMixHandoff(context)
+        }
+        coordinator.onSingleDeckFallback = { [weak self] context in
+            guard let self else { return }
+            // The deck could not prepare, but the plan's entry
+            // point still governs: arm the fallback and let the
+            // position tick fire it at the seam.
+            self.pendingSingleDeckFallback = (context, self.resolveGeneration)
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "自动过渡",
+                message: "双 deck 准备失败，已武装单 deck 淡出衔接",
+                detail: "入场点 \(String(format: "%.1f", context.plan.incomingStartTime)) 秒，seam 点执行淡出+推进")
+        }
+        return coordinator
+    }
+
+    /// The coordinator's resolve: the handoff preparation's
+    /// answer first, then the LX readiness gate, then a direct
+    /// prefetch-purpose resolve. The resolved source is held
+    /// for adoption and its cache writer is installed on the
+    /// standby deck before the coordinator loads it.
+    private func resolveIncomingForAutoMix(
+        _ track: Track
+    ) async throws -> AutoMix017IncomingSource {
+        let quality = SettingsManager.shared.effectiveAudioQuality
+#if os(iOS)
+        let resolved: ResolvedSource
+        if let prepared = consumePreparedNextResolved(for: track, quality: quality) {
+            resolved = prepared
+        } else {
+            switch LXHostCoordinator.shared.gate(
+                track: track, quality: quality,
+                remaining: remainingSeconds, deckBAllowance: 12) {
+            case .ready(let gated):
+                resolved = gated
+            case .pending, .missed:
+                resolved = try await CodaChainSourceResolver.shared.resolve(
+                    track: track, quality: quality, purpose: .prefetch)
+            }
+        }
+        let incoming = AutoMix017IncomingSource(
+            source: AutoMix017PlaybackSource(
+                url: resolved.url, format: resolved.format,
+                bufferDuration: 8, headers: resolved.headers),
+            isLocal: resolved.isLocal,
+            servedQuality: resolved.qualityToken ?? resolved.quality?.lxType,
+            durationMS: track.durationMS > 0 ? track.durationMS : nil)
+        incomingResolvedSources[ObjectIdentifier(incoming)] = resolved
+        await installStandbyWriter(track: track, resolved: resolved,
+                                   requestedQuality: quality)
+        return incoming
+#else
+        let loaded = try await resolveMacOSSource(track: track, quality: quality)
+        return AutoMix017IncomingSource(
+            source: AutoMix017PlaybackSource(
+                url: loaded.url, format: loaded.format,
+                bufferDuration: 8, headers: loaded.headers),
+            isLocal: loaded.isLocal,
+            servedQuality: loaded.qualityToken ?? loaded.quality?.lxType,
+            durationMS: track.durationMS > 0 ? track.durationMS : nil)
+#endif
+    }
+
+    private func discardIncomingForAutoMix(_ source: AutoMix017IncomingSource) {
+#if os(iOS)
+        if let resolved = incomingResolvedSources.removeValue(
+            forKey: ObjectIdentifier(source)), let lease = resolved.cacheLease {
+            Task { await lease.release() }
+        }
+        standbyCacheWriter?.cancel()
+        standbyCacheWriter = nil
+        autoMixEngine.installStandbyHTTPSink(nil)
+#endif
+    }
+
+    /// Seconds left on the current track (render clock).
+    private var remainingSeconds: TimeInterval {
+        duration > 0 ? max(duration - livePlaybackTime, 0) : .infinity
+    }
+
+    // MARK: Opening streams
+
+    private enum ChainOpenOutcome {
+        case opened(LoadedSource)
+        case burstBlocked(count: Int)
+        case noSourceAvailable
+        case failed(Error)
+        case superseded
+    }
+
+    /// Resolves and loads one track on the chain, following
+    /// Coda's `openResolvedSource` loop: resolve → load; a
+    /// parser/codec failure retries once as a whole-file
+    /// download; any other load failure reports the stream
+    /// failed (the resolver excludes it) and the loop resolves
+    /// the next candidate, until the sources run out.
+    private func openResolvedSource(
+        track: Track, generation: Int, requestedQuality: AudioQuality,
+        startAt: TimeInterval
+    ) async -> ChainOpenOutcome {
+        chainLoadInFlight = true
+        defer { chainLoadInFlight = false }
+#if os(iOS)
+        // A prepared handoff answer that still matches the
+        // request opens directly (the LX start fast path).
+        if let prepared = consumePreparedNextResolved(
+            for: track, quality: requestedQuality) {
+            let loaded = LoadedSource(resolved: prepared)
+            if await loadChainSource(track: track, loaded: loaded,
+                                     resolved: prepared, startAt: startAt,
+                                     generation: generation) {
+                return .opened(loaded)
+            }
+            guard generation == resolveGeneration, !Task.isCancelled else {
+                return .superseded
+            }
+            await CodaChainSourceResolver.shared.streamFailed(
+                prepared, track: track, error: autoMixEngine.error)
+        }
+        let cachedEntry = await MusicCacheManager.shared.entry(
+            for: track, requestedQuality: requestedQuality)
+        let isLocalHit = DownloadManager.shared.record(for: track) != nil
+            || cachedEntry != nil
+        if !isLocalHit, let burst = burstBlockedCount(for: track) {
+            return .burstBlocked(count: burst)
+        }
+        var passes = 0
+        while passes < 6 {
+            passes += 1
+            guard generation == resolveGeneration, !Task.isCancelled else {
+                return .superseded
+            }
+            let resolved: ResolvedSource
+            do {
+                resolved = try await CodaChainSourceResolver.shared.resolve(
+                    track: track, quality: requestedQuality, purpose: .playback)
+            } catch let error as CodaChainResolveError {
+                if case .noSourceAvailable = error { return .noSourceAvailable }
+                if case .cancelled = error { return .superseded }
+                return .failed(error)
+            } catch {
+                return .failed(error)
+            }
+            guard generation == resolveGeneration, !Task.isCancelled else {
+                if let lease = resolved.cacheLease {
+                    Task { await lease.release() }
+                }
+                return .superseded
+            }
+            let loaded = LoadedSource(resolved: resolved)
+            if await loadChainSource(track: track, loaded: loaded,
+                                     resolved: resolved, startAt: startAt,
+                                     generation: generation) {
+                return .opened(loaded)
+            }
+            guard generation == resolveGeneration, !Task.isCancelled else {
+                return .superseded
+            }
+            // The stream itself failed: exclude it and let the
+            // next pass resolve another candidate.
+            await CodaChainSourceResolver.shared.streamFailed(
+                resolved, track: track, error: autoMixEngine.error)
+        }
+        return .failed(CodaChainResolveError.allSourcesFailed([]))
+#else
+        if let burst = burstBlockedCount(for: track) {
+            return .burstBlocked(count: burst)
+        }
+        do {
+            let loaded = try await resolveMacOSSource(
+                track: track, quality: requestedQuality)
+            guard generation == resolveGeneration, !Task.isCancelled else {
+                return .superseded
+            }
+            if await loadChainSource(track: track, loaded: loaded,
+                                     startAt: startAt, generation: generation) {
+                return .opened(loaded)
+            }
+            return .failed(autoMixEngine.error ?? URLError(.cannotOpenFile))
+        } catch {
+            return .failed(error)
+        }
+#endif
+    }
+
+    /// Loads one resolved source on the active deck. A
+    /// parser/codec-class failure retries once through a
+    /// whole-file download (Coda's `playsAsWholeFile` path);
+    /// the deck itself already retried a NetEase CDN twin host
+    /// for network-class failures.
+    private func loadChainSource(
+        track: Track, loaded: LoadedSource,
+#if os(iOS)
+        resolved: ResolvedSource? = nil,
+#endif
+        startAt: TimeInterval, generation: Int
+    ) async -> Bool {
+        let extended = startAt > 0 || loaded.isLocal
+        let bufferDuration = extended ? 30.0 : 8.0
+#if os(iOS)
+        if let resolved {
+            await installActiveWriter(track: track, resolved: resolved,
+                                      requestedQuality: requestedQualityTier ?? currentQuality)
+        } else {
+            activeCacheWriter?.cancel()
+            activeCacheWriter = nil
+            autoMixEngine.installActiveHTTPSink(nil)
+        }
+#endif
+        var started = await autoMixEngine.load(
+            loaded.url, identifier: track.playbackKey, headers: loaded.headers,
+            startAt: startAt, autoplay: isPlaying,
+            bufferDuration: bufferDuration,
+            startTimeout: loaded.url.isFileURL ? nil : AutoMix017StreamTimeout.noData)
+        guard generation == resolveGeneration, !Task.isCancelled else { return false }
+        if !started, !loaded.url.isFileURL,
+           CodaChainEngine.playsAsWholeFile(autoMixEngine.error) {
+            // The streaming parser could not read this stream:
+            // download it whole and open it as a file.
+            if let fileURL = try? await CodaChainWholeFileDownload.fetch(
+                loaded.url, headers: loaded.headers, settings: chainEngine.settings) {
+                guard generation == resolveGeneration, !Task.isCancelled else {
+                    return false
+                }
+                started = await autoMixEngine.load(
+                    fileURL, identifier: track.playbackKey, headers: [:],
+                    startAt: startAt, autoplay: isPlaying,
+                    bufferDuration: bufferDuration, startTimeout: nil)
+            }
+        }
+        guard generation == resolveGeneration, !Task.isCancelled else { return false }
+        if started {
+            currentLoadedSource = loaded
+            currentResolvedURL = loaded.url
+#if os(iOS)
+            if let resolved {
+                currentResolvedSource = resolved
+                servingSourceID = resolved.sourceID
+                currentCacheLease = resolved.cacheLease
+            }
+#endif
+            if let corrected = autoMixEngine.playbackDuration(
+                referenceDuration: track.duration), corrected > 1 {
+                duration = corrected
+            }
+        }
+        return started
+    }
+
+#if os(iOS)
+    private func installActiveWriter(track: Track, resolved: ResolvedSource,
+                                     requestedQuality: AudioQuality) async {
+        activeCacheWriter?.cancel()
+        activeCacheWriter = await CodaChainStreamingAudioCacheWriter.make(
+            track: track, url: resolved.url,
+            requestedQuality: requestedQuality,
+            servedQuality: resolved.qualityToken ?? resolved.quality?.lxType,
+            providerLabel: nil,
+            sourceLabel: (resolved.sourceID == .netease || resolved.sourceID == .qq)
+                ? "官方账号" : resolved.displayName,
+            platform: resolved.pin?.platform ?? resolved.sourceID.platformCode,
+            settings: chainEngine.settings)
+        if let writer = activeCacheWriter {
+            autoMixEngine.installActiveHTTPSink { chunk in writer.receive(chunk) }
+        } else {
+            autoMixEngine.installActiveHTTPSink(nil)
+        }
+    }
+
+    private func installStandbyWriter(track: Track, resolved: ResolvedSource,
+                                      requestedQuality: AudioQuality) async {
+        standbyCacheWriter?.cancel()
+        standbyCacheWriter = await CodaChainStreamingAudioCacheWriter.make(
+            track: track, url: resolved.url,
+            requestedQuality: requestedQuality,
+            servedQuality: resolved.qualityToken ?? resolved.quality?.lxType,
+            providerLabel: nil,
+            sourceLabel: (resolved.sourceID == .netease || resolved.sourceID == .qq)
+                ? "官方账号" : resolved.displayName,
+            platform: resolved.pin?.platform ?? resolved.sourceID.platformCode,
+            settings: chainEngine.settings)
+        if let writer = standbyCacheWriter {
+            autoMixEngine.installStandbyHTTPSink { chunk in writer.receive(chunk) }
+        } else {
+            autoMixEngine.installStandbyHTTPSink(nil)
+        }
+    }
+
+    /// Hands the prepared stream to a start (or the
+    /// coordinator's resolve) when it still matches the
+    /// request: same track, tier and source mode, fresh.
+    private func consumePreparedNextResolved(
+        for track: Track, quality: AudioQuality
+    ) -> ResolvedSource? {
+        guard let prepared = preparedNextResolved else { return nil }
+        guard prepared.trackKey == track.playbackKey else { return nil }
+        guard prepared.requestedQuality == quality,
+              prepared.sourceMode == SettingsManager.shared.playbackSourceMode,
+              prepared.isFresh,
+              !prepared.resolved.url.isFileURL
+                || FileManager.default.fileExists(atPath: prepared.resolved.url.path)
+        else {
+            dropPreparedNextResolved()
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "后台衔接",
+                message: "预备结果已过期，重新解析",
+                detail: "《\(track.name)》的预备与当前请求不一致（音质/音源模式变化或地址过期）。")
+            return nil
+        }
+        preparedNextResolved = nil
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "后台衔接",
+            message: "衔接命中预解析：《\(track.name)》",
+            detail: "直接使用曲末前备好的地址起播，不再联网等待。")
+        return prepared.resolved
+    }
+
+    private func dropPreparedNextResolved() {
+        if let lease = preparedNextResolved?.resolved.cacheLease {
+            Task { await lease.release() }
+        }
+        preparedNextResolved = nil
+    }
+#endif
+
+    /// The resolve-burst guard: the same track resolved more
+    /// than six times in 30 s is stopped (preview churn makes
+    /// URL dedupe useless). Local hits never reach here — the
+    /// resolver answers them before any network resolve.
+    private func burstBlockedCount(for track: Track) -> Int? {
+        let key = track.playbackKey
+        let now = Date()
+        var recent = (resolveBursts[key] ?? []).filter {
+            now.timeIntervalSince($0) <= 30
+        }
+        recent.append(now)
+        resolveBursts[key] = recent
+        if resolveBursts.count > 50 {
+            resolveBursts = resolveBursts.filter { _, stamps in
+                stamps.contains { now.timeIntervalSince($0) <= 30 }
+            }
+        }
+        return recent.count > 6 ? recent.count : nil
+    }
+
+    // MARK: Resolve and load
+
+    private func resolveAndLoad(_ track: Track, generation: Int,
+                                requestedQuality: AudioQuality) async {
+        guard !Task.isCancelled, generation == resolveGeneration else { return }
+        isRestoringSeek = false
+        let resolveStartedAt = Date()
+        let startAt = pendingSeek ?? 0
+        pendingSeek = nil
+        let outcome = await openResolvedSource(
+            track: track, generation: generation,
+            requestedQuality: requestedQuality, startAt: startAt)
+        guard generation == resolveGeneration, !Task.isCancelled else { return }
+        switch outcome {
+        case .opened(let loaded):
+            recordResolveDuration(Date().timeIntervalSince(resolveStartedAt))
+            streamFailureRounds = 0
+            consecutiveFailures = 0
+            publishLoadedSource(loaded, track: track, generation: generation,
+                                basis: "音源解析档")
+            landAfterChainLoad(track: track, startAt: startAt)
+        case .burstBlocked(let count):
+            DiagnosticLogStore.shared.append(
+                level: .warning, category: "播放换源",
+                message: "《\(track.name)》解析过于频繁，已停下",
+                detail: "30 秒内反复解析 \(count) 次")
+            FeedbackCenter.shared.show("音源解析过于频繁，已停止播放", kind: .failure)
+            stopAfterPlaybackFailure()
+        case .noSourceAvailable:
+            if currentStartWasAutoAdvance {
+                skipAfterHandoffFailure(track: track, reason: "没有可用的播放音源")
+            } else {
+                FeedbackCenter.shared.show(
+                    "没有可用的播放音源，请登录账号或启用音源", kind: .failure)
+                stopAfterPlaybackFailure()
+            }
+        case .failed(let error):
+            handleOpenFailure(track: track, generation: generation,
+                              requestedQuality: requestedQuality,
+                              startAt: startAt, error: error)
+        case .superseded:
+            break
+        }
+    }
+
+    /// A start whose every source failed: an auto-advance
+    /// start retries once, then skips; a manual start stops
+    /// with the real reason.
+    private func handleOpenFailure(track: Track, generation: Int,
+                                   requestedQuality: AudioQuality,
+                                   startAt: TimeInterval, error: Error) {
+        DiagnosticLogStore.shared.append(
+            level: .error, category: "播放换源",
+            message: "《\(track.name)》音源解析失败",
+            detail: AutoMix017Failure.describe(error))
+        if currentStartWasAutoAdvance {
+            if autoAdvanceRetriesUsed < 1 {
+                autoAdvanceRetriesUsed += 1
+                resolveTask = Task { [weak self] in
+                    guard let self else { return }
+                    await self.resolveAndLoad(
+                        track, generation: generation,
+                        requestedQuality: requestedQuality)
+                }
+            } else {
+                skipAfterHandoffFailure(
+                    track: track, reason: "音源解析失败：\(error.localizedDescription)")
+            }
+        } else {
+            FeedbackCenter.shared.show(
+                "《\(track.name)》音源不可用：\(error.localizedDescription)",
+                kind: .failure)
+            stopAfterPlaybackFailure()
+        }
+    }
+
+    /// Publishes a loaded stream: badge truth, resident trim,
+    /// cache protection, and the measurement probe.
+    private func publishLoadedSource(_ loaded: LoadedSource, track: Track,
+                                     generation: Int, basis: String) {
+        isTrial = loaded.isTrial
+        servedSourceLabel = loaded.sourceLabel
+        publishServedQuality(
+            displayRaw: loaded.displayRaw,
+            providerLabel: loaded.qualityToken ?? loaded.quality?.lxType,
+            measuredTier: nil, basis: basis, for: track)
+        applyResidentTrimFromDisk()
+#if os(iOS)
+        if let key = protectedCachePlaybackKey {
+            Task { await MusicCacheManager.shared.trim(protectedPlaybackKey: key) }
+        }
+#endif
+        probeLoadedSource(track: track, loaded: loaded, generation: generation)
+    }
+
+    /// Landing after a chain load: entry fades, lyric anchor,
+    /// seek completions queued before the item existed, and
+    /// the next-track preparation slices.
+    private func landAfterChainLoad(track: Track, startAt: TimeInterval) {
+        fadeTask?.cancel()
         if startAt > 0 {
             isRestoringSeek = true
             beginLyricSeek(to: startAt)
+            let landed = backendPosition
+            if landed.isFinite {
+                lyricSeekTarget = nil
+                progress = landed
+                lyricSeekRevision &+= 1
+                beginSeekVerification(landed: landed)
+                persistPosition(landed)
+            }
+            isRestoringSeek = false
+            updateSystemLyric()
+            reanchorSystemSurfaces(landed: livePlaybackTime)
         }
-        startEngineTicker(generation: generation)
-        observeEngineFailure(track: track, url: url, generation: generation,
-                             startPosition: startAt)
+        if startTransitionEntry {
+            backendGain = 0
+            fadeVolume(to: chainRestingGain, duration: 0.8,
+                       curve: AutoMix017Preferences.shared.configuration.fadeCurve)
+        } else if fadeEnabled {
+            backendGain = 0
+            fadeVolume(to: chainRestingGain, duration: 0.6)
+        } else {
+            backendGain = chainRestingGain
+        }
+        isPlaying = true
+        isBuffering = autoMixEngine.state == .loading
+        if !queuedSeekCompletions.isEmpty {
+            let completions = queuedSeekCompletions
+            queuedSeekCompletions = []
+            completions.forEach { $0() }
+        }
+        handoffFirstAudioReached()
+        scheduleTrackChangePreResolves(generation: resolveGeneration)
+        warmUpAutoMixForCurrentTrack()
+        updateHandoffPreparation(position: livePlaybackTime)
+    }
+
+    /// Measures the loaded file (bitrate tier, trial-length
+    /// guard, lyric realignment) off the start path. A stream
+    /// measured as a short preview for a full-length song is
+    /// rejected and re-resolved, exactly as the old chain did.
+    private func probeLoadedSource(track: Track, loaded: LoadedSource,
+                                   generation: Int) {
         Task { [weak self] in
-            await player.load(url: url, logLabel: track.name,
-                              startAt: startAt, rate: self?.playbackRate ?? 1,
-                              autoplay: autoplay)
-            guard let self, generation == self.resolveGeneration,
-                  self.activeBackend == .engine else { return }
-            self.isRestoringSeek = false
-            // The reader starts exactly at the anchor; re-anchor lyrics
-            // on the engine's own position like the AVPlayer restore
-            // path does on its seek landing.
-            let landed = player.currentTime
-            self.lyricSeekTarget = nil
-            self.progress = landed
-            self.lyricSeekRevision &+= 1
-            self.beginSeekVerification(landed: landed)
-            self.persistPosition(landed)
-            self.updateSystemLyric()
-            self.reanchorSystemSurfaces(landed: landed)
-            if fadeIn, !self.transitionOwnsGain { self.fadeVolume(to: 1, duration: 0.6) }
-            if let pending = self.pendingSeek {
-                // A seek arrived while the chain was loading; apply it
-                // now (drainSeek flushes its queued completions).
-                self.pendingSeek = nil
-                self.seek(to: pending)
-            } else if !self.queuedSeekCompletions.isEmpty {
-                let completions = self.queuedSeekCompletions
-                self.queuedSeekCompletions = []
-                completions.forEach { $0() }
-            }
-            // Processing may have flipped off while the engine loaded.
-            self.reconcileProcessingBackend()
-        }
-    }
-
-    /// Starts the AVPlayer chain for an already-resolved URL after a
-    /// chain switch (the resolve path builds its item inline instead).
-    /// Seek-then-play with the landed position as the lyric truth,
-    /// mirroring the restore gate in `resolveAndLoad`.
-    private func loadAVPlayerChain(track: Track, url: URL, generation: Int,
-                                   startAt: TimeInterval, autoplay: Bool) {
-        activeBackend = .avPlayer
-        AudioSpectrum.shared.beginPreparing()
-        let asset = Self.needsPreciseTiming(url)
-            ? AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-            : AVURLAsset(url: url)
-        let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 0
-        AudioSpectrum.shared.markUntappable()
-        endObserver = NotificationCenter.default.addObserver(
-            forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.handleItemEnded() }
-        }
-        fadeTask?.cancel()
-        // 过渡斜坡进行中时新条目以斜坡增益入场，不许
-        // 重置为全音量冲掉斜坡（#96 双声冲顶根因）。
-        engine.volume = chainRestingGain
-        engine.replaceCurrentItem(with: item)
-        observePlaybackFailure(track: track, item: item, url: url, generation: generation)
-        attachSpectrumTap(to: item, asset: asset, generation: generation)
-        guard startAt > 0 else {
-            if autoplay { engine.playImmediately(atRate: playbackRate) }
-            return
-        }
-        isRestoringSeek = true
-        beginLyricSeek(to: startAt)
-        let gate = PlaybackStartGate()
-        engine.seek(to: CMTime(seconds: startAt, preferredTimescale: 600),
-                    toleranceBefore: CMTime(seconds: 0.1, preferredTimescale: 600),
-                    toleranceAfter: CMTime(seconds: 0.1, preferredTimescale: 600)) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, gate.take(),
-                      generation == self.resolveGeneration,
-                      self.activeBackend == .avPlayer,
-                      self.engine.currentItem === item else { return }
-                self.isRestoringSeek = false
-                if autoplay { self.engine.playImmediately(atRate: self.playbackRate) }
-                let landed = self.engine.currentTime().seconds
-                if landed.isFinite {
-                    self.lyricSeekTarget = nil
-                    self.progress = landed
-                    self.lyricSeekRevision &+= 1
-                    self.beginSeekVerification(landed: landed)
-                    self.persistPosition(landed)
-                }
-                self.updateSystemLyric()
-                // 系统面与歌词同锚：歌词行未变化时 updateSystemLyric
-                // 不发布，锚点必须在这里无条件纠正到落点。
-                self.reanchorSystemSurfaces(landed: self.livePlaybackTime)
-            }
-        }
-    }
-
-    /// Probe-settle tap attach for a chain-switched AVPlayer item: the
-    /// quality truth is already settled, only the spectrum tap (which
-    /// also carries compat-mode processing) needs splicing in.
-    private func attachSpectrumTap(to item: AVPlayerItem, asset: AVURLAsset, generation: Int) {
-        Task { [weak self, weak item] in
             guard let self else { return }
+            let asset = AVURLAsset(url: loaded.url)
             let probed = await self.loadAudioTrack(from: asset, timeout: 6)
-            guard generation == self.resolveGeneration, let item,
-                  self.engine.currentItem === item else { return }
-            if let probed, await Self.spectrumTapIsSafe(for: probed),
-               let mix = AudioSpectrum.shared.makeAudioMix(for: probed) {
-                item.audioMix = mix
+            guard generation == self.resolveGeneration,
+                  self.currentTrack?.playbackKey == track.playbackKey else { return }
+            var measured = await Self.measuredQuality(
+                claimed: loaded.qualityToken ?? loaded.quality?.lxType,
+                track: probed)
+            if measured == nil, let bitrate = loaded.bitrate, bitrate > 0 {
+                measured = AudioSourceTiers.tier(forBitrate: bitrate)?.lxType
             }
-        }
-    }
-
-    private func makeEnginePlayer() -> EngineAudioPlayer {
-        let player = EngineAudioPlayer()
-        player.primaryHomeGain = primaryDeckHomeGain
-        player.onEvent = { [weak self] event in
-            guard let self else { return }
-            switch event {
-            case .ended:
-                guard self.activeBackend == .engine, self.currentTrack != nil else { return }
-                self.enginePlaybackEnded = true
-                self.handleItemEnded()
-            case .failed(let reason):
-                self.handleEngineFailure(reason: reason)
-            case .buffering(let buffering):
-                guard self.activeBackend == .engine else { return }
-                self.isBuffering = buffering
-            case .firstAudio(_):
-                guard self.activeBackend == .engine else { return }
-                self.engineLoadRetryKey = nil
-                self.isBuffering = false
-                self.lyricSeekRevision &+= 1
-                self.updateSystemLyric()
-                self.handoffFirstAudioReached()
+            if measured == nil {
+                measured = Self.tierFromURL(loaded.url)
             }
-        }
-        player.onSecondaryEvent = { [weak self] event in
-            guard let self else { return }
-            switch event {
-            case .ended:
-                // The outgoing deck finished during the overlap:
-                // the ramp has nothing left to fade, settle now.
-                if self.engineTransitionAdopted {
-                    self.finishEngineTransition()
-                }
-            case .failed(let reason):
-                self.handleSecondaryDeckFailure(reason: reason)
-            case .buffering, .firstAudio:
-                break
-            }
-        }
-        return player
-    }
-
-    /// Engine-chain failure → compat fallback for this track only: mark
-    /// it, say so in the log and a toast, and re-resolve at the current
-    /// position. The re-resolve caps to a tappable tier so processing
-    /// still applies through the tap.
-    private func handleEngineFailure(reason: String) {
-        guard activeBackend == .engine, let track = currentTrack else { return }
-        // A decoder-class failure gets one fresh-URL
-        // engine retry before the fallback mark: the
-        // field case is a signed direct link (NetEase
-        // VIP FLAC, LX) that aged out between resolve
-        // and decode, which a re-resolve cures and a
-        // fallback mark would punish for the whole song.
-        let decoderFailure = reason.contains("解码")
-            || reason.contains("无法读取音频格式")
-            || reason.contains("音频轨道")
-        if decoderFailure, engineLoadRetryKey != track.playbackKey {
-            engineLoadRetryKey = track.playbackKey
-            if let failedURL = currentResolvedURL {
-                playbackRejects[track.playbackKey, default: []]
-                    .insert(failedURL.absoluteString)
+            let assetSeconds = (try? await asset.load(.duration))?.seconds ?? 0
+            guard generation == self.resolveGeneration,
+                  self.currentTrack?.playbackKey == track.playbackKey else { return }
+            // Trial-length guard: a ≤35 s file for a ≥60 s song
+            // is a preview fragment wearing a full tier's label.
+            if !loaded.isTrial, assetSeconds > 0, assetSeconds <= 35,
+               track.duration >= 60 {
+                self.previewRejects[track.playbackKey, default: []]
+                    .insert(loaded.url.absoluteString)
 #if os(iOS)
-                if failedURL.isFileURL {
-                    Task { await MusicCacheManager.shared.removeEntry(forFileURL: failedURL) }
+                if let resolved = self.currentResolvedSource {
+                    await CodaChainSourceResolver.shared.streamFailed(
+                        resolved, track: track, error: nil)
                 }
 #endif
+                DiagnosticLogStore.shared.append(
+                    level: .warning, category: "播放音质",
+                    message: "《\(track.name)》音源为试听片段，正在换源",
+                    detail: String(format: "实测时长 %.0f 秒，曲库时长 %.0f 秒", assetSeconds, track.duration))
+                self.startPlaying(track, indexUnchanged: true,
+                                  resumeAt: self.progress > 3 ? self.progress : nil,
+                                  preserveTrackQualityOverride: true,
+                                  autoAdvance: self.currentStartWasAutoAdvance)
+                return
             }
-            DiagnosticLogStore.shared.append(
-                level: .warning, category: "播放链",
-                message: "引擎链解码失败，重新解析直链重试：《\(track.name)》",
-                detail: "原因：\(reason)\n已排除失败直链并重新解析，仍走引擎链；再次失败才回退兼容模式。")
-            let resumeAt = progress > 3 ? progress : nil
-            startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
-                         preserveTrackQualityOverride: true,
-                         autoAdvance: currentStartWasAutoAdvance)
+            let verified = self.verifiedServedQuality(
+                providerQuality: loaded.displayRaw, audioTrack: probed)
+            let display = loaded.isTrial ? "preview" : (verified ?? measured)
+            self.publishServedQuality(
+                displayRaw: display,
+                providerLabel: loaded.qualityToken ?? loaded.quality?.lxType,
+                measuredTier: measured,
+                basis: measured != nil ? "文件实测档" : "音源解析档", for: track)
+            if let requested = self.requestedQualityTier,
+               let served = self.currentServedQuality,
+               Self.qualityTierRank(served) > Self.qualityTierRank(requested),
+               !loaded.isTrial {
+                FeedbackCenter.shared.show(
+                    "这首歌没有「\(requested.displayName)」音源，当前按 \(served.sourceDisplayName) 播放",
+                    kind: .info)
+            }
+            await self.realignLyrics(
+                for: track,
+                servedPlatform: loaded.platformCode,
+                generation: generation)
+        }
+    }
+
+    // MARK: Stream switching (quality picker / selectQuality)
+
+    /// Lands a different stream of the current song at the
+    /// live position (Coda's `switchStream`): on failure the
+    /// previous stream reloads at the same position and the
+    /// published state rolls back.
+    private func switchStream(
+        to loaded: LoadedSource,
+#if os(iOS)
+        resolved: ResolvedSource? = nil,
+#endif
+        track: Track
+    ) async -> Bool {
+        guard currentTrack?.playbackKey == track.playbackKey else { return false }
+        cancelTransition()
+        let generation = resolveGeneration
+        let position = backendHasItem ? livePlaybackTime : progress
+        let wasPlaying = isPlaying
+        let previousLoaded = currentLoadedSource
+        let previousServed = (
+            servedQuality, servedQualityProviderLabel, servedQualityMeasuredTier,
+            servedQualityMeasured, servedSourceLabel, servedQualityTrackKey, isTrial)
+#if os(iOS)
+        let previousResolved = currentResolvedSource
+        let previousLease = currentCacheLease
+        let previousServingID = servingSourceID
+#endif
+        isSwitchingSource = true
+        defer { isSwitchingSource = false }
+        chainLoadInFlight = true
+        let started = await loadChainSource(
+            track: track, loaded: loaded,
+#if os(iOS)
+            resolved: resolved,
+#endif
+            startAt: position, generation: generation)
+        chainLoadInFlight = false
+        guard generation == resolveGeneration,
+              currentTrack?.playbackKey == track.playbackKey else { return false }
+        if started {
+#if os(iOS)
+            if let previousLease, previousLease !== currentCacheLease {
+                Task { await previousLease.release() }
+            }
+#endif
+            publishLoadedSource(loaded, track: track, generation: generation,
+                                basis: "音源切换")
+            reanchorSystemSurfaces(landed: livePlaybackTime)
+            persistPosition(livePlaybackTime)
+            if wasPlaying, autoMixEngine.state != .playing {
+                backendPlay()
+            }
+            warmUpAutoMixForCurrentTrack()
+            return true
+        }
+        // Roll back to the previous stream at the same position.
+        if let previousLoaded {
+            _ = await loadChainSource(
+                track: track, loaded: previousLoaded,
+#if os(iOS)
+                resolved: previousResolved,
+#endif
+                startAt: position, generation: generation)
+            servedQuality = previousServed.0
+            servedQualityProviderLabel = previousServed.1
+            servedQualityMeasuredTier = previousServed.2
+            servedQualityMeasured = previousServed.3
+            servedSourceLabel = previousServed.4
+            servedQualityTrackKey = previousServed.5
+            isTrial = previousServed.6
+#if os(iOS)
+            servingSourceID = previousServingID
+#endif
+            reanchorSystemSurfaces(landed: livePlaybackTime)
+        }
+        FeedbackCenter.shared.show("音源切换失败，已恢复原音源", kind: .failure)
+        return false
+    }
+
+#if os(iOS)
+    /// The quality picker's cross-source landing: resolve the
+    /// picked row's source, then switch streams with rollback.
+    func switchSource(to option: QualityPickerOption, track: Track) async
+        -> QualityPickerSwitchResult {
+        guard currentTrack?.playbackKey == track.playbackKey else {
+            return .failed("歌曲已切换，请重新打开音源面板")
+        }
+        let resolved: ResolvedSource
+        do {
+            resolved = try await CodaChainSourceResolver.shared.resolve(
+                track: track, source: option.sourceID, quality: option.quality)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+        let loaded = LoadedSource(resolved: resolved)
+        let switched = await switchStream(to: loaded, resolved: resolved, track: track)
+        return switched ? .switched : .failed("音源切换失败，已恢复原音源")
+    }
+#endif
+
+    /// In-player tier pick: pin the tier to this track and
+    /// switch streams at the live position (the settings
+    /// write for later tracks rides the picker's
+    /// `applyQualityChoice`).
+    func selectQuality(_ quality: AudioQuality) {
+        guard let track = currentTrack else { return }
+        trackQualityOverride = quality.menuTier
+        qualitySelectionTier = quality.menuTier
+        requestedQualityTier = quality.menuTier
+        let generation = resolveGeneration
+        Task { @MainActor [weak self] in
+            guard let self, generation == self.resolveGeneration,
+                  self.currentTrack?.playbackKey == track.playbackKey else { return }
+#if os(iOS)
+            let resolved: ResolvedSource
+            do {
+                resolved = try await CodaChainSourceResolver.shared.resolve(
+                    track: track, quality: quality.menuTier, purpose: .playback)
+            } catch {
+                FeedbackCenter.shared.show(
+                    "音质切换失败：\(error.localizedDescription)，继续按原音质播放",
+                    kind: .failure)
+                return
+            }
+            guard generation == self.resolveGeneration,
+                  self.currentTrack?.playbackKey == track.playbackKey else { return }
+            _ = await self.switchStream(
+                to: LoadedSource(resolved: resolved), resolved: resolved, track: track)
+#else
+            do {
+                let loaded = try await self.resolveMacOSSource(
+                    track: track, quality: quality.menuTier)
+                _ = await self.switchStream(to: loaded, track: track)
+            } catch {
+                FeedbackCenter.shared.show(
+                    "音质切换失败：\(error.localizedDescription)，继续按原音质播放",
+                    kind: .failure)
+            }
+#endif
+        }
+    }
+
+    /// Tiers the current track can play at, for the legacy
+    /// quality menu: the resolver's official/local rows
+    /// (custom sources are probed only on demand now).
+    func availableQualitiesForCurrentTrack(forceRefresh: Bool = false) async -> [AudioQuality] {
+        guard let track = currentTrack else { return [] }
+#if os(iOS)
+        let options = await CodaChainSourceResolver.shared.availableQualities(track: track)
+        var tiers: [AudioQuality] = []
+        for option in options where option.available {
+            let tier = option.quality.menuTier
+            if !tiers.contains(tier) { tiers.append(tier) }
+        }
+        return tiers.sorted {
+            Self.qualityTierRank($0) < Self.qualityTierRank($1)
+        }
+#else
+        return AudioQuality.tiersLowToHigh.reversed()
+#endif
+    }
+
+    /// Processing changes (EQ / balance / vocal) now ride the
+    /// chain's effect nodes live; this refresh re-syncs the
+    /// EQ nodes and re-asserts the chain volume. No chain
+    /// switch, no reload.
+    func restartCurrentForAudioProcessing() {
+        CodaChainEffectNodeFactory.shared.syncEqualizers()
+        applyChainVolume()
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "音频处理",
+            message: "处理参数已同步到播放链",
+            detail: "EQ/声道/人声分离经链内效果节点实时生效，不换链不重载")
+    }
+
+    // MARK: Chain failure handling
+
+    /// A stream that failed mid-play (or never started):
+    /// report it to the resolver (exclusion + cache cleanup),
+    /// then re-resolve at the frozen position. Four rounds,
+    /// then the auto-advance skip / manual stop split.
+    private func handleChainFailure(_ error: Error) {
+        guard let track = currentTrack, !chainLoadInFlight else { return }
+        let position = backendPosition
+        if position.isFinite, duration > 30, position > duration - 3 { return }
+        guard streamFailureRounds < 4 else {
+            if currentStartWasAutoAdvance {
+                skipAfterHandoffFailure(
+                    track: track, reason: "换源四轮仍失败：\(error.localizedDescription)")
+            } else {
+                DiagnosticLogStore.shared.append(
+                    level: .error, category: "播放换源",
+                    message: "《\(track.name)》换源四轮仍失败，已停止播放",
+                    detail: AutoMix017Failure.describe(error))
+                FeedbackCenter.shared.show("《\(track.name)》音源不可用，已停止播放", kind: .failure)
+                stopAfterPlaybackFailure()
+            }
             return
         }
-        engineFallbackTrackKeys.insert(track.playbackKey)
-        // The URL that just failed on the engine chain joins
-        // the reject list: without it the compat re-resolve
-        // could hand the same dead link to AVPlayer (via the
-        // resolve cache) and waste a swap round proving it bad
-        // a second time.
-        if let failedURL = currentResolvedURL {
-            playbackRejects[track.playbackKey, default: []].insert(failedURL.absoluteString)
+        streamFailureRounds += 1
 #if os(iOS)
-            if failedURL.isFileURL {
-                Task { await MusicCacheManager.shared.removeEntry(forFileURL: failedURL) }
-            }
-#endif
+        if let resolved = currentResolvedSource {
+            Task { await CodaChainSourceResolver.shared.streamFailed(
+                resolved, track: track, error: error) }
         }
+        if let url = currentResolvedURL, url.isFileURL {
+            Task { await MusicCacheManager.shared.removeEntry(forFileURL: url) }
+        }
+#endif
         DiagnosticLogStore.shared.append(
-            level: .warning, category: "播放链",
-            message: "引擎链失败，已回退兼容模式：《\(track.name)》",
-            detail: "原因：\(reason)\n回退后按兼容模式（AVPlayer + 处理 tap）重新解析，本曲封顶 320k 以保证处理生效；其他歌曲不受影响。")
-        FeedbackCenter.shared.show("引擎链失败，已回退兼容模式", kind: .failure)
+            level: .warning, category: "播放换源",
+            message: "《\(track.name)》当前音源不可用，正在换源",
+            detail: "\(AutoMix017Failure.describe(error))\n地址主机：\(currentResolvedURL?.host ?? "-")")
+        let shortReason = error.localizedDescription.count > 40
+            ? String(error.localizedDescription.prefix(40)) + "…"
+            : error.localizedDescription
+        FeedbackCenter.shared.show(
+            "音源地址无法播放（\(shortReason)），正在换源重试", kind: .failure)
         let resumeAt = progress > 3 ? progress : nil
         startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
                      preserveTrackQualityOverride: true,
                      autoAdvance: currentStartWasAutoAdvance)
     }
 
-    /// Engine-chain twin of `observePlaybackFailure`'s watchdog: a
-    /// reader blocked on a dead network never reports failure, so a
-    /// position that has not moved in 12 s counts as a bad source and
-    /// re-resolves (excluding this URL).
-    private func observeEngineFailure(track: Track, url: URL, generation: Int,
-                                      startPosition: TimeInterval) {
-        playbackWatchdog?.cancel()
-        let seekGenerationAtLoad = seekGeneration
-        playbackWatchdog = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
-            guard let self, !Task.isCancelled, generation == self.resolveGeneration,
-                  // A user seek inside the window legitimately moves
-                  // the position back near the start; only a load that
-                  // never moved counts as stalled.
-                  seekGenerationAtLoad == self.seekGeneration,
-                  self.activeBackend == .engine, self.isPlaying,
-                  self.currentTrack?.playbackKey == track.playbackKey else { return }
-            let position = self.backendPosition
-            if position <= startPosition + 0.3 {
-                self.retryAfterBadSource(track: track, url: url, generation: generation,
-                                         reason: "12 秒没有音频进度")
-            }
-        }
-    }
-
-    /// 0.1 s position ticker for the engine chain (the AVPlayer
-    /// periodic observer does not fire without an item). Runs the same
-    /// coarse body as the AVPlayer observer.
-    private func startEngineTicker(generation: Int) {
-        engineTickerTask?.cancel()
-        engineTickerTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let self, generation == self.resolveGeneration,
-                      self.activeBackend == .engine else { return }
-                // 暂停即停表：此前暂停后仍 10 Hz 空转唤醒
-                // 主线程。恢复播放时 backendPlay 重启。
-                guard self.isPlaying else { return }
-                self.handlePositionTick()
-                // 后台 0.5 Hz 唤醒；仅在曲末预备窗口、过渡进行中
-                // 或 seek 保持期间保持 4 Hz（衔接判定需要细粒度）。
-                let backgroundFastLane = self.transitionOwnsGain
-                    || self.lyricSeekTarget != nil
-                    || (self.duration > 0
-                        && self.duration - self.backendPosition <= 30)
-                let intervalMs = self.isInBackground
-                    ? (backgroundFastLane ? 250 : 2000)
-                    : 100
-                try? await Task.sleep(for: .milliseconds(intervalMs))
-            }
-        }
-    }
-
-    /// Stops and detaches the AVPlayer item and its observers. Shared
-    /// by track changes and chain switches.
-    private func detachAVPlayerItem() {
-        engine.pause()
-        engine.replaceCurrentItem(with: nil)
-        if let old = endObserver {
-            NotificationCenter.default.removeObserver(old)
-            endObserver = nil
-        }
-        if let old = itemFailureObserver {
-            NotificationCenter.default.removeObserver(old)
-            itemFailureObserver = nil
-        }
-        itemStatusObservation?.invalidate()
-        itemStatusObservation = nil
-        playbackWatchdog?.cancel()
-        playbackWatchdog = nil
-    }
-
-    /// Stops whichever chain is active (track change, queue end).
-    private func stopActiveBackend() {
-        detachAVPlayerItem()
-        enginePlayer?.stop()
-        engineTickerTask?.cancel()
-        engineTickerTask = nil
-        activeBackend = .avPlayer
+    /// Stops the chain and releases its per-track resources
+    /// (writers, lease, prepared answers). The next start
+    /// loads onto a clean engine.
+    private func stopChain() {
+        autoMixEngine.clear()
+        currentLoadedSource = nil
         currentResolvedURL = nil
-    }
+        chainPlaybackEnded = false
+#if os(iOS)
+        currentResolvedSource = nil
+        servingSourceID = nil
+        if let lease = currentCacheLease {
+            currentCacheLease = nil
+            Task { await lease.release() }
+        }
+        activeCacheWriter?.cancel()
+        activeCacheWriter = nil
+        standbyCacheWriter?.cancel()
+        standbyCacheWriter = nil
+        autoMixEngine.installActiveHTTPSink(nil)
+        autoMixEngine.installStandbyHTTPSink(nil)
 #endif
+    }
 
-    /// Mid-playback stall recovery (#125): a position frozen ≥8 s
-    /// while playing (away from the end, not seeking) hands the
-    /// track to retryAfterBadSource — reject the URL, re-resolve,
-    /// resume at the frozen position (≤4 rounds, then skip/stop
-    /// with the real reason; never a silent freeze).
-    /// 墙钟判据（Coda 借鉴 #2）：锚点记录（墙钟时刻，
-    /// 播放位置）；播放中墙钟推进 ≥8 秒而位置推进
-    /// 不足期望（墙钟×倍速）的 50% 即判定卡住——
-    /// 涓流式慢速推进（位置每 tick 微动、旧判据下
-    /// 反复重置冻结计时）与引擎账目陈旧（位置源
-    /// 本身冻结）都被墙钟比对捕获。恢复管线与
-    /// 拒绝语义（拒绝 URL、≤4 轮、触发后抑制
-    /// 20 秒）不变。
-    @ObservationIgnored fileprivate var stallAnchorWall: Date?
-    @ObservationIgnored fileprivate var stallAnchorPosition: TimeInterval = -1
-    @ObservationIgnored fileprivate var stallRecoverySuppressedUntil: Date = .distantPast
-    /// Standby player holding the handoff pre-buffer probe so
-    /// the next asset and its connection are warm at the swap
-    /// (#125). The probe item is discarded at consume time;
-    /// the main chain mounts a fresh item (#126).
-    @ObservationIgnored fileprivate var standbyPlayer: AVPlayer?
-    /// Last handoff preparation duration; widens the next prepare
-    /// window when resolutions run slow.
-    @ObservationIgnored fileprivate var lastPrepareDuration: TimeInterval = 0
-    /// Recent pre-resolve durations feeding the handoff
-    /// budget's adaptive P95 (see AutoMixHandoffBudget).
-    @ObservationIgnored private var resolveDurationSamples: [TimeInterval] = []
+    // MARK: Loudness trim & beat timeline
+
+    /// Applies the current track's resident loudness trim
+    /// from the analysis disk cache (whole-song constant
+    /// toward the house level). No cached analysis → unity;
+    /// the seam staging carries its own trims during overlaps.
+    private func applyResidentTrimFromDisk() {
+        guard let track = currentTrack else {
+            autoMixEngine.setActiveDeckTrimDB(0)
+            return
+        }
+        let configuration = AutoMix017Preferences.shared.configuration
+        guard configuration.loudnessCompensationEnabled else {
+            autoMixEngine.setActiveDeckTrimDB(0)
+            return
+        }
+        let key = track.playbackKey
+        Task { @MainActor [weak self] in
+            let analysis = await AutoMix017AnalysisDiskStore.shared
+                .loadAnalysis(forTrackKey: key)
+            guard let self, self.currentTrack?.playbackKey == key else { return }
+            let trim = self.autoMixCoordinator.loudnessTrimDB(
+                for: analysis, configuration: configuration)
+            self.autoMixEngine.setActiveDeckTrimDB(trim)
+        }
+    }
+
+    /// Beat timeline for the flowing-light background,
+    /// analyzed by the 017 analyzer (disk cache first, then a
+    /// full-track pass). The caller owns source selection
+    /// (cached file preferred, stream retry on failure).
+    func beatTimeline(for track: Track, sourceURL: URL,
+                      duration: TimeInterval) async -> PlaybackBeatTimeline? {
+        let source = AutoMix017PlaybackSource(
+            url: sourceURL, format: sourceURL.pathExtension,
+            bufferDuration: 8, headers: [:])
+        guard let analysis = await autoMixCoordinator.analysis(
+            for: track, source: source, isLocal: sourceURL.isFileURL,
+            duration: duration, level: servedQuality ?? "") else {
+            return nil
+        }
+        return PlaybackBeatTimeline(analysis: analysis)
+    }
 
     private func recordResolveDuration(_ seconds: TimeInterval) {
         resolveDurationSamples.append(seconds)
-        if resolveDurationSamples.count > 20 {
-            resolveDurationSamples.removeFirst(resolveDurationSamples.count - 20)
+        if resolveDurationSamples.count > 40 {
+            resolveDurationSamples.removeFirst(resolveDurationSamples.count - 40)
         }
     }
 
-    func availableQualitiesForCurrentTrack(forceRefresh: Bool = false) async -> [AudioQuality] {
-        guard let track = currentTrack else { return [] }
-        let trackKey = track.playbackKey
-#if os(iOS)
-        let playbackMode = SettingsManager.shared.playbackSourceMode
-        let cacheKey = qualityAvailabilityCacheKey(for: track, mode: playbackMode)
-        // Every tier a probe ever confirmed for this track stays on the list: a probe that times out or
-        // fails once must not make a tier disappear (and the next open bring it back).
-        let known = knownQualityTiers[cacheKey] ?? []
-        let refuted: Set<String> = []
-        // Never offer a tier the selected source / signed-in accounts cannot deliver at all.
-        let allowed = QualitySupport.allowedTiers(for: playbackMode, track: track)
-        if !forceRefresh, let cached = qualityAvailabilityCache[cacheKey], cached.expiresAt > Date() {
-            // A probe can finish before playback resolves the real URL and
-            // cache only the safe 128K fallback. Merge the verified result for
-            // this exact track into that cache hit so the picker does not stay
-            // stuck on the earlier, incomplete answer.
-            var servedType: String?
-            if servedQualityTrackKey == trackKey, let servedQuality,
-               let actualQuality = AudioQuality(lxType: servedQuality) {
-                servedType = actualQuality.lxType
-            }
-            return AudioQuality.allCases.filter {
-                $0.lxType == servedType
-                    || ((cached.qualities.contains($0) || known.contains($0.lxType))
-                        && !refuted.contains($0.lxType) && allowed.contains($0.lxType))
+#if os(macOS)
+    /// Desktop resolve: the official playback URL chain, then
+    /// the unblock fallback when enabled (the pre-chain macOS
+    /// behaviour, unchanged).
+    private func resolveMacOSSource(track: Track, quality: AudioQuality) async throws -> LoadedSource {
+        let isLXCatalogTrack = track.source != nil
+        var data: SongURLData?
+        var resolvedURL: URL?
+        if !isLXCatalogTrack {
+            data = try? await NeteaseAPI.officialPlaybackURL(
+                for: track, quality: quality)
+            if let urlString = data?.url {
+                resolvedURL = URL(string: urlString.replacingOccurrences(
+                    of: "http://", with: "https://"))
             }
         }
-        var names: Set<String> = []
-        let source = (track.source ?? track.sourceMetadata["source"] ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        let isNativeNetease = source.isEmpty || ["wy", "163", "netease",
-                                                  "neteasecloudmusic", "cloudmusic"].contains(source)
-        let isQQMusic = ["tx", "qq", "qqmusic", "qq-music"].contains(source)
-        var qualityTasks: [Task<[String], Never>] = []
-        if playbackMode != .official {
-            qualityTasks.append(Task { @MainActor in
-                await LXUserAPIService.shared.availableQualityNames(for: track)
-            })
-        }
-        if playbackMode != .thirdParty,
-           MeloXNeteaseDirectClient.shared.isLoggedIn,
-           isNativeNetease {
-            let allowNeteasePremium = AccountStore.shared.hasActiveVIP
-            qualityTasks.append(Task {
-                await NeteaseAPI.officialQualityNames(
-                    for: track.id,
-                    duration: track.duration,
-                    allowPremium: allowNeteasePremium,
-                    availability: track.audioAvailability
-                )
-            })
-        }
-        if playbackMode != .thirdParty,
-           QQMusicSessionStore.shared.isLoggedIn,
-           isQQMusic {
-            qualityTasks.append(Task { @MainActor in
-                await officialQualityNames(for: track)
-            })
-        }
-        // The picker is a convenience probe, not a reason to hold the sheet
-        // open while one dead source retries. Keep all already-started probes
-        // concurrent and cap the aggregate wait for this concrete track.
-        let probedNames: [String] = await Self.withQualityProbeTimeout(operation: {
-            var values: [String] = []
-            for task in qualityTasks {
-                values.append(contentsOf: await task.value)
+        var unblockedSource: String?
+        if resolvedURL == nil || data?.freeTrialInfo != nil,
+           SettingsManager.shared.enableUnblock {
+            if let unblocked = await UnblockService.resolve(track) {
+                resolvedURL = unblocked.url
+                unblockedSource = unblocked.source
+                unblockSource = unblocked.source
+                data = nil
             }
-            return values
-        }) ?? []
-        guard !Task.isCancelled, currentTrack?.playbackKey == trackKey else {
-            return []
         }
-        names.formUnion(probedNames)
-        names.formUnion(known)
-        // A provider may return the playable URL before its capability probe
-        // finishes (or expose only a lower fallback tier in the probe). Keep
-        // the quality actually served for this track visible in the picker,
-        // but never borrow the previous track's value.
-        if servedQualityTrackKey == trackKey,
-           let servedQuality,
-           let actualQuality = AudioQuality(lxType: servedQuality) {
-            names.insert(actualQuality.lxType)
+        guard let url = resolvedURL else {
+            let reason = track.playability(
+                privilege: nil, isLoggedIn: AccountStore.shared.isLoggedIn,
+                vipType: AccountStore.shared.vipType).reason
+            throw NSError(
+                domain: "Cyanic.Player", code: -1,
+                userInfo: [NSLocalizedDescriptionKey: reason ?? "账号音源未返回完整音频"])
         }
-        rememberQualityTiers(names, for: cacheKey)
-        var seenTypes = Set<String>()
-        let servedNow: String? = (servedQualityTrackKey == trackKey)
-            ? servedQuality.flatMap(AudioQuality.init(lxType:))?.lxType : nil
-        let available = AudioQuality.allCases.filter {
-            names.contains($0.lxType)
-                && ($0.lxType == servedNow || (!refuted.contains($0.lxType) && allowed.contains($0.lxType)))
-                && seenTypes.insert($0.lxType).inserted
-        }
-        let result = available.isEmpty ? [.standard] : available
-        // Do not cache a timeout/empty-source fallback as if it were a real
-        // capability result; the source may finish initializing moments later.
-        // A cold source often answers only some tiers: never cache a thin result as the final answer.
-        if names.count >= 3 {
-            qualityAvailabilityCache[cacheKey] = QualityAvailabilityCacheEntry(
-                expiresAt: Date().addingTimeInterval(30),
-                qualities: result
-            )
-        }
-        return result
-#else
-        return AudioQuality.allCases
-#endif
-    }
-
-#if os(iOS)
-    private func qualityAvailabilityCacheKey(for track: Track,
-                                             mode: PlaybackSourceMode) -> String {
-        let sourceIDs = LXSourceStore.shared.playbackSources
-            .map(\.id)
-            .joined(separator: ",")
-        let accountState = [
-            MeloXNeteaseDirectClient.shared.isLoggedIn ? "wy1" : "wy0",
-            AccountStore.shared.hasActiveVIP ? "wyvip1" : "wyvip0",
-            QQMusicSessionStore.shared.isLoggedIn ? "tx1" : "tx0",
-        ].joined(separator: ",")
-        return [track.playbackKey, mode.rawValue, sourceIDs, accountState]
-            .joined(separator: "|")
+        let level = data?.level
+        return LoadedSource(
+            url: url,
+            quality: level.flatMap { AudioQuality(neteaseLevel: $0) } ?? quality,
+            qualityToken: level,
+            bitrate: nil,
+            format: url.pathExtension.isEmpty ? nil : url.pathExtension,
+            sourceLabel: unblockedSource.map { "第三方音源：\($0)" } ?? "官方账号",
+            isLocal: url.isFileURL,
+            isTrial: data?.freeTrialInfo != nil)
     }
 #endif
 
-    func selectQuality(_ quality: AudioQuality) {
-        guard let track = currentTrack else { return }
-        let resumeAt = progress
-        // Store the menu tier (.higher is the legacy 320k alias) so
-        // the picker's checkmark compares equal to the selection.
-        trackQualityOverride = quality.menuTier
-        // Re-resolve the playing track at the new tier right away:
-        // startPlaying clears the badge to 检测中, snapshots the
-        // selection/request, and the resolver republishes the
-        // served tier (provider label first, measurement after).
-        startPlaying(
-            track,
-            indexUnchanged: true,
-            resumeAt: resumeAt,
-            preserveTrackQualityOverride: true
-        )
-    }
 
-    // MARK: - Engine
+    // MARK: - Engine position & system anchors
 
-    private let engine = AVPlayer()
-
-    /// Live playback position straight from the active chain, for smooth
+    /// Live playback position straight from the chain, for smooth
     /// per-frame karaoke highlighting (the published `progress` is
     /// intentionally coarse).
     var livePlaybackTime: TimeInterval {
         // Nothing loaded yet (cold-start restore still resolving the
-        // source): the chains report 0, but the lyric basis must stay on
+        // source): the chain reports 0, but the lyric basis must stay on
         // the restored position (`progress`), not jump to the song start
         // and then leap forward when the restore seek lands.
         guard backendHasItem else { return progress }
@@ -1671,122 +2128,70 @@ final class PlayerService {
 
     // MARK: Backend dispatch
     //
-    // Every transport/position touchpoint goes through these helpers so
-    // the AVPlayer chain and the engine chain stay behaviorally
-    // identical (NowPlaying, lyrics and persistence read one position).
+    // Every transport/position touchpoint goes through these
+    // helpers onto the CodaChain, so NowPlaying, lyrics and
+    // persistence read one position.
 
-    /// Position reported by whichever chain is active.
+    /// Position reported by the chain's active deck.
     private var backendPosition: TimeInterval {
-#if os(iOS)
-        if activeBackend == .engine, let enginePlayer {
-            return enginePlayer.currentTime
-        }
-#endif
-        let t = engine.currentTime().seconds
-        return t.isFinite ? t : progress
+        autoMixEngine.currentPlaybackTime ?? progress
     }
 
-    /// Whether the active chain has a loaded track (vs. still resolving).
+    /// Whether the chain has a loaded track (vs. still resolving).
     private var backendHasItem: Bool {
-#if os(iOS)
-        if activeBackend == .engine {
-            return enginePlayer?.hasLoadedTrack ?? false
-        }
-#endif
-        return engine.currentItem != nil
+        autoMixEngine.hasCurrentItem
     }
 
-    /// Whether the active chain is audibly advancing right now.
+    /// Whether the chain is audibly advancing right now.
     private var backendIsAudiblyPlaying: Bool {
-#if os(iOS)
-        if activeBackend == .engine {
-            return enginePlayer?.isPlaying ?? false
-        }
-#endif
-        return engine.timeControlStatus != .paused
+        autoMixEngine.state == .playing
     }
 
     /// Whether audio is actually rendering (not merely requested):
-    /// AVPlayer's `.playing` state, or the engine chain playing with
-    /// audio scheduled ahead. Listening-time accrual keys off this so
-    /// buffering stalls do not count as listened time.
+    /// the chain playing and not buffering. Listening-time accrual
+    /// keys off this so buffering stalls do not count as listened
+    /// time.
     private var backendIsRenderingAudio: Bool {
-#if os(iOS)
-        if activeBackend == .engine {
-            return (enginePlayer?.isPlaying ?? false) && !isBuffering
-        }
-#endif
-        return engine.timeControlStatus == .playing
+        autoMixEngine.state == .playing && !isBuffering
     }
 
-    /// Resting gain of the active chain: unity for the
-    /// engine chain (its resident gain lives on the deck
-    /// mixer), the resident home gain for the AVPlayer
-    /// chain (B tier: the fallback chain carries the
-    /// resident normalization too, so a backend switch
-    /// does not jump in level).
-    private var chainRestingGain: Float {
-#if os(iOS)
-        return activeBackend == .engine ? 1 : min(primaryTrimGain, 1)
-#else
-        return 1
-#endif
-    }
+    /// Resting gain of the chain: unity — the loudness trim
+    /// lives on the deck gains inside the transition
+    /// controller, so the fade layer rests at 1.
+    private var chainRestingGain: Float { 1 }
 
-    /// Fade gain of the active chain (1 = unity on iOS; the system owns
+    /// Fade gain of the chain (1 = unity on iOS; the system owns
     /// output volume, fades only dip below unity briefly).
     private var backendGain: Float {
-        get {
-#if os(iOS)
-            if activeBackend == .engine { return enginePlayer?.gain ?? 1 }
-#endif
-            return engine.volume
-        }
+        get { chainFadeGain }
         set {
-#if os(iOS)
-            if activeBackend == .engine {
-                enginePlayer?.setGain(newValue)
-                return
-            }
-#endif
-            engine.volume = newValue
+            chainFadeGain = newValue
+            applyChainVolume()
         }
+    }
+
+    private func applyChainVolume() {
+#if os(iOS)
+        autoMixEngine.volume = chainFadeGain
+#else
+        autoMixEngine.volume = volume * chainFadeGain
+#endif
     }
 
     private func backendPlay() {
-#if os(iOS)
-        if activeBackend == .engine {
-            // Rate changes while paused do not reach the time-pitch
-            // node (the didSet only applies while playing).
-            enginePlayer?.setRate(playbackRate)
-            enginePlayer?.play()
-            // 暂停时停掉的引擎 ticker 在恢复时重启。
-            startEngineTicker(generation: resolveGeneration)
-            return
-        }
-#endif
-        engine.play()
-        engine.rate = playbackRate
+        // Rate changes while paused do not reach the deck (the
+        // didSet only applies while playing), so re-assert it.
+        autoMixEngine.rate = playbackRate
+        autoMixEngine.play()
+        startPositionTicker()
     }
 
     private func backendPause() {
-#if os(iOS)
-        if activeBackend == .engine {
-            enginePlayer?.pause()
-            return
-        }
-#endif
-        engine.pause()
+        autoMixEngine.pause()
     }
 
     private func backendSetRate(_ rate: Float) {
-#if os(iOS)
-        if activeBackend == .engine {
-            enginePlayer?.setRate(rate)
-            return
-        }
-#endif
-        engine.rate = rate
+        autoMixEngine.rate = rate
     }
 
     // MARK: - Lyrics synchronization (MeloX host wiring)
@@ -2107,41 +2512,12 @@ final class PlayerService {
     }
     #endif
 
-    @ObservationIgnored private var timeObserver: Any?
-    /// Interval the installed periodic observer currently
-    /// runs at, so the background fast lane can reinstall
-    /// only on an actual cadence change.
-    @ObservationIgnored private var installedObserverInterval: TimeInterval = 0
-    @ObservationIgnored private var endObserver: NSObjectProtocol?
-    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var resolveGeneration = 0
     /// Only the newest track may own resolver/lyrics work.  Cancelling the
     /// previous tasks also prevents rapid next/previous taps from keeping
     /// several source requests, AVAsset probes and lyric parsers alive at once.
     @ObservationIgnored private var resolveTask: Task<Void, Never>?
     @ObservationIgnored private var lyricsTask: Task<Void, Never>?
-    private struct QualityAvailabilityCacheEntry {
-        let expiresAt: Date
-        let qualities: [AudioQuality]
-    }
-    @ObservationIgnored private var qualityAvailabilityCache: [String: QualityAvailabilityCacheEntry] = [:]
-    /// Tiers confirmed per track (and source / account state), kept across launches.
-    @ObservationIgnored private var knownQualityTiers: [String: Set<String>] = {
-        let stored = UserDefaults.standard.dictionary(forKey: "moumusic.knownQualityTiers") as? [String: [String]] ?? [:]
-        return stored.mapValues(Set.init)
-    }()
-
-    private func rememberQualityTiers(_ names: Set<String>, for key: String) {
-        guard !names.isEmpty else { return }
-        let before = knownQualityTiers[key] ?? []
-        let after = before.union(names)
-        guard after != before else { return }
-        knownQualityTiers[key] = after
-        if knownQualityTiers.count > 400 {
-            for stale in knownQualityTiers.keys.prefix(100) where stale != key { knownQualityTiers[stale] = nil }
-        }
-        UserDefaults.standard.set(knownQualityTiers.mapValues { Array($0) }, forKey: "moumusic.knownQualityTiers")
-    }
     @ObservationIgnored private var pendingSeek: TimeInterval?
     /// 续播时正处在「先 seek 后放声」的窗口内：此时引擎时间还是 0，
     /// 歌词和进度都必须以 `progress`（恢复的位置）为准。
@@ -2152,12 +2528,6 @@ final class PlayerService {
     /// 基于 URL 的去重拦不住，这里用次数上限兜底，避免
     /// 「解析 → 播放失败 → 再解析」的循环拖垮 CPU。
     @ObservationIgnored private var resolveBursts: [String: [Date]] = [:]
-    /// URLs that failed inside AVPlayer (HTTP error, HTML body, unreadable stream): excluded when re-resolving.
-    @ObservationIgnored private var playbackRejects: [String: Set<String>] = [:]
-    /// Observes the current item; a failed item must trigger a source switch instead of a silent stop.
-    @ObservationIgnored private var itemFailureObserver: NSObjectProtocol?
-    @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
-    @ObservationIgnored private var playbackWatchdog: Task<Void, Never>?
     @ObservationIgnored private var consecutiveFailures = 0
 
     // MARK: - Background handoff (曲末衔接)
@@ -2166,151 +2536,13 @@ final class PlayerService {
     // resolution at the end event: once the audio stops, iOS can
     // suspend the app within seconds and the network resolve (LX JS
     // sources especially) may never finish, which reads as "下一首
-    // 卡住 / 直接结束播放". Instead the next track is resolved and
-    // its player prepared while the current one still has ~20 s to
-    // play, under a background task that is held until the next
-    // track produces audio. The pre-resolve runs the exact same
-    // `resolveStream` path as a normal start and caches its result,
-    // so the LX pre-resolution work and this handoff share one
-    // resolution and one cache instead of resolving twice.
+    // 卡住 / 直接结束播放". Instead the next track is resolved
+    // while the current one still has time to play — the LX
+    // readiness gate and the resolver's prefetch window warm the
+    // direct link, the AutoMix coordinator plans and pre-loads
+    // the standby deck, and a background task is held until the
+    // next track produces audio.
 
-    /// The outcome of resolving one track's stream, independent of
-    /// who asked (normal start vs. background pre-resolve).
-    private struct ResolvedStream {
-        let url: URL
-        var servedQuality: String?
-        var providerLabel: String?
-        var measuredTier: String?
-        var sourceLabel: String?
-        var platform: String?
-        /// User notices collected during a silent (pre-resolve) run;
-        /// replayed when the cached stream is actually consumed.
-        var notices: [String] = []
-#if os(macOS)
-        var trialInfo = false
-        var durationMs: Int?
-        var level: String?
-#endif
-    }
-
-    private enum StreamResolution {
-        case resolved(ResolvedStream)
-        /// Same track resolved too often in 30 s (preview churn).
-        case burstBlocked(count: Int)
-        /// No LX source and no usable official account.
-        case noSourceAvailable
-        /// Source resolution threw and no fallback rescued it.
-        case failed(Error)
-        /// Resolution finished without a playable URL.
-        case noURL(detail: String?)
-        /// The caller lost interest mid-resolve (track changed).
-        case superseded
-    }
-
-    /// A next track resolved ahead of its start (AVPlayer chain):
-    /// its asset is warmed and a standby-only probe item is
-    /// pre-buffered so the end-of-track switch is a local start,
-    /// not a network wait. The probe item itself is never handed
-    /// to the main player — an AVPlayerItem that has been
-    /// associated with one AVPlayer cannot be associated with
-    /// another (#126 crash), so the main chain always builds a
-    /// fresh item from the warmed asset.
-    private struct PreparedNext {
-        let trackKey: String
-        let requestedQuality: AudioQuality
-        let sourceMode: PlaybackSourceMode
-        let stream: ResolvedStream
-        let preparedAt: Date
-        /// Standby-owned pre-buffer probe; discarded at consume
-        /// time, never mounted on the main player.
-        var avItem: AVPlayerItem?
-        var avAsset: AVURLAsset?
-        /// Byte-mirror loader riding the prepared asset
-        /// (Coda borrow #8); retained here because the
-        /// resource-loader delegate is not retained.
-        var mirrorLoader: MirroringResourceLoader?
-        var mirrorEntryID: String?
-
-        /// Signed source URLs expire; a preparation older than this
-        /// is re-resolved instead of trusted.
-        var isFresh: Bool { Date().timeIntervalSince(preparedAt) < 150 }
-    }
-
-    private struct ConsumedPrepared {
-        let stream: ResolvedStream
-        let asset: AVURLAsset?
-        var mirrorLoader: MirroringResourceLoader? = nil
-        var mirrorEntryID: String? = nil
-        /// Forward buffer the standby probe had accumulated when
-        /// it was discarded (diagnostic; the fresh main item
-        /// refills from the warmed asset).
-        let standbyBufferedSeconds: Double
-    }
-
-    @ObservationIgnored private var preparedNext: PreparedNext?
-    /// Byte-mirror session riding the current AVPlayer item
-    /// (Coda borrow #8). The loader is retained here; the
-    /// entry ID routes slice/completion bookkeeping to
-    /// MusicCacheManager.
-    @ObservationIgnored private var activeMirrorLoader: MirroringResourceLoader?
-    @ObservationIgnored private var activeMirrorEntryID: String?
-
-    /// Ends the current mirror session: transfers stop and
-    /// an incomplete mirror falls back to the background
-    /// download when its cache slice had passed.
-    private func retireActiveMirror() {
-#if os(iOS)
-        activeMirrorLoader?.invalidate()
-        activeMirrorLoader = nil
-        if let entryID = activeMirrorEntryID {
-            activeMirrorEntryID = nil
-            Task { await MusicCacheManager.shared.abandonMirror(entryID: entryID) }
-        }
-#endif
-    }
-
-    /// Builds a mirrored asset for a resolved remote stream
-    /// when the music cache wants the file; nil means stream
-    /// directly (cache off, already cached, preview, file
-    /// URL, or engine chain).
-    private func makeMirroredAsset(track: Track, url: URL,
-                                   requestedQuality: AudioQuality,
-                                   stream: ResolvedStream) async
-        -> (asset: AVURLAsset, loader: MirroringResourceLoader, entryID: String)? {
-#if os(iOS)
-        guard !url.isFileURL,
-              url.pathExtension.lowercased() != "m3u8",
-              stream.servedQuality?.lowercased() != "preview",
-              let mirroredURL = MirroringResourceLoader.mirroredURL(for: url),
-              let session = await MusicCacheManager.shared.beginMirror(
-                  track: track,
-                  requestedQuality: requestedQuality,
-                  streamURL: url,
-                  servedQuality: stream.servedQuality,
-                  providerLabel: stream.providerLabel,
-                  sourceLabel: stream.sourceLabel,
-                  platform: stream.platform) else {
-            return nil
-        }
-        let entryID = session.entryID
-        let loader = MirroringResourceLoader(
-            originalURL: url,
-            mirrorFileURL: session.fileURL
-        ) { statusCode, mimeType in
-            Task {
-                await MusicCacheManager.shared.completeMirror(
-                    entryID: entryID, statusCode: statusCode, mimeType: mimeType)
-            }
-        }
-        let asset = Self.needsPreciseTiming(url)
-            ? AVURLAsset(url: mirroredURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-            : AVURLAsset(url: mirroredURL)
-        loader.attach(to: asset)
-        return (asset, loader, entryID)
-#else
-        return nil
-#endif
-    }
     /// 切歌分片错峰（#138 P8）：起播关键路径（解析→
     /// 出声）先行，非关键同窗任务延后到出声后分片
     /// 执行，切歌瞬间不与首帧/首声抢主线程与连接池。
@@ -2329,10 +2561,6 @@ final class PlayerService {
         /// 第二片在第一片后追加等待（累计出声后
         /// 约 +2600ms）。
         static let preResolveSecond: Duration = .milliseconds(1900)
-        /// 待命探针分片：预备窗剩余充足时探针挂载
-        /// 延后，剩余不足时立即挂载保衔接。
-        static let standbyProbe: Duration = .milliseconds(2500)
-        static let standbyProbeMinRemaining: TimeInterval = 30
     }
 
     /// 切歌分片任务（LX 预解析两片）：新切歌取消
@@ -2347,7 +2575,7 @@ final class PlayerService {
     /// would also burn the track's resolve-burst budget before its
     /// real start).
     @ObservationIgnored private var preResolveFailure: (key: String, at: Date)?
-    /// Safety net for a missed end-of-track event (either chain).
+    /// Safety net for a missed end-of-track event.
     @ObservationIgnored private var endWatchdogTask: Task<Void, Never>?
     /// resolveGeneration whose end event was already handled, so the
     /// watchdog can never double-advance.
@@ -2380,31 +2608,20 @@ final class PlayerService {
     @ObservationIgnored private var pendingScrobbleSegments: [(
         trackID: Int, sourceID: Int, seconds: Int, interrupted: Bool
     )] = []
-#if os(iOS)
-
-    private struct OfficialAudio {
-        let url: URL
-        let quality: String
-        let sourceLabel: String
-    }
-#endif
     @ObservationIgnored private var runtimeStarted = false
 
     private init() {
         // 冷启动打点的 t0 锚点：本单例在场景搭建期最早被触达
         // （根视图 @StateObject 初始化），在此落定进程启动时刻。
         StartupTiming.anchorProcessStart()
-        engine.actionAtItemEnd = .pause
         sleepTimer.onDeadlineReached = { [weak self] in
             self?.pause()
             NotificationCenter.default.post(name: .moumusicSleepTimerFired, object: nil)
         }
 #if os(iOS)
         volume = 1
-        engine.volume = 1
 #else
         volume = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
-        engine.volume = volume
 #endif
         if let storedRate = UserDefaults.standard.object(forKey: "player.playbackRate") as? Double {
             playbackRate = min(max(Float(storedRate), 0.5), 2.0)
@@ -2441,27 +2658,16 @@ final class PlayerService {
         // 后台下载会话尽早接回（Coda 借鉴 #5）：系统
         // 唤醒交付的完成事件在此补投。
         BackgroundDownloadService.shared.activate()
-        // AutoMix 引擎为 Coda 移植（规划器/自动化/分析/
-        // 智能顺序整套）；启动记一行来源，真机日志可核对。
-        DiagnosticLogStore.shared.append(
-            level: .info,
-            category: "自动过渡",
-            message: "Coda AutoMix 引擎已加载",
-            detail: "TransitionPlanner/TransitionAutomation/TrackAnalyzer/QueueOrderSelector 移植自 Coda（AGPL-3.0），分析版本 v\(TrackAnalysis.currentVersion)")
+        // CodaChain 播放链（Coda 0.1.7 整链）：引擎/音源/
+        // AutoMix017 接线、自检与 LX 宿主预热都在 setupChain。
+        setupChain()
         let queueCheck = PlaybackQueuePlan.runSelfChecks()
         DiagnosticLogStore.shared.append(
             level: queueCheck.passed == queueCheck.total ? .info : .warning,
             category: "队列规则自检",
             message: "队列规则自检 \(queueCheck.passed)/\(queueCheck.total) 通过",
             detail: "Play Next 插入/移动、拖动、跳播、修剪、删除重映射、追加、周期、推进决策九组规则")
-        let autoMixCheck = AutoMixSelfChecks.runSelfChecks()
-        DiagnosticLogStore.shared.append(
-            level: autoMixCheck.passed == autoMixCheck.total ? .info : .warning,
-            category: "自动过渡",
-            message: "AutoMix 自检 \(autoMixCheck.passed)/\(autoMixCheck.total) 通过",
-            detail: autoMixCheck.failures.isEmpty
-                ? "规划器退化链/ride 上限/seam 纪律、意图 standDown、自动化连续性、乐谱落点、几何钳制、默认配置回归"
-                : "未通过：\(autoMixCheck.failures.joined(separator: "；"))")
+        // AutoMix017 自检在 setupChain 内执行并记诊断日志。
         do {
             let mixOptions: AVAudioSession.CategoryOptions = UserDefaults.standard.bool(forKey: "moumusic.mixWithOthers") ? [.mixWithOthers] : []
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: Self.audioSessionMode, policy: Self.audioSessionPolicy(mixing: !mixOptions.isEmpty), options: mixOptions)
@@ -2478,7 +2684,7 @@ final class PlayerService {
                 // 的动态封面补生成。
                 AudioSpectrum.shared.setAppInForeground(true)
                 guard let self else { return }
-                self.installTimeObserver()
+                self.startPositionTicker()
                 self.applyIOBufferDuration(background: false)
                 NowPlayingManager.shared.resumePendingDynamicArtwork()
                 DiagnosticLogStore.shared.append(
@@ -2517,7 +2723,7 @@ final class PlayerService {
                     // 后台保留：音频渲染、曲末 30 秒预备窗口、
                     // 10 秒位置落盘、锁屏歌词行变化推送。
                     AudioSpectrum.shared.setAppInForeground(false)
-                    self.installTimeObserver()
+                    self.startPositionTicker()
                     self.applyIOBufferDuration(background: true)
                     DiagnosticLogStore.shared.append(
                         level: .info, category: "后台治理",
@@ -2600,51 +2806,31 @@ final class PlayerService {
             }
         }
         // Processing toggles (EQ on/off, balance/vocal leaving or
-        // returning to neutral) switch the playing chain so processing
-        // applies at full quality on the engine chain and plain
-        // playback returns to AVPlayer.
+        // returning to neutral) sync the chain's effect nodes
+        // live; the chain itself never switches.
         NotificationCenter.default.addObserver(
             forName: MoumusicEqualizer.processingStateDidChangeNotification,
             object: MoumusicEqualizer.shared, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.reconcileProcessingBackend()
+                self?.restartCurrentForAudioProcessing()
             }
         }
         #endif
 
-        // The position observer owns only coarse state (progress
+        // The position ticker owns only coarse state (progress
         // thumb, duration correction, fade self-healing, handoff
         // upkeep). Lyric time is fed by the transition-scheduled
-        // sampling loop below; this observer never rewrites a lyric
+        // sampling loop below; the ticker never rewrites a lyric
         // sample. Cadence: 0.1 s in the foreground, 2 s in the
-        // background — the background body needs nothing finer
-        // (handoff windows are tens of seconds wide, the lock
-        // screen extrapolates from the Now Playing anchor), and a
-        // 10 Hz main-runloop wakeup all night is pure drain.
-        installTimeObserver()
-
-        statusObservation = engine.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.updateListeningTime()
-                #if os(iOS)
-                // On the engine chain buffering comes from pump events
-                // (and the ticker's stall backstop); AVPlayer's status
-                // describes an item that is not playing.
-                guard self.activeBackend == .avPlayer else { return }
-                #endif
-                self.isBuffering = self.engine.timeControlStatus == .waitingToPlayAtSpecifiedRate
-                if self.engine.timeControlStatus == .playing {
-                    self.handoffFirstAudioReached()
-                }
-                if self.engine.timeControlStatus == .playing, !self.isBuffering,
-                   !self.isScrubbing, self.lyricSeekTarget == nil {
-                    self.lyricSeekRevision &+= 1
-                    self.updateSystemLyric()
-                }
-            }
-        }
+        // background (0.25 s fast lane) — the background body
+        // needs nothing finer (handoff windows are tens of
+        // seconds wide, the lock screen extrapolates from the
+        // Now Playing anchor), and a 10 Hz main-runloop wakeup
+        // all night is pure drain. Chain state events
+        // (buffering, first audio) arrive through the engine
+        // callbacks bound in setupChain.
+        startPositionTicker()
 
         lyricSamplingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -2658,48 +2844,41 @@ final class PlayerService {
         restoreState()
     }
 
-    /// (Re)installs the AVPlayer periodic observer at the cadence
-    /// for the current app state. Exactly one observer exists at
-    /// any time: the old token is removed before the new one is
-    /// added, so foreground/background flips can never stack
-    /// duplicate observers.
-    private func installTimeObserver() {
-        if let timeObserver {
-            engine.removeTimeObserver(timeObserver)
-            self.timeObserver = nil
-        }
-        #if os(iOS)
-        // Background cadence is 2 s: every consumer of the tick
-        // (handoff windows tens of seconds wide, stall checks
-        // keyed on Date deltas, the lock screen extrapolating
-        // from the Now Playing anchor) tolerates it, and the
-        // main-runloop wakeups halve versus the old 1 Hz. The
-        // last 30 s run a 0.25 s fast lane (mirroring the
-        // engine ticker) so short transitions still trigger on
-        // time instead of being truncated or skipped.
-        let interval = desiredObserverInterval()
-        #else
-        let interval = 0.1
-        #endif
-        installedObserverInterval = interval
-        timeObserver = engine.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: interval, preferredTimescale: 600), queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.handlePositionTick()
+    /// Starts (or restarts) the position ticker: the chain's
+    /// coarse clock. Cadence mirrors the old observer's —
+    /// 0.1 s foreground, 2 s background, 0.25 s in the
+    /// background fast lane (transition engaged, seek hold,
+    /// or the last 30 s) so handoff windows and the end
+    /// watchdog stay timely without a 10 Hz wakeup all night.
+    private func startPositionTicker() {
+        tickerGeneration += 1
+        let generation = tickerGeneration
+        positionTickerTask?.cancel()
+        positionTickerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, generation == self.tickerGeneration else { return }
+                self.handlePositionTick()
+                let interval = self.desiredTickerInterval()
+                try? await Task.sleep(for: .seconds(interval))
             }
         }
     }
 
-    #if os(iOS)
-    private func desiredObserverInterval() -> TimeInterval {
+    private func desiredTickerInterval() -> TimeInterval {
+#if os(iOS)
         guard UIApplication.shared.applicationState == .background else {
             return 0.1
         }
-        let remaining = duration > 0 ? duration - livePlaybackTime : .infinity
-        return remaining <= 30 ? 0.25 : 2.0
+        let fastLane = autoMixCoordinator.isEngaged
+            || pendingSingleDeckFallback != nil
+            || lyricSeekTarget != nil
+            || isRestoringSeek
+            || remainingSeconds <= 30
+        return fastLane ? 0.25 : 2.0
+#else
+        return 0.1
+#endif
     }
-    #endif
 
     @ObservationIgnored private var lastAppliedIOBufferDuration: TimeInterval = -1
 
@@ -2731,14 +2910,6 @@ final class PlayerService {
     /// sampler, never by this tick.
     private func handlePositionTick() {
         EnergyDiagnostics.shared.notePositionTick()
-        #if os(iOS)
-        // Enter/leave the background fast lane as the track
-        // end approaches or recedes (seek back).
-        if activeBackend == .avPlayer,
-           desiredObserverInterval() != installedObserverInterval {
-            installTimeObserver()
-        }
-        #endif
         sleepTimer.fireIfDue()
         // Listening time accumulates by wall-clock difference
         // (systemUptime anchor), so its cadence does not
@@ -2757,37 +2928,31 @@ final class PlayerService {
         let seconds = backendPosition
         guard seconds.isFinite else { return }
 
-        #if os(iOS)
-        // Engine-chain stall backstop: a reader pull blocked on the
-        // network cannot emit buffering events, so a frozen position
-        // while playing (away from the track end) reads as buffering.
-        if activeBackend == .engine {
-            if isPlaying, lyricSeekTarget == nil, !isRestoringSeek,
-               duration <= 0 || seconds < duration - 1 {
-                if abs(seconds - engineStallPosition) > 0.05 {
-                    engineStallPosition = seconds
-                    engineStallSince = nil
-                    if engineStallBuffering {
-                        // Position is advancing again; clear only what
-                        // the stall backstop set (pump events remain
-                        // the primary buffering signal).
-                        engineStallBuffering = false
-                        isBuffering = false
-                    }
-                } else if let since = engineStallSince {
-                    if Date().timeIntervalSince(since) > 0.8 {
-                        engineStallBuffering = true
-                        isBuffering = true
-                    }
-                } else {
-                    engineStallSince = Date()
+        // Chain stall backstop: a deck waiting on the network
+        // reports `.loading` itself, but a frozen position
+        // without a state change (away from the track end)
+        // still reads as buffering.
+        if isPlaying, lyricSeekTarget == nil, !isRestoringSeek,
+           duration <= 0 || seconds < duration - 1 {
+            if abs(seconds - chainStallPosition) > 0.05 {
+                chainStallPosition = seconds
+                chainStallSince = nil
+                if chainStallBuffering {
+                    chainStallBuffering = false
+                    if autoMixEngine.state == .playing { isBuffering = false }
+                }
+            } else if let since = chainStallSince {
+                if Date().timeIntervalSince(since) > 0.8 {
+                    chainStallBuffering = true
+                    isBuffering = true
                 }
             } else {
-                engineStallPosition = seconds
-                engineStallSince = nil
+                chainStallSince = Date()
             }
+        } else {
+            chainStallPosition = seconds
+            chainStallSince = nil
         }
-        #endif
 
         // Position is enqueued to disk every second while
         // playing (background serial queue), so a force-quit
@@ -2826,12 +2991,8 @@ final class PlayerService {
         // 音源给出的音频长度有时和曲库元数据不一致（例如解析到了另一版
         // 录音）。只信曲库时长会让「已播放」超过「总时长」，进度条也会溢出。
         // 真实音频更长时以它为准，更新一次即可。
-        let itemSeconds: TimeInterval = {
-            #if os(iOS)
-            if activeBackend == .engine { return enginePlayer?.duration ?? 0 }
-            #endif
-            return engine.currentItem?.duration.seconds ?? 0
-        }()
+        let itemSeconds = autoMixEngine.playbackDuration(
+            referenceDuration: currentTrack?.duration ?? 0) ?? 0
         if itemSeconds.isFinite, itemSeconds > 1,
            itemSeconds > duration + 0.75,
            let track = currentTrack {
@@ -2840,16 +3001,9 @@ final class PlayerService {
             if progress > itemSeconds { progress = itemSeconds }
         }
 
-        // Deepen the forward buffer once audio is flowing: the
-        // cold start keeps the streaming default for a fast
-        // first sound, then a 60 s target lets AVPlayer fetch
-        // in bursts and let the radio sleep between them
-        // instead of trickling for the whole track.
-        if activeBackend == .avPlayer, isPlaying,
-           let item = engine.currentItem,
-           item.preferredForwardBufferDuration < 60 {
-            item.preferredForwardBufferDuration = 60
-        }
+        // The cache limit can change in settings mid-track;
+        // fold it into the engine settings when it does.
+        refreshChainSettings()
 
         updateStallRecovery(position: seconds)
 
@@ -2865,13 +3019,7 @@ final class PlayerService {
         let displayPosition = lyricSeekTarget?.target ?? seconds
         // After an engine-chain track end the queue-end path reset
         // progress to 0; do not bounce it back to the end position.
-        let suppressEndedPublish = {
-            #if os(iOS)
-            return enginePlaybackEnded && !isPlaying
-            #else
-            return false
-            #endif
-        }()
+        let suppressEndedPublish = chainPlaybackEnded && !isPlaying
         // 后台把进度发布门放宽到约 0.5 Hz（与 2 s tick 对齐）：
         // 锁屏进度由系统按锚点外推，不依赖发布频率；前台
         // 保持 0.45 的细腻度。
@@ -2905,17 +3053,25 @@ final class PlayerService {
         DiagnosticLogStore.shared.append(
             level: .warning, category: "后台衔接",
             message: "媒体服务已重置，恢复音频链",
-            detail: "播放链：\(activeBackend == .engine ? "engine" : "player")，\(isPlaying ? "播放中" : "暂停中")")
+            detail: "CodaChain，\(isPlaying ? "播放中" : "暂停中")")
         activateAudioSession()
         guard currentTrack != nil else { return }
-        if activeBackend == .engine {
-            enginePlayer?.recoverAfterMediaReset()
-        } else if isPlaying, engine.currentItem != nil,
-                  engine.timeControlStatus == .paused {
-            // AVPlayer usually survives a reset; if it came back
-            // paused mid-track, press play again. A failed item
-            // still routes through the bad-source fallback.
-            backendPlay()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.autoMixEngine.rebuildForRouteChange()
+            if self.isPlaying, self.autoMixEngine.state == .failed {
+                // The rebuild could not revive the deck: restart
+                // the track at the frozen position.
+                if let track = self.currentTrack {
+                    self.startPlaying(
+                        track, indexUnchanged: true,
+                        resumeAt: self.progress > 3 ? self.progress : nil,
+                        preserveTrackQualityOverride: true,
+                        autoAdvance: self.currentStartWasAutoAdvance)
+                }
+            } else if self.isPlaying {
+                self.backendPlay()
+            }
         }
     }
 
@@ -2926,17 +3082,16 @@ final class PlayerService {
         case .began:
             wasPlayingBeforeInterruption = isPlaying
             if isPlaying {
-                // The system already silenced us; sync our state and UI.
-                // The engine chain also pauses its node explicitly so
-                // its timeline freezes instead of drifting.
-                if activeBackend == .engine { enginePlayer?.pause() }
-                // A timed deck start cannot survive the freeze
-                // (its host-time target passes while silenced),
-                // and the adopt poll must not adopt into the
-                // silence: settle now so the transition re-arms
-                // cleanly after the resume.
-                if engineTransitionScheduled, !engineTransitionAdopted {
-                    settleEngineTransition(cancelled: true)
+                // The system already silenced us; pause the chain
+                // so its timeline freezes instead of drifting.
+                // A prepared (not yet begun) seam is dropped: its
+                // start point cannot survive the freeze, and the
+                // coordinator re-arms after the resume. A seam
+                // already under way freezes with both decks and
+                // resumes in place.
+                autoMixEngine.pause()
+                if !autoMixEngine.isTransitionActive {
+                    autoMixCoordinator.cancelPreparation()
                 }
                 isPlaying = false
                 NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
@@ -2947,30 +3102,14 @@ final class PlayerService {
             guard wasPlayingBeforeInterruption, options.contains(.shouldResume) else { return }
             wasPlayingBeforeInterruption = false
             activateAudioSession()
-            if activeBackend == .engine {
-                // A timed deck start cannot survive an
-                // interruption (its host-time target passes
-                // while frozen); settle it so the transition
-                // re-arms cleanly after the resume.
-                if engineTransitionScheduled, !engineTransitionAdopted {
-                    settleEngineTransition(cancelled: true)
-                }
-                // The system may have stopped the engine and flushed
-                // its scheduled buffers while we were interrupted;
-                // resumeAfterInterruption rebuilds the pump at the
-                // frozen position instead of pressing play on a
-                // dead graph.
-                enginePlayer?.resumeAfterInterruption()
-            } else {
-                backendPlay()
-            }
+            backendPlay()
             isPlaying = true
             refreshLyricsSync()
             NowPlayingManager.shared.updateElapsed(nowPlayingAnchorElapsed, rate: nowPlayingAnchorRate)
             DiagnosticLogStore.shared.append(
                 level: .info, category: "后台衔接",
                 message: "中断结束，已恢复播放",
-                detail: "播放链：\(activeBackend == .engine ? "engine" : "player")，位置 \(String(format: "%.1f", progress)) 秒")
+                detail: "CodaChain，位置 \(String(format: "%.1f", progress)) 秒")
         @unknown default:
             break
         }
@@ -3311,7 +3450,7 @@ final class PlayerService {
     /// (the settings fade curve); nil keeps the plain
     /// linear ramp every other caller expects.
     private func fadeVolume(to target: Float, duration: Double,
-                            curve: AutoMixSettingsStore.FadeCurve? = nil,
+                            curve: AutoMixFadeCurve? = nil,
                             then: (@MainActor () -> Void)? = nil) {
         fadeTask?.cancel()
         fadeDeadline = Date().addingTimeInterval(duration + 0.3)
@@ -3340,7 +3479,7 @@ final class PlayerService {
     /// eases the same pair with a smoothstep warp, linear
     /// (and nil) is identity. Endpoints stay exact.
     private static func shapedFadeProgress(
-        _ progress: Float, curve: AutoMixSettingsStore.FadeCurve?,
+        _ progress: Float, curve: AutoMixFadeCurve?,
         rising: Bool
     ) -> Float {
         switch curve {
@@ -3527,86 +3666,21 @@ final class PlayerService {
         guard !seekInFlight, let target = queuedSeekTarget else { return }
         queuedSeekTarget = nil
         seekInFlight = true
-        let trackKey = currentTrack?.playbackKey
-#if os(iOS)
-        if activeBackend == .engine, let enginePlayer {
-            enginePlaybackEnded = false
-            // Engine seek restarts the reader at the target; the landed
-            // position is the anchor itself, so the completion re-anchors
-            // lyrics exactly like the AVPlayer landing below.
-            seekGeneration &+= 1
-            let generation = seekGeneration
-            enginePlayer.seek(to: target, autoplay: isPlaying) { [weak self] in
-                guard let self, self.currentTrack?.playbackKey == trackKey,
-                      generation == self.seekGeneration else { return }
-                self.seekInFlight = false
-                self.seekRetryCount = 0
-                if self.queuedSeekTarget == nil {
-                    if let pending = self.lyricSeekTarget {
-                        let landed = self.backendPosition
-                        let resolved = landed.isFinite ? landed : pending.target
-                        self.lyricSeekTarget = nil
-                        self.progress = resolved
-                        self.lyricSeekRevision &+= 1
-                        self.beginSeekVerification(landed: resolved)
-                        self.updateSystemLyric()
-                        self.persistPosition(resolved)
-                    }
-                    let completions = self.queuedSeekCompletions
-                    self.queuedSeekCompletions = []
-                    completions.forEach { $0() }
-                    self.restoreAudioAfterSeek()
-                }
-                self.drainSeek()
-                self.updateListeningTime()
-            }
-            return
-        }
-#endif
-        let isLocalFile = (engine.currentItem?.asset as? AVURLAsset)?.url.isFileURL ?? false
-        // 本地文件零容差精确落点；流媒体给 0.2s 小容差换取快速落地
-        // （零容差在流上要等范围请求与解码就位，可卡数秒，期间歌词
-        // 停在目标、声音还在旧位置）。落地后以下方读回的引擎位置
-        // 为准重新锚定歌词，不按请求目标硬算。
-        let tolerance = isLocalFile ? CMTime.zero : CMTime(seconds: 0.2, preferredTimescale: 600)
         seekGeneration &+= 1
         let generation = seekGeneration
-        engine.seek(to: CMTime(seconds: target, preferredTimescale: 600),
-                    toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
-            Task { @MainActor in
-                guard let self, self.currentTrack?.playbackKey == trackKey,
-                      generation == self.seekGeneration else { return }
-                self.seekInFlight = false
-                if !finished, self.queuedSeekTarget == nil, self.seekRetryCount < 1 {
-                    // seek 被打断且没有更新的目标排队：重发一次，
-                    // 避免歌词停在目标、声音停在原地。
-                    self.seekRetryCount += 1
-                    self.queuedSeekTarget = target
-                    self.drainSeek()
-                    return
-                }
-                self.seekRetryCount = 0
-                if self.queuedSeekTarget == nil {
-                    // seek 完成后歌词落回引擎实际位置；resync 检查已在
-                    // seek 开始时排好，会按漂移决定是否强制重画。
-                    if let pending = self.lyricSeekTarget {
-                        let landed = self.engine.currentTime().seconds
-                        let resolved = landed.isFinite ? landed : pending.target
-                        self.lyricSeekTarget = nil
-                        self.progress = resolved
-                        self.lyricSeekRevision &+= 1
-                        self.beginSeekVerification(landed: resolved)
-                        self.updateSystemLyric()
-                        self.persistPosition(resolved)
-                    }
-                    let completions = self.queuedSeekCompletions
-                    self.queuedSeekCompletions = []
-                    completions.forEach { $0() }
-                    self.restoreAudioAfterSeek()
-                }
-                self.drainSeek()
-                self.updateListeningTime()
-            }
+        let trackKey = currentTrack?.playbackKey
+        // The chain seeks the active deck (cancelling any
+        // prepared seam) and reports the landing through
+        // `onSeekCompleted`; the watchdog force-lands if the
+        // deck settles without a completion event (a seek to
+        // the current position while paused).
+        autoMixEngine.seek(to: target)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard let self, self.seekInFlight,
+                  generation == self.seekGeneration,
+                  self.currentTrack?.playbackKey == trackKey else { return }
+            self.handleChainSeekCompleted()
         }
     }
 
@@ -3622,20 +3696,16 @@ final class PlayerService {
             seekFadeInPending = false
             backendGain = 0
             fadeVolume(to: chainRestingGain, duration: 0.8,
-                       curve: AutoMixSettingsStore.shared.values.fadeCurve)
+                       curve: AutoMix017Preferences.shared.configuration.fadeCurve)
         } else if abs(backendGain - chainRestingGain) > 0.01, !transitionOwnsGain {
             // During a transition overlap the ramp owns the main
             // gain; a seek landing (repeat-one restart) must not
             // slam it back to unity over the outgoing tail.
             backendGain = chainRestingGain
         }
-#if os(iOS)
-        if activeBackend == .engine {
-            if enginePlayer?.isPlaying == false { enginePlayer?.play() }
-            return
+        if autoMixEngine.state != .playing {
+            backendPlay()
         }
-#endif
-        if engine.timeControlStatus == .paused { engine.playImmediately(atRate: playbackRate) }
     }
 
     func toggleShuffle() {
@@ -3747,6 +3817,26 @@ final class PlayerService {
             guard SettingsManager.shared.homeRecommendationMode != .lx else { return }
 #endif
             try? await NeteaseAPI.fmTrash(id: track.id)
+        }
+    }
+
+    /// Keeps the FM upcoming list stocked after a hand-over
+    /// adoption consumed its head (the chain already started
+    /// the song, so this only refills, never starts).
+    private func refillFMUpcomingIfNeeded() async {
+        guard isFMMode, fmUpcoming.count < 2 else { return }
+#if os(iOS)
+        if SettingsManager.shared.homeRecommendationMode == .lx {
+            let platform = SettingsManager.shared.homeRecommendationPlatform
+            if let tracks = try? await LXCatalogService.recommendedTracks(
+                platform: platform, limit: 30), !tracks.isEmpty {
+                fmUpcoming.append(contentsOf: tracks)
+            }
+            return
+        }
+#endif
+        if let more = try? await NeteaseAPI.personalFM(), !more.isEmpty {
+            fmUpcoming.append(contentsOf: more)
         }
     }
 
@@ -4054,12 +4144,11 @@ final class PlayerService {
         lastTrackEndedAt = Date()
         endWatchdogTask?.cancel()
         endWatchdogTask = nil
-        var endDetailLines = ["歌曲：《\(currentTrack?.name ?? "-")》"]
+        var endDetailLines = ["歌曲：《\(currentTrack?.name ?? "-")》", "播放链：CodaChain"]
 #if os(iOS)
-        endDetailLines.append("播放链：\(activeBackend == .engine ? "engine" : "player")")
         endDetailLines.append("应用状态：\(UIApplication.shared.applicationState == .background ? "后台" : "前台")")
+        endDetailLines.append("下一首预备：\(preparedNextResolved != nil ? "已备好" : (preResolveTask != nil ? "预解析进行中" : "未预备"))")
 #endif
-        endDetailLines.append("下一首预备：\(preparedNext != nil ? "已备好" : (preResolveTask != nil ? "预解析进行中" : "未预备"))")
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "曲末事件，开始衔接",
@@ -4070,11 +4159,7 @@ final class PlayerService {
             progress = duration
             updateSystemLyric()
             pause()
-#if os(iOS)
-            stopActiveBackend()
-#else
-            engine.replaceCurrentItem(with: nil)
-#endif
+            stopChain()
             endHandoffBackgroundTask(reason: "睡眠定时到点")
             return
         }
@@ -4095,120 +4180,335 @@ final class PlayerService {
         advanceToNext(userInitiated: false)
     }
 
-    // MARK: - AutoMix transition （自动过渡，Coda 移植）
-
-    // The transition engine is Coda's AutoMix, ported whole
-    // (see Core/Player/CodaAutoMix): `TrackAnalyzer` analyzes
-    // both tracks, `TransitionPlanner` (Coda's) decides the
-    // hand-over, and `TransitionAutomation` frames drive the
-    // engine's two decks — faders, tempo bends, the 4-band
-    // automation EQ and the echo-out delay — through the
-    // overlap. Queue identity advances at the automation's
+    // MARK: - AutoMix transition (Coda 0.1.7 AutoMix017)
+    //
+    // The transition machinery is Coda 0.1.7's, ported as
+    // AutoMix017: the coordinator resolves and analyzes the
+    // pair, the planner decides the seam, and the deck
+    // transition controller drives both decks through the
+    // overlap (faders, tempo bends, transition EQ, loudness
+    // ride). Queue identity advances at the hand-over
     // midpoint, exactly where Coda swaps the current track.
-    // Cyanic's settings page maps onto Coda's planner config
-    // in `AutoMixSettingsStore.Values.plannerConfig`.
+    // This section is the service-side drive: per-tick
+    // preparation, hand-over adoption, the single-deck
+    // fallback, smart queue order, and the settings page's
+    // audition/feedback entries.
 
-    /// resolveGeneration whose transition already began, so the
-    /// per-tick trigger fires once per track.
+    /// resolveGeneration whose transition already began, so
+    /// the per-tick trigger fires once per track.
     @ObservationIgnored private var transitionBeganGeneration = -1
     /// The transition trigger consumed the sleep timer's
     /// end-of-track stop; the natural end must honour it.
     @ObservationIgnored private var sleepStopAtTrackEnd = false
-
-    /// Coda plan for the current generation, computed at the
-    /// prepare window from both tracks' analyses. Nil until
-    /// computed; the trigger recomputes from stored analyses.
-    @ObservationIgnored private var transitionPlan: PlannedTransition?
-    @ObservationIgnored private var transitionPlanGeneration = -1
-    /// The locked plan fell back for want of the incoming
-    /// stream (pre-resolve had confirmed failure at plan
-    /// time). If the stream lands later in the same
-    /// generation, the plan upgrades instead of keeping
-    /// the no-analysis fallback for the whole track.
-    @ObservationIgnored private var transitionPlanDegraded = false
-    /// Mode/loudness fingerprint the locked plan was
-    /// computed under; a mid-track settings change that
-    /// alters planning invalidates the plan so the next
-    /// tick recomputes (and refreshes the home gains).
-    /// First planner gate that cost the current pair
-    /// its beat-match (from the plan trace), journalled
-    /// when a plan locks.
-    @ObservationIgnored private var lastPlanBlockerDetail: String?
-    /// Which no-analysis fallback the locked plan took
-    /// (固定交叉淡化 / 普通切歌 / 固定模式 / 过渡已关闭),
-    /// journalled when a plan locks so the two fallback
-    /// settings read differently in the log.
-    @ObservationIgnored private var lastPlanFallbackDetail: String?
-    @ObservationIgnored private var transitionPlanSettingsKey: String?
-    /// Playback key of the incoming track the locked plan
-    /// was computed for. Queue edits and smart-order
-    /// commits change the next track without changing the
-    /// generation, so the plan must rebind when it moves.
-    @ObservationIgnored private var transitionPlanIncomingKey: String?
-    @ObservationIgnored private var transitionPlanTask: Task<Void, Never>?
-    @ObservationIgnored private var transitionOutgoingAnalysis: TrackAnalysis?
-    @ObservationIgnored private var transitionIncomingAnalysis: TrackAnalysis?
-    /// Incoming track's lyric clock, fetched alongside
-    /// its analysis so the planner's vocal-entry guards
-    /// see both sides (Coda plans with the incoming
-    /// clock; Cyanic previously passed nil).
-    @ObservationIgnored private var transitionIncomingLyricTiming:
-        TransitionPlanner.PlanContext.LyricTiming?
-    /// Pre-rendered segment for this seam, when the plan asks
-    /// for a score/stem technique and both files are local.
-    @ObservationIgnored private var transitionSegment: TransitionSegment?
-    /// Source files the segment was rendered from; the
-    /// seam latency measurement reads its reference
-    /// windows from them. Cleared with the segment.
-    @ObservationIgnored private var transitionSegmentOutgoingFile: URL?
-    @ObservationIgnored private var transitionSegmentIncomingFile: URL?
-
-    private func clearTransitionSegment() {
-        transitionSegment = nil
-        transitionSegmentOutgoingFile = nil
-        transitionSegmentIncomingFile = nil
-    }
-    @ObservationIgnored private var segmentRenderTask: Task<Void, Never>?
-    /// Generation whose single-deck fade is in flight, so
-    /// cancelTransition can settle it.
-    @ObservationIgnored private var singleDeckFadeGeneration = -1
     /// The current start is a single-deck AutoMix entry
     /// (fade in from the silence the fade-out left).
     @ObservationIgnored private var startTransitionEntry = false
     /// Repeat-one single-deck restart: the seek landing
     /// fades in instead of snapping the gain back.
     @ObservationIgnored private var seekFadeInPending = false
-    /// The last seam that actually executed, for the
-    /// settings page's good/bad feedback marks
-    /// (`AutoMixFeedbackLog` corpus). Recorded at each
-    /// seam's completion: dual-deck finish, single-deck
-    /// fade hand-over, gapless natural end.
-    @ObservationIgnored private var lastExecutedSeam: ExecutedSeam?
+#if os(iOS)
+    /// Outgoing deck's cache writer/lease, released when the
+    /// hand-over completes (the deck fades out until then).
+    @ObservationIgnored private var outgoingCacheWriter: CodaChainStreamingAudioCacheWriter?
+    @ObservationIgnored private var outgoingCacheLease: CodaChainCacheLease?
+#endif
 
-    private struct ExecutedSeam {
-        var planned: PlannedTransition
-        var outgoing: Track?
-        var incoming: Track?
-        var outgoingAnalysis: TrackAnalysis?
-        var incomingAnalysis: TrackAnalysis?
-        /// splicedSegment / liveOverlap / singleDeckFade / gapless
-        var path: String
-        var at: Date
+    /// Whether a transition currently owns the chain gain
+    /// (the fade self-heal must not fight the ramp).
+    private var transitionOwnsGain: Bool {
+        autoMixEngine.isTransitionActive || singleDeckFadeInFlight
     }
 
-    /// Dual-deck seam in flight (identity captured at
-    /// scheduling, promoted to `lastExecutedSeam` when
-    /// the overlap finishes — by then the queue identity
-    /// has already advanced).
-    @ObservationIgnored private var pendingExecutedSeam: ExecutedSeam?
+    /// Drops any prepared or running transition. A hand-over
+    /// that already gave playback to the incoming song keeps
+    /// it (the coordinator/engine retain that deck); the
+    /// outgoing resources settle at completion.
+    private func cancelTransition() {
+        pendingSingleDeckFallback = nil
+        if singleDeckFadeInFlight {
+            singleDeckFadeInFlight = false
+            backendGain = chainRestingGain
+        }
+        autoMixCoordinator.cancel()
+    }
 
-    /// Settings-page audition (Coda's seam jump, iOS
-    /// form): seek to just before the next seam, leaving
-    /// the preparation runway the seam needs — analysis,
-    /// deck-B pre-decode and any segment render all run
-    /// inside the prepare window ahead of the entry.
+    /// Track-start warm-up: resolve + analyze the next seam
+    /// immediately (disk cache makes repeats free), so the
+    /// plan exists long before the seam window opens.
+    private func warmUpAutoMixForCurrentTrack() {
+        guard isPlaying, let outgoing = currentTrack,
+              let loaded = currentLoadedSource else { return }
+        if sleepTimer.state == .endOfCurrentTrack { return }
+        autoMixCoordinator.warmUp(
+            isEnabled: autoMixEnabled,
+            outgoing: outgoing,
+            outgoingSource: AutoMix017PlaybackSource(
+                url: loaded.url, format: loaded.format,
+                bufferDuration: 8, headers: loaded.headers),
+            outgoingSourceIsLocal: loaded.isLocal,
+            outgoingDuration: duration,
+            incoming: peekNextTrack()?.normalizedForLXPlayback(),
+            configuration: AutoMix017Preferences.shared.configuration)
+    }
+
+    /// Per-tick AutoMix drive: configuration re-arm, the
+    /// single-deck fallback trigger, LX gate scheduling, the
+    /// resolver prefetch window, coordinator preparation,
+    /// smart order, and the handoff preparation window.
+    private func driveAutoMixPreparation(position: TimeInterval) {
+        let configuration = AutoMix017Preferences.shared.configuration
+        if let last = lastAutoMixConfiguration, last != configuration {
+            autoMixCoordinator.configurationDidChange()
+        }
+        lastAutoMixConfiguration = configuration
+        executeSingleDeckFallbackIfDue(position: position)
+        guard isPlaying, backendHasItem, let outgoing = currentTrack,
+              let loaded = currentLoadedSource else { return }
+        // End-of-track sleep armed: no seam; the natural end
+        // stops (handleItemEnded consumes the stop).
+        if sleepTimer.state == .endOfCurrentTrack {
+            autoMixCoordinator.cancelPreparation()
+            return
+        }
+        let remaining = remainingSeconds
+#if os(iOS)
+        if let next = peekNextTrack()?.normalizedForLXPlayback() {
+            LXHostCoordinator.shared.schedulePreResolve(
+                next: next,
+                quality: SettingsManager.shared.effectiveAudioQuality,
+                remaining: remaining, deckBAllowance: 12)
+        }
+        CodaChainSourceResolver.shared.updatePrefetchWindow(
+            current: outgoing,
+            upcoming: peekUpcomingTracks(limit: 8).map { $0.normalizedForLXPlayback() },
+            quality: SettingsManager.shared.effectiveAudioQuality,
+            held: isBuffering)
+#endif
+        autoMixCoordinator.prepareIfNeeded(
+            isEnabled: autoMixEnabled,
+            isPlaying: isPlaying,
+            repeatsCurrentSong: repeatMode == .one && !isFMMode,
+            isAlbumOrderContinuation: isAlbumSegue(),
+            outgoing: outgoing,
+            outgoingSource: AutoMix017PlaybackSource(
+                url: loaded.url, format: loaded.format,
+                bufferDuration: 8, headers: loaded.headers),
+            outgoingSourceIsLocal: loaded.isLocal,
+            outgoingDuration: duration,
+            outgoingProgress: position,
+            incoming: peekNextTrack()?.normalizedForLXPlayback(),
+            configuration: configuration)
+        updateQueueOrderPick()
+        schedulePreResolveIfNeeded(remaining: remaining)
+        if remaining <= 3 {
+            armEndWatchdog(remaining: remaining)
+        }
+        prefetchAutoPlayIfNeeded()
+    }
+
+    /// Item ⑤ execution: at the plan's seam point, fade the
+    /// active deck out and advance at the plan's entry
+    /// offset, so the incoming song still enters on its
+    /// phrase point instead of 0 s.
+    private func executeSingleDeckFallbackIfDue(position: TimeInterval) {
+        guard let pending = pendingSingleDeckFallback,
+              pending.generation == resolveGeneration, isPlaying,
+              !singleDeckFadeInFlight else { return }
+        let plan = pending.context.plan
+        guard position >= plan.outgoingStartTime else { return }
+        pendingSingleDeckFallback = nil
+        if sleepTimer.consumeEndOfCurrentTrack() {
+            sleepStopAtTrackEnd = true
+            return
+        }
+        singleDeckFadeInFlight = true
+        transitionBeganGeneration = resolveGeneration
+        beginHandoffBackgroundTask(reason: "单 deck 淡出衔接")
+        let fadeDuration = min(max(plan.duration, 0.8), max(remainingSeconds, 0.8))
+        let generation = resolveGeneration
+        let outgoingKey = pending.context.outgoingKey
+        autoMixEngine.fadeOutActiveDeck(
+            duration: fadeDuration, curve: plan.fadeCurve
+        ) { [weak self] in
+            guard let self else { return }
+            self.singleDeckFadeInFlight = false
+            guard generation == self.resolveGeneration, self.isPlaying,
+                  self.currentTrack?.playbackKey == outgoingKey else { return }
+            self.advanceToNext(userInitiated: false,
+                               startOffset: plan.incomingStartTime)
+        }
+    }
+
+    /// Hand-over midpoint: the incoming deck now carries
+    /// playback. Queue identity, badge truth, listening
+    /// session, lyrics and system surfaces adopt the incoming
+    /// song; the outgoing deck's cache resources settle at
+    /// completion.
+    private func adoptAutoMixHandoff(_ context: PreparedAutoMix017Context) {
+        let incoming = context.incoming
+        scrobbleIfNeeded(completed: true)
+        advanceQueueIdentity(to: incoming)
+        resolveGeneration += 1
+        let generation = resolveGeneration
+        endHandledGeneration = -1
+        orderPickGeneration = -1
+        currentStartWasAutoAdvance = true
+        handoffAwaitingFirstAudio = true
+        lastTrackEndedAt = Date()
+
+        let loaded: LoadedSource
+#if os(iOS)
+        let resolved = incomingResolvedSources.removeValue(
+            forKey: ObjectIdentifier(context.source))
+        if let resolved {
+            loaded = LoadedSource(resolved: resolved)
+            outgoingCacheWriter = activeCacheWriter
+            outgoingCacheLease = currentCacheLease
+            activeCacheWriter = standbyCacheWriter
+            standbyCacheWriter = nil
+            currentResolvedSource = resolved
+            servingSourceID = resolved.sourceID
+            currentCacheLease = resolved.cacheLease
+        } else {
+            loaded = LoadedSource(
+                url: context.source.source.url,
+                headers: context.source.source.headers,
+                quality: nil,
+                qualityToken: context.source.servedQuality,
+                bitrate: nil,
+                format: context.source.source.format,
+                sourceLabel: servedSourceLabel ?? "音源",
+                platformCode: incoming.source ?? "wy",
+                isLocal: context.source.isLocal,
+                isTrial: false)
+        }
+#else
+        loaded = LoadedSource(
+            url: context.source.source.url,
+            headers: context.source.source.headers,
+            quality: nil,
+            qualityToken: context.source.servedQuality,
+            bitrate: nil,
+            format: context.source.source.format,
+            sourceLabel: servedSourceLabel ?? "音源",
+            platformCode: incoming.source ?? "wy",
+            isLocal: context.source.isLocal,
+            isTrial: false)
+#endif
+        currentLoadedSource = loaded
+        currentResolvedURL = loaded.url
+        duration = autoMixEngine.playbackDuration(
+            referenceDuration: incoming.duration) ?? incoming.duration
+        progress = backendPosition
+        qualitySelectionTier = currentQuality
+        requestedQualityTier = SettingsManager.shared.effectiveAudioQuality
+        qualityCappedForProcessing = false
+        clearServedQuality(for: incoming)
+        unblockSource = nil
+        highlightedLyricID = nil
+        lastSystemLyricText = nil
+        resolvedNeteaseLyricID = nil
+        resetListeningSession()
+        beginListeningStart(track: incoming)
+        recordRecentTrack(incoming)
+        lyricSeekTarget = nil
+        lyricsRequestID = UUID()
+        lyricSeekRevision &+= 1
+#if os(iOS)
+        NowPlayingManager.shared.updateCurrentLyric(nil)
+        lyricsLiveActivityController.stop()
+        lyricsNotificationController.stop()
+#endif
+        publishLoadedSource(loaded, track: incoming, generation: generation,
+                            basis: "自动过渡入场")
+        NowPlayingManager.shared.updateMetadata(for: incoming, duration: duration)
+        reanchorSystemSurfaces(landed: livePlaybackTime)
+        persistState()
+        persistPosition(progress)
+        beginLyricsLoad(track: incoming, generation: generation)
+        handoffFirstAudioReached()
+        scheduleTrackChangePreResolves(generation: generation)
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "自动过渡",
+            message: "过渡中点已采纳入场曲：《\(incoming.name)》",
+            detail: String(format: "入场点 %.1f 秒，过渡时长 %.1f 秒", context.plan.incomingStartTime, context.plan.duration))
+    }
+
+    /// Hand-over completion: release the outgoing deck's
+    /// cache resources and warm the next seam.
+    private func completeAutoMixHandoff(_ context: PreparedAutoMix017Context) {
+#if os(iOS)
+        outgoingCacheWriter?.cancel()
+        outgoingCacheWriter = nil
+        if let lease = outgoingCacheLease {
+            outgoingCacheLease = nil
+            Task { await lease.release() }
+        }
+#endif
+        warmUpAutoMixForCurrentTrack()
+        updateHandoffPreparation(position: livePlaybackTime)
+    }
+
+    /// Advances queue identity to a track the chain has
+    /// already started (AutoMix hand-over): FM upcoming,
+    /// play-next consumption, effective successor, or the
+    /// repeat-all wrap.
+    private func advanceQueueIdentity(to incoming: Track) {
+        if isFMMode {
+            if fmUpcoming.first?.playbackKey == incoming.playbackKey {
+                fmUpcoming.removeFirst()
+            }
+            currentTrack = incoming
+            Task { await refillFMUpcomingIfNeeded() }
+            return
+        }
+        guard !effectiveOrder.isEmpty, currentIndex >= 0 else {
+            currentTrack = incoming
+            return
+        }
+        let nextPosition = currentIndex + 1
+        if nextPosition < effectiveOrder.count,
+           queue[effectiveOrder[nextPosition]].playbackKey == incoming.playbackKey {
+            currentIndex = nextPosition
+        } else if repeatMode == .all {
+            effectiveOrder = consumeCycleOrder()
+            currentIndex = 0
+        } else if let position = effectiveOrder.firstIndex(where: {
+            queue[$0].playbackKey == incoming.playbackKey
+        }) {
+            currentIndex = position
+        }
+        if effectiveOrder.indices.contains(currentIndex) {
+            playNextIndices.removeAll { $0 == effectiveOrder[currentIndex] }
+        }
+        currentTrack = incoming
+    }
+
+    /// Starts the lyric load (with its two empty-result
+    /// retries) for a track start or hand-over adoption.
+    private func beginLyricsLoad(track: Track, generation: Int) {
+        lyricsTask?.cancel()
+        lyricsTask = Task { [weak self] in
+            guard let self else { return }
+            await self.loadLyrics(for: track, generation: generation)
+            // A lyric lookup that came back empty is often just a failed request: try again twice more.
+            for delay in [2_500_000_000, 6_000_000_000] as [UInt64] {
+                guard !Task.isCancelled, generation == self.resolveGeneration,
+                      self.lyricsStore.lyrics.isEmpty, self.lyricsStore.plainText == nil else { return }
+                try? await Task.sleep(nanoseconds: delay)
+                guard !Task.isCancelled, generation == self.resolveGeneration else { return }
+                await self.loadLyrics(for: track, generation: generation)
+            }
+        }
+    }
+
+    // MARK: Audition & feedback (settings page)
+
+    /// Jumps to just before the armed seam so the listener
+    /// can hear the hand-over (the coordinator keeps the
+    /// plan and re-arms deck preparation after the seek).
     func auditionNextSeam() {
-        guard AutoMixSettingsStore.shared.enabled else {
+        guard autoMixEnabled else {
             FeedbackCenter.shared.show("自动过渡未开启", kind: .info)
             return
         }
@@ -4216,1924 +4516,154 @@ final class PlayerService {
             FeedbackCenter.shared.show("当前没有可试听的过渡", kind: .info)
             return
         }
-        let planned = currentTransitionPlan()
-        guard let entry = Self.planEntry(planned.plan) else {
-            FeedbackCenter.shared.show("下一过渡为无缝直切，没有可试听的衔接", kind: .info)
+        guard autoMixCoordinator.lastSeam != nil else {
+            FeedbackCenter.shared.show("下一过渡尚未规划完成，稍后再试", kind: .info)
             return
         }
-        let position = livePlaybackTime
-        guard entry > position else {
-            FeedbackCenter.shared.show("过渡已经开始", kind: .info)
-            return
-        }
-        let rampLead = TransitionAutomation.tempoRamp(for: planned.plan)?.leadSeconds ?? 0
-        let runway = max(30, rampLead + 12, AutoMixSettingsStore.shared.prepareLeadSeconds)
-        let target = max(entry - runway, 0)
-        guard target < position - 1 else {
-            FeedbackCenter.shared.show("已经在过渡前的试听位置", kind: .info)
-            return
-        }
-        seek(to: target)
-        // Perception-layer countdown: on AirPlay the
-        // seam is heard outputLatency after it renders.
-        let hearIn = max(entry - target, 0) + outputLatencySeconds
-        FeedbackCenter.shared.show(
-            String(format: "已跳到过渡前，约 %.0f 秒后听到衔接", hearIn), kind: .success)
+        autoMixCoordinator.auditionNextSeam()
+        FeedbackCenter.shared.show("已跳到过渡前，约 6 秒后听到衔接", kind: .success)
     }
 
-    /// Marks the last executed seam into the feedback
-    /// corpus (Coda's debug-panel mark, iOS form).
-    func markLastSeam(verdict: AutoMixFeedbackEntry.Verdict) {
-        guard let seam = lastExecutedSeam else {
+    /// Records the listener's verdict on the last seam into
+    /// the feedback corpus (the coordinator folds it into
+    /// the learning bias).
+    func markLastSeam(verdict: AutoMix017Feedback.Verdict) {
+        guard autoMixCoordinator.lastSeam != nil else {
             FeedbackCenter.shared.show("还没有可标记的过渡", kind: .info)
             return
         }
-        let debugPlan = AutoMixDebugPlan(
-            planned: seam.planned,
-            outgoing: seam.outgoingAnalysis, incoming: seam.incomingAnalysis)
-        let entry = AutoMixFeedbackEntry(
-            at: Date(),
-            verdict: verdict,
-            note: nil,
-            outgoing: seam.outgoing.map {
-                AutoMixFeedbackEntry.TrackRef(id: $0.id, title: $0.name)
-            },
-            incoming: seam.incoming.map {
-                AutoMixFeedbackEntry.TrackRef(id: $0.id, title: $0.name)
-            },
-            planned: AutoMixFeedbackEntry.PlanRef(debugPlan),
-            executed: AutoMixFeedbackEntry.PlanRef(debugPlan),
-            gesture: debugPlan.stemTechnique,
-            intent: debugPlan.intentClass,
-            path: seam.path,
-            overrides: [],
-            config: AutoMixFeedbackLog.configFingerprint(
-                AutoMixSettingsStore.shared.values.plannerConfig(
-                    outgoingBPM: seam.outgoingAnalysis?.bpm)))
-        if AutoMixFeedbackLog.append(entry) {
-            FeedbackCenter.shared.show(
-                verdict == .good ? "已记录：上一过渡好" : "已记录：上一过渡不好",
-                kind: .success)
-        } else {
-            FeedbackCenter.shared.show("反馈记录写入失败", kind: .failure)
+        autoMixCoordinator.markLastSeam(verdict: verdict)
+        FeedbackCenter.shared.show(
+            verdict == .good ? "已记录：上一过渡好" : "已记录：上一过渡不好",
+            kind: .success)
+    }
+
+    // MARK: Smart queue order (item ⑨)
+
+    /// Once per track, in the preparation window: score the
+    /// upcoming non-play-next candidates against the outgoing
+    /// analysis and move the best seam to the next slot.
+    /// Candidate analyses warm through the analyzer (disk
+    /// first); losers age inside the coordinator.
+    private func updateQueueOrderPick() {
+        let configuration = AutoMix017Preferences.shared.configuration
+        guard autoMixEnabled, configuration.orderEnabled,
+              configuration.mode == .smart,
+              isPlaying, !isFMMode, !shuffleEnabled, repeatMode != .one,
+              !autoMixCoordinator.isEngaged,
+              orderPickGeneration != resolveGeneration,
+              let outgoing = currentTrack,
+              let loaded = currentLoadedSource else { return }
+        let candidates = peekUpcomingTracks(limit: 8).filter { track in
+            guard let queueIndex = queue.firstIndex(where: {
+                $0.playbackKey == track.playbackKey
+            }) else { return false }
+            return !playNextIndices.contains(queueIndex)
         }
-    }
-
-    private func recordExecutedSeam(planned: PlannedTransition, path: String) {
-        lastExecutedSeam = ExecutedSeam(
-            planned: planned,
-            outgoing: currentTrack,
-            incoming: repeatMode == .one && !isFMMode
-                ? currentTrack
-                : peekNextTrack()?.normalizedForLXPlayback(),
-            outgoingAnalysis: transitionOutgoingAnalysis,
-            incomingAnalysis: transitionIncomingAnalysis,
-            path: path, at: Date())
-    }
-
-    // Dual-deck engine transition state: the incoming track
-    // pre-decodes on the engine's secondary deck, starts
-    // sample-accurately at the plan's out point, the Coda
-    // automation drives both decks across the overlap, queue
-    // identity advances at the midpoint, and the outgoing
-    // deck stops when the overlap completes. The primary deck
-    // is never stopped, seeked or reloaded at the seam.
-    @ObservationIgnored private var deckBPreparedGeneration = -1
-    @ObservationIgnored private var deckBFailedGeneration = -1
-    /// Generation that already spent its one deck-B
-    /// re-resolve after a preparation decode failure.
-    @ObservationIgnored private var deckBReResolvedGeneration = -1
-    /// Track key that already spent its one engine-chain
-    /// fresh-URL retry after a decoder failure; cleared
-    /// when the engine chain reaches first audio.
-    @ObservationIgnored private var engineLoadRetryKey: String?
-    @ObservationIgnored private var deckBTrackKey: String?
-    @ObservationIgnored private var deckBURL: URL?
-    @ObservationIgnored private var deckBOffset: TimeInterval = 0
-    @ObservationIgnored private var deckBRequestedQuality: AudioQuality?
-    @ObservationIgnored private var deckBQualityCapped = false
-    @ObservationIgnored private var deckBProviderQuality: String?
-    @ObservationIgnored private var deckBProviderLabel: String?
-    @ObservationIgnored private var deckBMeasuredTier: String?
-    @ObservationIgnored private var deckBSourceLabel: String?
-    @ObservationIgnored private var deckBServedPlatform: String?
-    @ObservationIgnored private var deckBNotices: [String] = []
-    @ObservationIgnored private var deckBLoadTask: Task<Void, Never>?
-    @ObservationIgnored private var engineTransitionScheduled = false
-    @ObservationIgnored private var engineTransitionAdopted = false
-    @ObservationIgnored private var engineTransitionPlan: PlannedTransition?
-    @ObservationIgnored private var engineGainTask: Task<Void, Never>?
-    /// Primary deck gain outside a transition: the current
-    /// track's Coda loudness trim with headroom reserved
-    /// (unity when compensation is off).
-    @ObservationIgnored private var primaryDeckHomeGain: Float = 1
-    /// The same trim without the headroom reservation:
-    /// the AVPlayer chain's resting gain (single deck, no
-    /// sum to protect; its volume clamps the boost half
-    /// at unity, which the peak guard already made safe).
-    @ObservationIgnored private var primaryTrimGain: Float = 1
-    /// Incoming deck's home gain for the armed seam.
-    @ObservationIgnored private var incomingDeckHomeGain: Float = 1
-    /// Silent-tail allowance (seconds) from the current
-    /// track's cached analysis: widens the prepare window
-    /// so a long silent/faded tail cannot push the
-    /// transition trigger past the window.
-    @ObservationIgnored private var cachedTailAllowance: TimeInterval = 0
-
-    private var engineTransitionActive: Bool {
-        engineTransitionScheduled || engineTransitionAdopted
-            || deckBPreparedGeneration == resolveGeneration
-            || deckBLoadTask != nil
-    }
-
-    /// True while a transition owns the audible gains (armed
-    /// overlap, adopted overlap, or single-deck fade): gain
-    /// self-heals and entry fades must not fight it.
-    private var transitionOwnsGain: Bool {
-        engineTransitionScheduled || engineTransitionAdopted
-            || singleDeckFadeGeneration == resolveGeneration
-    }
-
-    private var autoMixEnergyConstrained: Bool {
-        ProcessInfo.processInfo.isLowPowerModeEnabled
-            || ProcessInfo.processInfo.thermalState == .serious
-            || ProcessInfo.processInfo.thermalState == .critical
-    }
-
-    // MARK: - Plan geometry
-
-    /// Outgoing media time where the overlap begins.
-    private static func planEntry(_ plan: TransitionPlan) -> TimeInterval? {
-        switch plan {
-        case .beatMatched(let p): return p.outPoint
-        case .crossfade(_, let outPoint, _): return outPoint
-        case .gapless: return nil
-        }
-    }
-
-    /// Incoming media time the overlap enters at.
-    private static func planIncomingOffset(_ plan: TransitionPlan) -> TimeInterval {
-        switch plan {
-        case .beatMatched(let p): return p.inPoint
-        case .crossfade(_, _, let inPoint): return inPoint
-        case .gapless: return 0
-        }
-    }
-
-    /// Remaining seconds at which the trigger must arm: the
-    /// overlap itself plus the outgoing tempo ramp's lead, so
-    /// the automation's pre-roll starts on time.
-    private func planTriggerRemaining(_ planned: PlannedTransition) -> TimeInterval {
-        guard let entry = Self.planEntry(planned.plan) else { return 0 }
-        let rampLead = TransitionAutomation.tempoRamp(for: planned.plan)?.leadSeconds ?? 0
-        return max(duration - entry, 0) + rampLead + 0.5
-    }
-
-    /// One-line plan description for the diagnostic journal.
-    private static func planDetail(_ planned: PlannedTransition) -> String {
-        let base: String
-        switch planned.plan {
-        case .beatMatched(let p):
-            base = String(
-                format: "Coda 节拍对齐：入场 %.1f 秒，偏移 %.1f 秒，重叠 %.1f 秒（%d 小节），速率 出×%.3f 入×%.3f，ride %.1f dB，手法 %@",
-                p.outPoint, p.inPoint, p.overlapDuration, p.overlapBars,
-                p.outgoingRate, p.incomingRate, planned.rideDB,
-                planned.style.outroEffect == .echoOut ? "echoOut"
-                    : planned.style.outroEffect == .filterSweep ? "filterSweep" : "fade")
-        case .crossfade(let fadeDuration, let outPoint, let inPoint):
-            base = String(
-                format: "Coda 交叉淡化：入场 %.1f 秒，偏移 %.1f 秒，淡化 %.1f 秒，ride %.1f dB",
-                outPoint, inPoint, fadeDuration, planned.rideDB)
-        case .gapless:
-            base = "Coda 无缝切歌（无重叠）"
-        }
-        // Score/intent annotation: the journal line must
-        // say whether the shipped layers ran, so a plan
-        // that silently went dark reads as such.
-        var extras: [String] = []
-        if let score = planned.style.score {
-            extras.append("乐谱 \(score.label)")
-        } else if let aimDetail = planned.style.aimDetail {
-            extras.append("无乐谱（\(aimDetail)）")
-        }
-        if let intent = planned.style.intent {
-            extras.append("意图 \(TransitionIntent.report(intent))")
-        }
-        return extras.isEmpty ? base : base + "；" + extras.joined(separator: "；")
-    }
-
-    /// Headroom the deck home gains reserve for the
-    /// loudness boost half (+3 dB max in
-    /// `LoudnessCompensation`) and for two decks summing
-    /// in an overlap. The master limiter's PreGain makes
-    /// the same 3 dB back up (`masterMakeupTargetDB`), so
-    /// bodies play at their trimmed level while peaks
-    /// stay under the −1 dBFS ceiling.
-    private static let loudnessHeadroomDB: Double = 3
-
-    /// Master make-up that pairs with the reserved
-    /// headroom: 3 dB while loudness compensation is in
-    /// force, 0 otherwise.
-    private var masterMakeupTargetDB: Float {
-        let settings = AutoMixSettingsStore.shared.values
-        return settings.enabled && settings.loudnessCompensationEnabled
-            ? Float(Self.loudnessHeadroomDB) : 0
-    }
-
-    /// Coda loudness trim as a linear gain, unclamped:
-    /// the boost half reaches +3 dB (×1.41) for quiet
-    /// masters, peak-guarded inside `trimDB`. Unity when
-    /// AutoMix or loudness compensation is off, or when
-    /// no analysis is known.
-    private func trimGain(for analysis: TrackAnalysis?) -> Float {
-        let settings = AutoMixSettingsStore.shared.values
-        guard settings.enabled, settings.loudnessCompensationEnabled else { return 1 }
-        let config = settings.plannerConfig(outgoingBPM: analysis?.bpm)
-        let trim = LoudnessCompensation.trimDB(
-            for: analysis, enabled: true,
-            config: .targeting(config.loudnessTargetLUFS))
-        return Float(pow(10.0, trim / 20.0))
-    }
-
-    /// Deck home gain: the trim with the headroom
-    /// reserved, so the boost half is audible as a
-    /// relative lift (a quiet master sits at unity, a
-    /// loud one 6–9 dB under it) and no single deck can
-    /// pass unity into the master sum.
-    private func homeGain(for analysis: TrackAnalysis?) -> Float {
-        let settings = AutoMixSettingsStore.shared.values
-        guard settings.enabled, settings.loudnessCompensationEnabled else { return 1 }
-        return trimGain(for: analysis)
-            * Float(pow(10.0, -Self.loudnessHeadroomDB / 20.0))
-    }
-
-    /// The outgoing track's lyric clock from the live lyrics
-    /// store, in Coda's `PlanContext` shape. Line ends are
-    /// the next line's start (or the line's own duration when
-    /// word timing gives one).
-    private func outgoingLyricTiming() -> TransitionPlanner.PlanContext.LyricTiming? {
-        Self.lyricTiming(from: lyricsStore.lyrics)
-    }
-
-    /// Incoming lyric clock for the planner, fetched
-    /// with the incoming analysis and raced against a
-    /// 10 s ceiling so a slow lyric source never delays
-    /// the plan. Failure or timeout plans without the
-    /// incoming clock (the previous behavior).
-    private func fetchIncomingLyricTiming(
-        track: Track
-    ) async -> TransitionPlanner.PlanContext.LyricTiming? {
-        let song = Song(track: track, neteaseID: nil)
-        let lines = await withTaskGroup(of: [LyricLine]?.self) { group in
-            group.addTask { [lyricsStore] in
-                try? await lyricsStore.fetch(for: song)
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
-        }
-        return lines.flatMap { Self.lyricTiming(from: $0) }
-    }
-
-    private static func lyricTiming(
-        from lines: [LyricLine]
-    ) -> TransitionPlanner.PlanContext.LyricTiming? {
-        guard lines.count >= 2 else { return nil }
-        var starts: [TimeInterval] = []
-        var ends: [TimeInterval] = []
-        for (index, line) in lines.enumerated() {
-            starts.append(line.time)
-            if let lineDuration = line.duration, lineDuration > 0 {
-                ends.append(line.time + lineDuration)
-            } else if index + 1 < lines.count {
-                ends.append(lines[index + 1].time)
-            } else {
-                ends.append(line.time + 4)
-            }
-        }
-        return TransitionPlanner.PlanContext.LyricTiming(
-            lineStarts: starts, lineEnds: ends)
-    }
-
-    /// Builds the Coda plan for one hand-over from the two
-    /// analyses, with Cyanic's settings folded in: album
-    /// stand-down, energy degradation, fixed mode, the
-    /// no-analysis fallback, early-end and quiet-intro
-    /// adjustments, and Coda's score vetting.
-    private func makePlannedTransition(
-        outgoing: TrackAnalysis?, incoming: TrackAnalysis?,
-        settings: AutoMixSettingsStore.Values,
-        traced: Bool = false
-    ) -> PlannedTransition {
-        lastPlanBlockerDetail = nil
-        lastPlanFallbackDetail = nil
-        // Transitions off (Coda's independent switch):
-        // smart order and loudness still run, but no seam
-        // overlaps — the natural end advances.
-        if !settings.transitionsWanted {
-            lastPlanFallbackDetail = "自动过渡已关闭：仅智能顺序与响度均衡，本次无缝切歌"
-            return PlannedTransition(plan: .gapless, style: .plain, rideDB: 0)
-        }
-        // Album-sequential playback stands down (Coda's intent
-        // stand-down rule, driven by the settings toggle).
-        if settings.albumOrderNoTransition, isAlbumSegue() {
-            lastPlanFallbackDetail = "专辑顺序播放：保留专辑本身的衔接，无缝切歌"
-            return PlannedTransition(plan: .gapless, style: .plain, rideDB: 0)
-        }
-        if settings.mode == .fixed {
-            lastPlanFallbackDetail = "固定淡化模式：不分析，按小节重叠"
-            return fixedPlannedTransition(settings: settings)
-        }
-        // No analysis on either side: Coda's own fallback
-        // (its PlayerService.planTransition) — a plain 6 s
-        // crossfade on tracks longer than 45 s, gapless
-        // otherwise — unless the settings fallback asks for
-        // a plain cut. The planner itself returns gapless
-        // here; the crossfade is the service layer's answer.
-        if outgoing == nil || incoming == nil {
-            switch settings.fallback {
-            case .normalCut:
-                lastPlanFallbackDetail = "分析失败回退「普通切歌」：曲末硬切，无重叠"
-                return PlannedTransition(plan: .gapless, style: .plain, rideDB: 0)
-            case .fixedCrossfade:
-                guard duration > 45 else {
-                    lastPlanFallbackDetail = "分析失败回退「固定交叉淡化」：曲长不足 45 秒，无缝切歌"
-                    return PlannedTransition(plan: .gapless, style: .plain, rideDB: 0)
-                }
-                lastPlanFallbackDetail = "分析失败回退「固定交叉淡化」：6 秒固定重叠"
-                let fade: TimeInterval = 6
-                let early = Double(settings.earlyEndBars)
-                    * settings.barSeconds(bpm: nil)
-                return PlannedTransition(
-                    plan: .crossfade(
-                        duration: fade,
-                        outPoint: max(duration - fade - early, duration * 0.6),
-                        inPoint: 0),
-                    style: .plain, rideDB: 0)
-            }
-        }
-        let config = settings.plannerConfig(outgoingBPM: outgoing?.bpm)
-        let timing = outgoingLyricTiming()
-        let sameAlbum: Bool = {
-            guard let current = currentTrack, let next = peekNextTrack(),
-                  let key = albumSegueKey(current) else { return false }
-            return key == albumSegueKey(next)
-        }()
-        let context = TransitionPlanner.PlanContext(
-            outgoingLyricLineEnds: timing?.lineEnds ?? [],
-            outgoingLyricTiming: timing,
-            incomingLyricTiming: transitionIncomingLyricTiming,
-            sameAlbum: sameAlbum,
-            listedAdjacent: isAlbumSegue())
-        // The trace ledger costs string building per
-        // gate; only the plan-locking call pays it.
-        var trace: PlanTrace? = traced ? PlanTrace() : nil
-        var planned = TransitionPlanner.plan(
-            outgoing: outgoing, incoming: incoming, stems: .none,
-            config: config, context: context, trace: &trace)
-        // The first gate that cost this pair its
-        // beat-match, kept for the plan-lock journal line
-        // so a short crossfade reads as a named decision
-        // (loudness gap, tempo confidence…) instead of
-        // "AutoMix did nothing".
-        lastPlanBlockerDetail = trace?.blocker.map {
-            "\($0.label)：\($0.detail)"
-        }
-        // Settings adjustments run *before* the score
-        // vetting: early-end pulls the out point earlier,
-        // and a score compiled against the pre-adjustment
-        // geometry would aim its seam at a point the seam
-        // no longer visits. Vetting the adjusted plan
-        // keeps the compiler's verdict about the seam
-        // that will actually play (audit #7).
-        planned = applySettingsAdjustments(planned, settings: settings,
-                                           outgoingBPM: outgoing?.bpm)
-        // Coda's score vetting (its PlayerService.vettingScore):
-        // a score the compiler refuses is stripped, keeping
-        // the aim — the blend still runs.
-        if let score = planned.style.score {
-            let compiled: ScoreCompiler.Compilation? = {
-                guard let outgoing, let incoming else { return nil }
-                return ScoreCompiler.compile(
-                    score, planned: planned, outgoing: outgoing,
-                    incoming: incoming, outgoingURL: currentResolvedURL)
-            }()
-            if compiled?.didCompile != true {
-                var style = planned.style
-                style.score = nil
-                planned = PlannedTransition(
-                    plan: planned.plan, style: style, rideDB: planned.rideDB)
-                // Only the plan-locking call journals the
-                // verdict; the per-tick trigger recompute
-                // would repeat it every 100 ms.
-                if traced {
-                    transitionLog("乐谱审查", detail: (compiled?.refusalReason
-                        ?? "乐谱要按两侧的小节网格落点，这次转场手里没有分析。")
-                        + "（审查在提前结束 \(settings.earlyEndBars) 小节调整之后）")
-                }
-            } else if traced, settings.earlyEndBars > 0 {
-                transitionLog("乐谱审查", detail: String(
-                    format: "乐谱在提前结束 %d 小节调整后编译通过，seam 落点 %.1f 秒与实际出点一致",
-                    settings.earlyEndBars, compiled?.seamOutgoing ?? 0))
-            }
-        }
-        if autoMixEnergyConstrained {
-            planned = degradeForEnergy(planned)
-        }
-        return planned
-    }
-
-    /// Fixed mode: no analysis, overlap by bars at a nominal
-    /// 120 BPM bar, honouring early-end.
-    private func fixedPlannedTransition(
-        settings: AutoMixSettingsStore.Values
-    ) -> PlannedTransition {
-        let bar = settings.barSeconds(bpm: nil)
-        let overlap = min(Double(settings.transitionBars) * bar, max(duration * 0.4, 1))
-        let early = Double(settings.earlyEndBars) * bar
-        let outPoint = max(duration - early - overlap, 0)
-        guard duration > overlap + 1 else {
-            return PlannedTransition(plan: .gapless, style: .plain, rideDB: 0)
-        }
-        return PlannedTransition(
-            plan: .crossfade(duration: overlap, outPoint: outPoint, inPoint: 0),
-            style: .plain, rideDB: 0)
-    }
-
-    /// Early-end pulls the out point earlier; quiet-intro off
-    /// pins the incoming entry to 0. Both preserve the
-    /// overlap's shape.
-    private func applySettingsAdjustments(
-        _ planned: PlannedTransition,
-        settings: AutoMixSettingsStore.Values,
-        outgoingBPM: Double?
-    ) -> PlannedTransition {
-        let early = Double(settings.earlyEndBars) * settings.barSeconds(bpm: outgoingBPM)
-        switch planned.plan {
-        case .beatMatched(let p):
-            let outPoint = early > 0 ? max(p.outPoint - early, p.overlapDuration) : p.outPoint
-            let inPoint = settings.skipQuietIntro ? p.inPoint : 0
-            return PlannedTransition(
-                plan: .beatMatched(Self.rebuilt(p, outPoint: outPoint, inPoint: inPoint)),
-                style: planned.style, rideDB: planned.rideDB)
-        case .crossfade(let fadeDuration, let outPoint, let inPoint):
-            let adjustedOut = early > 0 ? max(outPoint - early, fadeDuration) : outPoint
-            let adjustedIn = settings.skipQuietIntro ? inPoint : 0
-            return PlannedTransition(
-                plan: .crossfade(duration: fadeDuration, outPoint: adjustedOut,
-                                 inPoint: adjustedIn),
-                style: planned.style, rideDB: planned.rideDB)
-        case .gapless:
-            return planned
-        }
-    }
-
-    /// Low-power / thermal degradation: the overlap collapses
-    /// to a short plain crossfade at the same out point (the
-    /// single-deck fade then carries it, as before).
-    private func degradeForEnergy(_ planned: PlannedTransition) -> PlannedTransition {
-        switch planned.plan {
-        case .beatMatched(let p):
-            return PlannedTransition(
-                plan: .crossfade(duration: 1.2, outPoint: p.outPoint, inPoint: p.inPoint),
-                style: .plain, rideDB: 0)
-        case .crossfade(_, let outPoint, let inPoint):
-            return PlannedTransition(
-                plan: .crossfade(duration: 1.2, outPoint: outPoint, inPoint: inPoint),
-                style: .plain, rideDB: 0)
-        case .gapless:
-            return planned
-        }
-    }
-
-    /// The plan in force for the trigger: recomputed from the
-    /// stored analyses so mid-track settings changes and
-    /// energy state are honored (the planner is a cheap pure
-    /// function).
-    private func currentTransitionPlan() -> PlannedTransition {
-        makePlannedTransition(
-            outgoing: transitionOutgoingAnalysis,
-            incoming: transitionIncomingAnalysis,
-            settings: AutoMixSettingsStore.shared.values)
-    }
-
-    /// Computes the transition plan from both tracks'
-    /// analyses once per generation, inside the prepare
-    /// window. Incoming analysis needs the prepared stream;
-    /// without one the planner falls back per settings.
-    private func computeTransitionPlanIfNeeded() {
-#if os(iOS)
-        let settings = AutoMixSettingsStore.shared.values
-        guard settings.enabled, !isFMMode,
-              transitionPlanTask == nil,
-              let outgoingTrack = currentTrack,
-              let incomingTrack = peekNextTrack()?.normalizedForLXPlayback() else { return }
+        guard candidates.count > 1 else { return }
+        orderPickGeneration = resolveGeneration
         let generation = resolveGeneration
-        let settingsKey = "\(settings.mode.rawValue)|\(settings.loudnessCompensationEnabled)"
-            + "|\(settings.transitionBars)|\(settings.earlyEndBars)"
-            + "|\(settings.tempoMatch)|\(settings.maxTempoAdjustPercent)"
-            + "|\(settings.minConfidencePercent)|\(settings.fallback.rawValue)"
-            + "|\(settings.skipQuietIntro)|\(settings.albumOrderNoTransition)"
-            + "|\(settings.scoreEnabled)|\(settings.intentEnabled)"
-            + "|\(settings.transitionsEnabled)|\(settings.forceBeatMatch)"
-            + "|\(settings.disableDominantDeckBlend)|\(settings.disableTwoClockExchange)"
-            + "|\(settings.headLatencyPinMS.map { String(format: "%.1f", $0) } ?? "auto")"
-        if transitionPlanGeneration == generation,
-           transitionPlanSettingsKey != settingsKey
-            || transitionPlanIncomingKey != incomingTrack.playbackKey,
-           transitionBeganGeneration != generation,
-           !engineTransitionScheduled {
-            // A planning-relevant setting changed mid-track,
-            // or the next track moved (queue edit, Play
-            // Next, smart-order commit): drop the locked
-            // plan (and any segment rendered for it) and
-            // recompute on this same tick. This is the
-            // re-arm (Coda `needsReArm`): score / intent /
-            // loudness / ride / limiter-regime settings do
-            // not move the plan's signature, but they are
-            // baked into a rendered segment — clearing it
-            // here and re-rendering below keeps the seam
-            // from playing the version the toggle just
-            // turned off.
-            let hadSegment = transitionSegment != nil
-            let settingsChanged = transitionPlanSettingsKey != settingsKey
-            transitionPlan = nil
-            transitionPlanGeneration = -1
-            transitionPlanDegraded = false
-            transitionPlanIncomingKey = nil
-            segmentRenderTask?.cancel()
-            segmentRenderTask = nil
-            clearTransitionSegment()
-            if settingsChanged, hadSegment {
-                transitionLog("设置变更重装配",
-                              detail: "设置已变更且预渲染片段已武装：旧片段已清除，将按新设置重新规划并重渲染")
-            }
-        }
-        let upgradeDegraded = transitionPlanGeneration == generation
-            && transitionPlanDegraded
-            && transitionBeganGeneration != generation
-            && !engineTransitionScheduled
-            && preparedNext?.trackKey == incomingTrack.playbackKey
-        guard transitionPlanGeneration != generation || upgradeDegraded else { return }
-        if upgradeDegraded {
-            // The incoming stream landed after the fallback
-            // locked in: replan against it. The old segment
-            // (if any) was rendered for the fallback plan.
-            transitionPlanDegraded = false
-            segmentRenderTask?.cancel()
-            segmentRenderTask = nil
-            clearTransitionSegment()
-        }
-        if !settings.analysisWanted {
-            // No consumer for an analysis (transitions,
-            // order and loudness all off): lock a gapless
-            // plan without decoding anything (Coda's
-            // `analysisWanted` rule).
-            transitionOutgoingAnalysis = nil
-            transitionIncomingAnalysis = nil
-            transitionIncomingLyricTiming = nil
-            let gapless = makePlannedTransition(
-                outgoing: nil, incoming: nil, settings: settings, traced: true)
-            transitionPlan = gapless
-            transitionPlanGeneration = generation
-            transitionPlanDegraded = false
-            transitionPlanSettingsKey = settingsKey
-            transitionPlanIncomingKey = incomingTrack.playbackKey
-            incomingDeckHomeGain = homeGain(for: nil)
-            updatePrimaryHomeGain(analysis: nil)
-            transitionLog("计划就绪", detail: Self.planDetail(gapless))
-            if let fallbackDetail = lastPlanFallbackDetail {
-                transitionLog("计划回退", detail: fallbackDetail)
-            }
-            onTransitionPlanReady()
-            return
-        }
-        if settings.mode == .fixed, settings.transitionsWanted {
-            // Fixed mode never analyzes (its settings detail
-            // promises as much); the resident home gain came
-            // from the disk tier at track start.
-            transitionOutgoingAnalysis = nil
-            transitionIncomingAnalysis = nil
-            transitionIncomingLyricTiming = nil
-            transitionPlan = fixedPlannedTransition(settings: settings)
-            transitionPlanGeneration = generation
-            transitionPlanDegraded = false
-            transitionPlanSettingsKey = settingsKey
-            transitionPlanIncomingKey = incomingTrack.playbackKey
-            incomingDeckHomeGain = homeGain(for: nil)
-            transitionLog("计划回退", detail: "固定淡化模式：不分析，按小节重叠")
-            onTransitionPlanReady()
-            // Fixed mode still honors the loudness trim:
-            // refresh the resident home gain from the disk
-            // tier so a mid-track loudness toggle lands.
-            let fixedOutgoingKey = outgoingTrack.playbackKey
-            let fixedOutgoingDuration = outgoingTrack.duration
-            Task { [weak self] in
-                let stored = await CodaAnalysisService.shared.storedAnalysis(
-                    trackKey: fixedOutgoingKey,
-                    expectedDuration: fixedOutgoingDuration)
-                guard let self, generation == self.resolveGeneration else { return }
-                self.updatePrimaryHomeGain(analysis: stored)
-            }
-            return
-        }
-        let outgoingURL = currentResolvedURL
-        transitionPlanTask = Task { [weak self] in
+        orderWarmTask?.cancel()
+        orderWarmTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            async let outgoingAnalysis = Self.transitionAnalysis(
-                track: outgoingTrack, url: outgoingURL, settings: settings)
-            // The incoming stream usually lands with the
-            // pre-resolve that started this same tick; wait
-            // for it instead of planning against a nil URL.
-            var incomingURL = self.preparedNext?.trackKey == incomingTrack.playbackKey
-                ? self.preparedNext?.stream.url : nil
-            if incomingURL == nil, let preResolve = self.preResolveTask {
-                await preResolve.value
-                guard !Task.isCancelled, generation == self.resolveGeneration else { return }
-                incomingURL = self.preparedNext?.trackKey == incomingTrack.playbackKey
-                    ? self.preparedNext?.stream.url : nil
-            }
-            async let incomingAnalysis = Self.transitionAnalysis(
-                track: incomingTrack, url: incomingURL, settings: settings)
-            async let incomingLyricTiming = self.fetchIncomingLyricTiming(
-                track: incomingTrack)
-            let outgoing = await outgoingAnalysis
-            let incoming = await incomingAnalysis
-            let incomingTiming = await incomingLyricTiming
-            guard !Task.isCancelled, generation == self.resolveGeneration else { return }
-            guard self.peekNextTrack()?.normalizedForLXPlayback().playbackKey
-                    == incomingTrack.playbackKey else {
-                // The next track moved while analyzing
-                // (queue edit / smart-order commit): do not
-                // lock a plan for a track that is no longer
-                // next; the next tick recomputes.
-                self.transitionPlanTask = nil
-                return
-            }
-            // A cached file is a landed stream even when the
-            // pre-resolve has not produced one: analysis ran
-            // against it above, so a nil incoming then means
-            // analysis itself failed, not a missing stream.
-            let incomingCached = await MusicCacheManager.shared.anyCachedFileURL(
-                playbackKey: incomingTrack.playbackKey) != nil
-            let remainingNow = max(self.duration - self.livePlaybackTime, 0)
-            let readinessDeadline = AutoMixHandoffBudget.readinessDeadline(
-                deckBAllowance: max(12, self.lastPrepareDuration))
-            if incoming == nil, incomingURL == nil, !incomingCached,
-               self.preResolveFailure?.key != incomingTrack.playbackKey,
-               remainingNow > readinessDeadline {
-                // The incoming stream has not landed yet,
-                // but the budget still has room: leave the
-                // generation unmarked so the next tick
-                // recomputes against preparedNext instead
-                // of locking in a no-analysis fallback.
-                self.transitionOutgoingAnalysis = outgoing
-                self.transitionPlanTask = nil
-                // An upgrade attempt that lands here must
-                // stay upgradeable: the stream may still
-                // arrive later in this generation.
-                self.transitionPlanDegraded = true
-                self.updatePrimaryHomeGain(analysis: outgoing)
-                return
-            }
-            if incomingURL == nil, !incomingCached {
-                // Readiness gate: the incoming direct link
-                // is not in hand and the budget's last
-                // waiting point has passed (or the resolve
-                // already failed). Lock the fallback fade
-                // now — with the plan's in-point and curve
-                // — instead of cancelling at the arm
-                // point; if the stream still lands before
-                // the trigger, the degraded-plan upgrade
-                // replans against it.
-                self.transitionLog(
-                    "入场解析未就绪",
-                    detail: String(
-                        format: "剩余 %.1f 秒时入场直链未落地：计划锁定保底淡化（入场点+曲线），过渡窗口内不再等待解析",
-                        remainingNow))
-            }
-            self.transitionIncomingLyricTiming = incomingTiming
-            let planned = self.makePlannedTransition(
-                outgoing: outgoing, incoming: incoming, settings: settings,
-                traced: true)
-            self.transitionOutgoingAnalysis = outgoing
-            self.transitionIncomingAnalysis = incoming
-            self.transitionPlan = planned
-            self.transitionPlanGeneration = generation
-            // Degraded only when the incoming side had no
-            // stream and no cache at plan time; a later
-            // preparedNext landing upgrades it (see the
-            // upgrade path at the top of this function).
-            self.transitionPlanDegraded = incoming == nil
-                && incomingURL == nil && !incomingCached
-            self.transitionPlanSettingsKey = settingsKey
-            self.transitionPlanIncomingKey = incomingTrack.playbackKey
-            self.transitionPlanTask = nil
-            self.incomingDeckHomeGain = self.homeGain(for: incoming)
-            // The outgoing analysis just landed: apply its
-            // loudness trim for the rest of this track.
-            self.updatePrimaryHomeGain(analysis: outgoing)
-            self.transitionLog("计划就绪", detail: Self.planDetail(planned))
-            if let fallbackDetail = self.lastPlanFallbackDetail {
-                self.transitionLog("计划回退", detail: fallbackDetail)
-            }
-            if settings.forceBeatMatch {
-                self.transitionLog("调试覆盖",
-                                   detail: "forceBeatMatch 已开启：仅推开准入门限，分析缺失时仍如实降级，不编造分析")
-            }
-            if outgoing == nil || incoming == nil {
-                let missing = [
-                    outgoing == nil ? "出场曲分析缺失" : nil,
-                    incoming == nil ? "入场曲分析缺失" : nil,
-                ].compactMap { $0 }.joined(separator: "、")
-                let incomingReason = incoming == nil
-                    ? (incomingURL == nil && !incomingCached
-                        ? "入场直链未落地且无本地缓存"
-                        : settings.analyzeOnline
-                            ? "分析下载或计算失败（见分析日志）"
-                            : "在线分析已关闭且无本地缓存")
-                    : ""
-                self.transitionLog(
-                    "计划降级",
-                    detail: "\(missing)\(incomingReason.isEmpty ? "" : "（\(incomingReason)）")，按设置回退计划执行，不编造分析结果。")
-            } else if let blocker = self.lastPlanBlockerDetail {
-                self.transitionLog("计划门控", detail: "未走节拍对齐：\(blocker)")
-            }
-            self.onTransitionPlanReady()
-            self.maybeRenderTransitionSegment(
-                planned: planned, outgoingTrack: outgoingTrack,
-                incomingTrack: incomingTrack,
-                outgoingAnalysis: outgoing, incomingAnalysis: incoming,
-                settings: settings, generation: generation)
-        }
-#endif
-    }
-
-    /// Coda analysis source honoring the analyze-online
-    /// setting: cached/downloaded files analyze in place,
-    /// streamed tracks stage a download only when allowed.
-    private static func transitionAnalysis(
-        track: Track, url: URL?,
-        settings: AutoMixSettingsStore.Values
-    ) async -> TrackAnalysis? {
-        var source = url
-#if os(iOS)
-        if let cached = await MusicCacheManager.shared.anyCachedFileURL(
-            playbackKey: track.playbackKey) {
-            source = cached
-        }
-#endif
-        return await CodaAnalysisService.shared.analysis(
-            trackKey: track.playbackKey, sourceURL: source,
-            level: AudioQuality.standard.rawValue,
-            source: track.source ?? "wy",
-            allowDownload: settings.analyzeOnline,
-            expectedDuration: track.duration)
-    }
-
-    /// Pre-renders the seam segment when the plan asks for a
-    /// score/stem technique (Coda's segment admission rule)
-    /// and both tracks have local files. Runs off the main
-    /// actor; a late or failed render simply leaves the live
-    /// automation to carry the seam.
-    private func maybeRenderTransitionSegment(
-        planned: PlannedTransition, outgoingTrack: Track, incomingTrack: Track,
-        outgoingAnalysis: TrackAnalysis?, incomingAnalysis: TrackAnalysis?,
-        settings: AutoMixSettingsStore.Values, generation: Int
-    ) {
-#if os(iOS)
-        guard planned.style.stemTechnique != nil || planned.style.score != nil else { return }
-        segmentRenderTask?.cancel()
-        let outgoingHome = primaryDeckHomeGain
-        let incomingHome = incomingDeckHomeGain
-        segmentRenderTask = Task { [weak self] in
-            guard let self else { return }
-            let outgoingFile = await MusicCacheManager.shared.anyCachedFileURL(
-                playbackKey: outgoingTrack.playbackKey)
-            let incomingFile = await MusicCacheManager.shared.anyCachedFileURL(
-                playbackKey: incomingTrack.playbackKey)
-            guard let outgoingFile, let incomingFile,
-                  generation == self.resolveGeneration,
-                  self.peekNextTrack()?.normalizedForLXPlayback().playbackKey
-                    == incomingTrack.playbackKey else { return }
-            let config = settings.plannerConfig(outgoingBPM: outgoingAnalysis?.bpm)
-            let request = TransitionSegmentRenderer.Request(
-                planned: planned,
-                outgoingURL: outgoingFile, incomingURL: incomingFile,
-                outgoingTrimDB: 20 * log10(Double(max(outgoingHome, 0.001))),
-                incomingTrimDB: 20 * log10(Double(max(incomingHome, 0.001))),
-                masterLimiterActive: true,
-                outgoingAnalysis: outgoingAnalysis,
-                incomingAnalysis: incomingAnalysis,
-                config: config)
-            let rendered = await Task.detached(priority: .utility) {
-                try? TransitionSegmentRenderer.render(request, provider: { _ in
-                    throw TransitionSegmentRenderer.SegmentError.stemsNotApplied(nil)
-                })
-            }.value
-            guard !Task.isCancelled, generation == self.resolveGeneration,
-                  self.peekNextTrack()?.normalizedForLXPlayback().playbackKey
-                    == incomingTrack.playbackKey,
-                  let rendered else { return }
-            self.transitionSegment = rendered
-            self.transitionSegmentOutgoingFile = outgoingFile
-            self.transitionSegmentIncomingFile = incomingFile
-            self.transitionLog("片段预渲染", detail: String(
-                format: "预渲染片段就绪，时长 %.1f 秒", rendered.duration))
-        }
-#endif
-    }
-
-    private func transitionLog(_ message: String, detail: String, failed: Bool = false) {
-        DiagnosticLogStore.shared.append(
-            level: failed ? .error : .info, category: "自动过渡",
-            message: message, detail: detail)
-    }
-
-    /// Begins the overlap when the playhead enters the
-    /// plan's arm window (out point minus the tempo ramp's
-    /// lead): the automation's pre-roll bends the outgoing
-    /// deck, the incoming deck starts sample-accurately at
-    /// the out point, and queue identity advances at the
-    /// automation's midpoint.
-    private func beginTransitionIfNeeded() {
-        guard autoMixEnabled, isPlaying,
-              backendHasItem, currentTrack != nil,
-              transitionBeganGeneration != resolveGeneration,
-              !isFMMode else { return }
-        guard peekNextTrack() != nil else { return }
-        let planned = currentTransitionPlan()
-        guard let entry = Self.planEntry(planned.plan) else {
-            // Gapless: the natural end advances.
-            transitionBeganGeneration = resolveGeneration
-            settleDeckBPreparation()
-            recordExecutedSeam(planned: planned, path: "gapless")
-            transitionLog("过渡跳过", detail: Self.planDetail(planned))
-            return
-        }
-        let position = livePlaybackTime
-        let rampLead = TransitionAutomation.tempoRamp(for: planned.plan)?.leadSeconds ?? 0
-        guard position >= entry - rampLead - 0.5 else { return }
-        if sleepTimer.consumeEndOfCurrentTrack() {
-            sleepStopAtTrackEnd = true
-            transitionBeganGeneration = resolveGeneration
-            settleDeckBPreparation()
-            return
-        }
-        if autoMixEnergyConstrained {
-            startSingleDeckFade(planned: planned)
-            return
-        }
-#if os(iOS)
-        if activeBackend == .engine {
-            beginEngineDeckTransition(planned: planned)
-            return
-        }
-#endif
-        // The AVPlayer chain only remains for tracks whose
-        // engine chain failed this session; a plain fade at
-        // the plan's out point is the honest degradation
-        // there (no second clock to align against).
-        startSingleDeckFade(planned: planned)
-    }
-
-    /// Single-deck fade-out then advance: the energy-
-    /// constrained path and the fallback whenever the
-    /// dual-deck overlap cannot run. The fade starts at the
-    /// plan's out point and spans the plan's overlap
-    /// (clamped), so the incoming track still starts where
-    /// Coda's plan put it.
-    private func startSingleDeckFade(planned: PlannedTransition) {
-        settleDeckBPreparation()
-        transitionBeganGeneration = resolveGeneration
-        singleDeckFadeGeneration = resolveGeneration
-        let generation = resolveGeneration
-        let geometry = TransitionAutomation.Geometry(plan: planned.plan)
-        let fadeSeconds = autoMixEnergyConstrained
-            ? 1.2
-            : min(max(geometry.overlapDuration, 0.8), 6)
-        // The degraded path keeps the plan's shape: the
-        // fade-out follows the settings curve and the
-        // incoming track still enters at the plan's
-        // in-point, fading in — only the overlap itself
-        // is lost, not the entry the planner chose.
-        let inPoint = Self.planIncomingOffset(planned.plan)
-        let curve = AutoMixSettingsStore.shared.values.fadeCurve
-        transitionLog("过渡开始", detail: Self.planDetail(planned))
-        fadeVolume(to: 0, duration: fadeSeconds, curve: curve) { [weak self] in
-            guard let self, self.isPlaying,
-                  generation == self.resolveGeneration,
-                  self.endHandledGeneration != generation,
-                  self.singleDeckFadeGeneration == generation else { return }
-            self.singleDeckFadeGeneration = -1
-            self.recordExecutedSeam(planned: planned, path: "singleDeckFade")
-            if self.repeatMode == .one, !self.isFMMode {
-                self.scrobbleIfNeeded(completed: true)
-                self.resetListeningSession()
-                if let track = self.currentTrack { self.beginListeningStart(track: track) }
-                self.seekFadeInPending = true
-                self.seek(to: inPoint)
-                self.backendPlay()
-                self.isPlaying = true
-                self.endHandledGeneration = -1
-                self.transitionBeganGeneration = -1
-            } else {
-                self.advanceToNext(userInitiated: false, startOffset: inPoint)
-            }
-        }
-    }
-
-    // MARK: - Dual-deck engine transition (Coda automation)
-
-    /// Stops any deck-B preparation (load task + secondary
-    /// deck) and clears its bookkeeping. The primary deck is
-    /// untouched.
-    private func settleDeckBPreparation() {
-        deckBLoadTask?.cancel()
-        deckBLoadTask = nil
-        segmentRenderTask?.cancel()
-        segmentRenderTask = nil
-        clearTransitionSegment()
-#if os(iOS)
-        enginePlayer?.stopSecondary()
-#endif
-        deckBPreparedGeneration = -1
-        deckBTrackKey = nil
-        deckBURL = nil
-        deckBOffset = 0
-        deckBRequestedQuality = nil
-        deckBNotices = []
-    }
-
-    /// Pre-decodes the incoming track on the engine's
-    /// secondary deck inside the prepare window, held at the
-    /// plan's entry offset. Analysis runs in the same window
-    /// (computeTransitionPlanIfNeeded), never at the trigger.
-    private func prepareDeckBIfNeeded() {
-#if os(iOS)
-        guard AutoMixSettingsStore.shared.values.transitionsWanted,
-              isPlaying, activeBackend == .engine, backendHasItem,
-              let enginePlayer, currentTrack != nil, !isFMMode,
-              !autoMixEnergyConstrained,
-              !engineTransitionScheduled, !engineTransitionAdopted,
-              deckBFailedGeneration != resolveGeneration,
-              transitionBeganGeneration != resolveGeneration else { return }
-        let planned = currentTransitionPlan()
-        guard Self.planEntry(planned.plan) != nil else { return }
-        let remaining = max(duration - livePlaybackTime, 0)
-        let triggerRemaining = planTriggerRemaining(planned)
-        guard let incoming = peekNextTrack()?.normalizedForLXPlayback() else { return }
-        if deckBLoadTask != nil {
-            // A load is in flight: leave it alone unless the
-            // queue moved under it, in which case cancel and
-            // reload for the new target now.
-            guard deckBTrackKey != incoming.playbackKey else { return }
-            deckBLoadTask?.cancel()
-            deckBLoadTask = nil
-            enginePlayer.stopSecondary()
-            deckBPreparedGeneration = -1
-            deckBTrackKey = nil
-            deckBURL = nil
-        }
-        var offset = Self.planIncomingOffset(planned.plan)
-        if let seg = transitionSegment,
-           TransitionSegment.Signature(planned: planned) == seg.signature {
-            // A signature-matching segment resumes the deck
-            // at its tail, so prepare at that offset directly.
-            offset = seg.incomingResume
-        }
-        if deckBPreparedGeneration == resolveGeneration {
-            let keyMismatch = deckBTrackKey != incoming.playbackKey
-            let offsetMismatch = abs(offset - deckBOffset) > 0.05
-            if keyMismatch || (offsetMismatch && remaining > triggerRemaining + 10) {
-                deckBLoadTask?.cancel()
-                deckBLoadTask = nil
-                enginePlayer.stopSecondary()
-                deckBPreparedGeneration = -1
-                deckBTrackKey = nil
-                deckBURL = nil
-            } else {
-                return
-            }
-        }
-        // Smart mode needs both analyses for the entry offset;
-        // wait for them unless the entry is already near.
-        if AutoMixSettingsStore.shared.mode == .smart,
-           transitionPlanGeneration != resolveGeneration,
-           remaining > triggerRemaining + 15 { return }
-        // Start the pre-decode late: once ~3 s are held the
-        // pump stops pulling, and an AVAssetReader left idle
-        // for most of the prepare window risks a CDN
-        // idle-timeout killing the connection before the
-        // entry. Twenty seconds of lead still covers slow
-        // stream starts.
-        if remaining > triggerRemaining + 20 { return }
-        let url: URL
-        let stream: ResolvedStream?
-        if repeatMode == .one {
-            guard let current = currentResolvedURL else { return }
-            url = current
-            stream = nil
-        } else {
-            guard let prepared = preparedNext,
-                  prepared.trackKey == incoming.playbackKey,
-                  prepared.isFresh else { return }
-            url = prepared.stream.url
-            stream = prepared.stream
-        }
-        deckBPreparedGeneration = resolveGeneration
-        deckBTrackKey = incoming.playbackKey
-        deckBURL = url
-        deckBOffset = offset
-        // Snapshot the request tier the stream was resolved
-        // under, so adoption does not re-derive it from a
-        // quality setting changed mid-track.
-        let deckBRequest = resolveRequest(
-            for: incoming, selectionTier: currentQuality)
-        deckBRequestedQuality = deckBRequest.requested
-        deckBQualityCapped = deckBRequest.cappedForProcessing
-        deckBProviderQuality = stream?.servedQuality ?? servedQualityProviderLabel ?? servedQuality
-        deckBProviderLabel = stream?.providerLabel ?? servedQualityProviderLabel
-        deckBMeasuredTier = stream?.measuredTier ?? servedQualityMeasuredTier
-        deckBSourceLabel = stream?.sourceLabel ?? servedSourceLabel
-        deckBServedPlatform = stream?.platform
-        deckBNotices = stream?.notices ?? []
-        let generation = resolveGeneration
-        let rate = playbackRate
-        transitionLog("deckB 预备", detail: String(
-            format: "下一首《%@》，入场偏移 %.1f 秒，剩余 %.1f 秒",
-            incoming.name, offset, remaining))
-        deckBLoadTask = Task { [weak self] in
-            await enginePlayer.loadSecondary(
-                url: url, logLabel: incoming.name, startAt: offset, rate: rate)
-            guard let self, generation == self.resolveGeneration else { return }
-            self.deckBLoadTask = nil
-            if enginePlayer.secondaryIsReady {
-                self.transitionLog("deckB 就绪", detail: "《\(incoming.name)》已预解码，等待入场点")
-            }
-        }
-#endif
-    }
-
-    /// Arms the Coda automation: schedules the secondary
-    /// deck's timed start at the plan's out point and starts
-    /// the frame driver. The primary deck keeps playing
-    /// untouched; queue identity advances at the midpoint.
-    private func beginEngineDeckTransition(planned: PlannedTransition) {
-#if os(iOS)
-        guard let enginePlayer else {
-            startSingleDeckFade(planned: planned)
-            return
-        }
-        guard var entry = Self.planEntry(planned.plan) else { return }
-        let position = livePlaybackTime
-        let remaining = max(duration - position, 0)
-        var armedPlan = planned
-        if position >= entry - 0.2 {
-            // Entry missed or too close to land: shift the
-            // whole plan to the next downbeat so the incoming
-            // still enters on the grid, when the overlap fits.
-            let geometry = TransitionAutomation.Geometry(plan: planned.plan)
-            let nextDownbeat = transitionOutgoingAnalysis?.downbeats.first(
-                where: { $0 > position + 0.25 && $0 + geometry.overlapDuration <= duration - 0.5 })
-            if let nextDownbeat {
-                armedPlan = Self.shiftPlan(planned, outPoint: nextDownbeat)
-                entry = nextDownbeat
-            } else if remaining > geometry.overlapDuration + 1 {
-                let shifted = position + max(0.3, 0.45 * Double(playbackRate))
-                armedPlan = Self.shiftPlan(planned, outPoint: shifted)
-                entry = shifted
-            } else {
-                transitionBeganGeneration = resolveGeneration
-                settleDeckBPreparation()
-                transitionLog("过渡放弃", detail: "入场点已过且剩余不足，自然曲末衔接")
-                return
-            }
-        }
-        let incomingKey = peekNextTrack()?.normalizedForLXPlayback().playbackKey
-        let deckReady = deckBPreparedGeneration == resolveGeneration
-            && deckBTrackKey == incomingKey
-            && enginePlayer.secondaryIsReady
-        guard deckReady else {
-            if position < entry - 0.2 { return }
-            transitionBeganGeneration = resolveGeneration
-            if preparedNext?.trackKey != incomingKey {
-                transitionLog("入场解析未就绪",
-                              detail: "武装时刻入场直链不在手：单 deck 保底淡化，入场曲在曲末按前台预算解析")
-            }
-            if remaining > 2 {
-                transitionLog("过渡降级", detail: "deckB 未就绪，单 deck 淡化")
-                startSingleDeckFade(planned: armedPlan)
-            } else {
-                settleDeckBPreparation()
-                transitionLog("过渡放弃", detail: "deckB 未就绪且剩余不足，自然曲末衔接")
-            }
-            return
-        }
-        // A pre-rendered segment only splices against the
-        // exact geometry it was rendered for.
-        var segment = transitionSegment
-        if let seg = segment,
-           TransitionSegment.Signature(planned: armedPlan) != seg.signature {
-            segment = nil
-            clearTransitionSegment()
-            transitionLog("片段预渲染", detail: "片段几何与当前计划不一致，改走实时自动化")
-        }
-        // The armed plan is recomputed at the trigger; if a
-        // late analysis moved the entry offset after deck B
-        // pre-decoded, reload while there is time, else align
-        // the plan to the offset deck B actually holds. With
-        // a segment armed the deck resumes at the segment
-        // tail instead — the segment branch below reloads
-        // for it, and aligning the plan would detach the
-        // plan from the segment's rendered geometry.
-        if segment == nil,
-           abs(Self.planIncomingOffset(armedPlan.plan) - deckBOffset) > 0.05 {
-            if remaining > planTriggerRemaining(armedPlan) + 10 {
-                deckBLoadTask?.cancel()
-                deckBLoadTask = nil
-                enginePlayer.stopSecondary()
-                deckBPreparedGeneration = -1
-                deckBTrackKey = nil
-                deckBURL = nil
-                return
-            }
-            armedPlan = Self.alignIncomingOffset(armedPlan, offset: deckBOffset)
-        }
-        // Engage the incoming bend before scheduling so the
-        // latency compensation reads the right bypass state.
-        let bentRate: Float
-        if case .beatMatched(let p) = armedPlan.plan {
-            bentRate = p.incomingRate
-        } else {
-            bentRate = 1
-        }
-        enginePlayer.setSecondaryTempoFactor(bentRate)
-        // Segment splice: the incoming deck resumes at the
-        // segment's tail, not at the plan's in point. Reload
-        // it at `incomingResume` when it was prepared at the
-        // plan offset; if there is no time, drop the segment
-        // and let the live automation carry the seam.
-        var scheduleAt = entry
-        var segmentTailWallDelay: TimeInterval = 0
-        if let seg = segment {
-            if abs(deckBOffset - seg.incomingResume) > 0.05 {
-                if position < seg.spliceStart - 3, let deckURL = deckBURL {
-                    enginePlayer.stopSecondary()
-                    deckBPreparedGeneration = -1
-                    deckBOffset = seg.incomingResume
-                    let generation = resolveGeneration
-                    let rate = playbackRate
-                    deckBLoadTask = Task { [weak self] in
-                        await enginePlayer.loadSecondary(
-                            url: deckURL, logLabel: "segment-resume",
-                            startAt: seg.incomingResume, rate: rate)
-                        guard let self, generation == self.resolveGeneration else { return }
-                        self.deckBLoadTask = nil
-                        if enginePlayer.secondaryIsReady {
-                            self.deckBPreparedGeneration = generation
-                        } else if max(self.duration - self.livePlaybackTime, 0)
-                                > self.planTriggerRemaining(armedPlan) + 10 {
-                            // The resume reload failed (the
-                            // engine already retried once on
-                            // a fresh asset): drop the
-                            // segment and re-prepare deck B
-                            // at the plan offset for the live
-                            // automation instead of degrading
-                            // the whole generation to a
-                            // single-deck fade.
-                            self.clearTransitionSegment()
-                            self.deckBPreparedGeneration = -1
-                            self.deckBFailedGeneration = -1
-                            self.deckBTrackKey = nil
-                            self.deckBURL = nil
-                            self.transitionLog("片段预渲染", detail: "片段尾部重载失败，丢弃片段改走实时自动化")
-                            self.prepareDeckBIfNeeded()
-                        } else {
-                            self.deckBPreparedGeneration = -1
-                            self.deckBFailedGeneration = generation
-                        }
-                    }
-                    return
+            let source = AutoMix017PlaybackSource(
+                url: loaded.url, format: loaded.format,
+                bufferDuration: 8, headers: loaded.headers)
+            guard let outgoingAnalysis = await self.autoMixCoordinator.analysis(
+                for: outgoing, source: source, isLocal: loaded.isLocal,
+                duration: self.duration, level: self.servedQuality ?? "")
+            else { return }
+            for candidate in candidates {
+                if Task.isCancelled || generation != self.resolveGeneration { return }
+                let stored = await AutoMix017AnalysisDiskStore.shared
+                    .loadAnalysis(forTrackKey: candidate.playbackKey)
+                if stored == nil {
+                    await self.warmCandidateAnalysis(
+                        candidate, configuration: configuration)
                 }
-                segment = nil
-                clearTransitionSegment()
-                transitionLog("片段预渲染", detail: "片段尾部对齐来不及，改走实时自动化")
-            } else {
-                // The incoming deck starts when the segment
-                // reaches its tail window. Segment progress
-                // is wall-clock: the buffer starts one seam
-                // compensation after the splice point's
-                // player-clock instant and plays at rendered
-                // speed, so the tail lands at splice +
-                // compensation + handoffOutStart in WALL
-                // seconds — passed as a wall delay, never
-                // folded into a source position (the ramp
-                // integral in scheduleSecondary owns the
-                // source→wall conversion). The compensation
-                // takes the same settings pin the splice
-                // head is armed with (EngineAudioPlayer
-                // captures it into the driver context):
-                // reading the unpinned value here would
-                // shift the tail window against the
-                // segment whenever a pin is set.
-                scheduleAt = seg.spliceStart
-                segmentTailWallDelay = SeamLatencyStore.shared
-                    .headCompensationSeconds(
-                        pin: AutoMixSettingsStore.shared.values.headLatencyPinMS)
-                    + seg.handoffOutStart
             }
-        }
-        let outgoingRamp = TransitionAutomation.tempoRamp(for: armedPlan.plan)
-        let primaryBentAtEntry: Bool
-        if case .beatMatched(let p) = armedPlan.plan {
-            primaryBentAtEntry = abs(p.outgoingRate - 1) > 0.0005
-        } else {
-            primaryBentAtEntry = false
-        }
-        guard enginePlayer.scheduleSecondary(
-            atPrimaryMediaTime: scheduleAt,
-            outgoingRamp: outgoingRamp,
-            extraWallDelay: segmentTailWallDelay,
-            primaryBentAtEntry: primaryBentAtEntry,
-            referenceIsSegment: segment != nil) else { return }
-        transitionBeganGeneration = resolveGeneration
-        engineTransitionScheduled = true
-        engineTransitionPlan = armedPlan
-        pendingExecutedSeam = ExecutedSeam(
-            planned: armedPlan,
-            outgoing: currentTrack,
-            incoming: peekNextTrack()?.normalizedForLXPlayback(),
-            outgoingAnalysis: transitionOutgoingAnalysis,
-            incomingAnalysis: transitionIncomingAnalysis,
-            path: segment != nil ? "splicedSegment" : "liveOverlap",
-            at: Date())
-        let generation = resolveGeneration
-        transitionLog("过渡调度", detail: String(
-            format: "入场点 %.1f 秒（当前位置 %.1f），下一首《%@》；%@",
-            entry, position, peekNextTrack()?.name ?? "-", Self.planDetail(armedPlan)))
-        enginePlayer.startAutoMixAutomation(
-            planned: armedPlan,
-            segment: segment,
-            outgoingHomeGain: primaryDeckHomeGain,
-            incomingHomeGain: incomingDeckHomeGain,
-            fadeCurve: AutoMixSettingsStore.shared.values.fadeCurve,
-            seamOutgoingFileURL: transitionSegmentOutgoingFile,
-            seamIncomingFileURL: transitionSegmentIncomingFile,
-            onMidpoint: { [weak self] in
-                guard let self, generation == self.resolveGeneration else { return }
-                self.adoptAtMidpoint()
-            },
-            onComplete: { [weak self] in
-                // No resolveGeneration guard here: midpoint
-                // adoption already advanced it. finish guards
-                // on engineTransitionAdopted, and a cancel
-                // disarms the driver before this can fire.
-                guard let self else { return }
-                self.finishEngineTransition()
-            })
-#endif
-    }
-
-    /// Rebuilds a beat-matched plan at new entry points,
-    /// preserving every other field (the plan's points are
-    /// immutable in Coda's model).
-    private static func rebuilt(_ p: BeatMatchedPlan,
-                                outPoint: TimeInterval,
-                                inPoint: TimeInterval) -> BeatMatchedPlan {
-        var moved = BeatMatchedPlan(
-            outPoint: outPoint, inPoint: inPoint, overlapBars: p.overlapBars,
-            outgoingRate: p.outgoingRate, incomingRate: p.incomingRate,
-            bassSwapOffset: p.bassSwapOffset, overlapDuration: p.overlapDuration)
-        moved.rampLeadSeconds = p.rampLeadSeconds
-        moved.rampReleaseSeconds = p.rampReleaseSeconds
-        moved.rampGlideBackFromSwap = p.rampGlideBackFromSwap
-        return moved
-    }
-
-    /// Aligns a plan's incoming entry to the offset deck B
-    /// was actually loaded at.
-    private static func alignIncomingOffset(_ planned: PlannedTransition,
-                                            offset: TimeInterval) -> PlannedTransition {
-        switch planned.plan {
-        case .beatMatched(let p):
-            return PlannedTransition(
-                plan: .beatMatched(rebuilt(p, outPoint: p.outPoint, inPoint: offset)),
-                style: planned.style, rideDB: planned.rideDB)
-        case .crossfade(let fadeDuration, let outPoint, _):
-            return PlannedTransition(
-                plan: .crossfade(duration: fadeDuration, outPoint: outPoint, inPoint: offset),
-                style: planned.style, rideDB: planned.rideDB)
-        case .gapless:
-            return planned
+            guard generation == self.resolveGeneration,
+                  !self.autoMixCoordinator.isEngaged else { return }
+            guard let winnerKey = await self.autoMixCoordinator.pickNextTrack(
+                outgoing: outgoing, outgoingAnalysis: outgoingAnalysis,
+                candidates: candidates, configuration: configuration),
+                  winnerKey != candidates.first?.playbackKey else { return }
+            self.commitOrderPick(winnerKey: winnerKey)
         }
     }
 
-    /// Moves a plan's out point, preserving its shape.
-    private static func shiftPlan(_ planned: PlannedTransition,
-                                  outPoint: TimeInterval) -> PlannedTransition {
-        switch planned.plan {
-        case .beatMatched(let p):
-            return PlannedTransition(
-                plan: .beatMatched(rebuilt(p, outPoint: outPoint, inPoint: p.inPoint)),
-                style: planned.style, rideDB: planned.rideDB)
-        case .crossfade(let fadeDuration, _, let inPoint):
-            return PlannedTransition(
-                plan: .crossfade(duration: fadeDuration, outPoint: outPoint, inPoint: inPoint),
-                style: planned.style, rideDB: planned.rideDB)
-        case .gapless:
-            return planned
-        }
-    }
-
-    /// The automation reached its midpoint — the audible
-    /// hand-over: settle the outgoing listening session,
-    /// advance queue identity, flip deck roles, and run the
-    /// adopted track's bookkeeping (no reload, no seek).
-    /// The driver keeps writing both decks by reference, so
-    /// the flip does not disturb the overlap's second half.
-    private func adoptAtMidpoint() {
+    private func warmCandidateAnalysis(
+        _ candidate: Track, configuration: AutoMix017Configuration
+    ) async {
 #if os(iOS)
-        guard engineTransitionScheduled, !engineTransitionAdopted,
-              let enginePlayer, let planned = engineTransitionPlan,
-              let deckURL = deckBURL else { return }
-        guard let peeked = peekNextTrack() else {
-            abortEngineAdopt(reason: "队列已无下一首")
+        let quality = SettingsManager.shared.effectiveAudioQuality
+        let resolved: ResolvedSource
+        if let record = DownloadManager.shared.record(for: candidate),
+           FileManager.default.fileExists(atPath: record.fileURL.path) {
+            _ = await autoMixCoordinator.analysis(
+                for: candidate,
+                source: AutoMix017PlaybackSource(
+                    url: record.fileURL, format: record.fileURL.pathExtension,
+                    bufferDuration: 8, headers: [:]),
+                isLocal: true, duration: candidate.duration,
+                level: record.quality ?? "")
             return
         }
-        guard peeked.normalizedForLXPlayback().playbackKey == deckBTrackKey else {
-            abortEngineAdopt(reason: "队列已变化")
-            return
+        guard configuration.analyzesStreamingTracks else { return }
+        guard let resolvedSource = try? await CodaChainSourceResolver.shared.resolve(
+            track: candidate, quality: quality, purpose: .prefetch) else { return }
+        resolved = resolvedSource
+        _ = await autoMixCoordinator.analysis(
+            for: candidate,
+            source: AutoMix017PlaybackSource(
+                url: resolved.url, format: resolved.format,
+                bufferDuration: 8, headers: resolved.headers),
+            isLocal: resolved.isLocal, duration: candidate.duration,
+            level: resolved.qualityToken ?? "")
+        if let lease = resolved.cacheLease {
+            Task { await lease.release() }
         }
-        if repeatMode != .one {
-            switch PlaybackQueuePlan.nextDecision(
-                orderCount: effectiveOrder.count, currentIndex: currentIndex,
-                repeatMode: repeatMode, shuffleEnabled: shuffleEnabled) {
-            case .start(let position):
-                currentIndex = position
-            case .wrap(let reshuffle):
-                if reshuffle { effectiveOrder = consumeCycleOrder() }
-                currentIndex = 0
-            case .none, .endOfQueue:
-                abortEngineAdopt(reason: "队列已无下一首")
-                return
-            }
-            if !playNextIndices.isEmpty {
-                playNextIndices = PlaybackQueuePlan.prunedBlock(
-                    order: effectiveOrder, block: playNextIndices,
-                    startedPosition: currentIndex)
-            }
-        }
-        // Settle the outgoing session while the primary deck
-        // is still the outgoing track (its duration caps the
-        // reported seconds).
-        scrobbleIfNeeded(completed: true)
-        listeningAnchor = nil
-        engineTransitionScheduled = false
-        engineTransitionAdopted = true
-        enginePlayer.adoptSecondary()
-        startPlayingAdopted(
-            peeked, deckURL: deckURL,
-            incomingStartOffset: Self.planIncomingOffset(planned.plan))
-        transitionLog("过渡开始", detail: String(
-            format: "Coda 中点交接，下一首《%@》；%@",
-            peeked.name, Self.planDetail(planned)))
-        // Smart queue order starts its next pick now.
-        queueOrderSelector.beginPick()
-#endif
-    }
-
-    private func abortEngineAdopt(reason: String) {
-        engineTransitionScheduled = false
-        engineTransitionPlan = nil
-#if os(iOS)
-        enginePlayer?.cancelAutoMixAutomation()
-        enginePlayer?.stopSegment()
-        enginePlayer?.resetPrimaryAutoMixChain()
-        enginePlayer?.setPrimaryDeckGain(primaryDeckHomeGain)
-#endif
-        settleDeckBPreparation()
-        // Re-arm like settle does: a queue edit inside the
-        // scheduling window should not lose the transition
-        // for the rest of this track.
-        if !sleepStopAtTrackEnd,
-           transitionBeganGeneration == resolveGeneration {
-            transitionBeganGeneration = -1
-        }
-        transitionLog("过渡放弃", detail: "\(reason)，自然曲末衔接")
-    }
-
-    /// Track-change bookkeeping for a deck-adopted start:
-    /// everything `startPlaying` does except stopping the
-    /// backend and resolving/loading audio — the adopted
-    /// deck is already rendering the incoming track.
-    private func startPlayingAdopted(_ track: Track, deckURL: URL,
-                                     incomingStartOffset: TimeInterval) {
-        resolveTask?.cancel()
-        lyricsTask?.cancel()
-        trackChangeSliceTask?.cancel()
-        trackChangeSliceTask = nil
-        transitionPlanTask?.cancel()
-        transitionPlanTask = nil
-        segmentRenderTask?.cancel()
-        segmentRenderTask = nil
-        clearTransitionSegment()
-        transitionPlan = nil
-        transitionPlanGeneration = -1
-        transitionPlanDegraded = false
-        transitionPlanSettingsKey = nil
-        transitionPlanIncomingKey = nil
-        // The adopted track's Coda loudness trim becomes the
-        // home the settle finish eases to.
-        let adoptedHome = homeGain(for: transitionIncomingAnalysis)
-        let adoptedAnalysisMissing = transitionIncomingAnalysis == nil
-        cachedTailAllowance = transitionIncomingAnalysis.map {
-            min(max(track.duration - ($0.outroFadeStart ?? track.duration), 0), 120)
-        } ?? 0
-        primaryDeckHomeGain = adoptedHome
-        primaryTrimGain = trimGain(for: transitionIncomingAnalysis)
-#if os(iOS)
-        enginePlayer?.primaryHomeGain = adoptedHome
-#endif
-        transitionOutgoingAnalysis = nil
-        transitionIncomingAnalysis = nil
-        transitionIncomingLyricTiming = nil
-        singleDeckFadeGeneration = -1
-        let track = track.normalizedForLXPlayback()
-        trackQualityOverride = nil
-        currentStartWasAutoAdvance = true
-        handoffAwaitingFirstAudio = true
-        endWatchdogTask?.cancel()
-        endWatchdogTask = nil
-        dropPreparedNext()
-        preResolveTask?.cancel()
-        preResolveTask = nil
-        preResolveTargetKey = nil
-        activateAudioSession()
-        beginHandoffBackgroundTask(reason: "曲末衔接")
-        let selectionTier = currentQuality
-        let requestedQuality: AudioQuality
-        let cappedForProcessing: Bool
-        if let deckBRequestedQuality {
-            requestedQuality = deckBRequestedQuality
-            cappedForProcessing = deckBQualityCapped
-        } else {
-            let request = resolveRequest(
-                for: track, selectionTier: selectionTier)
-            requestedQuality = request.requested
-            cappedForProcessing = request.cappedForProcessing
-        }
-        // An adopted start is a successful auto-advance:
-        // clear the failure budgets like the resolve path
-        // does, so earlier failures do not stop the queue
-        // or eat this track's retry.
-        consecutiveFailures = 0
-        autoAdvanceRetriesUsed = 0
-#if os(iOS)
-        currentResolvedURL = deckURL
-#endif
-        currentTrack = track
-        recordRecentTrack(track)
-#if os(iOS)
-        progress = enginePlayer?.currentTime ?? incomingStartOffset
 #else
-        progress = incomingStartOffset
+        guard configuration.analyzesStreamingTracks else { return }
+        guard let loaded = try? await resolveMacOSSource(
+            track: candidate, quality: SettingsManager.shared.effectiveAudioQuality)
+        else { return }
+        _ = await autoMixCoordinator.analysis(
+            for: candidate,
+            source: AutoMix017PlaybackSource(
+                url: loaded.url, format: loaded.format,
+                bufferDuration: 8, headers: loaded.headers),
+            isLocal: loaded.isLocal, duration: candidate.duration,
+            level: loaded.qualityToken ?? "")
 #endif
-        pendingSeek = nil
-        isRestoringSeek = false
-        duration = track.duration
-        persistPosition(progress)
-#if os(iOS)
-        if isInBackground {
-            DiagnosticLogStore.shared.append(
-                level: .info, category: "能耗计数",
-                message: "后台切歌能耗计数（上一曲区间）",
-                detail: EnergyDiagnostics.shared.snapshotAndReset())
+    }
+
+    /// Moves the winning candidate to the first movable
+    /// upcoming slot (after the play-next block).
+    private func commitOrderPick(winnerKey: String) {
+        guard currentIndex >= 0, currentIndex + 1 < effectiveOrder.count else { return }
+        var target = currentIndex + 1
+        while target < effectiveOrder.count,
+              playNextIndices.contains(effectiveOrder[target]) {
+            target += 1
         }
-#endif
-        lyricSeekTarget = nil
-        lyricsRequestID = UUID()
-        queuedSeekTarget = nil
-        let staleSeekCompletions = queuedSeekCompletions
-        queuedSeekCompletions = []
-        staleSeekCompletions.forEach { $0() }
-        seekGeneration &+= 1
-        seekRetryCount = 0
-        seekInFlight = false
-        isScrubbing = false
-        qualitySelectionTier = selectionTier
-        requestedQualityTier = requestedQuality
-        qualityCappedForProcessing = cappedForProcessing
-        clearServedQuality(for: track)
-        unblockSource = nil
-        isTrial = false
-        highlightedLyricID = nil
-        lastSystemLyricText = nil
-        resolvedNeteaseLyricID = nil
-        resetListeningSession()
-        isPlaying = true
-        lyricSeekRevision &+= 1
-#if os(iOS)
-        NowPlayingManager.shared.updateCurrentLyric(nil)
-        lyricsLiveActivityController.stop()
-        lyricsNotificationController.stop()
-#endif
-        resolveGeneration += 1
-        let generation = resolveGeneration
-#if os(iOS)
-        // No incoming analysis rode the adoption (fixed
-        // mode before its plan landed): pull the resident
-        // gain from the disk tier instead of unity.
-        if adoptedAnalysisMissing {
-            applyCachedResidentGain(track: track)
-        }
-#endif
-        isBuffering = false
-#if os(iOS)
-        enginePlaybackEnded = false
-        LXUserAPIService.shared.prioritizeForeground(trackKey: track.playbackKey)
-#endif
-        NowPlayingManager.shared.updateMetadata(for: track, duration: track.duration)
+        guard target < effectiveOrder.count,
+              let winnerPosition = effectiveOrder.firstIndex(where: {
+                  queue[$0].playbackKey == winnerKey
+              }),
+              winnerPosition > target else { return }
+        let winnerIndex = effectiveOrder.remove(at: winnerPosition)
+        effectiveOrder.insert(winnerIndex, at: target)
+        pendingCycleOrder = nil
         persistState()
-        for notice in deckBNotices {
-            FeedbackCenter.shared.show(notice, kind: .info)
-        }
-#if os(iOS)
-        let interimDisplay = deckBMeasuredTier != nil
-            ? deckBProviderQuality
-            : verifiedServedQuality(providerQuality: deckBProviderQuality, audioTrack: nil)
-        if deckBProviderQuality?.lowercased() == "preview" {
-            isTrial = true
-            FeedbackCenter.shared.show(
-                String(localized: "未找到完整音源，当前为 30 秒试听片段"), kind: .info)
-        }
-        publishServedQuality(
-            displayRaw: interimDisplay,
-            providerLabel: deckBProviderLabel ?? deckBProviderQuality,
-            measuredTier: deckBMeasuredTier,
-            basis: deckBMeasuredTier != nil
-                ? "解析时文件头实测"
-                : (Self.canonicalQualityType(interimDisplay) == nil && deckBProviderQuality != nil
-                    ? "音源返回语义档位或不明标签，待文件实测确认，先显示检测中"
-                    : "音源返回标签（待文件实测）"),
-            for: track)
-        servedSourceLabel = deckBSourceLabel
-        if !deckURL.isFileURL, deckBProviderQuality?.lowercased() != "preview" {
-            let cacheTrack = track
-            let cacheURL = deckURL
-            let cacheRequestedQuality = requestedQuality
-            let cacheServedQuality = deckBProviderQuality
-            let cacheProviderLabel = deckBProviderLabel
-            let cacheSourceLabel = deckBSourceLabel
-            let cachePlatform = deckBServedPlatform
-            Task(priority: .utility) { [weak self] in
-                try? await Task.sleep(for: TrackChangeSlice.musicCache)
-                guard !Task.isCancelled, let self,
-                      generation == self.resolveGeneration else { return }
-                await MusicCacheManager.shared.cacheStream(
-                    track: cacheTrack,
-                    requestedQuality: cacheRequestedQuality,
-                    streamURL: cacheURL,
-                    servedQuality: cacheServedQuality,
-                    providerLabel: cacheProviderLabel,
-                    sourceLabel: cacheSourceLabel,
-                    platform: cachePlatform)
-            }
-        }
-        probeAdoptedTrack(track: track, url: deckURL, generation: generation,
-                          requestedQuality: requestedQuality)
-#endif
-#if os(iOS)
-        startEngineTicker(generation: generation)
-        observeEngineFailure(track: track, url: deckURL, generation: generation,
-                             startPosition: progress)
-#endif
-        beginListeningStart(track: track)
-#if os(iOS)
-        scheduleTrackChangePreResolves(generation: generation)
-#endif
-        lyricsTask = Task { [weak self] in
-            guard let self else { return }
-            await self.loadLyrics(for: track, generation: generation)
-            for delay in [2_500_000_000, 6_000_000_000] as [UInt64] {
-                guard !Task.isCancelled, generation == self.resolveGeneration,
-                      self.lyricsStore.lyrics.isEmpty,
-                      self.lyricsStore.plainText == nil else { return }
-                try? await Task.sleep(nanoseconds: delay)
-                guard !Task.isCancelled, generation == self.resolveGeneration else { return }
-                await self.loadLyrics(for: track, generation: generation)
-            }
-        }
-        // No natural end preceded this start; do not let the
-        // handoff log measure a gap from an older track end.
-        lastTrackEndedAt = nil
-        handoffFirstAudioReached()
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "自动过渡",
+            message: "智能顺序已调整下一首：《\(queue[winnerIndex].name)》",
+            detail: "按与当前曲的过渡兼容度排序（play-next 块不受影响）")
     }
 
-    /// Quality probe for a deck-adopted start: the same
-    /// measurement the resolve path runs, against the asset
-    /// the adopted deck is already decoding.
-    private func probeAdoptedTrack(track: Track, url: URL, generation: Int,
-                                   requestedQuality: AudioQuality) {
-#if os(iOS)
-        let providerQualitySnapshot = deckBProviderLabel ?? deckBProviderQuality
-        let resolveMeasuredSnapshot = deckBMeasuredTier
-        let sourceLabelSnapshot = deckBSourceLabel
-        let servedPlatformSnapshot = deckBServedPlatform
-        let urlHost = url.host ?? "-"
-        let urlExtension = url.pathExtension.isEmpty ? "-" : url.pathExtension.lowercased()
-        let asset = enginePlayer?.primaryAsset
-        Task { [weak self] in
-            guard let self else { return }
-            let probed: AVAssetTrack?
-            if let asset {
-                probed = await self.loadAudioTrack(from: asset, timeout: 6)
-            } else {
-                probed = nil
-            }
-            guard generation == self.resolveGeneration,
-                  self.currentTrack?.playbackKey == track.playbackKey else { return }
-            let measured = await Self.measuredQuality(
-                claimed: providerQualitySnapshot, track: probed)
-            let fileTier: String?
-            let fileUnreachable: Bool
-            if measured == nil {
-                switch await RemoteAudioInspector.measure(of: url, duration: track.duration) {
-                case .tier(let tier):
-                    fileTier = tier
-                    fileUnreachable = false
-                case .unreachable:
-                    fileTier = nil
-                    fileUnreachable = true
-                case .inconclusive:
-                    fileTier = resolveMeasuredSnapshot
-                    fileUnreachable = false
-                }
-            } else {
-                fileTier = nil
-                fileUnreachable = false
-            }
-            let providerUnknown = providerQualitySnapshot == nil
-                || AudioQuality.isUnknownResolvedQuality(providerQualitySnapshot ?? "")
-            let urlTier = providerUnknown ? Self.tierFromURL(url) : nil
-            let shown = measured ?? fileTier ?? urlTier ?? providerQualitySnapshot
-            guard generation == self.resolveGeneration,
-                  self.currentTrack?.playbackKey == track.playbackKey else { return }
-            let shownBasis: String = {
-                if measured != nil { return "音频轨道实测" }
-                if fileTier != nil { return "文件头实测" }
-                if fileUnreachable { return "文件头实测确认地址不可达（显示沿用地址推断/音源标签）" }
-                if urlTier != nil { return "地址文件名推断（音源未返回标签）" }
-                if providerQualitySnapshot != nil { return "音源返回标签（文件未测出码率，不按 128k 处理）" }
-                return "无可用证据"
-            }()
-            self.publishServedQuality(
-                displayRaw: shown,
-                providerLabel: providerQualitySnapshot,
-                measuredTier: measured ?? fileTier,
-                basis: shownBasis,
-                for: track)
-            let canonicalShown = Self.canonicalQualityType(shown)
-            let facts: StreamFacts? = await {
-                guard let probed else { return nil }
-                return await Self.streamFacts(of: probed)
-            }()
-            func fourCC(_ value: UInt32) -> String {
-                let bytes = [24, 16, 8, 0].map { UInt8((value >> UInt32($0)) & 0xFF) }
-                let text = String(bytes: bytes, encoding: .ascii) ?? ""
-                return text.trimmingCharacters(in: .whitespaces).isEmpty ? String(value) : text
-            }
-            let factsLine = facts.map {
-                let rateLine = $0.bitrate > 0 ? "\(Int($0.bitrate / 1000)) kbps" : "码率未读到"
-                return "\(fourCC($0.format)) · \(Int($0.sampleRate)) Hz · \($0.bits > 0 ? "\($0.bits) bit · " : "")\($0.channels) 声道 · \(rateLine)"
-            } ?? "无法读取（沿用音源标签）"
-            let requestedLabel = requestedQuality.platformLabel(track.source)
-            let usedLabel = canonicalShown.flatMap(AudioQuality.init(lxType:))?.platformLabel(track.source) ?? "未知"
-            let wasDowngraded: Bool = {
-                guard let wantedRank = Self.qualityRank(requestedQuality.lxType),
-                      let gotRank = Self.qualityRank(canonicalShown) else { return false }
-                return gotRank > wantedRank
-            }()
-            let selectionTierSnapshot = self.qualitySelectionTier ?? requestedQuality
-            let cappedDowngrade: Bool = {
-                guard self.qualityCappedForProcessing,
-                      let selectionRank = Self.qualityRank(selectionTierSnapshot.lxType),
-                      let gotRank = Self.qualityRank(canonicalShown) else { return false }
-                return gotRank > selectionRank
-            }()
-            let audioSeconds: TimeInterval
-            if let asset {
-                audioSeconds = (try? await asset.load(.duration))?.seconds ?? 0
-            } else {
-                audioSeconds = 0
-            }
-            let audioLengthLine: String = {
-                guard audioSeconds.isFinite, audioSeconds > 0 else { return "时长：音频未读到" }
-                let catalogue = track.duration
-                let gap = catalogue > 0 ? audioSeconds - catalogue : 0
-                let note = abs(gap) > 2.5 ? "（相差 \(String(format: "%+.1f", gap)) 秒：可能是另一个版本，歌词可能对不上）" : ""
-                return String(format: "时长：音频 %.1f 秒 / 歌曲信息 %.1f 秒", audioSeconds, catalogue) + note
-            }()
-            let ownPlatform = (track.source ?? track.sourceMetadata["source"] ?? "wy").lowercased()
-            if providerQualitySnapshot?.lowercased() != "preview",
-               audioSeconds.isFinite, audioSeconds > 0, audioSeconds <= 35,
-               track.duration >= 60,
-               (self.previewRejects[track.playbackKey]?.count ?? 0) < 3 {
-                self.previewRejects[track.playbackKey, default: []].insert(url.absoluteString)
-                if url.isFileURL {
-                    Task { await MusicCacheManager.shared.removeEntry(forFileURL: url) }
-                }
-                DiagnosticLogStore.shared.append(
-                    level: .warning, category: "播放音源",
-                    message: "检测到试听片段，准备换源",
-                    detail: [
-                        "歌曲：\(track.name) · \(track.artistNames)",
-                        String(format: "音频实际时长：%.1f 秒", audioSeconds),
-                        "曲库时长：\(Int(track.duration)) 秒",
-                        "来源：\(sourceLabelSnapshot ?? "-")",
-                        "地址：\(urlHost) · .\(urlExtension)",
-                    ].joined(separator: "\n"))
-                FeedbackCenter.shared.show("音源返回的是试听片段，正在换源重试", kind: .info)
-                self.startPlaying(track, indexUnchanged: true, resumeAt: nil,
-                                  preserveTrackQualityOverride: true,
-                                  autoAdvance: self.currentStartWasAutoAdvance)
-                return
-            }
-            if let served = servedPlatformSnapshot, served != ownPlatform,
-               audioSeconds.isFinite, audioSeconds > 0,
-               abs(audioSeconds - track.duration) > 0.25 {
-                Task { [weak self] in
-                    await self?.realignLyrics(for: track, servedPlatform: served,
-                                              generation: generation)
-                }
-            }
-            let platformNote: String = {
-                guard let served = servedPlatformSnapshot, served != ownPlatform else { return "" }
-                return "（这首歌在\(ownPlatform)没有该音质，音频取自 \(served) 平台的同一首歌）"
-            }()
-            guard generation == self.resolveGeneration,
-                  self.currentTrack?.playbackKey == track.playbackKey else { return }
-            DiagnosticLogStore.shared.append(
-                level: (wasDowngraded || cappedDowngrade) ? .warning : .info,
-                category: "播放音质",
-                message: "\(track.name) → \(usedLabel)\(wasDowngraded ? "（已降级）" : (cappedDowngrade ? "（兼容模式封顶）" : ""))",
-                detail: [
-                    "歌曲：\(track.name) · \(track.artistNames)",
-                    "平台：\(track.source ?? "wy")　来源：\(sourceLabelSnapshot ?? "-")" + platformNote,
-                    "播放模式：\(SettingsManager.shared.playbackSourceMode.rawValue)",
-                    "所选音质：\(selectionTierSnapshot.displayName)（\(selectionTierSnapshot.lxType)）",
-                    "请求档：\(requestedLabel)（\(requestedQuality.lxType)）\(self.qualityCappedForProcessing ? "（兼容模式封顶）" : "")",
-                    "解析档（音源返回标签）：\(providerQualitySnapshot ?? "无")",
-                    "实测档：\(self.servedQualityMeasuredTier ?? "未测出")",
-                    "文件实测：\(factsLine)",
-                    "播放链：engine（双 deck 过渡采纳）",
-                    "文件头实测：\(fileTier ?? "无")",
-                    "判定依据：\(shownBasis)",
-                    "显示档（实际使用）：\(usedLabel)\(canonicalShown.map { "（\($0)）" } ?? "")",
-                    "地址：\(urlHost) · .\(urlExtension)",
-                    "解析耗时：预解析（双 deck 采纳，无重新解析）",
-                    audioLengthLine,
-                ].joined(separator: "\n"))
-            let qualityNoticeEnabled = UserDefaults.standard.object(
-                forKey: "moumusic.qualityDowngradeNotice") as? Bool ?? true
-            if wasDowngraded, qualityNoticeEnabled {
-                FeedbackCenter.shared.show(
-                    "这首歌没有「\(requestedQuality.displayName)」音源（需歌曲本身提供且账号有对应会员），已按 \(usedLabel) 播放",
-                    kind: .info)
-            }
-            if generation == self.resolveGeneration {
-                self.reconcileProcessingBackend()
-            }
-        }
-#endif
-    }
+    // MARK: Album-order detection
 
-    /// Ramp completed (or the outgoing deck ended first):
-    /// stop the old deck, ease the adopted deck to its home
-    /// gain, and bend its tempo back to unity.
-    /// The overlap completed: stop the outgoing deck, walk
-    /// the surviving deck's rate and ride home through
-    /// Coda's settle frames, and clear the seam state.
-    private func finishEngineTransition() {
-#if os(iOS)
-        // A finish reached off the segment-complete path
-        // (secondary ended early) must not leave the
-        // segment buffer playing over the settle.
-        enginePlayer?.stopSegment()
-#endif
-        guard engineTransitionAdopted else { return }
-        engineTransitionAdopted = false
-        if let pendingExecutedSeam {
-            lastExecutedSeam = pendingExecutedSeam
-            self.pendingExecutedSeam = nil
-        }
-        let planned = engineTransitionPlan
-        engineTransitionPlan = nil
-        deckBPreparedGeneration = -1
-        deckBTrackKey = nil
-        deckBURL = nil
-        deckBOffset = 0
-        deckBRequestedQuality = nil
-        deckBNotices = []
-        segmentRenderTask?.cancel()
-        segmentRenderTask = nil
-        clearTransitionSegment()
-#if os(iOS)
-        if let planned {
-            // Settle first (it owns the primary's rate/gain
-            // until it lands), then stop the outgoing deck
-            // once its echo tail has rung out.
-            let home = primaryDeckHomeGain
-            enginePlayer?.startAutoMixSettle(planned: planned, homeGain: home) { [weak self] in
-                guard let self else { return }
-                self.enginePlayer?.stopSecondary()
-                self.enginePlayer?.resetPrimaryAutoMixChain()
-                if self.isPlaying {
-                    self.easePrimaryDeckGainHome()
-                } else {
-                    self.enginePlayer?.setPrimaryDeckGain(self.primaryDeckHomeGain)
-                }
-            }
-        } else {
-            enginePlayer?.stopSecondary()
-            enginePlayer?.resetPrimaryAutoMixChain()
-            if isPlaying {
-                easePrimaryDeckGainHome()
-            } else {
-                enginePlayer?.setPrimaryDeckGain(primaryDeckHomeGain)
-            }
-        }
-#endif
-        transitionLog("过渡结束", detail: "Coda 重叠完成，旧 deck 已停，速率与增益回主场")
-    }
-
-    /// Coda loudness home gain: the primary deck's resting
-    /// gain is the current track's trim while AutoMix is on,
-    /// unity otherwise. Updates ease the deck when audible
-    /// and not mid-transition.
-    private func updatePrimaryHomeGain(analysis: TrackAnalysis?) {
-        let home = homeGain(for: analysis)
-        primaryDeckHomeGain = home
-        primaryTrimGain = trimGain(for: analysis)
-#if os(iOS)
-        enginePlayer?.primaryHomeGain = home
-        if activeBackend == .engine {
-            // An adopted overlap owns the deck gains until
-            // its settle lands this home; every other state
-            // lands the home now (paused decks set directly
-            // so resume starts at the right level). The
-            // master make-up moves with the home so the
-            // reserved headroom never reads as a level dip.
-            if !engineTransitionAdopted {
-                if isPlaying, !engineTransitionScheduled {
-                    easePrimaryDeckGainHome()
-                } else if !isPlaying {
-                    enginePlayer?.setPrimaryDeckGain(home)
-                    enginePlayer?.setMasterMakeupDB(masterMakeupTargetDB)
-                }
-            }
-        } else if !transitionOwnsGain {
-            // AVPlayer chain: the trim rides the chain gain.
-            if isPlaying {
-                fadeVolume(to: chainRestingGain, duration: 0.3)
-            } else {
-                backendGain = chainRestingGain
-            }
-        }
-#endif
-    }
-
-    /// Track-start home gain from the stored analysis tier
-    /// only (no decode at start); a miss leaves unity until
-    /// the prepare-window analysis lands.
-    private func applyCachedResidentGain(track: Track) {
-#if os(iOS)
-        guard autoMixEnabled else { return }
-        let generation = resolveGeneration
-        Task { [weak self] in
-            guard let self else { return }
-            let cached = await CodaAnalysisService.shared.storedAnalysis(
-                trackKey: track.playbackKey, expectedDuration: track.duration)
-            guard generation == self.resolveGeneration,
-                  self.currentTrack?.playbackKey == track.playbackKey,
-                  let cached else { return }
-            self.cachedTailAllowance = min(
-                max(track.duration - (cached.outroFadeStart ?? track.duration), 0), 120)
-            self.updatePrimaryHomeGain(analysis: cached)
-        }
-#endif
-    }
-
-    /// Album-order segue detection: sequential queue
-    /// order (no shuffle, no Play Next insertion at the
-    /// landing slot) with the incoming track continuing
-    /// the same album — by album play source, or by
-    /// matching album identity with adjacent track
-    /// numbers.
     private func isAlbumSegue() -> Bool {
         guard !shuffleEnabled, !isFMMode, repeatMode != .one,
               let outgoing = currentTrack,
@@ -6178,380 +4708,6 @@ final class PlayerService {
         if sameDisc { return incoming.trackNo == outgoing.trackNo + 1 }
         // Disc change: first track of a later disc.
         return incoming.trackNo == 1 && outgoing.trackNo > 1
-    }
-
-    private func easePrimaryDeckGainHome() {
-#if os(iOS)
-        engineGainTask?.cancel()
-        guard let enginePlayer else { return }
-        let start = enginePlayer.primaryDeckGain
-        let target = primaryDeckHomeGain
-        // The master make-up eases on the same clock as
-        // the deck home: reserving headroom on the deck
-        // while making it up at the master is one level
-        // move, not two.
-        let makeupStart = enginePlayer.masterMakeupDB
-        let makeupTarget = masterMakeupTargetDB
-        guard abs(start - target) > 0.01
-                || abs(makeupStart - makeupTarget) > 0.01 else {
-            enginePlayer.setPrimaryDeckGain(target)
-            enginePlayer.setMasterMakeupDB(makeupTarget)
-            return
-        }
-        engineGainTask = Task { @MainActor [weak self] in
-            let steps = 16
-            for step in 1...steps {
-                try? await Task.sleep(
-                    nanoseconds: UInt64(0.8 / Double(steps) * 1_000_000_000))
-                guard let self, !Task.isCancelled else { return }
-                let fraction = Float(step) / Float(steps)
-                self.enginePlayer?.setPrimaryDeckGain(
-                    start + (target - start) * fraction)
-                self.enginePlayer?.setMasterMakeupDB(
-                    makeupStart + (makeupTarget - makeupStart) * fraction)
-            }
-            self?.engineGainTask = nil
-        }
-#endif
-    }
-
-    /// Settles any dual-deck transition state (pause, seek,
-    /// manual skip, chain switch, AutoMix off): before the
-    /// midpoint the outgoing track simply continues; after
-    /// it the incoming track continues at home gain.
-    private func settleEngineTransition(cancelled: Bool) {
-#if os(iOS)
-        enginePlayer?.stopSegment()
-#endif
-        let wasAdopted = engineTransitionAdopted
-        let wasScheduled = engineTransitionScheduled
-        let wasPrepared = deckBPreparedGeneration == resolveGeneration
-            || deckBLoadTask != nil
-        guard wasAdopted || wasScheduled || wasPrepared
-                || engineGainTask != nil
-                || enginePlayer?.autoMixAutomationActive == true else { return }
-        engineGainTask?.cancel()
-        engineGainTask = nil
-        let planned = engineTransitionPlan
-        engineTransitionAdopted = false
-        engineTransitionScheduled = false
-        engineTransitionPlan = nil
-        // Mid-overlap cancel while audible settles the bend
-        // and ride home; the outgoing deck must survive
-        // until the settle lands or its echo tail is cut
-        // with it, so its teardown waits for the settle.
-        let echoSettle = wasAdopted && isPlaying && planned != nil
-        if echoSettle {
-            deckBLoadTask?.cancel()
-            deckBLoadTask = nil
-            segmentRenderTask?.cancel()
-            segmentRenderTask = nil
-            clearTransitionSegment()
-            deckBPreparedGeneration = -1
-            deckBTrackKey = nil
-            deckBURL = nil
-            deckBOffset = 0
-            deckBRequestedQuality = nil
-            deckBNotices = []
-        } else {
-            settleDeckBPreparation()
-        }
-#if os(iOS)
-        enginePlayer?.cancelAutoMixAutomation()
-        enginePlayer?.stopSegment()
-        if echoSettle, let planned {
-            // The chain reset waits for the settle to land:
-            // resetting first would snap the primary's bend
-            // to unity for one tick before the settle's
-            // first frame pulls it back onto the glide.
-            let home = primaryDeckHomeGain
-            enginePlayer?.startAutoMixSettle(planned: planned, homeGain: home) { [weak self] in
-                guard let self else { return }
-                self.enginePlayer?.stopSecondary()
-                self.enginePlayer?.resetPrimaryAutoMixChain()
-                self.easePrimaryDeckGainHome()
-            }
-        } else {
-            enginePlayer?.resetPrimaryAutoMixChain()
-            enginePlayer?.setPrimaryDeckGain(primaryDeckHomeGain)
-        }
-#endif
-        if !wasAdopted, !sleepStopAtTrackEnd,
-           transitionBeganGeneration == resolveGeneration {
-            transitionBeganGeneration = -1
-        }
-        if cancelled {
-            transitionLog("过渡取消", detail: wasAdopted
-                ? "重叠中取消，落到入场曲全音量"
-                : "入场前取消，出场曲继续")
-        }
-    }
-
-    /// Secondary-deck failure: after the midpoint it is the
-    /// outgoing deck dying mid-overlap (finish the
-    /// transition); before it the deck-B load failed (mark
-    /// this generation so preparation does not loop, degrade).
-    private func handleSecondaryDeckFailure(reason: String) {
-        transitionLog("deckB 失败", detail: reason, failed: true)
-        if engineTransitionAdopted {
-            finishEngineTransition()
-            return
-        }
-        let planned = engineTransitionPlan
-        let wasScheduled = engineTransitionScheduled
-        engineTransitionScheduled = false
-        engineTransitionPlan = nil
-#if os(iOS)
-        enginePlayer?.cancelAutoMixAutomation()
-        enginePlayer?.stopSegment()
-        enginePlayer?.resetPrimaryAutoMixChain()
-        enginePlayer?.setPrimaryDeckGain(primaryDeckHomeGain)
-#endif
-        // A graph rebuild is not a deck failure: leave the
-        // generation unmarked so preparation re-runs and the
-        // transition can still arm after the rebuild.
-        if !reason.hasPrefix("引擎重建") {
-            // A preparation-phase decode failure with time
-            // still on the clock is most often a stale
-            // signed direct link (LX and NetEase CDN URLs
-            // both expire): re-resolve once and prepare
-            // again instead of degrading the generation.
-            // The segment (rendered from cache files) is
-            // kept; only the deck preparation resets.
-            let remainingNow = max(duration - livePlaybackTime, 0)
-            if !wasScheduled,
-               deckBReResolvedGeneration != resolveGeneration,
-               remainingNow > planTriggerRemaining(currentTransitionPlan()) + 15 {
-                deckBReResolvedGeneration = resolveGeneration
-                transitionLog("deckB 重解析", detail: "入场预备失败（\(reason)），直链可能已过期，重新解析后重试预备")
-                deckBLoadTask?.cancel()
-                deckBLoadTask = nil
-#if os(iOS)
-                enginePlayer?.stopSecondary()
-#endif
-                deckBPreparedGeneration = -1
-                deckBTrackKey = nil
-                deckBURL = nil
-                dropPreparedNext()
-                schedulePreResolveIfNeeded(remaining: remainingNow)
-                return
-            }
-            deckBFailedGeneration = resolveGeneration
-        }
-        settleDeckBPreparation()
-        if wasScheduled, isPlaying, let planned {
-            transitionBeganGeneration = resolveGeneration
-            let remaining = max(duration - livePlaybackTime, 0)
-            if remaining > 2 {
-                startSingleDeckFade(planned: planned)
-            }
-        }
-    }
-
-    /// Cancels any in-flight overlap and settles on the
-    /// audible track: before the midpoint the outgoing track
-    /// continues at home gain; after it the incoming track
-    /// does. Called on pause, seek, manual skips and when
-    /// AutoMix is switched off.
-    private func cancelTransition() {
-        if singleDeckFadeGeneration == resolveGeneration {
-            singleDeckFadeGeneration = -1
-            fadeTask?.cancel()
-            if isPlaying { backendGain = chainRestingGain }
-        }
-        settleEngineTransition(cancelled: true)
-    }
-
-    // MARK: - Smart queue order (Coda QueueOrderSelector)
-
-    /// Coda's queue-order selector, fed by Cyanic's analysis
-    /// service at scoring quality. One pick per track: the
-    /// escalation runs inside the prepare window and the
-    /// winner is moved to the next slot before deck-B
-    /// preparation locks onto it.
-#if os(iOS)
-    @ObservationIgnored private lazy var queueOrderSelector: QueueOrderSelector = {
-        let selector = QueueOrderSelector()
-        selector.scoringAnalysisProvider = { [weak self] track in
-            guard let self else { return nil }
-            let settings = AutoMixSettingsStore.shared.values
-            guard settings.analyzeOnline else {
-                return await CodaAnalysisService.shared.storedAnalysis(
-                    trackKey: track.playbackKey, expectedDuration: track.duration)
-            }
-            guard let resolved = await self.resolveScoringStream(for: track) else {
-                return nil
-            }
-            return await CodaAnalysisService.shared.analysis(
-                trackKey: track.playbackKey, sourceURL: resolved,
-                level: QueueOrderSelector.scoringLevel,
-                source: track.source ?? "wy", allowDownload: true,
-                expectedDuration: track.duration)
-        }
-        selector.onCandidateReady = { [weak self] in
-            self?.updateQueueOrderPick()
-        }
-        return selector
-    }()
-#endif
-
-    /// Bounded cache prefill (Coda `QueuePrefetcher`):
-    /// while the network is free, the next few songs'
-    /// bytes land in `MusicCacheManager` ahead of time,
-    /// so segment pre-rendering finds both files local
-    /// and analysis reuses the same bytes. Resolution
-    /// rides the ordinary `resolveStream` path (the
-    /// pre-resolve shares its cache), and the fill
-    /// merges by cache key with play-driven downloads.
-#if os(iOS)
-    @ObservationIgnored private lazy var queuePrefetcher: QueuePrefetcher = {
-        QueuePrefetcher(
-            resolver: { [weak self] track in
-                guard let self else { return nil }
-                let normalized = track.normalizedForLXPlayback()
-                let (requested, _) = self.resolveRequest(
-                    for: normalized,
-                    selectionTier: SettingsManager.shared.effectiveAudioQuality)
-                let resolution = await self.resolveStream(
-                    for: normalized, requestedQuality: requested,
-                    announce: false, isStillValid: { true })
-                guard case .resolved(let stream) = resolution else { return nil }
-                // A trial fragment must never fill the
-                // cache as if it were the whole song.
-                if stream.servedQuality?.lowercased() == "preview" { return nil }
-                return QueuePrefetcher.PrefetchSource(
-                    url: stream.url, servedQuality: stream.servedQuality,
-                    providerLabel: stream.providerLabel,
-                    sourceLabel: stream.sourceLabel, platform: stream.platform)
-            },
-            qualityFor: { [weak self] track in
-                guard let self else { return .standard }
-                let (requested, _) = self.resolveRequest(
-                    for: track.normalizedForLXPlayback(),
-                    selectionTier: SettingsManager.shared.effectiveAudioQuality)
-                return requested
-            },
-            isDownloaded: { track in
-                DownloadManager.shared.record(for: track) != nil
-            },
-            onStored: { [weak self] track, file in
-                // The words ride along: a prefetched track
-                // gets its `.lrc` sidecar now, so the
-                // score compiler's offline paths can read
-                // them when this track's seam compiles.
-                guard let self, !LyricsSidecar.exists(for: file) else { return }
-                let song = Song(track: track.normalizedForLXPlayback(), neteaseID: nil)
-                if let lines = try? await self.lyricsStore.fetch(for: song) {
-                    LyricsSidecar.write(lines: lines, for: file)
-                }
-            })
-    }()
-
-    /// Offers the prefetcher its current window. Cheap
-    /// to call every tick: an identical request is a
-    /// no-op inside the prefetcher.
-    private func updateQueuePrefetch() {
-        guard autoMixEnabled, isPlaying, !isFMMode,
-              let current = currentTrack else {
-            queuePrefetcher.update(nil, tracks: [])
-            return
-        }
-        let upcoming = peekUpcomingTracks(limit: 8)
-            .map { $0.normalizedForLXPlayback() }
-        guard !upcoming.isEmpty else {
-            queuePrefetcher.update(nil, tracks: [])
-            return
-        }
-        queuePrefetcher.update(
-            QueuePrefetchRequest(
-                currentKey: current.playbackKey,
-                upcomingKeys: upcoming.map(\.playbackKey)),
-            tracks: upcoming)
-    }
-#endif
-
-    /// Resolves a candidate's stream at scoring quality for
-    /// queue-order analysis. Playback-quality resolution for
-    /// the winner happens later through the ordinary
-    /// pre-resolve path, as in Coda.
-#if os(iOS)
-    private func resolveScoringStream(for track: Track) async -> URL? {
-        let normalized = track.normalizedForLXPlayback()
-        if let cached = await MusicCacheManager.shared.anyCachedFileURL(
-            playbackKey: normalized.playbackKey) {
-            return cached
-        }
-        let resolution = await resolveStream(
-            for: normalized, requestedQuality: .standard,
-            announce: false, isStillValid: { true })
-        if case .resolved(let stream) = resolution {
-            // A trial fragment would analyze as a 30 s track
-            // and poison the store for the full song.
-            if stream.servedQuality?.lowercased() == "preview" { return nil }
-            return stream.url
-        }
-        return nil
-    }
-#endif
-
-    /// One queue-order step: escalate acquisition inside the
-    /// prepare window, then move the best-scoring analyzed
-    /// candidate to the next slot. Play Next entries and the
-    /// already-prepared deck-B target are never displaced.
-    private func updateQueueOrderPick() {
-#if os(iOS)
-        let settings = AutoMixSettingsStore.shared.values
-        guard settings.enabled, settings.orderEnabled, settings.mode == .smart,
-              isPlaying, !isFMMode, !shuffleEnabled, repeatMode != .one,
-              !engineTransitionScheduled, !engineTransitionAdopted,
-              let current = currentTrack else { return }
-        let remaining = duration - livePlaybackTime
-        let orderWindow = AutoMixPrepareWindow.seconds(
-            dynamicBase: settings.prepareLeadSeconds,
-            prepareLead: settings.prepareLeadSeconds,
-            triggerRemaining: transitionPlan.map { planTriggerRemaining($0) },
-            deckBAllowance: max(12, lastPrepareDuration),
-            tailAllowance: cachedTailAllowance)
-        guard remaining > 0, remaining <= orderWindow else { return }
-        // Upcoming tracks in effective order, excluding the
-        // Play Next block (user intent outranks the pick).
-        var upcoming: [Track] = []
-        var positions: [Int] = []
-        for position in (currentIndex + 1)..<effectiveOrder.count {
-            let queueIndex = effectiveOrder[position]
-            guard queue.indices.contains(queueIndex),
-                  !playNextIndices.contains(queueIndex) else { continue }
-            upcoming.append(queue[queueIndex].normalizedForLXPlayback())
-            positions.append(position)
-        }
-        guard upcoming.count > 1 else { return }
-        // Coda's escalation contract: acquire only while
-        // the pick is unsatisfied, and downloads yield to
-        // the playback-quality prefetch while it is in
-        // flight.
-        if !queueOrderSelector.lastPickSatisfies {
-            queueOrderSelector.acquire(
-                remaining: upcoming, mayDownload: preResolveTask == nil)
-        }
-        let config = settings.plannerConfig(outgoingBPM: transitionOutgoingAnalysis?.bpm)
-        guard let winner = queueOrderSelector.pick(
-            outgoing: current.normalizedForLXPlayback(),
-            outgoingAnalysis: transitionOutgoingAnalysis,
-            pool: queueOrderSelector.pool(remaining: upcoming),
-            plannerConfig: config,
-            outgoingLyricLineEnds: outgoingLyricTiming()?.lineEnds ?? []),
-              let winnerIndex = upcoming.firstIndex(where: { $0.playbackKey == winner.playbackKey }),
-              winnerIndex != 0 else { return }
-        // Commit only while deck-B preparation can still
-        // follow the change (its key-mismatch path reloads).
-        let winnerPosition = positions[winnerIndex]
-        let nextPosition = positions[0]
-        let queueIndex = effectiveOrder.remove(at: winnerPosition)
-        effectiveOrder.insert(queueIndex, at: nextPosition)
-        queueOrderSelector.noteRound(chosen: winner, pool: upcoming)
-        transitionLog("智能顺序", detail: String(
-            format: "order lookahead applied：下一首改为《%@》（兼容度最优）", winner.name))
-#endif
     }
 
     // MARK: - Background handoff machinery
@@ -6607,51 +4763,36 @@ final class PlayerService {
     }
 
 #if os(iOS)
-    /// Warms the LX resolve cache for the next two queue entries
-    /// at the tier each start will request. The曲末 handoff
-    /// preparation (last 20 s) and a manual skip then consume a
-    /// ready direct link instead of resolving at the switch.
-    /// Runs on playback start and on every queue mutation; the
-    /// service cancels pre-resolves that left the window.
-    /// LX 预解析刷新。limitOverride 供切歌分片
-    /// （#138 P8）分两片调用：第一片只暖下一首，
-    /// 第二片补下下首；nil 时按前后台口径（后台
-    /// 只预解析下一首：第 2 首的竞速多源 JS+HTTP
-    /// 突发等切歌后再说，曲末衔接预解析不受影响）。
+    /// Warms the next tracks' direct links: the LX readiness
+    /// gate schedules the incoming resolve inside its lead,
+    /// and the resolver's prefetch window downloads the
+    /// following bytes. Runs on playback start and on every
+    /// queue mutation. limitOverride serves the track-change
+    /// slices (#138 P8): first slice warms only the next
+    /// track, second slice adds the one after; nil follows
+    /// the foreground/background rule (background warms the
+    /// next track only).
     private func refreshLXPreResolves(limitOverride: Int? = nil) {
-        let mode = SettingsManager.shared.playbackSourceMode
-        guard mode != .official
-            || UserDefaults.standard.bool(forKey: "moumusic.vipThirdPartyFallback") else {
-            LXUserAPIService.shared.cancelAllPreResolves()
-            return
+        LXHostCoordinator.shared.warmUp()
+        let limit = limitOverride ?? (isInBackground ? 1 : 2)
+        let upcoming = peekUpcomingTracks(limit: limit)
+            .map { $0.normalizedForLXPlayback() }
+        let quality = SettingsManager.shared.effectiveAudioQuality
+        if let next = upcoming.first {
+            LXHostCoordinator.shared.schedulePreResolve(
+                next: next, quality: quality,
+                remaining: remainingSeconds, deckBAllowance: 12)
         }
-        let currentKey = currentTrack?.playbackKey
-        let entries: [(track: Track, quality: String)] = peekUpcomingTracks(limit: limitOverride ?? (isInBackground ? 1 : 2))
-            .filter { track in
-                track.playbackKey != currentKey
-                    && DownloadManager.shared.record(for: track) == nil
-            }
-            .map { track in
-                let normalized = track.normalizedForLXPlayback()
-                let (requested, _) = resolveRequest(
-                    for: normalized,
-                    selectionTier: SettingsManager.shared.effectiveAudioQuality)
-                return (track: normalized, quality: requested.rawValue)
-            }
-        guard !entries.isEmpty else {
-            LXUserAPIService.shared.cancelAllPreResolves()
-            return
-        }
-        LXUserAPIService.shared.preResolve(entries: entries)
+        CodaChainSourceResolver.shared.updatePrefetchWindow(
+            current: currentTrack, upcoming: upcoming,
+            quality: quality, held: isBuffering)
     }
 
     /// 切歌后 LX 预解析分片（#138 P8）：出声后第一
     /// 片只暖下一首（手动跳歌与曲末衔接都先受益），
     /// 第二片再补下下首。后台口径不变：后台只预解
     /// 析下一首且立即执行，保曲末衔接预备窗。分片
-    /// 以 generation 守卫，快速连切时旧片不执行；
-    /// 预备窗内的全量预解析（schedulePreResolve）
-    /// 不受分片影响、语义不变。
+    /// 以 generation 守卫，快速连切时旧片不执行。
     private func scheduleTrackChangePreResolves(generation: Int) {
         trackChangeSliceTask?.cancel()
         guard !isInBackground else {
@@ -6674,10 +4815,11 @@ final class PlayerService {
     /// Mid-playback stall watchdog (#125): a position frozen for
     /// ≥8 s while playing (not seeking/scrubbing, not within 2 s
     /// of the end) means the current direct link died or the CDN
-    /// stalled. Recovery reuses retryAfterBadSource (reject URL,
-    /// re-resolve, resume at the frozen position, ≤4 rounds then
-    /// skip/stop with reason). Suppressed for 20 s after each
-    /// trigger so the re-resolve gets room to land.
+    /// stalled. Recovery reuses the chain failure path (report
+    /// the stream failed, re-resolve, resume at the frozen
+    /// position, ≤4 rounds then skip/stop with reason).
+    /// Suppressed for 20 s after each trigger so the re-resolve
+    /// gets room to land.
     fileprivate func updateStallRecovery(position: TimeInterval) {
         let now = Date()
         guard isPlaying, backendHasItem, let track = currentTrack,
@@ -6709,127 +4851,30 @@ final class PlayerService {
         guard now >= stallRecoverySuppressedUntil else { return }
         stallAnchorWall = nil
         stallRecoverySuppressedUntil = now.addingTimeInterval(20)
-#if os(iOS)
-        let stalledURL = currentResolvedURL
-#else
-        let stalledURL: URL? = engine.currentItem?.asset is AVURLAsset
-            ? (engine.currentItem?.asset as? AVURLAsset)?.url : nil
-#endif
-        var stallDetail: [String] = [
-            String(format: "卡住位置 %.1f / %.1f 秒", position, duration),
-            String(format: "墙钟判据：8 秒内位置推进 %.2f 秒（倍速 %.2f×，阈值 50%%）",
-                   advanced, Double(playbackRate)),
-        ]
-#if os(iOS)
-        stallDetail.append("播放链：\(activeBackend == .engine ? "engine" : "player")")
-#endif
-        stallDetail.append("地址主机：\(stalledURL?.host ?? "-")")
-        stallDetail.append("处理：拒绝当前地址、重新解析并从卡住位置续播（上限四轮）")
         DiagnosticLogStore.shared.append(
             level: .warning, category: "播放卡住",
             message: "《\(track.name)》播放卡住，自动换源续播",
-            detail: stallDetail.joined(separator: "\n"))
-#if os(iOS)
-        // The flight recorder's whole point: spell the
-        // knob writes out at the moment something looks
-        // wrong (no-op while the trace is off).
-        enginePlayer?.dumpEngineTrace(reason: "stall")
-#endif
-        if let url = stalledURL {
-            retryAfterBadSource(track: track, url: url,
-                                generation: resolveGeneration,
-                                reason: "播放卡住（墙钟 8 秒位置推进不足）")
-        } else {
-            // No resolved URL on record (local file path): restart
-            // the same track at the frozen position.
-            startPlaying(track, indexUnchanged: true,
-                         resumeAt: position > 3 ? position : nil,
-                         preserveTrackQualityOverride: true,
-                         autoAdvance: currentStartWasAutoAdvance)
-        }
+            detail: [
+                String(format: "卡住位置 %.1f / %.1f 秒", position, duration),
+                String(format: "墙钟判据：8 秒内位置推进 %.2f 秒（倍速 %.2f×，阈值 50%%）",
+                       advanced, Double(playbackRate)),
+                "播放链：CodaChain",
+                "地址主机：\(currentResolvedURL?.host ?? "-")",
+                "处理：拒绝当前地址、重新解析并从卡住位置续播（上限四轮）",
+            ].joined(separator: "\n"))
+        handleChainFailure(URLError(.timedOut))
     }
 
-    /// Per-tick handoff upkeep, driven by the shared position tick
-    /// (AVPlayer periodic observer / engine ticker): start the next
-    /// track's pre-resolve inside the last 20 s, arm the end
-    /// watchdog inside the last 3 s, and revive a system-stopped
-    /// engine before the listener notices a frozen position.
+    /// Per-tick handoff upkeep, driven by the position
+    /// ticker: the AutoMix drive (gate scheduling, prefetch
+    /// window, coordinator preparation, smart order), the
+    /// next-track pre-resolve inside its lead, and the end
+    /// watchdog inside the last 3 s.
     private func updateHandoffPreparation(position: TimeInterval) {
         guard isPlaying, backendHasItem, currentTrack != nil, duration > 0 else { return }
-#if os(iOS)
-        if activeBackend == .engine {
-            enginePlayer?.recoverIfStopped()
-        }
-#endif
         let remaining = duration - position
         guard remaining > 0 else { return }
-        // Preparation window (#125): base 40 s, widened when the
-        // last preparation ran slow (dynamic lead time instead of
-        // a fixed slice), and never shorter than the AutoMix
-        // preparation lead time. The LX cache pre-resolve for the next
-        // two entries already runs from track start; this window
-        // covers the full stream resolve + item pre-buffer.
-        let dynamicBase = max(40, lastPrepareDuration * 2 + 12)
-        // No fixed 65 s floor: the slider's low档 must
-        // mean something. The window is the wider of the
-        // dynamic base and the slider, floored by what
-        // the locked plan needs (its trigger plus the
-        // deck-B preparation allowance) so a short track
-        // or an early out point cannot starve the seam.
-        let prepareWindow = autoMixEnabled
-            ? AutoMixPrepareWindow.seconds(
-                dynamicBase: dynamicBase,
-                prepareLead: AutoMixSettingsStore.shared.prepareLeadSeconds,
-                triggerRemaining: transitionPlan.map { planTriggerRemaining($0) },
-                deckBAllowance: max(12, lastPrepareDuration),
-                tailAllowance: cachedTailAllowance)
-            : dynamicBase
-        // Analysis runs ahead of the preparation window:
-        // staging a FLAC for analysis can take most of
-        // the window on a slow link, and a plan that
-        // locks after the arm point degrades the seam.
-        // The plan computation is store-cheap when both
-        // analyses exist; deck-B preparation and the
-        // stream pre-resolve stay in the window below
-        // (a resolved URL must stay fresh).
-        if autoMixEnabled, remaining <= max(prepareWindow, 180) {
-            computeTransitionPlanIfNeeded()
-        }
-        // One budget for resolve + analysis + deck-B:
-        // the pre-resolve starts early enough that the
-        // incoming direct link is in hand before the
-        // arm point, even when the user's prepare
-        // window is narrower than the measured costs.
-        // Deck-B pre-decode itself stays in the prepare
-        // window (an idle reader risks a CDN timeout).
-        let resolveLead = autoMixEnabled
-            ? AutoMixHandoffBudget.leadSeconds(
-                prepareWindow: prepareWindow,
-                resolveBudget: AutoMixHandoffBudget.resolveBudget(
-                    samples: resolveDurationSamples),
-                analysisBudget: AutoMixHandoffBudget.analysisBudget,
-                deckBAllowance: max(12, lastPrepareDuration),
-                tailAllowance: cachedTailAllowance)
-            : prepareWindow
-        if remaining <= resolveLead {
-            schedulePreResolveIfNeeded(remaining: remaining)
-        }
-        if remaining <= prepareWindow, autoMixEnabled {
-            updateQueueOrderPick()
-            computeTransitionPlanIfNeeded()
-            retryEngineChainIfNeeded()
-            prepareDeckBIfNeeded()
-        }
-        if remaining <= 3 {
-            armEndWatchdog(remaining: remaining)
-        }
-#if os(iOS)
-        updateQueuePrefetch()
-#endif
-        prefetchAutoPlayIfNeeded()
-        if autoMixEnabled {
-            beginTransitionIfNeeded()
-        }
+        driveAutoMixPreparation(position: position)
     }
 
     private func schedulePreResolveIfNeeded(remaining: TimeInterval) {
@@ -6842,9 +4887,11 @@ final class PlayerService {
         // against the normalized identity.
         guard let next = peekNextTrack()?.normalizedForLXPlayback() else { return }
         let key = next.playbackKey
-        if let prepared = preparedNext, prepared.trackKey == key, prepared.isFresh {
+#if os(iOS)
+        if let prepared = preparedNextResolved, prepared.trackKey == key, prepared.isFresh {
             return
         }
+#endif
         if preResolveTargetKey == key, preResolveTask != nil { return }
         if let failure = preResolveFailure, failure.key == key,
            Date().timeIntervalSince(failure.at) < 6 {
@@ -6854,186 +4901,89 @@ final class PlayerService {
         preResolveTargetKey = key
         EnergyDiagnostics.shared.notePreResolveStarted()
         beginHandoffBackgroundTask(reason: "预解析下一首")
-        let budgetDetail = autoMixEnabled
-            ? String(format: "衔接预算：解析 %.0f 秒（P95 自适应）+ 分析 %.0f 秒 + deckB %.0f 秒",
-                     AutoMixHandoffBudget.resolveBudget(samples: resolveDurationSamples),
-                     AutoMixHandoffBudget.analysisBudget,
-                     max(12, lastPrepareDuration))
-            : ""
         DiagnosticLogStore.shared.append(
             level: .info, category: "后台衔接",
             message: "开始预备下一首：《\(next.name)》",
-            detail: String(format: "当前曲剩余 %.1f 秒，后台完成取链与播放器预备", remaining)
-                + (budgetDetail.isEmpty ? "" : "\n" + budgetDetail))
+            detail: String(format: "当前曲剩余 %.1f 秒，后台完成取链预备", remaining))
         let startedAt = Date()
         preResolveTask = Task { [weak self] in
             guard let self else { return }
-            await self.performPreResolve(next: next, startedAt: startedAt,
-                                         remainingAtStart: remaining)
+            await self.performPreResolve(next: next, startedAt: startedAt)
         }
     }
 
-    private func performPreResolve(next: Track, startedAt: Date,
-                                   remainingAtStart: TimeInterval) async {
+    private func performPreResolve(next: Track, startedAt: Date) async {
         let key = next.playbackKey
         // The next track starts with no per-track override (startPlaying
         // clears it), so its request tier is the settings selection.
-        let selection = SettingsManager.shared.effectiveAudioQuality
-        let (requested, _) = resolveRequest(for: next, selectionTier: selection)
-        let resolution = await resolveStream(
-            for: next, requestedQuality: requested, announce: false
-        ) { [weak self] in
-            self?.preResolveTargetKey == key
-        }
-        guard preResolveTargetKey == key else { return }
-        // Feed the adaptive resolve budget with the
-        // measured cost of this resolve (network paths
-        // only; a superseded resolve says nothing about
-        // source speed).
-        switch resolution {
-        case .resolved, .failed, .noURL:
-            recordResolveDuration(Date().timeIntervalSince(startedAt))
-        case .superseded, .burstBlocked, .noSourceAvailable:
-            break
-        }
-        switch resolution {
-        case .resolved(let stream):
-            var avItem: AVPlayerItem?
-            var avAsset: AVURLAsset?
-            var avMirrorLoader: MirroringResourceLoader?
-            var avMirrorEntryID: String?
+        let requested = SettingsManager.shared.effectiveAudioQuality
 #if os(iOS)
-            if desiredBackend(for: next) == .engine {
-                // Engine chain: load the next asset's metadata and
-                // pre-create its reader so the switch only has to
-                // reconfigure the graph and start the pump. Any
-                // standby probe from an earlier AVPlayer-chain
-                // preparation is stale now — clear it so the
-                // standby state matches the new preparation.
-                standbyPlayer?.replaceCurrentItem(with: nil)
-                let player = enginePlayer ?? makeEnginePlayer()
-                enginePlayer = player
-                await player.prepare(url: stream.url, logLabel: next.name)
-            } else {
-                // Byte mirror (Coda borrow #8): the standby
-                // probe's buffering already pulls the head of
-                // the file; mirroring records those bytes so
-                // the consumed start keeps filling the same
-                // mirror instead of downloading twice.
-                let mirrored = await makeMirroredAsset(
-                    track: next, url: stream.url,
-                    requestedQuality: requested, stream: stream)
-                let asset = mirrored?.asset ?? (Self.needsPreciseTiming(stream.url)
-                    ? AVURLAsset(url: stream.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-                    : AVURLAsset(url: stream.url))
-                avMirrorLoader = mirrored?.loader
-                avMirrorEntryID = mirrored?.entryID
-                let item = AVPlayerItem(asset: asset)
-                item.preferredForwardBufferDuration = 30
-                avAsset = asset
-                avItem = item
-                // Warm the asset (manifest / headers / first range)
-                // so the item is playable the moment it is swapped in.
-                _ = try? await asset.load(.isPlayable)
-                // Pre-buffer probe in a standby player (#125):
-                // an item only accumulates forward buffer while
-                // attached to a player, so this probe waits
-                // paused in the standby, warming the asset and
-                // its connection. The probe is standby-owned
-                // for its whole life: an AVPlayerItem cannot be
-                // re-associated with a second AVPlayer (#126
-                // crash), so at consume time the probe is
-                // discarded and the main chain builds a fresh
-                // item from this warmed asset.
-                // 切歌分片（#138 P8）：预备窗剩余充足
-                // 时探针挂载延后分片执行，不与当前曲
-                // 播放帧抢资源；剩余不足时立即挂载保
-                // 衔接。探针内容与消费口径不变。
-                let remainingNow = remainingAtStart
-                    - Date().timeIntervalSince(startedAt)
-                if remainingNow > TrackChangeSlice.standbyProbeMinRemaining {
-                    try? await Task.sleep(for: TrackChangeSlice.standbyProbe)
-                }
-                // Re-check the target after the asset-load await:
-                // a superseded preparation must not attach its
-                // probe over a newer preparation's probe.
+        // The LX gate's answer first (it may already hold the
+        // link), then a direct prefetch-purpose resolve.
+        let resolved: ResolvedSource
+        switch LXHostCoordinator.shared.gate(
+            track: next, quality: requested,
+            remaining: remainingSeconds, deckBAllowance: 12) {
+        case .ready(let gated):
+            resolved = gated
+        case .pending, .missed:
+            do {
+                resolved = try await CodaChainSourceResolver.shared.resolve(
+                    track: next, quality: requested, purpose: .prefetch)
+            } catch {
                 if preResolveTargetKey == key {
-                    let standby = standbyPlayer ?? AVPlayer()
-                    standbyPlayer = standby
-                    standby.volume = 0
-                    standby.replaceCurrentItem(with: item)
-                    standby.pause()
+                    recordResolveDuration(Date().timeIntervalSince(startedAt))
+                    logPreResolveFailure(next: next, reason: error.localizedDescription)
+                    preResolveTask = nil
+                    preResolveTargetKey = nil
                 }
-            }
-#endif
-            guard preResolveTargetKey == key else {
-                // Superseded after the probe was attached: do
-                // not leave an orphan probe holding the standby
-                // (a newer probe may already have replaced it —
-                // the identity check keeps that one intact).
-                if let avItem, standbyPlayer?.currentItem === avItem {
-                    standbyPlayer?.replaceCurrentItem(with: nil)
-                }
-                avMirrorLoader?.invalidate()
-#if os(iOS)
-                if let avMirrorEntryID {
-                    Task { await MusicCacheManager.shared.abandonMirror(entryID: avMirrorEntryID) }
-                }
-#endif
                 return
             }
-            lastPrepareDuration = Date().timeIntervalSince(startedAt)
-            // Replacing a preparation must retire its mirror
-            // session, or the entry leaks and blocks caching
-            // for that track all process long (review P1-5).
-            dropPreparedNext()
-            preparedNext = PreparedNext(
-                trackKey: key,
-                requestedQuality: requested,
-                sourceMode: SettingsManager.shared.playbackSourceMode,
-                stream: stream,
-                preparedAt: Date(),
-                avItem: avItem,
-                avAsset: avAsset,
-                mirrorLoader: avMirrorLoader,
-                mirrorEntryID: avMirrorEntryID
-            )
-            DiagnosticLogStore.shared.append(
-                level: .info, category: "后台衔接",
-                message: "下一首预备完成：《\(next.name)》",
-                detail: [
-                    String(format: "预备耗时 %.2f 秒", Date().timeIntervalSince(startedAt)),
-                    "来源：\(stream.sourceLabel ?? "-")",
-                    "地址主机：\(stream.url.host ?? "-")",
-                ].joined(separator: "\n"))
-#if os(iOS)
-            // The direct link just landed: chain the
-            // second-next LX warm-up, and let analysis
-            // planning and the byte prefetch react now
-            // instead of on the next position tick — one
-            // scheduler for resolve, analysis and
-            // prefetch, not three.
-            refreshLXPreResolves(limitOverride: 2)
-            if autoMixEnabled {
-                computeTransitionPlanIfNeeded()
-                updateQueuePrefetch()
-            }
-#endif
-        case .superseded:
-            break
-        case .burstBlocked(let count):
-            logPreResolveFailure(next: next, reason: "30 秒内反复解析 \(count) 次")
-        case .noSourceAvailable:
-            logPreResolveFailure(next: next, reason: "没有可用的播放音源")
-        case .failed(let error):
-            logPreResolveFailure(next: next, reason: error.localizedDescription)
-        case .noURL(let detail):
-            logPreResolveFailure(next: next, reason: detail ?? "音源未返回可用地址")
         }
+        guard preResolveTargetKey == key else {
+            if let lease = resolved.cacheLease {
+                Task { await lease.release() }
+            }
+            return
+        }
+        recordResolveDuration(Date().timeIntervalSince(startedAt))
+        lastPrepareDuration = Date().timeIntervalSince(startedAt)
+        dropPreparedNextResolved()
+        preparedNextResolved = PreparedNextResolved(
+            trackKey: key,
+            requestedQuality: requested,
+            sourceMode: SettingsManager.shared.playbackSourceMode,
+            resolved: resolved,
+            preparedAt: Date())
+        DiagnosticLogStore.shared.append(
+            level: .info, category: "后台衔接",
+            message: "下一首预备完成：《\(next.name)》",
+            detail: [
+                String(format: "预备耗时 %.2f 秒", Date().timeIntervalSince(startedAt)),
+                "来源：\(resolved.displayName)",
+                "地址主机：\(resolved.url.host ?? "-")",
+            ].joined(separator: "\n"))
+        // The direct link just landed: warm the following
+        // track and let the AutoMix drive react now instead
+        // of on the next position tick.
+        refreshLXPreResolves(limitOverride: 2)
+        driveAutoMixPreparation(position: livePlaybackTime)
         if preResolveTargetKey == key {
             preResolveTask = nil
             preResolveTargetKey = nil
         }
+#else
+        // macOS: no LX layer; the desktop resolve is fast
+        // enough at the switch, so preparation only records
+        // the attempt for the failure backoff.
+        _ = try? await resolveMacOSSource(track: next, quality: requested)
+        recordResolveDuration(Date().timeIntervalSince(startedAt))
+        lastPrepareDuration = Date().timeIntervalSince(startedAt)
+        if preResolveTargetKey == key {
+            preResolveTask = nil
+            preResolveTargetKey = nil
+        }
+#endif
     }
 
     private func logPreResolveFailure(next: Track, reason: String) {
@@ -7046,75 +4996,13 @@ final class PlayerService {
             detail: "\(reason)\n曲末将按正常流程重新解析。")
     }
 
-    /// Hands the prepared stream to a starting track when it still
-    /// matches what that start would request (same track, tier and
-    /// source mode, fresh, URL not since rejected).
-    private func consumePreparedNext(for track: Track,
-                                     requestedQuality: AudioQuality) -> ConsumedPrepared? {
-        guard let prepared = preparedNext else { return nil }
-        let key = track.playbackKey
-        guard prepared.trackKey == key else { return nil }
-        let urlText = prepared.stream.url.absoluteString
-        guard prepared.requestedQuality == requestedQuality,
-              prepared.sourceMode == SettingsManager.shared.playbackSourceMode,
-              prepared.isFresh,
-              !(playbackRejects[key]?.contains(urlText) ?? false),
-              !(previewRejects[key]?.contains(urlText) ?? false),
-              !prepared.stream.url.isFileURL
-                || FileManager.default.fileExists(atPath: prepared.stream.url.path) else {
-            dropPreparedNext()
-            DiagnosticLogStore.shared.append(
-                level: .info, category: "后台衔接",
-                message: "预备结果已过期，重新解析",
-                detail: "《\(track.name)》的预备与当前请求不一致（音质/音源模式变化、地址过期或已被拒）。")
-            return nil
-        }
-        preparedNext = nil
-        // The standby probe is discarded here, never adopted by
-        // the main player: an AVPlayerItem that has been
-        // associated with one AVPlayer cannot be associated
-        // with another, even after detach (#126 crash —
-        // NSInvalidArgumentException in startAVPlayerItem).
-        // The main chain builds a fresh item from the warmed
-        // asset; the probe's forward ranges do not transfer,
-        // but the asset's loaded tracks and connection do.
-        let buffered: Double = prepared.avItem?.loadedTimeRanges.first
-            .map { $0.timeRangeValue.duration.seconds } ?? 0
-        if let item = prepared.avItem, standbyPlayer?.currentItem === item {
-            standbyPlayer?.replaceCurrentItem(with: nil)
-        }
-        DiagnosticLogStore.shared.append(
-            level: .info, category: "后台衔接",
-            message: "衔接命中预解析：《\(track.name)》",
-            detail: String(format: "直接使用曲末前备好的地址起播，不再联网等待。预缓冲 %.1f 秒（待命探针已摘除，主链以同一 asset 新建条目）。", buffered))
-        return ConsumedPrepared(stream: prepared.stream,
-                                asset: prepared.avAsset,
-                                mirrorLoader: prepared.mirrorLoader,
-                                mirrorEntryID: prepared.mirrorEntryID,
-                                standbyBufferedSeconds: buffered)
-    }
-
-    private func dropPreparedNext() {
-#if os(iOS)
-        preparedNext?.mirrorLoader?.invalidate()
-        if let entryID = preparedNext?.mirrorEntryID {
-            Task { await MusicCacheManager.shared.abandonMirror(entryID: entryID) }
-        }
-#endif
-        preparedNext = nil
-        standbyPlayer?.replaceCurrentItem(with: nil)
-#if os(iOS)
-        enginePlayer?.discardPrepared()
-#endif
-    }
-
-    /// Backstop for a missed end-of-track event. The AVPlayer end
-    /// notification and the engine pump's played-back completion are
-    /// both normally reliable, but a system-stopped engine or a
-    /// suspended callback would otherwise leave the queue frozen at
-    /// the end position forever. Fires only when the position is at
-    /// the end and the end was not already handled for this
-    /// generation, so it can never double-advance.
+    /// Backstop for a missed end-of-track event. The chain's
+    /// ended event is normally reliable, but a suspended
+    /// callback would otherwise leave the queue frozen at
+    /// the end position forever. Fires only when the position
+    /// is at the end and the end was not already handled for
+    /// this generation, so it can never double-advance. A
+    /// hand-over in flight owns the end and suppresses it.
     private func armEndWatchdog(remaining: TimeInterval) {
         guard endWatchdogTask == nil else { return }
         let generation = resolveGeneration
@@ -7124,18 +5012,13 @@ final class PlayerService {
             self.endWatchdogTask = nil
             guard generation == self.resolveGeneration,
                   self.endHandledGeneration != generation,
-                  self.isPlaying, self.duration > 0 else { return }
+                  self.isPlaying, self.duration > 0,
+                  !self.autoMixCoordinator.isEngaged else { return }
             let position = self.backendPosition
-            let backendEnded: Bool = {
-#if os(iOS)
-                if self.activeBackend == .engine {
-                    return self.enginePlaybackEnded || !(self.enginePlayer?.isPlaying ?? false)
-                }
-#endif
-                return self.engine.timeControlStatus == .paused
-                    && position >= self.duration - 1.5
-            }()
-            guard backendEnded || position >= self.duration - 0.5 else { return }
+            let chainEnded = self.autoMixEngine.state == .ended
+                || self.autoMixEngine.state == .failed
+                || !self.backendIsAudiblyPlaying
+            guard chainEnded || position >= self.duration - 0.5 else { return }
             DiagnosticLogStore.shared.append(
                 level: .warning, category: "后台衔接",
                 message: "结束看门狗触发衔接",
@@ -7256,105 +5139,15 @@ final class PlayerService {
 #endif
     }
 
-    /// 第三方音源有时只保证「有 URL」：地址可能是 403、HTML 页面或读不了的流。
-    /// 解析阶段无法验证，只能在播放器这里确认；失败或长时间没有进度就换源。
-    private func observePlaybackFailure(track: Track, item: AVPlayerItem, url: URL, generation: Int) {
-        itemStatusObservation = item.observe(\.status, options: [.new, .initial]) { [weak self] observed, _ in
-            guard observed.status == .failed else { return }
-            let reason = observed.error?.localizedDescription ?? "AVPlayer 无法加载音频"
-            Task { @MainActor in
-                self?.retryAfterBadSource(track: track, url: url, generation: generation, reason: reason)
-            }
-        }
-        itemFailureObserver = NotificationCenter.default.addObserver(
-            forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
-        ) { [weak self] note in
-            let reason = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
-                ?? "播放中断"
-            Task { @MainActor in
-                self?.retryAfterBadSource(track: track, url: url, generation: generation, reason: reason)
-            }
-        }
-        // 有些坏地址不报错，只是一直停在 0:00。12 秒还没有任何进度就当作这个地址不可用。
-        playbackWatchdog?.cancel()
-        playbackWatchdog = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
-            guard let self, !Task.isCancelled, generation == self.resolveGeneration else { return }
-            let seconds = self.backendPosition
-            let stalled = !(seconds.isFinite && seconds > 0.3)
-            if self.engine.currentItem === item, self.isPlaying, stalled,
-               self.currentTrack?.playbackKey == track.playbackKey {
-                self.retryAfterBadSource(track: track, url: url, generation: generation,
-                                         reason: "12 秒没有音频进度")
-            }
-        }
-    }
-
-    private func retryAfterBadSource(track: Track, url: URL, generation: Int, reason: String) {
-        guard generation == resolveGeneration,
-              currentTrack?.playbackKey == track.playbackKey else { return }
-        // 已经播到结尾的「失败」是正常的结束抖动，不能把整首从头再放一遍。
-        let seconds = backendPosition
-        if seconds.isFinite, duration > 30, seconds > duration - 3 { return }
-        let key = track.playbackKey
-        let rejected = playbackRejects[key] ?? []
-        // 同一地址的重复失败回调（状态观察 + 失败通知）只处理一次。
-        if rejected.contains(url.absoluteString) { return }
-        // 每个地址最多让四轮换源；预算耗尽后不能静默停在坏条目上：
-        // 衔接场景跳下一首继续播，手动播放明确停下并提示。
-        guard rejected.count < 4 else {
-            if currentStartWasAutoAdvance {
-                skipAfterHandoffFailure(track: track, reason: "换源四轮仍失败：\(reason)")
-            } else {
-                DiagnosticLogStore.shared.append(
-                    level: .error, category: "播放换源",
-                    message: "《\(track.name)》换源四轮仍失败，已停止播放",
-                    detail: reason)
-                FeedbackCenter.shared.show("《\(track.name)》音源不可用，已停止播放", kind: .failure)
-                stopAfterPlaybackFailure()
-            }
-            return
-        }
-        playbackRejects[key, default: []].insert(url.absoluteString)
-#if os(iOS)
-        // 音乐缓存文件播放失败：删掉坏条目，下次启动不再命中。
-        if url.isFileURL {
-            Task { await MusicCacheManager.shared.removeEntry(forFileURL: url) }
-        }
-#endif
-        DiagnosticLogStore.shared.append(
-            level: .warning, category: "播放换源",
-            message: "《\(track.name)》当前音源不可用，正在换源",
-            detail: "\(reason)\n地址主机：\(url.host ?? "-")"
-        )
-        let shortReason = reason.count > 40 ? String(reason.prefix(40)) + "…" : reason
-        FeedbackCenter.shared.show("音源地址无法播放（\(shortReason)），正在换源重试", kind: .failure)
-        let resumeAt = progress > 3 ? progress : nil
-        startPlaying(track, indexUnchanged: true, resumeAt: resumeAt,
-                     preserveTrackQualityOverride: true,
-                     autoAdvance: currentStartWasAutoAdvance)
-    }
-
     // MARK: - Source resolution
 
     /// The tier a track's stream should be requested at, given the
-    /// user's selection. Shared by `startPlaying` and the handoff
-    /// pre-resolve so a prepared stream is requested at exactly the
-    /// tier its start will ask for.
+    /// user's selection. The CodaChain decodes every tier on its
+    /// own chain, so the request is the selection as-is (the old
+    /// processing cap belonged to the retired compat chain).
     private func resolveRequest(for track: Track, selectionTier: AudioQuality)
         -> (requested: AudioQuality, cappedForProcessing: Bool) {
-#if os(iOS)
-        // 处理开启时走引擎链自解码，任何档位都按所选请求，不再封顶。
-        // 只有引擎链已为本曲失败、回退兼容模式（AVPlayer + tap）时，
-        // 才按旧逻辑把请求封顶到可挂 tap 的 320k，保证处理仍生效；
-        // 封顶只改请求档，徽标显示真实播放档，菜单提示说明回退中。
-        if MoumusicEqualizer.shared.isAudiblyProcessing,
-           engineFallbackTrackKeys.contains(track.playbackKey),
-           Self.qualityNeedsTapDowngrade(selectionTier) {
-            return (.exhigh, true)
-        }
-#endif
-        return (selectionTier, false)
+        (selectionTier, false)
     }
 
     private func startPlaying(_ track: Track, indexUnchanged: Bool = false,
@@ -7374,21 +5167,10 @@ final class PlayerService {
         // 作废，本首出声后重新排片。
         trackChangeSliceTask?.cancel()
         trackChangeSliceTask = nil
-        transitionPlanTask?.cancel()
-        transitionPlanTask = nil
-        transitionPlan = nil
-        transitionPlanGeneration = -1
-        transitionPlanDegraded = false
-        transitionPlanSettingsKey = nil
-        transitionPlanIncomingKey = nil
-        transitionOutgoingAnalysis = nil
-        transitionIncomingAnalysis = nil
-        transitionIncomingLyricTiming = nil
-        singleDeckFadeGeneration = -1
+        orderWarmTask?.cancel()
+        orderWarmTask = nil
+        pendingSingleDeckFallback = nil
         sleepStopAtTrackEnd = false
-#if os(iOS)
-        queueOrderSelector.beginPick()
-#endif
         let track = track.normalizedForLXPlayback()
         if !preserveTrackQualityOverride {
             trackQualityOverride = nil
@@ -7400,9 +5182,11 @@ final class PlayerService {
         // A preparation for a different track is stale the moment
         // playback jumps elsewhere; a preparation for this track is
         // exactly what the resolver is about to consume.
-        if let prepared = preparedNext, prepared.trackKey != track.playbackKey {
-            dropPreparedNext()
+#if os(iOS)
+        if let prepared = preparedNextResolved, prepared.trackKey != track.playbackKey {
+            dropPreparedNextResolved()
         }
+#endif
         if let target = preResolveTargetKey, target != track.playbackKey {
             preResolveTask?.cancel()
             preResolveTask = nil
@@ -7425,38 +5209,13 @@ final class PlayerService {
         // old AVPlayerItem audible until the new source responds.
         scrobbleIfNeeded(completed: false)
         listeningAnchor = nil
+        stopChain()
+        streamFailureRounds = 0
 #if os(iOS)
-        stopActiveBackend()
-        retireActiveMirror()
-#else
-        engine.pause()
-        engine.replaceCurrentItem(with: nil)
-        if let old = endObserver {
-            NotificationCenter.default.removeObserver(old)
-            endObserver = nil
-        }
-        if let old = itemFailureObserver {
-            NotificationCenter.default.removeObserver(old)
-            itemFailureObserver = nil
-        }
-        itemStatusObservation?.invalidate()
-        itemStatusObservation = nil
-        playbackWatchdog?.cancel()
-        playbackWatchdog = nil
+        // A new song starts with every source available.
+        CodaChainSourceResolver.shared.resetStreamAttempts()
 #endif
         currentTrack = track
-        // Fresh track: the resident home gain resets to
-        // unity, then a disk-cached analysis (when one
-        // exists) eases it to this track's resident level.
-        primaryDeckHomeGain = 1
-        primaryTrimGain = 1
-        cachedTailAllowance = 0
-#if os(iOS)
-        enginePlayer?.primaryHomeGain = 1
-        // Home is unreserved unity until the resident
-        // analysis lands; the make-up must not stack on it.
-        enginePlayer?.setMasterMakeupDB(0)
-#endif
         if resumeAt == nil || !indexUnchanged {
             recordRecentTrack(track)
         }
@@ -7529,22 +5288,11 @@ final class PlayerService {
         AudioSpectrum.shared.beginPreparing()
         resolveGeneration += 1
         let generation = resolveGeneration
-#if os(iOS)
-        // Resident gain from the disk analysis tier (the
-        // generation guard inside needs the incremented
-        // value).
-        applyCachedResidentGain(track: track)
-#endif
+        orderPickGeneration = -1
         // Loading state from the moment the resolve starts: the
         // player shows buffering until the new item produces
         // audio (the position tick keeps it honest afterwards).
         isBuffering = true
-#if os(iOS)
-        // LX-layer pre-resolves for other tracks stop competing
-        // with this start; a pre-resolve for this track is
-        // promoted by coalescing instead of duplicated.
-        LXUserAPIService.shared.prioritizeForeground(trackKey: track.playbackKey)
-#endif
 
         NowPlayingManager.shared.updateMetadata(for: track, duration: track.duration)
         persistState()
@@ -7557,1251 +5305,9 @@ final class PlayerService {
                 requestedQuality: requestedQuality
             )
         }
-        lyricsTask = Task { [weak self] in
-            guard let self else { return }
-            await self.loadLyrics(for: track, generation: generation)
-            // A lyric lookup that came back empty is often just a failed request: try again twice more.
-            for delay in [2_500_000_000, 6_000_000_000] as [UInt64] {
-                guard !Task.isCancelled, generation == self.resolveGeneration,
-                      self.lyricsStore.lyrics.isEmpty, self.lyricsStore.plainText == nil else { return }
-                try? await Task.sleep(nanoseconds: delay)
-                guard !Task.isCancelled, generation == self.resolveGeneration else { return }
-                await self.loadLyrics(for: track, generation: generation)
-            }
-        }
+        beginLyricsLoad(track: track, generation: generation)
     }
 
-    /// MP3（尤其 VBR）没有样本表：不做精确扫描时 AVPlayer 按字节估算
-    /// seek 落点，落点误差会一直留在上报时间里，歌词随之与声音偏掉，
-    /// 且每次 seek 偏得不一样。第三方音源的 URL 常常不带 .mp3 后缀
-    /// （无扩展名或藏在查询串里），只看 pathExtension 会漏掉这类 MP3。
-    private static func needsPreciseTiming(_ url: URL) -> Bool {
-        let ext = url.pathExtension.lowercased()
-        if ext == "mp3" { return true }
-        let knownContainers: Set<String> = ["m4a", "mp4", "aac", "flac", "ogg", "opus",
-                                            "wav", "aiff", "m3u8", "m4s", "ts"]
-        if knownContainers.contains(ext) { return false }
-        let text = url.absoluteString.lowercased()
-        if text.contains(".mp3") { return true }
-        guard ext.isEmpty else { return false }
-        // 无扩展名且串里也没有已知容器后缀：按可能的 MP3 处理。
-        return !knownContainers.contains { text.contains(".\($0)") }
-    }
-
-    /// Builds the AVPlayer item for a resolved URL and starts it
-    /// (restore-seek gate included). Extracted from `resolveAndLoad`
-    /// so the engine chain can take the same resolved URL instead.
-    private func startAVPlayerItem(track: Track, url: URL, asset: AVURLAsset,
-                                   generation: Int,
-                                   standbyBufferedSeconds: Double? = nil) -> AVPlayerItem {
-        // The mounted item is always built fresh here, so it is
-        // unassociated by construction: a standby pre-buffer
-        // probe must never be re-mounted on this player (an
-        // AVPlayerItem cannot be associated with more than one
-        // AVPlayer — #126 crash). A handoff start keeps the
-        // 30 s forward-buffer target the probe used; a cold
-        // start keeps the streaming default.
-        let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = standbyBufferedSeconds == nil ? 0 : 30
-        AudioSpectrum.shared.markUntappable()
-
-        if let old = endObserver {
-            NotificationCenter.default.removeObserver(old)
-        }
-        endObserver = NotificationCenter.default.addObserver(
-            forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.handleItemEnded()
-            }
-        }
-        // A pause fade still running from the previous track must not leave the gain low.
-        fadeTask?.cancel()
-        engine.volume = chainRestingGain
-        // Entry gate (build126 audit): whatever path led here, a
-        // standby probe for this asset must be detached before
-        // the main chain mounts its own item, so the standby
-        // state can never outlive the handoff.
-        if let probe = standbyPlayer?.currentItem, probe.asset === asset {
-            standbyPlayer?.replaceCurrentItem(with: nil)
-        }
-        engine.replaceCurrentItem(with: item)
-        let seekPosition = pendingSeek
-        pendingSeek = nil
-        if let seekPosition, seekPosition > 0 {
-            // 续播/切音质后需要从保存的位置继续。先定位、后放声：如果先
-            // playImmediately，在线流会先从 0 秒出声再跳到续播位置，歌词就会
-            // 先跟着开头走再跳行，看起来正是「歌词和声音对不上」。
-            // 旧实现 1.2 秒兜底先放声并消费 gate，seek 落地回调再也执行不到
-            // 重新锚定，歌词只能等采样环的窄窗口释放（容差 ±0.5 落在目标
-            // 之后时窗口永远错过），冷启动 seek 稍慢就整段错位。
-            // 现在：等条目 readyToPlay 后再 seek（未就绪时 seek 要等范围
-            // 请求与解码、回调迟迟不来），seek 完成（或一次零容差重试后）
-            // 才放声，放声时无条件以引擎实际落点重新锚定歌词；两次都失败
-            // 则先按引擎实际位置放声，再走普通 seek 通路纠正位置。
-            engine.automaticallyWaitsToMinimizeStalling = false
-            isRestoringSeek = true
-            // 续播：引擎在 seek 生效前一直报 0 秒，先把歌词乐观锚在恢复位置，
-            // 落地后以引擎实际位置重新锚定。
-            beginLyricSeek(to: seekPosition)
-            let gate = PlaybackStartGate()
-            let beginPlayback: @MainActor () -> Void = { [weak self] in
-                guard let self, gate.take(),
-                      generation == self.resolveGeneration,
-                      self.engine.currentItem === item else { return }
-                self.isRestoringSeek = false
-                if self.startTransitionEntry {
-                    // Single-deck AutoMix entry through a
-                    // seek: start from the fade-out's
-                    // silence and fade in on the settings
-                    // curve.
-                    self.engine.volume = 0
-                }
-                self.engine.playImmediately(atRate: self.playbackRate)
-                if self.startTransitionEntry {
-                    self.fadeVolume(
-                        to: self.chainRestingGain, duration: 0.8,
-                        curve: AutoMixSettingsStore.shared.values.fadeCurve)
-                }
-                // 歌词时间以引擎实际落点为唯一真相：无论 seek 是正常
-                // 落地还是失败兜底，都在这里清掉乐观锚点并按引擎
-                // 当前时间重新锚定，声音与歌词从同一位置出发。
-                let landed = self.engine.currentTime().seconds
-                if landed.isFinite {
-                    self.lyricSeekTarget = nil
-                    self.progress = landed
-                    self.lyricSeekRevision &+= 1
-                    self.beginSeekVerification(landed: landed)
-                    self.persistPosition(landed)
-                }
-                self.updateSystemLyric()
-                // 系统面与歌词同锚：歌词行未变化时 updateSystemLyric
-                // 不发布，锚点必须在这里无条件纠正到落点。
-                self.reanchorSystemSurfaces(landed: self.livePlaybackTime)
-            }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                // 等条目就绪再 seek：就绪前的 seek 要等范围请求与解码
-                // 就位，回调可能数秒不来。最多等 3 秒，超时也照常 seek
-                //（AVPlayer 会排队执行）。
-                let readyDeadline = Date().addingTimeInterval(3)
-                while item.status == .unknown, Date() < readyDeadline,
-                      generation == self.resolveGeneration,
-                      self.engine.currentItem === item {
-                    try? await Task.sleep(for: .milliseconds(50))
-                }
-                guard generation == self.resolveGeneration,
-                      self.engine.currentItem === item else { return }
-                guard item.status != .failed else {
-                    // 条目已失败：放声走失败换源通路，续播窗口必须退出，
-                    // 否则歌词锚点会一直卡在恢复位置。
-                    beginPlayback()
-                    return
-                }
-                // @MainActor is load-bearing: a local async function
-                // does NOT inherit the enclosing Task's isolation, so
-                // without it this runs on the cooperative pool and
-                // assumeIsolated traps (build #67 launch crash).
-                // Isolated to the main actor, the continuation body
-                // runs synchronously on the main executor before
-                // suspending, which is what makes assumeIsolated
-                // sound here. The seek completion resumes the
-                // continuation (thread-safe); the awaiting task then
-                // continues on the main actor.
-                @MainActor
-                func seekOnce(tolerance: CMTime) async -> Bool {
-                    await withCheckedContinuation { continuation in
-                        MainActor.assumeIsolated {
-                            self.engine.seek(
-                                to: CMTime(seconds: seekPosition, preferredTimescale: 600),
-                                toleranceBefore: tolerance, toleranceAfter: tolerance
-                            ) { finished in
-                                continuation.resume(returning: finished)
-                            }
-                        }
-                    }
-                }
-                let smallTolerance = CMTime(seconds: 0.1, preferredTimescale: 600)
-                var landedOK = await seekOnce(tolerance: smallTolerance)
-                guard generation == self.resolveGeneration,
-                      self.engine.currentItem === item else { return }
-                if !landedOK {
-                    // seek 被打断：条目已就绪，零容差重试一次。
-                    landedOK = await seekOnce(tolerance: .zero)
-                    guard generation == self.resolveGeneration,
-                          self.engine.currentItem === item else { return }
-                }
-                beginPlayback()
-                if !landedOK {
-                    // 两次 seek 都没落地：已按引擎实际位置放声并锚定
-                    // 歌词（音画同步），再走普通 seek 通路把位置纠正到
-                    // 恢复点，落地后由 drainSeek 再次以实际位置锚定。
-                    self.seek(to: seekPosition)
-                }
-            }
-        } else {
-            // Pure online streaming: start as soon as the first data arrives instead of
-            // waiting for AVPlayer to buffer ahead; nothing is written to disk.
-            engine.automaticallyWaitsToMinimizeStalling = false
-            fadeTask?.cancel()
-            // During a transition overlap the automation owns
-            // the gain (attach already applied the home gain);
-            // the entry fade-in must not fight it.
-            if fadeEnabled, !transitionOwnsGain { engine.volume = 0 }
-            engine.playImmediately(atRate: playbackRate)
-            if !transitionOwnsGain {
-                fadeVolume(to: chainRestingGain,
-                           duration: startTransitionEntry ? 0.8 : 0.6,
-                           curve: startTransitionEntry
-                               ? AutoMixSettingsStore.shared.values.fadeCurve
-                               : nil)
-            }
-        }
-        isPlaying = true
-        // 条目就绪前排队的 seek 回调（无条目时 seek 记下的）在放声时执行完，
-        // 避免调用方的抑制状态一直挂着。
-        if !queuedSeekCompletions.isEmpty {
-            let completions = queuedSeekCompletions
-            queuedSeekCompletions = []
-            completions.forEach { $0() }
-        }
-        observePlaybackFailure(track: track, item: item, url: url, generation: generation)
-        return item
-    }
-
-    /// Resolves one track's stream URL and served-quality facts.
-    /// Shared by normal starts (`resolveAndLoad`) and the background
-    /// handoff pre-resolve, so both run one resolution path and the
-    /// pre-resolve cache is the only extra state. `announce` gates
-    /// user-facing toasts: a silent pre-resolve collects them into
-    /// `ResolvedStream.notices` for replay at consumption.
-    /// `isStillValid` replaces the resolve-generation checks: a
-    /// normal start passes its generation, a pre-resolve passes its
-    /// target key.
-    private func resolveStream(for track: Track, requestedQuality: AudioQuality,
-                               announce: Bool,
-                               isStillValid: @MainActor () -> Bool) async -> StreamResolution {
-        guard !Task.isCancelled, isStillValid() else { return .superseded }
-        var notices: [String] = []
-        func notice(_ text: String) {
-            if announce { FeedbackCenter.shared.show(text, kind: .info) } else { notices.append(text) }
-        }
-        // 同一首歌 30 秒内被反复解析时强制停下：试听/解密每次都是新地址，URL 去重会失效。
-        let burstKey = track.playbackKey
-        let burstNow = Date()
-        var recentResolves = resolveBursts[burstKey] ?? []
-        recentResolves.removeAll { burstNow.timeIntervalSince($0) > 30 }
-        recentResolves.append(burstNow)
-        resolveBursts[burstKey] = recentResolves
-        if resolveBursts.count > 50 {
-            resolveBursts = resolveBursts.filter { _, stamps in
-                stamps.contains { burstNow.timeIntervalSince($0) <= 30 }
-            }
-        }
-        // 突发守卫只拦联网解析：本地下载/音乐缓存命中
-        // 是廉价路径，不计入也不被拦（build131 复核
-        // P2-2）；执法点在下方联网分支入口，本地命中
-        // 时撤回本次时间戳。
-        let quality = requestedQuality.rawValue
-#if os(macOS)
-        let isLXCatalogTrack = track.source != nil
-#endif
-        var resolvedURL: URL?
-        var servedByLXQuality: String?
-        /// The tier label exactly as the LX source returned it, and
-        /// the tier measured from the file header during
-        /// resolution. The badge publishes the measured tier as
-        /// soon as it exists instead of repeating the label until
-        /// the post-play probe settles.
-        var servedByLXProviderLabel: String?
-        var servedByLXMeasuredTier: String?
-        var servedBySourceLabel: String?
-        var servedByPlatform: String?
-#if os(macOS)
-        var data: SongURLData?
-#endif
-
-#if os(iOS)
-        // Prefer a matching account source in automatic mode. If it fails,
-        // automatic mode falls back to the enabled LX sources.
-        if let local = DownloadManager.shared.record(for: track),
-           FileManager.default.fileExists(atPath: local.fileURL.path) {
-            resolveBursts[burstKey]?.removeLast()
-            resolvedURL = local.fileURL
-            servedByLXQuality = local.quality
-            servedByLXMeasuredTier = local.quality
-            servedBySourceLabel = "本地下载"
-        } else if let cached = await MusicCacheManager.shared.entry(
-            for: track, requestedQuality: requestedQuality),
-            !(playbackRejects[track.playbackKey]?.contains(
-                MusicCacheManager.shared.fileURL(for: cached).absoluteString) ?? false),
-            !(previewRejects[track.playbackKey]?.contains(
-                MusicCacheManager.shared.fileURL(for: cached).absoluteString) ?? false),
-            SettingsManager.shared.playbackSourceMode != .official
-                || (cached.sourceLabel?.contains("官方") ?? false) {
-            // 音乐缓存命中（build131）：同音质重播直接播本地
-            // 文件，不再联网解析；条目已通过可播放校验。
-            // 若该文件刚在播放中失败被拒、或被判试听片段，
-            // 本轮跳过缓存走重新解析，避免坏文件/短片段
-            // 反复命中。账号模式只命中官方来源的缓存，
-            // 不静默播三方源缓存文件（复核 P1-2/P2-3）。
-            resolveBursts[burstKey]?.removeLast()
-            await MusicCacheManager.shared.markPlayed(cached)
-            resolvedURL = MusicCacheManager.shared.fileURL(for: cached)
-            servedByLXQuality = cached.servedQuality
-                ?? AudioQuality(rawValue: cached.quality)?.lxType
-            servedByLXProviderLabel = cached.providerLabel
-            servedBySourceLabel = "音乐缓存"
-            servedByPlatform = cached.platform
-        } else {
-            if recentResolves.count > 6 {
-                return .burstBlocked(count: recentResolves.count)
-            }
-            let sourceValue = (track.source ?? track.sourceMetadata["source"] ?? "")
-                .lowercased()
-            let isNativeNetease = sourceValue.isEmpty || ["wy", "163", "netease",
-                                                           "neteasecloudmusic", "cloudmusic"].contains(sourceValue)
-            let isQQMusic = ["tx", "qq", "qqmusic", "qq-music"].contains(sourceValue)
-            let playbackMode = SettingsManager.shared.playbackSourceMode
-            let hasOfficialAccount = (isNativeNetease && MeloXNeteaseDirectClient.shared.isLoggedIn)
-                || (isQQMusic && QQMusicSessionStore.shared.isLoggedIn)
-            let hasLXSource = !LXSourceStore.shared.playbackSources.isEmpty
-            // Search-only sources (kg/kw, plus legacy
-            // am/dz/ytm stored tracks, build132) resolve
-            // through the script-free direct-link /
-            // cross-match / preview chain in
-            // LXUserAPIService, so they must not be stopped
-            // here for lacking an LX script or an official
-            // account.
-            let isSearchSourceTrack = ["kg", "kugou", "kw", "kuwo",
-                                       "am", "apple", "applemusic", "apple-music",
-                                       "dz", "deezer",
-                                       "ytm", "youtube", "youtube-music",
-                                       "youtubemusic"].contains(sourceValue)
-            // Automatic mode with an enabled LX source goes to the source first (one fast request); the account is
-            // only the fallback. Probing the account first cost seconds and often could not deliver the top tiers.
-            let thirdPartyFirst = playbackMode == .automatic && hasLXSource
-            // Non-official modes also pass without an LX
-            // script or account (build131 review P1-A
-            // residual): aggregate representatives are
-            // usually wy/tx, and resolveMusicURL's tail
-            // (anonymous Kugou/Kuwo cross-match, then a
-            // labelled preview) can still play them.
-            // Official mode keeps the login prompt.
-            guard hasLXSource || isSearchSourceTrack
-                || playbackMode != .official
-                || hasOfficialAccount else {
-                return .noSourceAvailable
-            }
-            // 自动模式：账号只能给出比所选音质低的档位（例如非会员选了环绕声 / 母带，只拿到 320k）时，
-            // 先记下账号的结果，再向三方音源要所选音质；三方没有更好的才用回账号的结果。
-            var officialFallback: OfficialAudio?
-            if playbackMode != .thirdParty, hasOfficialAccount, !thirdPartyFirst,
-               let official = await resolveOfficialAudio(
-                for: track, quality: requestedQuality
-               ) {
-                resolvedURL = official.url
-                servedByLXQuality = official.quality
-                servedBySourceLabel = official.sourceLabel
-                if playbackMode == .automatic, hasLXSource,
-                   let servedRank = Self.qualityRank(official.quality),
-                   let wantedRank = Self.qualityRank(requestedQuality.lxType), servedRank > wantedRank {
-                    officialFallback = official
-                    resolvedURL = nil
-                }
-            }
-
-            // Account-only mode normally never leaves the account. A free account playing a
-            // VIP song may opt in (Settings) to a third-party source, with a notice.
-            let isVIPSong = track.isVIP || track.fee == 4
-            let accountIsVIP = isNativeNetease ? AccountStore.shared.hasActiveVIP
-                : (isQQMusic ? (QQMusicSessionStore.shared.isVIP == true) : false)
-            let vipFallbackAllowed = playbackMode == .official && resolvedURL == nil && isVIPSong
-                && !accountIsVIP && hasLXSource
-                && UserDefaults.standard.bool(forKey: "moumusic.vipThirdPartyFallback")
-            if vipFallbackAllowed {
-                notice("当前账号不是会员，正在使用第三方音源播放会员歌曲")
-            } else if resolvedURL == nil, playbackMode == .official, isVIPSong, !accountIsVIP,
-                      !isSearchSourceTrack {
-                notice("会员歌曲需要会员账号；可在设置里开启「账号模式下用第三方音源播放会员歌曲」")
-            }
-
-            // Search-source tracks (kg/kw/am/dz/ytm) have no
-            // account route, so they enter the script-free
-            // direct-link / cross-match / preview chain in
-            // LXUserAPIService even without an LX script and
-            // even in official mode (build131 review P1-A).
-            if resolvedURL == nil,
-               (playbackMode != .official || vipFallbackAllowed || isSearchSourceTrack),
-               (hasLXSource || isSearchSourceTrack || playbackMode != .official) {
-            do {
-                var resolved: LXUserAPIService.ResolvedURL?
-                var lastError: Error?
-                var rejectedPreviewURLs = previewRejects[track.playbackKey] ?? []
-                rejectedPreviewURLs.formUnion(playbackRejects[track.playbackKey] ?? [])
-                // A signed source URL can expire or fail once while the
-                // provider is waking up. Retry the same track once before
-                // reporting a playback failure; advancing the queue here
-                // would make an intermittent QQ result look like a wrong song.
-                // A few third-party endpoints return a 30-second audition
-                // URL even when asked for Atmos/Master. Probe the resulting
-                // asset before handing it to AVPlayer, then ask the remaining
-                // enabled source candidates for a full-length stream.
-                let lxStartedAt = Date()
-                for attempt in 0..<4 {
-                    guard !Task.isCancelled, isStillValid() else { return .superseded }
-                    do {
-                        let candidate = try await LXUserAPIService.shared.resolveMusicURL(
-                            for: track,
-                            quality: quality,
-                            excludingURLs: rejectedPreviewURLs,
-                            forceThirdParty: vipFallbackAllowed
-                        )
-                        // Preview clips are caught after playback starts (see the duration check below), not by a
-                        // network probe that used to delay every start by up to 4 s.
-                        resolved = candidate
-                        break
-                    } catch {
-                        lastError = error
-                        // Each LX resolve is already budget-capped;
-                        // when two slow attempts both failed, more
-                        // retries only stall the handoff (or the
-                        // skip) before the official rescue / failure
-                        // path runs. Fast failures keep the full
-                        // retry count (provider waking up).
-                        if attempt >= 1, Date().timeIntervalSince(lxStartedAt) > 10 {
-                            break
-                        }
-                        if attempt < 3 {
-                            try? await Task.sleep(for: .milliseconds(350))
-                        }
-                    }
-                }
-                guard let resolved else {
-                    throw lastError ?? LXUserAPIService.LXError.resolveFailed([])
-                }
-                resolvedURL = resolved.url
-                servedByLXQuality = resolved.quality
-                servedByLXProviderLabel = resolved.providerLabel
-                servedByLXMeasuredTier = resolved.measuredQuality
-                servedBySourceLabel = "LX 第三方音源"
-                servedByPlatform = resolved.platform
-                if let officialFallback,
-                   let officialRank = Self.qualityRank(officialFallback.quality),
-                   let thirdRank = Self.qualityRank(resolved.quality), thirdRank >= officialRank {
-                    // The third-party source did not beat the account's tier: keep the account stream.
-                    resolvedURL = officialFallback.url
-                    servedByLXQuality = officialFallback.quality
-                    servedByLXProviderLabel = nil
-                    servedByLXMeasuredTier = nil
-                    servedBySourceLabel = officialFallback.sourceLabel
-                    servedByPlatform = nil
-                }
-                // Only the account-mode fallback is worth a notice: with a third-party source chosen
-                // on purpose, "会员歌曲将通过第三方音源播放" is just noise.
-                if vipFallbackAllowed, track.isVIP,
-                   UserDefaults.standard.object(forKey: "moumusic.vipReminder") as? Bool ?? true {
-                    notice("会员歌曲，已通过第三方音源播放")
-                }
-            } catch {
-                guard !Task.isCancelled, isStillValid() else { return .superseded }
-                var rescue = officialFallback
-                if rescue == nil, thirdPartyFirst, hasOfficialAccount {
-                    rescue = await resolveOfficialAudio(for: track, quality: requestedQuality)
-                }
-                if let officialFallback = rescue {
-                    // Nothing better than the account's own tier was found: play that.
-                    resolvedURL = officialFallback.url
-                    servedByLXQuality = officialFallback.quality
-                    servedBySourceLabel = officialFallback.sourceLabel
-                } else {
-                    // The caller decides what a source-level error
-                    // means: a manual start stops on this song so
-                    // the user can read the real error, a background
-                    // handoff retries once and then skips.
-                    return .failed(error)
-                }
-            }
-            }
-        }
-#else
-        if recentResolves.count > 6 {
-            return .burstBlocked(count: recentResolves.count)
-        }
-        if resolvedURL == nil, !isLXCatalogTrack {
-            // MeloX playback chain: requested tier first, then lower tiers,
-            // skipping tiers the song has no file for; signed-out playback
-            // falls back to the official outer link inside the chain.
-            data = try? await NeteaseAPI.officialPlaybackURL(
-                for: track, quality: requestedQuality
-            )
-            if let urlString = data?.url {
-                resolvedURL = URL(string: urlString.replacingOccurrences(of: "http://", with: "https://"))
-            }
-        }
-        guard isStillValid() else { return .superseded }
-
-        // Keep the legacy desktop-only fallback isolated from iOS. iOS must
-        // never silently turn a failed source request into another URL.
-        if resolvedURL == nil || data?.freeTrialInfo != nil, SettingsManager.shared.enableUnblock {
-            if let unblocked = await UnblockService.resolve(track) {
-                guard isStillValid() else { return .superseded }
-                resolvedURL = unblocked.url
-                unblockSource = unblocked.source
-                data = nil
-                notice(String(localized: "已使用第三方音源：\(unblocked.source)"))
-            }
-        }
-#endif
-
-        guard isStillValid() else { return .superseded }
-
-        guard let url = resolvedURL else {
-            let reason = track.playability(privilege: nil,
-                                           isLoggedIn: AccountStore.shared.isLoggedIn,
-                                           vipType: AccountStore.shared.vipType).reason
-            let detail = reason ?? (lastOfficialFailure.isEmpty ? nil : "账号音源未返回完整音频（\(String(lastOfficialFailure.prefix(80)))）")
-            return .noURL(detail: detail)
-        }
-
-        var stream = ResolvedStream(
-            url: url,
-            servedQuality: servedByLXQuality,
-            providerLabel: servedByLXProviderLabel,
-            measuredTier: servedByLXMeasuredTier,
-            sourceLabel: servedBySourceLabel,
-            platform: servedByPlatform,
-            notices: notices
-        )
-#if os(macOS)
-        stream.trialInfo = data?.freeTrialInfo != nil
-        stream.durationMs = data?.time
-        stream.level = data?.level
-#endif
-        return .resolved(stream)
-    }
-
-    private func resolveAndLoad(_ track: Track, generation: Int,
-                                requestedQuality: AudioQuality) async {
-        guard !Task.isCancelled, generation == resolveGeneration else { return }
-        // 每次重新解析都从「未在续播窗口」开始，避免上一次失败的 seek 让标志位卡住。
-        isRestoringSeek = false
-        let resolveStartedAt = Date()
-        // The loading state raised in startPlaying clears on any
-        // exit that did not start playback; once an item is live
-        // the position tick owns `isBuffering`.
-        var didStartPlayback = false
-        defer {
-            if generation == resolveGeneration, !didStartPlayback {
-                isBuffering = false
-            }
-        }
-
-        // 曲末衔接：上一首结束前已预解析好的地址直接取用，不等结束
-        // 事件后才联网解析（后台联网易被系统挂起）。预解析正在进行
-        // 时等它完成取用成果，同一首歌不解析两遍。
-        var consumed: ConsumedPrepared?
-        if let prepared = consumePreparedNext(for: track, requestedQuality: requestedQuality) {
-            consumed = prepared
-        } else if preResolveTargetKey == track.playbackKey, let task = preResolveTask {
-            await task.value
-            guard !Task.isCancelled, generation == resolveGeneration else { return }
-            consumed = consumePreparedNext(for: track, requestedQuality: requestedQuality)
-        }
-
-        let stream: ResolvedStream
-        if let consumed {
-            stream = consumed.stream
-            for notice in stream.notices { FeedbackCenter.shared.show(notice, kind: .info) }
-        } else {
-            let resolution = await resolveStream(
-                for: track, requestedQuality: requestedQuality, announce: true
-            ) { [weak self] in
-                self?.resolveGeneration == generation
-            }
-            guard generation == resolveGeneration else { return }
-            switch resolution {
-            case .superseded:
-                return
-            case .burstBlocked(let count):
-                if currentStartWasAutoAdvance {
-                    skipAfterHandoffFailure(track: track, reason: "30 秒内反复解析 \(count) 次")
-                } else {
-                    DiagnosticLogStore.shared.append(
-                        level: .error, category: "播放音源",
-                        message: "《\(track.name)》30 秒内反复解析 \(count) 次，已停止自动换源",
-                        detail: "试听/解密地址每次都不同，URL 去重失效；请检查音源或稍后手动重播。"
-                    )
-                    FeedbackCenter.shared.show("音源反复返回试听片段，已停止自动换源", kind: .failure)
-                    stopAfterPlaybackFailure()
-                }
-                return
-            case .noSourceAvailable:
-                if currentStartWasAutoAdvance {
-                    skipAfterHandoffFailure(track: track, reason: "没有可用的播放音源")
-                } else {
-                    FeedbackCenter.shared.show("请先登录账号或在设置 → LX 音源中选择播放音源", kind: .failure)
-                    stopAfterPlaybackFailure()
-                }
-                return
-            case .failed(let error):
-                // 衔接失败先重试一次（同一首歌重新解析），仍失败才
-                // 跳下一首；手动播放保持原行为：停在当前歌并报错，
-                // 让用户能看清音源错误。
-                if currentStartWasAutoAdvance, autoAdvanceRetriesUsed == 0 {
-                    autoAdvanceRetriesUsed = 1
-                    DiagnosticLogStore.shared.append(
-                        level: .warning, category: "后台衔接",
-                        message: "衔接解析失败，重试一次",
-                        detail: "《\(track.name)》：\(error.localizedDescription)")
-                    await resolveAndLoad(track, generation: generation,
-                                         requestedQuality: requestedQuality)
-                    return
-                }
-                if currentStartWasAutoAdvance {
-                    skipAfterHandoffFailure(track: track, reason: error.localizedDescription)
-                } else {
-                    consecutiveFailures += 1
-                    DiagnosticLogStore.shared.append(
-                        level: .error, category: "Playback",
-                        message: "播放失败", detail: error.localizedDescription)
-                    FeedbackCenter.shared.show("《\(track.name)》播放失败：\(error.localizedDescription)", kind: .failure)
-                    stopAfterPlaybackFailure()
-                }
-                return
-            case .noURL(let detail):
-                consecutiveFailures += 1
-                FeedbackCenter.shared.show(String(localized: "《\(track.name)》无法播放\(detail.map { "：\($0)" } ?? "")"), kind: .failure)
-                if consecutiveFailures < 5 {
-                    if currentStartWasAutoAdvance {
-                        DiagnosticLogStore.shared.append(
-                            level: .warning, category: "后台衔接",
-                            message: "衔接无可用地址，跳下一首",
-                            detail: "《\(track.name)》\(detail.map { "：\($0)" } ?? "")")
-                    }
-                    advanceToNext(userInitiated: false)
-                } else {
-                    stopAfterPlaybackFailure()
-                }
-                return
-            case .resolved(let resolved):
-                stream = resolved
-            }
-        }
-
-        consecutiveFailures = 0
-        let url = stream.url
-        let servedByLXQuality = stream.servedQuality
-        let servedByLXProviderLabel = stream.providerLabel
-        let servedByLXMeasuredTier = stream.measuredTier
-        let servedBySourceLabel = stream.sourceLabel
-        let servedByPlatform = stream.platform
-#if os(iOS)
-        currentResolvedURL = url
-#endif
-#if os(iOS)
-        // Do not publish the requested/provider-advertised tier yet.  Some
-        // sources return an Atmos/Master capability label for a URL that is
-        // actually ordinary Hi-Res or even 320K.  The badge stays at
-        // 检测中 (cleared in startPlaying) until the interim publish
-        // below, and receives the verified result after AVFoundation
-        // has loaded the audio track.
-        servedSourceLabel = servedBySourceLabel
-#else
-        publishServedQuality(displayRaw: servedByLXQuality ?? stream.level,
-                             providerLabel: servedByLXProviderLabel ?? servedByLXQuality ?? stream.level,
-                             measuredTier: servedByLXMeasuredTier,
-                             basis: servedByLXMeasuredTier != nil ? "解析时文件头实测" : "音源返回标签（macOS 无文件实测）",
-                             for: track)
-        if stream.trialInfo {
-            isTrial = true
-            FeedbackCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"), kind: .info)
-        }
-#endif
-
-        // Resolve the asset's audio track before the item goes live: an audio mix
-        // attached after playback starts is silently ignored, so the spectrum tap
-        // has to be spliced in here or not at all. Sources that refuse byte-range
-        // requests never resolve a track — those play untapped and the UI falls
-        // back to its decorative animation.
-        // A handoff-prepared asset has already loaded its tracks and
-        // warmed the connection; reuse it instead of starting cold.
-        // Precise timing only for MP3 (VBR seeks otherwise land on an estimated byte offset and the
-        // lyrics drift); on other remote formats it makes AVPlayer scan the stream first, which froze
-        // loading and fast scrubbing.
-        let asset: AVURLAsset
-        if let consumedAsset = consumed?.asset {
-            asset = consumedAsset
-            if desiredBackend(for: track) == .avPlayer {
-                activeMirrorLoader = consumed?.mirrorLoader
-                activeMirrorEntryID = consumed?.mirrorEntryID
-            } else if let mirrorEntryID = consumed?.mirrorEntryID {
-                // Processing flipped to the engine chain after
-                // preparation: the engine reads the original
-                // URL, so the mirror would never fill. Retire
-                // it and let the slice fall back to the
-                // background download (review P2-5).
-                consumed?.mirrorLoader?.invalidate()
-                Task { await MusicCacheManager.shared.abandonMirror(entryID: mirrorEntryID) }
-            }
-        } else if desiredBackend(for: track) == .avPlayer,
-                  let mirrored = await makeMirroredAsset(
-                      track: track, url: url,
-                      requestedQuality: requestedQuality, stream: stream) {
-            asset = mirrored.asset
-            activeMirrorLoader = mirrored.loader
-            activeMirrorEntryID = mirrored.entryID
-        } else {
-            asset = Self.needsPreciseTiming(url)
-                ? AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-                : AVURLAsset(url: url)
-        }
-        // Start streaming immediately: AVPlayer buffers while it plays. The audio track is
-        // probed in the background afterwards (spectrum tap + verified quality) instead of
-        // delaying the first sound.
-        guard generation == resolveGeneration else {
-            // Superseded while the mirror session began: do
-            // not leave it downloading for a skipped track.
-            retireActiveMirror()
-            return
-        }
-
-#if os(iOS)
-        // Interim badge: when resolution already measured the
-        // file header, the verified tier shows immediately — the
-        // badge never repeats a label the file contradicted.
-        // Otherwise the provider label shows, normalized, until
-        // the stream measurement settles; semantic tiers (Master /
-        // Atmos / Hi-Res …) and unmappable labels stay at 检测中 —
-        // verifiedServedQuality withholds them, and canonicalization
-        // drops "unknown" — so the badge never repeats a capability
-        // claim the file has not backed yet.
-        let interimDisplay = servedByLXMeasuredTier != nil
-            ? servedByLXQuality
-            : verifiedServedQuality(
-                providerQuality: servedByLXQuality,
-                audioTrack: nil
-            )
-        if servedByLXQuality?.lowercased() == "preview" {
-            isTrial = true
-            FeedbackCenter.shared.show(String(localized: "未找到完整音源，当前为 30 秒试听片段"), kind: .info)
-        }
-        publishServedQuality(
-            displayRaw: interimDisplay,
-            providerLabel: servedByLXProviderLabel ?? servedByLXQuality,
-            measuredTier: servedByLXMeasuredTier,
-            basis: servedByLXMeasuredTier != nil
-                ? "解析时文件头实测"
-                : (Self.canonicalQualityType(interimDisplay) == nil && servedByLXQuality != nil
-                    ? "音源返回语义档位或不明标签，待文件实测确认，先显示检测中"
-                    : "音源返回标签（待文件实测）"),
-            for: track)
-#endif
-
-        let item: AVPlayerItem?
-#if os(iOS)
-        if desiredBackend(for: track) == .engine {
-            // Processing is on: the engine chain decodes this URL at
-            // the tier the source served — no 320k cap. Quality
-            // measurement below still runs against the asset.
-            item = nil
-            let seekPosition = pendingSeek
-            pendingSeek = nil
-            loadEngineChain(track: track, url: url, generation: generation,
-                            startAt: seekPosition ?? 0, autoplay: true,
-                            fadeIn: seekPosition == nil || startTransitionEntry)
-            isPlaying = true
-        } else {
-            item = startAVPlayerItem(track: track, url: url, asset: asset, generation: generation,
-                                     standbyBufferedSeconds: consumed?.standbyBufferedSeconds)
-        }
-#else
-        item = startAVPlayerItem(track: track, url: url, asset: asset, generation: generation,
-                                 standbyBufferedSeconds: consumed?.standbyBufferedSeconds)
-#endif
-        didStartPlayback = true
-
-#if os(iOS)
-        // 音乐缓存落盘（build131）：起播成功后后台下载同一
-        // 直链文件进音乐缓存，同音质重播命中本地文件。试听
-        // 片段不缓存；下载歌曲与缓存命中都是本地文件 URL，
-        // 天然跳过。写入失败静默，下次重播重新解析。
-        if !url.isFileURL, servedByLXQuality?.lowercased() != "preview" {
-            let mirrorEntryID = activeMirrorEntryID
-            let cacheTrack = track
-            let cacheURL = url
-            let cacheRequestedQuality = requestedQuality
-            let cacheServedQuality = servedByLXQuality
-            let cacheProviderLabel = servedByLXProviderLabel
-            let cacheSourceLabel = servedBySourceLabel
-            let cachePlatform = servedByPlatform
-            // 切歌分片（#138 P8）：缓存落盘延后到出声
-            // 后分片执行，不与起播缓冲抢带宽；快速连
-            // 切时已被切走的曲目不再落盘（下次播放
-            // 重新缓存），落盘内容与失败口径不变。
-            Task(priority: .utility) { [weak self] in
-                try? await Task.sleep(for: TrackChangeSlice.musicCache)
-                guard !Task.isCancelled, let self,
-                      generation == self.resolveGeneration else { return }
-                // Byte mirror active (Coda borrow #8): the
-                // stream's own bytes are the cache write, so
-                // the slice only marks the fallback point.
-                if let mirrorEntryID {
-                    await MusicCacheManager.shared.mirrorSlicePassed(entryID: mirrorEntryID)
-                    return
-                }
-                await MusicCacheManager.shared.cacheStream(
-                    track: cacheTrack,
-                    requestedQuality: cacheRequestedQuality,
-                    streamURL: cacheURL,
-                    servedQuality: cacheServedQuality,
-                    providerLabel: cacheProviderLabel,
-                    sourceLabel: cacheSourceLabel,
-                    platform: cachePlatform)
-            }
-        }
-#endif
-
-        let providerQualitySnapshot = servedByLXProviderLabel ?? servedByLXQuality
-        let resolveMeasuredSnapshot = servedByLXMeasuredTier
-        let sourceLabelSnapshot = servedBySourceLabel
-        let servedPlatformSnapshot = servedByPlatform
-        let resolveSeconds = Date().timeIntervalSince(resolveStartedAt)
-        let urlHost = url.host ?? "-"
-        let urlExtension = url.pathExtension.isEmpty ? "-" : url.pathExtension.lowercased()
-        Task { [weak self, weak item] in
-            guard let self else { return }
-            let probed = await self.loadAudioTrack(from: asset, timeout: 6)
-            guard generation == self.resolveGeneration,
-                  self.currentTrack?.playbackKey == track.playbackKey else { return }
-#if os(iOS)
-            // The label comes from the stream itself: codec, sample rate, channel count and data rate of
-            // the track AVFoundation decodes. A tier the source claims is only shown when those facts
-            // support it; when the track cannot be read at all the source's own label stays (unverified).
-            let measured = await Self.measuredQuality(claimed: providerQualitySnapshot, track: probed)
-            // AVFoundation often cannot read a streamed FLAC in time: then read the file header itself.
-            // The header measurement taken during resolution is the
-            // same evidence, so it stands when a re-probe fails.
-            let fileTier: String?
-            let fileUnreachable: Bool
-            if measured == nil {
-                switch await RemoteAudioInspector.measure(of: url, duration: track.duration) {
-                case .tier(let tier):
-                    fileTier = tier
-                    fileUnreachable = false
-                case .unreachable:
-                    // The head probe proved the link itself dead:
-                    // the resolve-time snapshot came from that
-                    // same link, so it no longer counts as file
-                    // evidence. Playback failure handling owns
-                    // the re-resolve; the badge falls through to
-                    // URL inference / provider label.
-                    fileTier = nil
-                    fileUnreachable = true
-                case .inconclusive:
-                    fileTier = resolveMeasuredSnapshot
-                    fileUnreachable = false
-                }
-            } else {
-                fileTier = nil
-                fileUnreachable = false
-            }
-            // When the file cannot be measured and the source gave no label, the file name still says a lot (QQ
-            // prefixes every tier, .flac is lossless).
-            let providerUnknown = providerQualitySnapshot == nil || AudioQuality.isUnknownResolvedQuality(providerQualitySnapshot ?? "")
-            let urlTier = providerUnknown ? Self.tierFromURL(url) : nil
-            let shown = measured ?? fileTier ?? urlTier ?? providerQualitySnapshot
-            guard generation == self.resolveGeneration,
-                  self.currentTrack?.playbackKey == track.playbackKey else { return }
-            // Which evidence decided the displayed tier, so a wrong
-            // label can be traced to probe vs header vs source label.
-            let shownBasis: String = {
-                if measured != nil { return "音频轨道实测" }
-                if fileTier != nil { return "文件头实测" }
-                if fileUnreachable { return "文件头实测确认地址不可达（显示沿用地址推断/音源标签）" }
-                if urlTier != nil { return "地址文件名推断（音源未返回标签）" }
-                if providerQualitySnapshot != nil { return "音源返回标签（文件未测出码率，不按 128k 处理）" }
-                return "无可用证据"
-            }()
-            // Settled badge truth: measured tier wins, then the file
-            // header, then URL inference, then the provider label —
-            // normalized in one place so the badge, hint, downgrade
-            //判定 and log all read the same tier.
-            self.publishServedQuality(displayRaw: shown,
-                                      providerLabel: providerQualitySnapshot,
-                                      measuredTier: measured ?? fileTier,
-                                      basis: shownBasis,
-                                      for: track)
-            let canonicalShown = Self.canonicalQualityType(shown)
-            // One log entry per played song: what was asked, what the source said, what the file really is.
-            let facts: StreamFacts? = await {
-                guard let probed else { return nil }
-                return await Self.streamFacts(of: probed)
-            }()
-            func fourCC(_ value: UInt32) -> String {
-                let bytes = [24, 16, 8, 0].map { UInt8((value >> UInt32($0)) & 0xFF) }
-                let text = String(bytes: bytes, encoding: .ascii) ?? ""
-                return text.trimmingCharacters(in: .whitespaces).isEmpty ? String(value) : text
-            }
-            let factsLine = facts.map {
-                // A 0 kbps reading means AVFoundation could not estimate
-                // the data rate at all — say so instead of logging a
-                // fake "0 kbps" measurement.
-                let rateLine = $0.bitrate > 0 ? "\(Int($0.bitrate / 1000)) kbps" : "码率未读到"
-                return "\(fourCC($0.format)) · \(Int($0.sampleRate)) Hz · \($0.bits > 0 ? "\($0.bits) bit · " : "")\($0.channels) 声道 · \(rateLine)"
-            } ?? "无法读取（沿用音源标签）"
-            let requestedLabel = requestedQuality.platformLabel(track.source)
-            // Rank and label from the canonical tier: a provider
-            // vocabulary the LX initializer cannot read (NetEase
-            // levels, bitrate labels) must not silently disable the
-            // downgrade判定 or leak raw text into the toast.
-            let usedLabel = canonicalShown.flatMap(AudioQuality.init(lxType:))?.platformLabel(track.source) ?? "未知"
-            let wasDowngraded: Bool = {
-                guard let wantedRank = Self.qualityRank(requestedQuality.lxType),
-                      let gotRank = Self.qualityRank(canonicalShown) else { return false }
-                return gotRank > wantedRank
-            }()
-            // Compat-fallback cap: the request snapshot is already
-            // capped, so wasDowngraded stays false while the badge
-            // (320k) differs from the selection. Compare against the
-            // selection snapshot to name the cap explicitly.
-            let selectionTierSnapshot = self.qualitySelectionTier ?? requestedQuality
-            let cappedDowngrade: Bool = {
-                guard self.qualityCappedForProcessing,
-                      let selectionRank = Self.qualityRank(selectionTierSnapshot.lxType),
-                      let gotRank = Self.qualityRank(canonicalShown) else { return false }
-                return gotRank > selectionRank
-            }()
-            // A played file that is longer / shorter than the catalogue entry is another version of the song:
-            // lyrics written for the original then run early or late. Say so in the log.
-            let audioSeconds = (try? await asset.load(.duration))?.seconds ?? 0
-            let audioLengthLine: String = {
-                guard audioSeconds.isFinite, audioSeconds > 0 else { return "时长：音频未读到" }
-                let catalogue = track.duration
-                let gap = catalogue > 0 ? audioSeconds - catalogue : 0
-                let note = abs(gap) > 2.5 ? "（相差 \(String(format: "%+.1f", gap)) 秒：可能是另一个版本，歌词可能对不上）" : ""
-                return String(format: "时长：音频 %.1f 秒 / 歌曲信息 %.1f 秒", audioSeconds, catalogue) + note
-            }()
-            let ownPlatform = (track.source ?? track.sourceMetadata["source"] ?? "wy").lowercased()
-            // A 30-second clip for a full-length song is a preview: remember the URL and resolve again.
-            // An intentional preview (served quality
-            // "preview", the AM/DZ fallback) is exempt:
-            // rejecting it would re-resolve three rounds
-            // and then blacklist the only playable URL.
-            if providerQualitySnapshot?.lowercased() != "preview",
-               audioSeconds.isFinite, audioSeconds > 0, audioSeconds <= 35, track.duration >= 60,
-               (self.previewRejects[track.playbackKey]?.count ?? 0) < 3 {
-                self.previewRejects[track.playbackKey, default: []].insert(url.absoluteString)
-                // 缓存文件被判试听：删条目，避免重播反复命中短片段（复核 P1-2）。
-                if url.isFileURL {
-                    Task { await MusicCacheManager.shared.removeEntry(forFileURL: url) }
-                }
-                DiagnosticLogStore.shared.append(
-                    level: .warning, category: "播放音源",
-                    message: "检测到试听片段，准备换源",
-                    detail: [
-                        "歌曲：\(track.name) · \(track.artistNames)",
-                        String(format: "音频实际时长：%.1f 秒", audioSeconds),
-                        "曲库时长：\(Int(track.duration)) 秒",
-                        "来源：\(sourceLabelSnapshot ?? "-")",
-                        "地址：\(urlHost) · .\(urlExtension)",
-                    ].joined(separator: "\n")
-                )
-                FeedbackCenter.shared.show("音源返回的是试听片段，正在换源重试", kind: .info)
-                self.startPlaying(track, indexUnchanged: true, resumeAt: nil, preserveTrackQualityOverride: true,
-                                  autoAdvance: self.currentStartWasAutoAdvance)
-                return
-            }
-            // The audio came from another platform and is not the same length as this song's own entry: lyrics from
-            // the song's platform are timed for a different cut. Take them from the platform that served the audio.
-            if let served = servedPlatformSnapshot, served != ownPlatform, audioSeconds.isFinite, audioSeconds > 0,
-               abs(audioSeconds - track.duration) > 0.25 {
-                Task { [weak self] in await self?.realignLyrics(for: track, servedPlatform: served, generation: generation) }
-            }
-            let platformNote: String = {
-                guard let served = servedPlatformSnapshot, served != ownPlatform else { return "" }
-                return "（这首歌在\(ownPlatform)没有该音质，音频取自 \(served) 平台的同一首歌）"
-            }()
-            // The facts/duration awaits above can outlive a track
-            // change: a stale settle must not log or toast for a song
-            // that is no longer playing (the badge publish above was
-            // already generation-guarded).
-            guard generation == self.resolveGeneration,
-                  self.currentTrack?.playbackKey == track.playbackKey else { return }
-            DiagnosticLogStore.shared.append(
-                level: (wasDowngraded || cappedDowngrade) ? .warning : .info,
-                category: "播放音质",
-                message: "\(track.name) → \(usedLabel)\(wasDowngraded ? "（已降级）" : (cappedDowngrade ? "（兼容模式封顶）" : ""))",
-                detail: [
-                    "歌曲：\(track.name) · \(track.artistNames)",
-                    "平台：\(track.source ?? "wy")　来源：\(sourceLabelSnapshot ?? "-")" + platformNote,
-                    "播放模式：\(SettingsManager.shared.playbackSourceMode.rawValue)",
-                    "所选音质：\(selectionTierSnapshot.displayName)（\(selectionTierSnapshot.lxType)）",
-                    "请求档：\(requestedLabel)（\(requestedQuality.lxType)）\(self.qualityCappedForProcessing ? "（兼容模式封顶）" : "")",
-                    "解析档（音源返回标签）：\(providerQualitySnapshot ?? "无")",
-                    "实测档：\(self.servedQualityMeasuredTier ?? "未测出")",
-                    "文件实测：\(factsLine)",
-                    "播放链：\(self.activeBackend == .engine ? "engine（AVAudioEngine 解码链）" : (self.qualityCappedForProcessing ? "player（兼容回退）" : "player"))",
-                    "文件头实测：\(fileTier ?? "无")",
-                    "判定依据：\(shownBasis)",
-                    "显示档（实际使用）：\(usedLabel)\(canonicalShown.map { "（\($0)）" } ?? "")",
-                    "地址：\(urlHost) · .\(urlExtension)",
-                    String(format: "解析耗时：%.2f 秒", resolveSeconds),
-                    audioLengthLine,
-                ].joined(separator: "\n")
-            )
-            // Notices compare against resolve-time snapshots, never
-            // the live selection: a source downgrade is measured
-            // against the requested tier, the processing cap against
-            // the selection snapshot. "音质降级时提示" in settings
-            // turns both toasts off (the log entry and the menu hint
-            // still say it).
-            // The compat-fallback cap already toasted at the moment
-            // the engine chain failed; the menu hint keeps explaining
-            // it here without a second toast.
-            let qualityNoticeEnabled = UserDefaults.standard.object(forKey: "moumusic.qualityDowngradeNotice") as? Bool ?? true
-            if wasDowngraded, qualityNoticeEnabled {
-                FeedbackCenter.shared.show("这首歌没有「\(requestedQuality.displayName)」音源（需歌曲本身提供且账号有对应会员），已按 \(usedLabel) 播放", kind: .info)
-            }
-#endif
-            // The spectrum tap also carries compat-mode processing:
-            // attach it only to plain stereo lossy streams (on lossless /
-            // hi-res / multichannel audio a tap can leave playback
-            // silent). With processing on, the engine chain is playing
-            // instead and taps its mixer, so there is no item to splice.
-            if let item, let probed, await Self.spectrumTapIsSafe(for: probed),
-               let mix = AudioSpectrum.shared.makeAudioMix(for: probed) {
-                item.audioMix = mix
-            }
-#if os(iOS)
-            // Processing may have flipped while the probe ran; make
-            // sure the playing chain still matches the desired one.
-            if generation == self.resolveGeneration {
-                self.reconcileProcessingBackend()
-            }
-#endif
-        }
-
-        beginListeningStart(track: track)
-#if os(iOS)
-        // Playback is live: warm the LX resolve cache for the
-        // next two queue entries, sliced after first audio
-        // (#138 P8) so the resolve races do not compete
-        // with the switch frame; both a manual skip and the
-        // 曲末 handoff preparation still find the direct
-        // link ready instead of resolving at the switch.
-        scheduleTrackChangePreResolves(generation: generation)
-#endif
-
-#if os(macOS)
-        if let time = stream.durationMs, time > 0 {
-            duration = TimeInterval(time) / 1000
-            NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
-        }
-#endif
-    }
-
-#if os(iOS)
-    /// Quality probing is a UI hint, not playback itself. A stalled account
-    /// endpoint must not keep the picker spinning for the full playback
-    /// timeout. All callers also cancel the losing task after the first result.
-    private nonisolated static func withQualityProbeTimeout<T: Sendable>(
-        operation: @escaping @Sendable () async -> T?
-    ) async -> T? {
-        await withTaskGroup(of: T?.self) { group in
-            // No timeout: quality detection simply waits for the source to answer.
-            group.addTask { await operation() }
-            let result = await group.next() ?? nil
-            group.cancelAll()
-            return result
-        }
-    }
-
-    /// Resolve a full-length provider URL using the account belonging to the
-    /// track's catalogue. The returned quality is the provider's response.
-    @ObservationIgnored private var lastOfficialFailure = ""
-
-    /// Position in the highest-to-lowest quality order (smaller = better); nil for unknown labels.
-    private static func qualityRank(_ lxType: String?) -> Int? {
-        guard let lxType, let quality = AudioQuality(lxType: lxType) else { return nil }
-        return AudioQuality.allCases.firstIndex(of: quality)
-    }
-
-    private func resolveOfficialAudio(for track: Track, quality: AudioQuality) async -> OfficialAudio? {
-        lastOfficialFailure = ""
-        let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
-        let requestedCandidates = qualityCandidates(startingAt: quality)
-
-        if source.isEmpty || ["wy", "163", "netease", "neteasecloudmusic", "cloudmusic"].contains(source),
-           MeloXNeteaseDirectClient.shared.isLoggedIn {
-            await AccountStore.shared.ensureVIPInfo()
-            // MeloX playback chain: the requested tier first, then lower
-            // tiers, skipping tiers the song's resource table rules out.
-            // A tier counts only with a complete (non-trial) URL, so a
-            // downgraded or preview answer never pre-empts the fallback
-            // sources; the served tier is labeled from the response.
-            do {
-                if let data = try await NeteaseAPI.officialPlaybackURL(
-                    for: track, quality: quality
-                ), let rawURL = data.url, let url = validAudioURL(rawURL) {
-                    guard data.time <= 0 || track.duration <= 0
-                        || TimeInterval(data.time) / 1000 >= max(45, track.duration * 0.65) else {
-                        lastOfficialFailure = "官方账号只返回试听片段（返回时长 \(data.time / 1000)s / 歌曲时长 \(Int(track.duration))s）"
-                        return nil
-                    }
-                    return OfficialAudio(
-                        url: url,
-                        quality: NeteaseAPI.officialQuality(for: data)?.lxType ?? "unknown",
-                        sourceLabel: "网易云官方账号音源"
-                    )
-                }
-                lastOfficialFailure = "官方账号没有返回可播放地址"
-            } catch {
-                lastOfficialFailure = error.localizedDescription
-            }
-            return nil
-        }
-
-        if ["tx", "qq", "qqmusic", "qq-music"].contains(source),
-           QQMusicSessionStore.shared.isLoggedIn,
-           let cookie = QQMusicSessionStore.shared.cookie {
-            let songMid = track.sourceMetadata["songmid"] ?? String(track.id)
-            let mediaMid = track.sourceMetadata["strMediaMid"]?.isEmpty == false
-                ? track.sourceMetadata["strMediaMid"]
-                : track.sourceMetadata["media_mid"]
-            var attempted = Set<String>()
-            // Step down tier by tier: a downgraded answer to a high
-            // request (e.g. master answered with 128k) is kept only
-            // as the best-so-far fallback while the next lower tiers
-            // are still asked — one of them may serve more than the
-            // downgraded answer did. Stop once the held tier is at
-            // least as good as the next candidate.
-            var bestQQ: OfficialAudio?
-            for candidate in requestedCandidates {
-                if let bestQQ, let bestRank = Self.qualityRank(bestQQ.quality),
-                   let candidateRank = Self.qualityRank(candidate.lxType),
-                   candidateRank >= bestRank { break }
-                let token = qqQualityToken(for: candidate)
-                guard attempted.insert(token).inserted else { continue }
-                guard let resolved = try? await QQMusicAPI.shared.musicURL(
-                        songMid: songMid, mediaMid: mediaMid, quality: token, cookie: cookie
-                      ),
-                      let actual = AudioQuality(lxType: resolved.quality) else {
-                    DiagnosticLogStore.shared.append(
-                        level: .warning, category: "QQ 音乐",
-                        message: "取流 \(token) 失败",
-                        detail: "《\(track.name)》请求档=\(candidate.lxType) 结果=无可用地址或返回档位不可识别，继续逐档下探"
-                    )
-                    continue
-                }
-                let audio = OfficialAudio(
-                    url: resolved.url,
-                    quality: actual.lxType,
-                    sourceLabel: "QQ 音乐官方账号音源"
-                )
-                let satisfied = (Self.qualityRank(actual.lxType) ?? .max)
-                    <= (Self.qualityRank(candidate.lxType) ?? .max)
-                DiagnosticLogStore.shared.append(
-                    level: satisfied ? .info : .warning, category: "QQ 音乐",
-                    message: "取流 \(token) → \(actual.lxType)",
-                    detail: "《\(track.name)》请求档=\(candidate.lxType) 返回档=\(actual.lxType) 结果=\(satisfied ? "命中" : "降级返回，保留为兜底并继续逐档下探")"
-                )
-                if satisfied { return audio }
-                if bestQQ == nil
-                    || (Self.qualityRank(audio.quality) ?? .max) < (Self.qualityRank(bestQQ?.quality) ?? .max) {
-                    bestQQ = audio
-                }
-            }
-            if let bestQQ { return bestQQ }
-        }
-
-        return nil
-    }
-
-    /// Probe the authenticated provider instead of advertising a fixed list
-    /// of labels. This keeps the quality picker honest: VIP-only tiers and
-    /// unavailable Hi-Res variants are omitted, and a provider downgrade is
-    /// represented by the quality returned by its API.
-    private func officialQualityNames(for track: Track) async -> [String] {
-        let source = (track.source ?? track.sourceMetadata["source"] ?? "").lowercased()
-        var available: [String] = []
-
-        func append(_ quality: AudioQuality) {
-            if !available.contains(quality.lxType) {
-                available.append(quality.lxType)
-            }
-        }
-
-        if ["tx", "qq", "qqmusic", "qq-music"].contains(source),
-           let cookie = QQMusicSessionStore.shared.cookie {
-            let songMid = track.sourceMetadata["songmid"] ?? String(track.id)
-            let mediaMid = track.sourceMetadata["strMediaMid"]?.isEmpty == false
-                ? track.sourceMetadata["strMediaMid"]
-                : track.sourceMetadata["media_mid"]
-            let results = await withTaskGroup(of: String?.self) { group in
-                for requested in ["jymaster", "flac24bit", "atmos", "dolby", "flac", "320k", "128k"] {
-                    group.addTask {
-                        guard let resolved = await Self.withQualityProbeTimeout(operation: {
-                            try? await QQMusicAPI.shared.musicURL(
-                                songMid: songMid,
-                                mediaMid: mediaMid,
-                                quality: requested,
-                                cookie: cookie
-                            )
-                        }),
-                        ["http", "https"].contains(resolved.url.scheme?.lowercased()) else {
-                            return nil
-                        }
-                        return AudioQuality(lxType: resolved.quality)?.lxType
-                    }
-                }
-                var values: [String] = []
-                for await value in group {
-                    if let value { values.append(value) }
-                }
-                return values
-            }
-            for result in results {
-                if let quality = AudioQuality(lxType: result) {
-                    append(quality)
-                }
-            }
-        }
-
-        return available
-    }
-
-    private func qualityCandidates(startingAt quality: AudioQuality) -> [AudioQuality] {
-        guard let index = AudioQuality.allCases.firstIndex(of: quality) else {
-            return AudioQuality.allCases
-        }
-        return Array(AudioQuality.allCases[index...])
-    }
-
-    private func qqQualityToken(for quality: AudioQuality) -> String {
-        switch quality {
-        case .master: return "jymaster"
-        case .hires: return "flac24bit"
-        case .atmos: return "atmos"
-        case .surround: return "surround"
-        case .dolby: return "dolby"
-        case .lossless: return "flac"
-        case .exhigh, .higher: return "320k"
-        case .standard: return "128k"
-        }
-    }
-
-    private func validAudioURL(_ rawURL: String) -> URL? {
-        guard let url = URL(string: rawURL.replacingOccurrences(of: "http://", with: "https://")),
-              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-            return nil
-        }
-        return url
-    }
-#endif
-
-    /// Resolves the asset's audio track, giving up after `timeout` so a slow or
-    /// uncooperative source delays playback no longer than it would today.
     private func loadAudioTrack(from asset: AVURLAsset, timeout: TimeInterval) async -> AVAssetTrack? {
         await withTaskGroup(of: AVAssetTrack?.self) { group in
             group.addTask {
@@ -8880,22 +5386,6 @@ final class PlayerService {
         return StreamFacts(format: basic.mFormatID, sampleRate: basic.mSampleRate,
                            channels: Int(basic.mChannelsPerFrame), bits: Int(basic.mBitsPerChannel),
                            bitrate: Double(rate))
-    }
-
-    private static func spectrumTapIsSafe(for track: AVAssetTrack) async -> Bool {
-        guard let facts = await streamFacts(of: track) else { return false }
-        let lossless = facts.format == kAudioFormatFLAC || facts.format == kAudioFormatAppleLossless
-        return !lossless && facts.channels <= 2 && facts.sampleRate <= 48_000
-    }
-
-    /// 无损 / 高解析 / 多声道音质无法稳定挂音频 tap。引擎链正常时不
-    /// 需要降档；只有引擎链失败回退兼容模式时，才用它判定是否把
-    /// 请求封顶到可挂 tap 的 320k。
-    private static func qualityNeedsTapDowngrade(_ quality: AudioQuality) -> Bool {
-        switch quality {
-        case .master, .atmos, .dolby, .surround, .hires, .lossless: return true
-        case .exhigh, .higher, .standard: return false
-        }
     }
 
     /// Quality label derived from the stream's real properties (nil when the track cannot be read).
@@ -9231,12 +5721,8 @@ final class PlayerService {
         let played = Int(listeningSeconds)
         let total = Int(duration.rounded())
         // 实际收听累计仍以当前媒体长度为上限，避免重复定位造成超长上报。
-        let mediaSeconds: TimeInterval = {
-            #if os(iOS)
-            if activeBackend == .engine { return enginePlayer?.duration ?? 0 }
-            #endif
-            return engine.currentItem?.duration.seconds ?? 0
-        }()
+        let mediaSeconds = autoMixEngine.playbackDuration(
+            referenceDuration: track.duration) ?? 0
         let cap = mediaSeconds.isFinite && mediaSeconds > 1 ? mediaSeconds : duration
         let cappedPlayed: Int
         if cap > 0 {
@@ -9773,16 +6259,4 @@ final class PlayerService {
 
     private static let stateFileURL: URL =
         supportDirectoryURL.appendingPathComponent("player-state.json")
-}
-
-/// 续播时「先定位、后播放」只执行一次：seek 回调和兜底计时器都会尝试放声。
-@MainActor
-private final class PlaybackStartGate {
-    private var started = false
-
-    func take() -> Bool {
-        guard !started else { return false }
-        started = true
-        return true
-    }
 }

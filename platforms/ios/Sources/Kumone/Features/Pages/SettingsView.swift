@@ -341,6 +341,12 @@ struct SettingsView: View {
                 }
                 .layoutPriority(1)
                 Spacer(minLength: Theme.Spacing.md)
+                // Coda 的 AutoMix 根行带开关状态（AutoMixSettingsLink）。
+                if page == .autoMix {
+                    Text(player.autoMixEnabled ? "已开启" : "已关闭")
+                        .font(AppFont.font(.subheadline))
+                        .foregroundStyle(.secondary)
+                }
                 Image(systemName: "chevron.forward")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
@@ -401,6 +407,8 @@ struct SettingsView: View {
                 }
             case .floatingLyrics:
                 FloatingLyricsSettingsView()
+            case .autoMix:
+                AutoMixSettingsView()
             default:
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Spacing.huge) {
@@ -468,9 +476,20 @@ struct SettingsView: View {
     private func pageGroups(_ page: SettingsPage) -> some View {
         switch page {
         case .playbackAudio:
-            playbackAudioGroup
-            qualityTierGroup
+            // 「播放与音频」只剩播放行为子板块在原处：音源与
+            // 音质偏好迁入音源优选面板，AutoMix 与音频处理
+            // 各自独立二级页（Coda 0.1.7 设置形态）。
             playbackBehaviorGroup
+        case .autoMix:
+            // iOS 上由 settingsDetailPage 直接呈现
+            // AutoMixSettingsView；此处仅 macOS 内联占位。
+            settingsGroupCard("AutoMix") {
+                Text("AutoMix 设置在 iOS 上提供。")
+                    .font(AppFont.font(.caption))
+                    .foregroundStyle(.secondary)
+            }
+        case .audioProcessing:
+            audioProcessingGroup
         case .playerInterface:
             playerBackgroundGroup
             melismaControlsGroup
@@ -574,59 +593,13 @@ struct SettingsView: View {
 
     // MARK: - 1. 播放器
 
-    private var playbackAudioGroup: some View {
+    /// 音频处理（Coda 0.1.7 无用户 EQ 设置页，其单功能独立
+    /// 二级页形态——如 AutoMix 页——对应到这里）：均衡器入口、
+    /// 左右声道与人声分离同属一条音频处理链，整组迁入本页，
+    /// 控件与反馈口径与原「播放与音频」卡内逐项一致。
+    private var audioProcessingGroup: some View {
         @Bindable var settings = settings
-        return settingsGroupCard("播放与音频") {
-            Picker("播放来源", selection: $settings.playbackSourceMode) {
-                ForEach(PlaybackSourceMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
-                }
-            }
-#if os(iOS)
-            .pickerStyle(.segmented)
-            .onChange(of: settings.playbackSourceMode) { _, _ in
-                #if os(iOS)
-                Haptics.selectionHaptic()
-                #endif
-            }
-#endif
-            .settingFeedback(of: settings.playbackSourceMode, message: { (mode: PlaybackSourceMode) in
-                "播放来源已切换为\(mode.displayName)"
-            })
-            Text(settings.playbackSourceMode.explanation)
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-
-            Label("重要：自动模式先请求已登录账号能提供的完整音频；如果官方接口只返回试听片段或目标音质不可用，再回退到已启用的三方音源，避免歌曲播放 30 秒后停止。", systemImage: "exclamationmark.triangle.fill")
-                .font(AppFont.font(.caption, weight: .semibold))
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Text("自动模式先尝试对应平台已登录账号的官方音源；账号不可用时再按顺序回退到 LX。最终显示以接口实际返回的音质为准，不会把请求档位当成真实音质。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-
-#if os(iOS)
-            Toggle("播放失败时切换平台", isOn: $settings.enableSourcePlatformFallback)
-                .settingFeedback(of: settings.enableSourcePlatformFallback, name: "播放失败时切换平台")
-            Text(settings.enableSourcePlatformFallback
-                 ? "当前平台无法播放时，允许音源尝试其他平台的同名歌曲。"
-                 : "单平台模式：只使用歌曲标记的平台，不跨平台匹配。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-            Toggle("账号模式下用第三方音源播放会员歌曲", isOn: $vipThirdPartyFallback)
-                .settingFeedback(of: vipThirdPartyFallback, name: "账号模式下用第三方音源播放会员歌曲")
-            Text("仅在播放来源为「账号音源（官方）」、账号不是会员、而歌曲需要会员时生效；会员账号始终使用账号音源播放会员歌曲。官方只返回试听片段时，会自动尝试第三方音源补完整版。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-            Toggle("第三方音源播放会员歌时提醒", isOn: $vipReminder)
-                .settingFeedback(of: vipReminder, name: "第三方音源播放会员歌时提醒")
-            Toggle("音质降级时提示", isOn: $qualityDowngradeNotice)
-                .settingFeedback(of: qualityDowngradeNotice, name: "音质降级时提示")
-            Text("所选音质（如母带、环绕声）这首歌没有、改按较低音质播放时，是否弹出提示。关闭后只在诊断日志里记录。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-#endif
+        return settingsGroupCard("音频处理") {
             Button {
                 showEqualizer = true
             } label: {
@@ -717,108 +690,10 @@ struct SettingsView: View {
                     .foregroundStyle(.tertiary)
             }
 #endif
-            Text("音频会按播放来源设置选择账号音源或已导入的 LX 音源；歌词、封面和评论仍按歌曲平台获取。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-            Text("音质也可在歌曲播放页的音质菜单里调整；可用档位由账号接口或当前 LX 音源实际返回的数据共同决定。")
+            Text("均衡器、左右声道与人声分离走同一条音频处理链，对任意音质生效（无损、母带均可处理）；处理链失败时本曲回退兼容模式并如实提示。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
         }
-    }
-
-    /// 音质选择独立分区：无线 / 蜂窝两行横条，滑动条在低→高
-    /// 档位间吸附选择，当前网络那行带「当前网络」徽标；
-    /// 「总是最高」打开时两行暂不生效。
-    private var qualityTierGroup: some View {
-        @Bindable var settings = settings
-        return settingsGroupCard("音质选择") {
-            Toggle("总是最高音质", isOn: $settings.alwaysHighestQuality)
-                .settingFeedback(of: settings.alwaysHighestQuality, name: "总是最高音质")
-            Text("打开后不分网络，始终请求最高档位；歌曲或账号不支持时自动降级。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-
-            Group {
-                qualityTierRow(
-                    title: "无线网络播放音质",
-                    systemImage: "wifi",
-                    isCurrentNetwork: !settings.isCellularConnection,
-                    selection: Binding(
-                        get: { settings.wifiAudioQuality },
-                        set: { settings.wifiAudioQuality = $0; QualitySupport.rememberChoice($0) }
-                    )
-                )
-                qualityTierRow(
-                    title: "蜂窝网络播放音质",
-                    systemImage: "cellularbars",
-                    isCurrentNetwork: settings.isCellularConnection,
-                    selection: Binding(
-                        get: { settings.cellularAudioQuality },
-                        set: { settings.cellularAudioQuality = $0 }
-                    )
-                )
-            }
-            .disabled(settings.alwaysHighestQuality)
-            .opacity(settings.alwaysHighestQuality ? 0.55 : 1)
-
-            Text("按当前网络使用对应的音质选择（标准 128k、极高 320k、无损 16bit、Hi-Res 24bit，不足时降级，超清母带为音源可提供的最高音质），下一首开始生效。音质受歌曲版权和账号权限限制；均衡器、左右声道或人声分离开启时按所选音质播放并实时处理。无法判断网络类型时按无线网络档位播放。")
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func qualityTierRow(title: String, systemImage: String,
-                                isCurrentNetwork: Bool,
-                                selection: Binding<AudioQuality>) -> some View {
-        let tiers = AudioQuality.tiersLowToHigh
-        let indexBinding = Binding<Double>(
-            get: { Double(tiers.firstIndex(of: selection.wrappedValue) ?? 0) },
-            set: { newValue in
-                let index = min(max(Int(newValue.rounded()), 0), tiers.count - 1)
-                if tiers[index] != selection.wrappedValue {
-                    #if os(iOS)
-                    Haptics.tick()
-                    #endif
-                    selection.wrappedValue = tiers[index]
-                }
-            }
-        )
-        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            HStack(spacing: Theme.Spacing.md) {
-                Label(title, systemImage: systemImage)
-                    .font(AppFont.font(.body, weight: .medium))
-                if isCurrentNetwork {
-                    Text("当前网络")
-                        .font(AppFont.font(.caption2, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                        .padding(.horizontal, Theme.Spacing.md)
-                        .padding(.vertical, Theme.Spacing.micro)
-                        .background(Theme.accent.opacity(0.14), in: Capsule())
-                }
-                Spacer()
-                Text(selection.wrappedValue.displayName)
-                    .font(AppFont.font(.body, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
-            }
-            Slider(value: indexBinding, in: 0...Double(tiers.count - 1), step: 1, onEditingChanged: { editing in
-                guard !editing else { return }
-                FeedbackCenter.shared.show("\(title)已调整为\(selection.wrappedValue.displayName)", kind: .success)
-            })
-                .accessibilityLabel(Text(verbatim: title))
-                .accessibilityValue(Text(verbatim: selection.wrappedValue.displayName))
-            HStack(spacing: Theme.Spacing.none) {
-                ForEach(tiers) { tier in
-                    Text(tier.shortName)
-                        .font(AppFont.font(size: 10, weight: tier == selection.wrappedValue ? .bold : .regular))
-                        .foregroundStyle(tier == selection.wrappedValue ? Theme.accent : .secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                        .frame(maxWidth: .infinity)
-                }
-            }
-        }
-        .frame(minHeight: 44)
     }
 
     private var playbackBehaviorGroup: some View {
@@ -833,21 +708,6 @@ struct SettingsView: View {
                 .settingFeedback(of: mixWithOthers, name: "与其他音频同时播放")
             Toggle("播放暂停淡入淡出", isOn: $fadeEnabled)
                 .settingFeedback(of: fadeEnabled, name: "播放暂停淡入淡出")
-            NavigationLink {
-                AutoMixSettingsView()
-            } label: {
-                HStack(spacing: Theme.Spacing.lg) {
-                    Label("AutoMix", systemImage: "waveform.path")
-                    Spacer(minLength: Theme.Spacing.md)
-                    Text(AutoMixSettingsStore.shared.enabled ? "已开启" : "已关闭")
-                        .font(AppFont.font(.subheadline))
-                        .foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-            }
-            .frame(minHeight: 44)
-            Text("自然切歌时按节拍与响度平滑过渡到下一首；手动切歌只做短暂微淡。")
-                .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("启动时自动播放上次歌曲", isOn: $settings.resumePlaybackPosition)
                 .settingFeedback(of: settings.resumePlaybackPosition, name: "启动时自动播放上次歌曲")
@@ -1524,9 +1384,9 @@ struct SettingsView: View {
     private func restoreDefaultSettings() {
         // 批量赋值期间抑制逐项开关/单选反馈，最后只报恢复成功一条。
         FeedbackCenter.shared.settingFeedbackSuppressed = true
-        settings.wifiAudioQuality = .exhigh
-        settings.cellularAudioQuality = .exhigh
-        settings.alwaysHighestQuality = false
+        settings.desiredQualityTierWifi = .exhigh
+        settings.desiredQualityTierCellular = .exhigh
+        settings.preferSpatialAudio = false
         QualitySupport.rememberChoice(.exhigh)
         settings.playbackSourceMode = .automatic
         settings.appearance = .auto
@@ -1551,8 +1411,8 @@ struct SettingsView: View {
         // （默认开）；均衡器在下方 iOS 块内与 balance
         // 同处重置。player/backupStore 的 didSet 负责
         // 落盘，批量反馈抑制已开启不会逐项弹条。
-        AutoMixSettingsStore.shared.resetToDefaults()
-        player.setAutoMixEnabled(AutoMixSettingsStore.shared.enabled)
+        AutoMix017Preferences.shared.reset()
+        player.setAutoMixEnabled(AutoMix017Preferences.shared.isEnabled)
         settings.profileImmersiveBackground = true
         backupStore.automaticICloudBackup = true
 
@@ -1631,9 +1491,9 @@ struct SettingsView: View {
     }
 
     private static let settingsKeywords: [String: String] = [
-        "播放与音频": "播放来源 第三方音源 回退 切换平台 均衡器 声道 人声分离 会员 vip 降级",
-        "音质选择": "音质 期望音质 播放音质 无线 蜂窝 网络 wifi 总是最高 母带 无损",
-        "播放行为": "与其他音频同时播放 淡入淡出 启动自动播放 断点续播 耳机暂停 迷你播放器 滑动切歌 睡眠 定时",
+        "播放行为": "与其他音频同时播放 淡入淡出 启动自动播放 续播 断点续播 耳机暂停 迷你播放器 滑动切歌 睡眠 定时",
+        "AutoMix": "automix 自动混音 过渡 混音 交叉淡化 节拍 响度",
+        "音频处理": "均衡器 eq 声道 平衡 人声分离 伴奏 音频处理",
         "背景与封面": "背景 封面 模糊 色彩 饱和度 渲染画质 动态速度 流动光影 重拍 暗角 音乐响应 暂停缩小 Apple Music",
         "屏幕": "屏幕常亮 自动锁屏 锁屏",
         "壁纸": "自定义壁纸 图片背景 背景 同步 模糊 静态壁纸",
@@ -1657,7 +1517,7 @@ struct SettingsView: View {
     }
 
     private static let sections: [SettingsSection] = [
-        SettingsSection(title: "播放器", pages: [.playbackAudio, .playerInterface, .lyrics]),
+        SettingsSection(title: "播放器", pages: [.playbackAudio, .autoMix, .audioProcessing, .playerInterface, .lyrics]),
         SettingsSection(title: "系统与扩展歌词", pages: [.systemLyrics, .floatingLyrics]),
         SettingsSection(title: "内容与存储", pages: [.plugins, .storage]),
         SettingsSection(title: "界面与应用", pages: [.pageAndTabBar, .general]),
@@ -1666,6 +1526,8 @@ struct SettingsView: View {
 
     private enum SettingsPage: String, CaseIterable, Identifiable, Hashable {
         case playbackAudio
+        case autoMix
+        case audioProcessing
         case playerInterface
         case lyrics
         case systemLyrics
@@ -1680,7 +1542,9 @@ struct SettingsView: View {
 
         var title: String {
             switch self {
-            case .playbackAudio: return "播放与音频"
+            case .playbackAudio: return "播放行为"
+            case .autoMix: return "AutoMix"
+            case .audioProcessing: return "音频处理"
             case .playerInterface: return "播放器界面"
             case .lyrics: return "歌词"
             case .systemLyrics: return "系统歌词显示"
@@ -1696,6 +1560,8 @@ struct SettingsView: View {
         var icon: String {
             switch self {
             case .playbackAudio: return "speaker.wave.3.fill"
+            case .autoMix: return "point.topleft.down.to.point.bottomright.curvepath"
+            case .audioProcessing: return "waveform.path.ecg"
             case .playerInterface: return "slider.horizontal.3"
             case .lyrics: return "quote.bubble"
             case .systemLyrics: return "lock.display"
@@ -1710,7 +1576,9 @@ struct SettingsView: View {
 
         var summary: String {
             switch self {
-            case .playbackAudio: return "播放来源、音质、均衡器与人声分离"
+            case .playbackAudio: return "同时播放、淡入淡出、续播与耳机暂停"
+            case .autoMix: return "歌曲之间平滑过渡"
+            case .audioProcessing: return "均衡器、左右声道与人声分离"
             case .playerInterface: return "播放器界面背景屏幕常亮"
             case .lyrics: return "外观、内容、交互与动画"
             case .systemLyrics: return "锁屏与控制中心歌词、实时活动与通知"
@@ -1725,7 +1593,9 @@ struct SettingsView: View {
 
         var groups: [String] {
             switch self {
-            case .playbackAudio: return ["播放与音频", "音质选择", "播放行为"]
+            case .playbackAudio: return ["播放行为"]
+            case .autoMix: return ["AutoMix"]
+            case .audioProcessing: return ["音频处理"]
             case .playerInterface: return ["背景与封面", "屏幕"]
             case .lyrics: return ["歌词"]
             case .systemLyrics: return ["系统歌词显示"]

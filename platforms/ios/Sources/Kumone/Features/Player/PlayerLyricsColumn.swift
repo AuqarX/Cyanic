@@ -236,7 +236,7 @@ extension NowPlayingView {
     private var appleMusicControls: some View {
         VStack(spacing: Theme.Spacing.xxl) {
             NowPlayingScrubber(
-                onShowQuality: {},
+                onShowQuality: { openQualityPicker() },
                 onInteraction: { noteControlsInteraction() },
                 onMenuOpenChange: { open in
                     moreMenuOpen = open

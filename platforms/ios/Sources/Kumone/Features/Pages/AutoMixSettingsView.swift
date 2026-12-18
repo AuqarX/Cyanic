@@ -2,12 +2,13 @@ import SwiftUI
 
 /// AutoMix settings page (Coda borrow #9), following the
 /// Coda layout the user specified. Every control writes
-/// through AutoMixSettingsStore and takes effect on the
+/// through `AutoMix017Preferences` (the `automix.*` keys are
+/// unchanged from the retired store) and takes effect on the
 /// next transition; the master switch is the same state
 /// the playback-page capsule toggles.
 struct AutoMixSettingsView: View {
     @Environment(PlayerService.self) private var player
-    @Bindable private var store = AutoMixSettingsStore.shared
+    @ObservedObject private var prefs = AutoMix017Preferences.shared
 
     var body: some View {
         ScrollView {
@@ -81,80 +82,80 @@ struct AutoMixSettingsView: View {
     private var masterGroup: some View {
         groupCard("自动混音") {
             Toggle("AutoMix", isOn: Binding(
-                get: { store.enabled },
+                get: { prefs.isEnabled },
                 set: { player.setAutoMixEnabled($0) }))
-                .settingFeedback(of: store.enabled, name: "AutoMix")
+                .settingFeedback(of: prefs.isEnabled, name: "AutoMix")
             caption("在歌曲之间平滑过渡，不再生硬切歌。播放页的自动过渡胶囊与此开关同步。")
-            Toggle("自动过渡", isOn: $store.transitionsEnabled)
-                .settingFeedback(of: store.transitionsEnabled, name: "自动过渡")
+            Toggle("自动过渡", isOn: $prefs.transitionsEnabled)
+                .settingFeedback(of: prefs.transitionsEnabled, name: "自动过渡")
             caption("关闭后只做智能顺序与响度均衡，歌曲之间无缝直切、不做重叠过渡。")
         }
     }
 
     private var modeGroup: some View {
         groupCard("模式") {
-            Picker("混音方式", selection: $store.mode) {
-                ForEach(AutoMixSettingsStore.Mode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
+            Picker("混音方式", selection: $prefs.mode) {
+                ForEach(AutoMixMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
                 }
             }
             .pickerStyle(.menu)
-            .settingFeedback(of: store.mode, message: { (mode: AutoMixSettingsStore.Mode) in
-                "混音方式已切换为\(mode.displayName)"
+            .settingFeedback(of: prefs.mode, message: { (mode: AutoMixMode) in
+                "混音方式已切换为\(mode.title)"
             })
-            caption(store.mode.detail)
+            caption(prefs.mode.description)
         }
     }
 
     private var transitionGroup: some View {
         groupCard("过渡") {
-            Picker("过渡长度", selection: $store.transitionBars) {
-                ForEach(AutoMixSettingsStore.transitionBarOptions, id: \.self) { bars in
-                    Text("\(bars) 小节").tag(bars)
+            Picker("过渡长度", selection: $prefs.transitionBars) {
+                ForEach(AutoMixTransitionBars.allCases) { bars in
+                    Text(bars.title).tag(bars)
                 }
             }
             .pickerStyle(.menu)
-            .settingFeedback(of: store.transitionBars, message: { (bars: Int) in
-                "过渡长度已设置为 \(bars) 小节"
+            .settingFeedback(of: prefs.transitionBars, message: { (bars: AutoMixTransitionBars) in
+                "过渡长度已设置为 \(bars.rawValue) 小节"
             })
-            Picker("提前结束", selection: $store.earlyEndBars) {
-                ForEach(AutoMixSettingsStore.earlyEndBarOptions, id: \.self) { bars in
-                    Text(bars == 0 ? "播放到结尾" : "提前 \(bars) 小节").tag(bars)
+            Picker("提前结束", selection: $prefs.tailCutBars) {
+                ForEach(AutoMixTailCutBars.allCases) { bars in
+                    Text(bars.title).tag(bars)
                 }
             }
             .pickerStyle(.menu)
-            .settingFeedback(of: store.earlyEndBars, message: { (bars: Int) in
-                bars == 0 ? "上一首将播放到结尾" : "上一首提前 \(bars) 小节结束"
+            .settingFeedback(of: prefs.tailCutBars, message: { (bars: AutoMixTailCutBars) in
+                bars == .none ? "上一首将播放到结尾" : "上一首提前 \(bars.rawValue) 小节结束"
             })
-            Toggle("专辑顺序播放不过渡", isOn: $store.albumOrderNoTransition)
-                .settingFeedback(of: store.albumOrderNoTransition, name: "专辑顺序播放不过渡")
+            Toggle("专辑顺序播放不过渡", isOn: $prefs.albumOrderNoTransition)
+                .settingFeedback(of: prefs.albumOrderNoTransition, name: "专辑顺序播放不过渡")
             caption("过渡在上一首结束前开始：先提前结束尾部，再用过渡长度的小节数完成重叠。按专辑顺序连播时不做过渡，保留专辑本身的衔接。")
         }
     }
 
     private var tempoGroup: some View {
         groupCard("速度") {
-            Toggle("速度匹配", isOn: $store.tempoMatch)
-                .settingFeedback(of: store.tempoMatch, name: "速度匹配")
+            Toggle("速度匹配", isOn: $prefs.tempoMatchingEnabled)
+                .settingFeedback(of: prefs.tempoMatchingEnabled, name: "速度匹配")
             caption("过渡期间微调速度，让两首歌的节拍对齐。")
-            if store.tempoMatch {
+            if prefs.tempoMatchingEnabled {
                 VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     HStack {
                         Text("最大速度调整")
                         Spacer()
-                        Text("\(Int(store.maxTempoAdjustPercent.rounded()))%")
+                        Text("\(Int(prefs.maximumTempoAdjustmentPercent.rounded()))%")
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
-                    Slider(value: $store.maxTempoAdjustPercent, in: 0...10, step: 1,
+                    Slider(value: $prefs.maximumTempoAdjustmentPercent, in: 1...8, step: 1,
                            onEditingChanged: { editing in
                                guard !editing else { return }
                                FeedbackCenter.shared.show(
-                                   "最大速度调整已设置为 \(Int(store.maxTempoAdjustPercent.rounded()))%",
+                                   "最大速度调整已设置为 \(Int(prefs.maximumTempoAdjustmentPercent.rounded()))%",
                                    kind: .success)
                            })
                         .accessibilityLabel("最大速度调整")
-                        .accessibilityValue("\(Int(store.maxTempoAdjustPercent.rounded()))%")
+                        .accessibilityValue("\(Int(prefs.maximumTempoAdjustmentPercent.rounded()))%")
                 }
                 .frame(minHeight: 44)
             }
@@ -163,40 +164,40 @@ struct AutoMixSettingsView: View {
 
     private var analysisGroup: some View {
         groupCard("智能分析") {
-            Toggle("跳过安静的开头", isOn: $store.skipQuietIntro)
-                .settingFeedback(of: store.skipQuietIntro, name: "跳过安静的开头")
-            Toggle("分析在线歌曲", isOn: $store.analyzeOnline)
-                .settingFeedback(of: store.analyzeOnline, name: "分析在线歌曲")
+            Toggle("跳过安静的开头", isOn: $prefs.skipsQuietOpening)
+                .settingFeedback(of: prefs.skipsQuietOpening, name: "跳过安静的开头")
+            Toggle("分析在线歌曲", isOn: $prefs.analyzesStreamingTracks)
+                .settingFeedback(of: prefs.analyzesStreamingTracks, name: "分析在线歌曲")
             caption("关闭后只分析已缓存或已下载的歌曲，可节省流量。")
-            Toggle("智能顺序", isOn: $store.orderEnabled)
-                .settingFeedback(of: store.orderEnabled, name: "智能顺序")
+            Toggle("智能顺序", isOn: $prefs.orderEnabled)
+                .settingFeedback(of: prefs.orderEnabled, name: "智能顺序")
             caption("按过渡兼容度重排后续歌曲，让相邻两首更容易自然衔接；不改变「接下来播放」与手动顺序。")
-            Toggle("响度均衡", isOn: $store.loudnessCompensationEnabled)
-                .settingFeedback(of: store.loudnessCompensationEnabled, name: "响度均衡")
+            Toggle("响度均衡", isOn: $prefs.loudnessCompensationEnabled)
+                .settingFeedback(of: prefs.loudnessCompensationEnabled, name: "响度均衡")
             caption("按每首歌的母带响度做恒定增益补偿，避免切歌时音量突变。")
-            Toggle("乐谱手势", isOn: $store.scoreEnabled)
-                .settingFeedback(of: store.scoreEnabled, name: "乐谱手势")
+            Toggle("乐谱手势", isOn: $prefs.scoreEnabled)
+                .settingFeedback(of: prefs.scoreEnabled, name: "乐谱手势")
             caption("条件合适时用预渲染片段做切点、静默蓄势等 DJ 手势；关闭后只做平滑重叠。")
-            Toggle("意图层", isOn: $store.intentEnabled)
-                .settingFeedback(of: store.intentEnabled, name: "意图层")
-            caption("按两首歌的素材性格选择过渡方式（克制、落点对齐等）；关闭后用基础规则。")
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 HStack {
                     Text("最低分析置信度")
                     Spacer()
-                    Text("\(Int(store.minConfidencePercent.rounded()))%")
+                    Text("\(Int((prefs.minimumAnalysisConfidence * 100).rounded()))%")
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
-                Slider(value: $store.minConfidencePercent, in: 0...100, step: 1,
+                Slider(value: Binding(
+                    get: { prefs.minimumAnalysisConfidence * 100 },
+                    set: { prefs.minimumAnalysisConfidence = $0 / 100 }),
+                       in: 20...80, step: 1,
                        onEditingChanged: { editing in
                            guard !editing else { return }
                            FeedbackCenter.shared.show(
-                               "最低分析置信度已设置为 \(Int(store.minConfidencePercent.rounded()))%",
+                               "最低分析置信度已设置为 \(Int((prefs.minimumAnalysisConfidence * 100).rounded()))%",
                                kind: .success)
                        })
                     .accessibilityLabel("最低分析置信度")
-                    .accessibilityValue("\(Int(store.minConfidencePercent.rounded()))%")
+                    .accessibilityValue("\(Int((prefs.minimumAnalysisConfidence * 100).rounded()))%")
             }
             .frame(minHeight: 44)
             caption("低于此置信度的分析不参与智能混音，按下方失败策略处理。")
@@ -205,26 +206,26 @@ struct AutoMixSettingsView: View {
 
     private var fallbackGroup: some View {
         groupCard("失败策略") {
-            Picker("分析失败时", selection: $store.fallback) {
-                ForEach(AutoMixSettingsStore.Fallback.allCases) { fallback in
-                    Text(fallback.displayName).tag(fallback)
+            Picker("分析失败时", selection: $prefs.fallbackBehavior) {
+                ForEach(AutoMixFallbackBehavior.allCases) { fallback in
+                    Text(fallback.title).tag(fallback)
                 }
             }
             .pickerStyle(.menu)
-            .settingFeedback(of: store.fallback, message: { (fallback: AutoMixSettingsStore.Fallback) in
-                "分析失败时已设置为\(fallback.displayName)"
+            .settingFeedback(of: prefs.fallbackBehavior, message: { (fallback: AutoMixFallbackBehavior) in
+                "分析失败时已设置为\(fallback.title)"
             })
-            caption(store.fallback.detail)
-            Picker("淡化曲线", selection: $store.fadeCurve) {
-                ForEach(AutoMixSettingsStore.FadeCurve.allCases) { curve in
-                    Text(curve.displayName).tag(curve)
+            caption(prefs.fallbackBehavior.description)
+            Picker("淡化曲线", selection: $prefs.fadeCurve) {
+                ForEach(AutoMixFadeCurve.allCases) { curve in
+                    Text(curve.title).tag(curve)
                 }
             }
             .pickerStyle(.menu)
-            .settingFeedback(of: store.fadeCurve, message: { (curve: AutoMixSettingsStore.FadeCurve) in
-                "淡化曲线已切换为\(curve.displayName)"
+            .settingFeedback(of: prefs.fadeCurve, message: { (curve: AutoMixFadeCurve) in
+                "淡化曲线已切换为\(curve.title)"
             })
-            caption(store.fadeCurve.detail)
+            caption(prefs.fadeCurve.description)
         }
     }
 
@@ -234,19 +235,19 @@ struct AutoMixSettingsView: View {
                 HStack {
                     Text("提前准备")
                     Spacer()
-                    Text("结束前 \(Int(store.prepareLeadSeconds.rounded())) 秒")
+                    Text("结束前 \(Int(prefs.preloadLeadTime.rounded())) 秒")
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
-                Slider(value: $store.prepareLeadSeconds, in: 30...180, step: 5,
+                Slider(value: $prefs.preloadLeadTime, in: 30...180, step: 5,
                        onEditingChanged: { editing in
                            guard !editing else { return }
                            FeedbackCenter.shared.show(
-                               "提前准备已设置为结束前 \(Int(store.prepareLeadSeconds.rounded())) 秒",
+                               "提前准备已设置为结束前 \(Int(prefs.preloadLeadTime.rounded())) 秒",
                                kind: .success)
                        })
                     .accessibilityLabel("提前准备")
-                    .accessibilityValue("结束前 \(Int(store.prepareLeadSeconds.rounded())) 秒")
+                    .accessibilityValue("结束前 \(Int(prefs.preloadLeadTime.rounded())) 秒")
             }
             .frame(minHeight: 44)
             caption("在上一首结束前多久开始分析并预备下一首；时间越长衔接越稳，耗电略高。短歌或出点较早时会自动留足预备时间，不会因调低而赶不上衔接。")
@@ -257,7 +258,7 @@ struct AutoMixSettingsView: View {
     /// jump to just before the next seam so it can be
     /// heard on demand, and mark the last executed seam
     /// good/bad into the feedback corpus
-    /// (`AutoMixFeedbackLog`).
+    /// (`AutoMix017Feedback`).
     private var auditionGroup: some View {
         groupCard("试听与反馈") {
             Button("试听下一过渡") {
@@ -286,20 +287,20 @@ struct AutoMixSettingsView: View {
     /// is not ported.
     private var advancedGroup: some View {
         groupCard("高级") {
-            Toggle("强制节拍对齐", isOn: $store.forceBeatMatch)
-                .settingFeedback(of: store.forceBeatMatch, name: "强制节拍对齐")
+            Toggle("强制节拍对齐", isOn: $prefs.forceBeatMatch)
+                .settingFeedback(of: prefs.forceBeatMatch, name: "强制节拍对齐")
             caption("推开节拍对齐的准入门限，让更多曲对可以试听对齐效果；没有分析的曲对仍如实降级，不会编造节拍。")
-            Toggle("关闭主导 deck 混合", isOn: $store.disableDominantDeckBlend)
-                .settingFeedback(of: store.disableDominantDeckBlend, name: "关闭主导 deck 混合")
-            caption("过渡中段改回两首歌对称交叠，不再由一首歌主导。")
-            Toggle("关闭双时钟交换", isOn: $store.disableTwoClockExchange)
-                .settingFeedback(of: store.disableTwoClockExchange, name: "关闭双时钟交换")
-            caption("人声交接不再分开走两条时钟，改回整段混合的交接方式。")
+            Toggle("关闭过渡 EQ 包络", isOn: $prefs.disableEQEnvelope)
+                .settingFeedback(of: prefs.disableEQEnvelope, name: "关闭过渡 EQ 包络")
+            caption("过渡期间不再用 EQ 包络给两首歌让频段，改回纯增益交叠。")
+            Toggle("关闭速度弯曲", isOn: $prefs.disableTempoRamp)
+                .settingFeedback(of: prefs.disableTempoRamp, name: "关闭速度弯曲")
+            caption("过渡期间两首歌都保持原速，不再微调速度对齐节拍。")
             Toggle("固定拼接延迟补偿", isOn: Binding(
-                get: { store.headLatencyPinMS != nil },
-                set: { store.headLatencyPinMS = $0 ? 19 : nil }))
-                .settingFeedback(of: store.headLatencyPinMS != nil, name: "固定拼接延迟补偿")
-            if let pin = store.headLatencyPinMS {
+                get: { prefs.headLatencyPinMS != nil },
+                set: { prefs.headLatencyPinMS = $0 ? 19 : nil }))
+                .settingFeedback(of: prefs.headLatencyPinMS != nil, name: "固定拼接延迟补偿")
+            if let pin = prefs.headLatencyPinMS {
                 VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                     HStack {
                         Text("补偿量")
@@ -309,13 +310,13 @@ struct AutoMixSettingsView: View {
                             .monospacedDigit()
                     }
                     Slider(value: Binding(
-                        get: { store.headLatencyPinMS ?? 19 },
-                        set: { store.headLatencyPinMS = $0 }),
+                        get: { prefs.headLatencyPinMS ?? 19 },
+                        set: { prefs.headLatencyPinMS = $0 }),
                            in: 0...80, step: 1,
                            onEditingChanged: { editing in
                                guard !editing else { return }
                                FeedbackCenter.shared.show(
-                                   "拼接延迟补偿已固定为 \(Int((store.headLatencyPinMS ?? 19).rounded())) ms",
+                                   "拼接延迟补偿已固定为 \(Int((prefs.headLatencyPinMS ?? 19).rounded())) ms",
                                    kind: .success)
                            })
                         .accessibilityLabel("拼接延迟补偿量")
@@ -324,8 +325,8 @@ struct AutoMixSettingsView: View {
                 .frame(minHeight: 44)
             }
             caption("关闭时用引擎自己测量的补偿（自动）；开启后固定为所设毫秒数，不再学习。")
-            Toggle("记录引擎轨迹", isOn: $store.engineTraceEnabled)
-                .settingFeedback(of: store.engineTraceEnabled, name: "记录引擎轨迹")
+            Toggle("记录引擎轨迹", isOn: $prefs.engineTraceEnabled)
+                .settingFeedback(of: prefs.engineTraceEnabled, name: "记录引擎轨迹")
             caption("记录每次过渡的增益与速率写入并落盘，供排查衔接问题；默认关，不改变听感。")
         }
     }
@@ -333,8 +334,8 @@ struct AutoMixSettingsView: View {
     private var resetGroup: some View {
         groupCard("还原") {
             Button("恢复默认设置", role: .destructive) {
-                store.resetToDefaults()
-                player.setAutoMixEnabled(store.enabled)
+                prefs.reset()
+                player.setAutoMixEnabled(prefs.isEnabled)
                 FeedbackCenter.shared.show("AutoMix 已恢复默认设置", kind: .success)
             }
             .frame(minHeight: 44)

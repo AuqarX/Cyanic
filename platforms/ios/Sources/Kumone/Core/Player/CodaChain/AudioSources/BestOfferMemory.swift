@@ -1,0 +1,117 @@
+#if os(iOS)
+import Foundation
+import os.log
+
+// 移植自 Coda 0.1.7 `BestOfferMemory.swift`。适配点：
+// - 键由 Coda 的 Int trackID 改为 Cyanic `playbackKey`（跨平台 ID
+//   会撞车，裸 id 不能作身份）。
+// - Cyanic `AudioQuality` 未声明 Codable，Goal 以 rawValue 落盘。
+// - 有效期沿用 Coda `AudioCache.bestLifetime`（3 天）；rank 走
+//   `AudioSourceTiers.rank(token:)`。
+
+/// For each song, the best tier the sources had for a playback
+/// goal, as the last full resolution found it. A local copy at
+/// least that good plays without asking the sources again until
+/// the answer goes stale: a download of a song no source has at
+/// the expected tier does not start a race every time it plays.
+actor BestOfferMemory {
+    static let shared = BestOfferMemory()
+
+    struct Offer: Codable, Equatable {
+        var wantedRaw: String
+        var strict: Bool
+        var spatial: Bool
+        /// The LX token the winning stream served; nil when unknown.
+        var best: String?
+        var checkedAt: Date
+
+        var goal: QualityRace.Goal {
+            QualityRace.Goal(
+                wanted: AudioQuality(rawValue: wantedRaw) ?? .standard,
+                strict: strict, spatial: spatial)
+        }
+
+        init(goal: QualityRace.Goal, best: String?, checkedAt: Date) {
+            wantedRaw = goal.wanted.rawValue
+            strict = goal.strict
+            spatial = goal.spatial
+            self.best = best
+            self.checkedAt = checkedAt
+        }
+    }
+
+    /// How long an offer stays believable (Coda's bestLifetime).
+    static let lifetime: TimeInterval = 3 * 24 * 3600
+    /// Songs remembered at most; the oldest go first.
+    static let capacity = 3000
+
+    private var offers: [String: Offer] = [:]
+    private let fileURL: URL?
+    private static let log = Logger(subsystem: "cyanic.audio-source", category: "best-offer")
+
+    /// - Parameter fileURL: nil keeps the answers in memory only (tests).
+    init(fileURL: URL? = BestOfferMemory.defaultFileURL, now: Date = Date()) {
+        self.fileURL = fileURL
+        if let fileURL, let data = try? Data(contentsOf: fileURL),
+           let stored = try? JSONDecoder().decode([String: Offer].self, from: data) {
+            offers = stored.filter { now.timeIntervalSince($0.value.checkedAt) < Self.lifetime }
+        }
+    }
+
+    private static var defaultFileURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("EchoMusic", isDirectory: true)
+            .appendingPathComponent("Playback", isDirectory: true)
+            .appendingPathComponent("best-offers.json")
+    }
+
+    /// A full resolution for `goal` chose a stream serving `best`.
+    func record(playbackKey: String, goal: QualityRace.Goal, best: String?, now: Date = Date()) {
+        offers[playbackKey] = Offer(goal: goal, best: best, checkedAt: now)
+        if offers.count > Self.capacity {
+            let oldest = offers.sorted { $0.value.checkedAt < $1.value.checkedAt }
+                .prefix(offers.count - Self.capacity)
+            for (key, _) in oldest { offers[key] = nil }
+        }
+        save()
+    }
+
+    /// The lowest rank a local copy needs to be as good as anything
+    /// the sources had for `goal`; nil when nothing recent is known.
+    func floor(playbackKey: String, goal: QualityRace.Goal, now: Date = Date()) -> Int? {
+        guard let offer = offers[playbackKey],
+              now.timeIntervalSince(offer.checkedAt) < Self.lifetime,
+              offer.goal.covers(goal) else { return nil }
+        return AudioSourceTiers.rank(token: offer.best) ?? 0
+    }
+
+    /// The remembered offer as the contract type, when recent and
+    /// covering `goal`.
+    func bestOffer(playbackKey: String, goal: QualityRace.Goal, now: Date = Date()) -> BestOffer? {
+        guard let offer = offers[playbackKey],
+              now.timeIntervalSince(offer.checkedAt) < Self.lifetime,
+              offer.goal.covers(goal) else { return nil }
+        return BestOffer(
+            quality: offer.best.flatMap { AudioQuality(lxType: $0) },
+            qualityToken: offer.best,
+            checkedAt: offer.checkedAt,
+            floorRank: AudioSourceTiers.rank(token: offer.best) ?? 0)
+    }
+
+    func removeAll() {
+        offers.removeAll()
+        save()
+    }
+
+    private func save() {
+        guard let fileURL else { return }
+        do {
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(offers).write(to: fileURL, options: .atomic)
+        } catch {
+            Self.log.error("save best offers error=\(error.localizedDescription, privacy: .public)")
+        }
+    }
+}
+#endif

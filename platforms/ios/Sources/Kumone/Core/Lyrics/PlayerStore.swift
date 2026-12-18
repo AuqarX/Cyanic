@@ -39,7 +39,7 @@ final class PlayerStore {
     @ObservationIgnored
     private var beatTrackKey: String?
     @ObservationIgnored
-    private var beatTask: Task<PlaybackBeatTimeline?, Error>?
+    private var beatTask: Task<PlaybackBeatTimeline?, Never>?
     @ObservationIgnored
     private var beatBackgroundObserver: NSObjectProtocol?
 
@@ -270,35 +270,30 @@ final class PlayerStore {
             #else
             let analysisURL = sourceURL
             #endif
-            let task = Task {
-                try await BeatAnalysisService.shared.analyze(
-                    songKey: songKey,
+            guard let track = service.currentTrack else { return }
+            let task = Task { [service] in
+                await service.beatTimeline(
+                    for: track,
                     sourceURL: analysisURL,
                     duration: analysisDuration
                 )
             }
             beatTask = task
-            let timeline: PlaybackBeatTimeline?
-            do {
-                timeline = try await task.value
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                // The analyzer throws on decode failure (it
-                // never returns nil): a cached file that
-                // passes the size check but fails to decode
-                // gets one retry against the original stream
-                // URL before the vignette gives up.
-                guard analysisURL != sourceURL else { throw error }
-                let retryTask = Task {
-                    try await BeatAnalysisService.shared.analyze(
-                        songKey: songKey,
+            var timeline = await task.value
+            if timeline == nil, analysisURL != sourceURL {
+                // A cached file that passes the size check but
+                // fails to decode gets one retry against the
+                // original stream URL before the vignette
+                // gives up.
+                let retryTask = Task { [service] in
+                    await service.beatTimeline(
+                        for: track,
                         sourceURL: sourceURL,
                         duration: analysisDuration
                     )
                 }
                 beatTask = retryTask
-                timeline = try await retryTask.value
+                timeline = await retryTask.value
             }
             try Task.checkCancellation()
             guard generation == beatAnalysisGeneration,

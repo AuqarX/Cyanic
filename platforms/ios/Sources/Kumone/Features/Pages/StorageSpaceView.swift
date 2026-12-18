@@ -441,7 +441,7 @@ struct StorageSpaceView: View {
         isWorking = true
         let bytes = await MusicCacheManager.shared.setLimit(
             option,
-            protectedPlaybackKey: PlayerService.shared.currentTrack?.playbackKey)
+            protectedPlaybackKey: PlayerService.shared.protectedCachePlaybackKey)
         await StorageSpaceManager.shared.invalidate()
         await reload(force: true)
         isWorking = false
@@ -495,7 +495,7 @@ struct StorageSpaceView: View {
         guard !isWorking else { return }
         isWorking = true
         let result = await MusicCacheManager.shared.clearAll(
-            protectedPlaybackKey: PlayerService.shared.currentTrack?.playbackKey)
+            protectedPlaybackKey: PlayerService.shared.protectedCachePlaybackKey)
         await StorageSpaceManager.shared.invalidate()
         await reload(force: true)
         isWorking = false

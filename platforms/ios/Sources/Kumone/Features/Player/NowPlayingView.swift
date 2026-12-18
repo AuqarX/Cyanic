@@ -53,6 +53,9 @@ struct NowPlayingView: View {
         case downloads
         case addToPlaylist
         case lyricPoster
+        /// 音源优选（Coda PlaybackSourcePicker）：描边音质
+        /// 胶囊点按打开，与其他 sheet 共用同一 item 呈现口。
+        case qualityPicker
         /// 舞台模式歌词分享（呈现数据在
         /// stageSharePresentation，与其他 sheet 共用
         /// 同一个 item 呈现口，避免双 sheet 同帧冲突）。
@@ -107,6 +110,9 @@ struct NowPlayingView: View {
     /// 舞台模式歌词分享呈现（普通模式由歌词页自理）。
     @State var stageSharePresentation: LyricSharePresentation?
     @State var activeSheet: ActiveSheet?
+    /// 音源优选 sheet 是否在场：关闭时据此复位控件收起
+    /// 阻断（moreMenuOpen），不误伤其他 sheet 的关闭。
+    @State var qualityPickerPresented = false
     /// 歌手页呈现（iPhone 全屏播放页内）：点歌手名时在播放页
     /// 之上盖一层歌手页，播放页不收起，返回即回到播放页。
     @State var artistPresentation: PlayerArtistPresentation?
@@ -399,8 +405,24 @@ struct NowPlayingView: View {
         // One item-driven sheet prevents SwiftUI from trying to present
         // several sheets in the same update when the user taps transport,
         // comments and quality controls quickly in succession.
-        .sheet(item: $activeSheet) { sheet in
+        .sheet(item: $activeSheet, onDismiss: {
+            if qualityPickerPresented {
+                qualityPickerPresented = false
+                moreMenuOpen = false
+                lastControlsInteraction = Date()
+            }
+        }) { sheet in
             switch sheet {
+            case .qualityPicker:
+                #if os(iOS)
+                if let track = player.currentTrack {
+                    PlaybackSourcePicker(track: track)
+                } else {
+                    EmptyView()
+                }
+                #else
+                EmptyView()
+                #endif
             case .comments:
                 if let track = player.currentTrack {
                     SongCommentsSheet(track: track)
@@ -461,6 +483,19 @@ struct NowPlayingView: View {
         // 队列菜单前往专辑/艺人：openDestinationInPlayer 自带
         // 嵌入回退（tab 栈 push），两平台无条件注入。
         .environment(\.openPlayerDestinationAction, openDestinationInPlayer)
+    }
+
+    /// 打开音源优选：阻断控件自动收起（sheet 在场期间
+    /// moreMenuOpen 为真，关闭时由 sheet 的 onDismiss 复位）。
+    func openQualityPicker() {
+        // 音源优选面板走 CodaChain 契约（iOS 专属）；macOS 上
+        // 胶囊只显示档位，点按不开面板。
+        #if os(iOS)
+        guard player.currentTrack != nil else { return }
+        moreMenuOpen = true
+        qualityPickerPresented = true
+        activeSheet = .qualityPicker
+        #endif
     }
 
     /// 歌手名点按（播放页内）：按当前曲平台解析歌手页路由
@@ -674,7 +709,7 @@ struct NowPlayingView: View {
             autoHideControls {
                 VStack(spacing: Theme.Spacing.sm) {
                     NowPlayingScrubber(
-                        onShowQuality: {},
+                        onShowQuality: { openQualityPicker() },
                         onInteraction: { noteControlsInteraction() },
                         onMenuOpenChange: { open in
                             moreMenuOpen = open
@@ -798,7 +833,7 @@ struct NowPlayingView: View {
             autoHideControls {
                 VStack(spacing: full ? 18 : 12) {
                     NowPlayingScrubber(
-                        onShowQuality: {},
+                        onShowQuality: { openQualityPicker() },
                         onInteraction: { noteControlsInteraction() },
                         onMenuOpenChange: { open in
                             moreMenuOpen = open

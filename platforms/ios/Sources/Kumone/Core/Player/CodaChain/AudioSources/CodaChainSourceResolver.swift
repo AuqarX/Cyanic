@@ -1,0 +1,360 @@
+#if os(iOS)
+import Foundation
+
+// CodaChain 播放链的音源层集成契约。播放链（双 deck 引擎）只依赖
+// 本文件：解析、预取、按歌档位、最佳报价四件事都在这里收口；
+// 平台接口（网易云 / QQ）只调用其既有公开解析接口，不改其代码。
+
+/// Why a resolve is happening. Prefetch skips whole-file sources and
+/// never waits on the foreground budget; a quality probe only reads
+/// tiers and must not disturb playback state.
+enum CodaChainResolvePurpose: Sendable, Equatable {
+    case playback
+    case prefetch
+    case download
+    case qualityProbe
+}
+
+/// A held reference to a cached file while it plays. The music cache
+/// trims by LRU with a protected key; a lease marks the entry played
+/// on release so a playing file is never the trim victim mid-song.
+/// (MusicCacheManager has no retain API; the lease is the CodaChain
+/// side of that contract — integration must pass the lease's
+/// `playbackKey` as the protected key to `trim` / `clearAll`.)
+struct CodaChainCacheLease: Sendable {
+    let playbackKey: String
+    let entryID: String
+    let fileURL: URL
+    /// The cache entry held, for the release stamp. Internal: the
+    /// playback layer only needs the key / URL above.
+    let entry: MusicCacheManager.Entry
+
+    func release() async {
+        await CodaChainCacheBridge.shared.releaseLease(self)
+    }
+}
+
+/// One resolved, playable source — the contract's answer type.
+struct ResolvedSource: Sendable {
+    let url: URL
+    /// Extra request headers the stream needs (empty for plain CDN links).
+    let headers: [String: String]
+    /// The tier actually served, when known.
+    let quality: AudioQuality?
+    /// The LX token served (`320k`, `flac`, …), when the source speaks tokens.
+    let qualityToken: String?
+    /// Bits per second, when reported.
+    let bitrate: Int?
+    /// Container / codec label (`flac`, `mp3`, …) when known.
+    let format: String?
+    let sourceID: AudioSourceID
+    /// Plays from disk (download or music cache); no network, no signature.
+    let isLocal: Bool
+    /// Held while a cached file plays; nil for remote streams and downloads.
+    let cacheLease: CodaChainCacheLease?
+    /// When the signed address stops working, when the source says.
+    let expiresAt: Date?
+    /// A preview fragment. Only returned when nothing full-length answered.
+    let isTrial: Bool
+    /// The script / platform / tier that gave the address (custom sources).
+    let pin: CustomSourcePin?
+
+    var displayName: String { pin.map { "\($0.sourceName) · \($0.platform)" } ?? sourceID.displayName }
+}
+
+/// Why a resolve failed, split finely enough for the source picker
+/// to grey out tiers with a reason and for the player to roll back
+/// (retry another source vs. stop): a signature that expired is
+/// worth one re-resolve, no permission is not, a network failure
+/// ends the prefetch window but not the song.
+enum CodaChainResolveError: Error, LocalizedError, Sendable {
+    /// The signed address was refused as expired / invalid signature
+    /// (HTTP 401/403 with an expiry-shaped answer, QQ vkey expiry).
+    /// Re-resolving the same source once is worthwhile.
+    case signatureExpired(source: AudioSourceID, reason: String)
+    /// The account may not play this song/tier (VIP, paid album, no
+    /// copyright, region). Retrying the same source is pointless.
+    case noPermission(source: AudioSourceID, reason: String)
+    /// Transport failed (DNS, connect, TLS, timeout mid-body).
+    case networkFailure(reason: String)
+    /// The source has no copy of the same recording.
+    case noMatch(source: AudioSourceID)
+    /// The source has the recording but gave no full stream.
+    case noStream(source: AudioSourceID, reason: String)
+    /// The source did not answer in its budget.
+    case timeout(source: AudioSourceID)
+    /// An encrypted file could not be made playable.
+    case decryptFailed(reason: String)
+    /// Nothing is enabled that could be asked.
+    case noSourceAvailable
+    case cancelled
+    /// Every asked source failed; carries each one's reason, in
+    /// preference order, for the failure sheet.
+    case allSourcesFailed([SourceFailure])
+
+    struct SourceFailure: Sendable, Equatable {
+        let source: AudioSourceID
+        let kind: Kind
+        let reason: String
+    }
+
+    enum Kind: String, Sendable, Equatable {
+        case signatureExpired
+        case noPermission
+        case network
+        case noMatch
+        case noStream
+        case timeout
+        case decryptFailed
+        case other
+
+        /// Short label for the picker's greyed-out rows.
+        var panelLabel: String {
+            switch self {
+            case .signatureExpired: return "链接已过期"
+            case .noPermission: return "无播放权限"
+            case .network: return "网络失败"
+            case .noMatch: return "无此歌曲"
+            case .noStream: return "无完整音源"
+            case .timeout: return "查找超时"
+            case .decryptFailed: return "解密失败"
+            case .other: return "不可用"
+            }
+        }
+    }
+
+    var kind: Kind {
+        switch self {
+        case .signatureExpired: return .signatureExpired
+        case .noPermission: return .noPermission
+        case .networkFailure: return .network
+        case .noMatch: return .noMatch
+        case .noStream: return .noStream
+        case .timeout: return .timeout
+        case .decryptFailed: return .decryptFailed
+        case .noSourceAvailable, .cancelled, .allSourcesFailed: return .other
+        }
+    }
+
+    /// Whether asking the same source again could plausibly work:
+    /// an expired signature or a transient network failure, yes;
+    /// no permission or no match, no.
+    var isRetryable: Bool {
+        switch kind {
+        case .signatureExpired, .network, .timeout: return true
+        default: return false
+        }
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .signatureExpired(let source, let reason):
+            return "\(source.displayName)：\(reason)"
+        case .noPermission(let source, let reason):
+            return "\(source.displayName)：\(reason)"
+        case .networkFailure(let reason):
+            return reason
+        case .noMatch(let source):
+            return "\(source.displayName)：没有找到同一首歌"
+        case .noStream(let source, let reason):
+            return "\(source.displayName)：\(reason)"
+        case .timeout(let source):
+            return "\(source.displayName)：查找超时"
+        case .decryptFailed(let reason):
+            return "加密文件无法播放：\(reason)"
+        case .noSourceAvailable:
+            return "没有可用的音源"
+        case .cancelled:
+            return "请求被取消"
+        case .allSourcesFailed(let failures):
+            guard let first = failures.first else { return "没有可用的音源" }
+            return failures.prefix(3)
+                .map { "\($0.source.displayName)：\($0.reason)" }
+                .joined(separator: "；") + (failures.count > 3 ? "（\(first.source.displayName) 等）" : "")
+        }
+    }
+
+    /// Classifies an arbitrary error from a platform client / LX
+    /// layer into the contract's kinds. Signature expiry is judged
+    /// from HTTP status plus expiry-shaped wording; permission from
+    /// VIP / copyright wording and the platforms' refusal codes.
+    static func classify(_ error: Error, source: AudioSourceID) -> CodaChainResolveError {
+        if error is CancellationError { return .cancelled }
+        if let chain = error as? CodaChainResolveError { return chain }
+        if let miss = error as? AudioSourceMiss {
+            switch miss {
+            case .noMatch: return .noMatch(source: source)
+            case .noStream(let reason): return .noStream(source: source, reason: reason)
+            case .noPermission(let reason): return .noPermission(source: source, reason: reason)
+            case .signatureExpired(let reason): return .signatureExpired(source: source, reason: reason)
+            }
+        }
+        let reason = PlaybackFailure.describe(error)
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            switch nsError.code {
+            case NSURLErrorTimedOut: return .timeout(source: source)
+            case NSURLErrorCancelled: return .cancelled
+            default: return .networkFailure(reason: reason)
+            }
+        }
+        if let status = StreamAttempts.refusalStatus(error) {
+            if status == 401 || status == 403 {
+                if Self.looksExpired(reason) {
+                    return .signatureExpired(source: source, reason: reason)
+                }
+                return .noPermission(source: source, reason: reason)
+            }
+            if status == 404 { return .noMatch(source: source) }
+            if status == 408 || status == 429 || status >= 500 {
+                return .networkFailure(reason: reason)
+            }
+        }
+        if Self.looksExpired(reason) {
+            return .signatureExpired(source: source, reason: reason)
+        }
+        if Self.looksNoPermission(reason) {
+            return .noPermission(source: source, reason: reason)
+        }
+        return .noStream(source: source, reason: reason)
+    }
+
+    private static func looksExpired(_ reason: String) -> Bool {
+        let text = reason.lowercased()
+        return ["过期", "失效", "签名", "expired", "expire", "signature", "invalid sign", "vkey"]
+            .contains { text.contains($0) }
+    }
+
+    private static func looksNoPermission(_ reason: String) -> Bool {
+        let text = reason.lowercased()
+        return ["vip", "会员", "付费", "购买", "版权", "下架", "需要登录", "未登录",
+                "没有播放权限", "无权限", "permission", "copyright", "region"]
+            .contains { text.contains($0) }
+    }
+}
+
+/// The best tier the sources had for a song at the current goal, as
+/// the last full resolution found it (`BestOfferMemory`).
+struct BestOffer: Sendable, Equatable {
+    let quality: AudioQuality?
+    let qualityToken: String?
+    let checkedAt: Date
+    /// Lowest rank a local copy needs to be as good as anything the
+    /// sources had; a local file at or above it plays without a race.
+    let floorRank: Int
+}
+
+/// The one entry point the CodaChain playback layer uses for audio
+/// sources. Local copies (download, then music cache at the best
+/// offer) answer first; otherwise every enabled source races for
+/// the expected tier (`PlaybackSourceResolver` + `QualityRace`),
+/// and the winner is recorded so the next play can stay local.
+@MainActor
+final class CodaChainSourceResolver {
+    static let shared = CodaChainSourceResolver()
+
+    private let prefetcher = CodaChainQueuePrefetcher()
+    /// Per-song stream-failure bookkeeping for the playing song.
+    let streamAttempts = StreamAttempts()
+
+    private init() {}
+
+    /// Resolves one track to a playable source.
+    ///
+    /// - Throws: `CodaChainResolveError` — signature expiry, no
+    ///   permission and network failure are distinct cases so the
+    ///   caller can retry, roll back, or report accurately.
+    func resolve(track: Track, quality: AudioQuality,
+                 purpose: CodaChainResolvePurpose = .playback) async throws -> ResolvedSource {
+        let resolution = await PlaybackSourceResolver.resolve(
+            track, quality: quality, purpose: purpose,
+            excluding: purpose == .playback ? streamAttempts.excluded : [])
+        if let source = resolution.source {
+            if purpose == .playback {
+                streamAttempts.resolved(resolution.attemptedSources)
+            }
+            return source
+        }
+        throw resolution.error
+    }
+
+    /// Resolves through one named source (the picker's switch-to
+    /// action, or a tier change on that source).
+    func resolve(track: Track, source id: AudioSourceID,
+                 quality: AudioQuality) async throws -> ResolvedSource {
+        let resolution = await AudioSourceResolver.resolve(track, source: id, quality: quality)
+        guard let resolved = resolution.source else {
+            guard !resolution.failures.isEmpty else {
+                throw CodaChainResolveError.noSourceAvailable
+            }
+            throw CodaChainResolveError.allSourcesFailed(resolution.failures.map {
+                .init(source: $0.source, kind: $0.kind, reason: $0.reason)
+            })
+        }
+        return try await CodaChainCacheBridge.shared.resolvedSource(
+            from: try await resolved.playable(), track: track, requestedQuality: quality)
+    }
+
+    /// Warms the cache (and the LX resolve cache) for one upcoming
+    /// track. Fire-and-forget from the caller's side; failures only
+    /// consume the slot.
+    func prefetch(track: Track, quality: AudioQuality) async {
+        await prefetcher.prefetch(track: track, quality: quality)
+    }
+
+    /// Offers a prefetch window (current + upcoming) to the bounded
+    /// prefetcher. `held` pauses new starts while playback buffers.
+    func updatePrefetchWindow(current: Track?, upcoming: [Track],
+                              quality: AudioQuality, held: Bool = false) {
+        prefetcher.update(
+            current.map {
+                CodaChainPrefetchRequest(currentKey: $0.playbackKey,
+                                         upcoming: upcoming, quality: quality)
+            },
+            held: held)
+    }
+
+    func cancelPrefetch() {
+        prefetcher.cancel()
+    }
+
+    /// Every tier the sources serve for this song, for the source
+    /// picker: the track's own platform's official tiers first
+    /// (per-song, from the platform's own answers), then the other
+    /// sources'. Tiers a source refuses carry the reason.
+    func availableQualities(track: Track) async -> [SourceQualityOption] {
+        await PlaybackSourceResolver.availableQualities(track: track)
+    }
+
+    /// Custom (LX script) tiers only, probed on demand for the
+    /// picker's 「查询其余」 (see `PlaybackSourceResolver`).
+    func customQualities(track: Track) async -> [SourceQualityOption] {
+        await PlaybackSourceResolver.customQualities(track: track)
+    }
+
+    /// The remembered best offer for the song at the current goal,
+    /// or nil when nothing recent is known.
+    func bestOffer(track: Track) async -> BestOffer? {
+        await BestOfferMemory.shared.bestOffer(
+            playbackKey: track.playbackKey, goal: QualityRace.Goal.current)
+    }
+
+    /// Preloads the LX hosts so the first tap does not pay script
+    /// evaluation + init (see `LXHostCoordinator`).
+    func warmUpLXHosts() {
+        LXHostCoordinator.shared.warmUp()
+    }
+
+    /// The playing stream failed: bookkeep the exclusion / pin
+    /// retry so the next `resolve` steps to another candidate.
+    func streamFailed(_ source: ResolvedSource, track: Track, error: Error?) async {
+        await streamAttempts.streamFailed(
+            source.sourceID, pin: source.pin, track: track, error: error)
+    }
+
+    /// A new song starts with every source available.
+    func resetStreamAttempts() {
+        streamAttempts.reset()
+    }
+}
+#endif

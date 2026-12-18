@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from Coda 0.1.7 (commit 1e8deb6), Sources/Coda/Core/Player/AutoMix/AudioPlaybackEngine.swift
+// Adapted for Cyanic's CodaChain playback chain: playbackKey identity,
+// CodaChainEngine facade decks, Cyanic settings keys, build-145 parity
+// additions (see AutoMix017ParityNotes in the integration report).
+//
+// Cyanic adaptation: Coda's `AudioPlaybackEngine` owned two concrete
+// `AudioPlaybackDeck`s. Here the same engine surface sits on the
+// `CodaChainEngineFacade` contract (see CodaChainEngineFacade.swift):
+// decks come from the facade, identifiers are Cyanic `playbackKey`
+// strings, and the Coda-specific stream-cache/spectrum sinks are
+// gone — caching and spectrum tapping are facade responsibilities
+// in the CodaChain, so `prepareAutoMix` no longer takes sinks.
+
+@preconcurrency import AVFoundation
+import Foundation
+
+/// Two `CodaChainDeck`s behind an `AutoMixDeckTransitionController`.
+/// Everything the player does to "the deck" goes to whichever deck
+/// is active; AutoMix loads the other one and hands playback over
+/// to it.
+///
+/// The active deck's callbacks are the player's. The standby deck
+/// reports only to the transition controller, so a song being
+/// prepared can neither end nor fail the song that is playing.
+@MainActor
+final class AutoMix017Engine {
+    // MARK: Active-deck callbacks (the player's)
+
+    var onStateChanged: (() -> Void)?
+    var onSeekCompleted: (() -> Void)?
+    var onEnded: (() -> Void)?
+    var onFailure: ((Error) -> Void)?
+
+    // MARK: AutoMix callbacks
+
+    var onAutoMixTransitionBegan: ((String, AutoMixTransitionPlan) -> Void)?
+    var onAutoMixTransitionProgress: ((Double) -> Void)?
+    /// The incoming deck now carries playback (transition midpoint).
+    var onAutoMixPlaybackHandoff: ((String) -> Void)?
+    var onAutoMixTransitionCompleted: ((String) -> Void)?
+    var onAutoMixPreparationFailed: ((String, Error) -> Void)?
+
+    /// The facade this engine drives (route rebuilds, single-deck
+    /// fallback fades and the master limiter live there).
+    let facade: CodaChainEngineFacade
+
+    private let controller: AutoMixDeckTransitionController
+    private var wantsPlayback = false
+    private var clockTask: Task<Void, Never>?
+    private var outputVolume: Float = 1
+
+    private var decks: [CodaChainDeck] { controller.decks }
+    private var activeDeck: CodaChainDeck { controller.activeDeck }
+
+    init(facade: CodaChainEngineFacade) {
+        self.facade = facade
+        controller = AutoMixDeckTransitionController(facade: facade)
+        facade.setMasterLimiter(.shipped)
+        bindDecks()
+        bindController()
+    }
+
+    deinit { clockTask?.cancel() }
+
+    // MARK: Active deck
+
+    var state: CodaChainDeckState { activeDeck.state }
+    var itemID: UUID? { activeDeck.itemID }
+    var identifier: String? { activeDeck.identifier }
+    var error: Error? { activeDeck.error }
+    var hasCurrentItem: Bool { activeDeck.hasCurrentItem }
+    var isReady: Bool { activeDeck.isReady }
+    var sourceURL: URL? { activeDeck.sourceURL }
+    var channelCount: AVAudioChannelCount { activeDeck.channelCount }
+    var currentPlaybackTime: TimeInterval? { activeDeck.currentPlaybackTime }
+    var expectsPlaybackToContinue: Bool { wantsPlayback }
+
+    func playbackDuration(referenceDuration: TimeInterval) -> TimeInterval? {
+        activeDeck.playbackDuration(referenceDuration: referenceDuration)
+    }
+
+    var rate: Float {
+        get { activeDeck.rate }
+        set {
+            if newValue == 0 { pause() } else { wantsPlayback = true; activeDeck.rate = newValue }
+        }
+    }
+
+    var volume: Float {
+        get { outputVolume }
+        set {
+            outputVolume = newValue
+            controller.setVolume(Double(newValue))
+        }
+    }
+
+    func load(_ source: URL, identifier: String? = nil, headers: [String: String] = [:],
+              startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8,
+              startTimeout: TimeInterval? = nil) async -> Bool {
+        controller.cancel(wantsPlayback: false)
+        applySampleSink()
+        wantsPlayback = autoplay
+        startClock()
+        return await activeDeck.load(source, identifier: identifier, headers: headers,
+                                     startAt: startAt, autoplay: autoplay,
+                                     bufferDuration: bufferDuration, startTimeout: startTimeout)
+    }
+
+    // MARK: Sinks and gain staging
+
+    /// Spectrum/metering sink, kept on whichever deck is active:
+    /// assigned to the active deck now and moved at hand-over, so
+    /// the feed never doubles during an overlap.
+    var sampleSink: ((AVAudioPCMBuffer) -> Void)? {
+        didSet { applySampleSink() }
+    }
+
+    private func applySampleSink() {
+        for deck in decks {
+            deck.sampleSink = deck === activeDeck ? sampleSink : nil
+        }
+    }
+
+    /// Installs the streaming-cache mirror sink on the active
+    /// deck. The deck's player reads it at load time, so call
+    /// before `load`.
+    func installActiveHTTPSink(_ sink: ((CodaChainHTTPAudioDataChunk) -> Void)?) {
+        activeDeck.httpDataSink = sink
+    }
+
+    /// Installs the streaming-cache mirror sink on the standby
+    /// deck, ahead of `prepareAutoMix` loading the incoming song.
+    func installStandbyHTTPSink(_ sink: ((CodaChainHTTPAudioDataChunk) -> Void)?) {
+        controller.standbyDeck.httpDataSink = sink
+    }
+
+    /// Whole-song loudness trim for the active deck (dB toward
+    /// the house level; positive boosts, negative cuts). The
+    /// transition staging carries its own trims for the overlap.
+    func setActiveDeckTrimDB(_ db: Double) {
+        controller.setActiveDeckTrimDB(db)
+    }
+
+    func play() {
+        wantsPlayback = true
+        activeDeck.play()
+        controller.resumeIncomingIfNeeded()
+        startClock()
+    }
+
+    func pause() {
+        wantsPlayback = false
+        controller.pauseAll()
+    }
+
+    func seek(to seconds: TimeInterval) {
+        cancelAutoMix()
+        activeDeck.seek(to: seconds)
+    }
+
+    /// Seeks the active deck *without* dropping a prepared
+    /// transition — the audition path (item ⑫) re-arms preparation
+    /// itself after the seek lands.
+    func seekPreservingAutoMix(to seconds: TimeInterval) {
+        activeDeck.seek(to: seconds)
+    }
+
+    /// Drops both decks; the next load starts on a clean engine.
+    func clear() {
+        wantsPlayback = false
+        controller.reset()
+        clockTask?.cancel()
+        clockTask = nil
+    }
+
+    // MARK: AutoMix
+
+    var hasPreparedAutoMix: Bool { controller.hasPreparedTransition }
+    var isTransitionActive: Bool { controller.isTransitionActive }
+
+    func prepareAutoMix(_ source: AutoMix017PlaybackSource, identifier: String,
+                        plan: AutoMixTransitionPlan,
+                        staging: AutoMix017GainStaging,
+                        seamCompensation: TimeInterval,
+                        eqEnabled: Bool) async {
+        await controller.prepare(source, identifier: identifier, plan: plan,
+                                 staging: staging,
+                                 seamCompensation: seamCompensation,
+                                 eqEnabled: eqEnabled)
+        controller.startIfNeeded(wantsPlayback: wantsPlayback)
+    }
+
+    func cancelAutoMix() { controller.cancel(wantsPlayback: wantsPlayback) }
+
+    /// Single-deck fallback fade (item ⑤), delegated to the facade.
+    func fadeOutActiveDeck(duration: TimeInterval, curve: AutoMixFadeCurve,
+                           completion: @escaping @MainActor () -> Void) {
+        facade.fadeOutActiveDeck(duration: duration, curve: curve, completion: completion)
+    }
+
+    /// Route-change rebuild (item ⑪), delegated to the facade.
+    func rebuildForRouteChange() async {
+        await facade.rebuildForRouteChange()
+    }
+
+    func setMasterLimiter(_ settings: AutoMix017LimiterSettings) {
+        facade.setMasterLimiter(settings)
+    }
+
+    // MARK: Wiring
+
+    /// Polls the hand-over start the way MeloX's engine clock does: the
+    /// transition begins on the first tick past the plan's start time.
+    private func startClock() {
+        guard clockTask == nil else { return }
+        clockTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                guard let self else { return }
+                guard self.activeDeck.state == .playing else { continue }
+                self.controller.startIfNeeded(wantsPlayback: self.wantsPlayback)
+            }
+        }
+    }
+
+    private func isActive(_ deck: CodaChainDeck) -> Bool { deck === activeDeck }
+
+    private func bindDecks() {
+        for (index, deck) in decks.enumerated() {
+            deck.onStateChanged = { [weak self, weak deck] in
+                guard let self, let deck, self.isActive(deck) else { return }
+                self.onStateChanged?()
+            }
+            deck.onSeekCompleted = { [weak self, weak deck] in
+                guard let self, let deck, self.isActive(deck) else { return }
+                self.onSeekCompleted?()
+            }
+            deck.onEnded = { [weak self, weak deck] in
+                guard let self, let deck else { return }
+                if self.controller.finishIfOutgoingEnded(at: index, wantsPlayback: self.wantsPlayback) { return }
+                guard self.isActive(deck) else { return }
+                self.wantsPlayback = false
+                self.onEnded?()
+            }
+            deck.onFailure = { [weak self, weak deck] error in
+                guard let self, let deck else { return }
+                if self.isActive(deck) {
+                    self.wantsPlayback = false
+                    self.controller.pauseAll()
+                    self.onFailure?(error)
+                } else {
+                    self.controller.failPrepared(on: index, error: error)
+                }
+            }
+        }
+    }
+
+    private func bindController() {
+        controller.onTransitionBegan = { [weak self] identifier, plan in
+            self?.onAutoMixTransitionBegan?(identifier, plan)
+        }
+        controller.onTransitionProgress = { [weak self] in self?.onAutoMixTransitionProgress?($0) }
+        controller.onPlaybackHandoff = { [weak self] identifier in
+            guard let self else { return }
+            // The spectrum feed follows the deck that now carries
+            // playback.
+            self.applySampleSink()
+            self.onAutoMixPlaybackHandoff?(identifier)
+            self.onStateChanged?()
+        }
+        controller.onTransitionCompleted = { [weak self] identifier in
+            guard let self else { return }
+            self.onAutoMixTransitionCompleted?(identifier)
+            self.onStateChanged?()
+        }
+        controller.onPreparationFailed = { [weak self] identifier, error in
+            self?.onAutoMixPreparationFailed?(identifier, error)
+        }
+        controller.onSeamMeasured = { [weak self] measurement in
+            self?.onSeamMeasured?(measurement)
+        }
+    }
+
+    /// Seam latency measurement from the last transition (item ③);
+    /// the coordinator folds it into the calibration store.
+    var onSeamMeasured: ((AutoMix017SeamMeasurement) -> Void)?
+}
+
+/// One transition's seam measurement: the incoming deck's position
+/// error against its tempo-envelope expectation, sampled before
+/// hand-over (head) and at completion (tail).
+struct AutoMix017SeamMeasurement: Sendable {
+    var headErrorSeconds: TimeInterval?
+    var tailErrorSeconds: TimeInterval?
+    var appliedCompensationSeconds: TimeInterval
+    var planConfidence: Double?
+}

@@ -131,7 +131,9 @@ actor StorageSpaceManager {
                 // Music cache and analysis cache are their
                 // own categories (Coda borrow #7 decoupling).
                 guard name != "musiccache",
-                      name != AnalysisCacheStore.directoryName else { continue }
+                      name != "analysis-cache",
+                      name != "codaanalysis",
+                      name != "codaanalysis017" else { continue }
                 if name.contains("cache") || name.contains("temp") || name == "tmp" {
                     dataCache += size(of: child)
                 }
@@ -143,15 +145,19 @@ actor StorageSpaceManager {
         }
 
         // 分析缓存（与音频缓存解耦，独立目录）：
-        // 节拍暗角分析与 Coda AutoMix 分析两个目录合并统计；
-        // 64 MB LRU 上限只适用于节拍分析缓存，Coda 分析
-        // 按首保存（约 17 KB/首）且不设容量上限。
+        // 017 分析目录与两个旧链目录（节拍分析、Coda
+        // AutoMix）合并统计；旧目录只剩存量文件，清除时
+        // 一并删掉。017 分析按首保存（约 17 KB/首），
+        // 不设容量上限。
         let analysisDir = echoSupport.appendingPathComponent(
-            AnalysisCacheStore.directoryName, isDirectory: true)
+            "analysis-cache", isDirectory: true)
         let codaAnalysisDir = echoSupport.appendingPathComponent(
             "CodaAnalysis", isDirectory: true)
+        let codaAnalysis017Dir = echoSupport.appendingPathComponent(
+            "CodaAnalysis017", isDirectory: true)
         let analysisBytes = size(of: analysisDir) + size(of: codaAnalysisDir)
-        let analysisCount = [analysisDir, codaAnalysisDir].reduce(0) { total, dir in
+            + size(of: codaAnalysis017Dir)
+        let analysisCount = [analysisDir, codaAnalysisDir, codaAnalysis017Dir].reduce(0) { total, dir in
             total + ((try? fm.contentsOfDirectory(
                 at: dir, includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles])) ?? [])
@@ -280,8 +286,18 @@ actor StorageSpaceManager {
     /// files in the music cache and downloads are untouched;
     /// tracks simply re-analyze on next play.
     func clearAnalysisCache() async {
-        await BeatAnalysisService.shared.clearCache()
-        await CodaAnalysisService.shared.clearAll()
+        await AutoMix017AnalysisDiskStore.shared.clearAll()
+        // Retired-chain leftovers: the old beat-analysis and
+        // Coda AutoMix directories go with the same clear.
+        if let support = try? FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: false) {
+            let echoSupport = support.appendingPathComponent("EchoMusic", isDirectory: true)
+            for legacy in ["analysis-cache", "CodaAnalysis"] {
+                try? FileManager.default.removeItem(
+                    at: echoSupport.appendingPathComponent(legacy, isDirectory: true))
+            }
+        }
         invalidate()
     }
 

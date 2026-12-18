@@ -271,6 +271,88 @@ enum PlaybackSourceMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// The expected quality on one kind of network (Coda
+/// `PlaybackQualityLevel`, adapted to Cyanic's tiers): the stops of
+/// the 音源优选 slider. `.master` asks for the master tier and
+/// degrades only when none is on offer; `.highest` takes the best
+/// tier any source serves. Spatial mixes are not a stop of their
+/// own — `SettingsManager.preferSpatialAudio` asks for them first,
+/// the way Coda separates 优先全景声 from the slider.
+enum DesiredQualityTier: String, CaseIterable, Identifiable, Sendable {
+    case standard, higher, exhigh, lossless, hires, master, highest
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: return "标准"
+        case .higher: return "较高"
+        case .exhigh: return "极高"
+        case .lossless: return "无损"
+        case .hires: return "Hi-Res"
+        case .master: return "母带"
+        case .highest: return "最高"
+        }
+    }
+
+    /// What the stop asks for, for the label under the slider.
+    var detail: String {
+        switch self {
+        case .standard: return "128 kbps"
+        case .higher: return "192 kbps"
+        case .exhigh: return "320 kbps"
+        case .lossless: return "16 bit / 44.1 kHz"
+        case .hires: return "24 bit 及以上"
+        case .master: return "母带音质，没有时取最好的一档"
+        case .highest: return "取能播放的最高一档"
+        }
+    }
+
+    /// The fixed tier, or nil for "always the highest".
+    var quality: AudioQuality? {
+        switch self {
+        case .standard: return .standard
+        case .higher: return .higher
+        case .exhigh: return .exhigh
+        case .lossless: return .lossless
+        case .hires: return .hires
+        case .master: return .master
+        case .highest: return nil
+        }
+    }
+
+    /// The tier playback requests for this stop (`.highest` resolves
+    /// through the master tier, the race's non-strict goal).
+    var requestedQuality: AudioQuality { quality ?? .master }
+
+    /// Maps a legacy per-network tier onto the slider. Spatial tiers
+    /// land on Hi-Res; the caller records `preferSpatialAudio` so
+    /// the spatial preference survives the migration.
+    init(legacyQuality quality: AudioQuality, alwaysHighest: Bool) {
+        if alwaysHighest { self = .highest; return }
+        switch quality {
+        case .standard: self = .standard
+        case .higher: self = .higher
+        case .exhigh: self = .exhigh
+        case .lossless: self = .lossless
+        case .hires, .surround, .dolby, .atmos: self = .hires
+        case .master: self = .master
+        }
+    }
+
+    /// Whether a legacy tier was a spatial mix.
+    static func isSpatial(_ quality: AudioQuality) -> Bool {
+        QualityRaceSpatialTiers.contains(quality)
+    }
+}
+
+/// The tiers that count as a spatial mix, shared by the desired-
+/// quality migration and `QualityRace.Goal`.
+enum QualityRaceSpatialTiers {
+    static let all: Set<AudioQuality> = [.surround, .dolby, .atmos]
+    static func contains(_ quality: AudioQuality) -> Bool { all.contains(quality) }
+}
+
 enum AppAppearance: String, CaseIterable, Identifiable {
     case auto, light, dark
 
@@ -349,10 +431,15 @@ final class SettingsManager {
     static let shared = SettingsManager()
 
     private enum Keys {
+        /// Legacy quality keys (pre-期望音质）: read once by the
+        /// migration in `init` / `reloadFromDefaults`, then removed.
         static let quality = "settings.audioQuality"
         static let wifiQuality = "settings.wifiAudioQuality"
         static let cellularQuality = "settings.cellularAudioQuality"
         static let alwaysHighestQuality = "settings.alwaysHighestQuality"
+        static let desiredQualityTierWifi = "settings.desiredQualityTier.wifi"
+        static let desiredQualityTierCellular = "settings.desiredQualityTier.cellular"
+        static let preferSpatialAudio = "settings.preferSpatialAudio"
         static let playbackSourceMode = "settings.playbackSourceMode"
         static let appearance = "settings.appearance"
         #if os(iOS)
@@ -375,31 +462,75 @@ final class SettingsManager {
         static let vocalSeparation = "settings.vocalSeparation"
     }
 
-    /// Legacy single-tier preference. Kept as a mirror of the Wi-Fi
-    /// tier for readers that predate per-network tiers (downloads);
-    /// playback resolves through `effectiveAudioQuality`.
+    /// 期望音质 on Wi-Fi / wired / unknown networks: the slider stop
+    /// the 音源优选 panel edits. Stored under the desired-quality
+    /// keys; the legacy per-network keys migrate into these once.
+    var desiredQualityTierWifi: DesiredQualityTier {
+        didSet { UserDefaults.standard.set(desiredQualityTierWifi.rawValue, forKey: Keys.desiredQualityTierWifi) }
+    }
+
+    /// 期望音质 on cellular data.
+    var desiredQualityTierCellular: DesiredQualityTier {
+        didSet { UserDefaults.standard.set(desiredQualityTierCellular.rawValue, forKey: Keys.desiredQualityTierCellular) }
+    }
+
+    /// 优先全景声： look for a spatial mix first, then fall back to
+    /// the desired tier (Coda's toggle beside the slider).
+    var preferSpatialAudio: Bool {
+        didSet { UserDefaults.standard.set(preferSpatialAudio, forKey: Keys.preferSpatialAudio) }
+    }
+
+    /// The desired tier for the network currently in use.
+    var desiredQualityTier: DesiredQualityTier {
+        isCellularConnection ? desiredQualityTierCellular : desiredQualityTierWifi
+    }
+
+    func setDesiredQualityTier(_ tier: DesiredQualityTier, metered: Bool) {
+        if metered {
+            desiredQualityTierCellular = tier
+        } else {
+            desiredQualityTierWifi = tier
+        }
+        QualitySupport.rememberChoice(tier.requestedQuality)
+    }
+
+    // MARK: - Legacy quality accessors (compatibility shims)
+    //
+    // Readers that predate 期望音质 (downloads, the retired quality
+    // menu's helpers) still name the old tiers; they now read and
+    // write through the desired tiers, and the old defaults keys
+    // are never written again.
+
+    /// Legacy single-tier preference: the Wi-Fi desired tier.
     var audioQuality: AudioQuality {
-        didSet { UserDefaults.standard.set(audioQuality.rawValue, forKey: Keys.quality) }
+        get { desiredQualityTierWifi.requestedQuality }
+        set { desiredQualityTierWifi = DesiredQualityTier(legacyQuality: newValue, alwaysHighest: false) }
     }
 
     /// Playback tier on Wi-Fi / wired / unknown networks.
     var wifiAudioQuality: AudioQuality {
-        didSet {
-            UserDefaults.standard.set(wifiAudioQuality.rawValue, forKey: Keys.wifiQuality)
-            if audioQuality != wifiAudioQuality { audioQuality = wifiAudioQuality }
-        }
+        get { desiredQualityTierWifi.requestedQuality }
+        set { desiredQualityTierWifi = DesiredQualityTier(legacyQuality: newValue, alwaysHighest: false) }
     }
 
     /// Playback tier on cellular data.
     var cellularAudioQuality: AudioQuality {
-        didSet { UserDefaults.standard.set(cellularAudioQuality.rawValue, forKey: Keys.cellularQuality) }
+        get { desiredQualityTierCellular.requestedQuality }
+        set { desiredQualityTierCellular = DesiredQualityTier(legacyQuality: newValue, alwaysHighest: false) }
     }
 
-    /// 「总是最高」: request the highest tier regardless of network.
-    /// The resolver still falls back when a song or account cannot
-    /// serve it, and the realtime-processing 320k guard still wins.
+    /// 「总是最高」: both networks at the `.highest` stop.
     var alwaysHighestQuality: Bool {
-        didSet { UserDefaults.standard.set(alwaysHighestQuality, forKey: Keys.alwaysHighestQuality) }
+        get { desiredQualityTierWifi == .highest && desiredQualityTierCellular == .highest }
+        set {
+            if newValue {
+                desiredQualityTierWifi = .highest
+                desiredQualityTierCellular = .highest
+            } else {
+                if desiredQualityTierWifi == .highest { desiredQualityTierWifi = .master }
+                if desiredQualityTierCellular == .highest { desiredQualityTierCellular = .master }
+            }
+        }
     }
 
     /// True only when the current path is cellular without Wi-Fi.
@@ -409,45 +540,79 @@ final class SettingsManager {
 
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
 
-    /// The tier playback should request right now: 总是最高 first,
-    /// then the tier for the current network type.
+    /// The tier playback should request right now: the current
+    /// network's desired tier (`.highest` requests through master).
     var effectiveAudioQuality: AudioQuality {
-        if alwaysHighestQuality { return .master }
-        return isCellularConnection ? cellularAudioQuality : wifiAudioQuality
+        desiredQualityTier.requestedQuality
     }
 
-    /// The tier stored for the network currently in use (the menu's
-    /// checkmark target when 总是最高 is off).
+    /// The tier stored for the network currently in use.
     var currentNetworkQuality: AudioQuality {
-        isCellularConnection ? cellularAudioQuality : wifiAudioQuality
+        desiredQualityTier.requestedQuality
     }
 
-    /// Applies a concrete tier picked in the quality menu: writes it
-    /// to the current network's tier and turns 总是最高 off.
+    /// Applies a concrete tier picked for the current song: writes
+    /// it to the current network's desired tier (a spatial pick
+    /// lands on Hi-Res with 优先全景声 on).
     func applyQualityChoice(_ quality: AudioQuality) {
-        alwaysHighestQuality = false
         let tier = quality.menuTier
-        if isCellularConnection {
-            cellularAudioQuality = tier
-        } else {
-            wifiAudioQuality = tier
-        }
-        QualitySupport.rememberChoice(tier)
+        if DesiredQualityTier.isSpatial(tier) { preferSpatialAudio = true }
+        setDesiredQualityTier(DesiredQualityTier(legacyQuality: tier, alwaysHighest: false),
+                              metered: isCellularConnection)
     }
 
-    /// Restores a legacy preferred tier only when the per-network
+    /// Restores a legacy preferred tier only when the desired
     /// tiers were never stored (first migration); afterwards the
-    /// two tiers are the source of truth and must not be clobbered.
+    /// desired tiers are the source of truth and must not be
+    /// clobbered.
     func restoreLegacyPreferredQuality(_ quality: AudioQuality) {
-        let quality = quality.menuTier
         let defaults = UserDefaults.standard
-        if defaults.object(forKey: Keys.wifiQuality) == nil {
-            wifiAudioQuality = quality
+        let tier = DesiredQualityTier(legacyQuality: quality.menuTier, alwaysHighest: false)
+        if defaults.object(forKey: Keys.desiredQualityTierWifi) == nil {
+            desiredQualityTierWifi = tier
         }
-        if defaults.object(forKey: Keys.cellularQuality) == nil {
-            cellularAudioQuality = quality
+        if defaults.object(forKey: Keys.desiredQualityTierCellular) == nil {
+            desiredQualityTierCellular = tier
         }
-        if audioQuality != wifiAudioQuality { audioQuality = wifiAudioQuality }
+    }
+
+    /// One-time migration of the legacy quality keys into the
+    /// desired-quality keys: 总是最高 becomes the `.highest` stop
+    /// on both networks, a spatial per-network tier becomes Hi-Res
+    /// with 优先全景声 on, everything else maps tier for tier. The
+    /// legacy keys are removed once read, so a later backup restore
+    /// that brings them back migrates again instead of reviving
+    /// the old model.
+    private static func migratedDesiredQuality(
+        defaults: UserDefaults
+    ) -> (wifi: DesiredQualityTier, cellular: DesiredQualityTier, spatial: Bool) {
+        let storedWifi = defaults.string(forKey: Keys.desiredQualityTierWifi)
+            .flatMap(DesiredQualityTier.init(rawValue:))
+        let storedCellular = defaults.string(forKey: Keys.desiredQualityTierCellular)
+            .flatMap(DesiredQualityTier.init(rawValue:))
+        let storedSpatial = defaults.object(forKey: Keys.preferSpatialAudio) as? Bool
+        if let storedWifi, let storedCellular {
+            return (storedWifi, storedCellular, storedSpatial ?? false)
+        }
+        let alwaysHighest = defaults.object(forKey: Keys.alwaysHighestQuality) as? Bool ?? false
+        let legacySingle = defaults.string(forKey: Keys.quality)
+            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? .exhigh
+        let legacyWifi = defaults.string(forKey: Keys.wifiQuality)
+            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? legacySingle
+        let legacyCellular = defaults.string(forKey: Keys.cellularQuality)
+            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? legacySingle
+        let spatial = storedSpatial
+            ?? (DesiredQualityTier.isSpatial(legacyWifi) || DesiredQualityTier.isSpatial(legacyCellular))
+        let wifi = storedWifi ?? DesiredQualityTier(legacyQuality: legacyWifi, alwaysHighest: alwaysHighest)
+        let cellular = storedCellular ?? DesiredQualityTier(legacyQuality: legacyCellular, alwaysHighest: alwaysHighest)
+        defaults.set(wifi.rawValue, forKey: Keys.desiredQualityTierWifi)
+        defaults.set(cellular.rawValue, forKey: Keys.desiredQualityTierCellular)
+        defaults.set(spatial, forKey: Keys.preferSpatialAudio)
+        defaults.removeObject(forKey: Keys.quality)
+        defaults.removeObject(forKey: Keys.wifiQuality)
+        defaults.removeObject(forKey: Keys.cellularQuality)
+        defaults.removeObject(forKey: Keys.alwaysHighestQuality)
+        return (wifi, cellular, spatial)
     }
 
     var playbackSourceMode: PlaybackSourceMode {
@@ -575,18 +740,13 @@ final class SettingsManager {
 
     private init() {
         let defaults = UserDefaults.standard
-        // Read the legacy single tier into a local first: reading
-        // `self.audioQuality` while initializing the per-network tiers
-        // uses self before every stored property is initialized.
-        let legacyQuality = defaults.string(forKey: Keys.quality)
-            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? .exhigh
-        audioQuality = legacyQuality
-        // Per-network tiers migrate from the legacy single tier.
-        wifiAudioQuality = defaults.string(forKey: Keys.wifiQuality)
-            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? legacyQuality
-        cellularAudioQuality = defaults.string(forKey: Keys.cellularQuality)
-            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? legacyQuality
-        alwaysHighestQuality = defaults.object(forKey: Keys.alwaysHighestQuality) as? Bool ?? false
+        // 期望音质： legacy per-network tiers and 总是最高 migrate
+        // into the desired-quality keys once (see
+        // `migratedDesiredQuality`); the legacy keys are removed.
+        let migratedQuality = Self.migratedDesiredQuality(defaults: defaults)
+        desiredQualityTierWifi = migratedQuality.wifi
+        desiredQualityTierCellular = migratedQuality.cellular
+        preferSpatialAudio = migratedQuality.spatial
         playbackSourceMode = defaults.string(forKey: Keys.playbackSourceMode)
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) ?? .auto
@@ -683,13 +843,12 @@ final class SettingsManager {
     /// already-running view would keep showing the old settings until restart.
     func reloadFromDefaults() {
         let defaults = UserDefaults.standard
-        audioQuality = defaults.string(forKey: Keys.quality)
-            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? .exhigh
-        wifiAudioQuality = defaults.string(forKey: Keys.wifiQuality)
-            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? audioQuality
-        cellularAudioQuality = defaults.string(forKey: Keys.cellularQuality)
-            .flatMap(AudioQuality.init(rawValue:))?.menuTier ?? audioQuality
-        alwaysHighestQuality = defaults.object(forKey: Keys.alwaysHighestQuality) as? Bool ?? false
+        // A restored backup may carry the legacy quality keys:
+        // migrate them again instead of reviving the old model.
+        let migratedQuality = Self.migratedDesiredQuality(defaults: defaults)
+        desiredQualityTierWifi = migratedQuality.wifi
+        desiredQualityTierCellular = migratedQuality.cellular
+        preferSpatialAudio = migratedQuality.spatial
         playbackSourceMode = defaults.string(forKey: Keys.playbackSourceMode)
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance)

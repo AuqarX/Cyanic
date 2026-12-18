@@ -219,7 +219,7 @@ extension NowPlayingView {
             autoHideControls {
                 VStack(spacing: 18) {
                     NowPlayingScrubber(
-                        onShowQuality: {},
+                        onShowQuality: { openQualityPicker() },
                         onInteraction: { noteControlsInteraction() },
                         onMenuOpenChange: { open in
                             moreMenuOpen = open
@@ -1037,8 +1037,8 @@ struct NowPlayingScrubber: View {
     /// 拖动/点按定位的交互回调（播放页重置控件收起
     /// 计时；拖动期另有 isScrubbing 阻断收起）。
     let onInteraction: (() -> Void)?
-    /// 音质菜单开合回调：打开期间播放页阻断收起，
-    /// 否则菜单锚点随控件簇移除、菜单被系统收掉。
+    /// 音源优选 sheet 开合回调：打开期间播放页阻断控件
+    /// 自动收起（sheet 关闭时由播放页复位）。
     let onMenuOpenChange: ((Bool) -> Void)?
 
     @State private var isDragging = false
@@ -1073,32 +1073,15 @@ struct NowPlayingScrubber: View {
             HStack(alignment: .center, spacing: Theme.Spacing.md) {
                 Spacer()
                 if onShowQuality != nil {
-                    // 音质选择走系统原生菜单（液态玻璃胀开），
-                    // 不再弹 sheet；选中后当前歌曲按新档位重新取流。
-                    QualityPreferenceMenu(
-                        appliesToCurrentTrack: true,
-                        onOpenChange: onMenuOpenChange
-                    ) {
-                        Group {
-                            if #available(iOS 26.0, macOS 26.0, *) {
-                                Label(qualityDisplayName, systemImage: "waveform")
-                                    .padding(.horizontal, Theme.Spacing.lg)
-                                    .padding(.vertical, Theme.Spacing.sm)
-                                    .compatGlass(interactive: true, flattenOnWallpaper: false, in: Capsule())
-                            } else {
-                                Label(qualityDisplayName, systemImage: "waveform")
-                                    .padding(.horizontal, Theme.Spacing.lg)
-                                    .padding(.vertical, Theme.Spacing.sm)
-                                    .artistGlass(interactive: true, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
-                            }
-                        }
-                        .font(AppFont.font(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.78))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                    // 描边小胶囊（Coda NowPlayingQualityControl）：
+                    // 文案为当前实际档位，无损及以上带波浪标；
+                    // 点按开音源优选 sheet，旧音质菜单已退役。
+                    // 胶囊行几何（44pt）与改前一致，时间行与
+                    // 下方控件不动。
+                    NowPlayingQualityCapsule {
+                        onMenuOpenChange?(true)
+                        onShowQuality?()
                     }
-                    .accessibilityLabel("选择播放音质，当前为\(qualityDisplayName)")
                 }
                 Spacer()
             }
@@ -1113,13 +1096,6 @@ struct NowPlayingScrubber: View {
         }
     }
 
-    private var qualityDisplayName: String {
-        // 单一事实源：实际播放档位（已归一
-        // 化），解析未落定时为检测中；PlayerService
-        // 内部以曲目 key 守卫，上一首的迟到结果不会
-        // 漏进来。
-        player.servedQualityBadgeText
-    }
 }
 
 /// 进度轨道（#136）：只观察 PlaybackClock，进度

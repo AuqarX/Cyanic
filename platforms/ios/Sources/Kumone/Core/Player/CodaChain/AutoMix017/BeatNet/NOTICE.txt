@@ -1,0 +1,10 @@
+BeatNet model binaries pending upload.
+
+The compiled model (BeatNetBDA.mlmodelc: coremldata.bin,
+weights/weight.bin, analytics/coremldata.bin, model.mil) and the
+legacy package payload (BeatNetBDA.mlpackage/Data/...) are binary
+files that the GitHub connector's UTF-8 snapshot push cannot carry.
+They must be uploaded through another route (GitHub web upload or a
+local git push). Until then AutoMixAudioAnalyzer.bundledModelURL
+returns nil and beat analysis degrades gracefully to the fixed
+fallback transition; playback is unaffected.

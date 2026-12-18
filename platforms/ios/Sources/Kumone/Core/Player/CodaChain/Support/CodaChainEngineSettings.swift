@@ -1,0 +1,59 @@
+// CodaChain engine settings adapter for Cyanic.
+//
+// The Coda chain reads a handful of user settings (audio cache on/off
+// and cap, stream timeouts, log verbosity). Cyanic's `SettingsManager`
+// is not modified by this port; instead the engine takes this value
+// snapshot, and the integration stage fills it from `SettingsManager`
+// and `MusicCacheManager` when it wires `CodaChainEngine` into
+// `PlayerService`. Defaults below reproduce Coda 0.1.7's shipped
+// behavior, so the engine is fully functional before that wiring.
+//
+// Integration wiring checklist (values to fill from Cyanic settings):
+// - `enableAudioCache` / `maximumCacheFileBytes`: from
+//   `MusicCacheManager.effectiveLimitBytes()` (> 0 means caching on;
+//   the mirror session itself re-checks the cap in `beginMirror`).
+// - `userAgent`: leave as the LX agent for LX-resolved streams;
+//   official NetEase/QQ streams carry their own headers from the
+//   resolver and override it per request.
+// - `decryptorProvider`: nil until a Cyanic-side QMC provider exists;
+//   plain streams (all current NetEase/QQ/LX direct links) need none.
+
+import Foundation
+
+/// Settings snapshot consumed by `CodaChainEngine` and its decks.
+/// Held on the main actor by the engine; decks read it at load time.
+struct CodaChainEngineSettings {
+    /// Whether streamed bytes may be mirrored into the music cache.
+    var enableAudioCache: Bool = true
+    /// Largest single file the cache mirror accepts, in bytes.
+    /// Matches Coda's per-file guard (`StreamingAudioCacheFile`
+    /// rejects a stream whose total length exceeds this).
+    var maximumCacheFileBytes: Int64 = 512_000_000
+    /// Seconds of decoded audio a deck buffers before it may start.
+    var bufferDuration: TimeInterval = 8
+    /// Buffer target for `load(..., extendedBuffer: true)` — the
+    /// long-form / weak-network path keeps more audio decoded ahead.
+    var extendedBufferDuration: TimeInterval = 30
+    /// Fails a load when no audio has started this long after loading
+    /// began (Coda `StreamAttempts.noDataTimeout`, 12 s).
+    var startTimeout: TimeInterval? = 12
+    /// Whole-file fallback download: a server silent this long will
+    /// not send the file (same 12 s no-data budget).
+    var noDataTimeout: TimeInterval = 12
+    /// User-Agent sent on stream and whole-file requests unless the
+    /// caller supplies its own. Coda's LX agent string, verbatim.
+    var userAgent: String = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36"
+    /// Cap on the deck output sample rate; 0 keeps the source rate
+    /// (Coda behavior: a 192 kHz FLAC decodes and converts at
+    /// 192 kHz, the engine resamples at the output). Set 48_000 to
+    /// trade CPU for a fixed graph rate on high-rate sources.
+    var maximumOutputSampleRate: Double = 0
+    /// Enables the chain's OSLog debug lines. Error lines always
+    /// reach `DiagnosticLogStore` through `CodaChainLog`.
+    var enableStreamingLogs: Bool = false
+    /// Optional encrypted-stream support (QMC-style). See
+    /// `CodaChainStreamDecryptor.swift`; nil plays plain streams.
+    var decryptorProvider: (any CodaChainDecryptorProviding)?
+
+    static let `default` = CodaChainEngineSettings()
+}
