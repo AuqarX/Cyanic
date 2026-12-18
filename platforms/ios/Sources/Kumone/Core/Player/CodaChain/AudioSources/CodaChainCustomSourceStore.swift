@@ -743,7 +743,7 @@ final class CodaChainCustomSourceStore: ObservableObject {
     /// desktop/mobile backups hold arrays under `sources`, `items`,
     /// `data` or `result` (and newer container names); treating such
     /// a file as one script made local import appear to fail.
-    nonisolated static func decodeExportSources(_ text: String, suggestedName: String, sourceURL: String?) -> [ParsedScript] {
+    nonisolated private static func decodeExportSources(_ text: String, suggestedName: String, sourceURL: String?) -> [ParsedScript] {
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.first == "\u{FEFF}" { trimmed.removeFirst() }
         guard let data = trimmed.data(using: .utf8),
