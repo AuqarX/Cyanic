@@ -35,7 +35,7 @@ func codaChainFileStreamGetPropertyInfo(fileStream streamId: AudioFileStreamID, 
 ///
 /// Reference:
 /// [Audio File Stream Errors](https://developer.apple.com/documentation/audiotoolbox/1391572-audio_file_stream_errors?language=objc)
-public enum CodaChainAudioFileStreamError: CustomDebugStringConvertible, Sendable {
+enum CodaChainAudioFileStreamError: CustomDebugStringConvertible, Sendable {
     case badPropertySize
     case dataUnavailable
     case discontinuityCantRecover
@@ -121,7 +121,7 @@ public enum CodaChainAudioFileStreamError: CustomDebugStringConvertible, Sendabl
     }
 }
 
-public extension AudioFileStreamPropertyID {
+extension AudioFileStreamPropertyID {
     /// Human-readable property name. Named `codaChainDescription`, not
     /// `description`: AudioFileStreamPropertyID is a UInt32 typealias, so a
     /// `description` here would shadow UInt32.description module-wide.

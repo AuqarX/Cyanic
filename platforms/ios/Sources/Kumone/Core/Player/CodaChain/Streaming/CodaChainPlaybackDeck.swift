@@ -333,7 +333,9 @@ final class CodaChainPlaybackDeck: NSObject, @preconcurrency CodaChainAudioPlaye
         func setParameter(_ id: AudioUnitParameterID, _ value: Float) {
             // Best-effort: a refused parameter leaves the AU default
             // (still limiting, less exactly) rather than failing audio.
-            _ = AudioUnitSetParameter(unit.audioUnit, id, kAudioUnitScope_Global, 0, value, 0)
+            // AUAudioUnit exposes no C AudioUnit handle in Swift; the
+            // parameter tree bridges legacy AU parameter IDs.
+            unit.parameterTree?.parameter(withAddress: AUParameterAddress(id))?.value = value
         }
         setParameter(kLimiterParam_AttackTime, 0.001)
         setParameter(kLimiterParam_DecayTime, 0.05)

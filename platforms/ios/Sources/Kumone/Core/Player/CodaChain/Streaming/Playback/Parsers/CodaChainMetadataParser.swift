@@ -11,7 +11,7 @@
 
 import Foundation
 
-public enum CodaChainMetadataParsingError: Error, Equatable {
+enum CodaChainMetadataParsingError: Error, Equatable {
     case unableToParse
     case empty
 }

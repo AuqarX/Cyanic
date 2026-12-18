@@ -16,7 +16,7 @@ enum CodaChainDataStreamError: Error {
     case sessionDeinit
 }
 
-public enum CodaChainNetworkError: LocalizedError, Equatable {
+enum CodaChainNetworkError: LocalizedError, Equatable {
     case failure(Error)
     case serverError
     /// The audio server answered, but with this HTTP status instead of audio.

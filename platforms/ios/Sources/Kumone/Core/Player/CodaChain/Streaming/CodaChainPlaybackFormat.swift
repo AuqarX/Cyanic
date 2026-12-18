@@ -99,7 +99,9 @@ enum CodaChainPlaybackFormat {
 
     private static func assetOptions(headers: [String: String]) -> [String: Any]? {
         guard !headers.isEmpty else { return nil }
-        return [AVURLAssetHTTPHeaderFieldsKey: headers]
+        // AVFoundation reads this option by name; the SDK exports
+        // no constant for it.
+        return ["AVURLAssetHTTPHeaderFieldsKey": headers]
     }
 
     /// Sample rate / channels from an encrypted stream's decrypted

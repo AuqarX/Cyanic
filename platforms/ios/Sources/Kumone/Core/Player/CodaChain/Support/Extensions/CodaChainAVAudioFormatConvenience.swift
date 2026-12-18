@@ -11,7 +11,7 @@
 
 import AVFoundation
 
-public extension AVAudioFormat {
+extension AVAudioFormat {
     /// The underlying audio stream description.
     ///
     /// This exposes the `pointee` value of the `UsafePointer<AudioStreamBasicDescription>`

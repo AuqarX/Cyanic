@@ -132,7 +132,7 @@ struct CodaChainByteBuffer {
             throw CodaChainByteBuffer.Error.eof
         }
         offset += sizeOfInteger
-        return T(data: storage[offset - sizeOfInteger ..< offset]).bigEndian
+        return T(codaChainData: storage[offset - sizeOfInteger ..< offset]).bigEndian
     }
 
     // Read an integer value from a specific index in the buffer
@@ -141,7 +141,7 @@ struct CodaChainByteBuffer {
         guard sizeOfInteger + index <= length else {
             throw CodaChainByteBuffer.Error.eof
         }
-        return T(data: storage[index ..< index + sizeOfInteger]).bigEndian
+        return T(codaChainData: storage[index ..< index + sizeOfInteger]).bigEndian
     }
 
     // Read a float value from the buffer
@@ -151,7 +151,7 @@ struct CodaChainByteBuffer {
             throw CodaChainByteBuffer.Error.eof
         }
         offset += sizeOfFloat
-        return Float(data: Data(storage.subdata(in: offset - sizeOfFloat ..< offset).reversed()))
+        return Float(codaChainData: Data(storage.subdata(in: offset - sizeOfFloat ..< offset).reversed()))
     }
 
     // Read a double value from the buffer

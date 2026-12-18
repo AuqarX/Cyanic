@@ -12,7 +12,7 @@
 import AVFoundation
 import CoreAudio
 
-open class CodaChainAudioPlayer {
+final class CodaChainAudioPlayer {
     public weak var delegate: CodaChainAudioPlayerDelegate?
 
     public var muted: Bool {

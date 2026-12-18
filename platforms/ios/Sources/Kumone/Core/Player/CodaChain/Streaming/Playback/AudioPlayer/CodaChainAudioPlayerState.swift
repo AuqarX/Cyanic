@@ -61,7 +61,7 @@ func codaChainPlayerStateAndStopReason(
 
 // MARK: Public States
 
-public enum CodaChainAudioPlayerState: Equatable, Sendable {
+enum CodaChainAudioPlayerState: Equatable, Sendable {
     case ready
     case running
     case playing
@@ -72,7 +72,7 @@ public enum CodaChainAudioPlayerState: Equatable, Sendable {
     case disposed
 }
 
-public enum CodaChainAudioPlayerStopReason: Equatable, Sendable {
+enum CodaChainAudioPlayerStopReason: Equatable, Sendable {
     case none
     case eof
     case userAction
@@ -80,7 +80,7 @@ public enum CodaChainAudioPlayerStopReason: Equatable, Sendable {
     case disposed
 }
 
-public enum CodaChainAudioPlayerError: LocalizedError, Equatable, Sendable {
+enum CodaChainAudioPlayerError: LocalizedError, Equatable, Sendable {
     case streamParseBytesFailure(CodaChainAudioFileStreamError)
     case audioSystemError(CodaChainAudioSystemError)
     case codecError
@@ -106,7 +106,7 @@ public enum CodaChainAudioPlayerError: LocalizedError, Equatable, Sendable {
     }
 }
 
-public enum CodaChainAudioSystemError: LocalizedError, Equatable, Sendable {
+enum CodaChainAudioSystemError: LocalizedError, Equatable, Sendable {
     case engineFailure
     case playerNotFound
     case playerStartError

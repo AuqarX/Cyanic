@@ -11,7 +11,7 @@
 
 import AVFoundation
 
-public enum CodaChainAudioConverterError: CustomDebugStringConvertible, Sendable {
+enum CodaChainAudioConverterError: CustomDebugStringConvertible, Sendable {
     case badPropertySizeError
     case formatNotSupported
     case inputSampleRateOutOfRange

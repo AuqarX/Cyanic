@@ -184,7 +184,7 @@ final class CodaChainMp4Restructure {
     private func doRestructureMoov(data: Data) throws -> (Data, Int) {
         var moovAtomSize: Int = 0
         var moovAtomType: Int = 0
-        var originalData = CodaChainByteBuffer(data: data)
+        var originalData = CodaChainByteBuffer(codaChainData: data)
         var offset: Int = 0
         // do search for moov within the new data
         while offset < originalData.length {
@@ -281,6 +281,6 @@ final class CodaChainMp4Restructure {
             throw CodaChainByteBuffer.Error.eof
         }
         let _offset = offset + sizeOfInteger
-        return T(data: data[_offset - sizeOfInteger ..< _offset]).bigEndian
+        return T(codaChainData: data[_offset - sizeOfInteger ..< _offset]).bigEndian
     }
 }

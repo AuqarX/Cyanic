@@ -61,14 +61,14 @@ enum LyricsSidecar {
     static func write(_ lrc: String?, for audio: URL) -> Bool {
         guard let lrc, !lrc.isEmpty,
               FileManager.default.fileExists(atPath: audio.path) else { return false }
-        let lines = Audition.Lyrics.parse(lrc)
+        let lines = Self.timedLineTexts(in: lrc)
         guard !lines.isEmpty else { return false }
         // Instrumental: a marker line (plus at most a
         // couple of credits) is all that comes back.
-        guard !(lines.count <= 10 && lines.contains { $0.text.contains(instrumentalMarker) })
+        guard !(lines.count <= 10 && lines.contains { $0.contains(instrumentalMarker) })
         else { return false }
 
-        let url = Audition.Lyrics.sidecarURL(for: audio)
+        let url = Self.sidecarURL(for: audio)
         guard let data = lrc.data(using: .utf8) else { return false }
         // The same track comes round again every session;
         // re-writing identical bytes only churns mtimes.
@@ -97,6 +97,30 @@ enum LyricsSidecar {
     /// whenever the audio is re-cached).
     static func exists(for audio: URL) -> Bool {
         FileManager.default.fileExists(
-            atPath: Audition.Lyrics.sidecarURL(for: audio).path)
+            atPath: Self.sidecarURL(for: audio).path)
+    }
+
+    /// `<audio>.lrc` beside the cached file.
+    static func sidecarURL(for audio: URL) -> URL {
+        audio.deletingPathExtension().appendingPathExtension("lrc")
+    }
+
+    /// Texts of the timed lines in an LRC body (one entry
+    /// per `[mm:ss.xx]` tag; untimed lines and metadata
+    /// tags are dropped). Validation only — the panel's
+    /// own parser stays authoritative for display.
+    static func timedLineTexts(in lrc: String) -> [String] {
+        var texts: [String] = []
+        for rawLine in lrc.split(separator: "\n", omittingEmptySubsequences: false) {
+            var rest = rawLine[...]
+            var timed = false
+            while rest.first == "[", let close = rest.firstIndex(of: "]") {
+                let tag = rest[rest.index(after: rest.startIndex)..<close]
+                if tag.contains(":"), tag.first?.isNumber == true { timed = true }
+                rest = rest[rest.index(after: close)...]
+            }
+            if timed { texts.append(String(rest)) }
+        }
+        return texts
     }
 }

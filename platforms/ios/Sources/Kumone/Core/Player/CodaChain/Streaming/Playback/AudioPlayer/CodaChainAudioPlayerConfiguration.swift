@@ -11,7 +11,7 @@
 
 import Foundation
 
-public struct CodaChainAudioPlayerConfiguration: Equatable {
+struct CodaChainAudioPlayerConfiguration: Equatable {
     /// All pending items will be flushed when seeking a track if this is set to `true`
     let flushQueueOnSeek: Bool
     /// The size of the decompressed buffer.

@@ -15,13 +15,13 @@ import AVFoundation
 /// - parameter buffer: A buffer of audio captured from the output of an AVAudioNode.
 /// - parameter when: The time the buffer was captured.
 ///
-public typealias CodaChainFilterCallback = (_ buffer: AVAudioPCMBuffer,
+typealias CodaChainFilterCallback = (_ buffer: AVAudioPCMBuffer,
                                    _ when: AVAudioTime) -> Void
 
 /// A value type whose instances are used for frame filter
 /// - Note:
 /// The filter block will be called from a thread other than the main thread
-public struct CodaChainFilterEntry: Equatable {
+struct CodaChainFilterEntry: Equatable {
     /// A string value indicating the name of the filter
     public let name: String
 
@@ -38,7 +38,7 @@ public struct CodaChainFilterEntry: Equatable {
     }
 }
 
-public protocol CodaChainFrameFiltering {
+protocol CodaChainFrameFiltering {
     /// A Boolean value indicating whether there are filter entries
     var hasEntries: Bool { get }
 

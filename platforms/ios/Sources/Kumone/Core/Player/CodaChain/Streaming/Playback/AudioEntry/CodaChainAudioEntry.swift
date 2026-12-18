@@ -12,7 +12,7 @@
 import AudioToolbox
 import AVFoundation
 
-public struct CodaChainAudioEntryId: Equatable {
+struct CodaChainAudioEntryId: Equatable {
     var unique = UUID()
     public var id: String
 }

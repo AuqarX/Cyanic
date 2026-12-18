@@ -8,7 +8,7 @@
 // or decoding, without issuing requests or changing the playback timeline.
 import Foundation
 
-public struct CodaChainHTTPAudioDataChunk: Sendable {
+struct CodaChainHTTPAudioDataChunk: Sendable {
     public let data: Data
     public let offset: Int64
     public let totalLength: Int64

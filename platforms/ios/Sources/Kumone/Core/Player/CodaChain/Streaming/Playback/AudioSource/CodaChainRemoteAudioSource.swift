@@ -18,7 +18,7 @@ enum CodaChainRemoteAudioSourceError: Error {
     case mp4NotSeekable
 }
 
-public class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
+class CodaChainRemoteAudioSource: CodaChainAudioStreamSource {
     public weak var delegate: CodaChainAudioStreamSourceDelegate?
 
     public var position: Int {

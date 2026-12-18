@@ -11,7 +11,7 @@
 
 import Foundation
 
-public protocol CodaChainAudioPlayerDelegate: AnyObject {
+protocol CodaChainAudioPlayerDelegate: AnyObject {
     /// Tells the delegate that the player started player
     func audioPlayerDidStartPlaying(player: CodaChainAudioPlayer, with entryId: CodaChainAudioEntryId)
 

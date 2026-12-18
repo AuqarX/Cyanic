@@ -12,7 +12,7 @@
 import AudioToolbox
 import Foundation
 
-public protocol CodaChainAudioStreamSourceDelegate: AnyObject {
+protocol CodaChainAudioStreamSourceDelegate: AnyObject {
     /// Indicates that there's data available
     func dataAvailable(source: CodaChainCoreAudioStreamSource, data: Data)
     /// Indicates an error occurred
@@ -23,7 +23,7 @@ public protocol CodaChainAudioStreamSourceDelegate: AnyObject {
     func metadataReceived(data: [String: String])
 }
 
-public protocol CodaChainCoreAudioStreamSource: AnyObject {
+protocol CodaChainCoreAudioStreamSource: AnyObject {
     /// An `Int` that represents the position of the audio
     var position: Int { get }
     /// The length of the audio in bytes

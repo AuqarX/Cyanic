@@ -933,6 +933,26 @@ final class PlayerService {
             return qualityToken ?? quality?.lxType
         }
 
+        /// Explicit memberwise init: the `init(resolved:)`
+        /// below would otherwise suppress the synthesized
+        /// one the memberwise call sites rely on.
+        init(url: URL, headers: [String: String] = [:],
+             quality: AudioQuality?, qualityToken: String?,
+             bitrate: Int?, format: String?,
+             sourceLabel: String, platformCode: String = "wy",
+             isLocal: Bool, isTrial: Bool) {
+            self.url = url
+            self.headers = headers
+            self.quality = quality
+            self.qualityToken = qualityToken
+            self.bitrate = bitrate
+            self.format = format
+            self.sourceLabel = sourceLabel
+            self.platformCode = platformCode
+            self.isLocal = isLocal
+            self.isTrial = isTrial
+        }
+
 #if os(iOS)
         init(resolved: ResolvedSource) {
             url = resolved.url
@@ -1767,7 +1787,7 @@ final class PlayerService {
               currentTrack?.playbackKey == track.playbackKey else { return false }
         if started {
 #if os(iOS)
-            if let previousLease, previousLease !== currentCacheLease {
+            if let previousLease, previousLease.entryID != currentCacheLease?.entryID {
                 Task { await previousLease.release() }
             }
 #endif
