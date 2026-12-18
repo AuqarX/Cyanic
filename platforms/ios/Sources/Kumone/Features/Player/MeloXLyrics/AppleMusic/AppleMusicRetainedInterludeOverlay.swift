@@ -18,6 +18,18 @@ struct AppleMusicRetainedInterludeOverlay: View {
     let advanceTime: TimeInterval
     let onFinished: (AppleMusicRetainedInterludePresentation.ID) -> Void
 
+    init(
+        presentation: AppleMusicRetainedInterludePresentation,
+        isAnimationActive: Bool,
+        advanceTime: TimeInterval,
+        onFinished: @escaping (AppleMusicRetainedInterludePresentation.ID) -> Void
+    ) {
+        self.presentation = presentation
+        self.isAnimationActive = isAnimationActive
+        self.advanceTime = advanceTime
+        self.onFinished = onFinished
+    }
+
     var body: some View {
         AppleMusicLyricInterludeView(
             interlude: presentation.interlude,

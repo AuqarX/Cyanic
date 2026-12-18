@@ -1298,6 +1298,10 @@ struct PlazaStickyBarModifier: ViewModifier {
     private let collapsedBarHeight: CGFloat = 44
     private let pinGap: CGFloat = 8
 
+    init(model: DiscoverViewModel) {
+        self.model = model
+    }
+
     func body(content: Content) -> some View {
         GeometryReader { proxy in
             let statusTop = statusBarInset ?? proxy.safeAreaInsets.top

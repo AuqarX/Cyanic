@@ -157,6 +157,16 @@ struct MoumusicDynamicWallpaperView: View {
 
     private var store = DynamicWallpaperStore.shared
 
+    init(
+        kind: DynamicWallpaperKind,
+        speed: Double,
+        intensity: Double
+    ) {
+        self.kind = kind
+        self.speed = speed
+        self.intensity = intensity
+    }
+
     var body: some View {
         shader
             .opacity(max(0.2, min(1, intensity)))

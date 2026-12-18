@@ -247,6 +247,11 @@ struct LikeButton: View {
     @Environment(PlayerService.self) private var player
     private var favorites = FavoritesStore.shared
 
+    init(trackID: Int, size: CGFloat = 13) {
+        self.trackID = trackID
+        self.size = size
+    }
+
     var body: some View {
         let track = player.currentTrack?.id == trackID ? player.currentTrack : nil
         let liked = track.map(favorites.contains) ?? false

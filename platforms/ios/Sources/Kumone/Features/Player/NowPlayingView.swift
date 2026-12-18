@@ -130,118 +130,140 @@ struct NowPlayingView: View {
     /// Apple Music 头部自带菜单的弹窗（歌词设置等）打开期间同样不收起。
     @State var headerSheetOpen = false
 
+    /// 背景层（拆出 body 防类型检查超时，行为不变）。
+    @ViewBuilder
+    private var playerBackground: some View {
+        if embedded {
+            #if os(iOS)
+            MeloXPlayerBackgroundView(
+                artworkImage: artworkImage,
+                artworkKey: artworkPlaybackKey,
+                isBehindLyrics: showLyricsOnMobile,
+                seedColors: colors
+            )
+            .equatable()
+            #else
+            artworkBackdrop
+            #endif
+        } else {
+            backdrop
+        }
+    }
+
+    /// 布局分支（拆出 body 防类型检查超时，行为不变）。
+    @ViewBuilder
+    private func layoutContent(size: CGSize, isCompact: Bool, phoneLandscape: Bool) -> some View {
+        #if os(iOS)
+        if phoneLandscape {
+            phoneLandscapeLayout(size: size)
+        } else if embedded && !fillsWindow {
+            padPaneLayout(size: size)
+        } else if isCompact {
+            compactLayout(size: size)
+        } else {
+            wideLayout(size: size)
+        }
+        #else
+        if phoneLandscape {
+            phoneLandscapeLayout(size: size)
+        } else if isCompact {
+            compactLayout(size: size)
+        } else {
+            regularLayout(size: size)
+        }
+        #endif
+    }
+
+    /// 左上收回钮（拆出 body 防类型检查超时，行为不变）。
+    @ViewBuilder
+    private func closeChromeOverlay(isCompact: Bool) -> some View {
+        if !embedded, showsCloseChrome(isCompact: isCompact) {
+            Button {
+                close()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(.white.opacity(0.14), in: Circle())
+            }
+            .buttonStyle(.pressable)
+            .padding(.top, chromeTopPadding)
+            .padding(.leading, Theme.Spacing.section)
+        }
+    }
+
+    /// 右上星星与 •••（拆出 body 防类型检查超时，行为不变）。
+    @ViewBuilder
+    private func trailingChromeOverlay(isCompact: Bool) -> some View {
+        HStack(spacing: Theme.Spacing.md) {
+            // 手机宽度下星星与 ••• 在歌名行内（CompactTrackHeader），
+            // 右上只在宽屏出现，避免两处重复。
+            if !isCompact {
+                TrackFavoriteStarButton(
+                    onControlsInteraction: { noteControlsInteraction() }
+                )
+                nowPlayingMoreMenu
+            }
+        }
+        .padding(.top, chromeTopPadding)
+        .padding(.trailing, Theme.Spacing.section)
+    }
+
+    /// GeometryReader 内容（拆出 body 防类型检查超时，行为不变）。
+    @ViewBuilder
+    private func playerContent(size: CGSize) -> some View {
+        let isCompact = size.width < 720
+        let phoneLandscape = isPhoneLandscape(size: size)
+        ZStack {
+            // 背景恒不透明（#104）：旧玻璃形变层
+            // （ultraThinMaterial 承接层）已删——展开
+            // 时它让底下页面透出播放页（重影期），收
+            // 回时涨满成霜卡洗淡迷你栏（#102）。官方
+            // 卡背景第一帧即不透明，此处背景直接铺满
+            // 不透明，无承接层、无淡入。
+            playerBackground
+            // 沉浸背景恒不透明（#104）：呈现第一帧即
+            // 完整封面色，zoom 形变中底下页面不透
+            // 出；嵌入常驻同口径。
+            layoutContent(size: size, isCompact: isCompact, phoneLandscape: phoneLandscape)
+        }
+        // Pin to the screen width so an intrinsically-wide child can never
+        // stretch the ZStack and push the corner overlays off-screen.
+        .frame(width: size.width, height: size.height)
+        #if os(iOS)
+        // 控件自动收起的交互感知：点按恢复控件并重置计时，
+        // simultaneous 与按钮共存不抢手势；拖动类交互由各
+        // 控件自身感知（进度拖动走 isScrubbing 阻断收起、
+        // 歌词滚动走 onInterfaceInteraction）。整页不再挂
+        // DragGesture，避免与系统 zoom 下滑收回的拖拽竞争、
+        // 拖慢收回起手。收起状态下歌词行点按 seek 由歌词
+        // 层按 isInterfaceHidden 自行拦截（只恢复不 seek）。
+        .simultaneousGesture(
+            TapGesture().onEnded { noteControlsInteraction() }
+        )
+        #endif
+        // 下滑收回走系统 zoom 呈现的 .resizes 交互
+        // （#111 MeloX 机制），本页不自绘收回手势；左
+        // 边缘收回走呈现层的边缘手势（见
+        // NowPlayingPresentation）。
+        .overlay(alignment: .topLeading) { closeChromeOverlay(isCompact: isCompact) }
+        .overlay(alignment: .topTrailing) { trailingChromeOverlay(isCompact: isCompact) }
+        #if os(iOS)
+        .modifier(FloatingLyricsAlertModifier())
+        // 人声分离推子：只在这个设置打开时出现，贴在播放器右侧。
+        .overlay(alignment: .trailing) {
+            if settings.vocalSeparationEnabled, !embedded {
+                VocalSeparationControl()
+                    .padding(.trailing, Theme.Spacing.md)
+            }
+        }
+        #endif
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let isCompact = geo.size.width < 720
-            let phoneLandscape = isPhoneLandscape(size: geo.size)
-            ZStack {
-                // 背景恒不透明（#104）：旧玻璃形变层
-                // （ultraThinMaterial 承接层）已删——展开
-                // 时它让底下页面透出播放页（重影期），收
-                // 回时涨满成霜卡洗淡迷你栏（#102）。官方
-                // 卡背景第一帧即不透明，此处背景直接铺满
-                // 不透明，无承接层、无淡入。
-                Group {
-                    if embedded {
-                        #if os(iOS)
-                        MeloXPlayerBackgroundView(
-                            artworkImage: artworkImage,
-                            artworkKey: artworkPlaybackKey,
-                            isBehindLyrics: showLyricsOnMobile,
-                            seedColors: colors
-                        )
-                        .equatable()
-                        #else
-                        artworkBackdrop
-                        #endif
-                    } else {
-                        backdrop
-                    }
-                }
-                // 沉浸背景恒不透明（#104）：呈现第一帧即
-                // 完整封面色，zoom 形变中底下页面不透
-                // 出；嵌入常驻同口径。
-                Group {
-                #if os(iOS)
-                if phoneLandscape {
-                    phoneLandscapeLayout(size: geo.size)
-                } else if embedded && !fillsWindow {
-                    padPaneLayout(size: geo.size)
-                } else if isCompact {
-                    compactLayout(size: geo.size)
-                } else {
-                    wideLayout(size: geo.size)
-                }
-                #else
-                if phoneLandscape {
-                    phoneLandscapeLayout(size: geo.size)
-                } else if isCompact {
-                    compactLayout(size: geo.size)
-                } else {
-                    regularLayout(size: geo.size)
-                }
-                #endif
-                }
-            }
-            // Pin to the screen width so an intrinsically-wide child can never
-            // stretch the ZStack and push the corner overlays off-screen.
-            .frame(width: geo.size.width, height: geo.size.height)
-            #if os(iOS)
-            // 控件自动收起的交互感知：点按恢复控件并重置计时，
-            // simultaneous 与按钮共存不抢手势；拖动类交互由各
-            // 控件自身感知（进度拖动走 isScrubbing 阻断收起、
-            // 歌词滚动走 onInterfaceInteraction）。整页不再挂
-            // DragGesture，避免与系统 zoom 下滑收回的拖拽竞争、
-            // 拖慢收回起手。收起状态下歌词行点按 seek 由歌词
-            // 层按 isInterfaceHidden 自行拦截（只恢复不 seek）。
-            .simultaneousGesture(
-                TapGesture().onEnded { noteControlsInteraction() }
-            )
-            #endif
-            // 下滑收回走系统 zoom 呈现的 .resizes 交互
-            // （#111 MeloX 机制），本页不自绘收回手势；左
-            // 边缘收回走呈现层的边缘手势（见
-            // NowPlayingPresentation）。
-            .overlay(alignment: .topLeading) {
-                if !embedded, showsCloseChrome(isCompact: isCompact) {
-                    Button {
-                        close()
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(.white.opacity(0.14), in: Circle())
-                    }
-                    .buttonStyle(.pressable)
-                    .padding(.top, chromeTopPadding)
-                    .padding(.leading, Theme.Spacing.section)
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                HStack(spacing: Theme.Spacing.md) {
-                    // 手机宽度下星星与 ••• 在歌名行内（CompactTrackHeader），
-                    // 右上只在宽屏出现，避免两处重复。
-                    if !isCompact {
-                        TrackFavoriteStarButton(
-                            onControlsInteraction: { noteControlsInteraction() }
-                        )
-                        nowPlayingMoreMenu
-                    }
-                }
-                .padding(.top, chromeTopPadding)
-                .padding(.trailing, Theme.Spacing.section)
-            }
-            #if os(iOS)
-            .modifier(FloatingLyricsAlertModifier())
-            // 人声分离推子：只在这个设置打开时出现，贴在播放器右侧。
-            .overlay(alignment: .trailing) {
-                if settings.vocalSeparationEnabled, !embedded {
-                    VocalSeparationControl()
-                        .padding(.trailing, Theme.Spacing.md)
-                }
-            }
-            #endif
+            playerContent(size: geo.size)
         }
         #if os(macOS)
         // The window toolbar is hidden while this page is up, but SwiftUI keeps

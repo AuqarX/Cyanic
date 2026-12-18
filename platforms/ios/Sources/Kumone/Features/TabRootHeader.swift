@@ -63,6 +63,16 @@ struct TabRootHeaderModifier<Trailing: View>: ViewModifier {
         return Double(t * t * (3 - 2 * t))
     }
 
+    init(
+        title: String,
+        resetID: Int = 0,
+        trailing: @escaping () -> Trailing
+    ) {
+        self.title = title
+        self.resetID = resetID
+        self.trailing = trailing
+    }
+
     func body(content: Content) -> some View {
         GeometryReader { proxy in
             let statusTop = statusBarInset ?? proxy.safeAreaInsets.top

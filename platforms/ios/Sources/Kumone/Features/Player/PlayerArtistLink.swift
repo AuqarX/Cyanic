@@ -57,6 +57,22 @@ struct PlayerArtistLink: View {
         }
     }
 
+    init(
+        font: Font,
+        opacity: Double,
+        uiFont: PlatformFont = AppFont.uiFont(size: 15),
+        track: Track? = nil,
+        centered: Bool = false,
+        marqueeFrozen: Bool = false
+    ) {
+        self.font = font
+        self.opacity = opacity
+        self.uiFont = uiFont
+        self.track = track
+        self.centered = centered
+        self.marqueeFrozen = marqueeFrozen
+    }
+
     var body: some View {
         if let track = track ?? player.currentTrack, !track.artists.isEmpty {
             // contentShape 把整行歌手名都算作点按区（跑马灯文

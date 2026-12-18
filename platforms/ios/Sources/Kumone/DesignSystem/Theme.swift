@@ -221,7 +221,18 @@ private struct CompatGlassModifier: ViewModifier {
     private var flatTint: Bool { false }
     #endif
 
+    init(
+        interactive: Bool,
+        flattenOnWallpaper: Bool,
+        shape: AnyShape
+    ) {
+        self.interactive = interactive
+        self.flattenOnWallpaper = flattenOnWallpaper
+        self.shape = shape
+    }
+
     @ViewBuilder
+
     func body(content: Content) -> some View {
         if flatTint {
             #if os(iOS)
@@ -271,7 +282,13 @@ struct MouMaterialBackground<S: Shape>: ViewModifier {
     }
     #endif
 
+    init(material: Material, shape: S) {
+        self.material = material
+        self.shape = shape
+    }
+
     @ViewBuilder
+
     func body(content: Content) -> some View {
         #if os(iOS)
         if staticWallpaperShown {

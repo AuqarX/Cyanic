@@ -69,6 +69,27 @@ struct MyProfileView: View {
     /// 关时回到系统底色与常规深浅配色。
     private var immersiveEnabled: Bool { settings.profileImmersiveBackground }
 
+    /// 沉浸背景有效配色（拆出 body 表达式防类型检查超时）。
+    private var effectiveColorScheme: ColorScheme {
+        immersiveEnabled ? (immersiveIsLight ? .light : .dark) : colorScheme
+    }
+
+    /// 沉浸背景有效墨色（与 effectiveColorScheme 同源判定）。
+    private var effectiveDetailInk: Color {
+        immersiveEnabled
+            ? (immersiveIsLight ? .black : .white)
+            : (colorScheme == .light ? .black : .white)
+    }
+
+    @ViewBuilder
+    private var immersiveBackground: some View {
+        if immersiveEnabled {
+            MyProfileImmersiveBackground(
+                fallbackAvatarURL: currentPlatformAvatarURL,
+                isLight: $backdrop.isLight)
+        }
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.page) {
@@ -100,19 +121,9 @@ struct MyProfileView: View {
         // 材质、平台字形 .primary 全部随之切换），判定
         // 来自 ArtworkPalette 对封面的真实平均亮度；
         // 渐变遮罩（融合背景自带）保底线对比。
-        .background {
-            if immersiveEnabled {
-                MyProfileImmersiveBackground(
-                    fallbackAvatarURL: currentPlatformAvatarURL,
-                    isLight: $backdrop.isLight)
-            }
-        }
-        .environment(\.colorScheme,
-                     immersiveEnabled ? (immersiveIsLight ? .light : .dark) : colorScheme)
-        .environment(\.detailInk,
-                     immersiveEnabled
-                        ? (immersiveIsLight ? .black : .white)
-                        : (colorScheme == .light ? .black : .white))
+        .background { immersiveBackground }
+        .environment(\.colorScheme, effectiveColorScheme)
+        .environment(\.detailInk, effectiveDetailInk)
         .gatedAnimation(Theme.Animation.smooth, value: immersiveIsLight)
         .gatedAnimation(Theme.Animation.smooth, value: immersiveEnabled)
         // task id 纳入网易云 uid（#137 A19）：冷启动时
@@ -1442,6 +1453,11 @@ private struct MyProfileImmersiveBackground: View {
         player.currentTrack?.album.picUrl?.resizedImageURL(1024) ?? fallbackAvatarURL
     }
 
+    init(fallbackAvatarURL: URL?, isLight: Binding<Bool>) {
+        self.fallbackAvatarURL = fallbackAvatarURL
+        self._isLight = isLight
+    }
+
     var body: some View {
         ArtistFusedBackground(imageURL: imageURL, isLight: $isLight)
             .gatedAnimation(Theme.Animation.emphasis, value: imageURL)
@@ -1488,6 +1504,16 @@ private struct ListeningRibbon: View {
     private let cellHeight: CGFloat = 30
     private let cellSpacing: CGFloat = 5
     private let weekdaySymbols = ["一", "二", "三", "四", "五", "六", "日"]
+
+    init(
+        days: [(label: String, minutes: Double)],
+        selected: Binding<Int?>,
+        endDate: Date = Calendar.current.startOfDay(for: Date())
+    ) {
+        self.days = days
+        self._selected = selected
+        self.endDate = endDate
+    }
 
     var body: some View {
         let peak = max(days.map(\.minutes).max() ?? 1, 1)
@@ -1742,6 +1768,10 @@ private struct ListeningReportContent: View {
     @State private var blockStart = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
     @State private var blockEnd = Date()
     @State private var showBlockRange = false
+
+    init(horizontalPadding: CGFloat = 16) {
+        self.horizontalPadding = horizontalPadding
+    }
 
     var body: some View {
             VStack(spacing: Theme.Spacing.none) {

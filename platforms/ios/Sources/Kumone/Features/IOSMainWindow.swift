@@ -950,6 +950,34 @@ private struct PadSidebarView: View {
         favorites.items.filter { $0.kind == .playlist }
     }
 
+    init(
+        selectedTab: Binding<IOSTab>,
+        padPlayerActive: Binding<Bool>,
+        padSidebarCollapsed: Binding<Bool>,
+        showSearch: Binding<Bool>,
+        showSettingsSheet: Binding<Bool>,
+        playlistsPath: Binding<NavigationPath>,
+        profilePath: Binding<NavigationPath>,
+        transitionNamespace: Namespace.ID,
+        transitionID: String,
+        layoutAnimation: Animation,
+        onOpenPlaylist: @escaping (PadPlaylistItem) -> Void,
+        onOpenFavorite: @escaping (FavoriteCollection) -> Void
+    ) {
+        self._selectedTab = selectedTab
+        self._padPlayerActive = padPlayerActive
+        self._padSidebarCollapsed = padSidebarCollapsed
+        self._showSearch = showSearch
+        self._showSettingsSheet = showSettingsSheet
+        self._playlistsPath = playlistsPath
+        self._profilePath = profilePath
+        self.transitionNamespace = transitionNamespace
+        self.transitionID = transitionID
+        self.layoutAnimation = layoutAnimation
+        self.onOpenPlaylist = onOpenPlaylist
+        self.onOpenFavorite = onOpenFavorite
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.none) {
             HStack(spacing: Theme.Spacing.lg) {
@@ -1343,6 +1371,10 @@ private struct RootWallpaperLayer: View {
             : backgroundStore.syncToApp
     }
 
+    init(resolvedColorScheme: ColorScheme) {
+        self.resolvedColorScheme = resolvedColorScheme
+    }
+
     var body: some View {
         Group {
             if dynamicWallpaper.isEnabled, effectiveWallpaperSyncToApp {
@@ -1415,6 +1447,20 @@ private struct MiniPlayerAccessoryView: View {
         return profileBackdropActive
             ? (profileBackdrop.isLight ? .black : .white)
             : .primary
+    }
+
+    init(
+        selectedTab: IOSTab,
+        resolvedColorScheme: ColorScheme,
+        transitionNamespace: Namespace.ID,
+        transitionID: String,
+        onExpand: @escaping () -> Void
+    ) {
+        self.selectedTab = selectedTab
+        self.resolvedColorScheme = resolvedColorScheme
+        self.transitionNamespace = transitionNamespace
+        self.transitionID = transitionID
+        self.onExpand = onExpand
     }
 
     var body: some View {

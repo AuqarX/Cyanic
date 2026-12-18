@@ -542,6 +542,18 @@ struct LXArtistDetailView: View {
         model.searchCorpusExhausted && model.albumsLoaded
     }
 
+    init(
+        source: LXCatalogPlatform,
+        artistName: String,
+        avatarURL: String? = nil,
+        artistID: String? = nil
+    ) {
+        self.source = source
+        self.artistName = artistName
+        self.avatarURL = avatarURL
+        self.artistID = artistID
+    }
+
     var body: some View {
         GeometryReader { geometry in
             // 内容层尊重安全区：只有背景（ArtistFusedBackground 内部
@@ -1088,6 +1100,28 @@ struct LXArtistAlbumGridView: View {
 
     private var displayAlbums: [LXCatalogService.LXArtistAlbum] { didSeed ? allAlbums : albums }
     private var displayTotal: Int? { loadedTotal ?? totalCount }
+
+    init(
+        title: String,
+        albums: [LXCatalogService.LXArtistAlbum],
+        source: LXCatalogPlatform,
+        artistName: String,
+        artistID: String? = nil,
+        backgroundURL: URL? = nil,
+        totalCount: Int? = nil,
+        seedRawOffset: Int = 0,
+        pageLoader: ((Int) async -> (albums: [LXCatalogService.LXArtistAlbum], total: Int?, exhausted: Bool, rawCount: Int))? = nil
+    ) {
+        self.title = title
+        self.albums = albums
+        self.source = source
+        self.artistName = artistName
+        self.artistID = artistID
+        self.backgroundURL = backgroundURL
+        self.totalCount = totalCount
+        self.seedRawOffset = seedRawOffset
+        self.pageLoader = pageLoader
+    }
 
     var body: some View {
         ZStack {

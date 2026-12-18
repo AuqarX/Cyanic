@@ -399,6 +399,10 @@ struct TrackFavoriteStarButton: View {
 
     var onControlsInteraction: (() -> Void)? = nil
 
+    init(onControlsInteraction: (() -> Void)? = nil) {
+        self.onControlsInteraction = onControlsInteraction
+    }
+
     var body: some View {
         // 收藏按钮不参与无操作渐隐（#97 用户要求）：控件
         // 渐隐后星星始终可见可点，点按直接收藏/取消并
@@ -482,6 +486,10 @@ struct CompactTransportControls: View {
 struct CompactVolumeControl: View {
     /// 音量拖动也算用户交互：回调播放页重置控件收起计时。
     var onInteraction: (() -> Void)? = nil
+
+    init(onInteraction: (() -> Void)? = nil) {
+        self.onInteraction = onInteraction
+    }
 
 #if os(iOS)
     var body: some View {
@@ -714,6 +722,20 @@ struct CompactSecondaryControls: View {
     let onToggleLyrics: () -> Void
     let onToggleQueue: () -> Void
     var onComments: (() -> Void)? = nil
+
+    init(
+        showsLyrics: Bool,
+        showsQueue: Bool,
+        onToggleLyrics: @escaping () -> Void,
+        onToggleQueue: @escaping () -> Void,
+        onComments: (() -> Void)? = nil
+    ) {
+        self.showsLyrics = showsLyrics
+        self.showsQueue = showsQueue
+        self.onToggleLyrics = onToggleLyrics
+        self.onToggleQueue = onToggleQueue
+        self.onComments = onComments
+    }
 
     var body: some View {
         // 官方同款：四键等宽均布整行。

@@ -829,7 +829,7 @@ struct SettingsView: View {
             Toggle("与其他音频同时播放", isOn: $mixWithOthers)
                 .onChange(of: mixWithOthers) { value in
                     let options: AVAudioSession.CategoryOptions = value ? [.mixWithOthers] : []
-                    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: PlayerService.audioSessionMode, options: options)
+                    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: PlayerService.audioSessionMode, policy: PlayerService.audioSessionPolicy(mixing: value), options: options)
                 }
                 .settingFeedback(of: mixWithOthers, name: "与其他音频同时播放")
             Toggle("播放暂停淡入淡出", isOn: $fadeEnabled)
@@ -1577,7 +1577,7 @@ struct SettingsView: View {
         appLanguage = "system"
         UserDefaults.standard.removeObject(forKey: "AppleLanguages")
         mixWithOthers = false
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: PlayerService.audioSessionMode, options: [])
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: PlayerService.audioSessionMode, policy: PlayerService.audioSessionPolicy(mixing: false), options: [])
         hapticsEnabled = true
         vipReminder = true
         qualityDowngradeNotice = true

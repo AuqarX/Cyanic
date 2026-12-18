@@ -2902,6 +2902,10 @@ struct FollowedArtistsAllView: View {
     private var player = PlayerService.shared
     private var pendingSync = PendingFavoriteSyncStore.shared
 
+    init(platform: LXCatalogPlatform) {
+        self.platform = platform
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Spacing.none) {

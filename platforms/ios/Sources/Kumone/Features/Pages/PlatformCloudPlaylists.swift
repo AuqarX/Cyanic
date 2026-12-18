@@ -202,6 +202,16 @@ struct PlatformCloudPlaylistPicker: View {
         !items.isEmpty && Set(items.map(\.id)).isSubset(of: selected)
     }
 
+    init(
+        source: String,
+        sourceName: String,
+        items: [CloudPlaylistItem]
+    ) {
+        self.source = source
+        self.sourceName = sourceName
+        self.items = items
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.xxl) {

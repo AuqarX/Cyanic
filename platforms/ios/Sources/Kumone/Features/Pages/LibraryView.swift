@@ -116,6 +116,10 @@ struct LibraryView: View {
     private static let topAnchor = "libraryTop"
     private static let accountPlatforms: [LXCatalogPlatform] = [.wy, .tx]
 
+    init(isTabRoot: Bool = true) {
+        self.isTabRoot = isTabRoot
+    }
+
     var body: some View {
         scrollContent
         .sheet(isPresented: $showImport) {

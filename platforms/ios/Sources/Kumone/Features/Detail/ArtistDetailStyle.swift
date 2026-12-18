@@ -2380,6 +2380,24 @@ struct ArtistAllSongsView: View {
     private var displayTracks: [Track] { didSeed ? allTracks : tracks }
     private var displayTotal: Int? { loadedTotal ?? totalCount }
 
+    init(
+        title: String,
+        tracks: [Track],
+        source: PlaySource = .none,
+        context: PlayContext? = nil,
+        backgroundURL: URL? = nil,
+        totalCount: Int? = nil,
+        pageLoader: ((Int) async -> (tracks: [Track], total: Int?, exhausted: Bool, rawCount: Int))? = nil
+    ) {
+        self.title = title
+        self.tracks = tracks
+        self.source = source
+        self.context = context
+        self.backgroundURL = backgroundURL
+        self.totalCount = totalCount
+        self.pageLoader = pageLoader
+    }
+
     var body: some View {
         ZStack {
             ScrollView {
@@ -2548,6 +2566,24 @@ struct ArtistAlbumGridView: View {
 
     private var displayAlbums: [AlbumSummary] { didSeed ? allAlbums : albums }
     private var displayTotal: Int? { loadedTotal ?? totalCount }
+
+    init(
+        title: String,
+        albums: [AlbumSummary],
+        backgroundURL: URL? = nil,
+        artistDestination: Destination? = nil,
+        totalCount: Int? = nil,
+        seedRawOffset: Int = 0,
+        pageLoader: ((Int) async -> (albums: [AlbumSummary], total: Int?, exhausted: Bool, rawCount: Int))? = nil
+    ) {
+        self.title = title
+        self.albums = albums
+        self.backgroundURL = backgroundURL
+        self.artistDestination = artistDestination
+        self.totalCount = totalCount
+        self.seedRawOffset = seedRawOffset
+        self.pageLoader = pageLoader
+    }
 
     var body: some View {
         ZStack {

@@ -180,6 +180,10 @@ struct LogFileDetailView: View {
         matchIndices = indices
     }
 
+    init(file: DiagnosticLogStore.LogFile) {
+        self.file = file
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {

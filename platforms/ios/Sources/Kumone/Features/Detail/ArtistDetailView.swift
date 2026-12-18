@@ -109,6 +109,16 @@ struct ArtistDetailView: View {
             .max { $0.publishTime < $1.publishTime }
     }
 
+    init(
+        artistID: Int,
+        seedName: String? = nil,
+        seedAvatarURL: URL? = nil
+    ) {
+        self.artistID = artistID
+        self.seedName = seedName
+        self.seedAvatarURL = seedAvatarURL
+    }
+
     var body: some View {
         GeometryReader { geometry in
             // 内容层尊重安全区：只有背景（ArtistFusedBackground 内部

@@ -2244,7 +2244,7 @@ final class PlayerService {
             detail: "Play Next 插入/移动、拖动、跳播、修剪、删除重映射、追加、周期、推进决策九组规则")
         do {
             let mixOptions: AVAudioSession.CategoryOptions = UserDefaults.standard.bool(forKey: "moumusic.mixWithOthers") ? [.mixWithOthers] : []
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: Self.audioSessionMode, options: mixOptions)
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: Self.audioSessionMode, policy: Self.audioSessionPolicy(mixing: !mixOptions.isEmpty), options: mixOptions)
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
             print("Failed to activate audio session: \(error)")
@@ -4787,13 +4787,21 @@ final class PlayerService {
     }
 
     /// 会话策略单一事实源（Coda 借鉴 #1）：.playback +
-    /// .longFormAudio——系统对长音频的保活与锁屏呈现
-    /// 优待；与现有语义不冲突：类别仍 .playback（后台
+    /// mode .default + routeSharingPolicy .longFormAudio
+    /// ——系统对长音频的保活与锁屏呈现优待（longFormAudio
+    /// 是 RouteSharingPolicy 而非 Mode，Coda 同款用法）；
+    /// 与现有语义不冲突：类别仍 .playback（后台
     /// 播放/锁屏控件不变）、mixWithOthers 选项照旧、
-    /// AVAudioEngine 自解码链不受 mode 影响。全部
-    /// setCategory 站点统一走本策略，避免 mode 漂移。
+    /// AVAudioEngine 自解码链不受 policy 影响。全部
+    /// setCategory 站点统一走本策略，避免漂移；
+    /// 与其他音频同时播放时 policy 回 .default
+    /// （Coda PlayerServiceIOS 同口径）。
 #if os(iOS)
-    static var audioSessionMode: AVAudioSession.Mode { .longFormAudio }
+    static var audioSessionMode: AVAudioSession.Mode { .default }
+
+    static func audioSessionPolicy(mixing: Bool) -> AVAudioSession.RouteSharingPolicy {
+        mixing ? .default : .longFormAudio
+    }
 #endif
 
     /// Re-asserts the playback audio session. The category is set at
@@ -4805,7 +4813,7 @@ final class PlayerService {
 #if os(iOS)
         do {
             let mixOptions: AVAudioSession.CategoryOptions = UserDefaults.standard.bool(forKey: "moumusic.mixWithOthers") ? [.mixWithOthers] : []
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: Self.audioSessionMode, options: mixOptions)
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: Self.audioSessionMode, policy: Self.audioSessionPolicy(mixing: !mixOptions.isEmpty), options: mixOptions)
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
             DiagnosticLogStore.shared.append(

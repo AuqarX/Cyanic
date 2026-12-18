@@ -2871,6 +2871,10 @@ private struct SearchCategoryStickyModifier<Bar: View>: ViewModifier {
     /// 同值）：浮动条钉在其下沿 + 间距。
     private let collapsedBarHeight: CGFloat = 44
 
+    init(@ViewBuilder bar: @escaping () -> Bar) {
+        self.bar = bar
+    }
+
     func body(content: Content) -> some View {
         GeometryReader { proxy in
             let statusTop = statusBarInset ?? proxy.safeAreaInsets.top

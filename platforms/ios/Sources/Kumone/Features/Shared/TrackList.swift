@@ -626,6 +626,18 @@ private struct TrackSwipeReveal<Content: View>: View {
         return raw
     }
 
+    init(
+        actions: [TrackSwipeAction],
+        fullSwipeActionID: String? = nil,
+        rowHeight: CGFloat,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.actions = actions
+        self.fullSwipeActionID = fullSwipeActionID
+        self.rowHeight = rowHeight
+        self.content = content
+    }
+
     var body: some View {
         ZStack(alignment: .trailing) {
             HStack(spacing: Theme.Spacing.none) {
@@ -1242,6 +1254,48 @@ struct TrackListView: View {
     #if os(iOS)
     private var lxStore = LXSourceStore.shared
     #endif
+
+    init(
+        tracks: [Track],
+        queueTracks: [Track]? = nil,
+        style: TrackRowStyle = .full,
+        privileges: [Int: TrackPrivilege] = [:],
+        source: PlaySource = .none,
+        context: PlayContext? = nil,
+        removableFromPlaylistID: Int? = nil,
+        onRemoved: ((Track) -> Void)? = nil,
+        onDeleteDownload: ((Track) -> Void)? = nil,
+        allowsSwipeActions: Bool = true,
+        groupsByDisc: Bool = false,
+        selectedTrackKeys: Binding<Set<String>>? = nil,
+        showsSummary: Bool = true,
+        showsBatchDownload: Bool = true,
+        progressiveBatchSize: Int? = nil,
+        registersAlbumZoomSources: Bool = false,
+        showsDestinationEntries: Bool = false,
+        localFavoriteKeys: Set<String>? = nil,
+        cloudFavoriteKeys: Set<String>? = nil
+    ) {
+        self.tracks = tracks
+        self.queueTracks = queueTracks
+        self.style = style
+        self.privileges = privileges
+        self.source = source
+        self.context = context
+        self.removableFromPlaylistID = removableFromPlaylistID
+        self.onRemoved = onRemoved
+        self.onDeleteDownload = onDeleteDownload
+        self.allowsSwipeActions = allowsSwipeActions
+        self.groupsByDisc = groupsByDisc
+        self.selectedTrackKeys = selectedTrackKeys
+        self.showsSummary = showsSummary
+        self.showsBatchDownload = showsBatchDownload
+        self.progressiveBatchSize = progressiveBatchSize
+        self.registersAlbumZoomSources = registersAlbumZoomSources
+        self.showsDestinationEntries = showsDestinationEntries
+        self.localFavoriteKeys = localFavoriteKeys
+        self.cloudFavoriteKeys = cloudFavoriteKeys
+    }
 
     var body: some View {
         // 根容器改 LazyVStack 直挂（审计 #6）：汇总行与歌曲

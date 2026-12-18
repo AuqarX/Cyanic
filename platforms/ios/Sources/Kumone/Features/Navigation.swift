@@ -38,6 +38,10 @@ struct PlayerChromeModifier: ViewModifier {
     private var player = PlayerService.shared
     let detailWidth: CGFloat
 
+    init(detailWidth: CGFloat) {
+        self.detailWidth = detailWidth
+    }
+
     func body(content: Content) -> some View {
         content
             .overlay(alignment: .bottomTrailing) {

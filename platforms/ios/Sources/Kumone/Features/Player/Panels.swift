@@ -9,11 +9,8 @@ struct LyricsPanel: View {
     @State private var resumeTask: Task<Void, Never>?
 
     var body: some View {
-        // 队列条目单次求值（#139 批 4）：queueEntries 为
-        // O(n) 计算属性，ForEach 与头部计数共用同一份。
-        let entries = player.queueEntries
-        return VStack(spacing: Theme.Spacing.none) {
-            header(count: entries.count)
+        VStack(spacing: Theme.Spacing.none) {
+            header
             Divider().opacity(0.3)
             content
         }
@@ -157,8 +154,11 @@ struct QueuePanel: View {
     private var player: PlayerService { PlayerService.shared }
 
     var body: some View {
-        VStack(spacing: Theme.Spacing.none) {
-            header
+        // 队列条目单次求值（#139 批 4）：queueEntries 为
+        // O(n) 计算属性，ForEach 与头部计数共用同一份。
+        let entries = player.queueEntries
+        return VStack(spacing: Theme.Spacing.none) {
+            header(count: entries.count)
             Divider().opacity(0.3)
             if player.currentTrack != nil {
                 // 完整队列（#125 不限量）：已播段在当前行
