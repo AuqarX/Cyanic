@@ -410,8 +410,15 @@ final class NowPlayingManager {
         // exists, no real variant landed, and the absence is
         // not negative-cache confirmed, re-resolve once after
         // 5 s and adopt only a strictly better result.
+        // QQ-first widens the F3 gate: a NetEase real cover
+        // delivered while the QQ attempt failed transiently
+        // also earns the 5-second re-resolve, so the QQ shape
+        // replaces it in the same play instead of the next.
+        let qqMissingRetry = resolved.qqRealVariantNames.count < keys.count
+            && DynamicCoverResolver.qqRealCoverPossible(for: track)
+            && !DynamicCoverResolver.qqRealCoverConfirmedAbsent(for: track)
         let realMissingRetry = appInForeground
-            && resolved.realVariantNames.isEmpty
+            && (resolved.realVariantNames.isEmpty || qqMissingRetry)
             && !resolved.artworks.isEmpty
             && DynamicCoverResolver.hasRealCoverIdentity(for: track)
             && !DynamicCoverResolver.realCoverConfirmedAbsent(for: track)
@@ -427,6 +434,7 @@ final class NowPlayingManager {
                     lowResolution: settings.lockScreenAnimatedArtworkLowResolution
                 )
                 let adopted = retried.realVariantNames.count > resolved.realVariantNames.count
+                    || retried.qqRealVariantNames.count > resolved.qqRealVariantNames.count
                 DiagnosticLogStore.shared.append(
                     level: adopted ? .info : .warning,
                     category: "动态封面",
@@ -491,7 +499,8 @@ final class NowPlayingManager {
                 // never come during lock-screen listening.
                 scheduleBackgroundRealCoverUpgrade(track: track, image: image,
                                                    generation: generation,
-                                                   deliveredRealNames: [])
+                                                   deliveredRealNames: [],
+                                                   deliveredQQRealNames: [])
             } else if !appInForeground {
                 artworkTask = Task { [weak self] in
                     await self?.applyAnimatedArtwork(image: image, track: track, generation: generation)
@@ -535,7 +544,15 @@ final class NowPlayingManager {
         // during the resolve, re-apply once now (the re-run sees
         // the foreground and resolves for real, so it cannot
         // loop).
-        let realIncomplete = resolved.realVariantNames.count < keys.count
+        // QQ-first: a delivery whose real shapes came from
+        // NetEase (or synthetic fill) still owes a QQ attempt
+        // while a QQ cover remains possible and unsettled —
+        // the background upgrade is what replaces a NetEase
+        // shape with the QQ shape on the lock screen.
+        let qqIncomplete = resolved.qqRealVariantNames.count < keys.count
+            && DynamicCoverResolver.qqRealCoverPossible(for: track)
+            && !DynamicCoverResolver.qqRealCoverConfirmedAbsent(for: track)
+        let realIncomplete = resolved.realVariantNames.count < keys.count || qqIncomplete
         if !foregroundNow, writtenKeys.count < keys.count || realIncomplete {
             pendingDynamicArtwork = (track: track, image: image, generation: generation)
             // F1/F2: synthetic fill delivered — schedule one
@@ -544,7 +561,8 @@ final class NowPlayingManager {
             // for the foreground return.
             scheduleBackgroundRealCoverUpgrade(track: track, image: image,
                                                generation: generation,
-                                               deliveredRealNames: resolved.realVariantNames)
+                                               deliveredRealNames: resolved.realVariantNames,
+                                               deliveredQQRealNames: resolved.qqRealVariantNames)
         } else if foregroundNow, !appInForeground, realIncomplete {
             artworkTask = Task { [weak self] in
                 await self?.applyAnimatedArtwork(image: image, track: track, generation: generation)
@@ -567,7 +585,8 @@ final class NowPlayingManager {
     /// cancelled by any track/generation change.
     private func scheduleBackgroundRealCoverUpgrade(track: Track, image: UIImage,
                                                     generation: UUID,
-                                                    deliveredRealNames: Set<String>) {
+                                                    deliveredRealNames: Set<String>,
+                                                    deliveredQQRealNames: Set<String>) {
         guard #available(iOS 26.0, *) else { return }
         guard DynamicCoverResolver.hasRealCoverIdentity(for: track) else { return }
         backgroundUpgradeTask?.cancel()
@@ -587,7 +606,7 @@ final class NowPlayingManager {
         DiagnosticLogStore.shared.append(
             level: .info, category: "动态封面",
             message: "后台真封面补跑已排程（\(failureTag)）",
-            detail: "歌曲：\(track.name)\n已交付真变体：\(deliveredRealNames.isEmpty ? "无" : deliveredRealNames.sorted().joined(separator: "、"))，25 秒后播放稳定时补跑真解析")
+            detail: "歌曲：\(track.name)\n已交付真变体：\(deliveredRealNames.isEmpty ? "无" : deliveredRealNames.sorted().joined(separator: "、"))（其中 QQ：\(deliveredQQRealNames.isEmpty ? "无" : deliveredQQRealNames.sorted().joined(separator: "、"))），25 秒后播放稳定时补跑真解析（含 QQ 跨平台匹配）")
         backgroundUpgradeTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(25))
             guard let self, !Task.isCancelled,
@@ -625,8 +644,12 @@ final class NowPlayingManager {
             // Any newly-real shape counts as improvement, not
             // just a higher count: a shape swap ({3x4} →
             // {1x1}) still puts a real variant on a key that
-            // was synthetic (publish merges per key).
+            // was synthetic (publish merges per key). A shape
+            // newly supplied by QQ also counts: QQ outranks
+            // NetEase, so replacing a NetEase shape with the
+            // QQ shape is an upgrade even at equal counts.
             let improved = !upgraded.realVariantNames.subtracting(deliveredRealNames).isEmpty
+                || !upgraded.qqRealVariantNames.subtracting(deliveredQQRealNames).isEmpty
             if improved, !upgraded.artworks.isEmpty {
                 // Atomic swap: write every produced key in the
                 // same publish; keys the upgrade could not
@@ -645,7 +668,7 @@ final class NowPlayingManager {
                 DiagnosticLogStore.shared.append(
                     level: .info, category: "动态封面",
                     message: "后台真封面补跑成功，已替换锁屏封面（\(failureTag) 已修复）",
-                    detail: "歌曲：\(track.name)\n真变体：\(upgraded.realVariantNames.sorted().joined(separator: "、"))\n阶段耗时：\(upgraded.timingText)")
+                    detail: "歌曲：\(track.name)\n真变体：\(upgraded.realVariantNames.sorted().joined(separator: "、"))（其中 QQ：\(upgraded.qqRealVariantNames.isEmpty ? "无" : upgraded.qqRealVariantNames.sorted().joined(separator: "、"))）\n阶段耗时：\(upgraded.timingText)")
             } else {
                 let confirmed = DynamicCoverResolver.realCoverConfirmedAbsent(for: track)
                 DiagnosticLogStore.shared.append(
