@@ -124,7 +124,7 @@ actor BestOfferMemory {
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled, let self else { return }
-            self.persist()
+            await self.persist()
         }
     }
 

@@ -2034,6 +2034,12 @@ private struct HomeFollowedArtistsSection: View {
     /// 合并派生结果缓存：输入变化时重算，body 不现算。
     @State private var followedEntries: [FollowedArtistEntry] = []
 
+    init(emptyAndSettled: Binding<Bool>, platform: LXCatalogPlatform, homeLoaded: Bool) {
+        self._emptyAndSettled = emptyAndSettled
+        self.platform = platform
+        self.homeLoaded = homeLoaded
+    }
+
     var body: some View {
         Group {
             if !followedEntries.isEmpty {

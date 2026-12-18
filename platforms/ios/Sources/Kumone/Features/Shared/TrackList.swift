@@ -1280,6 +1280,19 @@ struct TrackListView: View {
         var ordinalKey: OrdinalKey?
         var ordinal: Int?
 
+        /// 版本键命中读缓存，未命中算一次并写入
+        /// （写入收在类内，body 只做表达式调用）。
+        func resolveData(
+            for versionKey: DerivedVersionKey,
+            compute: () -> DerivedData) -> DerivedData {
+            if key != versionKey {
+                data = compute()
+                key = versionKey
+                ordinalKey = nil
+            }
+            return data
+        }
+
         struct OrdinalKey: Equatable {
             var currentKey: String
             var currentIndex: Int
@@ -1538,12 +1551,9 @@ struct TrackListView: View {
         let visibleTracks = displayedTracks
         let flags = playabilityFlags
         let versionKey = derivedVersionKey(visibleTracks: visibleTracks, flags: flags)
-        if derivedMemo.key != versionKey {
-            derivedMemo.data = computeDerived(visibleTracks: visibleTracks, flags: flags)
-            derivedMemo.key = versionKey
-            derivedMemo.ordinalKey = nil
+        let derived = derivedMemo.resolveData(for: versionKey) {
+            computeDerived(visibleTracks: visibleTracks, flags: flags)
         }
-        let derived = derivedMemo.data
         // 根容器改 LazyVStack 直挂（审计 #6）：汇总行与歌曲
         // 行同栈懒加载，不再 VStack 包 LazyVStack 打折。
         LazyVStack(spacing: Theme.Spacing.micro) {
