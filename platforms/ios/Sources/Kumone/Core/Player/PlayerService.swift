@@ -616,26 +616,14 @@ final class PlayerService {
     /// moves the pending play-next block to right after the
     /// tapped row.
     private func jumpToEffectivePosition(_ position: Int) {
-        guard effectiveOrder.indices.contains(position) else { return }
-        var targetPosition = position
-        let targetQueueIndex = effectiveOrder[position]
-        if playNextIndices.contains(targetQueueIndex) {
-            // Block-internal jump: the block sits contiguously
-            // right after the old current position, so starting
-            // the tapped entry in place leaves the skipped block
-            // entries at positions <= the new current index —
-            // the played segment. startEffectivePosition prunes
-            // them (and the started entry) from the pending
-            // block; nothing leaves the queue.
-        } else if !playNextIndices.isEmpty {
-            let block = playNextIndices
-            var order = effectiveOrder.filter { !block.contains($0) }
-            guard let basePosition = order.firstIndex(of: targetQueueIndex) else { return }
-            order.insert(contentsOf: block, at: basePosition + 1)
-            effectiveOrder = order
-            targetPosition = basePosition
-        }
-        startEffectivePosition(targetPosition, autoAdvance: false)
+        // 块内跳播原地起播、块外跳播移块（纯函数
+        // 规划，Coda 借鉴 #6）；startEffectivePosition
+        // 负责修剪已被到达的块成员。
+        guard let plan = PlaybackQueuePlan.jumpPlan(
+            order: effectiveOrder, block: playNextIndices,
+            position: position) else { return }
+        effectiveOrder = plan.order
+        startEffectivePosition(plan.targetPosition, autoAdvance: false)
     }
 
     /// Starts playback at an effective position. Play-next entries
@@ -645,12 +633,9 @@ final class PlayerService {
         guard effectiveOrder.indices.contains(position) else { return }
         currentIndex = position
         if !playNextIndices.isEmpty {
-            playNextIndices.removeAll { queueIndex in
-                guard let entryPosition = effectiveOrder.firstIndex(of: queueIndex) else {
-                    return true
-                }
-                return entryPosition <= position
-            }
+            playNextIndices = PlaybackQueuePlan.prunedBlock(
+                order: effectiveOrder, block: playNextIndices,
+                startedPosition: position)
         }
         startPlaying(queue[effectiveOrder[position]], autoAdvance: autoAdvance)
     }
@@ -664,11 +649,10 @@ final class PlayerService {
         queue = queue.enumerated()
             .filter { !removed.contains($0.offset) }
             .map(\.element)
-        func remap(_ index: Int) -> Int {
-            index - removed.filter { $0 < index }.count
-        }
-        effectiveOrder = effectiveOrder.filter { !removed.contains($0) }.map(remap)
-        playNextIndices = playNextIndices.filter { !removed.contains($0) }.map(remap)
+        let planned = PlaybackQueuePlan.removingEntries(
+            order: effectiveOrder, block: playNextIndices, removed: removed)
+        effectiveOrder = planned.order
+        playNextIndices = planned.block
         pendingCycleOrder = nil
     }
 
@@ -2176,6 +2160,14 @@ final class PlayerService {
         // 后台下载会话尽早接回（Coda 借鉴 #5）：系统
         // 唤醒交付的完成事件在此补投。
         BackgroundDownloadService.shared.activate()
+        // 队列规则自检（Coda 借鉴 #6）：启动跑一次
+        // 确定性用例并记诊断日志，真机可核对计数。
+        let queueCheck = PlaybackQueuePlan.runSelfChecks()
+        DiagnosticLogStore.shared.append(
+            level: queueCheck.passed == queueCheck.total ? .info : .warning,
+            category: "队列规则自检",
+            message: "队列规则自检 \(queueCheck.passed)/\(queueCheck.total) 通过",
+            detail: "Play Next 插入/移动、拖动、跳播、修剪、删除重映射、追加、周期、推进决策九组规则")
         do {
             let mixOptions: AVAudioSession.CategoryOptions = UserDefaults.standard.bool(forKey: "moumusic.mixWithOthers") ? [.mixWithOthers] : []
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: Self.audioSessionMode, options: mixOptions)
@@ -2773,14 +2765,12 @@ final class PlayerService {
     /// 时静默不动作）。移动只改生效序，原始队列顺序
     /// 不变，与拖动重排同口径。
     func moveToPlayNext(atPosition position: Int) {
-        guard effectiveOrder.indices.contains(position),
-              position > currentIndex + 1 else { return }
-        let queueIndex = effectiveOrder[position]
-        let track = queue[queueIndex]
-        effectiveOrder.remove(at: position)
-        effectiveOrder.insert(queueIndex, at: currentIndex + 1)
-        playNextIndices.removeAll { $0 == queueIndex }
-        playNextIndices.insert(queueIndex, at: 0)
+        guard let planned = PlaybackQueuePlan.moveToPlayNext(
+            order: effectiveOrder, block: playNextIndices,
+            currentIndex: currentIndex, position: position) else { return }
+        let track = queue[effectiveOrder[position]]
+        effectiveOrder = planned.order
+        playNextIndices = planned.block
         pendingCycleOrder = nil
         persistState()
 #if os(iOS)
@@ -2844,9 +2834,10 @@ final class PlayerService {
         }
         let base = queue.count
         queue.append(contentsOf: tracks)
-        var newIndices = Array(base..<(base + tracks.count))
-        if shuffleEnabled { newIndices.shuffle() }
-        effectiveOrder.append(contentsOf: newIndices)
+        var generator = SystemRandomNumberGenerator()
+        effectiveOrder = PlaybackQueuePlan.appendedOrder(
+            order: effectiveOrder, base: base, count: tracks.count,
+            shuffle: shuffleEnabled, using: &generator)
         pendingCycleOrder = nil
         persistState()
 #if os(iOS)
@@ -2876,41 +2867,25 @@ final class PlayerService {
         let base = queue.count
         queue.append(contentsOf: tracks)
         let newIndices = Array(base..<(base + tracks.count))
-        if afterExistingBlock {
-            let insertPosition = min(
-                max(currentIndex + 1, 0) + playNextIndices.count,
-                effectiveOrder.count
-            )
-            effectiveOrder.insert(contentsOf: newIndices, at: insertPosition)
-            playNextIndices.append(contentsOf: newIndices)
-        } else {
-            let insertPosition = min(max(currentIndex + 1, 0), effectiveOrder.count)
-            effectiveOrder.insert(contentsOf: newIndices, at: insertPosition)
-            playNextIndices.insert(contentsOf: newIndices, at: 0)
-        }
+        // 顺序规则走纯函数层（Coda 借鉴 #6）。
+        let planned = PlaybackQueuePlan.insertPlayNext(
+            order: effectiveOrder, block: playNextIndices,
+            currentIndex: currentIndex, newIndices: newIndices,
+            afterExistingBlock: afterExistingBlock)
+        effectiveOrder = planned.order
+        playNextIndices = planned.block
         pendingCycleOrder = nil
     }
 
     /// 长按拖动调整即将播放的顺序。`toOffset` 是即将播放列表里的目标位置。
     /// 重排只动生效序中当前曲之后的一段，原始顺序保持不变。
     func moveUpcoming(fromOffsets: IndexSet, toOffset: Int) {
-        guard currentIndex >= 0, currentIndex + 1 < effectiveOrder.count else { return }
-        var segment = Array(effectiveOrder[(currentIndex + 1)...])
-        guard !segment.isEmpty else { return }
-        let moving = fromOffsets.sorted().map { segment[$0] }
-        guard !moving.isEmpty else { return }
-        for index in fromOffsets.sorted(by: >) {
-            segment.remove(at: index)
-        }
-        let removed = fromOffsets.filter { $0 < toOffset }.count
-        let target = min(max(toOffset - removed, 0), segment.count)
-        segment.insert(contentsOf: moving, at: target)
-
-        effectiveOrder = Array(effectiveOrder[...currentIndex]) + segment
-        if !playNextIndices.isEmpty {
-            let blockSet = Set(playNextIndices)
-            playNextIndices = segment.filter { blockSet.contains($0) }
-        }
+        guard let planned = PlaybackQueuePlan.moveUpcoming(
+            order: effectiveOrder, block: playNextIndices,
+            currentIndex: currentIndex,
+            fromOffsets: fromOffsets, toOffset: toOffset) else { return }
+        effectiveOrder = planned.order
+        playNextIndices = planned.block
         pendingCycleOrder = nil
 #if os(iOS)
         refreshLXPreResolves()
@@ -3463,16 +3438,29 @@ final class PlayerService {
             Task { await fmAdvance() }
             return
         }
-        guard !effectiveOrder.isEmpty, currentIndex >= 0 else { return }
-        let nextPosition = currentIndex + 1
-        if nextPosition < effectiveOrder.count {
+        // 顺序决策走纯函数层（Coda 借鉴 #6）：副作用
+        // （自动续播取歌、停播、反馈）留在本层执行。
+        switch PlaybackQueuePlan.nextDecision(
+            orderCount: effectiveOrder.count, currentIndex: currentIndex,
+            repeatMode: repeatMode, shuffleEnabled: shuffleEnabled) {
+        case .none:
+            return
+        case .start(let nextPosition):
             startEffectivePosition(nextPosition, autoAdvance: !userInitiated)
             return
+        case .wrap(let reshuffle):
+            // At the last effective entry. Repeat-one natural
+            // ends never reach here (handleItemEnded replays
+            // in place); a repeat-one advance is a manual skip
+            // or a failure skip, and wraps like repeat-all.
+            if reshuffle {
+                effectiveOrder = consumeCycleOrder()
+            }
+            startEffectivePosition(0, autoAdvance: !userInitiated)
+            return
+        case .endOfQueue:
+            break
         }
-        // At the last effective entry. Repeat-one natural ends
-        // never reach here (handleItemEnded replays in place);
-        // a repeat-one advance is a manual skip or a failure
-        // skip, and wraps like repeat-all.
         switch repeatMode {
         case .off:
             if userInitiated {
@@ -3501,13 +3489,9 @@ final class PlayerService {
             } else {
                 stopAtQueueEnd()
             }
-        case .all:
-            if shuffleEnabled {
-                effectiveOrder = consumeCycleOrder()
-            }
-            startEffectivePosition(0, autoAdvance: !userInitiated)
-        case .one:
-            startEffectivePosition(0, autoAdvance: !userInitiated)
+        case .all, .one:
+            // 已由上方 .wrap 决策处理，不会到达。
+            break
         }
     }
 
@@ -3630,9 +3614,10 @@ final class PlayerService {
         guard !batch.isEmpty else { return }
         let base = queue.count
         queue.append(contentsOf: batch)
-        var newIndices = Array(base..<(base + batch.count))
-        if shuffleEnabled { newIndices.shuffle() }
-        effectiveOrder.append(contentsOf: newIndices)
+        var generator = SystemRandomNumberGenerator()
+        effectiveOrder = PlaybackQueuePlan.appendedOrder(
+            order: effectiveOrder, base: base, count: batch.count,
+            shuffle: shuffleEnabled, using: &generator)
         pendingCycleOrder = nil
         persistState()
 #if os(iOS)
@@ -3648,12 +3633,10 @@ final class PlayerService {
     /// entry is not the song that just finished the previous
     /// cycle (when the queue holds more than one entry).
     private func makeCycleOrder() -> [Int] {
-        var order = Array(queue.indices).shuffled()
-        if order.count > 1, let lastPlayed = effectiveOrder.last,
-           order.first == lastPlayed {
-            order.swapAt(0, 1)
-        }
-        return order
+        var generator = SystemRandomNumberGenerator()
+        return PlaybackQueuePlan.cycleOrder(
+            queueCount: queue.count, lastPlayed: effectiveOrder.last,
+            using: &generator)
     }
 
     /// The pending cycle order, generated once and shared by
