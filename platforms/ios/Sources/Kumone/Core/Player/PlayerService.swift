@@ -1370,9 +1370,7 @@ final class PlayerService {
     /// for network-class failures.
     private func loadChainSource(
         track: Track, loaded: LoadedSource,
-#if os(iOS)
         resolved: ResolvedSource? = nil,
-#endif
         startAt: TimeInterval, generation: Int
     ) async -> Bool {
         let extended = startAt > 0 || loaded.isLocal
@@ -1738,9 +1736,7 @@ final class PlayerService {
     /// published state rolls back.
     private func switchStream(
         to loaded: LoadedSource,
-#if os(iOS)
         resolved: ResolvedSource? = nil,
-#endif
         track: Track
     ) async -> Bool {
         guard currentTrack?.playbackKey == track.playbackKey else { return false }
@@ -1756,15 +1752,15 @@ final class PlayerService {
         let previousResolved = currentResolvedSource
         let previousLease = currentCacheLease
         let previousServingID = servingSourceID
+#else
+        let previousResolved: ResolvedSource? = nil
 #endif
         isSwitchingSource = true
         defer { isSwitchingSource = false }
         chainLoadInFlight = true
         let started = await loadChainSource(
             track: track, loaded: loaded,
-#if os(iOS)
             resolved: resolved,
-#endif
             startAt: position, generation: generation)
         chainLoadInFlight = false
         guard generation == resolveGeneration,
@@ -1789,9 +1785,7 @@ final class PlayerService {
         if let previousLoaded {
             _ = await loadChainSource(
                 track: track, loaded: previousLoaded,
-#if os(iOS)
                 resolved: previousResolved,
-#endif
                 startAt: position, generation: generation)
             servedQuality = previousServed.0
             servedQualityProviderLabel = previousServed.1
