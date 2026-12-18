@@ -1556,7 +1556,7 @@ extension EnvironmentValues {
 struct SearchView: View {
     @StateObject private var model: SearchViewModel
     @StateObject private var history = SearchHistoryStore.shared
-    @ObservedObject private var favorites = FavoritesStore.shared
+    private var favorites = FavoritesStore.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dismissSearchAction) private var dismissSearchAction
@@ -3490,7 +3490,7 @@ private struct SearchArtistInfoSheet: View {
 /// 档位），对后续播放生效；在播放页使用时同时按新档位
 /// 重新解析当前歌曲。
 struct QualityPreferenceMenu<LabelContent: View>: View {
-    @EnvironmentObject private var settings: SettingsManager
+    @Environment(SettingsManager.self) private var settings
     @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
 

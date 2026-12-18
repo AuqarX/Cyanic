@@ -24,12 +24,12 @@ struct DailySongsView: View {
     @State private var scrollTopInset: CGFloat = 0
     #if os(iOS)
     @State private var showDownloadSheet = false
-    @StateObject private var downloads = DownloadManager.shared
+    @State private var downloads = DownloadManager.shared
     #endif
 
     @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
-    @EnvironmentObject private var account: AccountStore
+    @Environment(AccountStore.self) private var account
     @Environment(\.openLogin) private var openLogin
     /// 状态栏高（主窗口注入，与详情页顶栏同源）：
     /// 自研折叠标题落在系统导航栏行位时用。

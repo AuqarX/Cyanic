@@ -54,7 +54,7 @@ struct TrackRow: View, Equatable {
     var removableFromPlaylistID: Int?
     /// Playback/favorite snapshots resolved by the parent list. The row
     /// deliberately does not observe PlayerService or the favorite
-    /// stores: PlayerService is an ObservableObject that republishes on
+    /// stores: PlayerService republishes on
     /// every lyric-line change, which used to re-render every visible
     /// row in every list. Parents observe once and pass plain values;
     /// Equatable then skips rows whose snapshot did not change.
@@ -1236,12 +1236,12 @@ struct TrackListView: View {
     /// 与歌词发布不再触发列表重算；播放动作走 shared。
     @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
-    @EnvironmentObject private var account: AccountStore
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
-    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
+    @Environment(AccountStore.self) private var account
+    private var favorites = FavoritesStore.shared
+    private var cloudFavorites = CloudFavoriteStore.shared
+    private var pendingSync = PendingFavoriteSyncStore.shared
     #if os(iOS)
-    @ObservedObject private var lxStore = LXSourceStore.shared
+    private var lxStore = LXSourceStore.shared
     #endif
 
     var body: some View {
@@ -1560,7 +1560,7 @@ struct AddToPlaylistSheet: View {
     }
 
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var localStore = LocalPlaylistStore.shared
+    @State private var localStore = LocalPlaylistStore.shared
     @State private var newName = ""
 
     var body: some View {

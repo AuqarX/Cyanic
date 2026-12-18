@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Combine
 
 enum FavoriteCollectionKind: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -47,16 +48,17 @@ struct FavoriteCollection: Codable, Hashable, Identifiable, Sendable {
 }
 
 @MainActor
-final class FavoritesStore: ObservableObject {
+@Observable
+final class FavoritesStore {
     static let shared = FavoritesStore()
 
-    @Published private(set) var items: [FavoriteCollection] = [] {
+    private(set) var items: [FavoriteCollection] = [] {
         didSet { itemIDSet = Set(items.map(\.id)) }
     }
     /// Track likes are deliberately local.  Provider account likes are still
     /// exposed by AccountStore, but pressing the heart in the player must work
     /// for every LX source without requiring a provider login.
-    @Published private(set) var tracks: [Track] = [] {
+    private(set) var tracks: [Track] = [] {
         didSet { trackKeySet = Set(tracks.map(\.playbackKey)) }
     }
     /// O(1) 查找索引（性能治理，审计 #3）：与 tracks/items
@@ -73,14 +75,14 @@ final class FavoritesStore: ObservableObject {
     /// mutations finish the load synchronously first so a toggle
     /// can never persist the pre-load empty state over the stored
     /// one.
-    @Published private(set) var isLoaded = false
+    private(set) var isLoaded = false
 
-    private let storageKey = "moumusic.favoriteCollections.v1"
-    private let trackStorageKey = "moumusic.favoriteTracks.v1"
-    private var loadTask: Task<Void, Never>?
-    private let persistQueue = DispatchQueue(label: "moumusic.favorites.persist",
+    @ObservationIgnored private let storageKey = "moumusic.favoriteCollections.v1"
+    @ObservationIgnored private let trackStorageKey = "moumusic.favoriteTracks.v1"
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private let persistQueue = DispatchQueue(label: "moumusic.favorites.persist",
                                              qos: .utility)
-    private var persistGeneration = 0
+    @ObservationIgnored private var persistGeneration = 0
 
     private init() {
         loadTask = Task { [weak self] in

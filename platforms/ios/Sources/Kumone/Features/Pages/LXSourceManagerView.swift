@@ -10,10 +10,10 @@ import UniformTypeIdentifiers
 struct LXSourceManagerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @StateObject private var lxStore = LXSourceStore.shared
-    @StateObject private var lxAPI = LXUserAPIService.shared
-    @StateObject private var subscriptions = LXGitHubSubscriptionStore.shared
-    @StateObject private var performance = LXSourcePerformanceStore.shared
+    @State private var lxStore = LXSourceStore.shared
+    @State private var lxAPI = LXUserAPIService.shared
+    @State private var subscriptions = LXGitHubSubscriptionStore.shared
+    @State private var performance = LXSourcePerformanceStore.shared
 
     @State private var editMode: EditMode = .inactive
     @State private var isSourceListExpanded = true

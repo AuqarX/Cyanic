@@ -5,7 +5,7 @@ import SwiftUI
 struct DownloadsView: View {
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var downloads = DownloadManager.shared
+    @State private var downloads = DownloadManager.shared
 
     var body: some View {
         NavigationStack {

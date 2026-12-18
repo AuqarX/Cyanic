@@ -225,7 +225,6 @@ final class PlaybackChromeSnapshot: ObservableObject {
     /// 续订，只在门控翻转时发布。
     @Published private(set) var lyricsGateOpen = false
 
-    private var cancellables: Set<AnyCancellable> = []
     private var derivedRefreshTask: Task<Void, Never>?
 
     private init() {
@@ -247,16 +246,13 @@ final class PlaybackChromeSnapshot: ObservableObject {
         lyricsGateOpen = !player.lyricsStore.lyrics.isEmpty || player.lyricsStore.isLoading
         refreshDerived()
 
-        // PlayerService 为 @Observable（#139）：直接镜像与派生量
-        // 输入统一走 withObservationTracking 续订（见 trackPlayer），
-        // 设置变化仍由下方 SettingsManager 的 objectWillChange 汇入
-        // 同一合并刷新（SettingsManager 本批不迁）。
+        // PlayerService 与 SettingsManager 均为 @Observable
+        // （#139）：直接镜像与派生量输入统一走
+        // withObservationTracking 续订（见 trackPlayer /
+        // trackSettings），设置侧音质输入变化汇入同一
+        // 合并刷新。
         trackPlayer()
-        SettingsManager.shared.objectWillChange
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in self?.scheduleDerivedRefresh() }
-            }
-            .store(in: &cancellables)
+        trackSettings()
         observeLyricsGate()
     }
 
@@ -300,6 +296,28 @@ final class PlaybackChromeSnapshot: ObservableObject {
                 self.refreshMirrors()
                 self.scheduleDerivedRefresh()
                 self.trackPlayer()
+            }
+        }
+    }
+
+    /// 设置侧派生输入（#139 批 2）：currentQuality 经
+    /// SettingsManager.effectiveAudioQuality 解析，
+    /// 音质四项与网络态任一变化都排合并派生刷新，
+    /// 等价旧 objectWillChange 全量汇入（派生刷新
+    /// 内逐项守卫，无变化不发布）。
+    private func trackSettings() {
+        withObservationTracking {
+            let settings = SettingsManager.shared
+            _ = settings.audioQuality
+            _ = settings.wifiAudioQuality
+            _ = settings.cellularAudioQuality
+            _ = settings.alwaysHighestQuality
+            _ = settings.isCellularConnection
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.scheduleDerivedRefresh()
+                self.trackSettings()
             }
         }
     }
@@ -1743,8 +1761,8 @@ final class HomeViewModel: ObservableObject {
 }
 
 struct HomeView: View {
-    @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var settings: SettingsManager
+    @Environment(AccountStore.self) private var account
+    @Environment(SettingsManager.self) private var settings
     @StateObject private var model = HomeViewModel.shared
     /// 播放状态只观察轻量快照（审计 #2）：progress/歌词
     /// 发布不触发本页重算；播放动作直接调 PlayerService.shared。
@@ -1752,11 +1770,11 @@ struct HomeView: View {
     /// 最近播放面独立观察（#137 续拆）：起播引发的
     /// 最近播放变化只刷新关注歌手排序，不陪跑整页。
     @ObservedObject private var recent = PlaybackRecentSnapshot.shared
-    @ObservedObject private var favorites = FavoritesStore.shared
+    private var favorites = FavoritesStore.shared
     /// 「减少建议」记录：标记后推荐区即时过滤（生成时
     /// 过滤在 HomeViewModel 落地处，展示层再过滤一层
     /// 覆盖快照恢复与即时标记）。
-    @ObservedObject private var notInterested = NotInterestedStore.shared
+    private var notInterested = NotInterestedStore.shared
     @State private var roamCovers: [URL] = []
     @State private var heartbeatCovers: [URL] = []
     @State private var coverToken = UUID()
@@ -3013,9 +3031,9 @@ struct LikedSimilarPagerSection: View {
 struct LikedSimilarAllView: View {
     @StateObject private var model = HomeViewModel.shared
     @ObservedObject private var playback = PlaybackSnapshot.shared
-    @ObservedObject private var notInterested = NotInterestedStore.shared
-    @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var settings: SettingsManager
+    private var notInterested = NotInterestedStore.shared
+    @Environment(AccountStore.self) private var account
+    @Environment(SettingsManager.self) private var settings
 
     private var tracks: [Track] {
         notInterested.filterTracks(
@@ -3209,9 +3227,9 @@ struct LXPlaylistCard: View, Equatable {
 /// 「推荐歌单」查看全部：雷达打头 + 推荐歌单全量网格。
 struct HomePlaylistsAllView: View {
     @StateObject private var model = HomeViewModel.shared
-    @ObservedObject private var notInterested = NotInterestedStore.shared
-    @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var settings: SettingsManager
+    private var notInterested = NotInterestedStore.shared
+    @Environment(AccountStore.self) private var account
+    @Environment(SettingsManager.self) private var settings
 
     private var isNetEaseHome: Bool {
         model.activeMode == .netease || model.activePlatform == .wy
@@ -3333,9 +3351,9 @@ struct FollowedArtistsAllView: View {
     /// 加载态，不先闪「暂无关注的歌手」。
     @State private var settled = false
     @State private var loadFailed = false
-    @ObservedObject private var favorites = FavoritesStore.shared
+    private var favorites = FavoritesStore.shared
     @ObservedObject private var recent = PlaybackRecentSnapshot.shared
-    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
+    private var pendingSync = PendingFavoriteSyncStore.shared
 
     var body: some View {
         ScrollView {

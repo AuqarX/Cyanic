@@ -6,38 +6,39 @@ import UIKit
 
 /// 累计听歌时长与播放次数（资料卡片「听歌时长」、心跳上报共用）。
 @MainActor
-final class ListeningStatsStore: ObservableObject {
+@Observable
+final class ListeningStatsStore {
     static let shared = ListeningStatsStore()
 
-    private let durationKey = "beans.playback.listeningDuration.v1"
-    private let defaults = UserDefaults.standard
+    @ObservationIgnored private let durationKey = "beans.playback.listeningDuration.v1"
+    @ObservationIgnored private let defaults = UserDefaults.standard
 
-    @Published private(set) var totalSeconds: Double
-    private let playCountKey = "moumusic.listening.playCount.v1"
-    @Published private(set) var totalPlayCount: Int
+    private(set) var totalSeconds: Double
+    @ObservationIgnored private let playCountKey = "moumusic.listening.playCount.v1"
+    private(set) var totalPlayCount: Int
 
-    private let dailyKey = "moumusic.listening.daily.v1"
+    @ObservationIgnored private let dailyKey = "moumusic.listening.daily.v1"
     /// 每天的听歌秒数（yyyyMMdd → 秒），保留最近 60 天。
-    @Published private(set) var daily: [String: Double] = [:]
+    private(set) var daily: [String: Double] = [:]
 
-    private var segmentStart: TimeInterval?
-    private var bag = Set<AnyCancellable>()
+    @ObservationIgnored private var segmentStart: TimeInterval?
+    @ObservationIgnored private var bag = Set<AnyCancellable>()
     /// 播放器观察跟踪代际（#139）：attach 重挂时递增，作废
     /// 重挂前未落地的旧 onChange 跳线程回调，避免双链续订。
-    private var trackingGeneration = 0
+    @ObservationIgnored private var trackingGeneration = 0
     /// isPlaying 去重基线（等价旧 sink 的 removeDuplicates）。
-    private var lastPlaying: Bool?
+    @ObservationIgnored private var lastPlaying: Bool?
     /// currentTrack 计数状态机（等价旧 sink 的
     /// compactMap + removeDuplicates + dropFirst，见 observeTrackKey）。
-    private var didDropFirstKey = false
-    private var lastCountedKey: String?
-    private var flushTimer: Timer?
+    @ObservationIgnored private var didDropFirstKey = false
+    @ObservationIgnored private var lastCountedKey: String?
+    @ObservationIgnored private var flushTimer: Timer?
     /// Seconds accumulated since the last defaults write +
     /// publish. Background flushes only accumulate; the write
-    /// (and the @Published churn) happens at most once a
+    /// (and the publish churn) happens at most once a
     /// minute in the background and always on pause.
-    private var pendingSeconds: Double = 0
-    private var lastPersistAt: TimeInterval = 0
+    @ObservationIgnored private var pendingSeconds: Double = 0
+    @ObservationIgnored private var lastPersistAt: TimeInterval = 0
 
     private init() {
         totalSeconds = UserDefaults.standard.double(forKey: durationKey)

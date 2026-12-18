@@ -439,8 +439,8 @@ struct LXArtistDetailView: View {
     @StateObject private var model = LXArtistDetailViewModel()
     @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
+    private var favorites = FavoritesStore.shared
+    private var cloudFavorites = CloudFavoriteStore.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dismiss) private var dismiss
 

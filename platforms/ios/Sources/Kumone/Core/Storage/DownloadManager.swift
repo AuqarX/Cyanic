@@ -1,12 +1,14 @@
 #if os(iOS)
 import Combine
+import Observation
 import Foundation
 
 /// Downloads audio through the selected LX User API.  A download is resolved
 /// at the quality chosen by the user; the provider's returned quality is
 /// stored so the library never claims a quality the source did not serve.
 @MainActor
-final class DownloadManager: NSObject, ObservableObject {
+@Observable
+final class DownloadManager: NSObject {
     struct Record: Codable, Identifiable, Hashable {
         let id: String
         let track: Track
@@ -26,7 +28,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     static let shared = DownloadManager()
 
-    @Published private(set) var records: [Record] = [] {
+    private(set) var records: [Record] = [] {
         didSet { rebuildRecordIndex() }
     }
     /// id→Record 索引（build130）：record(for:) 是
@@ -40,7 +42,7 @@ final class DownloadManager: NSObject, ObservableObject {
         recordIndex = Dictionary(records.map { ($0.id, $0) },
                                  uniquingKeysWith: { first, _ in first })
     }
-    @Published private(set) var activeDownloads: [String: ActiveDownload] = [:]
+    private(set) var activeDownloads: [String: ActiveDownload] = [:]
     /// False until the download manifest has been read and
     /// reconciled with the files on disk off the main actor.
     /// Reading `downloads.json` plus one `fileExists` per record
@@ -48,12 +50,12 @@ final class DownloadManager: NSObject, ObservableObject {
     /// (`record(for:)`) finish the load synchronously if they
     /// arrive first, so a downloaded track is never mistaken for
     /// a streaming one.
-    @Published private(set) var isLoaded = false
-    private var loadTask: Task<Void, Never>?
+    private(set) var isLoaded = false
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
 
-    private var tasks: [String: Task<Void, Never>] = [:]
-    private var continuations: [Int: CheckedContinuation<(URL, URLResponse), Error>] = [:]
-    private lazy var session: URLSession = {
+    @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var continuations: [Int: CheckedContinuation<(URL, URLResponse), Error>] = [:]
+    @ObservationIgnored private lazy var session: URLSession = {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 60 * 60
@@ -220,7 +222,7 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
-    private let saveQueue = DispatchQueue(label: "moumusic.downloads.manifest",
+    @ObservationIgnored private let saveQueue = DispatchQueue(label: "moumusic.downloads.manifest",
                                           qos: .utility)
 
     private func save() {

@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import Observation
 
 /// Per-source playback statistics used by the "按成功率与速度智能排序"
 /// action. The resolve path records every attempt; latency checks
@@ -7,7 +8,8 @@ import Foundation
 /// resolve). Durations accumulate over successful attempts only, so
 /// the average reflects how fast a source actually starts playback.
 @MainActor
-final class LXSourcePerformanceStore: ObservableObject {
+@Observable
+final class LXSourcePerformanceStore {
     struct Stat: Codable, Equatable {
         var attempts = 0
         var successes = 0
@@ -26,7 +28,7 @@ final class LXSourcePerformanceStore: ObservableObject {
 
     static let shared = LXSourcePerformanceStore()
 
-    @Published private(set) var stats: [String: Stat] = [:]
+    private(set) var stats: [String: Stat] = [:]
 
     private init() {
         if let data = try? Data(contentsOf: Self.fileURL),

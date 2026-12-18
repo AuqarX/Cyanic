@@ -1326,15 +1326,15 @@ struct PlazaStickyBarModifier: ViewModifier {
 struct DiscoverView: View {
     @StateObject private var model = DiscoverViewModel.shared
     @StateObject private var home = HomeViewModel.shared
-    @EnvironmentObject private var settings: SettingsManager
-    @EnvironmentObject private var account: AccountStore
+    @Environment(SettingsManager.self) private var settings
+    @Environment(AccountStore.self) private var account
     /// 播放状态只观察轻量快照（审计 #2）；动作走 shared。
     @ObservedObject private var playback = PlaybackSnapshot.shared
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
-    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
+    private var favorites = FavoritesStore.shared
+    private var cloudFavorites = CloudFavoriteStore.shared
+    private var pendingSync = PendingFavoriteSyncStore.shared
     /// 「减少建议」标记后发现页各区即时过滤（与推荐页同口径）。
-    @ObservedObject private var notInterested = NotInterestedStore.shared
+    private var notInterested = NotInterestedStore.shared
 
     /// 榜单派生缓存（审计 #4 口径）：数据变化时重算，
     /// body 不现算筛选。

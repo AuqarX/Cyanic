@@ -81,7 +81,7 @@ private final class KeylessWindow: NSWindow {
 /// factors (x from left, y from top), draggable with an 8pt center snap.
 private struct DesktopLyricsSurface: View {
     @State private var player = PlayerService.shared
-    @StateObject private var settings = SettingsManager.shared
+    @State private var settings = SettingsManager.shared
 
     @AppStorage("desktopLyrics.xFactor") private var xFactor = 0.5
     @AppStorage("desktopLyrics.yFactor") private var yFactor = 0.9
@@ -122,7 +122,7 @@ private struct DesktopLyricsSurface: View {
                 )
         }
         .environment(player)
-        .environmentObject(settings)
+        .environment(settings)
     }
 }
 

@@ -2,7 +2,7 @@
 import SwiftUI
 
 struct NeteaseAccountPlaylistsView: View {
-    @EnvironmentObject private var account: AccountStore
+    @Environment(AccountStore.self) private var account
 
     var body: some View {
         List {
@@ -61,7 +61,7 @@ extension CollectionMenuModel {
 
 /// Playlists of the signed-in QQ Music account.
 struct AccountPlaylistsView: View {
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @Environment(QQMusicSessionStore.self) private var qqMusic
     @State private var qqLists: [QQMusicAPI.AccountPlaylist] = []
     @State private var isLoading = false
     @State private var qqError: String?
@@ -518,7 +518,7 @@ struct AccountPlaylistTracksView: View {
 struct PlatformAccountPlaylists: View {
     let platform: LXCatalogPlatform
 
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @Environment(QQMusicSessionStore.self) private var qqMusic
     @State private var qqLists: [QQMusicAPI.AccountPlaylist] = []
 
     private var isLoggedIn: Bool { platform == .tx && qqMusic.isLoggedIn }
@@ -659,7 +659,7 @@ struct QQAccountPlaylistCard: View {
 struct PlatformAccountPlaylistsAllView: View {
     let platform: LXCatalogPlatform
 
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @Environment(QQMusicSessionStore.self) private var qqMusic
     @State private var summaries: [CachedPlaylistSummary] = []
 
     private var platformTitle: String { platform == .tx ? "QQ 音乐" : platform.displayName }

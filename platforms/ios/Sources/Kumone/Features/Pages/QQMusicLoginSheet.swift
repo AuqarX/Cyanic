@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct QQMusicLoginSheet: View {
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @Environment(QQMusicSessionStore.self) private var qqMusic
     @Environment(\.dismiss) private var dismiss
     @State private var cookie = ""
     @State private var isSigningIn = false
@@ -76,7 +76,7 @@ struct QQMusicLoginSheet: View {
 #if os(iOS)
             .sheet(isPresented: $showQRCodeLogin) {
                 QQMusicQRCodeLoginSheet()
-                    .environmentObject(qqMusic)
+                    .environment(qqMusic)
             }
             .sheet(isPresented: $showWebLogin) {
                 ProviderWebLoginSheet(provider: .qqMusic) { value in

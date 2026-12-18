@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import Observation
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -63,7 +64,8 @@ enum DynamicWallpaperKind: String, CaseIterable, Identifiable, Sendable {
 }
 
 @MainActor
-final class DynamicWallpaperStore: ObservableObject {
+@Observable
+final class DynamicWallpaperStore {
     static let shared = DynamicWallpaperStore()
 
     private enum Keys {
@@ -76,30 +78,30 @@ final class DynamicWallpaperStore: ObservableObject {
         static let dotsStyle = "moumusic.dynamicWallpaper.dotsStyle"
     }
 
-    @Published var isEnabled: Bool {
+    var isEnabled: Bool {
         didSet { UserDefaults.standard.set(isEnabled, forKey: Keys.enabled) }
     }
-    @Published var kind: DynamicWallpaperKind {
+    var kind: DynamicWallpaperKind {
         didSet { UserDefaults.standard.set(kind.rawValue, forKey: Keys.kind) }
     }
     /// Kept for stored-settings compatibility; the shaders run at their own pace.
-    @Published var speed: Double {
+    var speed: Double {
         didSet { UserDefaults.standard.set(speed, forKey: Keys.speed) }
     }
-    @Published var intensity: Double {
+    var intensity: Double {
         didSet { UserDefaults.standard.set(intensity, forKey: Keys.intensity) }
     }
-    @Published var syncToApp: Bool {
+    var syncToApp: Bool {
         didSet { UserDefaults.standard.set(syncToApp, forKey: Keys.syncToApp) }
     }
-    @Published var syncToPlayer: Bool {
+    var syncToPlayer: Bool {
         didSet { UserDefaults.standard.set(syncToPlayer, forKey: Keys.syncToPlayer) }
     }
     /// wavy / mountains / ocean / standing / flow / plasma / snake
-    @Published var dotsStyleRaw: String {
+    var dotsStyleRaw: String {
         didSet { UserDefaults.standard.set(dotsStyleRaw, forKey: Keys.dotsStyle) }
     }
-    @Published private(set) var waterImage: UIImage?
+    private(set) var waterImage: UIImage?
 
     private init() {
         let defaults = UserDefaults.standard
@@ -153,7 +155,7 @@ struct MoumusicDynamicWallpaperView: View {
     let speed: Double
     let intensity: Double
 
-    @ObservedObject private var store = DynamicWallpaperStore.shared
+    private var store = DynamicWallpaperStore.shared
 
     var body: some View {
         shader

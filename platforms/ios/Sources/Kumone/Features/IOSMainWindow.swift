@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import SwiftUI
 #if os(iOS)
 import UIKit
@@ -28,7 +29,7 @@ public struct IOSMainWindow: View {
     /// MiniPlayerAccessoryView）；根只保留结构级
     /// 依赖（播放快照、控件快照、外观镜像）与
     /// environment 注入（单例直达，不观察）。
-    @ObservedObject private var appearanceMirror = RootAppearanceMirror.shared
+    private var appearanceMirror = RootAppearanceMirror.shared
     private var player: PlayerService { PlayerService.shared }
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
@@ -89,10 +90,10 @@ public struct IOSMainWindow: View {
     public var body: some View {
         presentationRoot
             .environment(player)
-            .environmentObject(AccountStore.shared)
-            .environmentObject(SettingsManager.shared)
-            .environmentObject(QQMusicSessionStore.shared)
-            .environmentObject(FeedbackCenter.shared)
+            .environment(AccountStore.shared)
+            .environment(SettingsManager.shared)
+            .environment(QQMusicSessionStore.shared)
+            .environment(FeedbackCenter.shared)
             // MeloX 歌词体系的 @Observable 环境在 App 根注入一份（镜像
             // MeloX 在 App 根注入 AppSettings 的做法）：任何 sheet、
             // fullScreenCover、push 出的二级页都能读到，不再依赖各
@@ -102,7 +103,7 @@ public struct IOSMainWindow: View {
             .environment(player.meloPlayerStore)
             .environment(player.lyricsNotificationController)
             .environment(player.floatingLyricsController)
-            .tint(Theme.accent)
+            .tint((AppAccent(rawValue: appearanceMirror.accentRawValue) ?? .red).color)
             .overlay {
                 if floatingEffects { FloatingEffectOverlay().allowsHitTesting(false) }
             }
@@ -393,8 +394,8 @@ public struct IOSMainWindow: View {
             NowPlayingView(embedded: true,
                            fillsWindow: padSidebarCollapsed)
                 .environment(player)
-                .environmentObject(AccountStore.shared)
-                .environmentObject(SettingsManager.shared)
+                .environment(AccountStore.shared)
+                .environment(SettingsManager.shared)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             selectedPage
@@ -539,8 +540,8 @@ public struct IOSMainWindow: View {
             // 与其内歌手页），播放页内不再自带 toast 层。
             NowPlayingView()
                 .environment(player)
-                .environmentObject(AccountStore.shared)
-                .environmentObject(SettingsManager.shared)
+                .environment(AccountStore.shared)
+                .environment(SettingsManager.shared)
         }
     }
 
@@ -909,11 +910,11 @@ private struct PadSidebarView: View {
     let onOpenPlaylist: (PadPlaylistItem) -> Void
     let onOpenFavorite: (FavoriteCollection) -> Void
 
-    @ObservedObject private var account = AccountStore.shared
-    @ObservedObject private var settings = SettingsManager.shared
-    @ObservedObject private var qqMusic = QQMusicSessionStore.shared
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var localPlaylists = LocalPlaylistStore.shared
+    private var account = AccountStore.shared
+    private var settings = SettingsManager.shared
+    private var qqMusic = QQMusicSessionStore.shared
+    private var favorites = FavoritesStore.shared
+    private var localPlaylists = LocalPlaylistStore.shared
     @ObservedObject private var playback = PlaybackSnapshot.shared
     /// 当前平台（非网易云）的账号歌单，侧栏随平台切换。
     @State private var padPlatformPlaylists: [PadPlaylistItem] = []
@@ -1272,31 +1273,50 @@ private struct PadSidebarView: View {
 /// 语义不变：外观变化经镜像在同一主线程
 /// 序内到达根，主题切换呈现不变。
 @MainActor
-final class RootAppearanceMirror: ObservableObject {
+@Observable
+final class RootAppearanceMirror {
     static let shared = RootAppearanceMirror()
 
-    @Published private(set) var appearance: AppAppearance
-    @Published private(set) var profileImmersiveBackground: Bool
-    private var cancellables: Set<AnyCancellable> = []
+    private(set) var appearance: AppAppearance
+    private(set) var profileImmersiveBackground: Bool
+    /// 强调色镜像（#139 批 2）：根 tint 读本值注册
+    /// 追踪，强调色切换经镜像到达根并重渲染，
+    /// 等价旧 objectWillChange.send() 的全量刷新。
+    private(set) var accentRawValue: String
 
     private init() {
         let settings = SettingsManager.shared
         appearance = settings.appearance
         profileImmersiveBackground = settings.profileImmersiveBackground
-        settings.$appearance
-            .removeDuplicates()
-            .sink { [weak self] value in
-                Task { @MainActor [weak self] in self?.appearance = value }
-            }
-            .store(in: &cancellables)
-        settings.$profileImmersiveBackground
-            .removeDuplicates()
-            .sink { [weak self] value in
-                Task { @MainActor [weak self] in
-                    self?.profileImmersiveBackground = value
+        accentRawValue = settings.accentRawValue
+        observeSettings()
+    }
+
+    /// SettingsManager 为 @Observable（#139）：旧两路
+    /// $publisher sink 改 withObservationTracking
+    /// 续订，赋值前全等守卫等价 removeDuplicates。
+    private func observeSettings() {
+        withObservationTracking {
+            let settings = SettingsManager.shared
+            _ = settings.appearance
+            _ = settings.profileImmersiveBackground
+            _ = settings.accentRawValue
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let settings = SettingsManager.shared
+                if self.appearance != settings.appearance {
+                    self.appearance = settings.appearance
                 }
+                if self.profileImmersiveBackground != settings.profileImmersiveBackground {
+                    self.profileImmersiveBackground = settings.profileImmersiveBackground
+                }
+                if self.accentRawValue != settings.accentRawValue {
+                    self.accentRawValue = settings.accentRawValue
+                }
+                self.observeSettings()
             }
-            .store(in: &cancellables)
+        }
     }
 }
 
@@ -1307,8 +1327,8 @@ final class RootAppearanceMirror: ObservableObject {
 private struct RootWallpaperLayer: View {
     let resolvedColorScheme: ColorScheme
 
-    @ObservedObject private var backgroundStore = BackgroundImageStore.shared
-    @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
+    private var backgroundStore = BackgroundImageStore.shared
+    private var dynamicWallpaper = DynamicWallpaperStore.shared
 
     /// 壁纸同步到应用页面的有效值，与设置页合并开关
     /// 的读取口径一致：动态壁纸启用时以动态的同步值
@@ -1364,7 +1384,7 @@ private struct MiniPlayerAccessoryView: View {
     /// 迷你栏在 TabView 层不在页面环境子树内，靠它
     /// 在我的 tab + 沉浸开时同步翻转墨色（#125）。
     @ObservedObject private var profileBackdrop = ProfileBackdropLightState.shared
-    @ObservedObject private var appearanceMirror = RootAppearanceMirror.shared
+    private var appearanceMirror = RootAppearanceMirror.shared
 
     /// 我的 tab + 沉浸背景开启时，迷你栏实际背景
     /// 就是当前曲封面：墨色与玻璃外观跟随封面明暗

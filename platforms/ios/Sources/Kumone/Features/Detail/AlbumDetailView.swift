@@ -19,10 +19,10 @@ struct AlbumDetailView: View {
     #if os(iOS)
     @State private var showBatchDownload = false
     #endif
-    @StateObject private var favorites = FavoritesStore.shared
+    @State private var favorites = FavoritesStore.shared
 
     private var player: PlayerService { PlayerService.shared }
-    @EnvironmentObject private var account: AccountStore
+    @Environment(AccountStore.self) private var account
     @Environment(\.dismiss) private var dismiss
 
     private var filteredTracks: [Track] {

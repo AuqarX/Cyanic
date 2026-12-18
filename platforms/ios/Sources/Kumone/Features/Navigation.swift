@@ -242,7 +242,7 @@ private struct LibraryZoomSourceModifier: ViewModifier {
 #if os(iOS)
 struct ProviderProfileStatusView: View {
     let platform: LXCatalogPlatform
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @Environment(QQMusicSessionStore.self) private var qqMusic
     @State private var loading = false
     private var loggedIn: Bool { qqMusic.isLoggedIn }
 
@@ -285,7 +285,7 @@ struct ProviderProfileStatusView: View {
 struct NeteaseSocialListView: View {
     let uid: Int
     let kind: NeteaseAPI.SocialKind
-    @EnvironmentObject private var account: AccountStore
+    @Environment(AccountStore.self) private var account
     @State private var users: [UserProfile] = []
     @State private var offset = 0
     @State private var hasMore = true

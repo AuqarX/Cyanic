@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// Account state used for optional metadata synchronisation.
 ///
@@ -7,22 +8,23 @@ import Foundation
 /// account is only used for profile data, daily recommendations, play records,
 /// and listening-duration synchronisation.
 @MainActor
-final class AccountStore: ObservableObject {
+@Observable
+final class AccountStore {
     static let shared = AccountStore()
 
-    @Published var profile: UserProfile?
-    @Published var likedTrackIDs: Set<Int> = []
+    var profile: UserProfile?
+    var likedTrackIDs: Set<Int> = []
     /// True once the official liked-IDs fetch has succeeded at
     /// least once this session; distinguishes "likes nothing"
     /// from "not loaded yet" for index reconciliation.
-    private(set) var likedIDsLoaded = false
-    @Published var userPlaylists: [PlaylistSummary] = []
-    @Published var likedAlbums: [AlbumSummary] = []
-    @Published var likedArtists: [ArtistSummary] = []
-    @Published var isBootstrapped = false
-    @Published private(set) var isSyncingPlaylists = false
-    @Published private(set) var lastPlaylistSyncAt: Date?
-    @Published private(set) var lastPlaylistSyncError: String?
+    @ObservationIgnored private(set) var likedIDsLoaded = false
+    var userPlaylists: [PlaylistSummary] = []
+    var likedAlbums: [AlbumSummary] = []
+    var likedArtists: [ArtistSummary] = []
+    var isBootstrapped = false
+    private(set) var isSyncingPlaylists = false
+    private(set) var lastPlaylistSyncAt: Date?
+    private(set) var lastPlaylistSyncError: String?
 
     struct PlaylistSyncReport: Equatable {
         let inserted: Int
@@ -39,7 +41,7 @@ final class AccountStore: ObservableObject {
     /// (the profile field is 0 for some SVIP accounts, which blocked VIP songs).
     var vipType: Int { max(profile?.vipType ?? 0, (vipInfo?.isActive ?? false) ? 11 : 0) }
     var vipStatusKnown: Bool { profile != nil }
-    @Published private(set) var vipInfo: NeteaseAPI.VIPInfo?
+    private(set) var vipInfo: NeteaseAPI.VIPInfo?
     var hasActiveVIP: Bool { (profile?.hasActiveVIP ?? false) || (vipInfo?.isActive ?? false) }
     /// "黑胶 SVIP" / "黑胶 VIP" / "会员" when active, nil otherwise.
     var vipLabel: String? {
@@ -75,7 +77,7 @@ final class AccountStore: ObservableObject {
     /// two overlapping bootstraps (profile + VIP + library
     /// fetched twice) because `profile` stays nil until the
     /// first one lands.
-    private var bootstrapTask: Task<Void, Never>?
+    @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
 
     /// Called at launch and after login succeeds.
     func bootstrap() async {
@@ -121,7 +123,7 @@ final class AccountStore: ObservableObject {
     /// page alone used to trigger two or three overlapping refreshes
     /// (profile header, playlist section, account page), each paying
     /// the full request + mirror-sync cost.
-    private var libraryRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var libraryRefreshTask: Task<Void, Never>?
 
     func refreshLibrary() async {
         if let inFlight = libraryRefreshTask {
@@ -485,17 +487,18 @@ final class AccountStore: ObservableObject {
 /// Local, credential-free mirror of the listening sync state shown on the
 /// account page.
 @MainActor
-final class ListeningSyncStore: ObservableObject {
+@Observable
+final class ListeningSyncStore {
     static let shared = ListeningSyncStore()
 
-    @Published private(set) var syncedSeconds: Int
-    @Published private(set) var syncedTrackCount: Int
-    @Published private(set) var lastSyncedAt: Date?
-    @Published private(set) var lastSyncSucceeded: Bool?
-    @Published private(set) var recentTracks: [Track] = []
-    @Published private(set) var remotePlayCount = 0
-    @Published private(set) var remoteRecordsError: String?
-    @Published private(set) var isAuthenticated = false
+    private(set) var syncedSeconds: Int
+    private(set) var syncedTrackCount: Int
+    private(set) var lastSyncedAt: Date?
+    private(set) var lastSyncSucceeded: Bool?
+    private(set) var recentTracks: [Track] = []
+    private(set) var remotePlayCount = 0
+    private(set) var remoteRecordsError: String?
+    private(set) var isAuthenticated = false
 
     private init() {
         let defaults = UserDefaults.standard

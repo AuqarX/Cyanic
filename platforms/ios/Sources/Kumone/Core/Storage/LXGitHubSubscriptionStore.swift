@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import Observation
 
 /// GitHub repositories the user subscribes to for LX source
 /// scripts. A sync lists the repository's `.js` files through
@@ -13,7 +14,8 @@ import Foundation
 /// auto-update) lives in another module and cannot see
 /// KumoneCore internals.
 @MainActor
-public final class LXGitHubSubscriptionStore: ObservableObject {
+@Observable
+public final class LXGitHubSubscriptionStore {
     struct Subscription: Codable, Identifiable, Hashable {
         var id: String
         var owner: String
@@ -56,12 +58,12 @@ public final class LXGitHubSubscriptionStore: ObservableObject {
     private static let autoUpdateKey = "cyanic.githubSourceAutoUpdate"
     private static let lastAutoCheckKey = "cyanic.githubSourceLastAutoCheck"
 
-    @Published private(set) var subscriptions: [Subscription] = []
-    @Published private(set) var isSyncing = false
-    @Published private(set) var syncStatusText: String?
-    @Published private(set) var pendingUpdates: [String: PendingUpdate] = [:]
+    private(set) var subscriptions: [Subscription] = []
+    private(set) var isSyncing = false
+    private(set) var syncStatusText: String?
+    private(set) var pendingUpdates: [String: PendingUpdate] = [:]
 
-    @Published public var autoUpdateEnabled: Bool {
+    public var autoUpdateEnabled: Bool {
         didSet { UserDefaults.standard.set(autoUpdateEnabled, forKey: Self.autoUpdateKey) }
     }
 

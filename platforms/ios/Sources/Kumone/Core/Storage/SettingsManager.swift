@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 import Network
 #if os(macOS)
 import AppKit
@@ -343,7 +344,8 @@ enum HomeRecommendationMode: String, CaseIterable, Identifiable {
 }
 
 @MainActor
-final class SettingsManager: ObservableObject {
+@Observable
+final class SettingsManager {
     static let shared = SettingsManager()
 
     private enum Keys {
@@ -376,12 +378,12 @@ final class SettingsManager: ObservableObject {
     /// Legacy single-tier preference. Kept as a mirror of the Wi-Fi
     /// tier for readers that predate per-network tiers (downloads);
     /// playback resolves through `effectiveAudioQuality`.
-    @Published var audioQuality: AudioQuality {
+    var audioQuality: AudioQuality {
         didSet { UserDefaults.standard.set(audioQuality.rawValue, forKey: Keys.quality) }
     }
 
     /// Playback tier on Wi-Fi / wired / unknown networks.
-    @Published var wifiAudioQuality: AudioQuality {
+    var wifiAudioQuality: AudioQuality {
         didSet {
             UserDefaults.standard.set(wifiAudioQuality.rawValue, forKey: Keys.wifiQuality)
             if audioQuality != wifiAudioQuality { audioQuality = wifiAudioQuality }
@@ -389,23 +391,23 @@ final class SettingsManager: ObservableObject {
     }
 
     /// Playback tier on cellular data.
-    @Published var cellularAudioQuality: AudioQuality {
+    var cellularAudioQuality: AudioQuality {
         didSet { UserDefaults.standard.set(cellularAudioQuality.rawValue, forKey: Keys.cellularQuality) }
     }
 
     /// 「总是最高」: request the highest tier regardless of network.
     /// The resolver still falls back when a song or account cannot
     /// serve it, and the realtime-processing 320k guard still wins.
-    @Published var alwaysHighestQuality: Bool {
+    var alwaysHighestQuality: Bool {
         didSet { UserDefaults.standard.set(alwaysHighestQuality, forKey: Keys.alwaysHighestQuality) }
     }
 
     /// True only when the current path is cellular without Wi-Fi.
     /// Anything unjudged (no path yet, wired, Wi-Fi) counts as the
     /// wireless tier, per the settings copy.
-    @Published private(set) var isCellularConnection = false
+    private(set) var isCellularConnection = false
 
-    private let pathMonitor = NWPathMonitor()
+    @ObservationIgnored private let pathMonitor = NWPathMonitor()
 
     /// The tier playback should request right now: 总是最高 first,
     /// then the tier for the current network type.
@@ -448,16 +450,25 @@ final class SettingsManager: ObservableObject {
         if audioQuality != wifiAudioQuality { audioQuality = wifiAudioQuality }
     }
 
-    @Published var playbackSourceMode: PlaybackSourceMode {
+    var playbackSourceMode: PlaybackSourceMode {
         didSet { UserDefaults.standard.set(playbackSourceMode.rawValue, forKey: Keys.playbackSourceMode) }
     }
 
-    @Published var appearance: AppAppearance {
+    var appearance: AppAppearance {
         didSet { UserDefaults.standard.set(appearance.rawValue, forKey: Keys.appearance) }
     }
 
+    /// 强调色 rawValue（#139 批 2）：旧实现靠设置页
+    /// objectWillChange.send() 强制刷新读 Theme.accent
+    /// 的视图；@Observable 下改为追踪属性，根镜像
+    /// 订阅后重渲染，强调色切换全 App 即时生效。
+    /// 存储键与 AppAccent.current 同源（AppAppearanceKeys.accent）。
+    var accentRawValue: String {
+        didSet { UserDefaults.standard.set(accentRawValue, forKey: AppAppearanceKeys.accent) }
+    }
+
     #if os(iOS)
-    @Published var nowPlayingMode: NowPlayingMode {
+    var nowPlayingMode: NowPlayingMode {
         didSet { UserDefaults.standard.set(nowPlayingMode.rawValue, forKey: Keys.nowPlayingMode) }
     }
 
@@ -465,7 +476,7 @@ final class SettingsManager: ObservableObject {
     /// representation so the expanded Lock Screen player can use
     /// immersive album art. Only governs the static cover; the
     /// animated cover has its own switch below and works on its own.
-    @Published var lockScreenImmersiveArtwork: Bool {
+    var lockScreenImmersiveArtwork: Bool {
         didSet {
             UserDefaults.standard.set(lockScreenImmersiveArtwork, forKey: Keys.lockScreenImmersiveArtwork)
             NowPlayingManager.shared.applyImmersiveSettingNow()
@@ -476,7 +487,7 @@ final class SettingsManager: ObservableObject {
     /// 单独开启即可生效（不依赖沉浸式开关）；开启动态时静态面
     /// 同样走沉浸大图。关闭后不生成也不交给系统循环视频，
     /// 省电且完全不耗 GPU，静态面由沉浸式开关决定。
-    @Published var lockScreenAnimatedArtworkAutoPlay: Bool {
+    var lockScreenAnimatedArtworkAutoPlay: Bool {
         didSet {
             UserDefaults.standard.set(lockScreenAnimatedArtworkAutoPlay,
                                       forKey: Keys.lockScreenAnimatedAutoPlay)
@@ -485,7 +496,7 @@ final class SettingsManager: ObservableObject {
     }
 
     /// 低分辨率：动态封面按 480×640 / 720×720 生成，生成更快、缓存更小。
-    @Published var lockScreenAnimatedArtworkLowResolution: Bool {
+    var lockScreenAnimatedArtworkLowResolution: Bool {
         didSet {
             UserDefaults.standard.set(lockScreenAnimatedArtworkLowResolution,
                                       forKey: Keys.lockScreenAnimatedLowResolution)
@@ -497,7 +508,7 @@ final class SettingsManager: ObservableObject {
     /// 整页背景，前景色按封面明暗自适应；默认开，关时
     /// 「我的」页回到系统底色与常规深浅配色。设置入口在
     /// 设置「页面与标签栏」。
-    @Published var profileImmersiveBackground: Bool {
+    var profileImmersiveBackground: Bool {
         didSet {
             UserDefaults.standard.set(profileImmersiveBackground,
                                       forKey: Keys.profileImmersiveBackground)
@@ -507,34 +518,34 @@ final class SettingsManager: ObservableObject {
     #endif
 
     /// Resolve gray tracks from third-party sources (UnblockNeteaseMusic-style).
-    @Published var enableUnblock: Bool {
+    var enableUnblock: Bool {
         didSet { UserDefaults.standard.set(enableUnblock, forKey: Keys.unblock) }
     }
 
     /// Floating desktop lyrics window (LyricsX-style).
-    @Published var showDesktopLyrics: Bool {
+    var showDesktopLyrics: Bool {
         didSet { UserDefaults.standard.set(showDesktopLyrics, forKey: Keys.desktopLyrics) }
     }
 
     /// Keep desktop lyrics horizontally centered while retaining the saved
     /// vertical position. When disabled, the user can freely place the box.
-    @Published var desktopLyricsCentered: Bool {
+    var desktopLyricsCentered: Bool {
         didSet { UserDefaults.standard.set(desktopLyricsCentered, forKey: Keys.desktopLyricsCentered) }
     }
 
-    @Published var homeRecommendationMode: HomeRecommendationMode {
+    var homeRecommendationMode: HomeRecommendationMode {
         didSet { UserDefaults.standard.set(homeRecommendationMode.rawValue, forKey: Keys.homeRecommendationMode) }
     }
 
     /// A single LX catalogue provider for the home page. `.aggregate` is
     /// deliberately not a valid value here; it belongs to Search only.
-    @Published var homeRecommendationPlatform: LXCatalogPlatform {
+    var homeRecommendationPlatform: LXCatalogPlatform {
         didSet { UserDefaults.standard.set(homeRecommendationPlatform.rawValue, forKey: Keys.homeRecommendationPlatform) }
     }
 
     /// Try other LX platform adapters when the selected playback source cannot
     /// resolve a track. This is enabled by default for uninterrupted playback.
-    @Published var enableSourcePlatformFallback: Bool {
+    var enableSourcePlatformFallback: Bool {
         didSet { UserDefaults.standard.set(enableSourcePlatformFallback, forKey: Keys.sourcePlatformFallback) }
     }
 
@@ -542,17 +553,17 @@ final class SettingsManager: ObservableObject {
     /// route was disconnected.  This mirrors the behavior users expect from
     /// a native music player, while keeping an explicit opt-out for speakers,
     /// Bluetooth adapters, and accessibility setups.
-    @Published var autoPauseOnRouteChange: Bool {
+    var autoPauseOnRouteChange: Bool {
         didSet { UserDefaults.standard.set(autoPauseOnRouteChange, forKey: Keys.autoPauseOnRouteChange) }
     }
 
     /// 划掉后台再进来时，从上次进度继续还是从头播放。
-    @Published var resumePlaybackPosition: Bool {
+    var resumePlaybackPosition: Bool {
         didSet { UserDefaults.standard.set(resumePlaybackPosition, forKey: Keys.resumePlaybackPosition) }
     }
 
     /// 人声分离：打开后播放器右侧出现人声 / 原声 / 伴奏推子。
-    @Published var vocalSeparationEnabled: Bool {
+    var vocalSeparationEnabled: Bool {
         didSet {
             UserDefaults.standard.set(vocalSeparationEnabled, forKey: Keys.vocalSeparation)
             // 关闭时回到原声，避免下次打开还残留上次的分离程度。
@@ -579,6 +590,7 @@ final class SettingsManager: ObservableObject {
         playbackSourceMode = defaults.string(forKey: Keys.playbackSourceMode)
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) ?? .auto
+        accentRawValue = defaults.string(forKey: AppAppearanceKeys.accent) ?? AppAccent.red.rawValue
         #if os(iOS)
         // 已删除样式（classic / minimal / lyrics / amll /
         // vinyl / shelf）的存量一律迁移到 Apple Music/AMLL，
@@ -682,6 +694,7 @@ final class SettingsManager: ObservableObject {
             .flatMap(PlaybackSourceMode.init(rawValue:)) ?? .automatic
         appearance = defaults.string(forKey: Keys.appearance)
             .flatMap(AppAppearance.init) ?? .auto
+        accentRawValue = defaults.string(forKey: AppAppearanceKeys.accent) ?? AppAccent.red.rawValue
 #if os(iOS)
         // 备份恢复带回的旧样式同样迁移到 Apple Music/AMLL
         // （赋值触发 didSet，迁移结果随即写回）。

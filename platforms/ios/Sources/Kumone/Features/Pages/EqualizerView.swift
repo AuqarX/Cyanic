@@ -5,7 +5,7 @@ import Foundation
 /// the source manager remains focused on source selection and import.
 struct EqualizerView: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var equalizer = MoumusicEqualizer.shared
+    private var equalizer = MoumusicEqualizer.shared
     @State private var presetName = ""
     @State private var isShowingPresetName = false
 

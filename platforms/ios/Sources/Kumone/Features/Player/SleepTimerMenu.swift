@@ -4,7 +4,7 @@ struct SleepTimerMenu: View {
     /// 只观察低频快照与睡眠定时器本身（#136）：
     /// 进度/歌词发布不再牵连本菜单重算。
     @ObservedObject private var playback = PlaybackSnapshot.shared
-    @ObservedObject private var sleepTimer = PlayerService.shared.sleepTimer
+    private var sleepTimer = PlayerService.shared.sleepTimer
 
     var body: some View {
         Menu {

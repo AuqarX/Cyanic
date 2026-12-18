@@ -1,11 +1,13 @@
 import Combine
+import Observation
 import Foundation
 
 /// Stops playback after a fixed duration or when the current track ends.
 /// The timer lives with the shared player so it continues working when the
 /// now-playing page is dismissed or a CarPlay scene is connected.
 @MainActor
-final class SleepTimer: ObservableObject {
+@Observable
+final class SleepTimer {
     enum State: Equatable {
         case inactive
         case countdown(deadline: Date)
@@ -14,12 +16,12 @@ final class SleepTimer: ObservableObject {
         var isActive: Bool { self != .inactive }
     }
 
-    @Published private(set) var state: State = .inactive
+    private(set) var state: State = .inactive
 
-    var onDeadlineReached: (() -> Void)?
+    @ObservationIgnored var onDeadlineReached: (() -> Void)?
 
-    private var deadlineTask: Task<Void, Never>?
-    private var generation = 0
+    @ObservationIgnored private var deadlineTask: Task<Void, Never>?
+    @ObservationIgnored private var generation = 0
 
     func schedule(afterMinutes minutes: Int) {
         precondition(minutes > 0, "Sleep timer duration must be positive")

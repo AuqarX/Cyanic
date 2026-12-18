@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Combine
 
 struct LocalPlaylist: Codable, Hashable, Identifiable {
@@ -48,10 +49,11 @@ enum PlaylistImportError: LocalizedError {
 }
 
 @MainActor
-final class LocalPlaylistStore: ObservableObject {
+@Observable
+final class LocalPlaylistStore {
     static let shared = LocalPlaylistStore()
 
-    @Published private(set) var playlists: [LocalPlaylist] = []
+    private(set) var playlists: [LocalPlaylist] = []
     /// False until the persisted library has been decoded off the
     /// main actor. The store is touched while the root view is
     /// being built, and a mirrored library can hold thousands of
@@ -59,15 +61,15 @@ final class LocalPlaylistStore: ObservableObject {
     /// directly on the first frame. Views show a loading state
     /// while this is false; mutations force the load to finish
     /// synchronously first (see `ensureLoadedForMutation`).
-    @Published private(set) var isLoaded = false
+    private(set) var isLoaded = false
 
-    private let key = "moumusic.localPlaylists.v1"
-    private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private let key = "moumusic.localPlaylists.v1"
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
     /// Serial queue for encode + write so a mutation never pays
     /// the full-library JSON encode on the main actor.
-    private let persistQueue = DispatchQueue(label: "moumusic.localPlaylists.persist",
+    @ObservationIgnored private let persistQueue = DispatchQueue(label: "moumusic.localPlaylists.persist",
                                              qos: .utility)
-    private var persistGeneration = 0
+    @ObservationIgnored private var persistGeneration = 0
 
     private init() {
         loadTask = Task { [weak self] in

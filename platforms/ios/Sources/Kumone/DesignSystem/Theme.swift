@@ -207,8 +207,8 @@ private struct CompatGlassModifier: ViewModifier {
     let shape: AnyShape
     @AppStorage(AppAppearanceKeys.disableLiquid) private var disableLiquid = false
     #if os(iOS)
-    @ObservedObject private var wallpaper = BackgroundImageStore.shared
-    @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
+    private var wallpaper = BackgroundImageStore.shared
+    private var dynamicWallpaper = DynamicWallpaperStore.shared
     /// Flat tint only while the static wallpaper is the
     /// background actually shown: with the dynamic
     /// wallpaper enabled, the effective sync value is the
@@ -262,8 +262,8 @@ struct MouMaterialBackground<S: Shape>: ViewModifier {
     let material: Material
     let shape: S
     #if os(iOS)
-    @ObservedObject private var wallpaper = BackgroundImageStore.shared
-    @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
+    private var wallpaper = BackgroundImageStore.shared
+    private var dynamicWallpaper = DynamicWallpaperStore.shared
     /// Same effective-sync rule as `CompatGlassModifier`:
     /// flat only while the static wallpaper is shown.
     private var staticWallpaperShown: Bool {

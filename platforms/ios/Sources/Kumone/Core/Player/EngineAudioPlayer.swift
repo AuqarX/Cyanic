@@ -1,7 +1,7 @@
 #if os(iOS)
 import AVFoundation
-import Combine
 import Foundation
+import Observation
 
 /// AVAudioEngine decode-and-play chain used whenever realtime processing
 /// (ten-band EQ, channel balance, vocal separation) is active.
@@ -17,7 +17,7 @@ import Foundation
 /// Vocal separation and balance gains run as buffer-level DSP before
 /// scheduling (see `MoumusicEqualizer.applyEngineDSP`); the EQ itself is
 /// the `AVAudioUnitEQ` node, kept in sync with `MoumusicEqualizer` via
-/// Combine. The spectrum meter taps the main mixer.
+/// observation tracking. The spectrum meter taps the main mixer.
 ///
 /// Concurrency: the class is main-actor isolated for graph/state work;
 /// the decode pump runs on a serial queue and owns `PumpContext`
@@ -62,7 +62,6 @@ final class EngineAudioPlayer {
     private var graphConfigured = false
     private var graphSampleRate: Double = 0
     private var processingFormat: AVAudioFormat?
-    private var cancellables: Set<AnyCancellable> = []
     private var configurationObserver: NSObjectProtocol?
 
     private(set) var isPlaying = false
@@ -126,19 +125,7 @@ final class EngineAudioPlayer {
         }
         timePitchNode.pitch = 0
         applyEQ()
-        let equalizer = MoumusicEqualizer.shared
-        equalizer.$bandGains
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.applyEQ() }
-            .store(in: &cancellables)
-        equalizer.$preampGain
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.applyEQ() }
-            .store(in: &cancellables)
-        equalizer.$isEnabled
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.applyEQ() }
-            .store(in: &cancellables)
+        observeEqualizer()
         // The ObjC name is used verbatim so the raw value cannot drift
         // from the constant AVFoundation posts.
         configurationObserver = NotificationCenter.default.addObserver(
@@ -501,6 +488,25 @@ final class EngineAudioPlayer {
                 } else {
                     self.removeSpectrumTap()
                 }
+            }
+        }
+    }
+
+    /// MoumusicEqualizer 为 @Observable（#139）：旧三路
+    /// $publisher sink 改 withObservationTracking 续订，
+    /// 任一 EQ 输入将变时跳主线程 applyEQ（等价旧
+    /// receive(on: .main) 的主线程落点）。
+    private func observeEqualizer() {
+        withObservationTracking {
+            let equalizer = MoumusicEqualizer.shared
+            _ = equalizer.bandGains
+            _ = equalizer.preampGain
+            _ = equalizer.isEnabled
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.applyEQ()
+                self.observeEqualizer()
             }
         }
     }

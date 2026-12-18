@@ -391,10 +391,10 @@ enum TrackFavoriteAction {
 /// 按钮，命中区与 ••• 对齐。控件收起时点按只恢复控件不误触发。
 struct TrackFavoriteStarButton: View {
     @ObservedObject private var playback = PlaybackSnapshot.shared
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var account = AccountStore.shared
-    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
-    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
+    private var favorites = FavoritesStore.shared
+    private var account = AccountStore.shared
+    private var cloudFavorites = CloudFavoriteStore.shared
+    private var pendingSync = PendingFavoriteSyncStore.shared
     @State private var isToggling = false
 
     var onControlsInteraction: (() -> Void)? = nil
@@ -1162,7 +1162,7 @@ private struct ScrubberTimesView: View {
 #if os(iOS)
 /// 人声分离推子（竖版）：居中为原声，向上推偏人声，向下推偏伴奏。
 struct VocalSeparationControl: View {
-    @ObservedObject private var equalizer = MoumusicEqualizer.shared
+    private var equalizer = MoumusicEqualizer.shared
     @State private var isDragging = false
 
     private var steps: Int { equalizer.vocalSteps }

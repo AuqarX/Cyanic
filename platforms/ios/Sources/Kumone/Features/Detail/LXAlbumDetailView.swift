@@ -55,7 +55,7 @@ struct LXAlbumDetailView: View {
     let coverURL: String?
 
     @StateObject private var model = LXAlbumDetailViewModel()
-    @StateObject private var favorites = FavoritesStore.shared
+    @State private var favorites = FavoritesStore.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.dismiss) private var dismiss
     @State private var filter = ""

@@ -44,31 +44,31 @@ struct SettingsSheetView: View {
 #endif
 
 struct SettingsView: View {
-    @EnvironmentObject private var settings: SettingsManager
+    @Environment(SettingsManager.self) private var settings
     /// 播放器外观设置（背景/常亮/暂停缩小，#131）走 MeloX AppSettings，
     /// 与歌词设置同源；根（iOS IOSMainWindow / 设置 sheet，macOS App 根）
     /// 已注入 AppSettings.shared。
     @Environment(AppSettings.self) private var appSettings
     @Environment(PlayerService.self) private var player
-    @ObservedObject private var account = AccountStore.shared
+    private var account = AccountStore.shared
 #if os(iOS)
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var lxStore = LXSourceStore.shared
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
-    @ObservedObject private var backgroundStore = BackgroundImageStore.shared
-    @ObservedObject private var dynamicWallpaper = DynamicWallpaperStore.shared
+    @State private var lxStore = LXSourceStore.shared
+    @Environment(QQMusicSessionStore.self) private var qqMusic
+    @Bindable private var backgroundStore = BackgroundImageStore.shared
+    @Bindable private var dynamicWallpaper = DynamicWallpaperStore.shared
 #endif
     @State private var storageTotalText = ""
     @State private var showEqualizer = false
-    @ObservedObject private var equalizer = MoumusicEqualizer.shared
+    private var equalizer = MoumusicEqualizer.shared
 #if os(iOS)
     @State private var showSourceManager = false
     @State private var isImportingBackgroundFile = false
     @State private var backgroundFileTarget: WallpaperScheme = .light
     private enum WallpaperScheme { case light, dark }
     @State private var waterPhoto: PhotosPickerItem?
-    @ObservedObject private var logStore = DiagnosticLogStore.shared
-    @ObservedObject private var highRefresh = HighRefreshController.shared
+    private var logStore = DiagnosticLogStore.shared
+    @Bindable private var highRefresh = HighRefreshController.shared
     @AppStorage(AppAppearanceKeys.accent) private var accentRaw = AppAccent.red.rawValue
     @AppStorage(AppAppearanceKeys.disableLiquid) private var disableLiquid = false
     @AppStorage(AppAppearanceKeys.floatingEffects) private var floatingEffects = false
@@ -83,7 +83,7 @@ struct SettingsView: View {
     @AppStorage("moumusic.vipThirdPartyFallback") private var vipThirdPartyFallback = false
     @AppStorage("moumusic.fadeEnabled") private var fadeEnabled = true
 #endif
-    @StateObject private var backupStore = AppDataBackupManager.shared
+    @State private var backupStore = AppDataBackupManager.shared
     @State private var isExportingBackup = false
     @State private var isImportingBackup = false
     @State private var exportDocument: MoumusicBackupFileDocument?
@@ -198,7 +198,7 @@ struct SettingsView: View {
 
     /// 顶部账号行：跟随当前平台显示该平台的头像、昵称与平台名
     /// （与「我的」页账号区同源），点击进账号与平台页。
-    /// 各平台 session store 均为 ObservableObject，平台切换或
+    /// 各平台 session store 均为 @Observable，平台切换或
     /// 登录态变化时卡片即时刷新。
     private var accountRow: some View {
         NavigationLink(value: Destination.accountSync) {
@@ -576,7 +576,8 @@ struct SettingsView: View {
     // MARK: - 1. 播放器
 
     private var playbackAudioGroup: some View {
-        settingsGroupCard("播放与音频") {
+        @Bindable var settings = settings
+        return settingsGroupCard("播放与音频") {
             Picker("播放来源", selection: $settings.playbackSourceMode) {
                 ForEach(PlaybackSourceMode.allCases) { mode in
                     Text(mode.displayName).tag(mode)
@@ -730,7 +731,8 @@ struct SettingsView: View {
     /// 档位间吸附选择，当前网络那行带「当前网络」徽标；
     /// 「总是最高」打开时两行暂不生效。
     private var qualityTierGroup: some View {
-        settingsGroupCard("音质选择") {
+        @Bindable var settings = settings
+        return settingsGroupCard("音质选择") {
             Toggle("总是最高音质", isOn: $settings.alwaysHighestQuality)
                 .settingFeedback(of: settings.alwaysHighestQuality, name: "总是最高音质")
             Text("打开后不分网络，始终请求最高档位；歌曲或账号不支持时自动降级。")
@@ -826,6 +828,7 @@ struct SettingsView: View {
         // 与旧 @EnvironmentObject 的 $ 投影语义一致（写回触发
         // didSet 落盘与取消斜坡）。
         @Bindable var player = player
+        @Bindable var settings = settings
         return settingsGroupCard("播放行为") {
 #if os(iOS)
             Toggle("与其他音频同时播放", isOn: $mixWithOthers)
@@ -1223,7 +1226,8 @@ struct SettingsView: View {
     /// 锁屏封面统一由下面两个开关控制。
 #if os(iOS)
     private var lockScreenAppearanceGroup: some View {
-        MeloXSettingsCard(
+        @Bindable var settings = settings
+        return MeloXSettingsCard(
             title: "锁屏外观",
             footerText: "锁屏沉浸式封面只控制静态沉浸封面；锁屏动态封面单独开启即可生效，开启动态时优先显示动态封面。动态封面只影响锁屏与灵动岛展示，不会改变实际播放的音质。低电量模式下系统可能自动停用动态封面。"
         ) {
@@ -1347,7 +1351,8 @@ struct SettingsView: View {
     // MARK: - 4. 界面与应用
 
     private var pageAndTabBarGroup: some View {
-        settingsGroupCard("页面与标签栏") {
+        @Bindable var settings = settings
+        return settingsGroupCard("页面与标签栏") {
 #if os(iOS)
             if !hidesTabBarMinimizeToggle {
                 Toggle("滚动时收起底栏", isOn: $tabBarMinimizes)
@@ -1384,7 +1389,8 @@ struct SettingsView: View {
     }
 
     private var generalGroup: some View {
-        settingsGroupCard("通用") {
+        @Bindable var settings = settings
+        return settingsGroupCard("通用") {
             VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                 Text("主题").font(AppFont.font(.subheadline, weight: .semibold))
                 AppearancePicker(selection: $settings.appearance)
@@ -1400,7 +1406,7 @@ struct SettingsView: View {
                         Button {
                             let changed = accentRaw != accent.rawValue
                             accentRaw = accent.rawValue
-                            settings.objectWillChange.send()
+                            settings.accentRawValue = accent.rawValue
                             if changed {
                                 FeedbackCenter.shared.show("强调色已切换为\(accent.displayName)", kind: .success)
                             }
@@ -1576,11 +1582,10 @@ struct SettingsView: View {
         player.crossfadeDuration = 6
         settings.profileImmersiveBackground = true
         backupStore.automaticICloudBackup = true
-        settings.objectWillChange.send()
 
 #if os(iOS)
         accentRaw = AppAccent.red.rawValue
-        settings.objectWillChange.send()
+        settings.accentRawValue = AppAccent.red.rawValue
         disableLiquid = false
         floatingEffects = false
         AppFontStore.shared.clear()

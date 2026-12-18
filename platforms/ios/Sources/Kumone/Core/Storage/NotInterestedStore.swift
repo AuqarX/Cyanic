@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// 「减少建议」的本地记录（长按菜单统一轮）：用户在单曲/
 /// 专辑/歌单长按菜单里点「减少建议」后，实体记入本地
@@ -6,17 +7,18 @@ import Foundation
 /// 生成时过滤掉被记录的歌曲/歌手/歌单。纯本地记录，不
 /// 上报任何平台、不影响收藏与播放队列。
 @MainActor
-final class NotInterestedStore: ObservableObject {
+@Observable
+final class NotInterestedStore {
     static let shared = NotInterestedStore()
 
     /// 被减少建议的歌曲播放键（Track.playbackKey）。
-    @Published private(set) var trackKeys: Set<String>
+    private(set) var trackKeys: Set<String>
     /// 被减少建议的歌手名（归一化小写去空白）。
-    @Published private(set) var artistNames: Set<String>
+    private(set) var artistNames: Set<String>
     /// 被减少建议的歌单键（"平台rawValue|歌单id"）。
-    @Published private(set) var playlistKeys: Set<String>
+    private(set) var playlistKeys: Set<String>
     /// 被减少建议的专辑键（"平台rawValue|专辑id"）。
-    @Published private(set) var albumKeys: Set<String>
+    private(set) var albumKeys: Set<String>
 
     private enum Key {
         static let tracks = "notInterested.trackKeys"

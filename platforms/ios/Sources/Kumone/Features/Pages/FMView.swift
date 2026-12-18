@@ -8,7 +8,7 @@ struct FMView: View {
     @ObservedObject private var playback = PlaybackSnapshot.shared
     @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
-    @EnvironmentObject private var account: AccountStore
+    @Environment(AccountStore.self) private var account
     @Environment(\.openLogin) private var openLogin
     @Environment(\.colorScheme) private var colorScheme
 

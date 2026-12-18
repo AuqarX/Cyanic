@@ -7,9 +7,9 @@ struct MainWindow: View {
     @Environment(\.openWindow) private var openWindow
 #endif
     @ObservedObject private var playback = PlaybackSnapshot.shared
-    @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var settings: SettingsManager
-    @EnvironmentObject private var feedback: FeedbackCenter
+    @Environment(AccountStore.self) private var account
+    @Environment(SettingsManager.self) private var settings
+    @Environment(FeedbackCenter.self) private var feedback
 
     @State private var selection: SidebarItem = .home
     @State private var path = NavigationPath()

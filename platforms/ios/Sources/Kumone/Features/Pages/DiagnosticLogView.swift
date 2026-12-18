@@ -6,7 +6,7 @@ import UIKit
 /// 与运行记录条目列表（点开看单条详情），可导出当天
 /// 日志文件（分享），也可清空全部记录。
 struct DiagnosticLogView: View {
-    @ObservedObject private var logStore = DiagnosticLogStore.shared
+    private var logStore = DiagnosticLogStore.shared
     @State private var showsClearConfirmation = false
     @State private var files: [DiagnosticLogStore.LogFile] = []
 

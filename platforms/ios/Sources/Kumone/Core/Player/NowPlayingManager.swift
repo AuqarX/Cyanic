@@ -1,6 +1,6 @@
 import Foundation
 import MediaPlayer
-import Combine
+import Observation
 #if os(iOS)
 import UIKit
 #endif
@@ -22,7 +22,6 @@ final class NowPlayingManager {
     private var fullImage: UIImage?
     private var fullImageKey: String?
 
-    private var favoritesObservation: AnyCancellable?
     private var artworkGeneration = UUID()
     /// Dynamic-cover generation deferred by a background cache
     /// miss; completed on the foreground return.
@@ -58,11 +57,24 @@ final class NowPlayingManager {
 
     private init() {
         // 锁屏红心与星星同口径：官方喜欢索引优先，本地镜像兜底。
-        favoritesObservation = FavoritesStore.shared.$tracks
-            .combineLatest(CloudFavoriteStore.shared.$keys)
-            .sink { [weak self] _, _ in
-                self?.refreshLikeState()
+        // #139：两 Store 为 @Observable，旧 combineLatest sink 改
+        // withObservationTracking 续订；init 先刷一次等价旧
+        // combineLatest 的首发（两发布者订阅即发当前值）。
+        refreshLikeState()
+        observeFavorites()
+    }
+
+    private func observeFavorites() {
+        withObservationTracking {
+            _ = FavoritesStore.shared.tracks
+            _ = CloudFavoriteStore.shared.keys
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshLikeState()
+                self.observeFavorites()
             }
+        }
     }
 
     /// 当前歌曲的收藏态：与星星/行内红心共用统一判定

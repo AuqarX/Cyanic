@@ -285,9 +285,9 @@ struct PlaylistDetailView: View {
     var isToplist = false
 
     @StateObject private var model: PlaylistDetailViewModel
-    @StateObject private var favorites = FavoritesStore.shared
+    @State private var favorites = FavoritesStore.shared
     private var player: PlayerService { PlayerService.shared }
-    @EnvironmentObject private var account: AccountStore
+    @Environment(AccountStore.self) private var account
     @Environment(\.dismiss) private var dismiss
     @State private var isUpdatingSubscription = false
     @State private var previewImage: PreviewImage?

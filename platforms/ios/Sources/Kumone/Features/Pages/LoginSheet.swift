@@ -33,7 +33,7 @@ struct LoginSheet: View {
     @State private var smsMessage: String?
     @State private var cooldownTask: Task<Void, Never>?
 
-    @EnvironmentObject private var account: AccountStore
+    @Environment(AccountStore.self) private var account
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
 

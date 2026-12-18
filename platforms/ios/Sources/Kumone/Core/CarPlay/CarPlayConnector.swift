@@ -3,7 +3,6 @@
 
 #if os(iOS)
 import CarPlay
-import Combine
 import Observation
 import UIKit
 
@@ -24,7 +23,6 @@ public final class CarPlayConnector: NSObject {
     private var libraryTab: CPListTemplate?
 
     private var content = CarPlayContentStore()
-    private var cancellables: Set<AnyCancellable> = []
     private var playerObservationGeneration = 0
     private var lastObservedTrackID: Track.ID?
     private var loadTask: Task<Void, Never>?
@@ -47,28 +45,9 @@ public final class CarPlayConnector: NSObject {
     /// Called when the CarPlay scene connects. Builds the root template and kicks off data loading.
     public func didConnect(interfaceController: CPInterfaceController, window: CPWindow) {
         self.interfaceController = interfaceController
-        cancellables.removeAll()
 
         // Force PlayerService to initialize (sets up the audio session and remote commands).
         _ = PlayerService.shared
-
-        // Login / logout → rebuild every tab from scratch.
-        AccountStore.shared.$profile
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                self?.rebuildAllTabs()
-            }
-            .store(in: &cancellables)
-
-        // userPlaylists changes → only refresh the Library tab. (Also fires on logout when the list gets emptied.)
-        AccountStore.shared.$userPlaylists
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                self?.refreshLibraryTab()
-            }
-            .store(in: &cancellables)
 
         // PlayerService 状态观察（#139 @Observable 迁移）：
         // 旧 Combine $publisher sink 改 withObservationTracking
@@ -77,16 +56,8 @@ public final class CarPlayConnector: NSObject {
         // generation 在连接/断开时递增，过期重挂自动停。
         playerObservationGeneration += 1
         observePlayerState(generation: playerObservationGeneration)
-
-        // Local favorites changes (the player is source-agnostic) → keep the
-        // CarPlay Now Playing button in sync.
-        FavoritesStore.shared.$tracks
-            .sink { [weak self] _ in
-                guard let self,
-                      let track = PlayerService.shared.currentTrack else { return }
-                self.likeButton?.isSelected = FavoritesStore.shared.contains(track)
-            }
-            .store(in: &cancellables)
+        observeAccountState(generation: playerObservationGeneration)
+        observeFavorites(generation: playerObservationGeneration)
 
         // Configure the Now Playing buttons (persistent — live for the singleton's lifetime).
         configureNowPlayingButtons()
@@ -103,7 +74,6 @@ public final class CarPlayConnector: NSObject {
     /// Called when the CarPlay scene disconnects. Clears template references but doesn't stop playback.
     public func didDisconnect() {
         CPNowPlayingTemplate.shared.remove(self)
-        cancellables.removeAll()
         playerObservationGeneration += 1
         loadGeneration += 1
         loadTask?.cancel()
@@ -159,6 +129,75 @@ public final class CarPlayConnector: NSObject {
     /// 刷按钮+FM 页、随机/循环刷按钮、播放状态刷
     /// FM 页、切歌同步喜欢按钮选中态（id 守卫等价
     /// 旧 removeDuplicates(by: id)）。
+    /// AccountStore @Observable 状态观察（#139 批 2）：
+    /// 旧 $profile/$userPlaylists 的 dropFirst+
+    /// removeDuplicates 由「连接时记基线 + 变化时
+    /// 全等守卫」等价实现——登录/登出整表重建、
+    /// 歌单变化只刷资料库页（登出清空同样触发）。
+    private func observeAccountState(generation: Int) {
+        lastObservedProfile = AccountStore.shared.profile
+        lastObservedUserPlaylists = AccountStore.shared.userPlaylists
+        observeProfile(generation: generation)
+        observeUserPlaylists(generation: generation)
+    }
+
+    private var lastObservedProfile: UserProfile?
+    private var lastObservedUserPlaylists: [PlaylistSummary] = []
+
+    private func observeProfile(generation: Int) {
+        withObservationTracking {
+            _ = AccountStore.shared.profile
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.playerObservationGeneration == generation
+                else { return }
+                let profile = AccountStore.shared.profile
+                if profile != self.lastObservedProfile {
+                    self.lastObservedProfile = profile
+                    self.rebuildAllTabs()
+                }
+                self.observeProfile(generation: generation)
+            }
+        }
+    }
+
+    private func observeUserPlaylists(generation: Int) {
+        withObservationTracking {
+            _ = AccountStore.shared.userPlaylists
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.playerObservationGeneration == generation
+                else { return }
+                let playlists = AccountStore.shared.userPlaylists
+                if playlists != self.lastObservedUserPlaylists {
+                    self.lastObservedUserPlaylists = playlists
+                    self.refreshLibraryTab()
+                }
+                self.observeUserPlaylists(generation: generation)
+            }
+        }
+    }
+
+    /// Local favorites changes (the player is source-agnostic)
+    /// keep the CarPlay Now Playing button in sync.
+    private func observeFavorites(generation: Int) {
+        withObservationTracking {
+            _ = FavoritesStore.shared.tracks
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.playerObservationGeneration == generation
+                else { return }
+                if let track = PlayerService.shared.currentTrack {
+                    self.likeButton?.isSelected = FavoritesStore.shared.contains(track)
+                }
+                self.observeFavorites(generation: generation)
+            }
+        }
+    }
+
     private func observePlayerState(generation: Int) {
         observeFMMode(generation: generation)
         observeShuffleRepeat(generation: generation)

@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -45,25 +46,26 @@ struct FeedbackItem: Identifiable, Equatable {
 }
 
 @MainActor
-final class FeedbackCenter: ObservableObject {
+@Observable
+final class FeedbackCenter {
     static let shared = FeedbackCenter()
 
-    @Published private(set) var current: FeedbackItem?
-    private var dismissTask: Task<Void, Never>?
+    private(set) var current: FeedbackItem?
+    @ObservationIgnored private var dismissTask: Task<Void, Never>?
 
     /// 设置页批量变更（如恢复默认设置）期间置真，抑制
     /// 逐项设置反馈；批量变更结束由调用方复位。
     /// onChange 在批量赋值后的视图更新中才触发，复位
     /// 后保留 0.35 秒宽限窗（截止时间制），确保同批
     /// 联动反馈仍被抑制、不覆盖批量结果文案。
-    var settingFeedbackSuppressed = false {
+    @ObservationIgnored var settingFeedbackSuppressed = false {
         didSet {
             settingFeedbackSuppressionDeadline = settingFeedbackSuppressed
                 ? Date().addingTimeInterval(5)
                 : Date().addingTimeInterval(0.35)
         }
     }
-    private var settingFeedbackSuppressionDeadline: Date = .distantPast
+    @ObservationIgnored private var settingFeedbackSuppressionDeadline: Date = .distantPast
 
     /// 当前是否处于设置反馈抑制窗内（含复位宽限窗）。
     var isSettingFeedbackSuppressed: Bool {
@@ -73,9 +75,9 @@ final class FeedbackCenter: ObservableObject {
     /// 横幅在窗口坐标系中的 frame（iOS 反馈窗口命中
     /// 测试用）：横幅呈现时由 FeedbackBannerOverlay 经
     /// onGeometryChange 写入，无横幅时为 .zero。非
-    /// @Published——几何逐帧变化只供 hitTest 读取，
+    /// 追踪属性——几何逐帧变化只供 hitTest 读取，
     /// 不驱动视图重绘。
-    var bannerFrame: CGRect = .zero
+    @ObservationIgnored var bannerFrame: CGRect = .zero
 
     /// 呈现一条反馈：替换当前条并重置 3 秒计时。
     func show(_ message: String, kind: FeedbackKind = .info) {
@@ -231,7 +233,7 @@ struct FeedbackBannerView: View {
 /// FeedbackCenter.bannerFrame，供 iOS 窗口 hitTest
 /// 判定触摸穿透范围；无横幅时归零。
 struct FeedbackBannerOverlay: View {
-    @ObservedObject private var center = FeedbackCenter.shared
+    private var center = FeedbackCenter.shared
 
     var body: some View {
         Group {

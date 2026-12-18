@@ -81,15 +81,15 @@ struct NowPlayingView: View {
     /// 控件面 chrome，#137 续拆）。
     @ObservedObject var playback = PlaybackSnapshot.shared
     @ObservedObject var chrome = PlaybackChromeSnapshot.shared
-    @EnvironmentObject private var settings: SettingsManager
+    @Environment(SettingsManager.self) private var settings
     var player: PlayerService { PlayerService.shared }
     /// 播放器外观设置（背景样式/常亮/暂停缩小，#131）走 MeloX
     /// AppSettings 环境（根已注入），设置页改档即时生效。
     @Environment(AppSettings.self) var appSettings
     @Environment(\.scenePhase) var scenePhase
     #if os(iOS)
-    @ObservedObject var backgroundStore = BackgroundImageStore.shared
-    @ObservedObject var dynamicWallpaper = DynamicWallpaperStore.shared
+    var backgroundStore = BackgroundImageStore.shared
+    var dynamicWallpaper = DynamicWallpaperStore.shared
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
     #endif
@@ -401,7 +401,7 @@ struct NowPlayingView: View {
         }
         .background { Color.black.ignoresSafeArea() }
         .environment(PlayerService.shared)
-        .environmentObject(settings)
+        .environment(settings)
     }
 
     @ViewBuilder

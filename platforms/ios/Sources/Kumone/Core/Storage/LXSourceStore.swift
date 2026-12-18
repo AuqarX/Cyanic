@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import Observation
 import SwiftUI
 import UIKit
 
@@ -7,7 +8,8 @@ import UIKit
 /// user chooses the source file exported by LX Music or another compatible
 /// client, just like the upstream LX application.
 @MainActor
-final class LXSourceStore: ObservableObject {
+@Observable
+final class LXSourceStore {
     struct Source: Codable, Hashable, Identifiable {
         let id: String
         let name: String
@@ -23,10 +25,10 @@ final class LXSourceStore: ObservableObject {
 
     static let shared = LXSourceStore()
 
-    @Published private(set) var sources: [Source] = []
-    @Published private(set) var selectedID: String?
-    @Published private(set) var enabledIDs: [String] = []
-    @Published private(set) var lastImportCount = 0
+    private(set) var sources: [Source] = []
+    private(set) var selectedID: String?
+    private(set) var enabledIDs: [String] = []
+    private(set) var lastImportCount = 0
 
     var selectedSource: Source? {
         guard let selectedID else { return nil }
@@ -62,8 +64,8 @@ final class LXSourceStore: ObservableObject {
     /// 导入源数变贵）。解码落地前 sources 为空、
     /// 播放走官方源；一切变更入口先 ensureLoaded
     /// 同步补完，绝不在未加载态上落盘覆盖。
-    private var isLoaded = false
-    private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var isLoaded = false
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
 
     private init() {
         loadTask = Task { [weak self] in

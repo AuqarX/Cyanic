@@ -11,7 +11,7 @@ struct QQMusicQRCodeLoginSheet: View {
         case failed(String)
     }
 
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @Environment(QQMusicSessionStore.self) private var qqMusic
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var phase: Phase = .loading

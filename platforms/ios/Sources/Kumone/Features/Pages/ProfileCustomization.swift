@@ -1,31 +1,33 @@
 #if os(iOS)
 import PhotosUI
+import Observation
 import SwiftUI
 import UIKit
 
 /// Custom avatar and card background for the profile card on the 我的 page.
 @MainActor
-final class ProfileAppearanceStore: ObservableObject {
+@Observable
+final class ProfileAppearanceStore {
     static let shared = ProfileAppearanceStore()
 
-    @Published private(set) var avatar: UIImage?
-    @Published private(set) var background: UIImage?
+    private(set) var avatar: UIImage?
+    private(set) var background: UIImage?
     /// Album picture for the Moumusic ID card, with the framing the user chose.
-    @Published private(set) var cardBackground: UIImage?
-    @Published var cardZoom: Double = 1 {
+    private(set) var cardBackground: UIImage?
+    var cardZoom: Double = 1 {
         didSet { UserDefaults.standard.set(cardZoom, forKey: "\(scope).profile.card.zoom") }
     }
-    @Published var cardOffsetX: Double = 0 {
+    var cardOffsetX: Double = 0 {
         didSet { UserDefaults.standard.set(cardOffsetX, forKey: "\(scope).profile.card.x") }
     }
-    @Published var cardOffsetY: Double = 0 {
+    var cardOffsetY: Double = 0 {
         didSet { UserDefaults.standard.set(cardOffsetY, forKey: "\(scope).profile.card.y") }
     }
-    @Published var nickname: String = UserDefaults.standard.string(forKey: "moumusic.profile.nickname") ?? "" {
+    var nickname: String = UserDefaults.standard.string(forKey: "moumusic.profile.nickname") ?? "" {
         didSet { UserDefaults.standard.set(nickname.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "moumusic.profile.nickname") }
     }
 
-    private let scope: String
+    @ObservationIgnored private let scope: String
     var scopeName: String { scope }
     private static var platformStores: [String: ProfileAppearanceStore] = [:]
 
@@ -37,10 +39,10 @@ final class ProfileAppearanceStore: ObservableObject {
         return store
     }
 
-    @Published var cardBlur: Double = 0 {
+    var cardBlur: Double = 0 {
         didSet { UserDefaults.standard.set(cardBlur, forKey: "\(scope).profile.card.blur") }
     }
-    @Published var cardBackgroundHidden = false {
+    var cardBackgroundHidden = false {
         didSet { UserDefaults.standard.set(cardBackgroundHidden, forKey: "\(scope).profile.card.hidden") }
     }
 
@@ -150,7 +152,7 @@ struct ProfileCardBackgroundView: View {
 }
 
 struct ProfileCardBackgroundEditor: View {
-    @ObservedObject var store: ProfileAppearanceStore
+    @Bindable var store: ProfileAppearanceStore
     @Environment(\.dismiss) private var dismiss
     @State private var item: PhotosPickerItem?
 
@@ -304,7 +306,7 @@ private struct ProfileCardSample: Equatable {
 }
 
 private struct EditableProfileCardBackground: ViewModifier {
-    @ObservedObject var store: ProfileAppearanceStore
+    @Bindable var store: ProfileAppearanceStore
     var rendersBackground: Bool
     var cornerRadius: CGFloat
     var showsEditor: Bool

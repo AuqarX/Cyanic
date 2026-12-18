@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Combine
 import SwiftUI
 import UniformTypeIdentifiers
@@ -40,10 +41,11 @@ struct MoumusicBackupFileDocument: FileDocument {
 /// usable for a locally signed build; the app still enforces the small KVS
 /// payload limit and always keeps Files export as the lossless fallback.
 @MainActor
-final class AppDataBackupManager: ObservableObject {
+@Observable
+final class AppDataBackupManager {
     static let shared = AppDataBackupManager()
 
-    @Published var automaticICloudBackup: Bool {
+    var automaticICloudBackup: Bool {
         didSet {
             UserDefaults.standard.set(automaticICloudBackup, forKey: Self.automaticKey)
             if automaticICloudBackup {
@@ -54,9 +56,9 @@ final class AppDataBackupManager: ObservableObject {
             }
         }
     }
-    @Published private(set) var lastBackupDate: Date?
-    @Published private(set) var isICloudAvailable = false
-    @Published private(set) var statusMessage = ""
+    private(set) var lastBackupDate: Date?
+    private(set) var isICloudAvailable = false
+    private(set) var statusMessage = ""
 
     private static let automaticKey = "moumusic.backup.automaticICloud"
     private static let lastBackupKey = "moumusic.backup.lastICloudDate"
@@ -64,15 +66,15 @@ final class AppDataBackupManager: ObservableObject {
     private static let currentSchema = 1
     private static let maxKVSBytes = 900_000
 
-    private var backupTask: Task<Void, Never>?
-    private var defaultsObserver: NSObjectProtocol?
-    private var isWritingBackup = false
+    @ObservationIgnored private var backupTask: Task<Void, Never>?
+    @ObservationIgnored private var defaultsObserver: NSObjectProtocol?
+    @ObservationIgnored private var isWritingBackup = false
     /// 自动备份自己写入 `lastBackupDate` 时也会触发 UserDefaults 变更通知。
     /// 之前用一个只会被消费一次的布尔标记去忽略它，如果同一轮里来了多个通知，
     /// 标记会被提前吃掉，于是又排一次备份 → 再写 → 再通知，形成每 0.85 秒
     /// 一次的备份循环，设置页因此持续重绘并最终闪退。改成时间窗后，
     /// 自己写入产生的通知全部落在窗口内，循环被彻底打断。
-    private var ignoreDefaultsChangesUntil: Date = .distantPast
+    @ObservationIgnored private var ignoreDefaultsChangesUntil: Date = .distantPast
 
     private init() {
         automaticICloudBackup = UserDefaults.standard.object(forKey: Self.automaticKey) as? Bool ?? true

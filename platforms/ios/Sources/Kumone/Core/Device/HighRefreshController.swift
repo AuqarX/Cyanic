@@ -1,23 +1,25 @@
 #if os(iOS)
 import QuartzCore
+import Observation
 import SwiftUI
 import UIKit
 
 /// "强制 120Hz" switch. Off follows the system; on keeps a display link that
 /// requests the maximum frame rate while the app is in the foreground.
 @MainActor
-final class HighRefreshController: NSObject, ObservableObject {
+@Observable
+final class HighRefreshController: NSObject {
     static let shared = HighRefreshController()
     static let defaultsKey = "moumusic.forceHighRefresh"
 
-    @Published var isForced: Bool {
+    var isForced: Bool {
         didSet {
             UserDefaults.standard.set(isForced, forKey: Self.defaultsKey)
             apply()
         }
     }
 
-    private var link: CADisplayLink?
+    @ObservationIgnored private var link: CADisplayLink?
 
     private override init() {
         isForced = UserDefaults.standard.bool(forKey: Self.defaultsKey)

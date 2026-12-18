@@ -1,4 +1,5 @@
 import Accelerate
+import Observation
 import AVFoundation
 import Combine
 import Foundation
@@ -67,7 +68,8 @@ struct MoumusicEqualizerCustomPreset: Identifiable, Codable, Hashable {
 /// Persistent equalizer state and the real-time biquad processor used by the
 /// shared AudioSpectrum tap.  All audio-thread state is guarded by one lock;
 /// no SwiftUI view is involved in sample processing.
-final class MoumusicEqualizer: ObservableObject {
+@Observable
+final class MoumusicEqualizer {
     static let shared = MoumusicEqualizer()
 
     /// The live instance once something has actually created
@@ -130,38 +132,38 @@ final class MoumusicEqualizer: ObservableObject {
             name: Self.processingStateDidChangeNotification, object: self)
     }
 
-    @Published private(set) var isEnabled: Bool
-    @Published private(set) var bandGains: [Double]
-    @Published private(set) var selectedPreset: MoumusicEqualizerPreset
-    @Published private(set) var selectedCustomPresetName: String?
-    @Published private(set) var preampGain: Double
+    private(set) var isEnabled: Bool
+    private(set) var bandGains: [Double]
+    private(set) var selectedPreset: MoumusicEqualizerPreset
+    private(set) var selectedCustomPresetName: String?
+    private(set) var preampGain: Double
     /// -1 is full left, 0 is centered, 1 is full right. Independent of the EQ preset.
-    @Published private(set) var balance: Double
+    private(set) var balance: Double
     /// 人声分离推子：0 = 原声，正数偏人声，负数偏伴奏。
-    @Published private(set) var vocalSteps: Int
-    @Published private(set) var customPresets: [MoumusicEqualizerCustomPreset]
+    private(set) var vocalSteps: Int
+    private(set) var customPresets: [MoumusicEqualizerCustomPreset]
 
     static let vocalStepMaximum = 3
 
-    private let defaults = UserDefaults.standard
-    private let lock = NSLock()
-    private var processingEnabled = false
-    private var processingPreampLinear: Float = 1
+    @ObservationIgnored private let defaults = UserDefaults.standard
+    @ObservationIgnored private let lock = NSLock()
+    @ObservationIgnored private var processingEnabled = false
+    @ObservationIgnored private var processingPreampLinear: Float = 1
     /// True while every band gain and the preamp sit at 0 dB: the
     /// biquad cascade is then an identity, and both chains skip it
     /// outright instead of filtering every sample for nothing.
-    private var processingFlat = true
-    private var processingBalance: Float = 0
-    private var processingVocalSteps: Int = 0
-    private var processingFormatIsFloat32 = false
-    private var sampleRate: Double = 44_100
+    @ObservationIgnored private var processingFlat = true
+    @ObservationIgnored private var processingBalance: Float = 0
+    @ObservationIgnored private var processingVocalSteps: Int = 0
+    @ObservationIgnored private var processingFormatIsFloat32 = false
+    @ObservationIgnored private var sampleRate: Double = 44_100
     /// 伴奏模式用高通后的中置信号做抵消：保留低频鼓点，只压掉人声所在的频段。
-    private var vocalHPCoefficient: Float = 0.02
-    private var vocalHPState: Float = 0
-    private var vocalHPPreviousInput: Float = 0
-    private var coefficients: [MoumusicBiquad] = Array(repeating: .identity, count: 10)
-    private var filterStates: [MoumusicBiquadState] = Array(repeating: .zero, count: 80)
-    private var pendingPersistWorkItem: DispatchWorkItem?
+    @ObservationIgnored private var vocalHPCoefficient: Float = 0.02
+    @ObservationIgnored private var vocalHPState: Float = 0
+    @ObservationIgnored private var vocalHPPreviousInput: Float = 0
+    @ObservationIgnored private var coefficients: [MoumusicBiquad] = Array(repeating: .identity, count: 10)
+    @ObservationIgnored private var filterStates: [MoumusicBiquadState] = Array(repeating: .zero, count: 80)
+    @ObservationIgnored private var pendingPersistWorkItem: DispatchWorkItem?
 
     private static let enabledKey = "moumusic.equalizer.enabled"
     private static let gainsKey = "moumusic.equalizer.bandGains"

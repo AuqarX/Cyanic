@@ -12,12 +12,12 @@ import SwiftUI
 ///
 /// 平台跟随「我的」页平台球（进入时传入），页内也可切换。
 struct ListeningRankView: View {
-    @EnvironmentObject private var account: AccountStore
+    @Environment(AccountStore.self) private var account
     @ObservedObject private var playback = PlaybackSnapshot.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.openLogin) private var openLogin
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
+    private var favorites = FavoritesStore.shared
+    private var cloudFavorites = CloudFavoriteStore.shared
 
     @State private var platform: LXCatalogPlatform
     @State private var week = true

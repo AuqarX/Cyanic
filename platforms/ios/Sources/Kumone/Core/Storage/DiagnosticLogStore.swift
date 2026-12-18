@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -11,7 +12,8 @@ import UIKit
 /// stores messages supplied by the app rather than request headers, cookies,
 /// tokens, or raw provider responses.
 @MainActor
-final class DiagnosticLogStore: ObservableObject {
+@Observable
+final class DiagnosticLogStore {
     static let shared = DiagnosticLogStore()
 
     enum Level: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -39,28 +41,28 @@ final class DiagnosticLogStore: ObservableObject {
         let detail: String?
     }
 
-    @Published private(set) var entries: [Entry] = []
+    private(set) var entries: [Entry] = []
 
-    private let fileManager = FileManager.default
-    private let maxEntries = 500
+    @ObservationIgnored private let fileManager = FileManager.default
+    @ObservationIgnored private let maxEntries = 500
     /// 文本日志的串行后台写队列（性能治理，审计 #8）：
     /// append 只攒行进缓冲，格式化与 FileHandle 写都在
     /// 后台批量执行，滚动路径不再同步写文件。分享取
     /// 文件前经 currentLogFileURL 同步刷盘，不丢行。
-    private let textLogQueue = DispatchQueue(label: "moumusic.diagnostics.textlog", qos: .utility)
-    private var pendingTextEntries: [Entry] = []
-    private var textFlushTask: Task<Void, Never>?
+    @ObservationIgnored private let textLogQueue = DispatchQueue(label: "moumusic.diagnostics.textlog", qos: .utility)
+    @ObservationIgnored private var pendingTextEntries: [Entry] = []
+    @ObservationIgnored private var textFlushTask: Task<Void, Never>?
     /// JSON 全量落盘的合并任务：切歌突发十余次 append
     /// 此前每次都编码最多 500 条全量原子写。
-    private var persistTask: Task<Void, Never>?
+    @ObservationIgnored private var persistTask: Task<Void, Never>?
 
     /// 当前 tab 名（长时采样用）：由主窗口在切 tab
     /// 时写入，采样行据此标注退化发生时的页面；
     /// 初值与主窗口初始 tab（home）一致。
-    var currentTabName = "home"
+    @ObservationIgnored var currentTabName = "home"
 
-    private let launchDate = Date()
-    private var samplingTask: Task<Void, Never>?
+    @ObservationIgnored private let launchDate = Date()
+    @ObservationIgnored private var samplingTask: Task<Void, Never>?
 
     private init() {
         load()

@@ -217,9 +217,9 @@ struct LXPlaylistDetailView: View {
     let playlistID: String
 
     @StateObject private var model = LXPlaylistDetailViewModel()
-    @StateObject private var favorites = FavoritesStore.shared
+    @State private var favorites = FavoritesStore.shared
     private var player: PlayerService { PlayerService.shared }
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @Environment(QQMusicSessionStore.self) private var qqMusic
     @Environment(\.dismiss) private var dismiss
     @State private var filter = ""
     @State private var searchExpanded = false

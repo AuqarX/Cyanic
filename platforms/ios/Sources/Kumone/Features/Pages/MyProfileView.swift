@@ -7,14 +7,14 @@ import UIKit
 /// not a decorative replacement for Settings: every card opens the existing
 /// Moumusic feature and keeps the account/source separation intact.
 struct MyProfileView: View {
-    @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var settings: SettingsManager
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @Environment(AccountStore.self) private var account
+    @Environment(SettingsManager.self) private var settings
+    @Environment(QQMusicSessionStore.self) private var qqMusic
     @State private var showSettings = false
     @State private var showQQMusicLogin = false
     @State private var previewImage: PreviewImage?
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject private var appearance = ProfileAppearanceStore.shared
+    private var appearance = ProfileAppearanceStore.shared
     @State private var signedInTarget: SignedInTarget?
     /// Per-platform header counts loaded with the playlist APIs, so
     /// the header 歌单 number matches the account's real playlists.
@@ -25,10 +25,10 @@ struct MyProfileView: View {
 
     // MARK: - #123 A 个人主页式新增状态
 
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var localStore = LocalPlaylistStore.shared
+    private var favorites = FavoritesStore.shared
+    private var localStore = LocalPlaylistStore.shared
     @ObservedObject private var recent = PlaybackRecentSnapshot.shared
-    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
+    private var pendingSync = PendingFavoriteSyncStore.shared
     @Environment(\.openLogin) private var openLogin
     /// 沉浸背景明暗（ArtworkPalette 按封面真实平均亮度判定）：
     /// 驱动整页前景色自适应（colorScheme 环境翻转），
@@ -146,13 +146,13 @@ struct MyProfileView: View {
         }
         .sheet(isPresented: $showQQMusicLogin) {
             QQMusicLoginSheet()
-                .environmentObject(qqMusic)
+                .environment(qqMusic)
                 .environment(\.colorScheme, colorScheme)
         }
         .sheet(item: $signedInTarget) { target in
             switch target {
             case .qq:
-                PlatformAccountPage(platform: .tx).environmentObject(qqMusic)
+                PlatformAccountPage(platform: .tx).environment(qqMusic)
                     .environment(\.colorScheme, colorScheme)
             }
         }
@@ -1451,7 +1451,7 @@ private struct MyProfileImmersiveBackground: View {
 /// 点按进入，内容与原「我的」页内嵌报告同一份
 /// ListeningReportContent（本机听歌记录口径不变）。
 struct ListeningReportPage: View {
-    @ObservedObject private var stats = ListeningStatsStore.shared
+    private var stats = ListeningStatsStore.shared
 
     var body: some View {
         ScrollView {
@@ -1735,7 +1735,7 @@ private enum ListeningBlockSpan { case threeDays, week, month, custom }
 private struct ListeningReportContent: View {
     var horizontalPadding: CGFloat = 16
 
-    @ObservedObject private var stats = ListeningStatsStore.shared
+    private var stats = ListeningStatsStore.shared
     @State private var selectedDay: Int?
     @State private var blockSpan: ListeningBlockSpan = .week
     @State private var blockStart = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
@@ -1899,7 +1899,7 @@ private struct ListeningReportContent: View {
 /// Light/dark toggle. The change is revealed with a circle that grows from
 /// the button over a snapshot of the previous appearance.
 struct ThemeRevealButton: View {
-    @EnvironmentObject private var settings: SettingsManager
+    @Environment(SettingsManager.self) private var settings
     @Environment(\.colorScheme) private var colorScheme
     @State private var center: CGPoint = .zero
 

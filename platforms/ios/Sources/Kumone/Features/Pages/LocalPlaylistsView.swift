@@ -114,13 +114,13 @@ struct LikedSongsView: View {
         case notSignedIn
     }
 
-    @EnvironmentObject private var account: AccountStore
+    @Environment(AccountStore.self) private var account
     private var player: PlayerService { PlayerService.shared }
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @Environment(QQMusicSessionStore.self) private var qqMusic
     @Environment(\.openLogin) private var openLogin
 
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
+    private var favorites = FavoritesStore.shared
+    private var pendingSync = PendingFavoriteSyncStore.shared
     @State private var source: Source?
     @State private var tracksBySource: [Source: [Track]] = [:]
     /// 各平台官方「我喜欢」歌单的分享 ID（加载时捕获，
@@ -639,7 +639,7 @@ struct LikedSongsView: View {
 
 struct ImportPlaylistSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var store = LocalPlaylistStore.shared
+    @State private var store = LocalPlaylistStore.shared
     @State private var input = ""
     @State private var isImporting = false
     @State private var showFileImporter = false
@@ -758,7 +758,7 @@ struct ImportPlaylistSheet: View {
 struct LocalPlaylistDetailView: View {
     let playlistID: UUID
 
-    @StateObject private var store = LocalPlaylistStore.shared
+    @State private var store = LocalPlaylistStore.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.dismiss) private var dismiss
     @State private var showRename = false

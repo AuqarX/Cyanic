@@ -1,5 +1,6 @@
 #if os(iOS)
 import CommonCrypto
+import Observation
 import Combine
 import Foundation
 import JavaScriptCore
@@ -9,7 +10,8 @@ import UIKit
 /// iOS counterpart of LX Mobile's QuickJS bridge.  The provider script stays
 /// user supplied; this class only implements the LX 2.0 host protocol.
 @MainActor
-final class LXUserAPIService: ObservableObject {
+@Observable
+final class LXUserAPIService {
     struct ResolvedURL: Sendable {
         let url: URL
         /// The tier the stream is verified to play at: the
@@ -349,27 +351,27 @@ final class LXUserAPIService: ObservableObject {
     /// engine beyond this is evicted.
     private static let maxResidentEngines = 6
 
-    private let session: URLSession
+    @ObservationIgnored private let session: URLSession
     /// Confirmed probe answers per song / platform / tier, so opening the picker again does not re-request them.
-    private var qualityProbeCache: [String: (value: String, at: Date)] = [:]
-    private var engines: [String: SourceEngine] = [:]
+    @ObservationIgnored private var qualityProbeCache: [String: (value: String, at: Date)] = [:]
+    @ObservationIgnored private var engines: [String: SourceEngine] = [:]
     /// The primary (user-selected) engine, mirrored into the
     /// published capability state for the settings UI.
-    private var loadedID: String?
-    private var preloadScript: String?
-    private var resolveCache: [String: CachedResolve] = [:]
-    private var inFlightResolves: [String: InFlightResolve] = [:]
-    private var preResolveKeys: Set<String> = []
+    @ObservationIgnored private var loadedID: String?
+    @ObservationIgnored private var preloadScript: String?
+    @ObservationIgnored private var resolveCache: [String: CachedResolve] = [:]
+    @ObservationIgnored private var inFlightResolves: [String: InFlightResolve] = [:]
+    @ObservationIgnored private var preResolveKeys: Set<String> = []
     /// Catalogue matches per song/platform, so a cross-platform
     /// fallback does not re-search the same song every resolve.
-    private var matchCache: [String: (track: Track, at: Date)] = [:]
-    private var matchMissCache: [String: Date] = [:]
+    @ObservationIgnored private var matchCache: [String: (track: Track, at: Date)] = [:]
+    @ObservationIgnored private var matchMissCache: [String: Date] = [:]
     /// File tiers measured in the background after playback
     /// already started on a script label, keyed by URL. Applied
     /// when the resolve lands in the cache (or patched into
     /// the cached entry directly) so the badge's verified tier
     /// stays truthful.
-    private var lateMeasuredByURL: [String: String] = [:]
+    @ObservationIgnored private var lateMeasuredByURL: [String: String] = [:]
 
     /// 小字典条数上限（build130 长时退化治理）：探针/
     /// 匹配/迟测缓存只读时判 TTL 不淘汰，长时运行
@@ -383,17 +385,17 @@ final class LXUserAPIService: ObservableObject {
             cache[entry.key] = nil
         }
     }
-    @Published private(set) var capabilities: [String: [String]] = [:]
-    @Published private(set) var qualityCapabilities: [String: [String]] = [:]
-    @Published private(set) var statusMessage = "未加载音源"
+    private(set) var capabilities: [String: [String]] = [:]
+    private(set) var qualityCapabilities: [String: [String]] = [:]
+    private(set) var statusMessage = "未加载音源"
     /// Tiers the selected source declares for a platform it can serve (musicUrl). Checked whenever a source
     /// is loaded (switching sources, app launch) and remembered per source for the next launch.
-    @Published private(set) var sourceTierSupport: Set<String> = []
-    @Published private(set) var sourceSupportKnown = false
+    private(set) var sourceTierSupport: Set<String> = []
+    private(set) var sourceSupportKnown = false
     /// Update notices raised by source scripts (`updateAlert`),
     /// keyed by source id. Cleared when the script changes or
     /// the source is deleted.
-    @Published private(set) var sourceUpdateNotices: [String: LXSourceUpdateNotice] = [:]
+    private(set) var sourceUpdateNotices: [String: LXSourceUpdateNotice] = [:]
 
     /// A source script's `updateAlert` payload: the changelog
     /// text and, when the script provides one, the update link.
@@ -422,7 +424,7 @@ final class LXUserAPIService: ObservableObject {
         }
     }
 
-    private let preloadScriptBox = PreloadScriptBox()
+    @ObservationIgnored private let preloadScriptBox = PreloadScriptBox()
 
     private init() {
         let configuration = URLSessionConfiguration.ephemeral
@@ -494,7 +496,7 @@ final class LXUserAPIService: ObservableObject {
         }
     }
 
-    private var supportRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var supportRefreshTask: Task<Void, Never>?
 
     func loadSelectedSource() {
         load(LXSourceStore.shared.selectedSource)
@@ -579,7 +581,7 @@ final class LXUserAPIService: ObservableObject {
     /// unchanged, so remember the last fingerprint per source
     /// and reuse it while script + version compare equal
     /// (string equality is a memcmp, far cheaper than hashing).
-    private var fingerprintCache: [String: (script: String, version: String, fingerprint: String)] = [:]
+    @ObservationIgnored private var fingerprintCache: [String: (script: String, version: String, fingerprint: String)] = [:]
 
     private func fingerprint(for source: LXSourceStore.Source) -> String {
         if let cached = fingerprintCache[source.id],

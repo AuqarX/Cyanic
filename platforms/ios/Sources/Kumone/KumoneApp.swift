@@ -5,10 +5,10 @@ public struct KumoneApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     @State private var player = PlayerService.shared
-    @StateObject private var account = AccountStore.shared
-    @StateObject private var settings = SettingsManager.shared
-    @StateObject private var feedback = FeedbackCenter.shared
-    @StateObject private var favorites = FavoritesStore.shared
+    @State private var account = AccountStore.shared
+    @State private var settings = SettingsManager.shared
+    @State private var feedback = FeedbackCenter.shared
+    @State private var favorites = FavoritesStore.shared
 
     public init() {}
 
@@ -16,9 +16,9 @@ public struct KumoneApp: App {
         WindowGroup("Kumone", id: "main") {
             MainWindow()
                 .environment(player)
-                .environmentObject(account)
-                .environmentObject(settings)
-                .environmentObject(feedback)
+                .environment(account)
+                .environment(settings)
+                .environment(feedback)
                 // 与 iOS 根同口径注入 MeloX AppSettings（#131）：
                 // NowPlayingView/SettingsView 以 @Environment 读取
                 // 播放器外观设置，漏注入即环境缺失闪退。
@@ -82,8 +82,8 @@ public struct KumoneApp: App {
                 // 设置写 crossfade 两项）；Settings 场景此前漏注入，
                 // 点重置即环境缺失陷阱，本次迁移一并补齐。
                 .environment(player)
-                .environmentObject(account)
-                .environmentObject(settings)
+                .environment(account)
+                .environment(settings)
                 .environment(AppSettings.shared)
                 .tint(Theme.accent)
                 .preferredColorScheme(settings.appearance.colorScheme)

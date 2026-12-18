@@ -4,9 +4,9 @@ struct EchoAvatarButton: View {
     /// Stays under the 44pt bar height, so iOS keeps the proposed square.
     var size: CGFloat = 42
     @Environment(\.openProfile) private var openProfile
-    @EnvironmentObject private var account: AccountStore
+    @Environment(AccountStore.self) private var account
 #if os(iOS)
-    @ObservedObject private var appearance = ProfileAppearanceStore.shared
+    private var appearance = ProfileAppearanceStore.shared
 #endif
 
     var body: some View {

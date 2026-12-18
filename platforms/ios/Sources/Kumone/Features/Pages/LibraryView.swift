@@ -38,13 +38,13 @@ struct LibraryView: View {
     var isTabRoot: Bool = true
 
     @State private var segment: LibrarySegment = .playlists
-    @StateObject private var store = LocalPlaylistStore.shared
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
-    @StateObject private var downloads = DownloadManager.shared
-    @EnvironmentObject private var account: AccountStore
+    @State private var store = LocalPlaylistStore.shared
+    private var favorites = FavoritesStore.shared
+    private var cloudFavorites = CloudFavoriteStore.shared
+    @State private var downloads = DownloadManager.shared
+    @Environment(AccountStore.self) private var account
     @ObservedObject private var playback = PlaybackSnapshot.shared
-    @ObservedObject private var pendingSync = PendingFavoriteSyncStore.shared
+    private var pendingSync = PendingFavoriteSyncStore.shared
     private var player: PlayerService { PlayerService.shared }
     @State private var showImport = false
     @State private var showCreate = false
@@ -148,7 +148,7 @@ struct LibraryView: View {
         .onChange(of: artistSortRaw) { _, _ in refreshDerivedCaches() }
         .onChange(of: albumSortRaw) { _, _ in refreshDerivedCaches() }
         .onChange(of: downloadSortRaw) { _, _ in refreshDerivedCaches() }
-        .onReceive(pendingSync.objectWillChange) { _ in
+        .onChange(of: pendingSync.entries.map { "\($0.entityKey)|\($0.liked)" }) { _, _ in
             Task { @MainActor in refreshDerivedCaches() }
         }
         .onAppear {

@@ -6,7 +6,7 @@ import SwiftUI
 struct PlatformAccountPage: View {
     let platform: LXCatalogPlatform
 
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @Environment(QQMusicSessionStore.self) private var qqMusic
     @Environment(\.dismiss) private var dismiss
     @State private var showLogin = false
     /// 本页发起登录后武装：登录态翻转时才弹成功反馈。
@@ -77,7 +77,7 @@ struct PlatformAccountPage: View {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
             .sheet(isPresented: $showLogin) {
-                QQMusicLoginSheet().environmentObject(qqMusic)
+                QQMusicLoginSheet().environment(qqMusic)
             }
             // 登录成功反馈只在本页发起过登录时庆祝：冷启动
             // 会话恢复的翻转不误报。

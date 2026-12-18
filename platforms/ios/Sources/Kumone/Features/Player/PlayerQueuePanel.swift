@@ -10,8 +10,8 @@ struct CompactQueueContent: View {
     @ObservedObject private var queue = PlaybackQueueSnapshot.shared
     // F4-18：队列行红心指示与单曲行同源（本地收藏
     // + 云端镜像显示口径），父视图观察、行收快照值。
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
+    private var favorites = FavoritesStore.shared
+    private var cloudFavorites = CloudFavoriteStore.shared
     private var player: PlayerService { PlayerService.shared }
     @Environment(\.openPlayerDestinationAction) private var openDestinationAction
 

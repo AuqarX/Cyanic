@@ -92,7 +92,7 @@ struct PlatformCloudPlaylistsCard: View {
     var usesSettingsCardStyle = false
     var onRefresh: (() async -> Void)? = nil
 
-    @ObservedObject private var local = LocalPlaylistStore.shared
+    private var local = LocalPlaylistStore.shared
     @AppStorage private var lastSyncTime: Double
     @State private var showPicker = false
     @State private var isRefreshing = false
@@ -193,7 +193,7 @@ struct PlatformCloudPlaylistPicker: View {
     let sourceName: String
     let items: [CloudPlaylistItem]
 
-    @ObservedObject private var local = LocalPlaylistStore.shared
+    private var local = LocalPlaylistStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var selected = Set<String>()
     @State private var isImporting = false

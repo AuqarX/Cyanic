@@ -1,9 +1,11 @@
 import Foundation
+import Observation
 import Combine
 
 #if os(iOS) || os(macOS)
 @MainActor
-final class QQMusicSessionStore: ObservableObject {
+@Observable
+final class QQMusicSessionStore {
     static let shared = QQMusicSessionStore()
 
     enum SessionError: LocalizedError {
@@ -20,41 +22,41 @@ final class QQMusicSessionStore: ObservableObject {
         }
     }
 
-    @Published private(set) var isLoggedIn = false
-    @Published private(set) var profileName: String?
-    @Published private(set) var avatarURL: String?
+    private(set) var isLoggedIn = false
+    private(set) var profileName: String?
+    private(set) var avatarURL: String?
     /// nil until the membership lookup finishes (or when QQ does not answer).
-    @Published private(set) var isVIP: Bool?
-    @Published private(set) var level = 0
-    @Published private(set) var fans: Int?
-    @Published private(set) var follows: Int?
-    @Published private(set) var listenSongs: Int?
+    private(set) var isVIP: Bool?
+    private(set) var level = 0
+    private(set) var fans: Int?
+    private(set) var follows: Int?
+    private(set) var listenSongs: Int?
     /// Real membership tier label （豪华绿钻 / 绿钻）; nil when not a
     /// member or the tier lookup has not answered yet.
-    @Published private(set) var vipLabel: String?
-    @Published private(set) var profileError: String?
-    @Published private(set) var sessionRevision = 0
+    private(set) var vipLabel: String?
+    private(set) var profileError: String?
+    private(set) var sessionRevision = 0
 
     var cookie: String? { storedCookie }
 
-    private let keychainService = "com.moumusic.qqmusic.session"
-    private var storedCookie: String?
+    @ObservationIgnored private let keychainService = "com.moumusic.qqmusic.session"
+    @ObservationIgnored private var storedCookie: String?
     /// Single-flight musickey renewal plus its failure cooldown, so a
     /// rejected refresh is not retried on every collections load.
-    private var refreshTask: (id: UUID, task: Task<String?, Never>)?
-    private var refreshRetryAt: Date?
+    @ObservationIgnored private var refreshTask: (id: UUID, task: Task<String?, Never>)?
+    @ObservationIgnored private var refreshRetryAt: Date?
     /// Last successful renewal this launch. Renewal cannot mint an
     /// skey/p_skey (LoginServer only rotates the musickey), so a
     /// missing-skey session must not re-renew on every read.
-    private var lastRenewalAt: Date?
+    @ObservationIgnored private var lastRenewalAt: Date?
 
     /// Completes once the persisted cookie has been read back.
     /// Async entry points (`freshCookie`, `refreshProfile`) await
     /// it so playback never misses a session that is still being
     /// restored; synchronous readers simply see the signed-out
     /// state for the first moments after launch.
-    private var restoreTask: Task<Void, Never>?
-    private var profileRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var restoreTask: Task<Void, Never>?
+    @ObservationIgnored private var profileRefreshTask: Task<Void, Never>?
 
     private init() {
         // A Keychain value is only a persisted candidate.  Do not expose it

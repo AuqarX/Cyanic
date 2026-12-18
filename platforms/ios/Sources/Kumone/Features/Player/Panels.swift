@@ -151,8 +151,8 @@ struct QueuePanel: View {
     @ObservedObject private var playback = PlaybackSnapshot.shared
     @ObservedObject private var queue = PlaybackQueueSnapshot.shared
     // F4-18：队列行红心与播放页队列同源同口径。
-    @ObservedObject private var favorites = FavoritesStore.shared
-    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
+    private var favorites = FavoritesStore.shared
+    private var cloudFavorites = CloudFavoriteStore.shared
     private var player: PlayerService { PlayerService.shared }
 
     var body: some View {

@@ -1,22 +1,24 @@
 import Foundation
+import Observation
 import Combine
 
 /// 云端收藏索引：把各音乐平台账号里的歌单（「我喜欢的音乐」+ 自己收藏/创建的歌单）
 /// 以及已经同步到本地的平台歌单汇总成一组歌曲 key，供歌曲列表显示红心。
 /// 只用于界面标记，不参与播放。
 @MainActor
-final class CloudFavoriteStore: ObservableObject {
+@Observable
+final class CloudFavoriteStore {
     static let shared = CloudFavoriteStore()
 
-    @Published private(set) var keys: Set<String> = []
+    private(set) var keys: Set<String> = []
 
-    private let storageKey = "moumusic.cloudFavorites.v1"
-    private let refreshInterval: TimeInterval = 600
+    @ObservationIgnored private let storageKey = "moumusic.cloudFavorites.v1"
+    @ObservationIgnored private let refreshInterval: TimeInterval = 600
     /// 落盘防抖（build130）：keys 可达万级，原实现
     /// 每次 applyTrack 全量 Array(keys) 写 defaults
     /// （并触发备份观察者）；改为 500ms 合并后
     /// 后台写，内存 keys 始终为会话内事实源。
-    private var persistTask: Task<Void, Never>?
+    @ObservationIgnored private var persistTask: Task<Void, Never>?
 
     private func persistKeys() {
         persistTask?.cancel()
@@ -32,11 +34,11 @@ final class CloudFavoriteStore: ObservableObject {
             UserDefaults.standard.set(snapshot, forKey: key)
         }
     }
-    private var lastRefreshAt: Date?
-    private var isRefreshing = false
+    @ObservationIgnored private var lastRefreshAt: Date?
+    @ObservationIgnored private var isRefreshing = false
     /// 本次运行内已成功回读过的平台：星星状态只对这些平台
     /// 把 contains 当官方事实，未回读过的平台状态未知。
-    private var loadedPlatforms: Set<LXCatalogPlatform> = []
+    @ObservationIgnored private var loadedPlatforms: Set<LXCatalogPlatform> = []
 
     private init() {
         if let saved = UserDefaults.standard.stringArray(forKey: storageKey) {

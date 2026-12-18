@@ -28,9 +28,9 @@ private let sharedRelativeDateFormatter = RelativeDateTimeFormatter()
 /// Optional account page. Login is deliberately isolated from LX source
 /// management: it synchronises account metadata and listening history only.
 struct AccountSyncView: View {
-    @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
-    @StateObject private var syncStore = ListeningSyncStore.shared
+    @Environment(AccountStore.self) private var account
+    @Environment(QQMusicSessionStore.self) private var qqMusic
+    @State private var syncStore = ListeningSyncStore.shared
 
     @State private var showLogin = false
     @State private var showQQMusicLogin = false
@@ -135,7 +135,7 @@ struct AccountSyncView: View {
         }
         .sheet(isPresented: $showQQMusicLogin) {
             QQMusicLoginSheet()
-                .environmentObject(qqMusic)
+                .environment(qqMusic)
         }
         .confirmationDialog(
             "退出登录",
@@ -153,7 +153,7 @@ struct AccountSyncView: View {
         .sheet(isPresented: $showPlaylistPicker) {
             NavigationStack {
                 RemotePlaylistPickerView()
-                    .environmentObject(account)
+                    .environment(account)
             }
             .presentationDetents([.large])
         }
@@ -540,8 +540,8 @@ struct AccountSyncView: View {
 /// The source is intentionally provider-specific; an LX User API script does
 /// not provide a common account or playlist protocol for other platforms.
 struct RemotePlaylistPickerView: View {
-    @EnvironmentObject private var account: AccountStore
-    @StateObject private var localPlaylists = LocalPlaylistStore.shared
+    @Environment(AccountStore.self) private var account
+    @State private var localPlaylists = LocalPlaylistStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var selectedIDs = Set<Int>()
     @State private var isImporting = false
@@ -765,7 +765,7 @@ private struct AccountCloudPlatformSection: View {
 
     let kind: Kind
 
-    @EnvironmentObject private var qqMusic: QQMusicSessionStore
+    @Environment(QQMusicSessionStore.self) private var qqMusic
     @State private var items: [CloudPlaylistItem] = []
     @State private var isLoading = true
     @State private var loadFailed = false

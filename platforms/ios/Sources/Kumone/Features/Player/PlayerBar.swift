@@ -245,7 +245,7 @@ struct LikeButton: View {
     var size: CGFloat = 13
 
     @Environment(PlayerService.self) private var player
-    @ObservedObject private var favorites = FavoritesStore.shared
+    private var favorites = FavoritesStore.shared
 
     var body: some View {
         let track = player.currentTrack?.id == trackID ? player.currentTrack : nil

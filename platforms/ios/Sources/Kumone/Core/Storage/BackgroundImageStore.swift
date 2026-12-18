@@ -1,5 +1,6 @@
 #if os(iOS)
 import PhotosUI
+import Observation
 import CoreTransferable
 import SwiftUI
 import UIKit
@@ -9,21 +10,22 @@ import UniformTypeIdentifiers
 /// page. The image is normalized before it is stored so a camera original
 /// cannot become a multi-hundred-megabyte UserDefaults value.
 @MainActor
-final class BackgroundImageStore: ObservableObject {
+@Observable
+final class BackgroundImageStore {
     static let shared = BackgroundImageStore()
 
-    @Published var photoSelection: PhotosPickerItem?
-    @Published var darkPhotoSelection: PhotosPickerItem?
-    @Published private(set) var image: UIImage?
-    @Published private(set) var darkImage: UIImage?
-    @Published private(set) var isImporting = false
-    @Published var blurRadius: Double {
+    var photoSelection: PhotosPickerItem?
+    var darkPhotoSelection: PhotosPickerItem?
+    private(set) var image: UIImage?
+    private(set) var darkImage: UIImage?
+    private(set) var isImporting = false
+    var blurRadius: Double {
         didSet { UserDefaults.standard.set(blurRadius, forKey: Keys.blurRadius) }
     }
-    @Published var syncToPlayer: Bool {
+    var syncToPlayer: Bool {
         didSet { UserDefaults.standard.set(syncToPlayer, forKey: Keys.syncToPlayer) }
     }
-    @Published var syncToApp: Bool {
+    var syncToApp: Bool {
         didSet { UserDefaults.standard.set(syncToApp, forKey: Keys.syncToApp) }
     }
 
@@ -37,8 +39,8 @@ final class BackgroundImageStore: ObservableObject {
         static let syncToApp = "moumusic.background.syncApp.v1"
     }
 
-    private let fileName = "wallpaper.jpg"
-    private let darkFileName = "wallpaper-dark.jpg"
+    @ObservationIgnored private let fileName = "wallpaper.jpg"
+    @ObservationIgnored private let darkFileName = "wallpaper-dark.jpg"
 
     /// True while a wallpaper is shown behind the app: cards then use flat tints instead of
     /// blur / glass so the picture stays sharp (the 背景模糊 slider only blurs the picture itself).
@@ -55,8 +57,8 @@ final class BackgroundImageStore: ObservableObject {
     /// restore can never overwrite a wallpaper the user changed
     /// meanwhile (changing the light one must not drop the dark
     /// restore, and vice versa).
-    private var lightRestoreGeneration = 0
-    private var darkRestoreGeneration = 0
+    @ObservationIgnored private var lightRestoreGeneration = 0
+    @ObservationIgnored private var darkRestoreGeneration = 0
 
     private init() {
         photoSelection = nil

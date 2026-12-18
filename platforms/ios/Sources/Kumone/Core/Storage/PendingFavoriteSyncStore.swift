@@ -1,5 +1,5 @@
 import Foundation
-import Combine
+import Observation
 
 /// 收藏待同步队列：本地意图先落盘生效，官方同步失败的
 /// 增/删意图（曲目/歌手/专辑/歌单）持久化排队，下次
@@ -7,7 +7,8 @@ import Combine
 /// 意图优先（待删意图盖过官方镜像），官方回读不许覆盖
 /// 未同步的本地意图。
 @MainActor
-final class PendingFavoriteSyncStore: ObservableObject {
+@Observable
+final class PendingFavoriteSyncStore {
     static let shared = PendingFavoriteSyncStore()
 
     struct Entry: Codable {
@@ -32,7 +33,7 @@ final class PendingFavoriteSyncStore: ObservableObject {
         var entityKey: String { "\(kind)|\(source)|\(providerID)" }
     }
 
-    @Published private(set) var entries: [Entry] = [] {
+    private(set) var entries: [Entry] = [] {
         didSet { rebuildIntentIndex() }
     }
     /// O(1) 意图索引（性能治理，审计 #3）：entityKey 与
@@ -50,9 +51,8 @@ final class PendingFavoriteSyncStore: ObservableObject {
             uniquingKeysWith: { first, _ in first })
     }
 
-    private let storageKey = "moumusic.pendingFavoriteSync.v1"
-    private var retryingPlatforms: Set<LXCatalogPlatform> = []
-    private var cancellables: Set<AnyCancellable> = []
+    @ObservationIgnored private let storageKey = "moumusic.pendingFavoriteSync.v1"
+    @ObservationIgnored private var retryingPlatforms: Set<LXCatalogPlatform> = []
 
     /// 队列上限（build130 长时退化治理）：官方同步
     /// 持续失败时意图只进不出，封顶 2000 条、90 天
@@ -65,8 +65,8 @@ final class PendingFavoriteSyncStore: ObservableObject {
     /// 重试批量清除（build130）：retry 期间成功条目
     /// 先攒键、结束统一移除+落盘，避免每清一条就
     /// 发布一次、触发资料库派生缓存全量重算 N 次。
-    private var batchingClearDepth = 0
-    private var pendingClears: [(key: String, liked: Bool)] = []
+    @ObservationIgnored private var batchingClearDepth = 0
+    @ObservationIgnored private var pendingClears: [(key: String, liked: Bool)] = []
 
     /// Retry throttling (energy governance): a failing
     /// official endpoint must not be hammered by every
@@ -78,10 +78,10 @@ final class PendingFavoriteSyncStore: ObservableObject {
     private static let retryBatchLimit = 20
     private static let retryBackoffBase: TimeInterval = 60
     private static let retryBackoffCap: TimeInterval = 30 * 60
-    private var pendingBackoffs: [(key: String, liked: Bool, updatedAt: Date,
+    @ObservationIgnored private var pendingBackoffs: [(key: String, liked: Bool, updatedAt: Date,
                                     attemptCount: Int, nextRetryAt: Date)] = []
 
-    private var persistTask: Task<Void, Never>?
+    @ObservationIgnored private var persistTask: Task<Void, Never>?
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: storageKey),
@@ -96,15 +96,56 @@ final class PendingFavoriteSyncStore: ObservableObject {
             rebuildIntentIndex()
         }
         // 重新登录触发重试（QQ 登录态翻转、网易云资料到达）。
-        QQMusicSessionStore.shared.$isLoggedIn
-            .removeDuplicates()
-            .filter { $0 }
-            .sink { _ in Task { await PendingFavoriteSyncStore.shared.retry(platform: .tx, ignoreBackoff: true) } }
-            .store(in: &cancellables)
-        AccountStore.shared.$profile
-            .compactMap { $0 }
-            .sink { _ in Task { await PendingFavoriteSyncStore.shared.retry(platform: .wy, ignoreBackoff: true) } }
-            .store(in: &cancellables)
+        // #139：两 Store 为 @Observable，旧 $publisher sink 改
+        // withObservationTracking 续订；QQ 侧以「上次登录态」
+        // 守卫等价 removeDuplicates+filter(true)，网易云侧
+        // profile 非空即重试（等价 compactMap 后逐次触发）。
+        lastQQLoggedIn = QQMusicSessionStore.shared.isLoggedIn
+        // 首发等价（#139 批 2 复核 P2-2）：旧 sink 订阅即
+        // 发当前值，init 时已登录/profile 已到立即重试，
+        // 不等下一次变化。
+        if lastQQLoggedIn {
+            Task { await PendingFavoriteSyncStore.shared.retry(platform: .tx, ignoreBackoff: true) }
+        }
+        if AccountStore.shared.profile != nil {
+            Task { await PendingFavoriteSyncStore.shared.retry(platform: .wy, ignoreBackoff: true) }
+        }
+        observeQQLogin()
+        observeNeteaseProfile()
+    }
+
+    @ObservationIgnored private var lastQQLoggedIn = false
+
+    private func observeQQLogin() {
+        withObservationTracking {
+            _ = QQMusicSessionStore.shared.isLoggedIn
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let loggedIn = QQMusicSessionStore.shared.isLoggedIn
+                if loggedIn != self.lastQQLoggedIn {
+                    self.lastQQLoggedIn = loggedIn
+                    if loggedIn {
+                        Task { await PendingFavoriteSyncStore.shared.retry(platform: .tx, ignoreBackoff: true) }
+                    }
+                }
+                self.observeQQLogin()
+            }
+        }
+    }
+
+    private func observeNeteaseProfile() {
+        withObservationTracking {
+            _ = AccountStore.shared.profile
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if AccountStore.shared.profile != nil {
+                    Task { await PendingFavoriteSyncStore.shared.retry(platform: .wy, ignoreBackoff: true) }
+                }
+                self.observeNeteaseProfile()
+            }
+        }
     }
 
     // MARK: - 意图读写
