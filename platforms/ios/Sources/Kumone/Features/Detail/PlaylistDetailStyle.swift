@@ -46,10 +46,10 @@ struct ImmersiveCoverHero: View {
             cover
 
             VStack(spacing: 7) {
-                // build129 联动时序：标题连续形变收进
-                // 顶栏标题位（26→15pt，缩放比 0.577），
-                // 创建者与元数据在形变开始前淡出
-                // （240→175pt）。
+                // 三层联动第 3 层：标题全程 1:1 上移、
+                // 顶边到 112pt 后连续形变收进顶栏标题
+                // 位（26→15pt，缩放比 0.577），创建者
+                // 与元数据在形变完成前淡出（215→150pt）。
                 Text(title)
                     .font(AppFont.font(size: 26, weight: .bold))
                     .lineLimit(3)
@@ -71,7 +71,7 @@ struct ImmersiveCoverHero: View {
                                 .multilineTextAlignment(.center)
                         }
                     }
-                    .detailHeroFade(startY: 240, endY: 175, lift: 6)
+                    .detailHeroFade(startY: 215, endY: 150, lift: 4)
                 }
             }
             .frame(width: max(0, min(620, pageWidth) - 48))
@@ -121,12 +121,12 @@ struct ImmersiveCoverHero: View {
         // 连成一片，任何位置都没有分界线。
         .mask { coverMask }
         .contentShape(Rectangle())
-        // build128 滚动视差：上滑时封面慢速上移、缩小
-        // 并淡入固定背景，下拉过冲拉伸；标题与操作行
-        // 不参与变换（只动背景不动控件）。模糊层走
-        // 预烘焙变体（#138 P3），构图与清晰层同帧
-        // 同压罩同 mask。
-        .detailHeroParallax(coverURL: coverURL) { blurred in
+        // 三层联动第 2 层：上滑时封面以 80% 速度
+        // 上移、轻微收缩、模糊溶入常驻背景层，下拉
+        // 过冲底边锚放大；标题与操作行在第 3 层独立
+        // 运动，不参与本层变换。模糊层走预烘焙变体
+        // （#138 P3），构图与清晰层同帧同压罩同 mask。
+        .detailArtworkLayer(coverURL: coverURL) { blurred in
             ZStack {
                 Image(platformImage: blurred)
                     .resizable()
@@ -323,10 +323,10 @@ struct DetailActionRow: View {
         .frame(maxWidth: 430)
         .padding(.horizontal, Theme.Spacing.section)
         .frame(maxWidth: .infinity)
-        // build129 联动时序：操作行按位置淡出（顶边
-        // 300→215pt），进入顶栏区前全隐且禁点，
-        // 不与顶栏胶囊和列表行撞叠。
-        .detailHeroFade(startY: 300, endY: 215, lift: 10)
+        // 三层联动第 3 层：操作行按位置淡出（顶边
+        // 190→120pt），在撞顶栏前全隐且禁点，不与
+        // 顶栏胶囊和列表行撞叠。
+        .detailHeroFade(startY: 190, endY: 120, lift: 6)
     }
 
     @available(iOS 26.0, macOS 26.0, *)

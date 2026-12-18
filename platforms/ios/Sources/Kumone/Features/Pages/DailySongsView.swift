@@ -173,7 +173,7 @@ struct DailySongsView: View {
     /// 自研折叠标题（#138 C11）：落在系统导航栏行位
     /// （状态栏下方 44pt 行、与返回键同行居中），
     /// 字体/墨色/交叉淡化曲线与详情页 ArtistTopBar
-    /// 折叠标题同口径（15pt semibold、进度 45% 后
+    /// 折叠标题同口径（15pt semibold、进度 55% 后
     /// 开始、100% 完成）；上报自身全局中心，英雄
     /// 标题形变以此为落点，两标题同心交叉、任意
     /// 滚动位置只见一个标题。宿主 positionsTopBar
@@ -182,7 +182,7 @@ struct DailySongsView: View {
     @ViewBuilder
     private func collapsedTitle(progress: CGFloat, safeAreaTop: CGFloat) -> some View {
         #if os(iOS)
-        let t = min(max((progress - 0.45) / 0.55, 0), 1)
+        let t = min(max((progress - 0.55) / 0.45, 0), 1)
         let eased = t * t * (3 - 2 * t)
         let statusTop = statusBarInset ?? max(safeAreaTop - 44, 0)
         return Text("每日推荐")
@@ -224,11 +224,11 @@ struct DailySongsView: View {
                 metadataLine: metadataLine
             )
 
-            // build129 联动时序：分段条与操作行按位置
-            // 淡出（同详情页口径），进入系统导航栏区
+            // 三层联动第 3 层：分段条与操作行按位置
+            // 淡出（同详情页口径），在撞系统导航栏
             // 前消失，不与栏下内容撞叠。
             segmentBar
-                .detailHeroFade(startY: 300, endY: 215, lift: 10)
+                .detailHeroFade(startY: 190, endY: 120, lift: 6)
 
             DailyActionRow(
                 isShuffleMode: player.shuffleEnabled,
@@ -237,7 +237,7 @@ struct DailySongsView: View {
                 onPlay: { playAll() },
                 onDownload: { handleDownloadTap() }
             )
-            .detailHeroFade(startY: 300, endY: 215, lift: 10)
+            .detailHeroFade(startY: 190, endY: 120, lift: 6)
 
             DetailExpandableDescription(text: segmentDescription)
                 .frame(maxWidth: .infinity)
