@@ -299,7 +299,7 @@ final class EngineAudioPlayer {
         stopDeck(deck)
         deck.generation += 1
         let generation = deck.generation
-        if deck === primary { deck.mixer.outputVolume = 1 }
+        if deck === primary { deck.mixer.outputVolume = primaryHomeGain }
         deck.logLabel = logLabel
         deck.userRate = rate
         deck.tempoFactor = 1
@@ -552,6 +552,11 @@ final class EngineAudioPlayer {
         engine.mainMixerNode.outputVolume = gain
     }
 
+    /// Primary deck home gain (resident loudness gain,
+    /// B tier): fresh primary loads land here instead of
+    /// unity. PlayerService owns the value.
+    var primaryHomeGain: Float = 1
+
     /// Per-deck mixer gain (transition ramp owns these during an
     /// overlap; the primary deck returns to its home gain after).
     func setPrimaryDeckGain(_ value: Float) {
@@ -713,7 +718,8 @@ final class EngineAudioPlayer {
         let context = DeckRampContext(
             outgoingMixer: outgoing.mixer,
             incomingMixer: incoming.mixer,
-            start: clock.now - .seconds(preElapsed))
+            start: clock.now - .seconds(preElapsed),
+            startOutgoingGain: outgoing.mixer.outputVolume)
         let timer = DispatchSource.makeTimerSource(queue: rampQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(5))
         rampTimer = timer
@@ -722,7 +728,13 @@ final class EngineAudioPlayer {
             let elapsed = context.elapsedSeconds
             let fraction = duration > 0 ? min(elapsed / duration, 1) : 1
             let gains = TransitionPlanner.gains(fraction: fraction, curve: curve)
-            context.outgoingMixer.outputVolume = gains.outgoing * outgoingGainFactor
+            // The outgoing factor interpolates from the
+            // deck's current (home) gain to the plan's
+            // factor, so an extra-attenuation plan never
+            // steps the outgoing level at ramp start.
+            let outgoingFactorNow = context.startOutgoingGain
+                + (outgoingGainFactor - context.startOutgoingGain) * Float(fraction)
+            context.outgoingMixer.outputVolume = gains.outgoing * outgoingFactorNow
             context.incomingMixer.outputVolume = gains.incoming * incomingGain
             // Tempo/EQ updates hop to the main actor at 20 ms
             // cadence; gains stay on the 5 ms timer.
@@ -1240,13 +1252,17 @@ private final class DeckRampContext: @unchecked Sendable {
     let outgoingMixer: AVAudioMixerNode
     let incomingMixer: AVAudioMixerNode
     let start: ContinuousClock.Instant
+    /// Outgoing deck gain at ramp start (its home gain);
+    /// the plan's outgoing factor interpolates from here.
+    let startOutgoingGain: Float
     var lastSlowIndex = -1
 
     init(outgoingMixer: AVAudioMixerNode, incomingMixer: AVAudioMixerNode,
-         start: ContinuousClock.Instant) {
+         start: ContinuousClock.Instant, startOutgoingGain: Float) {
         self.outgoingMixer = outgoingMixer
         self.incomingMixer = incomingMixer
         self.start = start
+        self.startOutgoingGain = startOutgoingGain
     }
 
     var elapsedSeconds: TimeInterval {

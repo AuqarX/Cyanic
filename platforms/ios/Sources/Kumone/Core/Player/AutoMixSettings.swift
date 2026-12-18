@@ -103,6 +103,7 @@ final class AutoMixSettingsStore {
         static let fallback = "automix.fallback"
         static let fadeCurve = "automix.fadeCurve"
         static let prepareLeadSeconds = "automix.prepareLeadSeconds"
+        static let albumOrderNoTransition = "automix.albumOrderNoTransition"
     }
 
     static let transitionBarOptions = [4, 8, 12, 16]
@@ -150,6 +151,14 @@ final class AutoMixSettingsStore {
             UserDefaults.standard.set(prepareLeadSeconds, forKey: Key.prepareLeadSeconds)
         }
     }
+    /// Album-order playback skips transitions entirely
+    /// (the artist's sequencing wins).
+    var albumOrderNoTransition: Bool {
+        didSet {
+            UserDefaults.standard.set(
+                albumOrderNoTransition, forKey: Key.albumOrderNoTransition)
+        }
+    }
 
     private init() {
         let defaults = UserDefaults.standard
@@ -174,6 +183,8 @@ final class AutoMixSettingsStore {
             ?? .equalPower
         prepareLeadSeconds = min(max(
             defaults.object(forKey: Key.prepareLeadSeconds) as? Double ?? 90, 30), 180)
+        albumOrderNoTransition = defaults.object(
+            forKey: Key.albumOrderNoTransition) as? Bool ?? true
     }
 
     private static func clampedBars(_ value: Int, options: [Int], fallback: Int) -> Int {
@@ -193,6 +204,7 @@ final class AutoMixSettingsStore {
         fallback = .fixedCrossfade
         fadeCurve = .equalPower
         prepareLeadSeconds = 90
+        albumOrderNoTransition = true
     }
 
     /// Plain value snapshot for the planner (Sendable, no
@@ -210,6 +222,7 @@ final class AutoMixSettingsStore {
         let fallback: Fallback
         let fadeCurve: FadeCurve
         let prepareLeadSeconds: Double
+        let albumOrderNoTransition: Bool
     }
 
     var values: Values {
@@ -225,7 +238,8 @@ final class AutoMixSettingsStore {
             minConfidencePercent: minConfidencePercent,
             fallback: fallback,
             fadeCurve: fadeCurve,
-            prepareLeadSeconds: prepareLeadSeconds
+            prepareLeadSeconds: prepareLeadSeconds,
+            albumOrderNoTransition: albumOrderNoTransition
         )
     }
 }

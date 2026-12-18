@@ -121,7 +121,9 @@ struct AutoMixSettingsView: View {
             .settingFeedback(of: store.earlyEndBars, message: { (bars: Int) in
                 bars == 0 ? "上一首将播放到结尾" : "上一首提前 \(bars) 小节结束"
             })
-            caption("过渡在上一首结束前开始：先提前结束尾部，再用过渡长度的小节数完成重叠。")
+            Toggle("专辑顺序播放不过渡", isOn: $store.albumOrderNoTransition)
+                .settingFeedback(of: store.albumOrderNoTransition, name: "专辑顺序播放不过渡")
+            caption("过渡在上一首结束前开始：先提前结束尾部，再用过渡长度的小节数完成重叠。按专辑顺序连播时不做过渡，保留专辑本身的衔接。")
         }
     }
 

@@ -12,6 +12,12 @@ nonisolated struct BeatNetFeatures: Sendable {
     let midFrequencyRatios: [Float]
     let highFrequencyRatios: [Float]
     let spectralNovelty: [Float]
+    /// Per-frame chroma (12 pitch classes, C first),
+    /// frame-major: frameCount * 12 values, each frame
+    /// normalized to sum 1 (all-zero frames stay zero).
+    /// Folded from the linear band magnitudes for key
+    /// estimation (AutoMix B tier).
+    let chroma: [Float]
 }
 
 nonisolated enum BeatNetFeatureExtractorError: Error {
@@ -90,6 +96,10 @@ nonisolated final class BeatNetFeatureExtractor {
         var midFrequencyRatios = rawEnergy
         var highFrequencyRatios = rawEnergy
         var rawSpectralFlux = rawEnergy
+        var chroma = [Float](
+            repeating: 0,
+            count: Self.frameCount * 12
+        )
         var previousBands = [Float](
             repeating: 0,
             count: Self.bandCount
@@ -147,12 +157,24 @@ nonisolated final class BeatNetFeatureExtractor {
             var midBandCount = 0
             var highBandCount = 0
             var spectralFlux: Float = 0
+            let chromaOffset = frameIndex * 12
             for bandIndex in 0..<Self.bandCount {
                 var filteredMagnitude: Float = 0
                 for weightedBin in filters[bandIndex] {
                     filteredMagnitude +=
                         magnitudes[weightedBin.index]
                         * weightedBin.weight
+                }
+                // Chroma fold (B tier): linear magnitude into
+                // its pitch class. Bands below 110 Hz count
+                // less (bass fundamentals blur key estimation
+                // less than their harmonics help it).
+                let centerFrequency = filterCenterFrequencies[bandIndex]
+                if centerFrequency > 0, filteredMagnitude > 0 {
+                    let midi = 69 + 12 * log2(centerFrequency / 440)
+                    let pitchClass = ((Int(midi.rounded()) % 12) + 12) % 12
+                    chroma[chromaOffset + pitchClass] +=
+                        filteredMagnitude * (centerFrequency >= 110 ? 1 : 0.3)
                 }
                 let logarithmicMagnitude =
                     log10f(filteredMagnitude + 1)
@@ -208,6 +230,16 @@ nonisolated final class BeatNetFeatureExtractor {
                 frameIndex == 0
                 ? 0
                 : spectralFlux
+
+            var chromaSum: Float = 0
+            for pitchClass in 0..<12 {
+                chromaSum += chroma[chromaOffset + pitchClass]
+            }
+            if chromaSum > 0 {
+                for pitchClass in 0..<12 {
+                    chroma[chromaOffset + pitchClass] /= chromaSum
+                }
+            }
         }
 
         let normalizedEnergy =
@@ -229,7 +261,8 @@ nonisolated final class BeatNetFeatureExtractor {
                         rawSpectralFlux,
                     normalizedEnergy:
                         normalizedEnergy
-                )
+                ),
+            chroma: chroma
         )
     }
 

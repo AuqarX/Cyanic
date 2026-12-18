@@ -343,6 +343,15 @@ final class PlayerService {
     func setAutoMixEnabled(_ enabled: Bool) {
         AutoMixSettingsStore.shared.enabled = enabled
         if !enabled { cancelTransition() }
+        // Resident gain follows the switch: off returns
+        // the deck home to unity, on re-applies the
+        // current track's resident level when known.
+        updatePrimaryHomeGain(analysis: transitionOutgoingAnalysis)
+#if os(iOS)
+        if enabled, transitionOutgoingAnalysis == nil, let track = currentTrack {
+            applyCachedResidentGain(track: track)
+        }
+#endif
         // AutoMix needs the dual-deck engine chain; switching
         // it on mid-track moves the current song onto that
         // chain at the live position, switching it off moves
@@ -1073,7 +1082,7 @@ final class PlayerService {
         fadeTask?.cancel()
         // 过渡斜坡进行中时新条目以斜坡增益入场，不许
         // 重置为全音量冲掉斜坡（#96 双声冲顶根因）。
-        engine.volume = tailActivated ? transitionMainGain : 1
+        engine.volume = tailActivated ? transitionMainGain : primaryDeckHomeGain
         engine.replaceCurrentItem(with: item)
         observePlaybackFailure(track: track, item: item, url: url, generation: generation)
         attachSpectrumTap(to: item, asset: asset, generation: generation)
@@ -1128,6 +1137,7 @@ final class PlayerService {
 
     private func makeEnginePlayer() -> EngineAudioPlayer {
         let player = EngineAudioPlayer()
+        player.primaryHomeGain = primaryDeckHomeGain
         player.onEvent = { [weak self] event in
             guard let self else { return }
             switch event {
@@ -1547,6 +1557,20 @@ final class PlayerService {
         }
 #endif
         return engine.timeControlStatus == .playing
+    }
+
+    /// Resting gain of the active chain: unity for the
+    /// engine chain (its resident gain lives on the deck
+    /// mixer), the resident home gain for the AVPlayer
+    /// chain (B tier: the fallback chain carries the
+    /// resident normalization too, so a backend switch
+    /// does not jump in level).
+    private var chainRestingGain: Float {
+#if os(iOS)
+        return activeBackend == .engine ? 1 : primaryDeckHomeGain
+#else
+        return 1
+#endif
     }
 
     /// Fade gain of the active chain (1 = unity on iOS; the system owns
@@ -2264,7 +2288,7 @@ final class PlayerService {
             level: plannerCheck.passed == plannerCheck.total ? .info : .warning,
             category: "AutoMix 计划自检",
             message: "AutoMix 计划自检 \(plannerCheck.passed)/\(plannerCheck.total) 通过",
-            detail: "智能计划、入场重拍对齐、速度残差门、置信度回退、普通切歌、单 deck 淡化、淡化曲线、小节推导")
+            detail: "智能计划、入场重拍对齐、速度残差门、置信度回退、普通切歌、单 deck 淡化、淡化曲线、小节推导、调性门、乐句选点、静音尾、双向响度、专辑连播")
         let queueCheck = PlaybackQueuePlan.runSelfChecks()
         DiagnosticLogStore.shared.append(
             level: queueCheck.passed == queueCheck.total ? .info : .warning,
@@ -2591,15 +2615,17 @@ final class PlayerService {
         if Date() > fadeDeadline {
             if !isPlaying, backendIsAudiblyPlaying {
                 backendPause()
-                backendGain = 1
+                backendGain = chainRestingGain
                 // 暂停落定后以链的实际位置冻结歌词，避免停在淡出前的位置。
                 progress = livePlaybackTime
                 updateSystemLyric()
-            } else if isPlaying, backendGain < 0.99, !tailActivated {
+            } else if isPlaying, abs(backendGain - chainRestingGain) > 0.01, !tailActivated {
                 // An active transition ramp owns the gain;
                 // the self-heal must not pull the incoming
                 // deck to unity mid-overlap (review P1-1).
-                backendGain = 1
+                // The target is the chain's resting gain
+                // (resident level on the AVPlayer chain).
+                backendGain = chainRestingGain
             }
         }
 
@@ -3116,7 +3142,7 @@ final class PlayerService {
         fadeVolume(to: 0, duration: 0.25) { [weak self] in
             guard let self, !self.isPlaying else { return }
             self.backendPause()
-            self.backendGain = 1
+            self.backendGain = self.chainRestingGain
             // 淡出期间链还在走：暂停落定后以实际位置冻结歌词与进度，
             // 否则暂停状态下高亮停在淡出开始前的位置。
             self.progress = self.livePlaybackTime
@@ -3135,7 +3161,7 @@ final class PlayerService {
         isPlaying = true
         // 恢复播放时以当前链位置重锚歌词，避免用暂停前的旧锚点外推。
         refreshLyricsSync()
-        fadeVolume(to: 1, duration: 0.45)
+        fadeVolume(to: chainRestingGain, duration: 0.45)
     }
 
     func togglePlayPause() {
@@ -3179,7 +3205,7 @@ final class PlayerService {
         fadeVolume(to: 0, duration: 0.15) { [weak self] in
             guard let self else { return }
             self.advanceToNext(userInitiated: true)
-            self.fadeVolume(to: 1, duration: 0.3)
+            self.fadeVolume(to: self.chainRestingGain, duration: 0.3)
         }
     }
 
@@ -3198,7 +3224,7 @@ final class PlayerService {
             fadeVolume(to: 0, duration: 0.15) { [weak self] in
                 guard let self, self.currentIndex > 0 else { return }
                 self.startEffectivePosition(self.currentIndex - 1, autoAdvance: false)
-                self.fadeVolume(to: 1, duration: 0.3)
+                self.fadeVolume(to: self.chainRestingGain, duration: 0.3)
             }
             return
         }
@@ -3367,7 +3393,9 @@ final class PlayerService {
         // During a transition overlap the ramp owns the main
         // gain; a seek landing (repeat-one restart) must not
         // slam it back to unity over the outgoing tail.
-        if backendGain < 1, !tailActivated { backendGain = 1 }
+        if abs(backendGain - chainRestingGain) > 0.01, !tailActivated {
+            backendGain = chainRestingGain
+        }
 #if os(iOS)
         if activeBackend == .engine {
             if enginePlayer?.isPlaying == false { enginePlayer?.play() }
@@ -3930,6 +3958,11 @@ final class PlayerService {
     /// Primary deck gain outside a transition (unity in the
     /// A tier; the B tier's resident loudness gain replaces it).
     @ObservationIgnored private var primaryDeckHomeGain: Float = 1
+    /// Silent-tail allowance (seconds) from the current
+    /// track's cached analysis: widens the prepare window
+    /// so a long silent/faded tail cannot push the
+    /// transition trigger past the window (review P1-3).
+    @ObservationIgnored private var cachedTailAllowance: TimeInterval = 0
 
     private var engineTransitionActive: Bool {
         engineTransitionScheduled || engineTransitionAdopted
@@ -3958,14 +3991,16 @@ final class PlayerService {
                 outgoingDuration: duration,
                 incomingDuration: peekNextTrack()?.duration ?? 0,
                 settings: AutoMixSettingsStore.shared.values,
-                energyConstrained: autoMixEnergyConstrained)
+                energyConstrained: autoMixEnergyConstrained,
+                albumSegue: isAlbumSegue())
         }
         return TransitionPlanner.plan(
             outgoing: nil, incoming: nil,
             outgoingDuration: duration,
             incomingDuration: peekNextTrack()?.duration ?? 0,
             settings: AutoMixSettingsStore.shared.values,
-            energyConstrained: autoMixEnergyConstrained)
+            energyConstrained: autoMixEnergyConstrained,
+            albumSegue: isAlbumSegue())
     }
 
     /// Computes the transition plan from both tracks'
@@ -3975,7 +4010,10 @@ final class PlayerService {
     private func computeTransitionPlanIfNeeded() {
 #if os(iOS)
         let settings = AutoMixSettingsStore.shared.values
-        guard settings.enabled, settings.mode == .smart, !isFMMode,
+        // Fixed mode computes too: its plan carries the
+        // resident gains and the audible-end entry, which
+        // need both analyses (review P1-1).
+        guard settings.enabled, !isFMMode,
               transitionPlanGeneration != resolveGeneration,
               transitionPlanTask == nil,
               let outgoingTrack = currentTrack,
@@ -4008,12 +4046,16 @@ final class PlayerService {
                 outgoingDuration: self.duration,
                 incomingDuration: incomingTrack.duration,
                 settings: settings,
-                energyConstrained: self.autoMixEnergyConstrained)
+                energyConstrained: self.autoMixEnergyConstrained,
+                albumSegue: self.isAlbumSegue())
             self.transitionOutgoingAnalysis = outgoing
             self.transitionIncomingAnalysis = incoming
             self.transitionPlan = plan
             self.transitionPlanGeneration = generation
             self.transitionPlanTask = nil
+            // The outgoing analysis just landed: apply its
+            // resident gain for the rest of this track.
+            self.updatePrimaryHomeGain(analysis: outgoing)
             self.transitionLog("计划就绪", detail: plan.detail)
         }
 #endif
@@ -4339,7 +4381,19 @@ final class PlayerService {
             }
             return
         }
-        let overlap = min(plan.overlapSeconds, max(duration - entry, 0))
+        // Clamp against the audible end too: a late entry
+        // (missed plan point) must not ramp across the
+        // outgoing track's silent tail (review P1-3).
+        var overlap = min(plan.overlapSeconds,
+                          max(min(duration, plan.audibleEndSeconds) - entry, 0))
+        if overlap <= 0.5, position >= plan.audibleEndSeconds, remaining > 1.5 {
+            // Already past the audible end (uncached long
+            // silent tail, late deck): enter immediately
+            // with a short ramp instead of playing out the
+            // silence to the natural end.
+            entry = position + max(0.3, 0.45 * Double(playbackRate))
+            overlap = min(4, max(duration - entry, 0))
+        }
         guard overlap > 0.5 else {
             transitionBeganGeneration = resolveGeneration
             settleDeckBPreparation()
@@ -4477,10 +4531,10 @@ final class PlayerService {
             duration: engineTransitionOverlap,
             curve: plan.curve,
             incomingGain: plan.incomingGain,
-            outgoingGainFactor: 1,
+            outgoingGainFactor: plan.outgoingGainFactor,
             tempoMultiplier: plan.tempoMultiplier,
             tempoRampInSeconds: min(engineTransitionOverlap * 0.6, 6),
-            sweepDepth: 0) { [weak self] in
+            sweepDepth: plan.sweepDepth) { [weak self] in
             self?.finishEngineTransition()
         }
         enginePlayer.adoptSecondary()
@@ -4507,6 +4561,19 @@ final class PlayerService {
         transitionPlanTask = nil
         transitionPlan = nil
         transitionPlanGeneration = -1
+        // The adopted track's resident gain becomes the
+        // home the ramp finish eases to.
+        let adoptedHome = autoMixEnabled
+            ? TransitionPlanner.residentGain(analysis: transitionIncomingAnalysis)
+            : 1
+        let adoptedAnalysisMissing = transitionIncomingAnalysis == nil
+        cachedTailAllowance = transitionIncomingAnalysis.map {
+            min(max(track.duration - $0.effectiveEndSeconds, 0), 120)
+        } ?? 0
+        primaryDeckHomeGain = adoptedHome
+#if os(iOS)
+        enginePlayer?.primaryHomeGain = adoptedHome
+#endif
         transitionOutgoingAnalysis = nil
         transitionIncomingAnalysis = nil
         singleDeckFadeGeneration = -1
@@ -4591,6 +4658,14 @@ final class PlayerService {
 #endif
         resolveGeneration += 1
         let generation = resolveGeneration
+#if os(iOS)
+        // No incoming analysis rode the adoption (fixed
+        // mode before its plan landed): pull the resident
+        // gain from the disk tier instead of unity.
+        if adoptedAnalysisMissing {
+            applyCachedResidentGain(track: track)
+        }
+#endif
         isBuffering = false
 #if os(iOS)
         enginePlaybackEnded = false
@@ -4893,6 +4968,113 @@ final class PlayerService {
 #endif
         }
         transitionLog("过渡结束", detail: "双 deck 斜坡完成，旧 deck 已停，增益回主场")
+    }
+
+    /// Resident loudness home gain (B tier): the primary
+    /// deck's resting gain is the current track's resident
+    /// gain while AutoMix is on, unity otherwise. Updates
+    /// ease the deck when audible and not mid-transition.
+    private func updatePrimaryHomeGain(analysis: AutoMixTrackAnalysis?) {
+        let home = autoMixEnabled
+            ? TransitionPlanner.residentGain(analysis: analysis) : 1
+        primaryDeckHomeGain = home
+#if os(iOS)
+        enginePlayer?.primaryHomeGain = home
+        if activeBackend == .engine {
+            // An adopted overlap owns the deck gains until
+            // its finish eases to this home; every other
+            // state lands the home now (paused decks set
+            // directly so resume starts at the right level).
+            if !engineTransitionAdopted {
+                if isPlaying, !engineTransitionScheduled {
+                    easePrimaryDeckGainHome()
+                } else if !isPlaying {
+                    enginePlayer?.setPrimaryDeckGain(home)
+                }
+            }
+        } else if !tailActivated {
+            // AVPlayer chain: the resident gain rides the
+            // chain gain (review P1-7).
+            if isPlaying {
+                fadeVolume(to: home, duration: 0.3)
+            } else {
+                backendGain = home
+            }
+        }
+#endif
+    }
+
+    /// Track-start resident gain from the disk analysis
+    /// tier only (no decode at start); a miss leaves unity
+    /// until the prepare-window analysis lands.
+    private func applyCachedResidentGain(track: Track) {
+#if os(iOS)
+        guard autoMixEnabled else { return }
+        let generation = resolveGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            let cached = await BeatAnalysisService.shared.cachedAnalysis(
+                songKey: track.playbackKey, duration: track.duration)
+            guard generation == self.resolveGeneration,
+                  self.currentTrack?.playbackKey == track.playbackKey,
+                  let cached else { return }
+            self.cachedTailAllowance = min(
+                max(track.duration - cached.effectiveEndSeconds, 0), 120)
+            self.updatePrimaryHomeGain(analysis: cached)
+        }
+#endif
+    }
+
+    /// Album-order segue detection: sequential queue
+    /// order (no shuffle, no Play Next insertion at the
+    /// landing slot) with the incoming track continuing
+    /// the same album — by album play source, or by
+    /// matching album identity with adjacent track
+    /// numbers.
+    private func isAlbumSegue() -> Bool {
+        guard !shuffleEnabled, !isFMMode, repeatMode != .one,
+              let outgoing = currentTrack,
+              let incoming = peekNextTrack() else { return false }
+        let landingPosition = currentIndex + 1 < effectiveOrder.count
+            ? currentIndex + 1 : 0
+        guard effectiveOrder.indices.contains(landingPosition) else { return false }
+        // playNextIndices holds queue indices, not order
+        // positions.
+        if playNextIndices.contains(effectiveOrder[landingPosition]) { return false }
+        if case .album = source {
+            return trackNumbersAdjacent(outgoing: outgoing, incoming: incoming)
+        }
+        guard albumSegueKey(outgoing) != nil,
+              albumSegueKey(outgoing) == albumSegueKey(incoming) else { return false }
+        return trackNumbersAdjacent(outgoing: outgoing, incoming: incoming)
+    }
+
+    private func albumSegueKey(_ track: Track) -> String? {
+        let sourceKey = (track.source ?? track.sourceMetadata["source"] ?? "wy")
+            .lowercased()
+        if track.album.id > 0 { return "\(sourceKey)|id\(track.album.id)" }
+        if let mid = track.sourceMetadata["albumMid"] ?? track.sourceMetadata["albumId"],
+           !mid.isEmpty {
+            return "\(sourceKey)|mid\(mid)"
+        }
+        let name = track.album.name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !name.isEmpty else { return nil }
+        return "\(sourceKey)|name\(name)|\(track.artistNames.lowercased())"
+    }
+
+    private func trackNumbersAdjacent(outgoing: Track, incoming: Track) -> Bool {
+        guard outgoing.trackNo > 0, incoming.trackNo > 0 else {
+            // No track numbers: only the album play source
+            // (handled by the caller branch) proves order.
+            if case .album = source { return true }
+            return false
+        }
+        let sameDisc = (outgoing.disc ?? "") == (incoming.disc ?? "")
+        if sameDisc { return incoming.trackNo == outgoing.trackNo + 1 }
+        // Disc change: first track of a later disc.
+        return incoming.trackNo == 1 && outgoing.trackNo > 1
     }
 
     private func easePrimaryDeckGainHome() {
@@ -5454,10 +5636,10 @@ final class PlayerService {
             // and ease any loudness-compensation attenuation
             // back to unity instead of jumping.
             backendSetRate(playbackRate)
-            if backendGain < 1 {
-                fadeVolume(to: 1, duration: 0.8)
+            if abs(backendGain - chainRestingGain) > 0.01 {
+                fadeVolume(to: chainRestingGain, duration: 0.8)
             } else {
-                backendGain = 1
+                backendGain = chainRestingGain
             }
         }
         transitionLog("过渡结束", detail: String(
@@ -5474,7 +5656,7 @@ final class PlayerService {
         if singleDeckFadeGeneration == resolveGeneration {
             singleDeckFadeGeneration = -1
             fadeTask?.cancel()
-            if isPlaying { backendGain = 1 }
+            if isPlaying { backendGain = chainRestingGain }
         }
         settleEngineTransition(cancelled: true)
         guard transitionActive || transitionRampTask != nil
@@ -5705,6 +5887,7 @@ final class PlayerService {
         let dynamicBase = max(40, lastPrepareDuration * 2 + 12)
         let prepareWindow = autoMixEnabled
             ? max(dynamicBase, AutoMixSettingsStore.shared.prepareLeadSeconds, 65)
+                + cachedTailAllowance
             : dynamicBase
         if remaining <= prepareWindow {
             schedulePreResolveIfNeeded(remaining: remaining)
@@ -6294,6 +6477,14 @@ final class PlayerService {
         playbackWatchdog = nil
 #endif
         currentTrack = track
+        // Fresh track: the resident home gain resets to
+        // unity, then a disk-cached analysis (when one
+        // exists) eases it to this track's resident level.
+        primaryDeckHomeGain = 1
+        cachedTailAllowance = 0
+#if os(iOS)
+        enginePlayer?.primaryHomeGain = 1
+#endif
         if resumeAt == nil || !indexUnchanged {
             recordRecentTrack(track)
         }
@@ -6366,6 +6557,12 @@ final class PlayerService {
         AudioSpectrum.shared.beginPreparing()
         resolveGeneration += 1
         let generation = resolveGeneration
+#if os(iOS)
+        // Resident gain from the disk analysis tier (the
+        // generation guard inside needs the incremented
+        // value).
+        applyCachedResidentGain(track: track)
+#endif
         // Loading state from the moment the resolve starts: the
         // player shows buffering until the new item produces
         // audio (the position tick keeps it honest afterwards).
@@ -6448,7 +6645,7 @@ final class PlayerService {
         }
         // A pause fade still running from the previous track must not leave the gain low.
         fadeTask?.cancel()
-        engine.volume = tailActivated ? transitionMainGain : 1
+        engine.volume = tailActivated ? transitionMainGain : primaryDeckHomeGain
         // Entry gate (build126 audit): whatever path led here, a
         // standby probe for this asset must be detached before
         // the main chain mounts its own item, so the standby
@@ -6568,7 +6765,7 @@ final class PlayerService {
             // the entry fade-in must not fight it.
             if fadeEnabled, !tailActivated { engine.volume = 0 }
             engine.playImmediately(atRate: playbackRate)
-            if !tailActivated { fadeVolume(to: 1, duration: 0.6) }
+            if !tailActivated { fadeVolume(to: chainRestingGain, duration: 0.6) }
         }
         isPlaying = true
         // 条目就绪前排队的 seek 回调（无条目时 seek 记下的）在放声时执行完，

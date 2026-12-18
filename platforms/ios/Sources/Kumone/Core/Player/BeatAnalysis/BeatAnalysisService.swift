@@ -110,6 +110,18 @@ actor BeatAnalysisService {
         await trackAnalysis(songKey: songKey, sourceURL: sourceURL, duration: duration)
     }
 
+    /// Disk-tier lookup only (no decode, no download):
+    /// lets playback apply the resident loudness gain at
+    /// track start when a previous analysis exists.
+    func cachedAnalysis(
+        songKey: String,
+        duration: TimeInterval
+    ) async -> AutoMixTrackAnalysis? {
+        await AnalysisCacheStore.shared.load(
+            songKey: songKey,
+            durationMilliseconds: Int((max(duration, 0) * 1_000).rounded()))
+    }
+
     private func trackAnalysis(
         songKey: String,
         sourceURL: URL,
