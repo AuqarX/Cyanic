@@ -292,7 +292,7 @@ private struct DetailTopBarHostModifier<TopBar: View>: ViewModifier {
             }
             .onPreferenceChange(DetailHeroTitleRestingTopKey.self) { value in
                 guard let value else { return }
-                if abs((measuredHeroTitleTop ?? value) - value) > 0.5 {
+                if measuredHeroTitleTop == nil || abs(measuredHeroTitleTop! - value) > 0.5 {
                     measuredHeroTitleTop = value
                 }
             }
@@ -664,6 +664,12 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                     if baseline == nil { baseline = frame.minY }
                     if abs(height - frame.height) > 0.5 {
                         height = frame.height
+                        // 布局落定（封面加载、旋转）时重采
+                        // 基线：高度变化伴随的顶边位移不是
+                        // 滚动位移，基线须跟随新布局，否则
+                        // delta 带恒定偏移、过冲段被吃掉。
+                        baseline = frame.minY
+                        minY = frame.minY
                     }
                     if abs(width - frame.width) > 0.5 {
                         width = frame.width
@@ -681,7 +687,7 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                             max(storedMinY, baseline - height * 0.85),
                             baseline + height)
                     }
-                    if abs((minY ?? storedMinY) - storedMinY) > 0.5 {
+                    if minY == nil || abs(minY! - storedMinY) > 0.5 {
                         minY = storedMinY
                     }
                 }
@@ -838,7 +844,7 @@ private struct DetailHeroFadeModifier: ViewModifier {
                         storedScrollMinY = baseline
                             + (clampedScreenTop - baselineGlobalMinY)
                     }
-                    if abs((scrollMinY ?? storedScrollMinY) - storedScrollMinY) > 0.5 {
+                    if scrollMinY == nil || abs(scrollMinY! - storedScrollMinY) > 0.5 {
                         scrollMinY = storedScrollMinY
                     }
                 }
@@ -987,7 +993,7 @@ private struct DetailHeroTitleMorphModifier: ViewModifier {
                         storedScrollMinY = baseline
                             + (clampedScreenTop - baselineGlobalMinY)
                     }
-                    if abs((scrollMinY ?? storedScrollMinY) - storedScrollMinY) > 0.5 {
+                    if scrollMinY == nil || abs(scrollMinY! - storedScrollMinY) > 0.5 {
                         scrollMinY = storedScrollMinY
                     }
                     if abs(height - sample.height) > 0.5 {
