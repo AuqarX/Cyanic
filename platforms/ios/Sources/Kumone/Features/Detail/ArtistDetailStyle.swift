@@ -557,15 +557,15 @@ extension UIImage.Orientation {
 /// 封面子树（图层变换），页面 body 与曲目列表不随
 /// 滚动帧重算；背景层已 drawingGroup 栅格化，不重绘。
 /// 联动口径（用户定版 + Apple Music 官方录屏量测
-/// 2026-12-19）：下拉过冲顶边钉定连续放大（斜率
-/// 1.12/图高、封顶 1.35，静止时原大小）；上滑封
-/// 面以内容 80% 速度上移并随模糊进度轻微收缩
-/// （下限 0.82）；模糊由标题行程驱动，标题走完
-/// 静止位到顶栏行程约 42% 后起糊、约 55% 时全
-/// 糊（量测：滚动 171pt 时高频带比开始下降、
-/// 199pt 时贴底）；封面底边升入顶栏区
-/// （390→270pt）时溶入渐变，标题与封面都出视线
-/// 后纯渐变主导。
+/// 2026-12-19）：下拉过冲绕屏幕 67pt 锚点连续放
+/// 大（斜率 1.07/图高、封顶 1.35，静止时原大
+/// 小）；上滑封面两段式视差（滚动 68pt 内与内
+/// 容 1:1、其后以 72% 增量速度上移）且不收缩；
+/// 模糊由标题行程驱动，标题走完静止位到顶栏行
+/// 程约 42% 后起糊、约 55% 时全糊（量测：滚动
+/// 171pt 时高频带比开始下降、199pt 时贴底）；
+/// 滚动 183→244pt 封面溶入渐变，其后纯渐变主
+/// 导（溶入在封面底边出视线前完成）。
 private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
     /// 预烘焙封面身份（#138 P3）：nil 时恒走降采样
     /// 实时模糊（无封面英雄区）。
@@ -670,23 +670,14 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
         return smooth((scrollDistance - travel * 0.42) / (travel * 0.13))
     }
 
-    /// 封面底边屏幕位置：顶边屏幕位（全局基线 +
-    /// 滚动增量 + 视差补偿）加缩放后图高。溶入与
-    /// 它绑定：底边升到 390pt 起溶、270pt 时溶完
-    /// （量测：溶入在滚动约 180–320pt 内完成，与
-    /// 标题形变完成时点对齐），标题与封面都出视
-    /// 线后纯渐变。
-    private var bottomScreenY: CGFloat {
-        let anchorY: CGFloat = delta > 0 ? 67 : 0
-        return baselineGlobalMinY + delta + offsetY
-            + anchorY + (height - anchorY) * scale
-    }
-
+    /// 溶入进度（滚动驱动，量测）：滚动 183pt
+    /// 起溶、244pt 时封面完全溶掉（模板相关降
+    /// 至底噪），其后纯渐变主导；溶入在封面底
+    /// 边出视线前完成，与官方一致。过冲与静止
+    /// 时滚动量为 0、不溶入。
     private var fadeProgress: CGFloat {
-        // 几何未落定（首帧）不溶入：底边位置无基线
-        // 时按静止处理，避免首帧封面闪没。
-        guard height > 0, baseline != nil else { return 0 }
-        return smooth((390 - bottomScreenY) / 120)
+        guard height > 0 else { return 0 }
+        return smooth((scrollDistance - 183) / 61)
     }
 
     private var scale: CGFloat {
@@ -698,11 +689,9 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
             // 1.35；静止时 delta = 0、原大小。
             return 1 + min(delta / max(height, 1), 0.33) * 1.07
         }
-        // 上滑收缩与模糊同步：量测中封面缩放比在
-        // 起糊点仍约 0.99、全糊时约 0.84，收缩随
-        // 模糊进度走，下限 0.82 后溶入接管。
-        guard height > 0 else { return 1 }
-        return 1 - 0.18 * blurProgress
+        // 上滑不收缩（量测：封面缩放恒 1.00，
+        // 字高全程不变）；溶入由透明度接管。
+        return 1
     }
 
     private var offsetY: CGFloat {
@@ -714,11 +703,14 @@ private struct DetailArtworkLayerModifier<BlurredContent: View>: ViewModifier {
             return -delta
         }
         if reduceMotion { return 0 }
-        // 视差补偿 0.20：封面以内容 80% 速度移动；
-        // 溶入完成（底边到 270pt）后补偿封顶，
-        // 不再增长。
+        // 视差两段式（量测）：滚动 ≤68pt 时封面
+        // 与内容 1:1 上移（图层顶边抵达屏顶
+        // 前）；其后封面以内容 72% 的增量速度上
+        // 移（补偿 28%），补偿封顶图高 30%。累
+        // 计比与量测一致（滚动 244pt 时封面移
+        // 195pt）。
         guard delta < 0 else { return 0 }
-        return min(scrollDistance * 0.20, height * 0.30)
+        return min(max(0, (scrollDistance - 68) * 0.28), height * 0.30)
     }
 
     /// 缩放锚点：上滑顶锚（底边加速上升溶入）；
