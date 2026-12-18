@@ -380,10 +380,15 @@ private struct CodaChainStatusDot: View {
     var isChecking = false
     let accessibilityLabel: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        // The timeline is paused unless the dot is breathing.
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isPulsing)) { context in
+        // The timeline is paused unless the dot is
+        // breathing. Heat fix H08: 10 fps is plenty
+        // for an 8 pt opacity pulse (1.5 s period),
+        // and the pulse now also stops off-active —
+        // checks can run with the page backgrounded.
+        TimelineView(.animation(minimumInterval: 1.0 / 10, paused: !isPulsing || scenePhase != .active)) { context in
             Circle()
                 .fill(color)
                 .frame(width: 8, height: 8)

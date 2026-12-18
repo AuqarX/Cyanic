@@ -204,7 +204,10 @@ struct NowPlayingAppleMusicBackground: View {
         if needsAudioSpectrum || renderQuality == .high {
             return 0.85 / 60.0
         }
-        return 0.85 / 30.0
+        // Heat fix H16: the default tier's drift is
+        // slow enough that 20 fps is visually identical
+        // to 30; spectrum/high tiers keep 60 above.
+        return 0.85 / 20.0
     }
 
     private var resolvedRenderPixelLimit: CGFloat? {

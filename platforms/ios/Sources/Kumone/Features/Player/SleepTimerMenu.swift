@@ -35,8 +35,15 @@ struct SleepTimerMenu: View {
                 }
             }
         } label: {
-            // Re-evaluated every second so the remaining time counts down on screen.
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
+            // Heat fix H07: only a running countdown
+            // needs the 1 s timeline; inactive and
+            // end-of-track states render statically
+            // instead of re-evaluating every second.
+            if case .countdown = sleepTimer.state {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Label(menuTitle, systemImage: "timer.circle.fill")
+                }
+            } else {
                 Label(menuTitle, systemImage: sleepTimer.state.isActive ? "timer.circle.fill" : "timer")
             }
         }

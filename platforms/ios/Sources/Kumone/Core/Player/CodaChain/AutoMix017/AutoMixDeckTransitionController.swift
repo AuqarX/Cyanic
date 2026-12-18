@@ -125,6 +125,21 @@ final class AutoMixDeckTransitionController {
             || activeTransition != nil
     }
 
+    /// Track-seconds until the prepared transition's start
+    /// point (plan start minus seam compensation), or nil
+    /// when nothing is prepared. The engine clock sleeps
+    /// until just before this instead of polling at 10 Hz
+    /// for the whole song (heat fix H01).
+    var secondsUntilPreparedStart: TimeInterval? {
+        guard activeTransition == nil, let preparedTransition,
+              let seconds = activeDeck.currentPlaybackTime else {
+            return nil
+        }
+        return preparedTransition.plan.outgoingStartTime
+            - preparedTransition.seamCompensation
+            - seconds
+    }
+
     private var standbyDeckIndex: Int {
         activeDeckIndex == 0 ? 1 : 0
     }

@@ -130,19 +130,26 @@ final class CodaChainQueuePrefetcher {
     /// rule follows the music cache's own policy: a
     /// metered path may fill in the foreground (the user
     /// can see the trade), never in the background.
+    /// Heat fix H29: a serious/critical thermal state
+    /// also pauses prefetch — filling the cache ahead
+    /// is exactly the work that can wait for the
+    /// device to cool.
     nonisolated static func permits(connected: Bool, expensive: Bool,
                                     constrained: Bool, lowPower: Bool,
+                                    thermallyThrottled: Bool,
                                     inBackground: Bool) -> Bool {
-        guard connected, !lowPower else { return false }
+        guard connected, !lowPower, !thermallyThrottled else { return false }
         if (expensive || constrained), inBackground { return false }
         return true
     }
 
     private var permitsNow: Bool {
-        Self.permits(
+        let thermal = ProcessInfo.processInfo.thermalState
+        return Self.permits(
             connected: pathConnected, expensive: pathExpensive,
             constrained: pathConstrained,
             lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            thermallyThrottled: thermal == .serious || thermal == .critical,
             inBackground: UIApplication.shared.applicationState == .background)
     }
 
@@ -170,7 +177,16 @@ final class CodaChainQueuePrefetcher {
         let released = self.held && !held
         self.held = held
         if next == request {
-            if released, let next, worker == nil, !windowStopped, !held {
+            // Restart a worker that stopped on a permit
+            // gate (held release, or thermal/low-power
+            // recovery — H29): update() arrives about
+            // once a second from the playback drive, so
+            // recovery resumes the window promptly.
+            if let next, worker == nil, !windowStopped, !held,
+               released || permitsNow,
+               limits.window(next.upcoming).contains(where: {
+                   !visitedKeys.contains($0.playbackKey)
+               }) {
                 startWorker(next)
             }
             return
@@ -281,9 +297,18 @@ final class CodaChainQueuePrefetcher {
                 windowBytes += cached
                 continue
             }
-            guard isCurrent(ticket), permitsNow else { return }
+            // A permit that closed mid-track (thermal,
+            // H29) un-visits the track so the resumed
+            // window retries it instead of skipping it.
+            guard isCurrent(ticket), permitsNow else {
+                visitedKeys.remove(track.playbackKey)
+                return
+            }
             guard let source = await resolve(track, quality: request.quality) else { continue }
-            guard isCurrent(ticket), permitsNow else { return }
+            guard isCurrent(ticket), permitsNow else {
+                visitedKeys.remove(track.playbackKey)
+                return
+            }
             do {
                 let stored = try await store(source, track: track, quality: request.quality)
                 guard isCurrent(ticket) else { return }

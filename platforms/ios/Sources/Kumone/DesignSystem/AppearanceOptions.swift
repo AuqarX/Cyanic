@@ -78,17 +78,23 @@ struct FloatingEffectOverlay: View {
     private let orbs: [Orb] = FloatingEffectOverlay.makeOrbs()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var thermalState =
+        ProcessInfo.processInfo.thermalState
 
     var body: some View {
-        // 退到后台 / 开启减弱动态时停止重绘：这层是全屏 30fps 的模糊圆，
-        // 一直跑着是待机耗电的大头。
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0,
+        // 退到后台 / 开启减弱动态时停止重绘：这层是全屏模糊圆，
+        // 一直跑着是待机耗电的大头。发热治理 H09：光晕
+        // 漂移速度仅 0.10–0.22 rad/s，15fps 与 30fps
+        // 无感差别；serious 热状态再降 10fps。
+        TimelineView(.animation(minimumInterval: thermalState == .serious
+                                    || thermalState == .critical
+                                    ? 1.0 / 10.0 : 1.0 / 15.0,
                                 paused: scenePhase != .active || reduceMotion)) { timeline in
             let time = timeline.date.timeIntervalSinceReferenceDate
             GeometryReader { proxy in
                 ForEach(orbs) { orb in
                     // 径向渐变替代实时模糊（Coda 借鉴 #4）：
-                    // 30fps 时间线驱动的光晕不再逐帧滤波，
+                    // 时间线驱动的光晕不再逐帧滤波，
                     // 渐变衰减与半径 18 模糊视觉等效。
                     Circle()
                         .fill(RadialGradient(
@@ -103,6 +109,13 @@ struct FloatingEffectOverlay: View {
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: ProcessInfo.thermalStateDidChangeNotification
+            )
+        ) { _ in
+            thermalState = ProcessInfo.processInfo.thermalState
+        }
     }
 
     private func position(for orb: Orb, in size: CGSize, time: TimeInterval) -> CGPoint {

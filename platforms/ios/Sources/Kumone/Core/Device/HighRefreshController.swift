@@ -46,7 +46,15 @@ final class HighRefreshController: NSObject {
               ProcessInfo.processInfo.thermalState != .critical else { return }
         let proxy = DisplayLinkProxy()
         let newLink = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick))
-        newLink.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        // Heat fix H02: a serious thermal state caps
+        // the forced rate at 60 Hz instead of holding
+        // 120 Hz against a hot device (the thermal
+        // observer above re-applies on every change).
+        if ProcessInfo.processInfo.thermalState == .serious {
+            newLink.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        } else {
+            newLink.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        }
         newLink.add(to: .main, forMode: .common)
         link = newLink
     }

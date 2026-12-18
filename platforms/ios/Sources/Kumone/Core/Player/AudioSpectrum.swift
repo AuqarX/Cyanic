@@ -204,6 +204,24 @@ final class AudioSpectrum {
         feedBox.set(store)
     }
 
+    /// The engine feed closure, built once and reused
+    /// across tap install/remove cycles (heat fix H13):
+    /// the chain installs it only while analysis is
+    /// enabled and removes it (`sampleSink = nil`) when
+    /// the gate closes, so the mixer tap truly uninstalls
+    /// instead of waking the render thread ~43×/s to
+    /// discover the gate is shut. The closure writes
+    /// through `feedBox`, so reuse across cycles keeps
+    /// following the per-track store swaps.
+    private var cachedEngineFeed: (@Sendable (AVAudioPCMBuffer) -> Void)?
+
+    func engineTapFeed() -> @Sendable (AVAudioPCMBuffer) -> Void {
+        if let cachedEngineFeed { return cachedEngineFeed }
+        let feed = makeEngineTapFeed()
+        cachedEngineFeed = feed
+        return feed
+    }
+
     /// Engine-chain twin of `makeAudioMix`: hands the AVAudioEngine mixer
     /// tap a feed closure and marks the track tapped. The closure writes
     /// through `feedBox`, so it always lands in the current track's
@@ -337,6 +355,13 @@ private final class SpectrumStore: @unchecked Sendable {
     private let mono: UnsafeMutablePointer<Float>
     private let ring: UnsafeMutablePointer<Float>
     private var ringFill = 0
+    /// Frames seen since the last FFT ran (heat fix
+    /// H14): analysis runs on the latest 512-sample
+    /// block at most 30×/s instead of every block of
+    /// every buffer (~86 FFT/s); the accumulated frame
+    /// count feeds `analyze` as its elapsed time so the
+    /// envelope/window time constants stay calibrated.
+    private var framesSinceFFT = 0
     private let realp: UnsafeMutablePointer<Float>
     private let imagp: UnsafeMutablePointer<Float>
     private let magnitudes: UnsafeMutablePointer<Float>
@@ -485,6 +510,7 @@ private final class SpectrumStore: @unchecked Sendable {
             windowLoDB[i] = band.floorDB
         }
         ringFill = 0
+        framesSinceFFT = 0
         liveFlag.pointee = 0
     }
 
@@ -659,30 +685,43 @@ private final class SpectrumStore: @unchecked Sendable {
         guard fftEnabled else { return }
         let available = Int(buffer.frameLength)
         let n = Self.fftSize
-        var offset = 0
-        while offset + n <= available {
-            if buffer.format.isInterleaved, bufferChannelCount >= 2 {
-                // Interleaved float has a single channel pointer; mix
-                // the first two channels out of the stride.
-                let base = channels[0].advanced(by: offset * bufferChannelCount)
-                vDSP_vadd(base, vDSP_Stride(bufferChannelCount),
-                          base.advanced(by: 1), vDSP_Stride(bufferChannelCount),
-                          ring, 1, vDSP_Length(n))
-                var half: Float = 0.5
-                vDSP_vsmul(ring, 1, &half, ring, 1, vDSP_Length(n))
-            } else if bufferChannelCount >= 2 {
-                vDSP_vadd(channels[0].advanced(by: offset), 1,
-                          channels[1].advanced(by: offset), 1,
-                          ring, 1, vDSP_Length(n))
-                var half: Float = 0.5
-                vDSP_vsmul(ring, 1, &half, ring, 1, vDSP_Length(n))
-            } else {
-                memcpy(ring, channels[0].advanced(by: offset),
-                       n * MemoryLayout<Float>.size)
-            }
-            analyze(blockFrames: n)
-            offset += n
+        // H14: analyze only the latest block, at most
+        // 30×/s. The bars render at 30 fps, so per-block
+        // FFTs (~86/s) bought nothing visible; the
+        // envelope advances by the accumulated frames
+        // instead, keeping its time constants exact.
+        framesSinceFFT += available
+        guard available >= n,
+              framesSinceFFT >= fftFrameInterval else { return }
+        let elapsedFrames = framesSinceFFT
+        framesSinceFFT = 0
+        let offset = available - n
+        if buffer.format.isInterleaved, bufferChannelCount >= 2 {
+            // Interleaved float has a single channel pointer; mix
+            // the first two channels out of the stride.
+            let base = channels[0].advanced(by: offset * bufferChannelCount)
+            vDSP_vadd(base, vDSP_Stride(bufferChannelCount),
+                      base.advanced(by: 1), vDSP_Stride(bufferChannelCount),
+                      ring, 1, vDSP_Length(n))
+            var half: Float = 0.5
+            vDSP_vsmul(ring, 1, &half, ring, 1, vDSP_Length(n))
+        } else if bufferChannelCount >= 2 {
+            vDSP_vadd(channels[0].advanced(by: offset), 1,
+                      channels[1].advanced(by: offset), 1,
+                      ring, 1, vDSP_Length(n))
+            var half: Float = 0.5
+            vDSP_vsmul(ring, 1, &half, ring, 1, vDSP_Length(n))
+        } else {
+            memcpy(ring, channels[0].advanced(by: offset),
+                   n * MemoryLayout<Float>.size)
         }
+        analyze(blockFrames: elapsedFrames)
+    }
+
+    /// Frames between FFT runs at the current sample
+    /// rate (30 FFT/s cap, H14).
+    private var fftFrameInterval: Int {
+        max(Int(sampleRate / 30), Self.fftSize)
     }
 
     /// Re-resolves band bins for the engine graph's sample rate (the tap
@@ -732,25 +771,33 @@ private final class SpectrumStore: @unchecked Sendable {
             : min(frames, floatCount)
         guard available > 0 else { return }
 
-        // Walk the whole buffer in FFT-sized blocks. The tap can hand us far more
-        // than one window at a time; analyzing only the first block would drop
-        // most of the audio and — because the envelope advances once per call —
-        // stretch every time constant by however many blocks went unread.
-        var offset = 0
-        while offset + n <= available {
-            if isInterleaved, channelCount > 1 {
-                let base = src.advanced(by: offset * channelCount)
-                vDSP_vadd(base, vDSP_Stride(channelCount),
-                          base.advanced(by: 1), vDSP_Stride(channelCount),
-                          ring, 1, vDSP_Length(n))
-                var half: Float = 0.5
-                vDSP_vsmul(ring, 1, &half, ring, 1, vDSP_Length(n))
-            } else {
-                memcpy(ring, src.advanced(by: offset), n * MemoryLayout<Float>.size)
-            }
-            analyze(blockFrames: n)
-            offset += n
+        // H14: analyze only the latest block, at most
+        // 30×/s (the bars render at 30 fps). The tap can
+        // hand us far more than one window at a time;
+        // analyzing only the first block would drop most
+        // of the audio and stretch every time constant
+        // by however many blocks went unread — so the
+        // envelope instead advances by the accumulated
+        // frame count, keeping its time constants exact
+        // while the FFT itself runs on the freshest
+        // samples.
+        framesSinceFFT += available
+        guard available >= n,
+              framesSinceFFT >= fftFrameInterval else { return }
+        let elapsedFrames = framesSinceFFT
+        framesSinceFFT = 0
+        let offset = available - n
+        if isInterleaved, channelCount > 1 {
+            let base = src.advanced(by: offset * channelCount)
+            vDSP_vadd(base, vDSP_Stride(channelCount),
+                      base.advanced(by: 1), vDSP_Stride(channelCount),
+                      ring, 1, vDSP_Length(n))
+            var half: Float = 0.5
+            vDSP_vsmul(ring, 1, &half, ring, 1, vDSP_Length(n))
+        } else {
+            memcpy(ring, src.advanced(by: offset), n * MemoryLayout<Float>.size)
         }
+        analyze(blockFrames: elapsedFrames)
     }
 
     /// One FFT over `ring`, folded into the published levels.

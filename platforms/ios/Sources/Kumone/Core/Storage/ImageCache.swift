@@ -51,6 +51,27 @@ final class CacheKeyMemo: @unchecked Sendable {
     }
 }
 
+/// URL 声明尺寸备忘（发热治理 H40）：bucket() 此前
+/// 每请求对 URL 全串跑两轮正则；声明尺寸只由 URL
+/// 决定，按全串备忘（含未声明的 0 哨兵）。
+final class DeclaredSizeMemo: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Int] = [:]
+
+    func value(for urlString: String) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[urlString]
+    }
+
+    func store(_ size: Int, for urlString: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if storage.count >= 2048 { storage.removeAll(keepingCapacity: true) }
+        storage[urlString] = size
+    }
+}
+
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
     static let shared = ImageCache()
@@ -346,10 +367,22 @@ actor ImageCache {
         return tiers.first { $0 >= requested } ?? 1024
     }
 
+    private nonisolated static let declaredSizeMemo = DeclaredSizeMemo()
+
     /// 从 resizedImageURL 产物里读声明尺寸：网易云
-    /// param=WxH、模板图床的 WxH 路径段。
+    /// param=WxH、模板图床的 WxH 路径段。结果按 URL
+    /// 全串备忘（H40），正则只在首次见到该 URL 时跑。
     nonisolated static func declaredPixelSize(from url: URL) -> Int? {
         let string = url.absoluteString
+        if let memoized = declaredSizeMemo.value(for: string) {
+            return memoized > 0 ? memoized : nil
+        }
+        let resolved = parseDeclaredPixelSize(from: string)
+        declaredSizeMemo.store(resolved ?? 0, for: string)
+        return resolved
+    }
+
+    private nonisolated static func parseDeclaredPixelSize(from string: String) -> Int? {
         if let range = string.range(of: "param=([0-9]+)y[0-9]+", options: .regularExpression) {
             let digits = string[range].dropFirst("param=".count).prefix { $0.isNumber }
             if let value = Int(digits), value > 0 { return value }

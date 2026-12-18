@@ -34,9 +34,9 @@ final class ListeningStatsStore {
     @ObservationIgnored private var lastCountedKey: String?
     @ObservationIgnored private var flushTimer: Timer?
     /// Seconds accumulated since the last defaults write +
-    /// publish. Background flushes only accumulate; the write
-    /// (and the publish churn) happens at most once a
-    /// minute in the background and always on pause.
+    /// publish. Flushes only accumulate between persists;
+    /// the write (and the publish churn) happens at most
+    /// once a minute and always on pause (H04).
     @ObservationIgnored private var pendingSeconds: Double = 0
     @ObservationIgnored private var lastPersistAt: TimeInterval = 0
 
@@ -106,11 +106,13 @@ final class ListeningStatsStore {
         lastCountedKey = nil
         observeTrackKey(player.currentTrack?.playbackKey)
         trackPlayer(player, generation: trackingGeneration)
-        // 后台节流（#137 P5）：刷盘 Timer 间隔随场景
-        // 切换——前台 15 秒、后台 60 秒，后台不再每
-        // 15 秒唤醒主运行循环。进后台先强制落盘一
-        // 次（防挂起/被杀丢累计），回前台立即落盘
-        // 刷新卡片数字再恢复 15 秒。
+        // 刷盘 Timer 间隔随场景切换（#137 P5 +
+        // 发热治理 H04）：前台 60 秒、后台 60 秒
+        // （前台原 15 秒，每次都编码 daily JSON 写
+        // defaults 并发布 @Observable）。进后台先
+        // 强制落盘一次（防挂起/被杀丢累计），回
+        // 前台立即落盘刷新卡片数字再恢复 60 秒；
+        // 暂停落盘仍即时，卡片数字至多滞后 60 秒。
         NotificationCenter.default.publisher(
             for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in
@@ -178,17 +180,16 @@ final class ListeningStatsStore {
         flush(continueSegment: true, forcePersist: true)
         // willEnterForeground 时 applicationState 仍为
         // 后台态，间隔按目标场景显式给，不现读状态。
-        scheduleFlushTimer(interval: 15)
+        scheduleFlushTimer(interval: 60)
     }
 
-    /// 刷盘 Timer：前台 15 秒、后台 60 秒；容差为
-    /// 间隔的 20%，允许系统合并唤醒。累计按
+    /// 刷盘 Timer：前台 60 秒、后台 60 秒（H04）；
+    /// 容差为间隔的 20%，允许系统合并唤醒。累计按
     /// segmentStart 时间差结算，间隔变化不影响
     /// 计时精度。
     private func scheduleFlushTimer(interval: TimeInterval? = nil) {
         flushTimer?.invalidate()
-        let inBackground = UIApplication.shared.applicationState == .background
-        let interval: TimeInterval = interval ?? (inBackground ? 60 : 15)
+        let interval: TimeInterval = interval ?? 60
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.flush(continueSegment: true) }
         }

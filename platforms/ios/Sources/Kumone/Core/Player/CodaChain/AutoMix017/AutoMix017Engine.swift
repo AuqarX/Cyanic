@@ -82,7 +82,13 @@ final class AutoMix017Engine {
     var rate: Float {
         get { activeDeck.rate }
         set {
-            if newValue == 0 { pause() } else { wantsPlayback = true; activeDeck.rate = newValue }
+            if newValue == 0 {
+                pause()
+            } else {
+                wantsPlayback = true
+                activeDeck.rate = newValue
+                startClock()
+            }
         }
     }
 
@@ -151,6 +157,9 @@ final class AutoMix017Engine {
     func pause() {
         wantsPlayback = false
         controller.pauseAll()
+        // Paused: the hand-over clock has nothing to poll
+        // (heat fix H01). play()/load() restart it.
+        stopClock()
     }
 
     func seek(to seconds: TimeInterval) {
@@ -169,8 +178,7 @@ final class AutoMix017Engine {
     func clear() {
         wantsPlayback = false
         controller.reset()
-        clockTask?.cancel()
-        clockTask = nil
+        stopClock()
     }
 
     // MARK: AutoMix
@@ -187,6 +195,9 @@ final class AutoMix017Engine {
                                  staging: staging,
                                  seamCompensation: seamCompensation,
                                  eqEnabled: eqEnabled)
+        // A transition is now prepared: make sure the
+        // hand-over clock is running to fire it (H01).
+        startClock()
         controller.startIfNeeded(wantsPlayback: wantsPlayback)
     }
 
@@ -211,16 +222,72 @@ final class AutoMix017Engine {
 
     /// Polls the hand-over start the way MeloX's engine clock does: the
     /// transition begins on the first tick past the plan's start time.
+    ///
+    /// Heat fix H01: the loop used to wake the main actor
+    /// every 100 ms for the whole song, paused and in the
+    /// background included. It now stops outright when
+    /// playback is not running (pause()/clear() cancel it;
+    /// play()/load() restart it) and, while playing with
+    /// no transition prepared, sleeps in 1 s steps; with
+    /// a transition prepared it sleeps until just before
+    /// the plan's start point, then polls tightly so the
+    /// seam still lands on the first tick past it.
     private func startClock() {
         guard clockTask == nil else { return }
         clockTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
                 guard let self else { return }
-                guard self.activeDeck.state == .playing else { continue }
-                self.controller.startIfNeeded(wantsPlayback: self.wantsPlayback)
+                switch self.activeDeck.state {
+                case .playing:
+                    self.controller.startIfNeeded(
+                        wantsPlayback: self.wantsPlayback)
+                case .loading, .ready:
+                    break
+                case .idle, .paused, .ended, .failed:
+                    // A load with autoplay intent passes
+                    // through these states before it plays;
+                    // only stop when playback is not wanted
+                    // (pause/end/failure clear wantsPlayback
+                    // and also stop the clock directly).
+                    guard !self.wantsPlayback else { break }
+                    self.clockTask = nil
+                    return
+                }
+                let delay = self.clockDelay()
+                do {
+                    try await Task.sleep(
+                        nanoseconds: UInt64(delay * 1_000_000_000))
+                } catch { return }
             }
         }
+    }
+
+    private func stopClock() {
+        clockTask?.cancel()
+        clockTask = nil
+    }
+
+    /// Sleep until the next clock check is due. The 1 s
+    /// cap bounds drift from rate changes and seeks
+    /// (a seek cancels the prepared transition anyway);
+    /// the tight 20 ms poll only covers the last
+    /// fraction of a second before the seam, matching
+    /// the old loop's start accuracy there.
+    private func clockDelay() -> TimeInterval {
+        guard activeDeck.state == .playing else {
+            // Loading (or passing through a pre-play
+            // state with autoplay intent): recheck
+            // soon; nothing is due yet.
+            return 0.25
+        }
+        guard let until = controller.secondsUntilPreparedStart else {
+            return 1.0
+        }
+        if until <= 0 { return 0.02 }
+        let rate = Double(activeDeck.rate)
+        let wallUntil = rate > 0 ? until / rate : until
+        if wallUntil <= 0.25 { return 0.02 }
+        return min(max(wallUntil - 0.1, 0.05), 1.0)
     }
 
     private func isActive(_ deck: CodaChainDeck) -> Bool { deck === activeDeck }
@@ -240,6 +307,7 @@ final class AutoMix017Engine {
                 if self.controller.finishIfOutgoingEnded(at: index, wantsPlayback: self.wantsPlayback) { return }
                 guard self.isActive(deck) else { return }
                 self.wantsPlayback = false
+                self.stopClock()
                 self.onEnded?()
             }
             deck.onFailure = { [weak self, weak deck] error in
@@ -247,6 +315,7 @@ final class AutoMix017Engine {
                 if self.isActive(deck) {
                     self.wantsPlayback = false
                     self.controller.pauseAll()
+                    self.stopClock()
                     self.onFailure?(error)
                 } else {
                     self.controller.failPrepared(on: index, error: error)

@@ -137,18 +137,34 @@ actor MusicCacheManager {
         return (capped / 100_000_000) * 100_000_000
     }
 
+    /// Volume capacity cache (heat fix H34): the
+    /// statfs read behind `.automatic` is reused for
+    /// 60 s — free space moves slowly, and the cap is
+    /// rounded to 100M steps anyway.
+    private var cachedVolumeCapacity:
+        (total: Int64, available: Int64, at: TimeInterval)?
+
     /// Effective cap for the stored option, evaluated against the
     /// live volume for `.automatic`.
     func effectiveLimitBytes() -> Int64 {
         if let fixed = limitOption.fixedBytes { return fixed }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = cachedVolumeCapacity, now - cached.at < 60 {
+            return Self.automaticLimitBytes(
+                volumeTotal: cached.total,
+                volumeAvailable: cached.available)
+        }
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         let values = try? home.resourceValues(forKeys: [
             .volumeTotalCapacityKey,
             .volumeAvailableCapacityForImportantUsageKey
         ])
+        let total = Int64(values?.volumeTotalCapacity ?? 0)
+        let available = Int64(values?.volumeAvailableCapacityForImportantUsage ?? 0)
+        cachedVolumeCapacity = (total, available, now)
         return Self.automaticLimitBytes(
-            volumeTotal: Int64(values?.volumeTotalCapacity ?? 0),
-            volumeAvailable: Int64(values?.volumeAvailableCapacityForImportantUsage ?? 0)
+            volumeTotal: total,
+            volumeAvailable: available
         )
     }
 

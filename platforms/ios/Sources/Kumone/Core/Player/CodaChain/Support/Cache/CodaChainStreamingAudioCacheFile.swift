@@ -24,6 +24,16 @@ final class CodaChainStreamingAudioCacheFile: @unchecked Sendable {
     private var validator: String?
     private var contentType: String?
     private var finished = false
+    /// Write coalescing (heat fix H28): contiguous
+    /// chunks accumulate here and land in one
+    /// seek+write per 256 KB instead of one syscall
+    /// pair per HTTP chunk. Range recording happens
+    /// on receipt (the planner is a union, so early
+    /// recording is exact); the bytes flush before
+    /// the completion check can succeed.
+    private static let coalesceBytes = 256 * 1024
+    private var pendingOffset: Int64 = 0
+    private var pendingData = Data()
 
     init(fileURL: URL, maximumBytes: Int64,
          completion: @escaping @Sendable (Result<Completed, Error>) -> Void) throws {
@@ -61,16 +71,36 @@ final class CodaChainStreamingAudioCacheFile: @unchecked Sendable {
             contentType = chunk.contentType
         }
         do {
-            try handle.seek(toOffset: UInt64(chunk.offset))
-            try handle.write(contentsOf: chunk.data)
+            // A non-contiguous chunk (range jump or
+            // retransmit overlap) flushes the pending
+            // run first so writes stay in offset order.
+            if !pendingData.isEmpty,
+               chunk.offset != pendingOffset + Int64(pendingData.count) {
+                try flushPending()
+            }
+            if pendingData.isEmpty {
+                pendingOffset = chunk.offset
+            }
+            pendingData.append(chunk.data)
             ranges.recordCached(chunk.offset..<(chunk.offset + Int64(chunk.data.count)))
+            if pendingData.count >= Self.coalesceBytes {
+                try flushPending()
+            }
             if ranges.isComplete(contentLength: chunk.totalLength) {
+                try flushPending()
                 try handle.synchronize()
                 finish(.success(Completed(byteCount: chunk.totalLength, contentType: contentType)))
             }
         } catch {
             finish(.failure(error))
         }
+    }
+
+    private func flushPending() throws {
+        guard !pendingData.isEmpty else { return }
+        try handle.seek(toOffset: UInt64(pendingOffset))
+        try handle.write(contentsOf: pendingData)
+        pendingData.removeAll(keepingCapacity: true)
     }
 
     private func finish(_ result: Result<Completed, Error>) {

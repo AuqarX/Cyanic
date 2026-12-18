@@ -56,6 +56,26 @@ final class DownloadManager: NSObject {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
 
     @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
+    private var downloadTokens: [String: UUID] = [:]
+    /// Download queue (heat fix H32): at most 3 jobs
+    /// resolve+download at once; the rest wait here
+    /// (their rows already show in activeDownloads).
+    /// Batch downloads used to spawn every track's
+    /// full custom-source race plus transfer at once.
+    private struct DownloadJob {
+        let key: String
+        let track: Track
+        let requestedQuality: AudioQuality
+        let pin: CustomSourcePin?
+    }
+    @ObservationIgnored private var downloadQueue: [DownloadJob] = []
+    @ObservationIgnored private var runningDownloadCount = 0
+    private static let maxConcurrentDownloads = 3
+    /// Last published progress per download (heat fix
+    /// H33): progress writes are throttled to 1%
+    /// steps or 250 ms, whichever comes first.
+    @ObservationIgnored private var lastProgressPublish:
+        [String: (fraction: Double?, at: TimeInterval)] = [:]
     @ObservationIgnored private var continuations: [Int: CheckedContinuation<(URL, URLResponse), Error>] = [:]
     @ObservationIgnored private lazy var session: URLSession = {
         let configuration = URLSessionConfiguration.default
@@ -145,19 +165,54 @@ final class DownloadManager: NSObject {
             FeedbackCenter.shared.show("歌曲已经下载", kind: .info)
             return
         }
-        guard tasks[key] == nil else { return }
+        guard tasks[key] == nil,
+              !downloadQueue.contains(where: { $0.key == key }) else { return }
 
         let requestedQuality = pin?.quality ?? quality ?? preferredDownloadQuality
         activeDownloads[key] = ActiveDownload(id: key, track: normalized,
                                               requestedQuality: requestedQuality,
                                               fraction: nil)
         FeedbackCenter.shared.show("正在解析并下载 \(normalized.name)", kind: .info)
+        downloadQueue.append(DownloadJob(
+            key: key, track: normalized,
+            requestedQuality: requestedQuality, pin: pin))
+        pumpDownloadQueue()
+    }
 
+    /// Starts queued jobs up to the concurrency cap
+    /// (H32). Called on enqueue and on every job exit.
+    private func pumpDownloadQueue() {
+        while runningDownloadCount < Self.maxConcurrentDownloads,
+              !downloadQueue.isEmpty {
+            let job = downloadQueue.removeFirst()
+            runningDownloadCount += 1
+            startDownload(job)
+        }
+    }
+
+    private func startDownload(_ job: DownloadJob) {
+        let key = job.key
+        let normalized = job.track
+        let requestedQuality = job.requestedQuality
+        let pin = job.pin
+        // Token guards the exit cleanup: delete() followed by
+        // an immediate re-download registers a new task under
+        // the same key before this task's defer runs; the old
+        // defer must only release its own concurrency slot,
+        // never the new task's registrations.
+        let token = UUID()
+        downloadTokens[key] = token
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.activeDownloads[key] = nil
-                self.tasks[key] = nil
+                if self.downloadTokens[key] == token {
+                    self.downloadTokens[key] = nil
+                    self.activeDownloads[key] = nil
+                    self.tasks[key] = nil
+                    self.lastProgressPublish[key] = nil
+                }
+                self.runningDownloadCount -= 1
+                self.pumpDownloadQueue()
             }
             do {
                 // Downloads come only from the custom sources
@@ -236,6 +291,9 @@ final class DownloadManager: NSObject {
         ensureLoaded()
         tasks[record.id]?.cancel()
         tasks[record.id] = nil
+        downloadTokens[record.id] = nil
+        downloadQueue.removeAll { $0.key == record.id }
+        lastProgressPublish[record.id] = nil
         activeDownloads[record.id] = nil
         try? FileManager.default.removeItem(at: record.fileURL)
         records.removeAll { $0.id == record.id }
@@ -307,6 +365,18 @@ extension DownloadManager: URLSessionDownloadDelegate {
             : nil
         Task { @MainActor [weak self] in
             guard let self, var item = self.activeDownloads[key] else { return }
+            // Heat fix H33: publish at most on a 1%
+            // step or every 250 ms (was: every data
+            // chunk hopped to the main actor and
+            // re-rendered the downloads list).
+            let now = ProcessInfo.processInfo.systemUptime
+            if let last = self.lastProgressPublish[key] {
+                if fraction == nil, last.fraction == nil { return }
+                let stepped = (fraction ?? -1) - (last.fraction ?? -1) >= 0.01
+                    || fraction == 1
+                guard stepped || now - last.at >= 0.25 else { return }
+            }
+            self.lastProgressPublish[key] = (fraction, now)
             item.fraction = fraction
             self.activeDownloads[key] = item
         }

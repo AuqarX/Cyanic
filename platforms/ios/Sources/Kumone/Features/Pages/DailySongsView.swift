@@ -487,11 +487,18 @@ struct DailySongsView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private var dateString: String {
+    /// Static formatter (heat fix H42): body
+    /// evaluation used to allocate and configure a
+    /// DateFormatter on every pass.
+    private static let dateFormatter: DateFormatter = {
         let fmt = DateFormatter()
         fmt.locale = .current
         fmt.setLocalizedDateFormatFromTemplate("MMMdEEEE")
-        return fmt.string(from: .now)
+        return fmt
+    }()
+
+    private var dateString: String {
+        Self.dateFormatter.string(from: .now)
     }
 }
 

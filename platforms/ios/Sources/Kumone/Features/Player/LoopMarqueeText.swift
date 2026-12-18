@@ -105,9 +105,13 @@ struct LoopMarqueeText: View {
                 .truncationMode(.tail)
                 .frame(width: width, alignment: centered ? .center : .leading)
         } else {
+            // Heat fix H10: 20 fps still moves the
+            // 30 pt/s scroll ~1.5 pt per frame — smooth
+            // to the eye, a third fewer redraws across
+            // the mini-player/player/queue instances.
             TimelineView(
                 .animation(
-                    minimumInterval: 0.85 / 30.0,
+                    minimumInterval: 0.85 / 20.0,
                     paused: frozen || scenePhase != .active
                 )
             ) { timeline in

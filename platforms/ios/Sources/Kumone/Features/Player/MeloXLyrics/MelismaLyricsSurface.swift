@@ -56,6 +56,10 @@ struct MelismaLyricsSurface {
         var gateTask: Task<Void, Never>?
         var restoreConfiguration: LyricsConfiguration?
         var wasGated = false
+        /// Previous `active` value, for wake-entry
+        /// detection that does not retrigger on
+        /// scenePhase returns (heat fix H19).
+        var previousActive: Bool?
         /// End of the post-gate window during which the short
         /// 0.12 s blur transition stays written: Melisma reads
         /// `blurTransition` per frame, so a single restored
@@ -257,8 +261,25 @@ struct MelismaSurfaceUpdater {
         hostBlend: Bool = true,
         edgeFades: Bool = false
     ) {
-        let becameVisible = active && !view.automaticDisplayUpdates
-        if active != view.automaticDisplayUpdates { view.automaticDisplayUpdates = active }
+        // Heat fix H19: display updates stop whenever
+        // the scene is not active, not only when the
+        // surface itself is inactive — background
+        // playback must not keep the Metal surface
+        // presenting. Wake-entry detection keys off
+        // `active` flips only, so returning to the
+        // foreground resumes rendering without
+        // replaying the entry animation.
+        let displayActive = active && scenePhase == .active
+        let becameVisible: Bool
+        if let previousActive = state.previousActive {
+            becameVisible = active && !previousActive
+        } else {
+            becameVisible = active && !view.automaticDisplayUpdates
+        }
+        state.previousActive = active
+        if displayActive != view.automaticDisplayUpdates {
+            view.automaticDisplayUpdates = displayActive
+        }
         guard active else { return }
         state.lyricsView = view
         if becameVisible {
@@ -695,6 +716,22 @@ struct MelismaStageSurface {
             backdrop.preferredFramesPerSecond = 120
         case .low:
             backdrop.preferredFramesPerSecond = 30
+        }
+        // Heat fix H18: the stage backdrop joins the
+        // thermal/low-power caps (it previously read
+        // neither). With stride 2 the effective rates
+        // land at critical 15, serious 30, Low Power
+        // 30. The backdrop view's thermal/low-power
+        // state drives the SwiftUI update that
+        // recomputes this configuration.
+        let processInfo = ProcessInfo.processInfo
+        if processInfo.thermalState == .critical {
+            backdrop.preferredFramesPerSecond =
+                min(backdrop.preferredFramesPerSecond, 30)
+        } else if processInfo.thermalState == .serious
+            || processInfo.isLowPowerModeEnabled {
+            backdrop.preferredFramesPerSecond =
+                min(backdrop.preferredFramesPerSecond, 60)
         }
         return MelismaStageConfiguration(
             backdrop: backdrop,

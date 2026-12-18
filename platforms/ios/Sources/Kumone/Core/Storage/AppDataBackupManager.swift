@@ -3,6 +3,9 @@ import Observation
 import Combine
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(iOS)
+import UIKit
+#endif
 
 /// The portable part of Moumusic's library.  Provider cookies and account
 /// credentials are intentionally not part of this document: they remain in
@@ -65,39 +68,53 @@ final class AppDataBackupManager {
     private static let iCloudKey = "moumusic.backup.payload.v1"
     private static let currentSchema = 1
     private static let maxKVSBytes = 900_000
+    /// 自动备份最小间隔（发热治理 H25：60 秒 → 15 分钟）。
+    private static let minimumBackupInterval: TimeInterval = 900
 
     @ObservationIgnored private var backupTask: Task<Void, Never>?
-    @ObservationIgnored private var defaultsObserver: NSObjectProtocol?
-    @ObservationIgnored private var isWritingBackup = false
-    /// 自动备份自己写入 `lastBackupDate` 时也会触发 UserDefaults 变更通知。
-    /// 之前用一个只会被消费一次的布尔标记去忽略它，如果同一轮里来了多个通知，
-    /// 标记会被提前吃掉，于是又排一次备份 → 再写 → 再通知，形成每 0.85 秒
-    /// 一次的备份循环，设置页因此持续重绘并最终闪退。改成时间窗后，
-    /// 自己写入产生的通知全部落在窗口内，循环被彻底打断。
-    @ObservationIgnored private var ignoreDefaultsChangesUntil: Date = .distantPast
+    @ObservationIgnored private var foregroundObserver: NSObjectProtocol?
+    /// 后台期间排队的备份：回前台再执行（发热治理
+    /// H25）。后台播放整夜不再每分钟全库编码+KVS 同步。
+    @ObservationIgnored private var backupPendingWhileBackground = false
 
     private init() {
         automaticICloudBackup = UserDefaults.standard.object(forKey: Self.automaticKey) as? Bool ?? true
         lastBackupDate = UserDefaults.standard.object(forKey: Self.lastBackupKey) as? Date
 
-        defaultsObserver = NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification,
-            object: UserDefaults.standard,
+        // 发热治理 H25：不再观察 UserDefaults 全量变更。
+        // 旧实现任何 defaults 写都排备份，播放中听歌
+        // 统计每 15–60 秒写一次 → 全库 JSON 编码 +
+        // KVS set/synchronize 约每分钟一次，后台同样。
+        // 库数据变更已有显式 scheduleAutomaticBackup
+        // 调用（FavoritesStore/LocalPlaylistStore），
+        // 设置类变更由回前台的过期检查与启动排程兜底。
+        #if os(iOS)
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
-            guard Date() >= self.ignoreDefaultsChangesUntil else { return }
-            guard !self.isWritingBackup else { return }
-            self.scheduleAutomaticBackup()
+            MainActor.assumeIsolated {
+                guard let self, self.automaticICloudBackup else { return }
+                if self.backupPendingWhileBackground {
+                    self.backupPendingWhileBackground = false
+                    self.scheduleAutomaticBackup()
+                } else if self.lastBackupDate.map({
+                    Date().timeIntervalSince($0) >= Self.minimumBackupInterval
+                }) ?? true {
+                    self.scheduleAutomaticBackup()
+                }
+            }
         }
+        #endif
 
         NSUbiquitousKeyValueStore.default.synchronize()
         refreshAvailability()
     }
 
     deinit {
-        if let defaultsObserver {
-            NotificationCenter.default.removeObserver(defaultsObserver)
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
         }
         backupTask?.cancel()
     }
@@ -185,14 +202,24 @@ final class AppDataBackupManager {
 
     func scheduleAutomaticBackup() {
         guard automaticICloudBackup else { return }
+        #if os(iOS)
+        // 后台只记待办、不跑编码与 KVS 同步：回前台
+        // 由 didBecomeActive 观察者补排（H25）。
+        guard UIApplication.shared.applicationState != .background else {
+            backupPendingWhileBackground = true
+            backupTask?.cancel()
+            backupTask = nil
+            return
+        }
+        #endif
         backupTask?.cancel()
-        // build130: any UserDefaults write schedules a backup
-        // (listening stats write every 15s during playback),
-        // so enforce a 60s minimum interval between automatic
-        // backups on top of the 0.85s debounce. The encode
-        // itself now runs off the main thread (below).
+        // Minimum 15-minute interval between automatic
+        // backups on top of the 0.85s debounce (H25;
+        // was 60s when any defaults write could schedule
+        // one). The encode itself runs off the main
+        // thread (below).
         let elapsed = lastBackupDate.map { Date().timeIntervalSince($0) } ?? .infinity
-        let delay = max(0.85, 60 - elapsed)
+        let delay = max(0.85, Self.minimumBackupInterval - elapsed)
         backupTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
@@ -203,6 +230,13 @@ final class AppDataBackupManager {
     private func performICloudBackup() async {
         refreshAvailability()
         guard automaticICloudBackup, isICloudAvailable else { return }
+        #if os(iOS)
+        // 排程后转入后台的：延到回前台再备（H25）。
+        guard UIApplication.shared.applicationState != .background else {
+            backupPendingWhileBackground = true
+            return
+        }
+        #endif
 
         // Capture value-type snapshots on the main actor,
         // then encode off it (build130): the full-library
@@ -235,14 +269,11 @@ final class AppDataBackupManager {
             return
         }
 
-        isWritingBackup = true
         NSUbiquitousKeyValueStore.default.set(data, forKey: Self.iCloudKey)
         NSUbiquitousKeyValueStore.default.synchronize()
         let now = Date()
         lastBackupDate = now
-        ignoreDefaultsChangesUntil = now.addingTimeInterval(2)
         UserDefaults.standard.set(now, forKey: Self.lastBackupKey)
-        isWritingBackup = false
         statusMessage = "已自动备份到 iCloud"
     }
 

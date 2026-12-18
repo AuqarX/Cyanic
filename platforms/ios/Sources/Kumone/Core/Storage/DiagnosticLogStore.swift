@@ -197,14 +197,22 @@ final class DiagnosticLogStore {
         appendTextLog(entry)
     }
 
-    /// JSON 落盘合并到 3 秒一次：内存 entries 即时更新
+    /// JSON 落盘合并：前台 3 秒、后台 10 秒一次
+    /// （发热治理 H27，后台播放的切歌日志不再每
+    /// 3 秒全量编码 500 条）：内存 entries 即时更新
     /// （导出走内存）；文本日志 1 秒合并批量写，error
     /// 级别与进后台时同步刷盘（崩溃前关键行不丢），
     /// 分享取文件前同步刷盘；目录修剪随合并落盘一起做。
     private func schedulePersist() {
         persistTask?.cancel()
+        #if os(iOS)
+        let inBackground =
+            UIApplication.shared.applicationState == .background
+        #else
+        let inBackground = false
+        #endif
         persistTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.sleep(for: .seconds(inBackground ? 10 : 3))
             guard !Task.isCancelled, let self else { return }
             self.save()
             self.trimTextLogs()

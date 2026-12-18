@@ -145,6 +145,18 @@ nonisolated final class PlaybackAudioSpectrumAnalyzer {
     /// winner's writes or blocking a real-time thread.
     private let processLock = Atomic<Bool>(false)
 
+    /// Decimation factor for the band analysis (heat
+    /// fix H15): the IIR pair runs on 8-frame block
+    /// means at sampleRate/8 instead of every sample
+    /// at full rate (44.1k×2 per buffer). The backdrop
+    /// envelope only needs band energies at buffer
+    /// cadence (~43 Hz); block means are the boxcar
+    /// anti-alias for the decimated filters, and the
+    /// high band's energy comes from the full-rate
+    /// block energy minus the lowpassed energy, so
+    /// HF response survives the decimation.
+    private static let decimationFactor = 8
+
     // Audio-thread-only state, applied and mutated solely
     // inside `process` and its helpers.
     private var sampleRate = 0.0
@@ -267,13 +279,18 @@ nonisolated final class PlaybackAudioSpectrumAnalyzer {
             max(channelCount, 1),
             Self.maxChannelCount
         )
+        // Coefficients are for the decimated rate
+        // (H15): the filters step once per 8-frame
+        // block, so their time constants are computed
+        // against sampleRate / decimationFactor.
+        let decimatedRate = sampleRate / Double(Self.decimationFactor)
         lowCoefficient = Self.lowPassCoefficient(
             cutoff: 300,
-            sampleRate: sampleRate
+            sampleRate: decimatedRate
         )
         midCoefficient = Self.lowPassCoefficient(
             cutoff: 3_500,
-            sampleRate: sampleRate
+            sampleRate: decimatedRate
         )
         resetState()
     }
@@ -369,7 +386,7 @@ nonisolated final class PlaybackAudioSpectrumAnalyzer {
 
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
         var energy = SIMD3<Double>(repeating: 0)
-        var analyzedSampleCount = 0
+        var analyzedBlockCount = 0
         var channelBase = 0
 
         for buffer in buffers {
@@ -386,28 +403,32 @@ nonisolated final class PlaybackAudioSpectrumAnalyzer {
             let samples = data.assumingMemoryBound(to: Float.self)
 
             if channelsInBuffer == 1 {
-                analyzeNoninterleaved(
+                analyzeBlocks(
                     samples: samples,
-                    sampleCount: sampleCount,
+                    frameCount: sampleCount,
+                    stride: 1,
                     channel: channelBase,
                     energy: &energy,
-                    analyzedSampleCount: &analyzedSampleCount
+                    analyzedBlockCount: &analyzedBlockCount
                 )
             } else {
-                analyzeInterleaved(
-                    samples: samples,
-                    sampleCount: sampleCount,
-                    channelsInBuffer: channelsInBuffer,
-                    channelBase: channelBase,
-                    energy: &energy,
-                    analyzedSampleCount: &analyzedSampleCount
-                )
+                let framesInBuffer = sampleCount / channelsInBuffer
+                for localChannel in 0..<channelsInBuffer {
+                    analyzeBlocks(
+                        samples: samples.advanced(by: localChannel),
+                        frameCount: framesInBuffer,
+                        stride: channelsInBuffer,
+                        channel: channelBase + localChannel,
+                        energy: &energy,
+                        analyzedBlockCount: &analyzedBlockCount
+                    )
+                }
             }
             channelBase += channelsInBuffer
         }
 
-        guard analyzedSampleCount > 0 else { return }
-        let divisor = Double(analyzedSampleCount)
+        guard analyzedBlockCount > 0 else { return }
+        let divisor = Double(analyzedBlockCount)
         let rawBands = SIMD3<Float>(
             Self.normalizedPower(sqrt(energy.x / divisor)),
             Self.normalizedPower(sqrt(energy.y / divisor)),
@@ -419,67 +440,51 @@ nonisolated final class PlaybackAudioSpectrumAnalyzer {
         )
     }
 
-    private func analyzeNoninterleaved(
+    /// Decimated band analysis for one channel (H15):
+    /// each 8-frame block contributes its mean to the
+    /// IIR pair (boxcar anti-alias at the decimated
+    /// rate) and its full-rate mean square to the
+    /// high band via energy subtraction. Per-sample
+    /// work drops to two flops (sum + FMA); the
+    /// filter state updates once per block.
+    private func analyzeBlocks(
         samples: UnsafeMutablePointer<Float>,
-        sampleCount: Int,
+        frameCount: Int,
+        stride: Int,
         channel: Int,
         energy: inout SIMD3<Double>,
-        analyzedSampleCount: inout Int
+        analyzedBlockCount: inout Int
     ) {
-        guard channel < channelCount else { return }
-        for index in 0..<sampleCount {
-            accumulate(
-                sample: samples[index],
-                channel: channel,
-                energy: &energy
-            )
-        }
-        analyzedSampleCount += sampleCount
-    }
-
-    private func analyzeInterleaved(
-        samples: UnsafeMutablePointer<Float>,
-        sampleCount: Int,
-        channelsInBuffer: Int,
-        channelBase: Int,
-        energy: inout SIMD3<Double>,
-        analyzedSampleCount: inout Int
-    ) {
-        let frameCount = sampleCount / channelsInBuffer
-        for frameIndex in 0..<frameCount {
-            for localChannel in 0..<channelsInBuffer {
-                let channel = channelBase + localChannel
-                guard channel < channelCount else { continue }
-                accumulate(
-                    sample: samples[
-                        frameIndex * channelsInBuffer + localChannel
-                    ],
-                    channel: channel,
-                    energy: &energy
-                )
-                analyzedSampleCount += 1
-            }
-        }
-    }
-
-    private func accumulate(
-        sample: Float,
-        channel: Int,
-        energy: inout SIMD3<Double>
-    ) {
-        let finiteSample = sample.isFinite ? sample : 0
+        guard channel < channelCount, frameCount > 0 else { return }
         var low = lowFilterState[channel]
         var lowAndMid = midFilterState[channel]
-        low += lowCoefficient * (finiteSample - low)
-        lowAndMid += midCoefficient * (finiteSample - lowAndMid)
+        var frame = 0
+        while frame < frameCount {
+            let blockFrames = min(
+                Self.decimationFactor, frameCount - frame)
+            var sum: Float = 0
+            var sumSquares: Float = 0
+            for offset in 0..<blockFrames {
+                let sample = samples[(frame + offset) * stride]
+                let finiteSample = sample.isFinite ? sample : 0
+                sum += finiteSample
+                sumSquares += finiteSample * finiteSample
+            }
+            let mean = sum / Float(blockFrames)
+            let blockMeanSquare = sumSquares / Float(blockFrames)
+            low += lowCoefficient * (mean - low)
+            lowAndMid += midCoefficient * (mean - lowAndMid)
+            let mid = lowAndMid - low
+            energy.x += Double(low * low)
+            energy.y += Double(mid * mid)
+            energy.z += max(
+                Double(blockMeanSquare) - Double(lowAndMid * lowAndMid),
+                0)
+            analyzedBlockCount += 1
+            frame += blockFrames
+        }
         lowFilterState[channel] = low
         midFilterState[channel] = lowAndMid
-
-        let mid = lowAndMid - low
-        let high = finiteSample - lowAndMid
-        energy.x += Double(low * low)
-        energy.y += Double(mid * mid)
-        energy.z += Double(high * high)
     }
 
     private func updateEnvelope(

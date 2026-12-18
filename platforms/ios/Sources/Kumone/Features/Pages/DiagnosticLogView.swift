@@ -353,12 +353,17 @@ struct LogFileDetailView: View {
 struct LogEntryDetailView: View {
     let entry: DiagnosticLogStore.Entry
 
-    private var fullText: String {
+    /// Static formatter (heat fix H42).
+    private static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .current
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        var text = "[\(formatter.string(from: entry.date))] [\(entry.level.rawValue.uppercased())] [\(entry.category)] \(entry.message)"
+        return formatter
+    }()
+
+    private var fullText: String {
+        var text = "[\(Self.timestampFormatter.string(from: entry.date))] [\(entry.level.rawValue.uppercased())] [\(entry.category)] \(entry.message)"
         if let detail = entry.detail {
             text += "\n" + detail
         }

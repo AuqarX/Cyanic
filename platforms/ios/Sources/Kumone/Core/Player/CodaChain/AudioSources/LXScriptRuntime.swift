@@ -5,6 +5,7 @@ import Foundation
 import JavaScriptCore
 import os.log
 import Security
+import UIKit
 
 /// Ported from Coda 0.1.7 `LXScriptRuntime.swift` (host management:
 /// one resident JSContext per script, queue-confined evaluation,
@@ -77,6 +78,18 @@ final class LXScriptRuntime: @unchecked Sendable {
     private var lyricPlatforms: Set<String> = []
     private var tasks: [String: URLSessionTask] = [:]
     private var isClosed = false
+    /// Script timers held while the app is in the
+    /// background (heat fix H26): resident scripts'
+    /// setInterval (minimum 10 ms) used to wake their
+    /// JSContexts all night. While suspended, timer
+    /// fires are held here and replayed on foreground
+    /// — except while a resolve/lyric call or init is
+    /// in flight, whose timers are part of the answer
+    /// path and fire normally (at a 100 ms floor).
+    /// Queue-confined like the rest of the runtime state.
+    private var timersSuspended = false
+    private var heldTimerIDs: [Int] = []
+    private var backgroundObservers: [NSObjectProtocol] = []
 
     init(name: String) {
         self.name = name
@@ -88,10 +101,54 @@ final class LXScriptRuntime: @unchecked Sendable {
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 30
         session = URLSession(configuration: configuration)
+        backgroundObservers = [
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.queue.async { self?.timersSuspended = true }
+            },
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.queue.async { self?.resumeHeldTimers() }
+            },
+        ]
     }
 
     deinit {
+        backgroundObservers.forEach {
+            NotificationCenter.default.removeObserver($0)
+        }
         session.invalidateAndCancel()
+    }
+
+    /// Foreground: replay timers held during
+    /// background suspension, in hold order. Interval
+    /// timers re-arm from their fire, so the whole
+    /// chain simply resumes shifted (H26).
+    private func resumeHeldTimers() {
+        timersSuspended = false
+        guard !heldTimerIDs.isEmpty, !isClosed else {
+            heldTimerIDs = []
+            return
+        }
+        let held = heldTimerIDs
+        heldTimerIDs = []
+        for id in held {
+            callJS("timer", id)
+        }
+    }
+
+    /// Whether a script timer may fire now: suspended
+    /// in the background unless a call/init is in
+    /// flight (its timers belong to the resolve).
+    private var timerFirePermitted: Bool {
+        !timersSuspended
+            || initContinuation != nil
+            || !calls.isEmpty
+            || !lyricCalls.isEmpty
     }
 
     /// Evaluates the script and waits for its `inited` event.
@@ -201,6 +258,7 @@ final class LXScriptRuntime: @unchecked Sendable {
     func close() {
         queue.async { [self] in
             isClosed = true
+            heldTimerIDs = []
             tasks.values.forEach { $0.cancel() }
             tasks.removeAll()
             finishInit(.failure(RuntimeError.notLoaded))
@@ -271,8 +329,20 @@ final class LXScriptRuntime: @unchecked Sendable {
         }
         let setTimeout: @convention(block) (String, Int, Double) -> Void = { [weak self] key, id, delay in
             guard let self, key == self.key else { return }
-            self.queue.asyncAfter(deadline: .now() + .milliseconds(Int(min(max(0, delay), 600_000)))) { [weak self] in
-                self?.callJS("timer", id)
+            // H26: background timers get a 100 ms floor
+            // (script intervals can ask for 10 ms), and
+            // the fire itself is held while suspended
+            // with no call in flight.
+            let clampedDelay = self.timersSuspended
+                ? min(max(100, delay), 600_000)
+                : min(max(0, delay), 600_000)
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(Int(clampedDelay))) { [weak self] in
+                guard let self, !self.isClosed else { return }
+                if self.timerFirePermitted {
+                    self.callJS("timer", id)
+                } else {
+                    self.heldTimerIDs.append(id)
+                }
             }
         }
         let md5: @convention(block) (String) -> String = { text in

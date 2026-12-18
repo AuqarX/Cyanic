@@ -189,9 +189,16 @@ nonisolated enum AutoMix017AnalysisError: LocalizedError {
     case invalidAudioBuffer
     case invalidModelOutput
     case invalidRemoteResponse
+    /// Heat fix H21: analysis deferred while the
+    /// device is thermally throttled or in Low Power
+    /// Mode; the planner's fixed-crossfade fallback
+    /// covers this track.
+    case deferredForEnergyState
 
     var errorDescription: String? {
         switch self {
+        case .deferredForEnergyState:
+            String(localized: "设备发热或低电量，歌曲分析已延后。")
         case .modelMissing:
             String(localized: "BeatNet Core ML 模型未包含在应用中。")
         case .audioTrackMissing:
@@ -230,6 +237,15 @@ actor AutoMix017AudioAnalyzer {
     private var cachedAnalysisOrder: [CacheKey] = []
     private var cachedFullTrackAnalyses: [String: AutoMix017TrackAnalysis] = [:]
     private var cachedFullTrackOrder: [String] = []
+    /// In-flight full-track analyses by trackKey
+    /// (heat fix H22): the actor is reentrant across
+    /// the disk-load and decode awaits, so concurrent
+    /// misses for the same track (pair warm-up vs
+    /// single-track consumers) used to each run the
+    /// full decode + CoreML pass. One shared task
+    /// per track now serves every waiter.
+    private var inFlightFullTrackAnalyses:
+        [String: (token: UUID, task: Task<AutoMix017TrackAnalysis, Error>)] = [:]
     private var stagedSourceURLs: [String: URL] = [:]
     private var stagedSourceOrder: [String] = []
     private var model: MLModel?
@@ -280,12 +296,34 @@ actor AutoMix017AudioAnalyzer {
     func analyzeFullTrack(
         _ request: AutoMix017AnalysisRequest
     ) async throws -> AutoMix017TrackAnalysis {
-        let duration = max(request.duration, 0)
         if let cached = cachedFullTrackAnalyses[request.trackKey] {
             cachedFullTrackOrder.removeAll { $0 == request.trackKey }
             cachedFullTrackOrder.append(request.trackKey)
             return cached
         }
+        // H22: join the in-flight analysis for this
+        // track instead of starting a second full
+        // decode + CoreML pass.
+        if let inFlight = inFlightFullTrackAnalyses[request.trackKey] {
+            return try await inFlight.task.value
+        }
+        let token = UUID()
+        let task = Task<AutoMix017TrackAnalysis, Error> {
+            try await self.performFullTrackAnalysis(request)
+        }
+        inFlightFullTrackAnalyses[request.trackKey] = (token, task)
+        defer {
+            if inFlightFullTrackAnalyses[request.trackKey]?.token == token {
+                inFlightFullTrackAnalyses[request.trackKey] = nil
+            }
+        }
+        return try await task.value
+    }
+
+    private func performFullTrackAnalysis(
+        _ request: AutoMix017AnalysisRequest
+    ) async throws -> AutoMix017TrackAnalysis {
+        let duration = max(request.duration, 0)
         // Cyanic disk cache (AnalysisStore口径: playbackKey-keyed,
         // quality ladder, stale version re-analyzes). A hit skips the
         // decode+BeatNet pass entirely; a miss falls through and the
@@ -295,6 +333,19 @@ actor AutoMix017AudioAnalyzer {
             cachedFullTrackOrder.removeAll { $0 == request.trackKey }
             cachedFullTrackOrder.append(request.trackKey)
             return stored
+        }
+
+        // Heat fix H21: a cache miss under a serious/
+        // critical thermal state or Low Power Mode
+        // defers the decode + CoreML pass (and the
+        // staged download ahead of it); the planner
+        // falls back to the fixed crossfade for this
+        // track. Cache hits above stay free.
+        let processInfo = ProcessInfo.processInfo
+        if processInfo.isLowPowerModeEnabled
+            || processInfo.thermalState == .serious
+            || processInfo.thermalState == .critical {
+            throw AutoMix017AnalysisError.deferredForEnergyState
         }
 
         if !request.source.url.isFileURL {

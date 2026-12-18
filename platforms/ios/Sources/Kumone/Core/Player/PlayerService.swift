@@ -300,11 +300,20 @@ final class PlayerService {
         set { clock.progress = newValue }
     }
     var repeatMode: RepeatMode = .off {
-        didSet { UserDefaults.standard.set(repeatMode.rawValue, forKey: "player.repeat") }
+        didSet {
+            UserDefaults.standard.set(repeatMode.rawValue, forKey: "player.repeat")
+            // Mode rides the full-state snapshot; the
+            // toggle sites don't all call persistState(),
+            // so mark dirty for the periodic flush (H37).
+            statePersistDirty = true
+        }
     }
 
     private(set) var shuffleEnabled = false {
-        didSet { UserDefaults.standard.set(shuffleEnabled, forKey: "player.shuffle") }
+        didSet {
+            UserDefaults.standard.set(shuffleEnabled, forKey: "player.shuffle")
+            statePersistDirty = true
+        }
     }
 
     /// Apple Music AutoPlay: when the effective order runs out
@@ -699,6 +708,7 @@ final class PlayerService {
     /// index-based structure. Callers only remove entries after
     /// the current position, so `currentIndex` stays valid.
     private func removeQueueEntries(_ queueIndices: [Int]) {
+        statePersistDirty = true
         guard !queueIndices.isEmpty else { return }
         let removed = Set(queueIndices)
         queue = queue.enumerated()
@@ -736,7 +746,12 @@ final class PlayerService {
     @ObservationIgnored private var lastProgressPersistAt = Date.distantPast
     @ObservationIgnored private var lastPositionPersistAt = Date.distantPast
     func savePlaybackProgress() {
-        persistState()
+        // Periodic/pause/background save: the full state
+        // only re-encodes when a structural mutation
+        // marked it dirty (heat fix H37); the position
+        // file below is the progress authority restore
+        // prefers.
+        flushPersistedStateIfDirty()
         // The lightweight position file is written synchronously so a
         // background kill cannot lose it to a still-encoding snapshot.
         persistPosition(progress)
@@ -1019,6 +1034,26 @@ final class PlayerService {
     @ObservationIgnored private var orderWarmTask: Task<Void, Never>?
     /// Cache limit last folded into the engine settings.
     @ObservationIgnored private var chainSettingsCacheLimit: Int64 = -1
+    /// Last chain-settings refresh (heat fix H34: the
+    /// per-tick refresh now runs at most every 5 s).
+    @ObservationIgnored private var lastChainSettingsRefreshAt: TimeInterval = 0
+    /// Spectrum analysis gate observer (heat fix H13):
+    /// installs/removes the engine tap with the gate.
+    @ObservationIgnored private var spectrumAnalysisObserver: NSObjectProtocol?
+    /// Last full AutoMix drive (heat fix H35: 1 Hz
+    /// while the seam is far away).
+    @ObservationIgnored private var lastAutoMixDriveAt: TimeInterval = 0
+    /// Normalized next/upcoming cache for the AutoMix
+    /// drive (H35), keyed by the raw peeked tracks'
+    /// identities so a queue edit invalidates it.
+    @ObservationIgnored private var normalizedPeekCache:
+        (generation: Int, currentIndex: Int, nextKey: String?,
+         upcomingKeys: [String], next: Track?, upcoming: [Track])?
+    /// Full-state persist dirty flag (heat fix H37):
+    /// structural mutations set it (via persistState()
+    /// and the recents/mode writers); the periodic
+    /// save only encodes when it is set.
+    @ObservationIgnored private var statePersistDirty = true
     @ObservationIgnored private var positionTickerTask: Task<Void, Never>?
     @ObservationIgnored private var tickerGeneration = 0
     /// Frozen-position buffering backstop (the chain reports
@@ -1079,7 +1114,23 @@ final class PlayerService {
     private func setupChain() {
         refreshChainSettings(force: true)
         chainEngine.effectNodeFactory = { CodaChainEffectNodeFactory.shared.makeNodes() }
-        autoMixEngine.sampleSink = AudioSpectrum.shared.makeEngineTapFeed()
+        // Heat fix H13: the spectrum tap follows the
+        // analysis gate instead of staying installed for
+        // the whole session. Gate closed (background, no
+        // bars, no backdrop) → sampleSink = nil → the
+        // deck removes its filter entry and the mixer
+        // tap uninstalls; gate open → the cached feed
+        // (which follows per-track store swaps through
+        // the feed box) reinstalls.
+        applySpectrumTapState()
+        spectrumAnalysisObserver = NotificationCenter.default.addObserver(
+            forName: AudioSpectrum.analysisStateDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.applySpectrumTapState()
+            }
+        }
         bindChainEvents()
         _ = autoMixCoordinator
         startPositionTicker()
@@ -1100,12 +1151,38 @@ final class PlayerService {
 #endif
     }
 
+    /// Installs or removes the engine spectrum tap to
+    /// match the analysis gate (heat fix H13). Setting
+    /// `sampleSink = nil` removes the deck's filter
+    /// entry, which uninstalls the mixer tap outright.
+    private func applySpectrumTapState() {
+        if AudioSpectrum.shared.isAnalysisEnabled {
+            if autoMixEngine.sampleSink == nil {
+                autoMixEngine.sampleSink =
+                    AudioSpectrum.shared.engineTapFeed()
+            }
+        } else if autoMixEngine.sampleSink != nil {
+            autoMixEngine.sampleSink = nil
+        }
+    }
+
     /// Folds the music-cache limit into the engine settings
     /// (cache switch + per-file cap). The user agent stays the
     /// chain default (the LX agent the CDNs expect) and the
     /// output sample-rate cap stays off — Cyanic has no such
     /// setting, so the chain keeps Coda's behaviour.
+    ///
+    /// Heat fix H34: called from the 10 Hz position
+    /// tick, this used to spawn a Task + actor hop +
+    /// volume statfs ten times a second just to notice
+    /// a settings change. It now runs at most every
+    /// 5 s (a limit change lands within 5 s), and the
+    /// volume read itself is cached inside
+    /// MusicCacheManager.
     private func refreshChainSettings(force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || now - lastChainSettingsRefreshAt >= 5 else { return }
+        lastChainSettingsRefreshAt = now
         Task { @MainActor [weak self] in
             let limit = await MusicCacheManager.shared.effectiveLimitBytes()
             guard let self, force || limit != self.chainSettingsCacheLimit else { return }
@@ -2995,18 +3072,20 @@ final class PlayerService {
             chainStallSince = nil
         }
 
-        // Position is enqueued to disk every second while
-        // playing (background serial queue), so a force-quit
-        // (no willTerminate, possibly no background save
-        // either) restores to about a second of the kill
+        // Position is enqueued to disk every 5 seconds
+        // while playing (background serial queue; heat
+        // fix H38, was 1 s), so a force-quit (no
+        // willTerminate, possibly no background save
+        // either) restores to within ~5 s of the kill
         // point. Skipped during seek holds, when the chain
         // still reports the pre-seek position. Background
         // playback stretches the interval to 10 s (the
         // enter-background / pause / track-change saves still
-        // land immediately), so the 1 Hz atomic write stops
-        // pinning the SoC awake all night.
+        // land immediately and synchronously), so the
+        // periodic atomic write stops pinning the SoC
+        // awake all night.
         if isPlaying, lyricSeekTarget == nil, !isRestoringSeek,
-           Date().timeIntervalSince(lastPositionPersistAt) >= (isInBackground ? 10 : 1) {
+           Date().timeIntervalSince(lastPositionPersistAt) >= (isInBackground ? 10 : 5) {
             persistPosition(seconds, synchronous: false)
         }
 
@@ -3382,7 +3461,9 @@ final class PlayerService {
     /// a radio batch must not leapfrog tracks the user
     /// explicitly queued with Play Next.
     private func insertPlayNextEntries(_ tracks: [Track],
+
                                        afterExistingBlock: Bool = false) {
+        statePersistDirty = true
         guard !tracks.isEmpty else { return }
         let base = queue.count
         queue.append(contentsOf: tracks)
@@ -3400,6 +3481,7 @@ final class PlayerService {
     /// 长按拖动调整即将播放的顺序。`toOffset` 是即将播放列表里的目标位置。
     /// 重排只动生效序中当前曲之后的一段，原始顺序保持不变。
     func moveUpcoming(fromOffsets: IndexSet, toOffset: Int) {
+        statePersistDirty = true
         guard let planned = PlaybackQueuePlan.moveUpcoming(
             order: effectiveOrder, block: playNextIndices,
             currentIndex: currentIndex,
@@ -4296,7 +4378,30 @@ final class PlayerService {
     /// single-deck fallback trigger, LX gate scheduling, the
     /// resolver prefetch window, coordinator preparation,
     /// smart order, and the handoff preparation window.
+    ///
+    /// Heat fix H35: while the seam is far away
+    /// (remaining > 35 s, no transition prepared or
+    /// armed) the full drive runs at 1 Hz instead of
+    /// 10 Hz — nothing it schedules is time-critical
+    /// out there (the LX gate, prefetch window and
+    /// coordinator all work to leads measured in tens
+    /// of seconds), and the end watchdog arms at
+    /// ≤3 s, well inside the unthrottled window. The
+    /// normalized next/upcoming tracks are cached
+    /// against the raw peeked identities, so the
+    /// 10 Hz window near the seam stops rebuilding
+    /// Track copies and dictionaries every tick.
     private func driveAutoMixPreparation(position: TimeInterval) {
+        let remaining = remainingSeconds
+        let seamIsNear = remaining <= 35
+            || autoMixEngine.hasPreparedAutoMix
+            || autoMixEngine.isTransitionActive
+            || pendingSingleDeckFallback != nil
+        if !seamIsNear {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastAutoMixDriveAt >= 1 else { return }
+            lastAutoMixDriveAt = now
+        }
         let configuration = AutoMix017Preferences.shared.configuration
         if let last = lastAutoMixConfiguration, last != configuration {
             autoMixCoordinator.configurationDidChange()
@@ -4311,9 +4416,9 @@ final class PlayerService {
             autoMixCoordinator.cancelPreparation()
             return
         }
-        let remaining = remainingSeconds
+        let peeked = normalizedPeek()
 #if os(iOS)
-        if let next = peekNextTrack()?.normalizedForLXPlayback() {
+        if let next = peeked.next {
             LXHostCoordinator.shared.schedulePreResolve(
                 next: next,
                 quality: SettingsManager.shared.effectiveAudioQuality,
@@ -4321,7 +4426,7 @@ final class PlayerService {
         }
         CodaChainSourceResolver.shared.updatePrefetchWindow(
             current: outgoing,
-            upcoming: peekUpcomingTracks(limit: 8).map { $0.normalizedForLXPlayback() },
+            upcoming: peeked.upcoming,
             quality: SettingsManager.shared.effectiveAudioQuality,
             held: isBuffering)
 #endif
@@ -4337,7 +4442,7 @@ final class PlayerService {
             outgoingSourceIsLocal: loaded.isLocal,
             outgoingDuration: duration,
             outgoingProgress: position,
-            incoming: peekNextTrack()?.normalizedForLXPlayback(),
+            incoming: peeked.next,
             configuration: configuration)
         updateQueueOrderPick()
         schedulePreResolveIfNeeded(remaining: remaining)
@@ -4345,6 +4450,45 @@ final class PlayerService {
             armEndWatchdog(remaining: remaining)
         }
         prefetchAutoPlayIfNeeded()
+    }
+
+    /// Normalized next + upcoming tracks for the
+    /// AutoMix drive, cached (H35). The cache key is
+    /// the raw peeked tracks' identities (id + source
+    /// + songmid — everything normalization reads)
+    /// plus the resolve generation and queue position,
+    /// so any queue edit, mode flip or track change
+    /// misses and rebuilds; a hit returns the same
+    /// normalized copies the uncached path would build.
+    private func normalizedPeek() -> (next: Track?, upcoming: [Track]) {
+        let rawNext = peekNextTrack()
+        let rawUpcoming = peekUpcomingTracks(limit: 8)
+        func identity(of track: Track) -> String {
+            // playbackKey covers platform, provider id, name
+            // and artists; durationMS catches same-key edits.
+            // (id+source+songmid alone missed metadata the
+            // normalized copy carries, e.g. hash enrichment.)
+            "\(track.playbackKey)|\(track.durationMS)"
+        }
+        let nextKey = rawNext.map(identity)
+        let upcomingKeys = rawUpcoming.map(identity)
+        if let cache = normalizedPeekCache,
+           cache.generation == resolveGeneration,
+           cache.currentIndex == currentIndex,
+           cache.nextKey == nextKey,
+           cache.upcomingKeys == upcomingKeys {
+            return (cache.next, cache.upcoming)
+        }
+        let next = rawNext?.normalizedForLXPlayback()
+        let upcoming = rawUpcoming.map { $0.normalizedForLXPlayback() }
+        normalizedPeekCache = (
+            generation: resolveGeneration,
+            currentIndex: currentIndex,
+            nextKey: nextKey,
+            upcomingKeys: upcomingKeys,
+            next: next,
+            upcoming: upcoming)
+        return (next, upcoming)
     }
 
     /// Item ⑤ execution: at the plan's seam point, fade the
@@ -5805,6 +5949,11 @@ final class PlayerService {
         if recentContexts.count > Self.recentContextsLimit {
             recentContexts.removeLast(recentContexts.count - Self.recentContextsLimit)
         }
+        // Recents ride the full-state snapshot; some
+        // callers (startFM) mutate the queue without a
+        // persistState() of their own, so mark dirty
+        // here and let the periodic flush land it (H37).
+        statePersistDirty = true
     }
 
     private func recordRecentTrack(_ track: Track) {
@@ -5813,6 +5962,7 @@ final class PlayerService {
         if recentTracks.count > Self.recentTracksLimit {
             recentTracks.removeLast(recentTracks.count - Self.recentTracksLimit)
         }
+        statePersistDirty = true
     }
 
     /// Reloads a place from the recents list and starts playing it again.
@@ -6011,20 +6161,48 @@ final class PlayerService {
         try? data.write(to: Self.lastTrackFileURL, options: .atomic)
     }
 
+    /// Structural-mutation save: marks the full state
+    /// dirty and flushes it now. Every queue/order/
+    /// mode mutation site already calls this; the
+    /// periodic save goes through
+    /// `flushPersistedStateIfDirty` instead (H37).
     private func persistState() {
-        // Skip the full encode when nothing the snapshot
-        // carries has changed: queue identity/order, playback
-        // modes, recents, and progress in 30-second buckets
-        // (exact position lives in the position file, which
-        // restore prefers). Hashing 1000 playback keys costs
-        // far less than JSON-encoding 1000 tracks plus an
-        // atomic write every few seconds.
+        statePersistDirty = true
+        flushPersistedStateIfDirty()
+    }
+
+    private func flushPersistedStateIfDirty() {
+        // Heat fix H37: dirty-flag driven. The periodic
+        // 5 s save used to hash up to 1000 playback keys
+        // on the main actor just to discover nothing
+        // changed, and the progress/30 bucket in the
+        // signature forced a full re-encode + atomic
+        // write every 30 s of playback. The bucket is
+        // gone (exact position lives in the position
+        // file, which restore prefers; the snapshot's
+        // currentTime is only a fallback), the queue/
+        // recents hash is integer-only (id + duration,
+        // no playbackKey string construction), and the
+        // whole computation only runs when a structural
+        // mutation marked the state dirty.
+        guard statePersistDirty else { return }
+        statePersistDirty = false
         var hasher = Hasher()
         hasher.combine(queue.count)
+        var queueFingerprint: UInt64 = 0
         for track in queue.prefix(1000) {
-            hasher.combine(track.playbackKey)
-            hasher.combine(track.durationMS)
+            queueFingerprint = queueFingerprint &* 1_099_511_628_211
+                &+ UInt64(bitPattern: Int64(track.id)) &* 31
+                &+ UInt64(bitPattern: Int64(track.durationMS))
+            // Identity beyond id+duration: NetEase and QQ reuse
+            // numeric ids, so mix the platform and provider id
+            // (the playbackKey components) or a same-id swap
+            // would leave the signature unchanged and the edit
+            // would never reach disk.
+            queueFingerprint = queueFingerprint &* 1_099_511_628_211
+                &+ UInt64(bitPattern: Int64(track.playbackKey.hashValue))
         }
+        hasher.combine(queueFingerprint)
         hasher.combine(currentTrack?.playbackKey)
         hasher.combine(currentIndex)
         hasher.combine(repeatMode.rawValue)
@@ -6034,11 +6212,15 @@ final class PlayerService {
         hasher.combine(recentContexts.count)
         for context in recentContexts { hasher.combine(context) }
         hasher.combine(recentTracks.count)
+        var recentsFingerprint: UInt64 = 0
         for track in recentTracks {
-            hasher.combine(track.playbackKey)
-            hasher.combine(track.durationMS)
+            recentsFingerprint = recentsFingerprint &* 1_099_511_628_211
+                &+ UInt64(bitPattern: Int64(track.id)) &* 31
+                &+ UInt64(bitPattern: Int64(track.durationMS))
+            recentsFingerprint = recentsFingerprint &* 1_099_511_628_211
+                &+ UInt64(bitPattern: Int64(track.playbackKey.hashValue))
         }
-        hasher.combine(Int(progress / 30))
+        hasher.combine(recentsFingerprint)
         let signature = hasher.finalize()
         guard signature != lastPersistedStateSignature else { return }
         lastPersistedStateSignature = signature
