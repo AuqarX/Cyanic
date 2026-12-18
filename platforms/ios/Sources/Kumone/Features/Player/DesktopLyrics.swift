@@ -80,7 +80,7 @@ private final class KeylessWindow: NSWindow {
 /// Screen-sized transparent surface positioning the lyric box by two 0…1
 /// factors (x from left, y from top), draggable with an 8pt center snap.
 private struct DesktopLyricsSurface: View {
-    @StateObject private var player = PlayerService.shared
+    @State private var player = PlayerService.shared
     @StateObject private var settings = SettingsManager.shared
 
     @AppStorage("desktopLyrics.xFactor") private var xFactor = 0.5
@@ -121,13 +121,13 @@ private struct DesktopLyricsSurface: View {
                         }
                 )
         }
-        .environmentObject(player)
+        .environment(player)
         .environmentObject(settings)
     }
 }
 
 private struct DesktopLyricsBox: View {
-    @EnvironmentObject private var player: PlayerService
+    @Environment(PlayerService.self) private var player
 
     private var currentLine: LyricLine? {
         guard player.isPlaying || PlayerService.shared.progress > 0 else { return nil }

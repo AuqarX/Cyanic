@@ -528,7 +528,7 @@ final class HeroBlurCache: @unchecked Sendable {
 }
 
 #if os(iOS)
-private extension UIImage.Orientation {
+extension UIImage.Orientation {
     var cgOrientation: CGImagePropertyOrientation {
         switch self {
         case .up: return .up

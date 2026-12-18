@@ -1,6 +1,6 @@
 import AVFoundation
-import Combine
 import Foundation
+import Observation
 #if os(iOS)
 import UIKit
 #endif
@@ -135,13 +135,14 @@ enum RightPanel {
 /// re-render the scrubbers/lyrics that observe it — not every view holding
 /// the PlayerService.
 @MainActor
-final class PlaybackClock: ObservableObject {
-    @Published var progress: TimeInterval = 0
+@Observable
+final class PlaybackClock {
+    var progress: TimeInterval = 0
     /// 播放/暂停状态镜像（灵动岛环显隐用）：由 PlayerService
     /// 在 isPlaying 变化时同步，只在状态翻转时发布，不随
     /// tick 高频更新。缓冲卡住期间 isPlaying 保持 true，
     /// 本值同为 true（环保持显示、进度停住）。
-    @Published private(set) var isPlaying = false
+    private(set) var isPlaying = false
 
     func setPlaying(_ playing: Bool) {
         guard isPlaying != playing else { return }
@@ -155,47 +156,48 @@ final class PlaybackClock: ObservableObject {
 // synchronizer over `PlayerStore`.
 
 @MainActor
-final class PlayerService: ObservableObject {
+@Observable
+final class PlayerService {
     static let shared = PlayerService()
 
     // MARK: - Observable state
 
-    @Published private(set) var queue: [Track] = []
+    private(set) var queue: [Track] = []
     /// 生效顺序：`queue` 的下标排列（恒为 queue.indices 的
     /// 一个排列）。顺序播放时即原始顺序；随机开启时为
     /// 「已播历史 + 当前 + 随机待播」。队列的单一事实源，
     /// 下一首/上一首/预备下一首全部按它推导。
-    @Published private(set) var effectiveOrder: [Int] = []
+    private(set) var effectiveOrder: [Int] = []
     /// 「下一首播放」插入的 queue 下标（FIFO 顺序），在
     /// 生效序中紧跟当前曲之后成块；开始播放或被跳过后
     /// 退出本表（条目本身留在队列里成为普通出现位置）。
-    private var playNextIndices: [Int] = []
+    @ObservationIgnored private var playNextIndices: [Int] = []
     /// 随机+列表循环回绕时预生成的下一轮顺序：预备下一首
     /// （peek）与真正回绕共用同一份，避免预解析的目标与
     /// 实际回绕落点不一致。队列/模式任何变动即失效。
-    private var pendingCycleOrder: [Int]?
-    @Published private(set) var currentIndex = -1
-    @Published private(set) var currentTrack: Track?
+    @ObservationIgnored private var pendingCycleOrder: [Int]?
+    private(set) var currentIndex = -1
+    private(set) var currentTrack: Track?
     /// 冷启动续播恢复是否已落定（同步快照 + 后台队列合并全部
     /// 完成）。迷你栏门控以此强制 accessory 在恢复落定后重挂
     /// 一次，消除首帧以无歌状态挂载后迟迟不出现的竞态（#90）。
-    @Published private(set) var launchRestoreSettled = false
+    private(set) var launchRestoreSettled = false
     /// 冷启动同步快照已应用的曲目 key（无快照时为 nil）：
     /// 后台完整恢复合并队列时据此区分「快照先行赋值」与
     /// 「用户已抢先播放」，前者合并、后者让路。
-    private var launchSnapshotKey: String?
+    @ObservationIgnored private var launchSnapshotKey: String?
     /// 最近一次写入单曲快照的 key：位置落盘每秒跑，只在
     /// 曲目变化时重写快照文件。
-    private var lastSnapshotKey: String?
+    @ObservationIgnored private var lastSnapshotKey: String?
     /// Signature of the last full-state snapshot actually
     /// written. The periodic foreground save re-encodes up to
     /// 1000 tracks every few seconds; when the queue, order,
     /// recents and a 30-second progress bucket are unchanged,
     /// the encode+write is skipped (the per-second position
     /// file already carries the exact resume point).
-    private var lastPersistedStateSignature: Int?
-    @Published private(set) var source: PlaySource = .none
-    @Published private(set) var isPlaying = false {
+    @ObservationIgnored private var lastPersistedStateSignature: Int?
+    private(set) var source: PlaySource = .none
+    private(set) var isPlaying = false {
         didSet {
             guard oldValue != isPlaying else { return }
             // 同步给高频时钟的窄口径镜像（灵动岛环只观察
@@ -213,12 +215,12 @@ final class PlayerService: ObservableObject {
             updateSystemLyric()
         }
     }
-    @Published private(set) var isBuffering = false {
+    private(set) var isBuffering = false {
         didSet { updateSystemLyric() }
     }
-    @Published private(set) var duration: TimeInterval = 0
+    private(set) var duration: TimeInterval = 0
     /// True when the shown tier was checked against the audio file itself (not just the source's label).
-    @Published private(set) var servedQualityMeasured = false
+    private(set) var servedQualityMeasured = false
     /// Single source of truth for the quality badge: the canonical LX
     /// type (`AudioQuality.lxType`) of the tier the current stream is
     /// actually playing at, or nil while the tier is still unresolved
@@ -228,46 +230,46 @@ final class PlayerService: ObservableObject {
     /// badge, the menu hint and the log can never disagree about what
     /// is playing. The menu checkmark is the separate selection truth
     /// (`currentQuality` / `trackQualityOverride`).
-    @Published private(set) var servedQuality: String?
+    private(set) var servedQuality: String?
     /// The tier label exactly as the source returned it (before
     /// normalization), kept for the menu hint and the four-value log.
-    @Published private(set) var servedQualityProviderLabel: String?
+    private(set) var servedQualityProviderLabel: String?
     /// Canonical tier measured from the audio itself (track probe or
     /// file header); nil when nothing could be measured yet.
-    @Published private(set) var servedQualityMeasuredTier: String?
+    private(set) var servedQualityMeasuredTier: String?
     /// User selection in force when the current stream was resolved
     /// (per-track override or the effective tier, including 总是最高
     /// resolving to `.master`).
-    @Published private(set) var qualitySelectionTier: AudioQuality?
+    private(set) var qualitySelectionTier: AudioQuality?
     /// Tier the current resolve actually requested. Downgrade判定
     /// compares the served tier against this snapshot, never against a
     /// live selection that may have changed since the resolve started.
     /// Processing no longer caps the request (the engine chain decodes
     /// any tier); the only cap left is the per-track compat fallback
     /// after an engine-chain failure.
-    @Published private(set) var requestedQualityTier: AudioQuality?
+    private(set) var requestedQualityTier: AudioQuality?
     /// True when the engine chain failed for this track and the compat
     /// fallback (AVPlayer + processing tap) capped the request to a
     /// tappable 320k tier. The badge shows the tier really playing; the
     /// menu hint explains the fallback.
-    @Published private(set) var qualityCappedForProcessing = false
+    private(set) var qualityCappedForProcessing = false
     /// The route that supplied the playable URL for the current track. This
     /// is intentionally separate from `servedQuality`: a third-party source
     /// can advertise a tier that the logged-in account does not own.
-    @Published private(set) var servedSourceLabel: String?
+    private(set) var servedSourceLabel: String?
     /// The resolved quality belongs to one concrete track. Keeping the key
     /// next to the label prevents a late resolver from making the next song
     /// appear to have the previous song's quality.
-    @Published private(set) var servedQualityTrackKey: String?
+    private(set) var servedQualityTrackKey: String?
     /// Tier pinned to the playing track by an in-player pick. The
     /// menu also writes the pick to the network preference (so later
     /// tracks follow it), but the override keeps this track's
     /// selection — and therefore the menu checkmark — stable if the
     /// settings tier or network changes mid-track. Cleared when a
     /// different track starts.
-    @Published private(set) var trackQualityOverride: AudioQuality?
-    @Published private(set) var unblockSource: String?
-    @Published private(set) var isTrial = false
+    private(set) var trackQualityOverride: AudioQuality?
+    private(set) var unblockSource: String?
+    private(set) var isTrial = false
     let clock = PlaybackClock()
     /// MeloX lyric engine state (Core/Lyrics). PlayerService owns the store
     /// and feeds it Echo tracks; lyric views observe the store directly.
@@ -276,51 +278,51 @@ final class PlayerService: ObservableObject {
         neteaseLyrics: EchoLyricsSupplyAdapter.neteaseLyrics))
     /// Bridge consumed by the MeloX lyric views
     /// (`@Environment(PlayerStore.self)`).
-    lazy var meloPlayerStore = PlayerStore(service: self)
+    @ObservationIgnored lazy var meloPlayerStore = PlayerStore(service: self)
     /// Bumped whenever the lyric time basis jumps (seek, scrub end, track
     /// change, rate change) so MeloX's synchronizer re-anchors immediately.
-    @Published private(set) var lyricSeekRevision = 0
+    private(set) var lyricSeekRevision = 0
     /// Current lyric line identity from the MeloX timeline; drives the mini
     /// player second line and the system surfaces.
-    @Published private(set) var highlightedLyricID: LyricLine.ID?
+    private(set) var highlightedLyricID: LyricLine.ID?
     /// NetEase id resolved for lyric lookup (own id for NetEase tracks, a
     /// metadata match otherwise). Read by PlayerStore's Song mapping.
-    @Published private(set) var resolvedNeteaseLyricID: Int?
+    private(set) var resolvedNeteaseLyricID: Int?
     #if os(iOS)
     let lyricsLiveActivityController = LyricsLiveActivityController()
     let lyricsNotificationController = LyricsNotificationController()
     /// MeloX floating-lyrics (PiP) controller; the app root hosts its
     /// picture-in-picture source and the player exposes the toggle.
-    lazy var floatingLyricsController = FloatingLyricsController(
+    @ObservationIgnored lazy var floatingLyricsController = FloatingLyricsController(
         player: meloPlayerStore, settings: AppSettings.shared, lyricsStore: lyricsStore)
     #endif
-    private var lyricArtworkData: Data?
-    private var lyricArtworkKey: String?
-    private var lastSystemLyricPlaying = false
+    @ObservationIgnored private var lyricArtworkData: Data?
+    @ObservationIgnored private var lyricArtworkKey: String?
+    @ObservationIgnored private var lastSystemLyricPlaying = false
     /// Last lyric text actually handed to the system
     /// surfaces. The pre-first-line fallback (first line's
     /// text with a nil highlight) changes the text without
     /// changing the ID, so publishing keys off the text too.
-    private var lastSystemLyricText: String?
-    private var lastLiveActivityPushAt = Date.distantPast
+    @ObservationIgnored private var lastSystemLyricText: String?
+    @ObservationIgnored private var lastLiveActivityPushAt = Date.distantPast
     let sleepTimer = SleepTimer()
     /// Passthrough to the clock so existing `progress` reads/writes keep working.
     var progress: TimeInterval {
         get { clock.progress }
         set { clock.progress = newValue }
     }
-    @Published var repeatMode: RepeatMode = .off {
+    var repeatMode: RepeatMode = .off {
         didSet { UserDefaults.standard.set(repeatMode.rawValue, forKey: "player.repeat") }
     }
 
-    @Published private(set) var shuffleEnabled = false {
+    private(set) var shuffleEnabled = false {
         didSet { UserDefaults.standard.set(shuffleEnabled, forKey: "player.shuffle") }
     }
 
     /// Apple Music AutoPlay: when the effective order runs out
     /// with repeat off, similar songs are appended and playback
     /// continues. Persisted like shuffle/repeat.
-    @Published var autoPlayEnabled = false {
+    var autoPlayEnabled = false {
         didSet {
             UserDefaults.standard.set(autoPlayEnabled, forKey: "player.autoPlay")
             if autoPlayEnabled {
@@ -335,7 +337,7 @@ final class PlayerService: ObservableObject {
     /// Apple Music Song Transitions (crossfade): natural track
     /// changes overlap the outgoing tail with the incoming head.
     /// The queue button and 设置 → 播放行为 share this state.
-    @Published var crossfadeEnabled = false {
+    var crossfadeEnabled = false {
         didSet {
             UserDefaults.standard.set(crossfadeEnabled, forKey: "player.crossfade")
             if !crossfadeEnabled { cancelCrossfade() }
@@ -343,7 +345,7 @@ final class PlayerService: ObservableObject {
     }
 
     /// Crossfade overlap in seconds (official range 1–12).
-    @Published var crossfadeDuration: Double = 6 {
+    var crossfadeDuration: Double = 6 {
         didSet {
             let clamped = min(max(crossfadeDuration, 1), 12)
             if clamped != crossfadeDuration {
@@ -398,7 +400,7 @@ final class PlayerService: ObservableObject {
         crossfadeEnabled.toggle()
     }
 
-    @Published var volume: Float = 1 {
+    var volume: Float = 1 {
         didSet {
 #if os(iOS)
             // iOS output volume is owned by the system. The visible control
@@ -414,7 +416,7 @@ final class PlayerService: ObservableObject {
 
     /// Playback speed is owned by the player so it is consistent across the
     /// full-screen player, mini-player, CarPlay and interruption resume.
-    @Published var playbackRate: Float = 1 {
+    var playbackRate: Float = 1 {
         didSet {
             let clamped = min(max(playbackRate, 0.5), 2.0)
             if clamped != playbackRate {
@@ -432,14 +434,14 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    @Published private(set) var isFMMode = false
-    @Published private(set) var fmUpcoming: [Track] = []
+    private(set) var isFMMode = false
+    private(set) var fmUpcoming: [Track] = []
     /// Where playback was most recently started from, newest first —
     /// surfaced as "Recently Played" in the Dock menu.
-    @Published private(set) var recentContexts: [PlayContext] = []
+    private(set) var recentContexts: [PlayContext] = []
     /// Songs actually started on this device, newest first. Separate from the
     /// NetEase play-count ranking and from `recentContexts`, which stores places.
-    @Published private(set) var recentTracks: [Track] = []
+    private(set) var recentTracks: [Track] = []
     /// The lyric line under the MeloX timeline focus, for the mini player
     /// and other compact surfaces. Nil before the first line or without
     /// lyrics.
@@ -455,16 +457,16 @@ final class PlayerService: ObservableObject {
         if let lyricSeekTarget { return lyricSeekTarget.target }
         return livePlaybackTime
     }
-    @Published var activePanel: RightPanel?
-    @Published var showNowPlaying = false
+    var activePanel: RightPanel?
+    var showNowPlaying = false
     /// 用户主动点播计数：play(tracks:)/playTrack/playQueueIndex
     /// 等用户入口每次真正开始播放时递增；自动切歌
     /// （advanceToNext/startPlaying）不递增。主窗口据此
     /// 判定本次播放的来源 tab（搜索内点播武装迷你栏并
     /// 展开播放页，自动切歌不重复展开）。
-    @Published private(set) var userPlayBeganToken = 0
+    private(set) var userPlayBeganToken = 0
     /// Set by the player screen (tap on the artist); the main window pushes it onto the current tab.
-    @Published var pendingDestination: Destination?
+    var pendingDestination: Destination?
 
     /// Resolves the artist-page destination for one of a track's artists
     /// by the track's source platform. Returns nil when the artist cannot
@@ -678,8 +680,8 @@ final class PlayerService: ObservableObject {
         currentTrack != nil || !queue.isEmpty || !recentContexts.isEmpty
     }
 
-    private var lastProgressPersistAt = Date.distantPast
-    private var lastPositionPersistAt = Date.distantPast
+    @ObservationIgnored private var lastProgressPersistAt = Date.distantPast
+    @ObservationIgnored private var lastPositionPersistAt = Date.distantPast
     func savePlaybackProgress() {
         persistState()
         // The lightweight position file is written synchronously so a
@@ -883,30 +885,30 @@ final class PlayerService: ObservableObject {
     /// decodes any tier itself; everything else stays on AVPlayer.
     private enum PlaybackBackend { case avPlayer, engine }
 
-    private var activeBackend: PlaybackBackend = .avPlayer
-    private var enginePlayer: EngineAudioPlayer?
+    @ObservationIgnored private var activeBackend: PlaybackBackend = .avPlayer
+    @ObservationIgnored private var enginePlayer: EngineAudioPlayer?
     /// Tracks whose engine chain failed this session: they stay on the
     /// AVPlayer compat chain (with the old 320k cap) so a broken stream
     /// cannot loop between chains. Scoped per track, session-only.
-    private var engineFallbackTrackKeys: Set<String> = []
+    @ObservationIgnored private var engineFallbackTrackKeys: Set<String> = []
     /// URL the current track resolved to; chain switches reuse it so a
     /// processing toggle never needs a re-resolve.
-    private var currentResolvedURL: URL?
+    @ObservationIgnored private var currentResolvedURL: URL?
     /// Read-only view of the current track's resolved source URL
     /// for backdrop beat analysis; nil until a track resolves.
     var currentAudioSourceURL: URL? { currentResolvedURL }
-    private var engineTickerTask: Task<Void, Never>?
+    @ObservationIgnored private var engineTickerTask: Task<Void, Never>?
     /// Stall backstop for the engine chain: the pump's buffering events
     /// cannot fire while a reader pull is blocked on the network, so the
     /// position ticker also watches for a frozen position.
-    private var engineStallPosition: TimeInterval = -1
-    private var engineStallSince: Date?
+    @ObservationIgnored private var engineStallPosition: TimeInterval = -1
+    @ObservationIgnored private var engineStallSince: Date?
     /// True after the engine chain reported end-of-track; the ticker
     /// must not republish the end position over the queue-end reset.
-    private var enginePlaybackEnded = false
+    @ObservationIgnored private var enginePlaybackEnded = false
     /// True while the ticker's stall backstop (not a pump event) owns
     /// the buffering flag, so only it clears what it set.
-    private var engineStallBuffering = false
+    @ObservationIgnored private var engineStallBuffering = false
 
     /// The chain a track should play on right now: engine whenever
     /// processing would audibly change the samples, AVPlayer otherwise
@@ -1257,17 +1259,17 @@ final class PlayerService: ObservableObject {
     /// track to retryAfterBadSource — reject the URL, re-resolve,
     /// resume at the frozen position (≤4 rounds, then skip/stop
     /// with the real reason; never a silent freeze).
-    fileprivate var stallLastPosition: TimeInterval = -1
-    fileprivate var stallFrozenSince: Date?
-    fileprivate var stallRecoverySuppressedUntil: Date = .distantPast
+    @ObservationIgnored fileprivate var stallLastPosition: TimeInterval = -1
+    @ObservationIgnored fileprivate var stallFrozenSince: Date?
+    @ObservationIgnored fileprivate var stallRecoverySuppressedUntil: Date = .distantPast
     /// Standby player holding the handoff pre-buffer probe so
     /// the next asset and its connection are warm at the swap
     /// (#125). The probe item is discarded at consume time;
     /// the main chain mounts a fresh item (#126).
-    fileprivate var standbyPlayer: AVPlayer?
+    @ObservationIgnored fileprivate var standbyPlayer: AVPlayer?
     /// Last handoff preparation duration; widens the next prepare
     /// window when resolutions run slow.
-    fileprivate var lastPrepareDuration: TimeInterval = 0
+    @ObservationIgnored fileprivate var lastPrepareDuration: TimeInterval = 0
 
     func availableQualitiesForCurrentTrack(forceRefresh: Bool = false) async -> [AudioQuality] {
         guard let track = currentTrack else { return [] }
@@ -1584,7 +1586,7 @@ final class PlayerService: ObservableObject {
     /// stays optimistically anchored at the target and engine samples are
     /// ignored for the time basis. The deadline is a backstop: a seek that
     /// never lands releases the target instead of pinning lyrics forever.
-    private var lyricSeekTarget: (target: TimeInterval, deadline: Date)?
+    @ObservationIgnored private var lyricSeekTarget: (target: TimeInterval, deadline: Date)?
     /// Post-seek drift verification (Coda's multi-point recheck):
     /// after a seek lands, the landing anchor is projected
     /// forward by accumulated playing time and compared against
@@ -1597,14 +1599,14 @@ final class PlayerService: ObservableObject {
     // 检查点按播放时钟（accumulatedPlaying）推进
     // （F4-13）：暂停期投影与引擎同冻结，墙钟推进
     // 会白白烧掉检查点，恢复后的偏移无人复核。
-    private var seekVerification: (trackKey: String, anchorPosition: TimeInterval,
+    @ObservationIgnored private var seekVerification: (trackKey: String, anchorPosition: TimeInterval,
                                    accumulatedPlaying: TimeInterval, lastSampleDate: Date,
                                    wasPlaying: Bool,
                                    checkpoints: [TimeInterval])?
-    private var lyricSamplingTask: Task<Void, Never>?
+    @ObservationIgnored private var lyricSamplingTask: Task<Void, Never>?
     /// Double guard with `resolveGeneration` for lyric loads: a superseded
     /// request may not publish even within the same track generation.
-    private var lyricsRequestID = UUID()
+    @ObservationIgnored private var lyricsRequestID = UUID()
 
     /// Optimistic lyric alignment for a seek: anchor lyric time at the
     /// target now; the sampling loop releases the hold once the engine
@@ -1807,7 +1809,7 @@ final class PlayerService: ObservableObject {
         let lineChanged = newID != highlightedLyricID
         let textChanged = newText != lastSystemLyricText
         let playingChanged = isPlaying != lastSystemLyricPlaying
-        // Assign only on change: these are @Published and the sampler runs
+        // Assign only on change: these are @Observable-tracked and the sampler runs
         // at 10 Hz.
         if highlightedLyricID != newID { highlightedLyricID = newID }
         lastSystemLyricPlaying = isPlaying
@@ -1888,26 +1890,26 @@ final class PlayerService: ObservableObject {
     }
     #endif
 
-    private var timeObserver: Any?
+    @ObservationIgnored private var timeObserver: Any?
     /// Interval the installed periodic observer currently
     /// runs at, so the background fast lane can reinstall
     /// only on an actual cadence change.
-    private var installedObserverInterval: TimeInterval = 0
-    private var endObserver: NSObjectProtocol?
-    private var statusObservation: NSKeyValueObservation?
-    private var resolveGeneration = 0
+    @ObservationIgnored private var installedObserverInterval: TimeInterval = 0
+    @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var resolveGeneration = 0
     /// Only the newest track may own resolver/lyrics work.  Cancelling the
     /// previous tasks also prevents rapid next/previous taps from keeping
     /// several source requests, AVAsset probes and lyric parsers alive at once.
-    private var resolveTask: Task<Void, Never>?
-    private var lyricsTask: Task<Void, Never>?
+    @ObservationIgnored private var resolveTask: Task<Void, Never>?
+    @ObservationIgnored private var lyricsTask: Task<Void, Never>?
     private struct QualityAvailabilityCacheEntry {
         let expiresAt: Date
         let qualities: [AudioQuality]
     }
-    private var qualityAvailabilityCache: [String: QualityAvailabilityCacheEntry] = [:]
+    @ObservationIgnored private var qualityAvailabilityCache: [String: QualityAvailabilityCacheEntry] = [:]
     /// Tiers confirmed per track (and source / account state), kept across launches.
-    private var knownQualityTiers: [String: Set<String>] = {
+    @ObservationIgnored private var knownQualityTiers: [String: Set<String>] = {
         let stored = UserDefaults.standard.dictionary(forKey: "moumusic.knownQualityTiers") as? [String: [String]] ?? [:]
         return stored.mapValues(Set.init)
     }()
@@ -1923,23 +1925,23 @@ final class PlayerService: ObservableObject {
         }
         UserDefaults.standard.set(knownQualityTiers.mapValues { Array($0) }, forKey: "moumusic.knownQualityTiers")
     }
-    private var pendingSeek: TimeInterval?
+    @ObservationIgnored private var pendingSeek: TimeInterval?
     /// 续播时正处在「先 seek 后放声」的窗口内：此时引擎时间还是 0，
     /// 歌词和进度都必须以 `progress`（恢复的位置）为准。
-    private var isRestoringSeek = false
+    @ObservationIgnored private var isRestoringSeek = false
     /// URLs already found to be 30-second previews, per track, so the re-resolve asks for another one.
-    private var previewRejects: [String: Set<String>] = [:]
+    @ObservationIgnored private var previewRejects: [String: Set<String>] = [:]
     /// 同一首歌最近的解析时间。部分音源每次解析都会生成新地址，
     /// 基于 URL 的去重拦不住，这里用次数上限兜底，避免
     /// 「解析 → 播放失败 → 再解析」的循环拖垮 CPU。
-    private var resolveBursts: [String: [Date]] = [:]
+    @ObservationIgnored private var resolveBursts: [String: [Date]] = [:]
     /// URLs that failed inside AVPlayer (HTTP error, HTML body, unreadable stream): excluded when re-resolving.
-    private var playbackRejects: [String: Set<String>] = [:]
+    @ObservationIgnored private var playbackRejects: [String: Set<String>] = [:]
     /// Observes the current item; a failed item must trigger a source switch instead of a silent stop.
-    private var itemFailureObserver: NSObjectProtocol?
-    private var itemStatusObservation: NSKeyValueObservation?
-    private var playbackWatchdog: Task<Void, Never>?
-    private var consecutiveFailures = 0
+    @ObservationIgnored private var itemFailureObserver: NSObjectProtocol?
+    @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var playbackWatchdog: Task<Void, Never>?
+    @ObservationIgnored private var consecutiveFailures = 0
 
     // MARK: - Background handoff (曲末衔接)
     //
@@ -2021,7 +2023,7 @@ final class PlayerService: ObservableObject {
         let standbyBufferedSeconds: Double
     }
 
-    private var preparedNext: PreparedNext?
+    @ObservationIgnored private var preparedNext: PreparedNext?
     /// 切歌分片错峰（#138 P8）：起播关键路径（解析→
     /// 出声）先行，非关键同窗任务延后到出声后分片
     /// 执行，切歌瞬间不与首帧/首声抢主线程与连接池。
@@ -2048,47 +2050,47 @@ final class PlayerService: ObservableObject {
 
     /// 切歌分片任务（LX 预解析两片）：新切歌取消
     /// 旧片，防快速连切时旧分片叠加执行。
-    private var trackChangeSliceTask: Task<Void, Never>?
+    @ObservationIgnored private var trackChangeSliceTask: Task<Void, Never>?
 
-    private var preResolveTask: Task<Void, Never>?
+    @ObservationIgnored private var preResolveTask: Task<Void, Never>?
     /// playbackKey of the track the in-flight pre-resolve targets.
-    private var preResolveTargetKey: String?
+    @ObservationIgnored private var preResolveTargetKey: String?
     /// Last pre-resolve failure per track, so a failing source is
     /// retried on a backoff instead of every position tick (which
     /// would also burn the track's resolve-burst budget before its
     /// real start).
-    private var preResolveFailure: (key: String, at: Date)?
+    @ObservationIgnored private var preResolveFailure: (key: String, at: Date)?
     /// Safety net for a missed end-of-track event (either chain).
-    private var endWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var endWatchdogTask: Task<Void, Never>?
     /// resolveGeneration whose end event was already handled, so the
     /// watchdog can never double-advance.
-    private var endHandledGeneration = -1
-    private var lastTrackEndedAt: Date?
+    @ObservationIgnored private var endHandledGeneration = -1
+    @ObservationIgnored private var lastTrackEndedAt: Date?
     /// The current start came from an automatic advance (track end /
     /// skip), not a user tap: failures retry once, then skip.
-    private var currentStartWasAutoAdvance = false
-    private var autoAdvanceRetriesUsed = 0
+    @ObservationIgnored private var currentStartWasAutoAdvance = false
+    @ObservationIgnored private var autoAdvanceRetriesUsed = 0
     /// Set when an auto-advance start is waiting for its first audio;
     /// the first-audio hooks release the handoff background task.
-    private var handoffAwaitingFirstAudio = false
+    @ObservationIgnored private var handoffAwaitingFirstAudio = false
 #if os(iOS)
-    private var handoffBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var handoffBackgroundTask: UIBackgroundTaskIdentifier = .invalid
 #endif
-    private var scrobbled = false
-    private var startScrobbled = false
-    private var listeningSeconds: TimeInterval = 0
-    private var listeningAnchor: TimeInterval?
-    private var listeningStartTask: Task<(trackID: Int, sourceID: Int)?, Never>?
-    private var listeningFinishTask: Task<Void, Never>?
+    @ObservationIgnored private var scrobbled = false
+    @ObservationIgnored private var startScrobbled = false
+    @ObservationIgnored private var listeningSeconds: TimeInterval = 0
+    @ObservationIgnored private var listeningAnchor: TimeInterval?
+    @ObservationIgnored private var listeningStartTask: Task<(trackID: Int, sourceID: Int)?, Never>?
+    @ObservationIgnored private var listeningFinishTask: Task<Void, Never>?
     /// Seconds of the current listening session already sent to NetEase
     /// (pause/background segments report incrementally; the final settle
     /// only sends the remainder, so a session is never double-counted).
-    private var listeningReportedSeconds: Int = 0
+    @ObservationIgnored private var listeningReportedSeconds: Int = 0
     /// Segments whose scrobble failed even after the silent retry.
     /// Each carries its own track/source pair, so a later flush can
     /// re-send it without touching the then-current session. Capped
     /// so a long outage cannot grow this without bound.
-    private var pendingScrobbleSegments: [(
+    @ObservationIgnored private var pendingScrobbleSegments: [(
         trackID: Int, sourceID: Int, seconds: Int, interrupted: Bool
     )] = []
 #if os(iOS)
@@ -2099,7 +2101,7 @@ final class PlayerService: ObservableObject {
         let sourceLabel: String
     }
 #endif
-    private var runtimeStarted = false
+    @ObservationIgnored private var runtimeStarted = false
 
     private init() {
         // 冷启动打点的 t0 锚点：本单例在场景搭建期最早被触达
@@ -2361,7 +2363,7 @@ final class PlayerService: ObservableObject {
     }
     #endif
 
-    private var lastAppliedIOBufferDuration: TimeInterval = -1
+    @ObservationIgnored private var lastAppliedIOBufferDuration: TimeInterval = -1
 
     /// IO buffer sizing by app state. The background value
     /// (0.15 s) cuts the real-time render thread's wakeup rate
@@ -2549,12 +2551,12 @@ final class PlayerService: ObservableObject {
 
 
     /// Set while the user drags the seek bar so the time observer doesn't fight the thumb.
-    var isScrubbing = false
+    @ObservationIgnored var isScrubbing = false
     /// 最近一次拖动预览的时间：手势被打断时靠它识别残留的 isScrubbing。
-    private var lastScrubPreviewAt = Date.distantPast
+    @ObservationIgnored private var lastScrubPreviewAt = Date.distantPast
 
     #if os(iOS)
-    private var wasPlayingBeforeInterruption = false
+    @ObservationIgnored private var wasPlayingBeforeInterruption = false
 
     private func handleMediaServicesReset() {
         DiagnosticLogStore.shared.append(
@@ -2956,9 +2958,9 @@ final class PlayerService: ObservableObject {
 
     // MARK: Fade in / out (设置 → 播放设置 → 播放暂停淡入淡出)
 
-    private var fadeTask: Task<Void, Never>?
+    @ObservationIgnored private var fadeTask: Task<Void, Never>?
     /// Until this moment a fade owns the player gain; afterwards the gain / pause state must match `isPlaying`.
-    private var fadeDeadline = Date.distantPast
+    @ObservationIgnored private var fadeDeadline = Date.distantPast
     private var fadeEnabled: Bool {
         UserDefaults.standard.object(forKey: "moumusic.fadeEnabled") as? Bool ?? true
     }
@@ -3103,13 +3105,13 @@ final class PlayerService: ObservableObject {
         seek(to: max(line.time - advance, 0), completion: completion)
     }
 
-    private var seekInFlight = false
+    @ObservationIgnored private var seekInFlight = false
     /// 作废过期 seek 回调：看门狗或切歌后，旧回调不得再改状态。
-    private var seekGeneration = 0
-    private var seekRetryCount = 0
-    private var lastSeekRequestAt = Date.distantPast
-    private var queuedSeekTarget: TimeInterval?
-    private var queuedSeekCompletions: [@MainActor () -> Void] = []
+    @ObservationIgnored private var seekGeneration = 0
+    @ObservationIgnored private var seekRetryCount = 0
+    @ObservationIgnored private var lastSeekRequestAt = Date.distantPast
+    @ObservationIgnored private var queuedSeekTarget: TimeInterval?
+    @ObservationIgnored private var queuedSeekCompletions: [@MainActor () -> Void] = []
 
     /// Chase-style seeking: while one seek is running only the newest target is kept, so scrubbing quickly
     /// never piles up requests on a streaming asset.
@@ -3506,7 +3508,7 @@ final class PlayerService: ObservableObject {
 
     // MARK: - AutoPlay （自动续播）
 
-    private var autoPlayFetchTask: Task<Void, Never>?
+    @ObservationIgnored private var autoPlayFetchTask: Task<Void, Never>?
 
     /// Prefetch trigger: entering the last two effective
     /// positions with repeat off fetches the next similar batch
@@ -3697,31 +3699,31 @@ final class PlayerService: ObservableObject {
 
     /// Secondary player carrying the outgoing track's tail
     /// while the incoming track starts on the main chain.
-    private var crossfadeOutgoingPlayer: AVPlayer?
-    private var crossfadeOutgoingEngine: EngineAudioPlayer?
-    private var crossfadeRampTask: Task<Void, Never>?
+    @ObservationIgnored private var crossfadeOutgoingPlayer: AVPlayer?
+    @ObservationIgnored private var crossfadeOutgoingEngine: EngineAudioPlayer?
+    @ObservationIgnored private var crossfadeRampTask: Task<Void, Never>?
     /// resolveGeneration whose crossfade already began, so the
     /// per-tick trigger fires once per track.
-    private var crossfadeBeganGeneration = -1
+    @ObservationIgnored private var crossfadeBeganGeneration = -1
     /// resolveGeneration whose tail player is pre-loaded
     /// (muted, paused) ahead of the trigger.
-    private var crossfadeTailPreparedGeneration = -1
+    @ObservationIgnored private var crossfadeTailPreparedGeneration = -1
     /// True once the tail is audibly carrying the outgoing
     /// song (handoff done); false while merely pre-loaded.
-    private var crossfadeTailActivated = false
+    @ObservationIgnored private var crossfadeTailActivated = false
     /// Main-chain gain owned by the ramp while an overlap is
     /// active; item-attach paths must honour it instead of
     /// resetting volume to unity mid-ramp.
-    private var crossfadeMainGain: Float = 1
+    @ObservationIgnored private var crossfadeMainGain: Float = 1
     /// Outgoing track duration captured at handoff, for tail
     /// remaining-time computation.
-    private var crossfadeOutgoingDuration: TimeInterval = 0
+    @ObservationIgnored private var crossfadeOutgoingDuration: TimeInterval = 0
     /// The crossfade trigger consumed the sleep timer's
     /// end-of-track stop; the natural end must honour it.
-    private var sleepStopAtTrackEnd = false
+    @ObservationIgnored private var sleepStopAtTrackEnd = false
     /// True while a crossfade-initiated start is in flight, so
     /// startPlaying does not cancel the outgoing tail it owns.
-    private var crossfadeStartInFlight = false
+    @ObservationIgnored private var crossfadeStartInFlight = false
 
     private var crossfadeActive: Bool {
         crossfadeOutgoingPlayer != nil || crossfadeOutgoingEngine != nil
@@ -5787,7 +5789,7 @@ final class PlayerService: ObservableObject {
 
     /// Resolve a full-length provider URL using the account belonging to the
     /// track's catalogue. The returned quality is the provider's response.
-    private var lastOfficialFailure = ""
+    @ObservationIgnored private var lastOfficialFailure = ""
 
     /// Position in the highest-to-lowest quality order (smaller = better); nil for unknown labels.
     private static func qualityRank(_ lxType: String?) -> Int? {

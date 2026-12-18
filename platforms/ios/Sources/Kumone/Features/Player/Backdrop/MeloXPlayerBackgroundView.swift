@@ -127,6 +127,7 @@ struct MeloXPlayerBackgroundView: View, Equatable {
             NowPlayingFlowingLightBackground(
                 size: size,
                 palette: flowingLightPalette,
+                isBehindLyrics: isBehindLyrics,
                 motionIntensity:
                     settings.playerBackgroundMotionIntensity,
                 saturation:

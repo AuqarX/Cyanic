@@ -19,6 +19,9 @@ struct NowPlayingFlowingLightBackground: View {
 
     let size: CGSize
     let palette: ArtworkFlowingLightPalette
+    /// 歌词沉浸态（#139 路径 4）：背景降帧让预算
+    /// 给歌词管线。
+    var isBehindLyrics = false
     let motionIntensity: Double
     let saturation: Double
     let beatEffectsEnabled: Bool
@@ -139,6 +142,10 @@ struct NowPlayingFlowingLightBackground: View {
         }
         if isLowPowerModeEnabled || renderQuality == .low || thermalState == .serious {
             return 0.85 / 15.0
+        }
+        // 歌词沉浸态降至 12fps（#139 路径 4）。
+        if isBehindLyrics {
+            return 0.85 / 12.0
         }
         if allowsBeatEffects || renderQuality == .high {
             return 0.85 / 24.0

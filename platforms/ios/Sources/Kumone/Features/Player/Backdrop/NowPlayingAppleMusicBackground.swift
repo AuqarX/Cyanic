@@ -150,7 +150,15 @@ struct NowPlayingAppleMusicBackground: View {
     }
 
     private var pausesTimeline: Bool {
-        pausesAnimation && pinchStartedAt == nil
+        if pinchStartedAt != nil { return false }
+        // 静止帧复用（#139 路径 4）：无运动强度、无
+        // 音频响应且不在捏合转场时画面恒定，停表
+        // 复用上一帧，不再逐帧重渲 shader。
+        if motionIntensity <= 0 && !needsAudioSpectrum
+            && !isBehindLyrics {
+            return true
+        }
+        return pausesAnimation
     }
 
     private var usesLowPowerArtwork: Bool {
@@ -185,6 +193,12 @@ struct NowPlayingAppleMusicBackground: View {
             return 0.85 / 20.0
         }
         if thermalState == .serious {
+            return 0.85 / 24.0
+        }
+        // 歌词沉浸态（#139 路径 4）：背景被歌词层
+        // 遮罩大面积覆盖，降至 24fps 让帧预算给
+        // 歌词 Metal 管线；捏合转场期由首档保 60。
+        if isBehindLyrics {
             return 0.85 / 24.0
         }
         if needsAudioSpectrum || renderQuality == .high {

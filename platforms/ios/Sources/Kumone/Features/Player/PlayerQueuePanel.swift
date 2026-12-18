@@ -1,0 +1,400 @@
+import SwiftUI
+
+/// 播放页队列面板（#139 自 NowPlayingView.swift 机械拆分，行为不变）。
+
+#if os(iOS)
+
+struct CompactQueueContent: View {
+    @ObservedObject private var playback = PlaybackSnapshot.shared
+    @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
+    @ObservedObject private var queue = PlaybackQueueSnapshot.shared
+    // F4-18：队列行红心指示与单曲行同源（本地收藏
+    // + 云端镜像显示口径），父视图观察、行收快照值。
+    @ObservedObject private var favorites = FavoritesStore.shared
+    @ObservedObject private var cloudFavorites = CloudFavoriteStore.shared
+    private var player: PlayerService { PlayerService.shared }
+    @Environment(\.openPlayerDestinationAction) private var openDestinationAction
+
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            // Apple Music 四胶囊：随机 / 循环 / 自动续播 / 自动过渡。
+            // 量测（图1，3px/pt）：胶囊高 114px=38pt、间距
+            // 40px≈13pt、圆角为半高、图标字形高约 19pt；
+            // 胶囊宽随内容区等分（官方 251px≈84pt、边距
+            // 98px≈32.7pt，Cyanic 头部边距 24pt，故宽等分
+            // 约 88pt、两端与头部封面对齐）。
+            HStack(spacing: 13) {
+                modeButton(
+                    label: chrome.shuffleEnabled ? "关闭随机播放" : "随机播放",
+                    isActive: chrome.shuffleEnabled,
+                    action: toggleShuffleWithBanner
+                ) {
+                    Image(systemName: "shuffle")
+                }
+                modeButton(
+                    label: repeatLabel,
+                    isActive: chrome.repeatMode != .off,
+                    action: cycleRepeatWithBanner
+                ) {
+                    Image(systemName: chrome.repeatMode == .one ? "repeat.1" : "repeat")
+                }
+                modeButton(
+                    label: chrome.autoPlayEnabled ? "关闭自动续播" : "自动续播",
+                    isActive: chrome.autoPlayEnabled,
+                    isEnabled: chrome.autoPlayAvailable,
+                    action: toggleAutoPlayWithBanner
+                ) {
+                    Image(systemName: "infinity")
+                }
+                modeButton(
+                    label: chrome.crossfadeEnabled ? "关闭自动过渡" : "自动过渡",
+                    isActive: chrome.crossfadeEnabled,
+                    action: toggleTransitionWithBanner
+                ) {
+                    AutoTransitionGlyph(height: 17, onLight: chrome.crossfadeEnabled)
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline) {
+                Text("继续播放")
+                    .font(AppFont.font(.title3, weight: .bold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text("\(queue.queueEntries.count) 首")
+                    .font(AppFont.font(.caption).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.46))
+            }
+
+            if queue.queueEntries.isEmpty && playback.currentTrack == nil {
+                VStack(spacing: Theme.Spacing.md) {
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 28, weight: .light))
+                    Text("播放队列是空的")
+                        .font(AppFont.font(.subheadline, weight: .semibold))
+                }
+                .foregroundStyle(.white.opacity(0.5))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    // 完整队列渲染（#125 不限量）：已播段在
+                    // 当前行上方，可向上翻看；打开时一次性
+                    // 定位当前行，之后自由滚动不回弹锁定；
+                    // 切歌不强制拉回（用户翻看中不打扰）。
+                    List {
+                        ForEach(queue.queueEntries) { entry in
+                            queueRow(entry: entry)
+                        }
+                        // 长按拖动调整待播段顺序（已播段不可拖）。
+                        .onMove { player.moveQueueEntries(fromOffsets: $0, toOffset: $1) }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .scrollIndicators(.hidden)
+                    // 渐隐停靠点收在末端（F4-03）：旧三色
+                    // 等距渐变自 50% 高度起线性淡出，队尾
+                    // 行长期半透明；改 0/0.92/1.0 后仅末端
+                    // 8% 羽化，队尾行可读。
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black, location: 0),
+                                .init(color: .black, location: 0.92),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    // 打开队列时定位到当前行（官方行为），
+                    // 不再保留手动「定位当前」控件。锚点
+                    // 与 Panels QueuePanel 统一为 .center
+                    // （F4-06：.top 使已播段不可见）；大
+                    // 队列下目标行可能尚未物化，首帧后
+                    // 两次重试定位，任务随视图消失取消，
+                    // 用户开始滚动后不再打扰（重试窗仅
+                    // 打开后约 0.5 秒）。
+                    .task {
+                        proxy.scrollTo("queue-current", anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(150))
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo("queue-current", anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo("queue-current", anchor: .center)
+                    }
+                }
+            }
+        }
+        .padding(.top, Theme.Spacing.sm)
+        // 模式说明走统一反馈条（#138 G9）：原队列内官方深色
+        // 横幅已迁 FeedbackCenter，全软件反馈样式收一。
+    }
+
+    private var repeatLabel: String {
+        switch chrome.repeatMode {
+        case .off: return "开启列表循环"
+        case .all: return "切换为单曲循环"
+        case .one: return "关闭循环播放"
+        }
+    }
+
+    /// 队列单行（#125 全量队列）：当前行固定 id 供打开时
+    /// 一次性定位；已播行可点跳、无移除钮；待播行可拖
+    /// 排序与左滑移除。行构建独立成函数，避免 List 内容
+    /// 闭包内条件分支与修饰符链叠加加重类型推断负担。
+    @ViewBuilder
+    private func queueRow(entry: QueueEntry) -> some View {
+        // F4-18：红心口径与 TrackRow 一致（本地收藏
+        // 或云端镜像显示命中）。
+        let isFavorite = favorites.contains(entry.track)
+            || cloudFavorites.displayContains(entry.track)
+        if entry.position == queue.currentQueuePosition {
+            CompactQueueRow(
+                track: entry.track, isCurrent: true,
+                currentQueuePosition: queue.currentQueuePosition,
+                isPlayingCurrent: playback.isPlaying,
+                isFavorite: isFavorite,
+                onNavigate: openDestinationAction
+            )
+            .equatable()
+            .id("queue-current")
+            // F4-18：当前行不再多加纵向 padding，
+            // 与普通行同高，切歌不行高跳动。
+            .modifier(QueueRowChrome())
+            // F4-05：当前行不可拖起（与已播行同口径，
+            // moveQueueEntries 守卫只作兜底）。
+            .moveDisabled(true)
+        } else {
+            CompactQueueRow(
+                track: entry.track, position: entry.position,
+                currentQueuePosition: queue.currentQueuePosition,
+                isPlayingCurrent: false,
+                isFavorite: isFavorite,
+                onNavigate: openDestinationAction
+            )
+            .equatable()
+            .id(entry.position)
+            .modifier(QueueRowChrome())
+            // F4-05 手势仲裁：行上只剩两方——长按菜单
+            // （trackContextMenu）与 List .onMove 拖动
+            // 排序。原 .onDrag 预览拖拽与 .onMove 同为
+            // 长按拖拽、三方互抢，已删死路径。仲裁口径：
+            // 长按静止出菜单，长按后拖动由 List 拖拽
+            // 接管排序（系统长按拖拽仲裁，移动后菜单
+            // 不再弹出）。已播行 moveDisabled 不可拖
+            // 起，待播行可拖；落点守卫在
+            // moveQueueEntries（只许落到当前行之后）。
+            .moveDisabled(entry.position <= queue.currentQueuePosition)
+            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                if entry.position > queue.currentQueuePosition {
+                    Button(role: .destructive) {
+                        player.removeUpcoming(atPosition: entry.position)
+                    } label: {
+                        Label("移除", systemImage: "trash")
+                    }
+                }
+            }
+        }
+    }
+
+    private func modeButton<Glyph: View>(
+        label: String,
+        isActive: Bool,
+        isEnabled: Bool = true,
+        action: @escaping () -> Void,
+        @ViewBuilder glyph: () -> Glyph
+    ) -> some View {
+        Button(action: action) {
+            glyph()
+                .font(AppFont.font(size: 20, weight: .semibold))
+                .foregroundStyle(
+                    isActive
+                        ? Color.black.opacity(0.85)
+                        : .white.opacity(isEnabled ? 1 : 0.30)
+                )
+                .frame(maxWidth: .infinity, minHeight: 38)
+                .background(
+                    isActive ? AnyShapeStyle(.white.opacity(0.96)) : AnyShapeStyle(.white.opacity(0.14)),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.pressable)
+        .disabled(!isEnabled)
+        .accessibilityLabel(Text(verbatim: label))
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+
+    // MARK: - 模式切换与说明横幅
+
+    // 模式切换后读 player 实时值定横幅文案：切换
+    // 同步落盘，快照镜像经发布者异步一跳，读镜像
+    // 会拿到切换前状态。
+    private func toggleShuffleWithBanner() {
+        player.toggleShuffle()
+        showModeBanner(player.shuffleEnabled
+            ? (title: "随机播放已打开", subtitle: "歌曲将以随机顺序播放。")
+            : (title: "随机播放已关闭", subtitle: "歌曲将按顺序播放。"))
+    }
+
+    private func cycleRepeatWithBanner() {
+        player.cycleRepeatMode()
+        switch player.repeatMode {
+        case .all:
+            showModeBanner((title: "循环播放已打开", subtitle: "播放列表将循环播放。"))
+        case .one:
+            showModeBanner((title: "单曲循环已打开", subtitle: "当前歌曲将重复播放。"))
+        case .off:
+            showModeBanner((title: "循环播放已关闭", subtitle: "播放列表播完后将停止播放。"))
+        }
+    }
+
+    private func toggleAutoPlayWithBanner() {
+        // 续播不可用时按钮已置灰禁用，不弹横幅。
+        guard player.autoPlayAvailable else { return }
+        player.toggleAutoPlay()
+        showModeBanner(player.autoPlayEnabled
+            ? (title: "自动续播已打开", subtitle: "播放列表结束后将继续播放相似歌曲。")
+            : (title: "自动续播已关闭", subtitle: "播放列表结束后将停止播放。"))
+    }
+
+    private func toggleTransitionWithBanner() {
+        player.toggleCrossfade()
+        showModeBanner(player.crossfadeEnabled
+            ? (title: "自动过渡已打开", subtitle: "歌曲将无缝过渡至下一首。")
+            : (title: "自动过渡已关闭", subtitle: "歌曲之间将直接切换。"))
+    }
+
+    /// 模式切换说明走统一反馈条（#138 G9）：标题与说明
+    /// 合成一条文案，样式、停留时长、触觉与全软件一致。
+    private func showModeBanner(_ banner: (title: String, subtitle: String)) {
+        Haptics.tick()
+        FeedbackCenter.shared.show("\(banner.title)：\(banner.subtitle)", kind: .info)
+    }
+}
+
+/// 队列行（#136 Equatable 隔离）：只比行展示字段
+/// 与派生动作（与 Panels QueueRow 同口径），队列
+/// 刷新时未变化行跳过 body；当前序位置与播放态
+/// 由父视图以值传入，行不观察任何播放对象。
+private struct CompactQueueRow: View, Equatable {
+    var fontVersion: Int = AppFont.version
+    let track: Track
+    var isCurrent: Bool = false
+    /// 生效序位置（待播行点播用）；当前行无位置。
+    var position: Int? = nil
+    /// 当前生效序位置（快照值）：派生移除可见性与
+    /// 「下一首播放」动作形态。
+    var currentQueuePosition: Int = -1
+    /// 当前行声波动画开关（快照 isPlaying 值）。
+    var isPlayingCurrent: Bool = false
+    /// 已收藏指示（F4-18）：父视图按 TrackRow 同
+    /// 口径解析后以值传入。
+    var isFavorite: Bool = false
+    /// 菜单前往专辑/艺人：播放页内无导航栈，回调宿主
+    /// 在播放页之上呈现详情（与歌手名点按同口径）。
+    var onNavigate: ((Destination) -> Void)? = nil
+
+    static func == (lhs: CompactQueueRow, rhs: CompactQueueRow) -> Bool {
+        lhs.fontVersion == rhs.fontVersion
+            && lhs.track.playbackKey == rhs.track.playbackKey
+            && lhs.track.album == rhs.track.album
+            && lhs.track.artists == rhs.track.artists
+            && lhs.track.durationMS == rhs.track.durationMS
+            && lhs.isCurrent == rhs.isCurrent
+            && lhs.position == rhs.position
+            && lhs.canRemove == rhs.canRemove
+            && lhs.playNextAction == rhs.playNextAction
+            && lhs.isPlayingCurrent == rhs.isPlayingCurrent
+            && lhs.isFavorite == rhs.isFavorite
+    }
+
+    /// F4-04：与执行端 removeUpcoming 守卫一致——仅
+    /// 待播行（position > 当前序位置）可移除，已播
+    /// 行与当前行不显示移除项（Panels canRemove 同
+    /// 口径）。
+    private var canRemove: Bool {
+        guard let position else { return false }
+        return position > currentQueuePosition
+    }
+
+    /// 「下一首播放」走移动语义（#135）：待播行把该
+    /// 出现位置提到下一首；当前行（无位置）、已播行
+    /// 与已经是下一首的行隐藏该项。位置在菜单呈现
+    /// 时现读，moveToPlayNext 执行时再守卫一次。
+    private var playNextAction: TrackPlayNextAction {
+        guard let position, position > currentQueuePosition + 1 else {
+            return .hidden
+        }
+        return .move(position: position)
+    }
+
+    var body: some View {
+        Button {
+            guard !isCurrent, let position else { return }
+            PlayerService.shared.jumpToQueuePosition(position)
+        } label: {
+            HStack(spacing: 11) {
+                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(120), animated: false)
+                    .frame(width: 46, height: 46)
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text(track.name)
+                            .font(AppFont.font(.subheadline, weight: .semibold))
+                            .foregroundStyle(isCurrent ? Theme.accent : .white.opacity(0.9))
+                            .lineLimit(1)
+                        if track.isVIP { VIPBadge(level: track.vipLevel) }
+                    }
+                    Text(track.artistNames)
+                        .font(AppFont.font(.caption))
+                        .foregroundStyle(.white.opacity(0.48))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: Theme.Spacing.xs)
+
+                // F4-18：已收藏红心，与全软件单曲行
+                // ••• 左红心同口径（红心在尾随簇最左，
+                // 当前行声波在其右）。
+                if isFavorite {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("已收藏")
+                }
+
+                if isCurrent {
+                    PlayingIndicator(animating: isPlayingCurrent)
+                }
+            }
+            .padding(.vertical, Theme.Spacing.xs)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .trackContextMenu(track: track, playNextAction: playNextAction,
+                          onNavigate: onNavigate) {
+            if canRemove, let position {
+                Button(role: .destructive) {
+                    PlayerService.shared.removeUpcoming(atPosition: position)
+                } label: {
+                    Label("从队列移除", systemImage: "trash")
+                }
+            }
+        }
+        .accessibilityLabel("\(track.name)，\(track.artistNames)")
+    }
+}
+
+/// List 里的队列行：去掉默认背景、分隔线与左右缩进，贴合播放页的深色浮层。
+private struct QueueRowChrome: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+    }
+}
+
+#endif

@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - Lyrics panel
 
 struct LyricsPanel: View {
-    @EnvironmentObject private var player: PlayerService
+    @Environment(PlayerService.self) private var player
 
     @State private var isUserScrolling = false
     @State private var resumeTask: Task<Void, Never>?

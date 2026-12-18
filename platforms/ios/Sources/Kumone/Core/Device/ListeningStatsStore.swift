@@ -1,6 +1,7 @@
 #if os(iOS)
 import Combine
 import Foundation
+import Observation
 import UIKit
 
 /// 累计听歌时长与播放次数（资料卡片「听歌时长」、心跳上报共用）。
@@ -21,6 +22,15 @@ final class ListeningStatsStore: ObservableObject {
 
     private var segmentStart: TimeInterval?
     private var bag = Set<AnyCancellable>()
+    /// 播放器观察跟踪代际（#139）：attach 重挂时递增，作废
+    /// 重挂前未落地的旧 onChange 跳线程回调，避免双链续订。
+    private var trackingGeneration = 0
+    /// isPlaying 去重基线（等价旧 sink 的 removeDuplicates）。
+    private var lastPlaying: Bool?
+    /// currentTrack 计数状态机（等价旧 sink 的
+    /// compactMap + removeDuplicates + dropFirst，见 observeTrackKey）。
+    private var didDropFirstKey = false
+    private var lastCountedKey: String?
     private var flushTimer: Timer?
     /// Seconds accumulated since the last defaults write +
     /// publish. Background flushes only accumulate; the write
@@ -85,16 +95,16 @@ final class ListeningStatsStore: ObservableObject {
 
     func attach(_ player: PlayerService) {
         bag.removeAll()
-        player.$isPlaying
-            .removeDuplicates()
-            .sink { [weak self] playing in self?.playingChanged(playing) }
-            .store(in: &bag)
-        player.$currentTrack
-            .compactMap { $0?.playbackKey }
-            .removeDuplicates()
-            .dropFirst()
-            .sink { [weak self] _ in self?.countPlay() }
-            .store(in: &bag)
+        // PlayerService 为 @Observable（#139）：isPlaying/currentTrack
+        // 改 withObservationTracking 续订（见 trackPlayer）。先以当前
+        // 曲目 key 做基线观察（等价旧订阅的即时发射加 dropFirst），
+        // 再挂跟踪；isPlaying 基线在下方 playingChanged 后落定。
+        trackingGeneration += 1
+        lastPlaying = nil
+        didDropFirstKey = false
+        lastCountedKey = nil
+        observeTrackKey(player.currentTrack?.playbackKey)
+        trackPlayer(player, generation: trackingGeneration)
         // 后台节流（#137 P5）：刷盘 Timer 间隔随场景
         // 切换——前台 15 秒、后台 60 秒，后台不再每
         // 15 秒唤醒主运行循环。进后台先强制落盘一
@@ -113,6 +123,47 @@ final class ListeningStatsStore: ObservableObject {
             }
             .store(in: &bag)
         playingChanged(player.isPlaying)
+        lastPlaying = player.isPlaying
+    }
+
+    /// 观察 isPlaying 与 currentTrack（#139）：任一将变时跳主
+    /// 线程按去重/计数状态机处理并续订。onChange 在属性将变
+    /// 时触发，跳线程后读到新值；本类与播放器同为 @MainActor，
+    /// 处理与续订同段完成不丢变化。统计语义与旧 Combine sink
+    /// 逐项等价（见 observeTrackKey 与 lastPlaying 守卫）。
+    private func trackPlayer(_ player: PlayerService, generation: Int) {
+        withObservationTracking {
+            _ = player.isPlaying
+            _ = player.currentTrack
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.trackingGeneration == generation else { return }
+                if self.lastPlaying != player.isPlaying {
+                    self.lastPlaying = player.isPlaying
+                    self.playingChanged(player.isPlaying)
+                }
+                self.observeTrackKey(player.currentTrack?.playbackKey)
+                self.trackPlayer(player, generation: generation)
+            }
+        }
+    }
+
+    /// 等价于旧 $currentTrack.compactMap{playbackKey}
+    /// .removeDuplicates().dropFirst()：nil 忽略（compactMap）；
+    /// 首个非 nil key 只作基线不计数（dropFirst，含 attach 时
+    /// 已在播曲目与 attach 后首播曲目两种旧语义）；其后与上
+    /// 一个已见 key 不同才计数（removeDuplicates，中间的 nil
+    /// 不重置基线）。
+    private func observeTrackKey(_ key: String?) {
+        guard let key else { return }
+        guard didDropFirstKey else {
+            didDropFirstKey = true
+            lastCountedKey = key
+            return
+        }
+        guard key != lastCountedKey else { return }
+        lastCountedKey = key
+        countPlay()
     }
 
     private func sceneBackgrounded() {

@@ -12,7 +12,7 @@ public struct IOSMainWindow: View {
     // 触发根 body 重算（TabView 结构+环 overlay+
     // accessory 门控陪跑）。快照只在切歌/播放状态/
     // 时长/导航等低频变化时发布；PlayerService 本体
-    // 仍经 environmentObject 注入子页，动作与稳定
+    // 仍经 environment 注入子页，动作与稳定
     // 对象引用走计算属性直达单例。
     @ObservedObject private var playback = PlaybackSnapshot.shared
     /// 控件面快照（#137 续拆）：灵动岛环时长、搜索
@@ -27,7 +27,7 @@ public struct IOSMainWindow: View {
     /// 子视图（PadSidebarView、RootWallpaperLayer、
     /// MiniPlayerAccessoryView）；根只保留结构级
     /// 依赖（播放快照、控件快照、外观镜像）与
-    /// environmentObject 注入（单例直达，不观察）。
+    /// environment 注入（单例直达，不观察）。
     @ObservedObject private var appearanceMirror = RootAppearanceMirror.shared
     private var player: PlayerService { PlayerService.shared }
     @AppStorage("moumusic.tabBarMinimize") private var tabBarMinimizes = true
@@ -48,7 +48,7 @@ public struct IOSMainWindow: View {
     }
 
     /// 播放页呈现绑定：读走快照（低频发布），写回
-    /// PlayerService 单一事实源（快照 sink 随即镜像，
+    /// PlayerService 单一事实源（快照观察跟踪随即镜像，
     /// 与原 $player.showNowPlaying 语义一致）。
     private var showNowPlayingBinding: Binding<Bool> {
         Binding(
@@ -88,7 +88,7 @@ public struct IOSMainWindow: View {
 
     public var body: some View {
         presentationRoot
-            .environmentObject(player)
+            .environment(player)
             .environmentObject(AccountStore.shared)
             .environmentObject(SettingsManager.shared)
             .environmentObject(QQMusicSessionStore.shared)
@@ -392,7 +392,7 @@ public struct IOSMainWindow: View {
         if padPlayerActive {
             NowPlayingView(embedded: true,
                            fillsWindow: padSidebarCollapsed)
-                .environmentObject(player)
+                .environment(player)
                 .environmentObject(AccountStore.shared)
                 .environmentObject(SettingsManager.shared)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -538,7 +538,7 @@ public struct IOSMainWindow: View {
             // 操作反馈条由窗口级反馈窗口呈现（覆盖播放页
             // 与其内歌手页），播放页内不再自带 toast 层。
             NowPlayingView()
-                .environmentObject(player)
+                .environment(player)
                 .environmentObject(AccountStore.shared)
                 .environmentObject(SettingsManager.shared)
         }

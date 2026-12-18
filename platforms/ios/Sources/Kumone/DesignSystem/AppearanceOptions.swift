@@ -139,5 +139,15 @@ enum Haptics {
         tick()
     }
 }
+#else
+/// macOS 无触觉引擎：与 iOS 同 API 的空实现（#139
+/// 批 1 复核补齐——跨平台代码直接调用 Haptics，
+/// 缺桩则 macOS 切片必挂）。
+enum Haptics {
+    static var isEnabled: Bool { false }
+    static func tap() {}
+    static func tick() {}
+    static func selectionHaptic() {}
+}
 #endif
 

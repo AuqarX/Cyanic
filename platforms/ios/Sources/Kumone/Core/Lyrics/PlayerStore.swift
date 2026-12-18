@@ -1,13 +1,12 @@
 // Echo integration glue: MeloX-facing PlayerStore backed by Echo's
 // PlayerService. MeloX lyric views observe `progress` with onChange and
 // read `estimatedProgress()` for karaoke timing, so the published values
-// are mirrored into stored properties via Combine instead of computed
+// are mirrored into stored properties via observation tracking instead of computed
 // passthroughs (computed properties would not fire Observation changes).
 //
 // Integration contract (provided by the Echo integration layer on
-// PlayerService): `@Published var resolvedNeteaseLyricID: Int?` and
-// `@Published var lyricSeekRevision: Int`.
-import Combine
+// PlayerService): `resolvedNeteaseLyricID: Int?` and
+// `lyricSeekRevision: Int` (@Observable-tracked since #139).
 import Foundation
 import Observation
 #if os(iOS)
@@ -51,8 +50,14 @@ final class PlayerStore {
     /// 生成官方链接时用；Song 不带平台信息）。
     var currentTrack: Track? { service.currentTrack }
 
+    /// currentSong 重建守卫：Track 全等且 neteaseID
+    /// 未变时不重建 Song（#139 追踪合并后防低频
+    /// 字段变化误触发重建；同键元数据补全经全等
+    /// 比较仍会刷新，与旧 combineLatest 语义一致）。
     @ObservationIgnored
-    private var cancellables: Set<AnyCancellable> = []
+    private var lastSongTrack: Track?
+    @ObservationIgnored
+    private var lastSongNeteaseID: Int?
 
     init(service: PlayerService) {
         self.service = service
@@ -66,73 +71,83 @@ final class PlayerStore {
             neteaseID: service.resolvedNeteaseLyricID
         )
         beatTrackKey = service.currentTrack?.playbackKey
+        lastSongTrack = service.currentTrack
+        lastSongNeteaseID = service.resolvedNeteaseLyricID
 
-        service.clock.$progress
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                MainActor.assumeIsolated {
-                    self?.progress = value
-                }
-            }
-            .store(in: &cancellables)
+        trackProgress()
+        trackState()
+    }
 
-        service.$isPlaying
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                MainActor.assumeIsolated {
-                    self?.isPlaying = value
-                }
+    /// 进度节拍追踪（#139 @Observable 迁移）：旧
+    /// clock.$progress sink 改 withObservationTracking
+    /// 续订，跳回主线程直赋镜像（节拍频率不变）。
+    private func trackProgress() {
+        withObservationTracking {
+            _ = service.clock.progress
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.progress = self.service.clock.progress
+                self.trackProgress()
             }
-            .store(in: &cancellables)
+        }
+    }
 
-        service.$isBuffering
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                MainActor.assumeIsolated {
-                    self?.isLoading = value
-                }
+    /// 低频状态追踪（#139）：旧五路 sink（isPlaying/
+    /// isBuffering/duration/lyricSeekRevision 与
+    /// currentTrack×resolvedNeteaseLyricID 的
+    /// combineLatest）合并为一条追踪，跳回后逐项
+    /// 守卫赋值；currentSong 仅在 (playbackKey,
+    /// neteaseID) 对变化时重建，节拍分析失效逻辑
+    /// 与旧 sink 逐字一致。
+    private func trackState() {
+        withObservationTracking {
+            _ = service.isPlaying
+            _ = service.isBuffering
+            _ = service.duration
+            _ = service.lyricSeekRevision
+            _ = service.currentTrack
+            _ = service.resolvedNeteaseLyricID
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshStateMirrors()
+                self.trackState()
             }
-            .store(in: &cancellables)
+        }
+    }
 
-        service.$duration
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                MainActor.assumeIsolated {
-                    self?.duration = value
-                }
-            }
-            .store(in: &cancellables)
-
-        service.$lyricSeekRevision
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                MainActor.assumeIsolated {
-                    self?.seekRevision = value
-                }
-            }
-            .store(in: &cancellables)
-
-        service.$currentTrack
-            .combineLatest(service.$resolvedNeteaseLyricID)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] track, neteaseID in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.currentSong = Self.makeSong(
-                        track: track,
-                        neteaseID: neteaseID
-                    )
-                    // A new track invalidates the old beat
-                    // timeline; bumping the generation also
-                    // discards any analysis still in flight for
-                    // the previous song.
-                    if track?.playbackKey != self.beatTrackKey {
-                        self.beatTrackKey = track?.playbackKey
-                        self.resetBeatAnalysis()
-                    }
-                }
-            }
-            .store(in: &cancellables)
+    private func refreshStateMirrors() {
+        if isPlaying != service.isPlaying {
+            isPlaying = service.isPlaying
+        }
+        if isLoading != service.isBuffering {
+            isLoading = service.isBuffering
+        }
+        if duration != service.duration {
+            duration = service.duration
+        }
+        if seekRevision != service.lyricSeekRevision {
+            seekRevision = service.lyricSeekRevision
+        }
+        let track = service.currentTrack
+        let neteaseID = service.resolvedNeteaseLyricID
+        if track != lastSongTrack || neteaseID != lastSongNeteaseID {
+            lastSongTrack = track
+            lastSongNeteaseID = neteaseID
+            currentSong = Self.makeSong(
+                track: track,
+                neteaseID: neteaseID
+            )
+        }
+        // A new track invalidates the old beat
+        // timeline; bumping the generation also
+        // discards any analysis still in flight for
+        // the previous song.
+        if track?.playbackKey != beatTrackKey {
+            beatTrackKey = track?.playbackKey
+            resetBeatAnalysis()
+        }
     }
 
     /// Current wall-clock date. MeloX lyric views read `Date.now` /

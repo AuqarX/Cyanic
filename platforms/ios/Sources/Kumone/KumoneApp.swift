@@ -4,7 +4,7 @@ import SwiftUI
 public struct KumoneApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
-    @StateObject private var player = PlayerService.shared
+    @State private var player = PlayerService.shared
     @StateObject private var account = AccountStore.shared
     @StateObject private var settings = SettingsManager.shared
     @StateObject private var feedback = FeedbackCenter.shared
@@ -15,7 +15,7 @@ public struct KumoneApp: App {
     public var body: some Scene {
         WindowGroup("Kumone", id: "main") {
             MainWindow()
-                .environmentObject(player)
+                .environment(player)
                 .environmentObject(account)
                 .environmentObject(settings)
                 .environmentObject(feedback)
@@ -78,6 +78,10 @@ public struct KumoneApp: App {
 
         Settings {
             SettingsView()
+                // SettingsView 以 @Environment 读取播放器（重置默认
+                // 设置写 crossfade 两项）；Settings 场景此前漏注入，
+                // 点重置即环境缺失陷阱，本次迁移一并补齐。
+                .environment(player)
                 .environmentObject(account)
                 .environmentObject(settings)
                 .environment(AppSettings.shared)

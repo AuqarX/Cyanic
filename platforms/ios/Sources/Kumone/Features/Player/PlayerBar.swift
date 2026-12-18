@@ -5,7 +5,7 @@ import UIKit
 #endif
 
 struct PlayerBar: View {
-    @EnvironmentObject private var player: PlayerService
+    @Environment(PlayerService.self) private var player
 
     var body: some View {
         GeometryReader { proxy in
@@ -244,7 +244,7 @@ struct LikeButton: View {
     let trackID: Int
     var size: CGFloat = 13
 
-    @EnvironmentObject private var player: PlayerService
+    @Environment(PlayerService.self) private var player
     @ObservedObject private var favorites = FavoritesStore.shared
 
     var body: some View {
@@ -266,8 +266,8 @@ struct LikeButton: View {
 // MARK: - Scrubber
 
 struct ScrubberLane: View {
-    @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var clock = PlayerService.shared.clock
+    @Environment(PlayerService.self) private var player
+    @State private var clock = PlayerService.shared.clock
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var isHovering = false
@@ -351,7 +351,7 @@ struct ScrubberLane: View {
 // MARK: - Volume
 
 struct VolumeControl: View {
-    @EnvironmentObject private var player: PlayerService
+    @Environment(PlayerService.self) private var player
     @State private var showPopover = false
 
     var body: some View {
@@ -406,7 +406,7 @@ private struct PlayerBarSystemVolumeSlider: UIViewRepresentable {
 #endif
 
 struct VolumeSlider: View {
-    @EnvironmentObject private var player: PlayerService
+    @Environment(PlayerService.self) private var player
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {

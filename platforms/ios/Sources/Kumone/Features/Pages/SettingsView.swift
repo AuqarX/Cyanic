@@ -27,6 +27,9 @@ struct SettingsSheetView: View {
         .environment(AppSettings.shared)
         // MeloX settings subpages read the player bridge and the two
         // system-lyric controllers from the environment.
+        // SettingsView 以 @Environment(PlayerService.self)
+        // 读取（#139）：显式注入，不依赖 sheet 继承根环境。
+        .environment(player)
         .environment(player.meloPlayerStore)
         .environment(player.lyricsNotificationController)
         .environment(player.floatingLyricsController)
@@ -46,7 +49,7 @@ struct SettingsView: View {
     /// 与歌词设置同源；根（iOS IOSMainWindow / 设置 sheet，macOS App 根）
     /// 已注入 AppSettings.shared。
     @Environment(AppSettings.self) private var appSettings
-    @EnvironmentObject private var player: PlayerService
+    @Environment(PlayerService.self) private var player
     @ObservedObject private var account = AccountStore.shared
 #if os(iOS)
     @Environment(\.dismiss) private var dismiss
@@ -818,7 +821,12 @@ struct SettingsView: View {
     }
 
     private var playbackBehaviorGroup: some View {
-        settingsGroupCard("播放行为") {
+        // crossfade 两项绑定走 @Bindable（#139）：@Environment 读到
+        // 的 @Observable 对象经 @Bindable 投影出 $player.xxx 绑定，
+        // 与旧 @EnvironmentObject 的 $ 投影语义一致（写回触发
+        // didSet 落盘与取消斜坡）。
+        @Bindable var player = player
+        return settingsGroupCard("播放行为") {
 #if os(iOS)
             Toggle("与其他音频同时播放", isOn: $mixWithOthers)
                 .onChange(of: mixWithOthers) { value in

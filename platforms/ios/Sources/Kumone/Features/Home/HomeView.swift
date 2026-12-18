@@ -29,7 +29,6 @@ final class PlaybackSnapshot: ObservableObject {
 
     var hasCurrentTrack: Bool { currentTrack != nil }
 
-    private var cancellables: Set<AnyCancellable> = []
     private var currentTrackRefreshTask: Task<Void, Never>?
 
     private init() {
@@ -42,35 +41,40 @@ final class PlaybackSnapshot: ObservableObject {
         showNowPlaying = player.showNowPlaying
         servedQuality = player.servedQuality
 
-        player.$currentTrack
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in self?.scheduleCurrentTrackRefresh() }
+        trackPlayer()
+    }
+
+    /// PlayerService 为 @Observable（#139）：withObservationTracking
+    /// 订阅本快照镜像的全部播放器属性，任一将变时跳主线程刷新
+    /// 镜像并续订。onChange 在属性将变时触发，跳线程后读到的
+    /// 是新值；本类与播放器同为 @MainActor，刷新与续订在同一
+    /// 主线程段内完成，不丢中间变化。镜像赋值前的相等守卫
+    /// 等价于旧 Combine sink 的 removeDuplicates；currentTrack
+    /// 仍走合并刷新（连发时取消上一未执行任务重排）。
+    private func trackPlayer() {
+        withObservationTracking {
+            let player = PlayerService.shared
+            _ = player.currentTrack
+            _ = player.isPlaying
+            _ = player.showNowPlaying
+            _ = player.isBuffering
+            _ = player.servedQuality
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshMirrors()
+                self.scheduleCurrentTrackRefresh()
+                self.trackPlayer()
             }
-            .store(in: &cancellables)
-        player.$isPlaying
-            .removeDuplicates()
-            .sink { [weak self] playing in
-                Task { @MainActor [weak self] in self?.isPlaying = playing }
-            }
-            .store(in: &cancellables)
-        player.$showNowPlaying
-            .removeDuplicates()
-            .sink { [weak self] showing in
-                Task { @MainActor [weak self] in self?.showNowPlaying = showing }
-            }
-            .store(in: &cancellables)
-        player.$isBuffering
-            .removeDuplicates()
-            .sink { [weak self] buffering in
-                Task { @MainActor [weak self] in self?.isBuffering = buffering }
-            }
-            .store(in: &cancellables)
-        player.$servedQuality
-            .removeDuplicates()
-            .sink { [weak self] quality in
-                Task { @MainActor [weak self] in self?.servedQuality = quality }
-            }
-            .store(in: &cancellables)
+        }
+    }
+
+    private func refreshMirrors() {
+        let player = PlayerService.shared
+        if isPlaying != player.isPlaying { isPlaying = player.isPlaying }
+        if showNowPlaying != player.showNowPlaying { showNowPlaying = player.showNowPlaying }
+        if isBuffering != player.isBuffering { isBuffering = player.isBuffering }
+        if servedQuality != player.servedQuality { servedQuality = player.servedQuality }
     }
 
     /// 切歌连发多次 currentTrack 赋值时合并为一次刷新
@@ -110,7 +114,6 @@ final class PlaybackQueueSnapshot: ObservableObject {
     @Published private(set) var queueEntries: [QueueEntry] = []
     @Published private(set) var currentQueuePosition: Int = -1
 
-    private var cancellables: Set<AnyCancellable> = []
     private var queueRefreshTask: Task<Void, Never>?
 
     private init() {
@@ -118,19 +121,29 @@ final class PlaybackQueueSnapshot: ObservableObject {
         queueEntries = player.queueEntries
         currentQueuePosition = player.currentIndex
 
-        // 队列三元组任一变化都刷新（位置+曲目序）。
-        // 一次加歌连发多次赋值时合并为一次刷新
-        // （取消上一未执行任务），不再排多个 O(n)
-        // 任务在主线程叠加。
-        Publishers.Merge3(
-            player.$queue.map { _ in () },
-            player.$effectiveOrder.map { _ in () },
-            player.$currentIndex.map { _ in () }
-        )
-        .sink { [weak self] _ in
-            Task { @MainActor [weak self] in self?.scheduleQueueRefresh() }
+        trackPlayer()
+    }
+
+    /// 队列三元组（queue/effectiveOrder/currentIndex）任一变化
+    /// 都刷新（位置+曲目序）。PlayerService 为 @Observable
+    /// （#139）：withObservationTracking 订阅三元组，变化后跳
+    /// 主线程合并刷新并续订。一次加歌连发多次赋值时 onChange
+    /// 逐次触发合并刷新（取消上一未执行任务），不再排多个
+    /// O(n) 任务在主线程叠加；刷新内的等价守卫（条目等价与
+    /// 位置比较）等价于旧 Merge3 sink 的无去重触发加守卫落盘。
+    private func trackPlayer() {
+        withObservationTracking {
+            let player = PlayerService.shared
+            _ = player.queue
+            _ = player.effectiveOrder
+            _ = player.currentIndex
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.scheduleQueueRefresh()
+                self.trackPlayer()
+            }
         }
-        .store(in: &cancellables)
     }
 
     private func scheduleQueueRefresh() {
@@ -234,108 +247,76 @@ final class PlaybackChromeSnapshot: ObservableObject {
         lyricsGateOpen = !player.lyricsStore.lyrics.isEmpty || player.lyricsStore.isLoading
         refreshDerived()
 
-        player.$duration
-            .removeDuplicates()
-            .sink { [weak self] duration in
-                Task { @MainActor [weak self] in self?.duration = duration }
-            }
-            .store(in: &cancellables)
-        player.$userPlayBeganToken
-            .sink { [weak self] token in
-                Task { @MainActor [weak self] in self?.userPlayBeganToken = token }
-            }
-            .store(in: &cancellables)
-        player.$pendingDestination
-            .sink { [weak self] destination in
-                Task { @MainActor [weak self] in
-                    guard let self, self.pendingDestination != destination else { return }
-                    self.pendingDestination = destination
-                }
-            }
-            .store(in: &cancellables)
-        player.$shuffleEnabled
-            .removeDuplicates()
-            .sink { [weak self] enabled in
-                Task { @MainActor [weak self] in self?.shuffleEnabled = enabled }
-            }
-            .store(in: &cancellables)
-        player.$repeatMode
-            .removeDuplicates()
-            .sink { [weak self] mode in
-                Task { @MainActor [weak self] in self?.repeatMode = mode }
-            }
-            .store(in: &cancellables)
-        player.$isFMMode
-            .removeDuplicates()
-            .sink { [weak self] fm in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.isFMMode = fm
-                    self.scheduleDerivedRefresh()
-                }
-            }
-            .store(in: &cancellables)
-        player.$autoPlayEnabled
-            .removeDuplicates()
-            .sink { [weak self] enabled in
-                Task { @MainActor [weak self] in self?.autoPlayEnabled = enabled }
-            }
-            .store(in: &cancellables)
-        player.$crossfadeEnabled
-            .removeDuplicates()
-            .sink { [weak self] enabled in
-                Task { @MainActor [weak self] in self?.crossfadeEnabled = enabled }
-            }
-            .store(in: &cancellables)
-        player.$volume
-            .removeDuplicates()
-            .sink { [weak self] volume in
-                Task { @MainActor [weak self] in self?.volume = volume }
-            }
-            .store(in: &cancellables)
-        player.$resolvedNeteaseLyricID
-            .removeDuplicates()
-            .sink { [weak self] lyricID in
-                Task { @MainActor [weak self] in self?.resolvedNeteaseLyricID = lyricID }
-            }
-            .store(in: &cancellables)
-        player.$activePanel
-            .sink { [weak self] panel in
-                Task { @MainActor [weak self] in
-                    guard let self, self.activePanel != panel else { return }
-                    self.activePanel = panel
-                }
-            }
-            .store(in: &cancellables)
-        // 派生量（音质档/菜单提示/徽标/自动续播可用性）
-        // 的全部输入：切歌、播放状态、实播音质、五路
-        // 音质输入、队列三元组与设置变化都汇入同一
-        // 合并刷新，连发只重算一次。五路音质输入的
-        // 发布者上游类型各异，MergeMany 要求同型
-        // 发布者，逐路擦除为 AnyPublisher<Void, Never>。
-        Publishers.MergeMany([
-            player.$currentTrack.map { _ in () }.eraseToAnyPublisher(),
-            player.$isPlaying.map { _ in () }.eraseToAnyPublisher(),
-            player.$servedQuality.map { _ in () }.eraseToAnyPublisher(),
-            player.$servedQualityTrackKey.map { _ in () }.eraseToAnyPublisher(),
-            player.$qualitySelectionTier.map { _ in () }.eraseToAnyPublisher(),
-            player.$requestedQualityTier.map { _ in () }.eraseToAnyPublisher(),
-            player.$qualityCappedForProcessing.map { _ in () }.eraseToAnyPublisher(),
-            player.$trackQualityOverride.map { _ in () }.eraseToAnyPublisher(),
-            player.$queue.map { _ in () }.eraseToAnyPublisher(),
-            player.$effectiveOrder.map { _ in () }.eraseToAnyPublisher(),
-            player.$currentIndex.map { _ in () }.eraseToAnyPublisher(),
-        ])
-        .sink { [weak self] _ in
-            Task { @MainActor [weak self] in self?.scheduleDerivedRefresh() }
-        }
-        .store(in: &cancellables)
+        // PlayerService 为 @Observable（#139）：直接镜像与派生量
+        // 输入统一走 withObservationTracking 续订（见 trackPlayer），
+        // 设置变化仍由下方 SettingsManager 的 objectWillChange 汇入
+        // 同一合并刷新（SettingsManager 本批不迁）。
+        trackPlayer()
         SettingsManager.shared.objectWillChange
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in self?.scheduleDerivedRefresh() }
             }
             .store(in: &cancellables)
         observeLyricsGate()
+    }
+
+    /// 订阅本快照镜像的全部播放器属性与派生量输入（#139）：
+    /// 直接镜像（时长/token/待导航/模式/音量/歌词 id/面板）与
+    /// 派生输入（切歌、播放状态、实播音质、五路音质输入、队列
+    /// 三元组）任一将变时，跳主线程刷新镜像、排合并派生刷新
+    /// 并续订。onChange 在属性将变时触发，跳线程后读到新值；
+    /// 本类与播放器同为 @MainActor，刷新与续订同段完成不丢
+    /// 变化。镜像赋值前的相等守卫等价于旧 sink 的
+    /// removeDuplicates 与显式守卫；派生刷新仍合并（连发取消
+    /// 重排），且 refreshDerived 内逐项守卫，无变化不发布。
+    private func trackPlayer() {
+        withObservationTracking {
+            let player = PlayerService.shared
+            _ = player.duration
+            _ = player.userPlayBeganToken
+            _ = player.pendingDestination
+            _ = player.shuffleEnabled
+            _ = player.repeatMode
+            _ = player.isFMMode
+            _ = player.autoPlayEnabled
+            _ = player.crossfadeEnabled
+            _ = player.volume
+            _ = player.resolvedNeteaseLyricID
+            _ = player.activePanel
+            _ = player.currentTrack
+            _ = player.isPlaying
+            _ = player.servedQuality
+            _ = player.servedQualityTrackKey
+            _ = player.qualitySelectionTier
+            _ = player.requestedQualityTier
+            _ = player.qualityCappedForProcessing
+            _ = player.trackQualityOverride
+            _ = player.queue
+            _ = player.effectiveOrder
+            _ = player.currentIndex
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshMirrors()
+                self.scheduleDerivedRefresh()
+                self.trackPlayer()
+            }
+        }
+    }
+
+    private func refreshMirrors() {
+        let player = PlayerService.shared
+        if duration != player.duration { duration = player.duration }
+        if userPlayBeganToken != player.userPlayBeganToken { userPlayBeganToken = player.userPlayBeganToken }
+        if pendingDestination != player.pendingDestination { pendingDestination = player.pendingDestination }
+        if shuffleEnabled != player.shuffleEnabled { shuffleEnabled = player.shuffleEnabled }
+        if repeatMode != player.repeatMode { repeatMode = player.repeatMode }
+        if isFMMode != player.isFMMode { isFMMode = player.isFMMode }
+        if autoPlayEnabled != player.autoPlayEnabled { autoPlayEnabled = player.autoPlayEnabled }
+        if crossfadeEnabled != player.crossfadeEnabled { crossfadeEnabled = player.crossfadeEnabled }
+        if volume != player.volume { volume = player.volume }
+        if resolvedNeteaseLyricID != player.resolvedNeteaseLyricID { resolvedNeteaseLyricID = player.resolvedNeteaseLyricID }
+        if activePanel != player.activePanel { activePanel = player.activePanel }
     }
 
     private func scheduleDerivedRefresh() {
@@ -407,26 +388,36 @@ final class PlaybackRecentSnapshot: ObservableObject {
     /// 最近播放的歌手名（按最近出现顺序去重）：关注歌手排序用。
     @Published private(set) var recentArtistNames: [String] = []
 
-    private var cancellables: Set<AnyCancellable> = []
-
     private init() {
         recentTracks = PlayerService.shared.recentTracks
         refreshRecentArtistNames()
 
-        PlayerService.shared.$recentTracks
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let tracks = PlayerService.shared.recentTracks
-                    // 全等比较（非仅 key）：同 key 元数据更新
-                    // （封面/歌手名补全）也要刷新。
-                    if tracks != self.recentTracks {
-                        self.recentTracks = tracks
-                    }
-                    self.refreshRecentArtistNames()
-                }
+        trackPlayer()
+    }
+
+    /// PlayerService 为 @Observable（#139）：withObservationTracking
+    /// 订阅 recentTracks，变化后跳主线程刷新镜像并续订；
+    /// 刷新内的全等守卫等价于旧 sink 的守卫落盘。
+    private func trackPlayer() {
+        withObservationTracking {
+            _ = PlayerService.shared.recentTracks
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshRecentTracks()
+                self.trackPlayer()
             }
-            .store(in: &cancellables)
+        }
+    }
+
+    private func refreshRecentTracks() {
+        let tracks = PlayerService.shared.recentTracks
+        // 全等比较（非仅 key）：同 key 元数据更新
+        // （封面/歌手名补全）也要刷新。
+        if tracks != recentTracks {
+            recentTracks = tracks
+        }
+        refreshRecentArtistNames()
     }
 
     private func refreshRecentArtistNames() {

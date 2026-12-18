@@ -4,6 +4,7 @@
 #if os(iOS)
 import CarPlay
 import Combine
+import Observation
 import UIKit
 
 /// Owns the CarPlay connection lifecycle, the template hierarchy, and data loading.
@@ -24,6 +25,8 @@ public final class CarPlayConnector: NSObject {
 
     private var content = CarPlayContentStore()
     private var cancellables: Set<AnyCancellable> = []
+    private var playerObservationGeneration = 0
+    private var lastObservedTrackID: Track.ID?
     private var loadTask: Task<Void, Never>?
     private var loadGeneration = 0
 
@@ -67,60 +70,13 @@ public final class CarPlayConnector: NSObject {
             }
             .store(in: &cancellables)
 
-        // FM mode toggle → flips the FM tab action button between "Start Roaming" and "Next", and shows/hides the dislike button on Now Playing.
-        PlayerService.shared.$isFMMode
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                self?.refreshNowPlayingButtons()
-                self?.updateFMTab()
-            }
-            .store(in: &cancellables)
-
-        // Shuffle / repeat changes → rebuild those two buttons so their icons reflect the new mode.
-        // They can be toggled from the phone, the App UI or CarPlay itself, so CarPlay can't assume
-        // it is the only mutator and has to follow the published state.
-        PlayerService.shared.$shuffleEnabled
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                self?.refreshNowPlayingButtons()
-            }
-            .store(in: &cancellables)
-
-        PlayerService.shared.$repeatMode
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                self?.refreshNowPlayingButtons()
-            }
-            .store(in: &cancellables)
-
-        // Subscribe to isPlaying in addition to isFMMode: the action button label
-        // ("Next" vs "Resume Roaming") and the "Now Roaming" row both need to react
-        // when playback starts or stops. Watching only isFMMode is what caused the
-        // original sync bug — the button would stay stuck on "Start Roaming" forever
-        // even after FM was actually playing, because isFMMode flips to true
-        // synchronously inside startFM(), well before fmAdvance() has finished
-        // fetching tracks and startPlaying() has flipped isPlaying to true.
-        // Without this observer there's no later trigger to refresh the tab.
-        PlayerService.shared.$isPlaying
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                self?.updateFMTab()
-            }
-            .store(in: &cancellables)
-
-        // Current track changes → sync the Now Playing "like" button's selected state.
-        PlayerService.shared.$currentTrack
-            .removeDuplicates(by: { $0?.id == $1?.id })
-            .sink { [weak self] track in
-                guard let self else { return }
-                let liked = track.map { FavoritesStore.shared.contains($0) } ?? false
-                self.likeButton?.isSelected = liked
-            }
-            .store(in: &cancellables)
+        // PlayerService 状态观察（#139 @Observable 迁移）：
+        // 旧 Combine $publisher sink 改 withObservationTracking
+        // 递归重挂；dropFirst/removeDuplicates 语义由
+        // 「只在变化时触发 + 曲目 id 守卫」等价实现。
+        // generation 在连接/断开时递增，过期重挂自动停。
+        playerObservationGeneration += 1
+        observePlayerState(generation: playerObservationGeneration)
 
         // Local favorites changes (the player is source-agnostic) → keep the
         // CarPlay Now Playing button in sync.
@@ -148,6 +104,7 @@ public final class CarPlayConnector: NSObject {
     public func didDisconnect() {
         CPNowPlayingTemplate.shared.remove(self)
         cancellables.removeAll()
+        playerObservationGeneration += 1
         loadGeneration += 1
         loadTask?.cancel()
         loadTask = nil
@@ -196,6 +153,82 @@ public final class CarPlayConnector: NSObject {
     /// - dislike (CPNowPlayingImageButton): only shown while in FM mode, mirroring the trash button in the App's FMView.
     /// - shuffle / repeat: only shown outside FM mode, where the queue is fixed and reorderable.
     ///   FM has no queue to shuffle or loop, so showing them there would be dead controls.
+    /// PlayerService @Observable 状态观察（#139）：四组
+    /// 追踪与旧 Combine sink 一一对应，各组只重挂
+    /// 自己（整组重挂会指数复制注册）——FM 模式翻转
+    /// 刷按钮+FM 页、随机/循环刷按钮、播放状态刷
+    /// FM 页、切歌同步喜欢按钮选中态（id 守卫等价
+    /// 旧 removeDuplicates(by: id)）。
+    private func observePlayerState(generation: Int) {
+        observeFMMode(generation: generation)
+        observeShuffleRepeat(generation: generation)
+        observePlaying(generation: generation)
+        observeCurrentTrack(generation: generation)
+    }
+
+    private func observeFMMode(generation: Int) {
+        withObservationTracking {
+            _ = PlayerService.shared.isFMMode
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.playerObservationGeneration == generation
+                else { return }
+                self.refreshNowPlayingButtons()
+                self.updateFMTab()
+                self.observeFMMode(generation: generation)
+            }
+        }
+    }
+
+    private func observeShuffleRepeat(generation: Int) {
+        withObservationTracking {
+            _ = PlayerService.shared.shuffleEnabled
+            _ = PlayerService.shared.repeatMode
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.playerObservationGeneration == generation
+                else { return }
+                self.refreshNowPlayingButtons()
+                self.observeShuffleRepeat(generation: generation)
+            }
+        }
+    }
+
+    private func observePlaying(generation: Int) {
+        withObservationTracking {
+            _ = PlayerService.shared.isPlaying
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.playerObservationGeneration == generation
+                else { return }
+                self.updateFMTab()
+                self.observePlaying(generation: generation)
+            }
+        }
+    }
+
+    private func observeCurrentTrack(generation: Int) {
+        withObservationTracking {
+            _ = PlayerService.shared.currentTrack
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.playerObservationGeneration == generation
+                else { return }
+                let track = PlayerService.shared.currentTrack
+                if track?.id != self.lastObservedTrackID {
+                    self.lastObservedTrackID = track?.id
+                    self.likeButton?.isSelected =
+                        track.map { FavoritesStore.shared.contains($0) } ?? false
+                }
+                self.observeCurrentTrack(generation: generation)
+            }
+        }
+    }
+
     private func configureNowPlayingButtons() {
         let nowPlaying = CPNowPlayingTemplate.shared
 

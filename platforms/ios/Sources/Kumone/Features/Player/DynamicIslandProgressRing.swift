@@ -179,7 +179,7 @@ struct DynamicIslandProgressRing: View {
 
     /// 只观察高频时钟（#120 隔离口径）：tick 只重绘本小子树，
     /// 不牵连整页。时长由父层以值传入，曲目变化时随父层更新。
-    @ObservedObject private var clock = PlayerService.shared.clock
+    @State private var clock = PlayerService.shared.clock
     @Environment(\.colorScheme) private var colorScheme
 
     private var fraction: Double {
