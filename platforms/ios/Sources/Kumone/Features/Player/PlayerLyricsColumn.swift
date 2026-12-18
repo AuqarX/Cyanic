@@ -225,7 +225,7 @@ extension NowPlayingView {
     /// 功能行（歌词、评论、AirPlay、队列）。
     private var appleMusicControls: some View {
         VStack(spacing: Theme.Spacing.xxl) {
-            NowPlayingScrubber(onShowQuality: {}, artworkImage: artworkImage, artworkKey: artworkPlaybackKey)
+            NowPlayingScrubber(onShowQuality: {})
             CompactTransportControls()
             CompactVolumeControl(onInteraction: { noteControlsInteraction() })
             CompactSecondaryControls(
@@ -682,8 +682,8 @@ struct CompactTrackHeader: View {
                     .onAppear { menuOpen?.wrappedValue = true }
                     .onDisappear { menuOpen?.wrappedValue = false }
                 } label: {
-                    // 与星星同组件同直径（44pt 材质圆）；展开菜单仍走系统 Menu。
-                    PlayerCircleGlyph(surface: .material) {
+                    // 与星星同组件（裸字形，44pt 命中区）；展开菜单仍走系统 Menu 液态玻璃。
+                    PlayerBareGlyph {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 20, weight: .medium))
                             .foregroundStyle(.white.opacity(0.88))

@@ -122,8 +122,8 @@ extension NowPlayingView {
     /// Beans-style overflow menu for the player layouts.  The
     /// heart is intentionally local so every LX track can be saved without a
     /// provider login; provider account likes remain a separate feature.
-    /// 右上星星与 ••• 为圆形按钮（44pt 圆底，用户
-    /// 2026-12-15 20:11 基准截图），命中区恒 44pt。
+    /// 右上星星与 ••• 为裸字形按钮（无圆形衬底，
+    /// 2026-12-18 用户定版），命中区恒 44pt。
 
     var nowPlayingMoreMenu: some View {
         Menu {
@@ -139,8 +139,8 @@ extension NowPlayingView {
                 lastControlsInteraction = Date()
             }
         } label: {
-            // 与星星同组件同直径（44pt 材质圆）。
-            PlayerCircleGlyph(surface: .material) {
+            // 与星星同组件（裸字形，44pt 命中区）；展开菜单仍走系统 Menu 液态玻璃。
+            PlayerBareGlyph {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
@@ -217,7 +217,7 @@ extension NowPlayingView {
 
             autoHideControls {
                 VStack(spacing: 18) {
-                    NowPlayingScrubber(onShowQuality: {}, artworkImage: artworkImage, artworkKey: artworkPlaybackKey)
+                    NowPlayingScrubber(onShowQuality: {})
                         .frame(maxWidth: 440)
                     controls
                 }
@@ -298,12 +298,12 @@ struct LyricsTranslationToggleButton: View {
             Button {
                 AppSettings.shared.lyricsTranslationEnabled.toggle()
             } label: {
-                // 与 ••• 同组件同直径（44pt 视觉圆）。字形为
+                // 与 ••• 同组件（裸字形，44pt 命中区）。字形为
                 // 用户基准图提取的模板图（图5：左气泡描边+A、
                 // 右气泡实心+文镂空；描边版右气泡改描边+文
-                // 描边），字形宽占圆径 0.72（图5 量测），
-                // 画布内占比 0.86，故图框 37pt。
-                PlayerCircleGlyph(surface: .material) {
+                // 描边），字形宽占原圆径 0.72（图5 量测），
+                // 画布内占比 0.86，故图框 37pt（裸字形后尺寸不变）。
+                PlayerBareGlyph {
                     Image(enabled ? "TranslateGlyphFilled" : "TranslateGlyphOutline")
                         .resizable()
                         .scaledToFit()
@@ -322,61 +322,17 @@ struct LyricsTranslationToggleButton: View {
 
 }
 
-/// 播放页圆钮表面：星星、••• 与翻译开关用静态材质
-///（磨砂玻璃），省去玻璃的折射与交互形变成本；plain
-/// 仅供隐藏圆底的星星态；glass 保留供后续面选用。
-enum PlayerCircleSurface {
-    case glass
-    case material
-    case plain
-}
-
-/// 播放页圆钮共享组件：视觉圆直径恒 44pt（与命中区一致），
-/// 星星 / ••• / 翻译共用同一组件，保证同尺寸
-///（#97 真机量测：旧实现星星圆 33pt、••• 玻璃圆实际
-/// 渲染 44pt，两圆不等大）。
-struct PlayerCircleGlyph<Content: View>: View {
-    var surface: PlayerCircleSurface = .material
-    var fillOpacity: Double = 0.14
+/// 播放页裸字形共享组件：星星 / ••• / 翻译开关只保留
+/// 字形本身、无圆形衬底（与传输三键同为裸字形风格，
+/// 2026-12-18 用户定版）；44pt 透明命中区恒定，字形
+/// 居中，尺寸由各调用点字形决定。
+struct PlayerBareGlyph<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        ZStack {
-            switch surface {
-            case .glass:
-                if #available(iOS 26.0, macOS 26.0, *) {
-                    Color.clear
-                        .frame(width: 44, height: 44)
-                        .compatGlass(interactive: true, flattenOnWallpaper: false, in: Circle())
-                } else {
-                    Color.clear
-                        .frame(width: 44, height: 44)
-                        .artistGlass(interactive: true, in: Circle())
-                }
-            case .material:
-                // 直接用系统静态材质，不走壁纸压平入口：
-                // 壁纸同步时圆底仍保留材质承托与边缘。叠一层
-                // 轻微暗色压底，近白封面下白字形也不发飘。
-                Circle()
-                    .fill(Theme.Glass.staticMaterial)
-                    .overlay {
-                        Circle()
-                            .fill(.black.opacity(0.08))
-                    }
-                    .overlay {
-                        Circle()
-                            .strokeBorder(.white.opacity(0.16), lineWidth: 0.8)
-                    }
-                    .frame(width: 44, height: 44)
-            case .plain:
-                Circle()
-                    .fill(.white.opacity(fillOpacity))
-                    .frame(width: 44, height: 44)
-            }
-            content
-        }
-        .frame(width: 44, height: 44)
-        .contentShape(Circle())
+        content
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
     }
 }
 
@@ -431,8 +387,8 @@ enum TrackFavoriteAction {
     }
 }
 
-/// 收藏星星按钮（Apple Music 式）：••• 左侧的独立圆钮，
-/// 容器与 ••• 对齐。控件收起时点按只恢复控件不误触发。
+/// 收藏星星按钮（Apple Music 式）：••• 左侧的独立裸字形
+/// 按钮，命中区与 ••• 对齐。控件收起时点按只恢复控件不误触发。
 struct TrackFavoriteStarButton: View {
     @ObservedObject private var playback = PlaybackSnapshot.shared
     @ObservedObject private var favorites = FavoritesStore.shared
@@ -442,8 +398,6 @@ struct TrackFavoriteStarButton: View {
     @State private var isToggling = false
 
     var onControlsInteraction: (() -> Void)? = nil
-    /// 与 ••• 同款材质圆；关闭时只保留字形与 44pt 命中区。
-    var showsBackground: Bool = true
 
     var body: some View {
         // 收藏按钮不参与无操作渐隐（#97 用户要求）：控件
@@ -461,8 +415,7 @@ struct TrackFavoriteStarButton: View {
                     isToggling = false
                 }
             } label: {
-                PlayerCircleGlyph(surface: showsBackground ? .material : .plain,
-                                  fillOpacity: showsBackground ? 0.14 : 0) {
+                PlayerBareGlyph {
                     starGlyph(liked: liked)
                 }
             }
@@ -483,7 +436,7 @@ struct TrackFavoriteStarButton: View {
     }
 
     private func starGlyph(liked: Bool) -> some View {
-        // 圆由 PlayerCircleGlyph 统一 44pt；星形字形 20pt。
+        // 命中区由 PlayerBareGlyph 统一 44pt；星形字形 20pt。
         // 已收藏实心白、未收藏空心白。
         Image(systemName: liked ? "star.fill" : "star")
             .font(.system(size: 20, weight: .semibold))
@@ -950,22 +903,12 @@ struct AutoTransitionGlyph: View {
 struct NowPlayingScrubber: View {
     @ObservedObject private var chrome = PlaybackChromeSnapshot.shared
     let onShowQuality: (() -> Void)?
-    /// 音质胶囊预烘焙磨砂衬底的封面源（#139）：
-    /// 切歌时按 artworkKey 更新烘焙纹理。
-    let artworkImage: PlatformImage?
-    let artworkKey: String?
 
     @State private var isDragging = false
     @State private var dragProgress: Double = 0
 
-    init(
-        onShowQuality: (() -> Void)? = nil,
-        artworkImage: PlatformImage? = nil,
-        artworkKey: String? = nil
-    ) {
+    init(onShowQuality: (() -> Void)? = nil) {
         self.onShowQuality = onShowQuality
-        self.artworkImage = artworkImage
-        self.artworkKey = artworkKey
     }
 
     var body: some View {
@@ -989,17 +932,20 @@ struct NowPlayingScrubber: View {
                     // 音质选择走系统原生菜单（液态玻璃胀开），
                     // 不再弹 sheet；选中后当前歌曲按新档位重新取流。
                     QualityPreferenceMenu(appliesToCurrentTrack: true) {
-                        // 胶囊面走预烘焙磨砂衬底（#139 路径 3）：
-                        // 不再逐帧采样动态 Metal 背景；展开菜单
-                        // 仍为系统液态玻璃。
-                        Label(qualityDisplayName, systemImage: "waveform")
-                            .padding(.horizontal, Theme.Spacing.lg)
-                            .padding(.vertical, Theme.Spacing.sm)
-                            .prebakedFrostedGlass(
-                                artworkImage: artworkImage,
-                                artworkKey: artworkKey,
-                                in: Capsule()
-                            )
+                        Group {
+                            if #available(iOS 26.0, macOS 26.0, *) {
+                                Label(qualityDisplayName, systemImage: "waveform")
+                                    .padding(.horizontal, Theme.Spacing.lg)
+                                    .padding(.vertical, Theme.Spacing.sm)
+                                    .compatGlass(interactive: true, flattenOnWallpaper: false, in: Capsule())
+                            } else {
+                                Label(qualityDisplayName, systemImage: "waveform")
+                                    .padding(.horizontal, Theme.Spacing.lg)
+                                    .padding(.vertical, Theme.Spacing.sm)
+                                    .artistGlass(interactive: true, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
+                            }
+                        }
                         .font(AppFont.font(size: 12, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.78))
                         .frame(minHeight: 44)
@@ -1217,9 +1163,6 @@ private struct ScrubberTimesView: View {
 /// 人声分离推子（竖版）：居中为原声，向上推偏人声，向下推偏伴奏。
 struct VocalSeparationControl: View {
     @ObservedObject private var equalizer = MoumusicEqualizer.shared
-    /// 面板预烘焙磨砂衬底的封面源（#139）。
-    var artworkImage: PlatformImage?
-    var artworkKey: String?
     @State private var isDragging = false
 
     private var steps: Int { equalizer.vocalSteps }
@@ -1313,11 +1256,11 @@ struct VocalSeparationControl: View {
         }
         .padding(.vertical, Theme.Spacing.xxl)
         .padding(.horizontal, 9)
-        .prebakedFrostedGlass(
-            artworkImage: artworkImage,
-            artworkKey: artworkKey,
-            in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
-        )
+        .compatGlass(flattenOnWallpaper: false, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
+                .strokeBorder(.white.opacity(0.14), lineWidth: 1)
+        }
         .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("人声分离")

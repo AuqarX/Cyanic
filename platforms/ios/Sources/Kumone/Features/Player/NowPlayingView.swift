@@ -227,8 +227,7 @@ struct NowPlayingView: View {
                     // 右上只在宽屏出现，避免两处重复。
                     if !isCompact {
                         TrackFavoriteStarButton(
-                            onControlsInteraction: { noteControlsInteraction() },
-                            showsBackground: true
+                            onControlsInteraction: { noteControlsInteraction() }
                         )
                         nowPlayingMoreMenu
                     }
@@ -241,7 +240,7 @@ struct NowPlayingView: View {
             // 人声分离推子：只在这个设置打开时出现，贴在播放器右侧。
             .overlay(alignment: .trailing) {
                 if settings.vocalSeparationEnabled, !embedded {
-                    VocalSeparationControl(artworkImage: artworkImage, artworkKey: artworkPlaybackKey)
+                    VocalSeparationControl()
                         .padding(.trailing, Theme.Spacing.md)
                 }
             }
@@ -568,7 +567,7 @@ struct NowPlayingView: View {
 
             autoHideControls {
                 VStack(spacing: Theme.Spacing.sm) {
-                    NowPlayingScrubber(onShowQuality: {}, artworkImage: artworkImage, artworkKey: artworkPlaybackKey)
+                    NowPlayingScrubber(onShowQuality: {})
                         .padding(.horizontal, Theme.Spacing.page)
                     #if os(iOS)
                     // 传输 + 音量（含 AirPlay）+ 功能行
@@ -675,7 +674,7 @@ struct NowPlayingView: View {
 
             autoHideControls {
                 VStack(spacing: full ? 18 : 12) {
-                    NowPlayingScrubber(onShowQuality: {}, artworkImage: artworkImage, artworkKey: artworkPlaybackKey)
+                    NowPlayingScrubber(onShowQuality: {})
                     CompactTransportControls()
                     CompactVolumeControl(onInteraction: { noteControlsInteraction() })
                         .frame(maxWidth: controlsWidth)
