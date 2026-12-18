@@ -79,26 +79,64 @@ actor BeatAnalysisService {
             )
         }
 
-        let request = AutoMixAnalysisRequest(
-            songKey: songKey,
-            sourceURL: sourceURL,
-            duration: duration,
-            isDownloaded: sourceURL.isFileURL
-        )
-        let analysis = try await analyzer.analyzeFullTrack(request)
+        guard let analysis = await trackAnalysis(
+            songKey: songKey, sourceURL: sourceURL, duration: duration
+        ) else {
+            // A cancelled analysis must surface as
+            // cancellation, not as a decode failure that
+            // triggers a whole-track retry (review P1-5).
+            try Task.checkCancellation()
+            throw AutoMixAnalysisError.invalidModelOutput
+        }
         try Task.checkCancellation()
         guard let timeline = PlaybackBeatTimeline(
             analysis: analysis
         ) else {
             throw AutoMixAnalysisError.invalidModelOutput
         }
+        storeTimeline(timeline, for: cacheKey)
+        return timeline
+    }
+
+    /// Full-track analysis for AutoMix transition planning
+    /// (Coda borrow #9): same disk tier as the beat
+    /// timeline, nil instead of throwing so the planner
+    /// can fall back cleanly.
+    func analysisForTransition(
+        songKey: String,
+        sourceURL: URL,
+        duration: TimeInterval
+    ) async -> AutoMixTrackAnalysis? {
+        await trackAnalysis(songKey: songKey, sourceURL: sourceURL, duration: duration)
+    }
+
+    private func trackAnalysis(
+        songKey: String,
+        sourceURL: URL,
+        duration: TimeInterval
+    ) async -> AutoMixTrackAnalysis? {
+        let durationMilliseconds = Int((max(duration, 0) * 1_000).rounded())
+        if let stored = await AnalysisCacheStore.shared.load(
+            songKey: songKey,
+            durationMilliseconds: durationMilliseconds
+        ) {
+            return stored
+        }
+        let request = AutoMixAnalysisRequest(
+            songKey: songKey,
+            sourceURL: sourceURL,
+            duration: duration,
+            isDownloaded: sourceURL.isFileURL
+        )
+        guard let analysis = try? await analyzer.analyzeFullTrack(request) else {
+            return nil
+        }
         await AnalysisCacheStore.shared.store(
             analysis,
             songKey: songKey,
-            durationMilliseconds: cacheKey.durationMilliseconds
+            durationMilliseconds: durationMilliseconds
         )
-        storeTimeline(timeline, for: cacheKey)
-        return timeline
+        return analysis
     }
 
     func clearCache() async {

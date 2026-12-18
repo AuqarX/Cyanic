@@ -48,11 +48,11 @@ struct CompactQueueContent: View {
                     Image(systemName: "infinity")
                 }
                 modeButton(
-                    label: player.crossfadeEnabled ? "关闭自动过渡" : "自动过渡",
-                    isActive: player.crossfadeEnabled,
+                    label: player.autoMixEnabled ? "关闭 AutoMix" : "AutoMix",
+                    isActive: player.autoMixEnabled,
                     action: toggleTransitionWithBanner
                 ) {
-                    AutoTransitionGlyph(height: 17, onLight: player.crossfadeEnabled)
+                    AutoTransitionGlyph(height: 17, onLight: player.autoMixEnabled)
                 }
             }
 
@@ -258,10 +258,10 @@ struct CompactQueueContent: View {
     }
 
     private func toggleTransitionWithBanner() {
-        player.toggleCrossfade()
-        showModeBanner(player.crossfadeEnabled
-            ? (title: "自动过渡已打开", subtitle: "歌曲将无缝过渡至下一首。")
-            : (title: "自动过渡已关闭", subtitle: "歌曲之间将直接切换。"))
+        player.toggleAutoMix()
+        showModeBanner(player.autoMixEnabled
+            ? (title: "AutoMix 已打开", subtitle: "歌曲将按节拍与响度平滑过渡至下一首。")
+            : (title: "AutoMix 已关闭", subtitle: "歌曲之间将直接切换。"))
     }
 
     /// 模式切换说明走统一反馈条（#138 G9）：标题与说明

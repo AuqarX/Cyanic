@@ -823,11 +823,6 @@ struct SettingsView: View {
     }
 
     private var playbackBehaviorGroup: some View {
-        // crossfade 两项绑定走 @Bindable（#139）：@Environment 读到
-        // 的 @Observable 对象经 @Bindable 投影出 $player.xxx 绑定，
-        // 与旧 @EnvironmentObject 的 $ 投影语义一致（写回触发
-        // didSet 落盘与取消斜坡）。
-        @Bindable var player = player
         @Bindable var settings = settings
         return settingsGroupCard("播放行为") {
 #if os(iOS)
@@ -839,32 +834,20 @@ struct SettingsView: View {
                 .settingFeedback(of: mixWithOthers, name: "与其他音频同时播放")
             Toggle("播放暂停淡入淡出", isOn: $fadeEnabled)
                 .settingFeedback(of: fadeEnabled, name: "播放暂停淡入淡出")
-            Picker("自动过渡", selection: $player.crossfadeEnabled) {
-                Text("关闭").tag(false)
-                Text("交叉淡入淡出").tag(true)
-            }
-            .settingFeedback(of: player.crossfadeEnabled, message: { (enabled: Bool) in
-                enabled ? "自动过渡已切换为交叉淡入淡出" : "自动过渡已关闭"
-            })
-            if player.crossfadeEnabled {
-                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                    HStack {
-                        Text("淡入淡出时长")
-                        Spacer()
-                        Text("\(Int(player.crossfadeDuration.rounded())) 秒")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                    Slider(value: $player.crossfadeDuration, in: 1...12, step: 1, onEditingChanged: { editing in
-                        guard !editing else { return }
-                        FeedbackCenter.shared.show("淡入淡出时长已调整为 \(Int(player.crossfadeDuration.rounded())) 秒", kind: .success)
-                    })
-                        .accessibilityLabel("淡入淡出时长")
-                        .accessibilityValue("\(Int(player.crossfadeDuration.rounded())) 秒")
+            NavigationLink {
+                AutoMixSettingsView()
+            } label: {
+                HStack(spacing: Theme.Spacing.lg) {
+                    Label("AutoMix", systemImage: "waveform.path")
+                    Spacer(minLength: Theme.Spacing.md)
+                    Text(AutoMixSettingsStore.shared.enabled ? "已开启" : "已关闭")
+                        .font(AppFont.font(.subheadline))
+                        .foregroundStyle(.secondary)
                 }
-                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
-            Text("自然切歌时上一首尾部淡出、下一首头部淡入重叠过渡；手动切歌只做短暂微淡。")
+            .frame(minHeight: 44)
+            Text("自然切歌时按节拍与响度平滑过渡到下一首；手动切歌只做短暂微淡。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
             Toggle("启动时自动播放上次歌曲", isOn: $settings.resumePlaybackPosition)
@@ -1573,13 +1556,13 @@ struct SettingsView: View {
         settings.autoPauseOnRouteChange = true
         settings.resumePlaybackPosition = true
         settings.vocalSeparationEnabled = false
-        // F6-01 补齐四类：自动过渡（默认关 / 6 秒）、
+        // F6-01 补齐四类：AutoMix（恢复默认）、
         // 我的页沉浸背景（默认开）、iCloud 自动备份
         // （默认开）；均衡器在下方 iOS 块内与 balance
         // 同处重置。player/backupStore 的 didSet 负责
         // 落盘，批量反馈抑制已开启不会逐项弹条。
-        player.crossfadeEnabled = false
-        player.crossfadeDuration = 6
+        AutoMixSettingsStore.shared.resetToDefaults()
+        player.setAutoMixEnabled(AutoMixSettingsStore.shared.enabled)
         settings.profileImmersiveBackground = true
         backupStore.automaticICloudBackup = true
 

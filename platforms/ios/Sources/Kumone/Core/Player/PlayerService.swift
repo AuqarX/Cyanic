@@ -334,26 +334,19 @@ final class PlayerService {
         }
     }
 
-    /// Apple Music Song Transitions (crossfade): natural track
-    /// changes overlap the outgoing tail with the incoming head.
-    /// The queue button and 设置 → 播放行为 share this state.
-    var crossfadeEnabled = false {
-        didSet {
-            UserDefaults.standard.set(crossfadeEnabled, forKey: "player.crossfade")
-            if !crossfadeEnabled { cancelCrossfade() }
-        }
+    /// AutoMix master switch (Coda borrow #9): the queue
+    /// capsule and 设置 → AutoMix share
+    /// `AutoMixSettingsStore.enabled`; this setter is the
+    /// single write path so switching off also settles any
+    /// in-flight transition. The old crossfade state and
+    /// its 1–12 s duration setting are deleted.
+    func setAutoMixEnabled(_ enabled: Bool) {
+        AutoMixSettingsStore.shared.enabled = enabled
+        if !enabled { cancelTransition() }
     }
 
-    /// Crossfade overlap in seconds (official range 1–12).
-    var crossfadeDuration: Double = 6 {
-        didSet {
-            let clamped = min(max(crossfadeDuration, 1), 12)
-            if clamped != crossfadeDuration {
-                crossfadeDuration = clamped
-                return
-            }
-            UserDefaults.standard.set(crossfadeDuration, forKey: "player.crossfadeDuration")
-        }
+    var autoMixEnabled: Bool {
+        AutoMixSettingsStore.shared.enabled
     }
 
     /// Whether AutoPlay can fetch similar songs for the current
@@ -396,8 +389,8 @@ final class PlayerService {
         autoPlayEnabled.toggle()
     }
 
-    func toggleCrossfade() {
-        crossfadeEnabled.toggle()
+    func toggleAutoMix() {
+        setAutoMixEnabled(!autoMixEnabled)
     }
 
     var volume: Float = 1 {
@@ -996,8 +989,13 @@ final class PlayerService {
         engineStallBuffering = false
         enginePlaybackEnded = false
         // Fresh-track starts fade in like the AVPlayer path; chain
-        // switches continue at full gain.
-        if fadeIn, fadeEnabled { player.setGain(0) }
+        // switches continue at full gain. A transition ramp
+        // in flight owns the gain instead (review P2-10).
+        if tailActivated {
+            player.setGain(transitionMainGain)
+        } else if fadeIn, fadeEnabled {
+            player.setGain(0)
+        }
         if startAt > 0 {
             isRestoringSeek = true
             beginLyricSeek(to: startAt)
@@ -1061,7 +1059,7 @@ final class PlayerService {
         fadeTask?.cancel()
         // 过渡斜坡进行中时新条目以斜坡增益入场，不许
         // 重置为全音量冲掉斜坡（#96 双声冲顶根因）。
-        engine.volume = crossfadeTailActivated ? crossfadeMainGain : 1
+        engine.volume = tailActivated ? transitionMainGain : 1
         engine.replaceCurrentItem(with: item)
         observePlaybackFailure(track: track, item: item, url: url, generation: generation)
         attachSpectrumTap(to: item, asset: asset, generation: generation)
@@ -1210,7 +1208,7 @@ final class PlayerService {
                 self.handlePositionTick()
                 // 后台 0.5 Hz 唤醒；仅在曲末预备窗口、过渡进行中
                 // 或 seek 保持期间保持 4 Hz（衔接判定需要细粒度）。
-                let backgroundFastLane = self.crossfadeTailActivated
+                let backgroundFastLane = self.tailActivated
                     || self.lyricSeekTarget != nil
                     || (self.duration > 0
                         && self.duration - self.backendPosition <= 30)
@@ -2204,10 +2202,10 @@ final class PlayerService {
             .flatMap(RepeatMode.init) ?? .off
         shuffleEnabled = UserDefaults.standard.bool(forKey: "player.shuffle")
         autoPlayEnabled = UserDefaults.standard.bool(forKey: "player.autoPlay")
-        crossfadeEnabled = UserDefaults.standard.bool(forKey: "player.crossfade")
-        if let storedCrossfade = UserDefaults.standard.object(forKey: "player.crossfadeDuration") as? Double {
-            crossfadeDuration = min(max(storedCrossfade, 1), 12)
-        }
+        // One-time cleanup of the deleted crossfade
+        // settings keys (Coda borrow #9).
+        UserDefaults.standard.removeObject(forKey: "player.crossfade")
+        UserDefaults.standard.removeObject(forKey: "player.crossfadeDuration")
         // #91 冷启动迷你栏首帧在场：单曲快照的纯状态应用在
         // init 内同步完成（只读本地文件+解码一首歌，不触碰
         // 音频会话/远程命令中心）。此前快照应用在首帧后的
@@ -2232,6 +2230,12 @@ final class PlayerService {
         BackgroundDownloadService.shared.activate()
         // 队列规则自检（Coda 借鉴 #6）：启动跑一次
         // 确定性用例并记诊断日志，真机可核对计数。
+        let plannerCheck = TransitionPlanner.runSelfChecks()
+        DiagnosticLogStore.shared.append(
+            level: plannerCheck.passed == plannerCheck.total ? .info : .warning,
+            category: "AutoMix 计划自检",
+            message: "AutoMix 计划自检 \(plannerCheck.passed)/\(plannerCheck.total) 通过",
+            detail: "智能计划、速度封顶、置信度回退、普通切歌、单 deck 淡化、淡化曲线、小节推导")
         let queueCheck = PlaybackQueuePlan.runSelfChecks()
         DiagnosticLogStore.shared.append(
             level: queueCheck.passed == queueCheck.total ? .info : .warning,
@@ -2424,7 +2428,7 @@ final class PlayerService {
         // from the Now Playing anchor) tolerates it, and the
         // main-runloop wakeups halve versus the old 1 Hz. The
         // last 30 s run a 0.25 s fast lane (mirroring the
-        // engine ticker) so short crossfades still trigger on
+        // engine ticker) so short transitions still trigger on
         // time instead of being truncated or skipped.
         let interval = desiredObserverInterval()
         #else
@@ -2562,7 +2566,10 @@ final class PlayerService {
                 // 暂停落定后以链的实际位置冻结歌词，避免停在淡出前的位置。
                 progress = livePlaybackTime
                 updateSystemLyric()
-            } else if isPlaying, backendGain < 0.99 {
+            } else if isPlaying, backendGain < 0.99, !tailActivated {
+                // An active transition ramp owns the gain;
+                // the self-heal must not pull the incoming
+                // deck to unity mid-overlap (review P1-1).
                 backendGain = 1
             }
         }
@@ -3057,7 +3064,7 @@ final class PlayerService {
     }
 
     private func pauseWithFade() {
-        cancelCrossfade()
+        cancelTransition()
         isPlaying = false
         AudioSpectrum.shared.reset()
         // 暂停即以当前位置冻结歌词，避免暂停后继续外推。
@@ -3118,8 +3125,8 @@ final class PlayerService {
     }
 
     func next() {
-        cancelCrossfade()
-        guard crossfadeEnabled else {
+        cancelTransition()
+        guard autoMixEnabled else {
             advanceToNext(userInitiated: true)
             return
         }
@@ -3134,7 +3141,7 @@ final class PlayerService {
 
     func previous() {
         if isFMMode { return }
-        cancelCrossfade()
+        cancelTransition()
         let position = backendHasItem ? livePlaybackTime : progress
         if position > 3 || effectiveOrder.isEmpty || currentIndex <= 0 {
             // Past the first seconds (or already at the first
@@ -3143,7 +3150,7 @@ final class PlayerService {
             seek(to: 0)
             return
         }
-        if crossfadeEnabled {
+        if autoMixEnabled {
             fadeVolume(to: 0, duration: 0.15) { [weak self] in
                 guard let self, self.currentIndex > 0 else { return }
                 self.startEffectivePosition(self.currentIndex - 1, autoAdvance: false)
@@ -3187,7 +3194,7 @@ final class PlayerService {
     /// never piles up requests on a streaming asset.
     func seek(to seconds: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
         guard seconds.isFinite, seconds >= 0 else { return }
-        if !crossfadeStartInFlight { cancelCrossfade() }
+        if !transitionStartInFlight { cancelTransition() }
         let seconds = duration > 0 ? min(seconds, duration) : seconds
         updateListeningTime()
         listeningAnchor = nil
@@ -3569,7 +3576,7 @@ final class PlayerService {
     /// batch forthcoming): settle state, lock screen and the
     /// handoff background task together.
     private func stopAtQueueEnd() {
-        cancelCrossfade()
+        cancelTransition()
         isPlaying = false
         handoffAwaitingFirstAudio = false
         // 队列自然播完：把进度归零再持久化，下次启动不会又停在
@@ -3727,8 +3734,8 @@ final class PlayerService {
     private func handleItemEnded() {
         // 单曲循环过渡已重启同一条目：旧 playthrough 的
         // 曲末事件在 seek 落地前到达时忽略，避免二次重启。
-        if crossfadeTailActivated, repeatMode == .one, !isFMMode {
-            crossfadeLog("忽略旧曲末事件", detail: "单曲循环过渡重启中，旧 playthrough 曲末事件作废")
+        if tailActivated, repeatMode == .one, !isFMMode {
+            transitionLog("忽略旧曲末事件", detail: "单曲循环过渡重启中，旧 playthrough 曲末事件作废")
             return
         }
         endHandledGeneration = resolveGeneration
@@ -3766,56 +3773,168 @@ final class PlayerService {
             backendPlay()
             isPlaying = true
             // A fresh playthrough of the same generation: the end
-            // watchdog must be allowed to guard its end too.
+            // watchdog must be allowed to guard its end too,
+            // and the AutoMix transition may run again on
+            // the next lap (review P1-3).
             endHandledGeneration = -1
+            transitionBeganGeneration = -1
             return
         }
         advanceToNext(userInitiated: false)
     }
 
-    // MARK: - Crossfade （自动过渡）
+    // MARK: - AutoMix transition （自动过渡）
 
     /// Secondary player carrying the outgoing track's tail
     /// while the incoming track starts on the main chain.
-    @ObservationIgnored private var crossfadeOutgoingPlayer: AVPlayer?
-    @ObservationIgnored private var crossfadeOutgoingEngine: EngineAudioPlayer?
-    @ObservationIgnored private var crossfadeRampTask: Task<Void, Never>?
-    /// resolveGeneration whose crossfade already began, so the
+    @ObservationIgnored private var outgoingTailPlayer: AVPlayer?
+    @ObservationIgnored private var outgoingTailEngine: EngineAudioPlayer?
+    @ObservationIgnored private var transitionRampTask: Task<Void, Never>?
+    /// resolveGeneration whose transition already began, so the
     /// per-tick trigger fires once per track.
-    @ObservationIgnored private var crossfadeBeganGeneration = -1
+    @ObservationIgnored private var transitionBeganGeneration = -1
     /// resolveGeneration whose tail player is pre-loaded
     /// (muted, paused) ahead of the trigger.
-    @ObservationIgnored private var crossfadeTailPreparedGeneration = -1
+    @ObservationIgnored private var tailPreparedGeneration = -1
     /// True once the tail is audibly carrying the outgoing
     /// song (handoff done); false while merely pre-loaded.
-    @ObservationIgnored private var crossfadeTailActivated = false
+    @ObservationIgnored private var tailActivated = false
     /// Main-chain gain owned by the ramp while an overlap is
     /// active; item-attach paths must honour it instead of
     /// resetting volume to unity mid-ramp.
-    @ObservationIgnored private var crossfadeMainGain: Float = 1
+    @ObservationIgnored private var transitionMainGain: Float = 1
     /// Outgoing track duration captured at handoff, for tail
     /// remaining-time computation.
-    @ObservationIgnored private var crossfadeOutgoingDuration: TimeInterval = 0
-    /// The crossfade trigger consumed the sleep timer's
+    @ObservationIgnored private var outgoingDuration: TimeInterval = 0
+    /// The transition trigger consumed the sleep timer's
     /// end-of-track stop; the natural end must honour it.
     @ObservationIgnored private var sleepStopAtTrackEnd = false
-    /// True while a crossfade-initiated start is in flight, so
+    /// True while a transition-initiated start is in flight, so
     /// startPlaying does not cancel the outgoing tail it owns.
-    @ObservationIgnored private var crossfadeStartInFlight = false
+    @ObservationIgnored private var transitionStartInFlight = false
 
-    private var crossfadeActive: Bool {
-        crossfadeOutgoingPlayer != nil || crossfadeOutgoingEngine != nil
+    private var transitionActive: Bool {
+        outgoingTailPlayer != nil || outgoingTailEngine != nil
     }
 
-    /// Actual overlap for the current track: the configured
-    /// duration clamped to half the track, so short tracks
-    /// are not swallowed by a longer fade.
-    private var effectiveCrossfadeDuration: TimeInterval {
-        guard duration > 0 else { return crossfadeDuration }
-        return min(crossfadeDuration, duration / 2)
+    /// Transition plan for the current generation, computed
+    /// at the prepare window from both tracks' analyses
+    /// (Coda borrow #9). Nil until computed; the trigger
+    /// falls back to a synchronous fixed plan.
+    @ObservationIgnored private var transitionPlan: TransitionPlanner.Plan?
+    @ObservationIgnored private var transitionPlanGeneration = -1
+    @ObservationIgnored private var transitionPlanTask: Task<Void, Never>?
+    @ObservationIgnored private var transitionOutgoingAnalysis: AutoMixTrackAnalysis?
+    @ObservationIgnored private var transitionIncomingAnalysis: AutoMixTrackAnalysis?
+    /// Generation whose single-deck fade is in flight, so
+    /// cancelTransition can settle it (review P1-2).
+    @ObservationIgnored private var singleDeckFadeGeneration = -1
+
+    private var autoMixEnergyConstrained: Bool {
+        ProcessInfo.processInfo.isLowPowerModeEnabled
+            || ProcessInfo.processInfo.thermalState == .serious
+            || ProcessInfo.processInfo.thermalState == .critical
     }
 
-    private func crossfadeLog(_ message: String, detail: String, failed: Bool = false) {
+    /// The plan in force for the trigger: the computed plan
+    /// when present, else a synchronous fallback plan from
+    /// settings alone.
+    private func currentTransitionPlan() -> TransitionPlanner.Plan {
+        // Recompute from the stored analyses at trigger
+        // time so mid-track settings changes and energy
+        // state are honored (review P2-4); the planner is
+        // a cheap pure function.
+        if transitionPlanGeneration == resolveGeneration {
+            return TransitionPlanner.plan(
+                outgoing: transitionOutgoingAnalysis,
+                incoming: transitionIncomingAnalysis,
+                outgoingDuration: duration,
+                incomingDuration: peekNextTrack()?.duration ?? 0,
+                settings: AutoMixSettingsStore.shared.values,
+                energyConstrained: autoMixEnergyConstrained)
+        }
+        return TransitionPlanner.plan(
+            outgoing: nil, incoming: nil,
+            outgoingDuration: duration,
+            incomingDuration: peekNextTrack()?.duration ?? 0,
+            settings: AutoMixSettingsStore.shared.values,
+            energyConstrained: autoMixEnergyConstrained)
+    }
+
+    /// Computes the transition plan from both tracks'
+    /// analyses once per generation, inside the prepare
+    /// window. Incoming analysis needs the prepared stream;
+    /// without one the planner falls back per settings.
+    private func computeTransitionPlanIfNeeded() {
+#if os(iOS)
+        let settings = AutoMixSettingsStore.shared.values
+        guard settings.enabled, settings.mode == .smart,
+              transitionPlanGeneration != resolveGeneration,
+              transitionPlanTask == nil,
+              let outgoingTrack = currentTrack,
+              let incomingTrack = peekNextTrack()?.normalizedForLXPlayback() else { return }
+        let generation = resolveGeneration
+        let outgoingURL = currentResolvedURL
+        transitionPlanTask = Task { [weak self] in
+            guard let self else { return }
+            async let outgoingAnalysis = Self.transitionAnalysis(
+                track: outgoingTrack, url: outgoingURL, settings: settings)
+            // The incoming stream usually lands with the
+            // pre-resolve that started this same tick; wait
+            // for it instead of planning against a nil URL
+            // (review P0-1).
+            var incomingURL = self.preparedNext?.trackKey == incomingTrack.playbackKey
+                ? self.preparedNext?.stream.url : nil
+            if incomingURL == nil, let preResolve = self.preResolveTask {
+                await preResolve.value
+                guard !Task.isCancelled, generation == self.resolveGeneration else { return }
+                incomingURL = self.preparedNext?.trackKey == incomingTrack.playbackKey
+                    ? self.preparedNext?.stream.url : nil
+            }
+            async let incomingAnalysis = Self.transitionAnalysis(
+                track: incomingTrack, url: incomingURL, settings: settings)
+            let outgoing = await outgoingAnalysis
+            let incoming = await incomingAnalysis
+            guard !Task.isCancelled, generation == self.resolveGeneration else { return }
+            let plan = TransitionPlanner.plan(
+                outgoing: outgoing, incoming: incoming,
+                outgoingDuration: self.duration,
+                incomingDuration: incomingTrack.duration,
+                settings: settings,
+                energyConstrained: self.autoMixEnergyConstrained)
+            self.transitionOutgoingAnalysis = outgoing
+            self.transitionIncomingAnalysis = incoming
+            self.transitionPlan = plan
+            self.transitionPlanGeneration = generation
+            self.transitionPlanTask = nil
+            self.transitionLog("计划就绪", detail: plan.detail)
+        }
+#endif
+    }
+
+    /// Analysis source honoring the analyze-online setting:
+    /// with it off, only cached/downloaded files are
+    /// analyzed and streamed tracks fall back.
+    private static func transitionAnalysis(
+        track: Track, url: URL?,
+        settings: AutoMixSettingsStore.Values
+    ) async -> AutoMixTrackAnalysis? {
+        var source = url
+#if os(iOS)
+        if let cached = await MusicCacheManager.shared.anyCachedFileURL(
+            playbackKey: track.playbackKey) {
+            source = cached
+        }
+#endif
+        guard let source else { return nil }
+        if !settings.analyzeOnline, !source.isFileURL {
+            return nil
+        }
+        return await BeatAnalysisService.shared.analysisForTransition(
+            songKey: track.playbackKey, sourceURL: source, duration: track.duration)
+    }
+
+    private func transitionLog(_ message: String, detail: String, failed: Bool = false) {
         DiagnosticLogStore.shared.append(
             level: failed ? .error : .info, category: "自动过渡",
             message: message, detail: detail)
@@ -3824,14 +3943,14 @@ final class PlayerService {
     /// Pre-loads the outgoing tail player (muted, paused) at
     /// the prepare window so the handoff seek is fast and the
     /// tail timeline can start exactly at the trigger.
-    private func preCaptureCrossfadeTail() {
-        guard crossfadeEnabled, isPlaying, backendHasItem, currentTrack != nil,
-              crossfadeTailPreparedGeneration != resolveGeneration,
-              crossfadeBeganGeneration != resolveGeneration,
-              !crossfadeActive, !isFMMode,
+    private func preCaptureOutgoingTail() {
+        guard autoMixEnabled, isPlaying, backendHasItem, currentTrack != nil,
+              tailPreparedGeneration != resolveGeneration,
+              transitionBeganGeneration != resolveGeneration,
+              !transitionActive, !isFMMode,
               peekNextTrack() != nil,
               let url = currentResolvedURL else { return }
-        crossfadeTailPreparedGeneration = resolveGeneration
+        tailPreparedGeneration = resolveGeneration
         let position = livePlaybackTime
         let rate = playbackRate
 #if os(iOS)
@@ -3842,23 +3961,23 @@ final class PlayerService {
             tail.feedsSpectrum = false
             tail.onEvent = nil
             tail.setGain(0)
-            crossfadeOutgoingEngine = tail
-            Task { await tail.load(url: url, logLabel: "crossfade-tail", startAt: position, rate: rate, autoplay: false) }
-            crossfadeLog("尾巴预备", detail: String(format: "engine 链预载尾巴，位置 %.1f 秒", position))
+            outgoingTailEngine = tail
+            Task { await tail.load(url: url, logLabel: "transition-tail", startAt: position, rate: rate, autoplay: false) }
+            transitionLog("尾巴预备", detail: String(format: "engine 链预载尾巴，位置 %.1f 秒", position))
             return
         }
 #endif
         let item = AVPlayerItem(asset: AVURLAsset(url: url))
         let tail = AVPlayer(playerItem: item)
         tail.volume = 0
-        crossfadeOutgoingPlayer = tail
+        outgoingTailPlayer = tail
         tail.seek(to: CMTime(seconds: position, preferredTimescale: 600),
                   toleranceBefore: .zero, toleranceAfter: .zero)
-        crossfadeLog("尾巴预备", detail: String(format: "AVPlayer 链预载尾巴，位置 %.1f 秒", position))
+        transitionLog("尾巴预备", detail: String(format: "AVPlayer 链预载尾巴，位置 %.1f 秒", position))
     }
 
     /// Begins the overlap when the remaining time enters the
-    /// crossfade window: the pre-loaded tail seeks to the
+    /// transition window: the pre-loaded tail seeks to the
     /// live position and starts carrying the outgoing song at
     /// full gain while the main chain advances; the gain ramp
     /// is anchored to the incoming track's first audio and to
@@ -3866,43 +3985,87 @@ final class PlayerService {
     /// envelope assumes a start that has not happened yet.
     /// The current track switches at handoff, so lyrics, Now
     /// Playing and the scrubber follow the incoming song.
-    private func beginCrossfadeIfNeeded() {
-        guard crossfadeEnabled, crossfadeDuration > 0, isPlaying,
+    private func beginTransitionIfNeeded() {
+        guard autoMixEnabled, isPlaying,
               backendHasItem, currentTrack != nil,
-              crossfadeBeganGeneration != resolveGeneration,
-              !crossfadeTailActivated, !isFMMode else { return }
+              transitionBeganGeneration != resolveGeneration,
+              !tailActivated, !isFMMode else { return }
         guard peekNextTrack() != nil else { return }
+        let plan = currentTransitionPlan()
+        let remaining = max(duration - livePlaybackTime, 0)
+        guard remaining <= plan.triggerRemainingSeconds else { return }
         if sleepTimer.consumeEndOfCurrentTrack() {
             sleepStopAtTrackEnd = true
-            crossfadeBeganGeneration = resolveGeneration
+            transitionBeganGeneration = resolveGeneration
             return
         }
-        let remaining = max(duration - livePlaybackTime, 0)
-        let overlap = min(effectiveCrossfadeDuration, remaining)
+        switch plan.kind {
+        case .hardCut:
+            // Analysis fallback chose an ordinary cut: the
+            // natural end advances.
+            transitionBeganGeneration = resolveGeneration
+            transitionLog("过渡跳过", detail: plan.detail)
+            return
+        case .singleDeckFade:
+            transitionBeganGeneration = resolveGeneration
+            singleDeckFadeGeneration = resolveGeneration
+            let generation = resolveGeneration
+            transitionLog("过渡开始", detail: plan.detail)
+            fadeVolume(to: 0, duration: TransitionPlanner.singleDeckFadeSeconds) { [weak self] in
+                guard let self, self.isPlaying,
+                      generation == self.resolveGeneration,
+                      self.endHandledGeneration != generation,
+                      self.singleDeckFadeGeneration == generation else { return }
+                self.singleDeckFadeGeneration = -1
+                if self.repeatMode == .one, !self.isFMMode {
+                    self.scrobbleIfNeeded(completed: true)
+                    self.resetListeningSession()
+                    if let track = self.currentTrack { self.beginListeningStart(track: track) }
+                    self.seek(to: 0)
+                    self.backendPlay()
+                    self.isPlaying = true
+                    self.endHandledGeneration = -1
+                    self.transitionBeganGeneration = -1
+                } else {
+                    self.advanceToNext(userInitiated: false)
+                }
+            }
+            return
+        case .smart, .fixed:
+            break
+        }
+        let overlap = min(plan.overlapSeconds, remaining)
         guard overlap > 0.2 else { return }
-        guard activateCrossfadeTail() else { return }
-        crossfadeBeganGeneration = resolveGeneration
-        crossfadeOutgoingDuration = duration
-        crossfadeTailActivated = true
-        crossfadeLog("过渡开始", detail: String(
-            format: "剩余 %.1f 秒，目标重叠 %.1f 秒，下一首《%@》",
-            remaining, overlap, peekNextTrack()?.name ?? "-"))
-        crossfadeStartInFlight = true
+        guard activateOutgoingTail() else { return }
+        transitionBeganGeneration = resolveGeneration
+        outgoingDuration = duration
+        tailActivated = true
+        transitionLog("过渡开始", detail: String(
+            format: "剩余 %.1f 秒，目标重叠 %.1f 秒，下一首《%@》；%@",
+            remaining, overlap, peekNextTrack()?.name ?? "-", plan.detail))
+        transitionStartInFlight = true
         if repeatMode == .one {
             // Settle the finished pass before resetting, mirroring the
             // plain track-end path; the overlap tail is a few seconds.
             scrobbleIfNeeded(completed: true)
             resetListeningSession()
             if let track = currentTrack { beginListeningStart(track: track) }
-            seek(to: 0)
+            seek(to: plan.incomingStartOffset)
             backendPlay()
             isPlaying = true
             endHandledGeneration = -1
+            transitionBeganGeneration = -1
         } else {
             advanceToNext(userInitiated: false)
+            // The incoming start offset rides the pending
+            // seek the resolve path consumes at item start;
+            // set synchronously before that task can run.
+            if plan.incomingStartOffset > 0 {
+                pendingSeek = plan.incomingStartOffset
+            }
         }
-        crossfadeStartInFlight = false
-        rampCrossfade(maxDuration: overlap)
+        transitionStartInFlight = false
+        rampTransition(plan: plan, maxDuration: overlap)
     }
 
     /// Starts the outgoing tail at the live position: the
@@ -3910,12 +4073,12 @@ final class PlayerService {
     /// fresh capture does the same after loading. Returns
     /// false when no tail can be captured, in which case
     /// the natural end performs the ordinary handoff.
-    private func activateCrossfadeTail() -> Bool {
+    private func activateOutgoingTail() -> Bool {
         let position = livePlaybackTime
         let rate = playbackRate
 #if os(iOS)
         if activeBackend == .engine {
-            if let tail = crossfadeOutgoingEngine {
+            if let tail = outgoingTailEngine {
                 tail.setGain(1)
                 tail.seek(to: position, autoplay: true) {}
                 return true
@@ -3926,13 +4089,13 @@ final class PlayerService {
             // the spectrum store and freeze the bars after the fade.
             tail.feedsSpectrum = false
             tail.onEvent = nil
-            crossfadeOutgoingEngine = tail
+            outgoingTailEngine = tail
             tail.setGain(1)
-            Task { await tail.load(url: url, logLabel: "crossfade-tail", startAt: position, rate: rate, autoplay: true) }
+            Task { await tail.load(url: url, logLabel: "transition-tail", startAt: position, rate: rate, autoplay: true) }
             return true
         }
 #endif
-        if let tail = crossfadeOutgoingPlayer {
+        if let tail = outgoingTailPlayer {
             tail.volume = 1
             tail.seek(to: CMTime(seconds: position, preferredTimescale: 600),
                       toleranceBefore: .zero, toleranceAfter: .zero) { _ in
@@ -3944,7 +4107,7 @@ final class PlayerService {
         let item = AVPlayerItem(asset: AVURLAsset(url: url))
         let tail = AVPlayer(playerItem: item)
         tail.volume = 1
-        crossfadeOutgoingPlayer = tail
+        outgoingTailPlayer = tail
         tail.seek(to: CMTime(seconds: position, preferredTimescale: 600),
                   toleranceBefore: .zero, toleranceAfter: .zero) { _ in
             Task { @MainActor in tail.playImmediately(atRate: rate) }
@@ -3954,17 +4117,17 @@ final class PlayerService {
 
     /// Seconds of outgoing audio the tail still has to play,
     /// from the tail's own clock (0 when no tail / ended).
-    private func crossfadeTailRemaining() -> TimeInterval {
-        guard crossfadeOutgoingDuration > 0 else { return 0 }
+    private func outgoingTailRemaining() -> TimeInterval {
+        guard outgoingDuration > 0 else { return 0 }
 #if os(iOS)
-        if let tail = crossfadeOutgoingEngine {
-            return max(crossfadeOutgoingDuration - tail.currentTime, 0)
+        if let tail = outgoingTailEngine {
+            return max(outgoingDuration - tail.currentTime, 0)
         }
 #endif
-        if let tail = crossfadeOutgoingPlayer {
+        if let tail = outgoingTailPlayer {
             let t = tail.currentTime().seconds
             guard t.isFinite else { return 0 }
-            return max(crossfadeOutgoingDuration - t, 0)
+            return max(outgoingDuration - t, 0)
         }
         return 0
     }
@@ -3974,11 +4137,13 @@ final class PlayerService {
     /// (or the tail runs out), then both gains cross over
     /// the tail's remaining time, clamped to the configured
     /// overlap. Ends exactly at main 1 / tail 0.
-    private func rampCrossfade(maxDuration: Double) {
-        crossfadeRampTask?.cancel()
-        crossfadeMainGain = 0
+    private func rampTransition(plan: TransitionPlanner.Plan, maxDuration: Double) {
+        transitionRampTask?.cancel()
+        fadeTask?.cancel()
+        fadeDeadline = Date().addingTimeInterval(maxDuration + 4)
+        transitionMainGain = 0
         backendGain = 0
-        crossfadeRampTask = Task { @MainActor [weak self] in
+        transitionRampTask = Task { @MainActor [weak self] in
             let waitStarted = Date()
             var waited: TimeInterval = 0
             while let self, !Task.isCancelled {
@@ -3986,61 +4151,83 @@ final class PlayerService {
                 // 后才算入场，避免与尾巴同段叠音。
                 let incomingAudible = self.backendIsRenderingAudio
                     && (self.repeatMode != .one
-                        || self.backendPosition < self.crossfadeOutgoingDuration / 2)
+                        || self.backendPosition < self.outgoingDuration / 2)
                 if incomingAudible { break }
-                if self.crossfadeTailRemaining() <= 0.05 { break }
+                if self.outgoingTailRemaining() <= 0.05 { break }
                 if Date().timeIntervalSince(waitStarted) > maxDuration + 3 { break }
                 try? await Task.sleep(nanoseconds: 50_000_000)
             }
             guard let self, !Task.isCancelled else { return }
             waited = Date().timeIntervalSince(waitStarted)
-            let tailLeft = self.crossfadeTailRemaining()
+            let tailLeft = self.outgoingTailRemaining()
             let rampDuration = min(max(tailLeft, 0.3), maxDuration)
-            self.crossfadeLog("斜坡开始", detail: String(
+            self.transitionLog("斜坡开始", detail: String(
                 format: "等待下一首出声 %.2f 秒，尾巴剩余 %.1f 秒，斜坡 %.1f 秒",
                 waited, tailLeft, rampDuration))
+            // Tempo matching bends only the incoming deck,
+            // capped by the plan; restored at finish.
+            if plan.tempoMultiplier != 1 {
+                self.backendSetRate(self.playbackRate * Float(plan.tempoMultiplier))
+            }
             let steps = 24
             for step in 1...steps {
                 try? await Task.sleep(nanoseconds: UInt64(rampDuration / Double(steps) * 1_000_000_000))
                 guard !Task.isCancelled else { return }
-                let fraction = Float(step) / Float(steps)
-                self.crossfadeMainGain = fraction
-                self.backendGain = fraction
-                self.crossfadeOutgoingPlayer?.volume = 1 - fraction
-                self.crossfadeOutgoingEngine?.setGain(1 - fraction)
+                let fraction = Double(step) / Double(steps)
+                let gains = TransitionPlanner.gains(fraction: fraction, curve: plan.curve)
+                let mainGain = gains.incoming * plan.incomingGain
+                self.transitionMainGain = mainGain
+                self.backendGain = mainGain
+                self.outgoingTailPlayer?.volume = gains.outgoing
+                self.outgoingTailEngine?.setGain(gains.outgoing)
             }
-            self.finishCrossfade()
+            self.finishTransition()
         }
     }
 
-    private func finishCrossfade() {
-        crossfadeRampTask?.cancel()
-        crossfadeRampTask = nil
-        crossfadeOutgoingPlayer?.pause()
-        crossfadeOutgoingPlayer?.replaceCurrentItem(with: nil)
-        crossfadeOutgoingPlayer = nil
-        crossfadeOutgoingEngine?.stop()
-        crossfadeOutgoingEngine = nil
-        crossfadeTailActivated = false
-        crossfadeTailPreparedGeneration = -1
-        crossfadeMainGain = 1
-        if isPlaying { backendGain = 1 }
-        crossfadeLog("过渡结束", detail: String(
+    private func finishTransition() {
+        transitionRampTask?.cancel()
+        transitionRampTask = nil
+        outgoingTailPlayer?.pause()
+        outgoingTailPlayer?.replaceCurrentItem(with: nil)
+        outgoingTailPlayer = nil
+        outgoingTailEngine?.stop()
+        outgoingTailEngine = nil
+        tailActivated = false
+        tailPreparedGeneration = -1
+        transitionMainGain = 1
+        if isPlaying {
+            // Restore the user's rate after tempo matching,
+            // and ease any loudness-compensation attenuation
+            // back to unity instead of jumping.
+            backendSetRate(playbackRate)
+            if backendGain < 1 {
+                fadeVolume(to: 1, duration: 0.8)
+            } else {
+                backendGain = 1
+            }
+        }
+        transitionLog("过渡结束", detail: String(
             format: "主链增益 %.2f，尾巴已停", backendGain))
     }
 
     /// Cancels any in-flight overlap (or pre-loaded tail)
     /// and settles on the main chain: tail stops, gain
     /// returns to unity. Called on pause, seek, manual
-    /// skips and when crossfade is switched off. Pause
+    /// skips and when AutoMix is switched off. Pause
     /// during an overlap therefore lands on the incoming
     /// track at its current position.
-    private func cancelCrossfade() {
-        guard crossfadeActive || crossfadeRampTask != nil else { return }
-        crossfadeLog("过渡取消", detail: String(
+    private func cancelTransition() {
+        if singleDeckFadeGeneration == resolveGeneration {
+            singleDeckFadeGeneration = -1
+            fadeTask?.cancel()
+            if isPlaying { backendGain = 1 }
+        }
+        guard transitionActive || transitionRampTask != nil else { return }
+        transitionLog("过渡取消", detail: String(
             format: "尾巴剩余 %.1f 秒，主链增益 %.2f，落到主链全音量",
-            crossfadeTailRemaining(), crossfadeMainGain))
-        finishCrossfade()
+            outgoingTailRemaining(), transitionMainGain))
+        finishTransition()
     }
 
     // MARK: - Background handoff machinery
@@ -4248,24 +4435,27 @@ final class PlayerService {
         guard remaining > 0 else { return }
         // Preparation window (#125): base 40 s, widened when the
         // last preparation ran slow (dynamic lead time instead of
-        // a fixed slice), and never shorter than the crossfade
-        // overlap + margin. The LX cache pre-resolve for the next
+        // a fixed slice), and never shorter than the AutoMix
+        // preparation lead time. The LX cache pre-resolve for the next
         // two entries already runs from track start; this window
         // covers the full stream resolve + item pre-buffer.
         let dynamicBase = max(40, lastPrepareDuration * 2 + 12)
-        let prepareWindow = crossfadeEnabled
-            ? max(dynamicBase, crossfadeDuration + 12)
+        let prepareWindow = autoMixEnabled
+            ? max(dynamicBase, AutoMixSettingsStore.shared.prepareLeadSeconds, 65)
             : dynamicBase
         if remaining <= prepareWindow {
             schedulePreResolveIfNeeded(remaining: remaining)
-            if crossfadeEnabled { preCaptureCrossfadeTail() }
+            if autoMixEnabled {
+                computeTransitionPlanIfNeeded()
+                preCaptureOutgoingTail()
+            }
         }
         if remaining <= 3 {
             armEndWatchdog(remaining: remaining)
         }
         prefetchAutoPlayIfNeeded()
-        if crossfadeEnabled, remaining <= effectiveCrossfadeDuration {
-            beginCrossfadeIfNeeded()
+        if autoMixEnabled {
+            beginTransitionIfNeeded()
         }
     }
 
@@ -4760,13 +4950,23 @@ final class PlayerService {
                               resumeAt: TimeInterval? = nil,
                               preserveTrackQualityOverride: Bool = false,
                               autoAdvance: Bool = false) {
-        if !crossfadeStartInFlight { cancelCrossfade() }
+        if !transitionStartInFlight { cancelTransition() }
         resolveTask?.cancel()
         lyricsTask?.cancel()
         // 切歌分片（#138 P8）：上一首的未执行分片
         // 作废，本首出声后重新排片。
         trackChangeSliceTask?.cancel()
         trackChangeSliceTask = nil
+        transitionPlanTask?.cancel()
+        transitionPlanTask = nil
+        transitionPlan = nil
+        transitionPlanGeneration = -1
+        transitionOutgoingAnalysis = nil
+        transitionIncomingAnalysis = nil
+        singleDeckFadeGeneration = -1
+        if !transitionStartInFlight {
+            sleepStopAtTrackEnd = false
+        }
         let track = track.normalizedForLXPlayback()
         if !preserveTrackQualityOverride {
             trackQualityOverride = nil
@@ -4977,7 +5177,7 @@ final class PlayerService {
         }
         // A pause fade still running from the previous track must not leave the gain low.
         fadeTask?.cancel()
-        engine.volume = crossfadeTailActivated ? crossfadeMainGain : 1
+        engine.volume = tailActivated ? transitionMainGain : 1
         // Entry gate (build126 audit): whatever path led here, a
         // standby probe for this asset must be detached before
         // the main chain mounts its own item, so the standby
