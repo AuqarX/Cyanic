@@ -208,14 +208,10 @@ private struct CompatGlassModifier: ViewModifier {
     @AppStorage(AppAppearanceKeys.disableLiquid) private var disableLiquid = false
     #if os(iOS)
     private var wallpaper = BackgroundImageStore.shared
-    private var dynamicWallpaper = DynamicWallpaperStore.shared
     /// Flat tint only while the static wallpaper is the
-    /// background actually shown: with the dynamic
-    /// wallpaper enabled, the effective sync value is the
-    /// dynamic store's, so a stale static sync flag must
-    /// not flatten cards over the plain background.
+    /// background actually shown.
     private var flatTint: Bool {
-        flattenOnWallpaper && !dynamicWallpaper.isEnabled && wallpaper.appWallpaperActive
+        flattenOnWallpaper && wallpaper.appWallpaperActive
     }
     #else
     private var flatTint: Bool { false }
@@ -274,11 +270,10 @@ struct MouMaterialBackground<S: Shape>: ViewModifier {
     let shape: S
     #if os(iOS)
     private var wallpaper = BackgroundImageStore.shared
-    private var dynamicWallpaper = DynamicWallpaperStore.shared
-    /// Same effective-sync rule as `CompatGlassModifier`:
-    /// flat only while the static wallpaper is shown.
+    /// Same rule as `CompatGlassModifier`: flat only
+    /// while the static wallpaper is shown.
     private var staticWallpaperShown: Bool {
-        !dynamicWallpaper.isEnabled && wallpaper.appWallpaperActive
+        wallpaper.appWallpaperActive
     }
     #endif
 

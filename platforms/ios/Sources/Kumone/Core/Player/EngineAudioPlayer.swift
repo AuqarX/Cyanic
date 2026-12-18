@@ -14,9 +14,9 @@ import Observation
 /// itself (`AVAssetReader` → `AVAudioConverter` → `AVAudioPlayerNode`),
 /// so processing applies at whatever quality the source served:
 ///
-///     deckA: player → EQ → TimePitch → deckMixer ─┐
+///     deckA: player → EQ → TimePitch → AutoMix EQ → delay → deckMixer ─┐
 ///                                                   ├→ mainMixer → out
-///     deckB: player → EQ → TimePitch → deckMixer ─┘
+///     deckB: player → EQ → TimePitch → AutoMix EQ → delay → deckMixer ─┘
 ///
 /// Two decks share the one engine graph and render clock. The primary
 /// deck carries the audible track; the secondary deck pre-decodes the
@@ -77,6 +77,12 @@ final class EngineAudioPlayer {
         let node = AVAudioPlayerNode()
         let eq = AVAudioUnitEQ(numberOfBands: MoumusicEqualizer.bandFrequencies.count)
         let timePitch = AVAudioUnitTimePitch()
+        /// Coda AutoMix chain (DeckChain): the 4-band automation EQ
+        /// and the echo-out delay sit after the user EQ/TimePitch,
+        /// so user processing and transition automation never fight
+        /// over the same bands. Both are transparent at rest.
+        let automixEQ = DeckChain.makeEQ()
+        let delay = AVAudioUnitDelay()
         let mixer = AVAudioMixerNode()
         let queue: DispatchQueue
         let context = PumpContext()
@@ -92,16 +98,13 @@ final class EngineAudioPlayer {
         var generation = 0
         var anchor: TimeInterval = 0
         var timelineAnchored = false
-        /// User playback rate (0.5...2) and the AutoMix tempo bend
-        /// on top of it; the node rate is their product.
+        /// User playback rate (0.5...2) and the Coda AutoMix tempo
+        /// bend on top of it; the node rate is their product. The
+        /// automation driver writes `tempoFactor` from
+        /// `TransitionAutomation` frames; bypass follows Coda's
+        /// exact-unity rule (`DeckChain.shouldBypassTimePitch`).
         var userRate: Float = 1
         var tempoFactor: Float = 1
-        /// Keeps TimePitch unbypassed through a transition so the
-        /// bypass latency step never lands on the entry point.
-        var keepTimePitchActive = false
-        /// Low-band sweep offset (dB, ≤ 0) applied over the user EQ
-        /// during an AutoMix overlap (B-tier bass handover).
-        var sweepLowDB: Float = 0
         var logLabel = ""
 
         init(label: String) {
@@ -120,6 +123,7 @@ final class EngineAudioPlayer {
                 band.bypass = false
             }
             timePitch.pitch = 0
+            DeckChain.configureDelay(delay)
         }
     }
 
@@ -163,12 +167,25 @@ final class EngineAudioPlayer {
     var hasLoadedTrack: Bool { primary.hasLoaded }
     var duration: TimeInterval { primary.duration }
 
-    // Transition ramp state (5 ms timer on a dedicated queue).
+    // Coda AutoMix automation state (5 ms timer on a dedicated
+    // queue). The driver steps `TransitionAutomation` frames over
+    // the two decks — and, when a pre-rendered segment is armed,
+    // splices it in place of the live overlap.
     private let rampQueue = DispatchQueue(label: "kumone.engine-deck-ramp", qos: .userInitiated)
 
-    private var rampTimer: DispatchSourceTimer?
-    private var rampGeneration = 0
-    private var tempoRestoreTimer: DispatchSourceTimer?
+    private var automationTimer: DispatchSourceTimer?
+    private var automationGeneration = 0
+    /// The armed automation's driver context, held so a
+    /// mid-overlap user-rate change can reach the ramp
+    /// queue's wall-clock accumulation (the context's
+    /// mutable fields are ramp-queue-owned after arming).
+    private var activeAutoMixContext: AutoMixDriverContext?
+
+    /// Pre-rendered segment splice chain: segmentNode →
+    /// segmentMixer → mainMixer (bus 2). The segment buffer is at
+    /// `DeckChain.format`; the mixer converts into the graph rate.
+    private let segmentNode = AVAudioPlayerNode()
+    private let segmentMixer = AVAudioMixerNode()
 
     init() {
         decks = [Deck(label: "a"), Deck(label: "b")]
@@ -303,11 +320,9 @@ final class EngineAudioPlayer {
         deck.logLabel = logLabel
         deck.userRate = rate
         deck.tempoFactor = 1
-        // A fresh load never inherits a transition's TimePitch
-        // hold or bass sweep; loadSecondary re-arms the hold
-        // after its load lands.
-        deck.keepTimePitchActive = false
-        deck.sweepLowDB = 0
+        // A fresh load never inherits a transition's automation
+        // pose: the Coda chain returns to transparent.
+        resetAutoMixChain(deck)
         emit(deck, .buffering(true))
 
         // Handoff fast path (primary only): this URL was prepared
@@ -467,8 +482,8 @@ final class EngineAudioPlayer {
     func stop() {
         stopDeck(primary)
         stopDeck(secondary)
-        cancelDeckRamp()
-        cancelTempoRestore()
+        cancelAutoMixAutomation()
+        stopSegment()
         if engine.isRunning { engine.stop() }
     }
 
@@ -528,15 +543,12 @@ final class EngineAudioPlayer {
     }
 
     func setRate(_ rate: Float) {
-        cancelTempoRestore()
-        // Cancelling a tempo restore mid-ramp must not strand
-        // the bend: outside an active deck ramp, a rate change
-        // lands the primary deck back at unity bend. During
-        // the ramp the ramp task keeps writing the bend
-        // absolutely, so it stays the owner.
-        if rampTimer == nil {
+        // Outside an active automation run, a rate change lands
+        // the primary deck back at unity bend. During a run the
+        // driver keeps writing the bend absolutely, so it stays
+        // the owner.
+        if automationTimer == nil {
             primary.tempoFactor = 1
-            primary.keepTimePitchActive = false
         }
         primary.userRate = rate
         applyDeckRate(primary)
@@ -545,6 +557,13 @@ final class EngineAudioPlayer {
         // aligned (the tempo bend rides on top per deck).
         secondary.userRate = rate
         applyDeckRate(secondary)
+        // The automation driver converts source deltas to
+        // wall time with the user rate it captured at arm
+        // time; a mid-overlap change must reach it or the
+        // midpoint/completion drift by the rate ratio.
+        if let context = activeAutoMixContext {
+            rampQueue.async { context.outgoingUserRate = rate }
+        }
     }
 
     func setGain(_ value: Float) {
@@ -569,14 +588,17 @@ final class EngineAudioPlayer {
 
     var primaryDeckGain: Float { primary.mixer.outputVolume }
 
-    /// Clears any bass-sweep offset left on the primary deck
-    /// (transition finish/settle after adoption: the sweep
-    /// that was opening the incoming lows must not stay
-    /// parked on the now-primary deck).
-    func clearPrimarySweep() {
-        guard primary.sweepLowDB != 0 else { return }
-        primary.sweepLowDB = 0
-        applyDeckEQ(primary)
+    /// Returns a deck's Coda automation chain to its transparent
+    /// pose (neutral EQ, delay dry, unity bend). Called on fresh
+    /// loads and transition teardown so a finished seam's pose
+    /// never parks on the surviving deck.
+    private func resetAutoMixChain(_ deck: Deck) {
+        applyAutoMixParameters(TransitionAutomation.DeckParameters(), to: deck, homeGain: nil)
+    }
+
+    /// Primary-deck convenience for transition settle paths.
+    func resetPrimaryAutoMixChain() {
+        resetAutoMixChain(primary)
     }
 
     /// Primary deck's asset/track for quality probing after a
@@ -606,10 +628,9 @@ final class EngineAudioPlayer {
         guard deck.generation == generation, deck === secondary else { return }
         // loadDeck's startPump runs the pump in hold mode for the
         // secondary deck (see startPump): buffers accumulate held
-        // instead of scheduling. The TimePitch hold is armed
-        // here, after the load's reset, so the tempo ramp-in
-        // has no bypass step at the entry.
-        deck.keepTimePitchActive = true
+        // instead of scheduling. The automation driver engages
+        // the deck's bend before the entry, so no bypass step
+        // lands on the entry downbeat.
         deck.mixer.outputVolume = 0
         applyDeckRate(deck)
     }
@@ -625,12 +646,25 @@ final class EngineAudioPlayer {
         secondary.hasLoaded && secondaryHeldReady
     }
 
+    /// Engages the secondary deck's tempo bend ahead of
+    /// scheduling, so `scheduleSecondary`'s latency compensation
+    /// reads the bypass state the entry will actually render
+    /// with.
+    func setSecondaryTempoFactor(_ factor: Float) {
+        secondary.tempoFactor = factor
+        applyDeckRate(secondary)
+    }
+
     /// Schedules the secondary deck's held buffers to start exactly
     /// when the primary deck's media position reaches `entry`
     /// (an outgoing downbeat), on the shared render clock. Returns
     /// false when the entry is too close (or already past) to land
     /// the start cleanly.
-    func scheduleSecondary(atPrimaryMediaTime entry: TimeInterval) -> Bool {
+    func scheduleSecondary(atPrimaryMediaTime entry: TimeInterval,
+                           outgoingRamp: TransitionAutomation.TempoRamp? = nil,
+                           extraWallDelay: TimeInterval = 0,
+                           primaryBentAtEntry: Bool = false,
+                           referenceIsSegment: Bool = false) -> Bool {
         let deck = secondary
         guard deck.hasLoaded, secondaryHeldReady,
               let renderTime = primary.node.lastRenderTime,
@@ -638,17 +672,55 @@ final class EngineAudioPlayer {
               playerTime.sampleTime >= 0,
               let format = processingFormat, format.sampleRate > 0 else { return false }
         let mediaAtRender = primary.anchor + Double(playerTime.sampleTime) / format.sampleRate
-        let primaryRate = max(Double(primary.userRate * primary.tempoFactor), 0.1)
-        let deltaWall = (entry - mediaAtRender) / primaryRate
+        // The entry is crossed through the tempo ramp, so
+        // the source→wall conversion must integrate the
+        // ramp (∫ds/r(s)) instead of dividing by the
+        // instantaneous rate at schedule time — at the arm
+        // point the ramp has not started and the naive
+        // conversion misplaces the entry by up to half a
+        // second at full bend. `extraWallDelay` carries
+        // wall-clock offsets that are not source positions
+        // (the segment tail window).
+        let userRate = max(Double(primary.userRate), 0.1)
+        var deltaWall: TimeInterval
+        if let outgoingRamp {
+            deltaWall = outgoingRamp.wallSeconds(from: mediaAtRender, to: entry) / userRate
+        } else {
+            let primaryRate = max(Double(primary.userRate * primary.tempoFactor), 0.1)
+            deltaWall = (entry - mediaAtRender) / primaryRate
+        }
+        deltaWall += extraWallDelay
         guard deltaWall >= 0.2 else { return false }
+        // Segment mode measures the tail distance, so the
+        // guard above cannot see a splice point already
+        // past: refuse a late arm and let the caller fall
+        // back to live automation instead of splicing
+        // misaligned material.
+        if referenceIsSegment {
+            guard mediaAtRender <= entry + 0.05 else { return false }
+        }
         // The secondary deck's TimePitch runs unbypassed (the
         // primary's is bypassed at unity), so its algorithmic
         // latency would land the audible entry after the
         // downbeat; advance the timed start by the latency
         // difference so frame zero is heard on the grid.
         let secondaryLatency = deck.timePitch.bypass ? 0 : deck.timePitch.auAudioUnit.latency
-        let primaryLatency = primary.timePitch.bypass ? 0 : primary.timePitch.auAudioUnit.latency
-        let compensation = min(max(secondaryLatency - primaryLatency, 0), 0.5)
+        // The primary is still bypassed at schedule time
+        // but renders the entry bent (unbypassed); count
+        // its TimePitch latency then, or the entry lands
+        // that much early.
+        // In segment mode the reference is the segment
+        // chain (no TimePitch): the seam calibration
+        // already aligns the segment to the primary's
+        // audible timeline, so the incoming deck advances
+        // by its own latency only — subtracting the
+        // primary's again would land it a TimePitch
+        // latency late against the tail window.
+        let primaryLatency = referenceIsSegment
+            ? 0
+            : ((primary.timePitch.bypass && !primaryBentAtEntry)
+                ? 0 : primary.timePitch.auAudioUnit.latency)
+        let compensation = min(max(secondaryLatency - primaryLatency, -0.5), 0.5)
         // The compensated start must stay in the future; a
         // negative host-time offset would land the entry in
         // the past. Refusing lets the caller retry on the
@@ -676,156 +748,425 @@ final class EngineAudioPlayer {
         primary.isPlaying = true
     }
 
-    /// Tears the secondary deck down (transition cancel / ramp end).
+    /// Tears the secondary deck down (transition cancel / seam end).
     func stopSecondary() {
         secondaryHeldReady = false
         stopDeck(secondary)
         secondary.mixer.outputVolume = 0
-        secondary.keepTimePitchActive = false
         secondary.tempoFactor = 1
-        secondary.sweepLowDB = 0
+        resetAutoMixChain(secondary)
     }
 
-    /// Continuous deck-gain ramp for the overlap: outgoing deck
-    /// 1→0 (×`outgoingGainFactor`), incoming deck 0→`incomingGain`,
-    /// under the selected curve, stepped every 5 ms on a dedicated
-    /// queue (the old 24-step ramp audibly stair-stepped). The
-    /// incoming tempo bends from unity to `tempoMultiplier` over
-    /// `tempoRampInSeconds`, and the low-band sweep (B tier) hands
-    /// the bass over across the middle of the ramp. Completion runs
-    /// on the main actor.
-    func startDeckRamp(duration: TimeInterval,
-                       curve: AutoMixSettingsStore.FadeCurve,
-                       incomingGain: Float,
-                       outgoingGainFactor: Float,
-                       tempoMultiplier: Double,
-                       tempoRampInSeconds: TimeInterval,
-                       sweepDepth: Float,
-                       onComplete: @escaping @MainActor () -> Void) {
-        cancelDeckRamp()
-        rampGeneration += 1
-        let generation = rampGeneration
+    // MARK: - Coda AutoMix automation driver
+
+    /// Applies one `DeckParameters` pose to a deck: fader (× home
+    /// gain when given), tempo bend, the 4-band automation EQ and
+    /// the echo delay. Main-actor; the 5 ms driver hops here for
+    /// every write so deck state stays single-owner.
+    private func applyAutoMixParameters(_ params: TransitionAutomation.DeckParameters,
+                                to deck: Deck, homeGain: Float?) {
+        if let homeGain {
+            deck.mixer.outputVolume = min(max(params.fader * homeGain, 0), 1)
+        }
+        if deck.tempoFactor != params.rate {
+            deck.tempoFactor = params.rate
+            applyDeckRate(deck)
+        }
+        let eq = deck.automixEQ
+        eq.globalGain = params.eqGlobalGain
+        eq.bands[DeckChain.Band.low.rawValue].gain = params.lowGain
+        eq.bands[DeckChain.Band.mid.rawValue].gain = params.midGain
+        eq.bands[DeckChain.Band.high.rawValue].gain = params.highGain
+        let highPass = eq.bands[DeckChain.Band.highPass.rawValue]
+        highPass.bypass = params.highPassBypassed
+        highPass.frequency = params.highPassFrequency
+        deck.delay.wetDryMix = params.delayWetDryMix
+        deck.delay.feedback = params.delayFeedback
+        deck.delay.delayTime = params.delayTime
+    }
+
+    /// Starts the Coda automation for an armed hand-over. The
+    /// secondary deck must already be scheduled (or, with a
+    /// segment, loaded for the tail resume). The driver reads the
+    /// outgoing deck's media position each tick:
+    ///
+    /// - before the entry (`outPoint`), it walks the outgoing
+    ///   tempo ramp and holds the incoming deck at its bent rate;
+    /// - across the overlap it applies `TransitionAutomation`
+    ///   frames (faders × home gains, ride on the incoming side);
+    /// - with a segment armed, it splices the segment at
+    ///   `spliceStart`, crossfades the decks out/in over the
+    ///   segment's head/tail windows, and resumes the incoming
+    ///   deck at `incomingResume`.
+    ///
+    /// `onMidpoint` fires once at the audible hand-over (where
+    /// the caller advances queue identity); `onComplete` fires
+    /// when the overlap is over. Both run on the main actor.
+    func startAutoMixAutomation(planned: PlannedTransition,
+                                segment: TransitionSegment?,
+                                outgoingHomeGain: Float,
+                                incomingHomeGain: Float,
+                                fadeCurve: AutoMixSettingsStore.FadeCurve,
+                                onMidpoint: @escaping @MainActor () -> Void,
+                                onComplete: @escaping @MainActor () -> Void) {
+        cancelAutoMixAutomation()
+        automationGeneration += 1
+        let generation = automationGeneration
         let outgoing = primary
         let incoming = secondary
-        // The incoming deck has been rendering since the entry
-        // downbeat; adoption lags it by the poll + IO latency.
-        // Start the ramp clock that far in so the entry
-        // downbeat's attack is not swallowed by gain 0 and
-        // the outgoing tail finishes fading on time.
-        let preElapsed = max(deckTime(incoming) - incoming.anchor, 0)
-            / max(Double(incoming.userRate), 0.1)
-        let clock = ContinuousClock()
-        let context = DeckRampContext(
-            outgoingMixer: outgoing.mixer,
-            incomingMixer: incoming.mixer,
-            start: clock.now - .seconds(preElapsed),
-            startOutgoingGain: outgoing.mixer.outputVolume)
+        let context = AutoMixDriverContext(
+            planned: planned,
+            segment: segment,
+            outgoingHomeGain: outgoingHomeGain,
+            incomingHomeGain: incomingHomeGain,
+            fadeCurve: fadeCurve,
+            sampleRate: processingFormat?.sampleRate ?? 0,
+            outgoingNode: outgoing.node,
+            outgoingAnchor: outgoing.anchor,
+            outgoingUserRate: outgoing.userRate)
+        if segment != nil {
+            context.segmentNode = segmentNode
+            segmentMixer.outputVolume = 0
+            segmentNode.stop()
+        }
+        activeAutoMixContext = context
+        // The incoming deck's bend is engaged before its entry so
+        // the TimePitch latency step never lands on the downbeat.
+        incoming.tempoFactor = context.incomingBentRate
+        applyDeckRate(incoming)
         let timer = DispatchSource.makeTimerSource(queue: rampQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(5))
-        rampTimer = timer
+        automationTimer = timer
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            let elapsed = context.elapsedSeconds
-            let fraction = duration > 0 ? min(elapsed / duration, 1) : 1
-            let gains = TransitionPlanner.gains(fraction: fraction, curve: curve)
-            // The outgoing factor interpolates from the
-            // deck's current (home) gain to the plan's
-            // factor, so an extra-attenuation plan never
-            // steps the outgoing level at ramp start.
-            let outgoingFactorNow = context.startOutgoingGain
-                + (outgoingGainFactor - context.startOutgoingGain) * Float(fraction)
-            context.outgoingMixer.outputVolume = gains.outgoing * outgoingFactorNow
-            context.incomingMixer.outputVolume = gains.incoming * incomingGain
-            // Tempo/EQ updates hop to the main actor at 20 ms
-            // cadence; gains stay on the 5 ms timer.
-            let slowIndex = Int(elapsed / 0.02)
-            let slowTick = slowIndex != context.lastSlowIndex || fraction >= 1
-            context.lastSlowIndex = slowIndex
-            if tempoMultiplier != 1, slowTick {
-                let tempoFraction = tempoRampInSeconds > 0
-                    ? min(elapsed / tempoRampInSeconds, 1) : 1
-                let factor = 1 + (tempoMultiplier - 1) * tempoFraction
-                Task { @MainActor in
-                    guard generation == self.rampGeneration else { return }
-                    incoming.tempoFactor = Float(factor)
-                    self.applyDeckRate(incoming)
-                }
-            }
-            if sweepDepth > 0, slowTick {
-                // Bass handover: outgoing lows cut across the
-                // first 60%, incoming lows open across the last
-                // 60%, so two bass lines never stack at full.
-                let outCut = Float(min(fraction / 0.6, 1)) * -10 * sweepDepth
-                let inCut = Float(1 - min(max((fraction - 0.4) / 0.6, 0), 1)) * -10 * sweepDepth
-                Task { @MainActor in
-                    guard generation == self.rampGeneration else { return }
-                    outgoing.sweepLowDB = outCut
-                    incoming.sweepLowDB = inCut
-                    self.applyDeckEQ(outgoing)
-                    self.applyDeckEQ(incoming)
-                }
-            }
-            if fraction >= 1 {
-                timer.cancel()
-                Task { @MainActor in
-                    guard generation == self.rampGeneration else { return }
-                    self.rampTimer = nil
-                    onComplete()
-                }
-            }
+            self.stepAutoMixAutomation(context: context, generation: generation,
+                                       outgoing: outgoing, incoming: incoming,
+                                       timer: timer,
+                                       onMidpoint: onMidpoint, onComplete: onComplete)
         }
         timer.resume()
     }
 
-    func cancelDeckRamp() {
-        rampGeneration += 1
-        rampTimer?.cancel()
-        rampTimer = nil
-    }
+    /// One driver tick (ramp queue). Reads the outgoing playhead,
+    /// decides the pose, and hops to the main actor to apply it.
+    /// Segment scheduling happens here because host-time math
+    /// wants the render clock, not the main actor's schedule.
+    private nonisolated func stepAutoMixAutomation(context: AutoMixDriverContext,
+                                       generation: Int,
+                                       outgoing: Deck, incoming: Deck,
+                                       timer: DispatchSourceTimer,
+                                       onMidpoint: @escaping @MainActor () -> Void,
+                                       onComplete: @escaping @MainActor () -> Void) {
+        guard let mediaTime = Self.deckMediaTime(context: context) else { return }
+        let entry = context.entryMediaTime
+        let elapsed = mediaTime - entry
 
-    /// Ramps the primary deck's tempo bend back to unity over
-    /// `duration` (post-transition), then re-bypasses TimePitch if
-    /// the user rate is unity. A user rate change cancels it.
-    func startTempoRestore(duration: TimeInterval) {
-        cancelTempoRestore()
-        let deck = primary
-        guard deck.tempoFactor != 1 else {
-            deck.keepTimePitchActive = false
-            applyDeckRate(deck)
+        if let segment = context.segment {
+            stepSegmentSplice(context: context, segment: segment,
+                              mediaTime: mediaTime, generation: generation,
+                              outgoing: outgoing, incoming: incoming,
+                              timer: timer, onMidpoint: onMidpoint, onComplete: onComplete)
             return
         }
-        let from = Double(deck.tempoFactor)
+
+        if elapsed < 0 {
+            // Pre-entry: outgoing tempo ramp + incoming held bent.
+            let rate = context.tempoRamp?.rate(at: mediaTime) ?? 1
+            context.lastMediaTime = mediaTime
+            context.lastOutgoingRate = rate
+            Task { @MainActor in
+                guard generation == self.automationGeneration else { return }
+                if outgoing.tempoFactor != rate {
+                    outgoing.tempoFactor = rate
+                    self.applyDeckRate(outgoing)
+                }
+            }
+            return
+        }
+
+        // Frame elapsed is wall-clock seconds since the entry
+        // (Coda's overlapDuration is blended-tempo wall time),
+        // while the playhead advances in source seconds at
+        // userRate × tempo bend. Accumulate Δsource / rate so
+        // the swap lands on the beat grid under any bend.
+        let userRate = max(Double(context.outgoingUserRate), 0.1)
+        if let last = context.lastMediaTime, last >= entry {
+            context.wallElapsed += max(0, mediaTime - last)
+                / (userRate * Double(max(context.lastOutgoingRate, 0.1)))
+        } else {
+            let entryRate = context.tempoRamp?.rate(at: entry)
+                ?? context.lastOutgoingRate
+            context.wallElapsed = elapsed
+                / (userRate * Double(max(entryRate, 0.1)))
+        }
+        context.lastMediaTime = mediaTime
+        let frame = TransitionAutomation.frame(
+            plan: context.planned.plan, style: context.planned.style,
+            elapsed: context.wallElapsed, geometry: context.geometry)
+        context.lastOutgoingRate = frame.outgoing.rate
+        let rideGain = Float(pow(10.0, context.planned.rideDB / 20.0))
+        var outgoingParams = frame.outgoing
+        var incomingParams = frame.incoming
+        // Cyanic's fade-curve setting remaps the fader law only;
+        // EQ/delay/rate timing stays Coda's. Remap runs on the
+        // unit fader before the ride gain is folded in.
+        outgoingParams.fader = context.fadeCurve.remap(
+            outgoingParams.fader, incoming: false, progress: frame.progress)
+        incomingParams.fader = context.fadeCurve.remap(
+            incomingParams.fader, incoming: true, progress: frame.progress)
+        incomingParams.fader *= rideGain
+        let fireMidpoint = frame.midpointReached && !context.midpointFired
+        if fireMidpoint { context.midpointFired = true }
+        // Fire completion once on the ramp queue: the
+        // timer cancel lands on the main actor, and extra
+        // ticks in between must not re-fire onComplete.
+        let complete = frame.isComplete && !context.completedFired
+        if complete { context.completedFired = true }
+        Task { @MainActor in
+            guard generation == self.automationGeneration else { return }
+            self.applyAutoMixParameters(outgoingParams, to: outgoing,
+                                        homeGain: context.outgoingHomeGain)
+            self.applyAutoMixParameters(incomingParams, to: incoming,
+                                        homeGain: context.incomingHomeGain)
+            if fireMidpoint { onMidpoint() }
+            if complete {
+                timer.setEventHandler {}
+                timer.cancel()
+                self.automationTimer = nil
+                self.activeAutoMixContext = nil
+                onComplete()
+            }
+        }
+    }
+
+    /// Segment splice stepping. Timeline (outgoing media time):
+    /// at `spliceStart` the segment buffer starts (host-time
+    /// scheduled), the outgoing deck crossfades out over
+    /// `handoffIn`, the segment carries the overlap, and at
+    /// `handoffOutStart` the incoming deck — cued at
+    /// `incomingResume` — crossfades in over `handoffOut`.
+    private nonisolated func stepSegmentSplice(context: AutoMixDriverContext,
+                                   segment: TransitionSegment,
+                                   mediaTime: TimeInterval,
+                                   generation: Int,
+                                   outgoing: Deck, incoming: Deck,
+                                   timer: DispatchSourceTimer,
+                                   onMidpoint: @escaping @MainActor () -> Void,
+                                   onComplete: @escaping @MainActor () -> Void) {
+        if !context.segmentStarted {
+            guard mediaTime >= segment.spliceStart - 0.25 else {
+                // Still pre-splice: walk the outgoing tempo ramp.
+                let rate = context.tempoRamp?.rate(at: mediaTime) ?? 1
+                Task { @MainActor in
+                    guard generation == self.automationGeneration else { return }
+                    if outgoing.tempoFactor != rate {
+                        outgoing.tempoFactor = rate
+                        self.applyDeckRate(outgoing)
+                    }
+                }
+                return
+            }
+            context.segmentStarted = true
+            // Segment progress is wall-clock driven (see the
+            // accumulation below): the rendered outgoing
+            // timeline freezes once the overlap ends, so it
+            // cannot pace the settle/post-roll tail. The
+            // offset starts negative by the release lead —
+            // the buffer is host-scheduled that far ahead.
+            context.segmentWallOffset = 0
+            context.segmentLastHostTime = context.outgoingNode.lastRenderTime?.hostTime
+            // Host-time the buffer so its first sample lands on
+            // the splice point of the outgoing deck's clock.
+            var startTime: AVAudioTime?
+            if let renderTime = context.outgoingNode.lastRenderTime,
+               context.sampleRate > 0 {
+                // A step plan (no ramp) is still at unity
+                // at the splice — its bend lands at the
+                // out point, half a second later.
+                let bentRate = context.tempoRamp?.rate(at: segment.spliceStart)
+                    ?? 1
+                let rate = max(Double(context.outgoingUserRate * bentRate), 0.1)
+                // Coda's seam-latency calibration: the splice
+                // is advanced by the learned head compensation
+                // so the rendered head lands on the deck's
+                // audible timeline, not its render timeline.
+                let compensation = SeamLatencyStore.shared
+                    .headCompensationSeconds(pin: nil)
+                // Coda's SeamRelease: the live deck's audio
+                // emerges `compensation` after its player
+                // clock, so the segment (no such delay) is
+                // held back by that amount, not advanced.
+                let deltaWall = SeamRelease.lead(
+                    rawLead: segment.spliceStart - mediaTime,
+                    deckRate: rate, compensation: compensation)
+                context.segmentWallOffset = -deltaWall
+                context.segmentLastHostTime = renderTime.hostTime
+                // A start time only milliseconds out would
+                // expire during a main-actor hop; schedule
+                // here on the ramp queue, and treat a
+                // sub-10ms lead as "now" rather than a
+                // host time already in the past.
+                startTime = deltaWall >= 0.01
+                    ? AVAudioTime(hostTime: renderTime.hostTime
+                        + AVAudioTime.hostTime(forSeconds: deltaWall))
+                    : nil
+                SeamLatencyStore.shared.noteArmed(
+                    milliseconds: compensation * 1000, pinned: false)
+            }
+            // Schedule on this queue (player-node scheduling
+            // is thread-safe): the main-actor hop could
+            // outlast the release lead and land the head
+            // crossfade late. The node was captured at arm
+            // time; the mixer was silenced there too.
+            if !context.cancelled, let node = context.segmentNode {
+                node.stop()
+                node.scheduleBuffer(segment.buffer, at: startTime, options: [])
+                node.play()
+            }
+            return
+        }
+
+        // Wall-clock segment progress: accumulate render
+        // host-time deltas. The buffer plays at rendered
+        // (wall) speed, so host time paces it exactly —
+        // including through the frozen-source settle/
+        // post-roll tail, after the outgoing source ends,
+        // and under any user rate or bend.
+        if let hostTime = context.outgoingNode.lastRenderTime?.hostTime {
+            if let last = context.segmentLastHostTime, hostTime >= last {
+                context.segmentWallOffset += Double(hostTime - last)
+                    / Double(AVAudioTime.hostTime(forSeconds: 1))
+            }
+            context.segmentLastHostTime = hostTime
+        }
+        let segmentOffset = context.segmentWallOffset
+        let headProgress = segment.handoffIn > 0
+            ? min(max(segmentOffset / segment.handoffIn, 0), 1) : 1
+        let tailStart = segment.handoffOutStart
+        let tailProgress = segment.handoffOut > 0
+            ? min(max((segmentOffset - tailStart) / segment.handoffOut, 0), 1) : 0
+        let fireMidpoint = segmentOffset >= segment.midpointOffset && !context.midpointFired
+        if fireMidpoint { context.midpointFired = true }
+        let complete = segmentOffset >= segment.duration && !context.completedFired
+        if complete { context.completedFired = true }
+        Task { @MainActor in
+            guard generation == self.automationGeneration else { return }
+            outgoing.mixer.outputVolume = Float(1 - headProgress) * context.outgoingHomeGain
+            self.segmentMixer.outputVolume = Float(headProgress) * Float(1 - tailProgress)
+            if tailProgress > 0 {
+                incoming.mixer.outputVolume = Float(tailProgress) * context.incomingHomeGain
+            }
+            if fireMidpoint { onMidpoint() }
+            if complete {
+                timer.setEventHandler {}
+                timer.cancel()
+                self.automationTimer = nil
+                self.activeAutoMixContext = nil
+                self.stopSegment()
+                onComplete()
+            }
+        }
+    }
+
+    /// Post-overlap settling: walks the surviving deck's rate
+    /// back to unity and releases the gain ride, per
+    /// `TransitionAutomation.settleFrame`, and rings out an
+    /// echo-out tail on the outgoing deck when one was thrown.
+    /// Runs on the primary deck (post-adoption); `outgoing` is
+    /// the deck that just handed over, or nil when it is gone.
+    func startAutoMixSettle(planned: PlannedTransition,
+                            homeGain: Float,
+                            onDone: @escaping @MainActor () -> Void) {
+        cancelAutoMixAutomation()
+        automationGeneration += 1
+        let generation = automationGeneration
+        let deck = primary
+        let geometry = TransitionAutomation.Geometry(plan: planned.plan)
+        let echoRinging = planned.style.outroEffect == .echoOut
         let started = ContinuousClock().now
+        var doneFired = false
         let timer = DispatchSource.makeTimerSource(queue: rampQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(25))
-        tempoRestoreTimer = timer
+        automationTimer = timer
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let elapsedDuration = started.duration(to: ContinuousClock().now)
             let elapsed = TimeInterval(elapsedDuration.components.seconds)
                 + TimeInterval(elapsedDuration.components.attoseconds) / 1e18
-            let fraction = duration > 0
-                ? min(elapsed / duration, 1) : 1
-            let factor = from + (1 - from) * fraction
+            let settle = TransitionAutomation.settleFrame(
+                plan: planned.plan, restoringRate: true,
+                echoTailRinging: echoRinging, elapsed: elapsed, geometry: geometry)
+            let ride = TransitionAutomation.rideDB(planned.rideDB, secondsAfterOverlap: elapsed)
+            let rideGain = Float(pow(10.0, ride / 20.0))
+            let done = settle.rateRestoreDone && settle.echoTailDone && ride == 0 && !doneFired
+            if done { doneFired = true }
             Task { @MainActor in
-                deck.tempoFactor = Float(factor)
-                if fraction >= 1 {
-                    deck.tempoFactor = 1
-                    deck.keepTimePitchActive = false
-                    self.tempoRestoreTimer?.cancel()
-                    self.tempoRestoreTimer = nil
+                guard generation == self.automationGeneration else { return }
+                if deck.tempoFactor != settle.incomingRate {
+                    deck.tempoFactor = settle.incomingRate
+                    self.applyDeckRate(deck)
                 }
-                self.applyDeckRate(deck)
+                deck.mixer.outputVolume = min(max(homeGain * rideGain, 0), 1)
+                if echoRinging {
+                    // Post-adoption the outgoing deck is the
+                    // secondary; its delay tail rings out here.
+                    self.secondary.delay.wetDryMix = settle.outgoingDelayWetDryMix
+                    self.secondary.delay.feedback = settle.outgoingDelayFeedback
+                }
+                if done {
+                    timer.setEventHandler {}
+                    timer.cancel()
+                    self.automationTimer = nil
+                    deck.tempoFactor = 1
+                    self.applyDeckRate(deck)
+                    deck.mixer.outputVolume = homeGain
+                    onDone()
+                }
             }
-            if fraction >= 1 { timer.cancel() }
         }
         timer.resume()
     }
 
-    func cancelTempoRestore() {
-        tempoRestoreTimer?.cancel()
-        tempoRestoreTimer = nil
+    func cancelAutoMixAutomation() {
+        automationGeneration += 1
+        if let context = activeAutoMixContext {
+            rampQueue.async { context.cancelled = true }
+        }
+        // Clear the handler before cancelling: the handler
+        // strongly captures its timer, and a cancelled
+        // source that keeps its handler retains the whole
+        // driver context (segment buffer included) forever.
+        automationTimer?.setEventHandler {}
+        automationTimer?.cancel()
+        automationTimer = nil
+        activeAutoMixContext = nil
     }
+
+    /// True while an automation or settle run owns deck
+    /// parameters (transition teardown must cancel it even
+    /// after the seam state itself has been cleared).
+    var autoMixAutomationActive: Bool { automationTimer != nil }
+
+    /// Stops the segment splice chain and silences it.
+    func stopSegment() {
+        segmentNode.stop()
+        segmentMixer.outputVolume = 0
+    }
+
+    /// Outgoing deck media position on the render clock, or nil
+    /// before the deck's timeline is anchored. Mirrors the math
+    /// in `scheduleSecondary`. Nonisolated for the ramp queue:
+    /// it reads only the render clock and the anchor captured
+    /// when the automation was armed (the anchor cannot move
+    /// while a seam is armed — a seek cancels the seam).
+    private nonisolated static func deckMediaTime(context: AutoMixDriverContext) -> TimeInterval? {
+        guard let renderTime = context.outgoingNode.lastRenderTime,
+              let playerTime = context.outgoingNode.playerTime(forNodeTime: renderTime),
+              playerTime.sampleTime >= 0,
+              context.sampleRate > 0 else { return nil }
+        return context.outgoingAnchor + Double(playerTime.sampleTime) / context.sampleRate
+    }
+
 
     // MARK: - Graph
 
@@ -847,24 +1188,41 @@ final class EngineAudioPlayer {
                 engine.disconnectNodeOutput(deck.node)
                 engine.disconnectNodeOutput(deck.eq)
                 engine.disconnectNodeOutput(deck.timePitch)
+                engine.disconnectNodeOutput(deck.automixEQ)
+                engine.disconnectNodeOutput(deck.delay)
                 engine.disconnectNodeOutput(deck.mixer)
             }
+            engine.disconnectNodeOutput(segmentNode)
+            engine.disconnectNodeOutput(segmentMixer)
             engine.disconnectNodeOutput(engine.mainMixerNode)
         } else {
             for deck in decks {
                 engine.attach(deck.node)
                 engine.attach(deck.eq)
                 engine.attach(deck.timePitch)
+                engine.attach(deck.automixEQ)
+                engine.attach(deck.delay)
                 engine.attach(deck.mixer)
             }
+            engine.attach(segmentNode)
+            engine.attach(segmentMixer)
         }
         for (index, deck) in decks.enumerated() {
             engine.connect(deck.node, to: deck.eq, format: format)
             engine.connect(deck.eq, to: deck.timePitch, format: format)
-            engine.connect(deck.timePitch, to: deck.mixer, format: format)
+            engine.connect(deck.timePitch, to: deck.automixEQ, format: format)
+            engine.connect(deck.automixEQ, to: deck.delay, format: format)
+            engine.connect(deck.delay, to: deck.mixer, format: format)
             engine.connect(deck.mixer, to: engine.mainMixerNode,
                            fromBus: 0, toBus: index, format: format)
         }
+        // Segment splice chain (bus 2): the buffer is rendered at
+        // DeckChain.format; the segment mixer converts into the
+        // graph rate on its way to the main mixer.
+        engine.connect(segmentNode, to: segmentMixer, format: DeckChain.format)
+        engine.connect(segmentMixer, to: engine.mainMixerNode,
+                       fromBus: 0, toBus: 2, format: DeckChain.format)
+        segmentMixer.outputVolume = 0
         engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
         graphConfigured = true
         graphSampleRate = sampleRate
@@ -944,12 +1302,10 @@ final class EngineAudioPlayer {
         // Flat curve = identity filter: bypass the node outright
         // instead of running ten biquads per sample for nothing.
         // A live bass sweep keeps the node active.
-        deck.eq.bypass = (!equalizer.isEnabled || equalizer.isFlat) && deck.sweepLowDB == 0
+        deck.eq.bypass = !equalizer.isEnabled || equalizer.isFlat
         deck.eq.globalGain = Float(equalizer.preampGain)
         for (index, band) in deck.eq.bands.enumerated() where index < equalizer.bandGains.count {
-            var gain = Float(equalizer.bandGains[index])
-            if index < 2 { gain += deck.sweepLowDB }
-            band.gain = gain
+            band.gain = Float(equalizer.bandGains[index])
         }
     }
 
@@ -960,7 +1316,10 @@ final class EngineAudioPlayer {
         // node warm so the bypass step never lands mid-overlap.
         let rate = deck.userRate * deck.tempoFactor
         deck.timePitch.rate = rate
-        deck.timePitch.bypass = rate == 1 && !deck.keepTimePitchActive
+        // Coda's exact-unity bypass rule: engaged the instant the
+        // product leaves 1, bypassed the instant it returns — the
+        // fast-path desync fix (see DeckChain.syncBypass).
+        deck.timePitch.bypass = DeckChain.shouldBypassTimePitch(rate: rate, pitch: deck.timePitch.pitch)
     }
 
     private func ensureEngineRunning() {
@@ -1016,8 +1375,8 @@ final class EngineAudioPlayer {
         // any in-flight transition is void. Only a loaded
         // secondary deck reports the failure — an idle deck
         // must not poison the caller's preparation state.
-        cancelDeckRamp()
-        cancelTempoRestore()
+        cancelAutoMixAutomation()
+        stopSegment()
         let secondaryWasLoaded = secondary.hasLoaded
         stopSecondary()
         if secondaryWasLoaded {
@@ -1242,33 +1601,92 @@ final class EngineAudioPlayer {
         case graphFormat
     }
 }
-/// Ramp state touched only on the serial ramp queue. File
-/// scope (like PumpContext) so the timer's @Sendable handler
-/// never touches MainActor-isolated deck state: it writes
-/// the two mixer gains directly and hops to the main actor
-/// for tempo/EQ. Timing is a monotonic ContinuousClock so
-/// wall-clock adjustments cannot jump the fraction.
-private final class DeckRampContext: @unchecked Sendable {
-    let outgoingMixer: AVAudioMixerNode
-    let incomingMixer: AVAudioMixerNode
-    let start: ContinuousClock.Instant
-    /// Outgoing deck gain at ramp start (its home gain);
-    /// the plan's outgoing factor interpolates from here.
-    let startOutgoingGain: Float
-    var lastSlowIndex = -1
+/// Automation driver state touched only on the serial ramp
+/// queue. File scope (like PumpContext) so the timer's handler
+/// never touches MainActor-isolated deck state directly: it
+/// computes poses from the outgoing playhead and hops to the
+/// main actor to apply them.
+private final class AutoMixDriverContext: @unchecked Sendable {
+    let planned: PlannedTransition
+    let segment: TransitionSegment?
+    let outgoingHomeGain: Float
+    let incomingHomeGain: Float
+    let fadeCurve: AutoMixSettingsStore.FadeCurve
+    let sampleRate: Double
+    /// Render-clock inputs captured on the main actor at arm
+    /// time, so the ramp queue never reads deck state.
+    let outgoingNode: AVAudioPlayerNode
+    let outgoingAnchor: TimeInterval
+    /// User playback rate, captured at arm time and updated
+    /// on the ramp queue when `setRate` lands mid-overlap.
+    var outgoingUserRate: Float
+    let geometry: TransitionAutomation.Geometry
+    let tempoRamp: TransitionAutomation.TempoRamp?
+    /// Outgoing media time where the overlap begins (the plan's
+    /// out point; the incoming deck is scheduled to start there).
+    let entryMediaTime: TimeInterval
+    /// The incoming deck's bent rate during the overlap.
+    let incomingBentRate: Float
+    /// The outgoing deck's bent rate during the overlap.
+    let outgoingBentRate: Float
+    var midpointFired = false
+    /// Completion fired (ramp queue only): the timer
+    /// cancel lands on the main actor, so extra ticks
+    /// must not re-fire onComplete meanwhile.
+    var completedFired = false
+    /// Set on the ramp queue by cancelAutoMixAutomation
+    /// so an in-flight splice step cannot start the
+    /// segment after cancellation.
+    var cancelled = false
+    /// Segment player node captured at arm time so the
+    /// splice can schedule on the ramp queue.
+    var segmentNode: AVAudioPlayerNode?
+    /// Wall-clock accumulation for frame elapsed (ramp queue
+    /// only): last source position seen, wall seconds since
+    /// the entry, and the outgoing bend last applied.
+    var lastMediaTime: TimeInterval?
+    var wallElapsed: TimeInterval = 0
+    var lastOutgoingRate: Float = 1
+    var segmentStarted = false
+    /// Wall-clock segment progress (ramp queue only):
+    /// seconds into the segment buffer, negative until its
+    /// host-scheduled start, plus the last source position
+    /// the accumulation consumed.
+    var segmentWallOffset: TimeInterval = 0
+    /// Last render host time the segment accumulation
+    /// consumed (ramp queue only).
+    var segmentLastHostTime: UInt64?
 
-    init(outgoingMixer: AVAudioMixerNode, incomingMixer: AVAudioMixerNode,
-         start: ContinuousClock.Instant, startOutgoingGain: Float) {
-        self.outgoingMixer = outgoingMixer
-        self.incomingMixer = incomingMixer
-        self.start = start
-        self.startOutgoingGain = startOutgoingGain
-    }
-
-    var elapsedSeconds: TimeInterval {
-        let duration = start.duration(to: ContinuousClock().now)
-        return TimeInterval(duration.components.seconds)
-            + TimeInterval(duration.components.attoseconds) / 1e18
+    init(planned: PlannedTransition, segment: TransitionSegment?,
+         outgoingHomeGain: Float, incomingHomeGain: Float,
+         fadeCurve: AutoMixSettingsStore.FadeCurve, sampleRate: Double,
+         outgoingNode: AVAudioPlayerNode, outgoingAnchor: TimeInterval,
+         outgoingUserRate: Float) {
+        self.planned = planned
+        self.segment = segment
+        self.outgoingHomeGain = outgoingHomeGain
+        self.incomingHomeGain = incomingHomeGain
+        self.fadeCurve = fadeCurve
+        self.sampleRate = sampleRate
+        self.outgoingNode = outgoingNode
+        self.outgoingAnchor = outgoingAnchor
+        self.outgoingUserRate = outgoingUserRate
+        geometry = TransitionAutomation.Geometry(plan: planned.plan)
+        tempoRamp = TransitionAutomation.tempoRamp(for: planned.plan)
+        switch planned.plan {
+        case .beatMatched(let p):
+            entryMediaTime = p.outPoint
+            incomingBentRate = p.incomingRate
+            outgoingBentRate = p.outgoingRate
+        case .crossfade(_, let outPoint, _):
+            entryMediaTime = outPoint
+            incomingBentRate = 1
+            outgoingBentRate = 1
+        case .gapless:
+            entryMediaTime = 0
+            incomingBentRate = 1
+            outgoingBentRate = 1
+        }
     }
 }
 

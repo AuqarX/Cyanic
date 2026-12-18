@@ -56,7 +56,6 @@ struct SettingsView: View {
     @State private var lxStore = LXSourceStore.shared
     @Environment(QQMusicSessionStore.self) private var qqMusic
     @Bindable private var backgroundStore = BackgroundImageStore.shared
-    @Bindable private var dynamicWallpaper = DynamicWallpaperStore.shared
 #endif
     @State private var storageTotalText = ""
     @State private var showEqualizer = false
@@ -66,7 +65,6 @@ struct SettingsView: View {
     @State private var isImportingBackgroundFile = false
     @State private var backgroundFileTarget: WallpaperScheme = .light
     private enum WallpaperScheme { case light, dark }
-    @State private var waterPhoto: PhotosPickerItem?
     private var logStore = DiagnosticLogStore.shared
     @Bindable private var highRefresh = HighRefreshController.shared
     @AppStorage(AppAppearanceKeys.accent) private var accentRaw = AppAccent.red.rawValue
@@ -1029,11 +1027,9 @@ struct SettingsView: View {
     }
 
     /// 壁纸同步到播放页的有效值，与播放页 backdrop
-    /// 判定同口径（动态启用时以动态同步值为准）。
+    /// 判定同口径（只看静态壁纸的同步开关）。
     private var wallpaperSyncToPlayerEffective: Bool {
-        dynamicWallpaper.isEnabled
-            ? dynamicWallpaper.syncToPlayer
-            : backgroundStore.syncToPlayer
+        backgroundStore.syncToPlayer
     }
 
     @MainActor
@@ -1121,78 +1117,6 @@ struct SettingsView: View {
     private var wallpaperGroup: some View {
         settingsGroupCard("壁纸") {
 #if os(iOS)
-            Toggle("启用动态壁纸", isOn: Binding(
-                get: { dynamicWallpaper.isEnabled },
-                set: { enabled in
-                    dynamicWallpaper.isEnabled = enabled
-                    if enabled {
-                        // 启用时顺带打开同步是副作用（同步开关
-                        // 反馈在 Binding setter 内、程序赋值不进
-                        // setter），只报「启用动态壁纸」这一条。
-                        dynamicWallpaper.syncToApp = true
-                    }
-                    FeedbackCenter.shared.show(
-                        enabled ? "启用动态壁纸已开启" : "启用动态壁纸已关闭",
-                        kind: .success
-                    )
-                }
-            ))
-            Picker("动态样式", selection: $dynamicWallpaper.kind) {
-                ForEach(DynamicWallpaperKind.allCases) { kind in
-                    Text(kind.displayName).tag(kind)
-                }
-            }
-            .pickerStyle(.menu)
-            .settingFeedback(of: dynamicWallpaper.kind, message: { (kind: DynamicWallpaperKind) in
-                "动态样式已切换为\(kind.displayName)"
-            })
-            Text(dynamicWallpaper.kind.summary)
-                .font(AppFont.font(.caption))
-                .foregroundStyle(.secondary)
-            if dynamicWallpaper.kind == .dots {
-                Picker("点阵样式", selection: $dynamicWallpaper.dotsStyleRaw) {
-                    Text("波浪").tag("wavy")
-                    Text("山脉").tag("mountains")
-                    Text("海洋").tag("ocean")
-                    Text("站立波").tag("standing")
-                    Text("流动").tag("flow")
-                    Text("等离子").tag("plasma")
-                    Text("蛇形").tag("snake")
-                }
-                .pickerStyle(.menu)
-                .settingFeedback(of: dynamicWallpaper.dotsStyleRaw, message: { (raw: String) in
-                    let name: String
-                    switch raw {
-                    case "wavy": name = "波浪"
-                    case "mountains": name = "山脉"
-                    case "ocean": name = "海洋"
-                    case "standing": name = "站立波"
-                    case "flow": name = "流动"
-                    case "plasma": name = "等离子"
-                    case "snake": name = "蛇形"
-                    default: name = raw
-                    }
-                    return "点阵样式已切换为\(name)"
-                })
-            }
-            if dynamicWallpaper.kind == .water {
-                PhotosPicker(selection: $waterPhoto, matching: .images) {
-                    Label("上传一张图片作为水面内容", systemImage: "photo")
-                }
-            }
-            HStack {
-                Text("显示强度")
-                Slider(value: $dynamicWallpaper.intensity, in: 0.2...1.0, onEditingChanged: { editing in
-                    guard !editing else { return }
-                    FeedbackCenter.shared.show("壁纸显示强度已调整为 \(Int((dynamicWallpaper.intensity * 100).rounded()))%", kind: .success)
-                })
-                Text(String(format: "%.0f%%", dynamicWallpaper.intensity * 100))
-                    .font(AppFont.font(.caption).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 48, alignment: .trailing)
-            }
-
-            Divider()
             Text("自定义壁纸")
                 .font(AppFont.font(.subheadline, weight: .semibold))
             VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
@@ -1219,7 +1143,7 @@ struct SettingsView: View {
                 .font(AppFont.font(.subheadline, weight: .semibold))
             Toggle("同步到应用页面", isOn: wallpaperSyncToApp)
             Toggle("同步到播放页", isOn: wallpaperSyncToPlayer)
-            Text("动态壁纸与自定义壁纸共用这两个开关；动态壁纸启用时优先显示，静态背景仍会保留。动态壁纸会在应用进入后台或开启减少动态效果时自动暂停。")
+            Text("这两个开关只作用于自定义静态壁纸：同步到应用页面时，应用页面背景显示所选图片；同步到播放页时，播放页优先显示壁纸。关闭后对应页面恢复默认背景。")
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1233,14 +1157,12 @@ struct SettingsView: View {
     }
 
 #if os(iOS)
-    /// 壁纸同步总开关：动态壁纸与自定义壁纸共用一组开关，
-    /// 一个开关同时写两个 store 的对应值；读取时动态壁纸
-    /// 启用则以动态壁纸的值为准（动态优先规则不变）。
+    /// 壁纸同步开关：只作用于自定义静态壁纸，直接
+    /// 读写 BackgroundImageStore 的同步值。
     private var wallpaperSyncToApp: Binding<Bool> {
         Binding(
-            get: { dynamicWallpaper.isEnabled ? dynamicWallpaper.syncToApp : backgroundStore.syncToApp },
+            get: { backgroundStore.syncToApp },
             set: { value in
-                dynamicWallpaper.syncToApp = value
                 backgroundStore.syncToApp = value
                 // 反馈在 setter 内直发：用户拨动才进 setter，
                 // 程序赋值（恢复默认/导入顺带开启）不误报。
@@ -1254,9 +1176,8 @@ struct SettingsView: View {
 
     private var wallpaperSyncToPlayer: Binding<Bool> {
         Binding(
-            get: { dynamicWallpaper.isEnabled ? dynamicWallpaper.syncToPlayer : backgroundStore.syncToPlayer },
+            get: { backgroundStore.syncToPlayer },
             set: { value in
-                dynamicWallpaper.syncToPlayer = value
                 backgroundStore.syncToPlayer = value
                 FeedbackCenter.shared.show(
                     value ? "同步到播放页已开启" : "同步到播放页已关闭",
@@ -1482,10 +1403,10 @@ struct SettingsView: View {
                     .font(AppFont.font(.caption))
                     .foregroundStyle(.secondary)
             }
-            Picker("语言", selection: $appLanguage) {
-                Text("跟随系统").tag("system")
-                Text("简体中文").tag("zh-Hans")
-                Text("English").tag("en")
+            Picker(L10n.string("ui.settings.language.picker"), selection: $appLanguage) {
+                Text(L10n.string("ui.settings.language.option.system")).tag("system")
+                Text(L10n.string("ui.settings.language.option.simplified_chinese")).tag("zh-Hans")
+                Text(L10n.string("ui.settings.language.option.english")).tag("en")
             }
             .onChange(of: appLanguage) { value in
                 if value == "system" {
@@ -1495,10 +1416,10 @@ struct SettingsView: View {
                 }
                 // 恢复默认设置批量赋值期间不弹语言提示，最终只报恢复成功一条。
                 if !FeedbackCenter.shared.isSettingFeedbackSuppressed {
-                    FeedbackCenter.shared.show("语言将在重新打开 App 后生效", kind: .info)
+                    FeedbackCenter.shared.show(L10n.string("ui.settings.language.restart_notice"), kind: .info)
                 }
             }
-            Text("切换后重新打开 App 生效；跟随系统时使用系统语言。仅界面文案随语言变化，歌曲与歌词内容不受影响。")
+            Text(L10n.string("ui.settings.language.footer"))
                 .font(AppFont.font(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1661,14 +1582,6 @@ struct SettingsView: View {
         equalizer.setEnabled(false)
         equalizer.setBalance(0)
 
-        dynamicWallpaper.isEnabled = false
-        dynamicWallpaper.syncToApp = true
-        dynamicWallpaper.syncToPlayer = true
-        dynamicWallpaper.kind = .fractalClouds
-        dynamicWallpaper.dotsStyleRaw = "wavy"
-        dynamicWallpaper.speed = 0.35
-        dynamicWallpaper.intensity = 0.9
-
         backgroundStore.syncToApp = true
         backgroundStore.syncToPlayer = true
         backgroundStore.blurRadius = 8
@@ -1723,7 +1636,7 @@ struct SettingsView: View {
         "播放行为": "与其他音频同时播放 淡入淡出 启动自动播放 断点续播 耳机暂停 迷你播放器 滑动切歌 睡眠 定时",
         "背景与封面": "背景 封面 模糊 色彩 饱和度 渲染画质 动态速度 流动光影 重拍 暗角 音乐响应 暂停缩小 Apple Music",
         "屏幕": "屏幕常亮 自动锁屏 锁屏",
-        "壁纸": "动态壁纸 自定义壁纸 图片背景 背景 同步 模糊 metal 流体 云层",
+        "壁纸": "自定义壁纸 图片背景 背景 同步 模糊 静态壁纸",
         "歌词": "样式 逐字 翻译 注音 偏移 提前 同步 来源 amll qq 自定义 悬浮窗 实时活动 通知 外观 内容 交互 动画 字号 字重 刷新率 跟随 对唱 长按 辉光 间奏 melisma",
         "系统歌词显示": "锁屏 灵动岛 控制中心 实时活动 歌词通知 系统歌词 格式 收藏 沉浸封面 动态封面 动态效果 低分辨率",
         "悬浮窗歌词": "悬浮窗 画中画 pip 翻译 下一句 字号",
@@ -1731,7 +1644,7 @@ struct SettingsView: View {
         "存储管理": "缓存 清理 下载 空间",
         "数据备份与恢复": "备份 导入 导出 恢复 icloud",
         "页面与标签栏": "底栏 液态 玻璃 漂浮 特效 触摸 震动 120hz 刷新率 帧率 性能 我的页 沉浸 背景 封面",
-        "通用": "主题 深色 浅色 外观 强调色 颜色 语言 字体 性能 发热 耗电 电池 壁纸 动态壁纸",
+        "通用": "主题 深色 浅色 外观 强调色 颜色 语言 字体 性能 发热 耗电 电池 壁纸",
         "关于 Cyanic": "Cyanic Echo Music 版本 崩溃 卡死 免责声明 运行环境 诊断 日志"
     ]
 
@@ -1957,23 +1870,6 @@ struct SettingsView: View {
     private var settingsPresentation: some View {
         AnyView(settingsSheetPresentation)
 #if os(iOS)
-        .onChange(of: waterPhoto) { item in
-            guard let item else { return }
-            Task {
-                if let data = try? await item.loadTransferable(type: Data.self),
-                   UIImage(data: data) != nil {
-                    // setWaterImage 会把动态样式切到水面，抑制样式切换反馈，
-                    // 只报水面壁纸更新这一条。
-                    FeedbackCenter.shared.settingFeedbackSuppressed = true
-                    dynamicWallpaper.setWaterImage(data)
-                    FeedbackCenter.shared.settingFeedbackSuppressed = false
-                    FeedbackCenter.shared.show("水面壁纸已更新", kind: .success)
-                } else {
-                    FeedbackCenter.shared.show("水面壁纸更新失败", kind: .failure)
-                }
-                waterPhoto = nil
-            }
-        }
         .onChange(of: backgroundStore.photoSelection) { _ in
             Task { await backgroundStore.importSelection() }
         }

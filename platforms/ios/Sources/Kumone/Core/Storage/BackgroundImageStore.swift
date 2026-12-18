@@ -66,6 +66,7 @@ final class BackgroundImageStore {
         blurRadius = UserDefaults.standard.object(forKey: Keys.blurRadius) as? Double ?? 8
         syncToPlayer = UserDefaults.standard.object(forKey: Keys.syncToPlayer) as? Bool ?? true
         syncToApp = UserDefaults.standard.object(forKey: Keys.syncToApp) as? Bool ?? true
+        Self.migrateLegacyDynamicWallpaper(into: self)
         // The wallpapers themselves (file read, possible base64
         // fallback decode + rewrite) load off the main actor:
         // this store is touched while the root view is built, and
@@ -87,6 +88,40 @@ final class BackgroundImageStore {
             if self.darkRestoreGeneration == 0, let dark = restored.dark {
                 self.darkImage = UIImage(data: dark)
             }
+        }
+    }
+
+    /// 动态壁纸功能已删除（#145）：存量用户若此前启用
+    /// 动态壁纸，壁纸同步的有效值以动态壁纸的开关为
+    /// 准；迁移时把该有效值落到静态壁纸开关，避免删
+    /// 除后静态壁纸的同步状态跳变。随后清掉动态壁纸
+    /// 的全部设置键与其图片目录（功能已不存在，留着
+    /// 只会变成无法管理的占用）。只在静态壁纸 store
+    /// 首次初始化时跑一次，键清掉后自然不再重复。
+    private static func migrateLegacyDynamicWallpaper(into store: BackgroundImageStore) {
+        let defaults = UserDefaults.standard
+        let legacyKeys = [
+            "moumusic.dynamicWallpaper.enabled",
+            "moumusic.dynamicWallpaper.kind",
+            "moumusic.dynamicWallpaper.speed",
+            "moumusic.dynamicWallpaper.intensity",
+            "moumusic.dynamicWallpaper.syncToApp",
+            "moumusic.dynamicWallpaper.syncToPlayer",
+            "moumusic.dynamicWallpaper.dotsStyle",
+        ]
+        guard legacyKeys.contains(where: { defaults.object(forKey: $0) != nil }) else { return }
+        if defaults.object(forKey: "moumusic.dynamicWallpaper.enabled") as? Bool == true {
+            let app = defaults.object(forKey: "moumusic.dynamicWallpaper.syncToApp") as? Bool ?? true
+            let player = defaults.object(forKey: "moumusic.dynamicWallpaper.syncToPlayer") as? Bool ?? true
+            store.syncToApp = app
+            store.syncToPlayer = player
+            defaults.set(app, forKey: Keys.syncToApp)
+            defaults.set(player, forKey: Keys.syncToPlayer)
+        }
+        for key in legacyKeys { defaults.removeObject(forKey: key) }
+        if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            try? FileManager.default.removeItem(
+                at: support.appendingPathComponent("DynamicWallpaper", isDirectory: true))
         }
     }
 

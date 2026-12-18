@@ -16,22 +16,6 @@ nonisolated struct AutoMixAnalysisRequest: Sendable {
     let isDownloaded: Bool
 }
 
-nonisolated struct AutoMixSpectralProfile: Sendable {
-    let low: Float
-    let mid: Float
-    let high: Float
-}
-
-/// Krumhansl–Schmuckler key estimate over a chroma
-/// window (AutoMix B tier). Tonic is a pitch class
-/// (0 = C … 11 = B); confidence is the winning profile
-/// correlation clamped to 0...1.
-nonisolated struct AutoMixKeyEstimate: Sendable, Equatable {
-    let tonic: Int
-    let isMinor: Bool
-    let confidence: Double
-}
-
 nonisolated struct AutoMixTrackAnalysis: Sendable {
     let bpm: Double
     let confidence: Double
@@ -49,25 +33,6 @@ nonisolated struct AutoMixTrackAnalysis: Sendable {
     let featureStatistics: BeatNetFeatureStatistics
     let finalAllZeroSegmentCount: Int
     let analyzedSegmentCount: Int
-    /// 5 fps chroma, frame-major (frames * 12, C first),
-    /// aligned to regionStart at 5 frames per second.
-    let chroma: [Float]
-    /// Key of the opening window (transition-in side).
-    let headKey: AutoMixKeyEstimate?
-    /// Key of the closing window (transition-out side).
-    let tailKey: AutoMixKeyEstimate?
-    /// Phrase boundaries: novelty peaks snapped to
-    /// downbeats, absolute media times.
-    let phraseBoundaries: [TimeInterval]
-    /// First/last audible media times (loudness above
-    /// the silence gate); equal when nothing is audible.
-    let effectiveStartSeconds: TimeInterval
-    let effectiveEndSeconds: TimeInterval
-    /// Gated energy-mean loudness over audible frames
-    /// (dBFS proxy for integrated loudness); -120 when
-    /// nothing is audible.
-    let integratedLoudnessDB: Double
-
     func energy(at absoluteTime: TimeInterval) -> Float {
         value(
             in: normalizedEnergy,
@@ -82,28 +47,6 @@ nonisolated struct AutoMixTrackAnalysis: Sendable {
             in: loudnessDecibels,
             at: absoluteTime,
             fallback: -120
-        )
-    }
-
-    func spectralProfile(
-        at absoluteTime: TimeInterval
-    ) -> AutoMixSpectralProfile {
-        AutoMixSpectralProfile(
-            low:
-                value(
-                    in: lowFrequencyRatios,
-                    at: absoluteTime
-                ),
-            mid:
-                value(
-                    in: midFrequencyRatios,
-                    at: absoluteTime
-                ),
-            high:
-                value(
-                    in: highFrequencyRatios,
-                    at: absoluteTime
-                )
         )
     }
 
@@ -148,319 +91,6 @@ nonisolated struct AutoMixTrackAnalysis: Sendable {
         }
         return values[frame]
     }
-}
-
-/// B-tier post-processing over merged 50 fps analysis
-/// arrays: key estimation, phrase boundaries, audible
-/// extent, and gated integrated loudness. Pure and
-/// deterministic; runs once per analysis, never on the
-/// transition trigger path.
-nonisolated enum AutoMixPostProcess {
-    /// Frames below this loudness count as silence for
-    /// the audible-extent and loudness gates.
-    static let silenceGateDB: Float = -55
-
-    struct Result: Sendable {
-        let headKey: AutoMixKeyEstimate?
-        let tailKey: AutoMixKeyEstimate?
-        let phraseBoundaries: [TimeInterval]
-        let effectiveStartSeconds: TimeInterval
-        let effectiveEndSeconds: TimeInterval
-        let integratedLoudnessDB: Double
-    }
-
-    /// Downsamples 50 fps chroma (frameCount * 12) to
-    /// 5 fps by averaging groups of 10 frames.
-    static func downsampleChroma(_ chroma50: [Float]) -> [Float] {
-        let frames50 = chroma50.count / 12
-        guard frames50 > 0 else { return [] }
-        let frames5 = (frames50 + 9) / 10
-        var out = [Float](repeating: 0, count: frames5 * 12)
-        for frame5 in 0..<frames5 {
-            let first = frame5 * 10
-            let last = min(first + 10, frames50)
-            guard last > first else { continue }
-            for frame in first..<last {
-                for pitchClass in 0..<12 {
-                    out[frame5 * 12 + pitchClass] +=
-                        chroma50[frame * 12 + pitchClass]
-                }
-            }
-            let divisor = Float(last - first)
-            for pitchClass in 0..<12 {
-                out[frame5 * 12 + pitchClass] /= divisor
-            }
-        }
-        return out
-    }
-
-    static func process(
-        chroma5: [Float],
-        loudnessDecibels: [Float],
-        spectralNovelty: [Float],
-        downbeats: [TimeInterval],
-        regionStart: TimeInterval,
-        durationSeconds: TimeInterval
-    ) -> Result {
-        let extent = audibleExtent(
-            loudnessDecibels: loudnessDecibels,
-            regionStart: regionStart,
-            durationSeconds: durationSeconds)
-        return Result(
-            headKey: keyEstimate(
-                chroma5: chroma5, fromSecond: 0,
-                toSecond: min(30, durationSeconds)),
-            tailKey: keyEstimate(
-                chroma5: chroma5,
-                fromSecond: max(durationSeconds - 30, 0),
-                toSecond: durationSeconds),
-            phraseBoundaries: phraseBoundaries(
-                spectralNovelty: spectralNovelty,
-                downbeats: downbeats,
-                regionStart: regionStart),
-            effectiveStartSeconds: extent.start,
-            effectiveEndSeconds: extent.end,
-            integratedLoudnessDB: gatedLoudnessDB(
-                loudnessDecibels: loudnessDecibels))
-    }
-
-    // MARK: - Key estimation (Krumhansl–Schmuckler)
-
-    private static let majorProfile: [Double] = [
-        6.35, 2.23, 3.48, 2.33, 4.38, 4.09,
-        2.52, 5.19, 2.39, 3.66, 2.29, 2.88
-    ]
-    private static let minorProfile: [Double] = [
-        6.33, 2.68, 3.52, 5.38, 2.60, 3.53,
-        2.54, 4.75, 3.98, 2.69, 3.34, 3.17
-    ]
-
-    static func keyEstimate(
-        chroma5: [Float],
-        fromSecond: TimeInterval,
-        toSecond: TimeInterval
-    ) -> AutoMixKeyEstimate? {
-        let frames = chroma5.count / 12
-        guard frames > 0, toSecond > fromSecond else { return nil }
-        let first = max(Int((fromSecond * 5).rounded()), 0)
-        let last = min(Int((toSecond * 5).rounded()), frames)
-        guard last > first else { return nil }
-        var mean = [Double](repeating: 0, count: 12)
-        var audibleFrames = 0
-        for frame in first..<last {
-            var sum: Float = 0
-            for pitchClass in 0..<12 {
-                sum += chroma5[frame * 12 + pitchClass]
-            }
-            guard sum > 0 else { continue }
-            audibleFrames += 1
-            for pitchClass in 0..<12 {
-                mean[pitchClass] += Double(chroma5[frame * 12 + pitchClass])
-            }
-        }
-        guard audibleFrames >= 10 else { return nil }
-        var best: (tonic: Int, isMinor: Bool, correlation: Double)?
-        for tonic in 0..<12 {
-            for isMinor in [false, true] {
-                let profile = isMinor ? minorProfile : majorProfile
-                let rotated = (0..<12).map { mean[($0 + tonic) % 12] }
-                let correlation = pearson(rotated, profile)
-                if best == nil || correlation > best!.correlation {
-                    best = (tonic, isMinor, correlation)
-                }
-            }
-        }
-        guard let best else { return nil }
-        return AutoMixKeyEstimate(
-            tonic: best.tonic,
-            isMinor: best.isMinor,
-            confidence: min(max(best.correlation, 0), 1))
-    }
-
-    private static func pearson(_ x: [Double], _ y: [Double]) -> Double {
-        guard x.count == y.count, !x.isEmpty else { return 0 }
-        let meanX = x.reduce(0, +) / Double(x.count)
-        let meanY = y.reduce(0, +) / Double(y.count)
-        var numerator = 0.0
-        var sumX = 0.0
-        var sumY = 0.0
-        for index in x.indices {
-            let dx = x[index] - meanX
-            let dy = y[index] - meanY
-            numerator += dx * dy
-            sumX += dx * dx
-            sumY += dy * dy
-        }
-        let denominator = sqrt(sumX * sumY)
-        guard denominator > 0 else { return 0 }
-        return numerator / denominator
-    }
-
-    // MARK: - Phrase boundaries
-
-    /// Novelty peaks (local maxima above 60% of the
-    /// track's 90th-percentile novelty, at least 4 s
-    /// apart) snapped to the nearest downbeat.
-    static func phraseBoundaries(
-        spectralNovelty: [Float],
-        downbeats: [TimeInterval],
-        regionStart: TimeInterval
-    ) -> [TimeInterval] {
-        guard spectralNovelty.count > 100, downbeats.count > 4 else { return [] }
-        let sorted = spectralNovelty.sorted()
-        let percentile90 = sorted[min(Int(Double(sorted.count - 1) * 0.9), sorted.count - 1)]
-        let threshold = max(percentile90 * 0.6, 0.2)
-        var peaks: [TimeInterval] = []
-        var lastPeakFrame = -200
-        for frame in 1..<(spectralNovelty.count - 1) {
-            let value = spectralNovelty[frame]
-            guard value >= threshold,
-                  value >= spectralNovelty[frame - 1],
-                  value >= spectralNovelty[frame + 1],
-                  frame - lastPeakFrame >= 200 else { continue }
-            lastPeakFrame = frame
-            peaks.append(regionStart + Double(frame) / 50)
-        }
-        let sortedDownbeats = downbeats.sorted()
-        var boundaries: [TimeInterval] = []
-        for peak in peaks {
-            if let nearest = sortedDownbeats.min(by: { abs($0 - peak) < abs($1 - peak) }),
-               abs(nearest - peak) <= 2,
-               boundaries.last != nearest {
-                boundaries.append(nearest)
-            }
-        }
-        return boundaries
-    }
-
-    // MARK: - Audible extent & loudness
-
-    static func audibleExtent(
-        loudnessDecibels: [Float],
-        regionStart: TimeInterval,
-        durationSeconds: TimeInterval
-    ) -> (start: TimeInterval, end: TimeInterval) {
-        guard !loudnessDecibels.isEmpty else {
-            return (regionStart, regionStart + durationSeconds)
-        }
-        var first: Int?
-        var last: Int?
-        for (index, value) in loudnessDecibels.enumerated()
-        where value.isFinite && value > silenceGateDB {
-            if first == nil { first = index }
-            last = index
-        }
-        guard let first, let last else {
-            return (regionStart, regionStart + durationSeconds)
-        }
-        return (
-            regionStart + Double(first) / 50,
-            regionStart + Double(last + 1) / 50)
-    }
-
-    /// Energy-domain mean over audible frames (dB
-    /// averaging would underweight loud passages).
-    static func gatedLoudnessDB(loudnessDecibels: [Float]) -> Double {
-        var powerSum = 0.0
-        var count = 0
-        for value in loudnessDecibels
-        where value.isFinite && value > silenceGateDB {
-            powerSum += pow(10, Double(value) / 10)
-            count += 1
-        }
-        guard count > 0 else { return -120 }
-        return 10 * log10(powerSum / Double(count))
-    }
-}
-
-nonisolated struct BeatNetFeatureStatistics:
-    Equatable,
-    Sendable
-{
-    let maximum: Float
-    let mean: Float
-    let nonzeroValueCount: Int
-    let finiteValueCount: Int
-    let valueCount: Int
-
-    init(values: [Float]) {
-        var maximum: Float = 0
-        var sum: Double = 0
-        var nonzeroValueCount = 0
-        var finiteValueCount = 0
-
-        for value in values where value.isFinite {
-            maximum = max(maximum, value)
-            sum += Double(value)
-            finiteValueCount += 1
-            if abs(value) > 0.000_001 {
-                nonzeroValueCount += 1
-            }
-        }
-
-        self.maximum = maximum
-        mean =
-            finiteValueCount > 0
-            ? Float(sum / Double(finiteValueCount))
-            : 0
-        self.nonzeroValueCount = nonzeroValueCount
-        self.finiteValueCount = finiteValueCount
-        valueCount = values.count
-    }
-
-    init(merging statistics: [Self]) {
-        maximum =
-            statistics
-                .map(\.maximum)
-                .max()
-                ?? 0
-        nonzeroValueCount =
-            statistics.reduce(0) {
-                $0 + $1.nonzeroValueCount
-            }
-        finiteValueCount =
-            statistics.reduce(0) {
-                $0 + $1.finiteValueCount
-            }
-        valueCount =
-            statistics.reduce(0) {
-                $0 + $1.valueCount
-            }
-        let weightedSum =
-            statistics.reduce(0.0) {
-                $0
-                    + Double($1.mean)
-                        * Double($1.finiteValueCount)
-            }
-        mean =
-            finiteValueCount > 0
-            ? Float(
-                weightedSum
-                    / Double(finiteValueCount)
-            )
-            : 0
-    }
-
-    /// Rebuilds statistics from persisted values
-    /// (AnalysisCacheStore round-trip).
-    init(
-        maximum: Float,
-        mean: Float,
-        nonzeroValueCount: Int,
-        finiteValueCount: Int,
-        valueCount: Int
-    ) {
-        self.maximum = maximum
-        self.mean = mean
-        self.nonzeroValueCount = nonzeroValueCount
-        self.finiteValueCount = finiteValueCount
-        self.valueCount = valueCount
-    }
-}
-
-nonisolated struct AutoMixPairAnalysis: Sendable {
-    let outgoing: AutoMixTrackAnalysis
-    let incoming: AutoMixTrackAnalysis
 }
 
 nonisolated enum AutoMixAnalysisError: LocalizedError {
@@ -557,20 +187,6 @@ actor AutoMixAudioAnalyzer {
     deinit {
         try? FileManager.default.removeItem(
             at: stagingDirectory
-        )
-    }
-
-    func analyzePair(
-        outgoing: AutoMixAnalysisRequest,
-        incoming: AutoMixAnalysisRequest
-    ) async throws -> AutoMixPairAnalysis {
-        async let outgoingAnalysis =
-            analyzeFullTrack(outgoing)
-        async let incomingAnalysis =
-            analyzeFullTrack(incoming)
-        return AutoMixPairAnalysis(
-            outgoing: try await outgoingAnalysis,
-            incoming: try await incomingAnalysis
         )
     }
 
@@ -715,8 +331,6 @@ actor AutoMixAudioAnalyzer {
                 features.highFrequencyRatios,
             spectralNovelty:
                 features.spectralNovelty,
-            chroma:
-                features.chroma,
             featureStatistics:
                 BeatNetFeatureStatistics(
                     values: features.values
@@ -799,8 +413,6 @@ actor AutoMixAudioAnalyzer {
         var spectralNovelty = energy
         var modelBeatActivations = energy
         var modelDownbeatActivations = energy
-        let chromaFrameCount5 = max(Int(ceil(max(duration, 0.2) * 5)), 1)
-        var chroma5 = [Float](repeating: 0, count: chromaFrameCount5 * 12)
         var beats: [TimeInterval] = []
         var downbeats: [TimeInterval] = []
         var bpmWeightedSum = 0.0
@@ -855,11 +467,6 @@ actor AutoMixAudioAnalyzer {
                 into: &modelDownbeatActivations,
                 at: startFrame
             )
-            copy(
-                segment.chroma,
-                into: &chroma5,
-                at: Int((segment.regionStart * 5).rounded()) * 12
-            )
             let segmentEnd = min(
                 segment.regionStart
                     + BeatNetFeatureExtractor
@@ -898,13 +505,6 @@ actor AutoMixAudioAnalyzer {
             confidenceWeight += coveredDuration
         }
 
-        let post = AutoMixPostProcess.process(
-            chroma5: chroma5,
-            loudnessDecibels: loudnessDecibels,
-            spectralNovelty: spectralNovelty,
-            downbeats: downbeats.sorted(),
-            regionStart: 0,
-            durationSeconds: duration)
         return AutoMixTrackAnalysis(
             bpm:
                 bpmWeight > 0
@@ -949,14 +549,7 @@ actor AutoMixAudioAnalyzer {
             analyzedSegmentCount:
                 segments.reduce(0) {
                     $0 + $1.analyzedSegmentCount
-                },
-            chroma: chroma5,
-            headKey: post.headKey,
-            tailKey: post.tailKey,
-            phraseBoundaries: post.phraseBoundaries,
-            effectiveStartSeconds: post.effectiveStartSeconds,
-            effectiveEndSeconds: post.effectiveEndSeconds,
-            integratedLoudnessDB: post.integratedLoudnessDB
+                }
         )
     }
 
@@ -1509,7 +1102,6 @@ nonisolated private enum BeatNetTemporalDecoder {
         midFrequencyRatios: [Float],
         highFrequencyRatios: [Float],
         spectralNovelty: [Float],
-        chroma: [Float],
         featureStatistics: BeatNetFeatureStatistics,
         finalAllZeroSegmentCount: Int,
         analyzedSegmentCount: Int,
@@ -1561,17 +1153,6 @@ nonisolated private enum BeatNetTemporalDecoder {
             downbeatFrames: downbeatFrames,
             correlationScore: bestScore
         )
-        let chroma5 = AutoMixPostProcess.downsampleChroma(chroma)
-        let segmentDownbeats = downbeatFrames.map {
-            regionStart + Double($0) / framesPerSecond
-        }
-        let post = AutoMixPostProcess.process(
-            chroma5: chroma5,
-            loudnessDecibels: loudnessDecibels,
-            spectralNovelty: spectralNovelty,
-            downbeats: segmentDownbeats,
-            regionStart: regionStart,
-            durationSeconds: Double(energy.count) / framesPerSecond)
         return AutoMixTrackAnalysis(
             bpm: framesPerSecond * 60 / Double(bestLag),
             confidence: confidence,
@@ -1602,14 +1183,7 @@ nonisolated private enum BeatNetTemporalDecoder {
             finalAllZeroSegmentCount:
                 finalAllZeroSegmentCount,
             analyzedSegmentCount:
-                analyzedSegmentCount,
-            chroma: chroma5,
-            headKey: post.headKey,
-            tailKey: post.tailKey,
-            phraseBoundaries: post.phraseBoundaries,
-            effectiveStartSeconds: post.effectiveStartSeconds,
-            effectiveEndSeconds: post.effectiveEndSeconds,
-            integratedLoudnessDB: post.integratedLoudnessDB
+                analyzedSegmentCount
         )
     }
 

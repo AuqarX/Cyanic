@@ -1352,23 +1352,19 @@ final class RootAppearanceMirror {
     }
 }
 
-/// 根壁纸层（#138 P7 观察下沉）：静态/动态壁纸
-/// 只在本层读取，观察收进本视图；壁纸切换动画
+/// 根壁纸层（#138 P7 观察下沉）：静态壁纸只在
+/// 本层读取，观察收进本视图；壁纸切换动画
 /// 随层内状态驱动（原根 appContent 的同值动画
 /// 迁入本层，呈现不变）。
 private struct RootWallpaperLayer: View {
     let resolvedColorScheme: ColorScheme
 
     private var backgroundStore = BackgroundImageStore.shared
-    private var dynamicWallpaper = DynamicWallpaperStore.shared
 
-    /// 壁纸同步到应用页面的有效值，与设置页合并开关
-    /// 的读取口径一致：动态壁纸启用时以动态的同步值
-    /// 为准，否则以静态壁纸的为准。
+    /// 壁纸同步到应用页面的有效值，与设置页开关
+    /// 同口径：只看静态壁纸的同步开关。
     private var effectiveWallpaperSyncToApp: Bool {
-        dynamicWallpaper.isEnabled
-            ? dynamicWallpaper.syncToApp
-            : backgroundStore.syncToApp
+        backgroundStore.syncToApp
     }
 
     init(resolvedColorScheme: ColorScheme) {
@@ -1377,14 +1373,7 @@ private struct RootWallpaperLayer: View {
 
     var body: some View {
         Group {
-            if dynamicWallpaper.isEnabled, effectiveWallpaperSyncToApp {
-                MoumusicDynamicWallpaperView(
-                    kind: dynamicWallpaper.kind,
-                    speed: dynamicWallpaper.speed,
-                    intensity: dynamicWallpaper.intensity
-                )
-                .overlay(Color.black.opacity(0.08).ignoresSafeArea())
-            } else if !dynamicWallpaper.isEnabled, effectiveWallpaperSyncToApp, let image = backgroundStore.image(for: resolvedColorScheme) {
+            if effectiveWallpaperSyncToApp, let image = backgroundStore.image(for: resolvedColorScheme) {
                 MoumusicWallpaperView(
                     image: image,
                     blurRadius: backgroundStore.blurRadius,

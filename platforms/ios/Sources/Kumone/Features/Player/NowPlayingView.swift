@@ -89,7 +89,6 @@ struct NowPlayingView: View {
     @Environment(\.scenePhase) var scenePhase
     #if os(iOS)
     var backgroundStore = BackgroundImageStore.shared
-    var dynamicWallpaper = DynamicWallpaperStore.shared
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
     #endif

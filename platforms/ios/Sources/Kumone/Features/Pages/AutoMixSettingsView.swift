@@ -163,6 +163,12 @@ struct AutoMixSettingsView: View {
             Toggle("分析在线歌曲", isOn: $store.analyzeOnline)
                 .settingFeedback(of: store.analyzeOnline, name: "分析在线歌曲")
             caption("关闭后只分析已缓存或已下载的歌曲，可节省流量。")
+            Toggle("智能顺序", isOn: $store.orderEnabled)
+                .settingFeedback(of: store.orderEnabled, name: "智能顺序")
+            caption("按过渡兼容度重排后续歌曲，让相邻两首更容易自然衔接；不改变「接下来播放」与手动顺序。")
+            Toggle("响度均衡", isOn: $store.loudnessCompensationEnabled)
+                .settingFeedback(of: store.loudnessCompensationEnabled, name: "响度均衡")
+            caption("按每首歌的母带响度做恒定增益补偿，避免切歌时音量突变。")
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 HStack {
                     Text("最低分析置信度")

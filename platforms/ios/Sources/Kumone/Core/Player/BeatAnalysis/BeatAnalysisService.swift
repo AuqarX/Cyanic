@@ -98,30 +98,6 @@ actor BeatAnalysisService {
         return timeline
     }
 
-    /// Full-track analysis for AutoMix transition planning
-    /// (Coda borrow #9): same disk tier as the beat
-    /// timeline, nil instead of throwing so the planner
-    /// can fall back cleanly.
-    func analysisForTransition(
-        songKey: String,
-        sourceURL: URL,
-        duration: TimeInterval
-    ) async -> AutoMixTrackAnalysis? {
-        await trackAnalysis(songKey: songKey, sourceURL: sourceURL, duration: duration)
-    }
-
-    /// Disk-tier lookup only (no decode, no download):
-    /// lets playback apply the resident loudness gain at
-    /// track start when a previous analysis exists.
-    func cachedAnalysis(
-        songKey: String,
-        duration: TimeInterval
-    ) async -> AutoMixTrackAnalysis? {
-        await AnalysisCacheStore.shared.load(
-            songKey: songKey,
-            durationMilliseconds: Int((max(duration, 0) * 1_000).rounded()))
-    }
-
     private func trackAnalysis(
         songKey: String,
         sourceURL: URL,

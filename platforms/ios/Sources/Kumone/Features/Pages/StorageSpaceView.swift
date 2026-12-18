@@ -84,7 +84,7 @@ struct StorageSpaceView: View {
             case .clearMusicCache:
                 Text("将删除全部已缓存的歌曲文件，之后听歌会重新联网加载。已下载的歌曲不受影响。")
             case .clearAnalysisCache:
-                Text("将删除歌曲的节拍与 AutoMix 分析结果，之后播放时会自动重新分析。歌曲文件不受影响。")
+                Text("将删除歌曲的节拍与 Coda AutoMix 分析结果，之后播放时会自动重新分析。歌曲文件不受影响。")
             }
         }
         .alert(Text(explanation?.title ?? "说明"),
@@ -301,10 +301,10 @@ struct StorageSpaceView: View {
         storageRow(
             title: "分析缓存",
             sizeText: analysisSizeText,
-            description: "歌曲的节拍与 AutoMix 分析结果，与歌曲文件分开存放，清理歌曲缓存不会删除它。",
+            description: "歌曲的节拍与 Coda AutoMix 分析结果，与歌曲文件分开存放，清理歌曲缓存不会删除它。",
             explanation: Explanation(
                 id: "analysis", title: "分析缓存",
-                message: "播放时生成的节拍、响度与能量分析保存在独立目录，有自己的容量上限（64 MB），按最近使用顺序保留。清理音乐缓存不会删除分析结果，清理分析缓存也不会删除歌曲文件；分析被清理后，下次播放会自动重新分析。")
+                message: "播放时生成的节拍与 Coda AutoMix 分析保存在独立目录，与歌曲文件分开存放。清理音乐缓存不会删除分析结果，清理分析缓存也不会删除歌曲文件；分析被清理后，下次播放会自动重新分析。")
         ) {
             clearButton(enabled: (snapshot?.analysisCacheBytes ?? 0) > 0) {
                 confirmAction = .clearAnalysisCache
@@ -593,8 +593,6 @@ struct CustomResourcesView: View {
         switch item.kind {
         case .wallpaperLight, .wallpaperDark:
             return "删除后该外观下的自定义背景将恢复默认。"
-        case .waterWallpaper:
-            return "删除后水面壁纸将恢复默认渐变。"
         case .profileCard:
             return "删除后资料卡头像与背景将恢复默认。"
         case .importedFont:
@@ -613,8 +611,6 @@ struct CustomResourcesView: View {
             BackgroundImageStore.shared.clear(dark: false)
         case .wallpaperDark:
             BackgroundImageStore.shared.clear(dark: true)
-        case .waterWallpaper:
-            DynamicWallpaperStore.shared.removeWaterImage()
         case .profileCard:
             ProfileAppearanceStore.clearAllStoresImages()
         case .importedFont:

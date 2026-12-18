@@ -20,10 +20,13 @@ actor AnalysisCacheStore {
     /// 64 MB holds well over a hundred tracks.
     private static let limitBytes: Int64 = 64 * 1024 * 1024
     private static let limitCount = 128
-    /// v2 adds the B-tier fields (chroma, keys, phrase
-    /// boundaries, audible extent, integrated loudness);
-    /// v1 entries lack chroma and are re-analyzed.
-    private static let currentVersion = 2
+    /// v3 drops the retired self-developed AutoMix B-tier
+    /// fields (chroma, keys, phrase boundaries, audible
+    /// extent, integrated loudness) — transition planning
+    /// moved to Coda's analyzer, and this store now serves
+    /// the beat-vignette timeline only. Older entries are
+    /// re-analyzed once.
+    private static let currentVersion = 3
 
     struct Summary: Sendable {
         let byteCount: Int64
@@ -54,17 +57,6 @@ actor AnalysisCacheStore {
         let featureValueCount: Int
         let finalAllZeroSegmentCount: Int
         let analyzedSegmentCount: Int
-        let chroma: [Float]
-        let headKeyTonic: Int?
-        let headKeyIsMinor: Bool?
-        let headKeyConfidence: Double?
-        let tailKeyTonic: Int?
-        let tailKeyIsMinor: Bool?
-        let tailKeyConfidence: Double?
-        let phraseBoundaries: [TimeInterval]
-        let effectiveStartSeconds: TimeInterval
-        let effectiveEndSeconds: TimeInterval
-        let integratedLoudnessDB: Double
     }
 
     private let fileManager = FileManager.default
@@ -118,32 +110,10 @@ actor AnalysisCacheStore {
                 valueCount: stored.featureValueCount
             ),
             finalAllZeroSegmentCount: stored.finalAllZeroSegmentCount,
-            analyzedSegmentCount: stored.analyzedSegmentCount,
-            chroma: stored.chroma,
-            headKey: Self.keyEstimate(
-                tonic: stored.headKeyTonic,
-                isMinor: stored.headKeyIsMinor,
-                confidence: stored.headKeyConfidence),
-            tailKey: Self.keyEstimate(
-                tonic: stored.tailKeyTonic,
-                isMinor: stored.tailKeyIsMinor,
-                confidence: stored.tailKeyConfidence),
-            phraseBoundaries: stored.phraseBoundaries,
-            effectiveStartSeconds: stored.effectiveStartSeconds,
-            effectiveEndSeconds: stored.effectiveEndSeconds,
-            integratedLoudnessDB: stored.integratedLoudnessDB
+            analyzedSegmentCount: stored.analyzedSegmentCount
         )
     }
 
-    private static func keyEstimate(
-        tonic: Int?,
-        isMinor: Bool?,
-        confidence: Double?
-    ) -> AutoMixKeyEstimate? {
-        guard let tonic, let isMinor, let confidence else { return nil }
-        return AutoMixKeyEstimate(
-            tonic: tonic, isMinor: isMinor, confidence: confidence)
-    }
 
     func store(
         _ analysis: AutoMixTrackAnalysis,
@@ -173,18 +143,7 @@ actor AnalysisCacheStore {
             featureFiniteValueCount: analysis.featureStatistics.finiteValueCount,
             featureValueCount: analysis.featureStatistics.valueCount,
             finalAllZeroSegmentCount: analysis.finalAllZeroSegmentCount,
-            analyzedSegmentCount: analysis.analyzedSegmentCount,
-            chroma: analysis.chroma,
-            headKeyTonic: analysis.headKey?.tonic,
-            headKeyIsMinor: analysis.headKey?.isMinor,
-            headKeyConfidence: analysis.headKey?.confidence,
-            tailKeyTonic: analysis.tailKey?.tonic,
-            tailKeyIsMinor: analysis.tailKey?.isMinor,
-            tailKeyConfidence: analysis.tailKey?.confidence,
-            phraseBoundaries: analysis.phraseBoundaries,
-            effectiveStartSeconds: analysis.effectiveStartSeconds,
-            effectiveEndSeconds: analysis.effectiveEndSeconds,
-            integratedLoudnessDB: analysis.integratedLoudnessDB
+            analyzedSegmentCount: analysis.analyzedSegmentCount
         )
         guard let data = try? JSONEncoder().encode(stored) else { return }
         try? fileManager.createDirectory(

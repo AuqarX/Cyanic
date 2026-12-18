@@ -1321,6 +1321,13 @@ struct VocalSeparationControl: View {
     var onInteraction: (() -> Void)? = nil
     @State private var isDragging = false
 
+    /// 显式初始化器：`private var equalizer` 使成员
+    /// 初始化器降为 private，外部构造点传 onInteraction
+    /// 会报 takes no arguments（#144 构建实测）。
+    init(onInteraction: (() -> Void)? = nil) {
+        self.onInteraction = onInteraction
+    }
+
     private var steps: Int { equalizer.vocalSteps }
     private var maximum: Int { MoumusicEqualizer.vocalStepMaximum }
 

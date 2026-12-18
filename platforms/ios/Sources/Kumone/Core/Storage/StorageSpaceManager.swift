@@ -12,8 +12,8 @@ import Foundation
 ///   for replay).
 /// - 下载的资源：the `Downloads` directory plus its manifest.
 /// - 自定义资源：user-imported visual resources — static
-///   wallpapers, the water-wallpaper image, the profile card
-///   background, and the imported font.
+///   wallpapers, the profile card background, and the
+///   imported font.
 /// - 必要文件：everything else, computed as the container total
 ///   minus the four categories above, so the rows always sum to
 ///   the headline number. The app bundle is included here.
@@ -53,7 +53,6 @@ actor StorageSpaceManager {
         enum Kind: String, Sendable {
             case wallpaperLight
             case wallpaperDark
-            case waterWallpaper
             case profileCard
             case importedFont
         }
@@ -143,14 +142,21 @@ actor StorageSpaceManager {
                 "LyricsLiveActivityArtwork", isDirectory: true))
         }
 
-        // 分析缓存（与音频缓存解耦，独立目录与上限）
+        // 分析缓存（与音频缓存解耦，独立目录）：
+        // 节拍暗角分析与 Coda AutoMix 分析两个目录合并统计；
+        // 64 MB LRU 上限只适用于节拍分析缓存，Coda 分析
+        // 按首保存（约 17 KB/首）且不设容量上限。
         let analysisDir = echoSupport.appendingPathComponent(
             AnalysisCacheStore.directoryName, isDirectory: true)
-        let analysisBytes = size(of: analysisDir)
-        let analysisCount = ((try? fm.contentsOfDirectory(
-            at: analysisDir, includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles])) ?? [])
-            .filter { $0.pathExtension.lowercased() == "json" }.count
+        let codaAnalysisDir = echoSupport.appendingPathComponent(
+            "CodaAnalysis", isDirectory: true)
+        let analysisBytes = size(of: analysisDir) + size(of: codaAnalysisDir)
+        let analysisCount = [analysisDir, codaAnalysisDir].reduce(0) { total, dir in
+            total + ((try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles])) ?? [])
+                .filter { $0.pathExtension.lowercased() == "json" }.count
+        }
 
         // 下载的资源
         let downloads = size(of: echoSupport.appendingPathComponent("Downloads", isDirectory: true))
@@ -193,9 +199,6 @@ actor StorageSpaceManager {
         let backgroundDir = support.appendingPathComponent("EchoMusicBackground", isDirectory: true)
         let light = size(of: backgroundDir.appendingPathComponent("wallpaper.jpg"))
         let dark = size(of: backgroundDir.appendingPathComponent("wallpaper-dark.jpg"))
-        let water = size(of: support
-            .appendingPathComponent("DynamicWallpaper", isDirectory: true)
-            .appendingPathComponent("water.jpg"))
         var profile: Int64 = 0
         if let children = try? FileManager.default.contentsOfDirectory(
             at: echoSupport, includingPropertiesForKeys: nil) {
@@ -210,8 +213,6 @@ actor StorageSpaceManager {
                                detail: "应用与播放页的自定义背景（浅色）", byteCount: light),
             CustomResourceItem(kind: .wallpaperDark, title: "深色背景图片",
                                detail: "应用与播放页的自定义背景（深色）", byteCount: dark),
-            CustomResourceItem(kind: .waterWallpaper, title: "水面壁纸图片",
-                               detail: "动态壁纸「水面」使用的图片", byteCount: water),
             CustomResourceItem(kind: .profileCard, title: "资料卡背景",
                                detail: "个人资料卡的背景图片", byteCount: profile),
             CustomResourceItem(kind: .importedFont, title: "导入字体",
@@ -280,6 +281,7 @@ actor StorageSpaceManager {
     /// tracks simply re-analyze on next play.
     func clearAnalysisCache() async {
         await BeatAnalysisService.shared.clearCache()
+        await CodaAnalysisService.shared.clearAll()
         invalidate()
     }
 

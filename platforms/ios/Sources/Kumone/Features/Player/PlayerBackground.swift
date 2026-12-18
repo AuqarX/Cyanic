@@ -11,36 +11,24 @@ extension NowPlayingView {
     // MARK: - Backdrop
 
     #if os(iOS)
-    /// 壁纸同步到播放页的有效值，与设置页合并开关的
-    /// 读取口径一致：动态壁纸启用时以动态的同步值为
-    /// 准，否则以静态壁纸的为准。背景判定走有效值，
-    /// 存量数据（动态关同步、静态开同步）下开关显示
-    /// 关时静态壁纸也不再同步进来。
+    /// 壁纸同步到播放页的有效值，与设置页开关同
+    /// 口径：只看静态壁纸的同步开关。
     /// internal：NowPlayingView 的舞台生效判定同读此值
     /// （壁纸优先时舞台不生效，#131 背景优先级）。
     var effectiveWallpaperSyncToPlayer: Bool {
-        dynamicWallpaper.isEnabled
-            ? dynamicWallpaper.syncToPlayer
-            : backgroundStore.syncToPlayer
+        backgroundStore.syncToPlayer
     }
     #endif
 
     var backdrop: some View {
-        // 非嵌入背景优先级（#131）：动态壁纸（同步到播放页）>
-        // 静态壁纸（同步到播放页）> MeloX 播放器背景；
-        // macOS 保持取色渐变 artworkBackdrop 不变。
+        // 非嵌入背景优先级（#131）：静态壁纸（同步到
+        // 播放页）> MeloX 播放器背景；macOS 保持取色
+        // 渐变 artworkBackdrop 不变。
         GeometryReader { _ in
             ZStack {
                 Color.black
     #if os(iOS)
-                if dynamicWallpaper.isEnabled, effectiveWallpaperSyncToPlayer {
-                    MoumusicDynamicWallpaperView(
-                        kind: dynamicWallpaper.kind,
-                        speed: dynamicWallpaper.speed,
-                        intensity: dynamicWallpaper.intensity
-                    )
-                    .overlay(Color.black.opacity(0.18).ignoresSafeArea())
-                } else if !dynamicWallpaper.isEnabled, effectiveWallpaperSyncToPlayer, let image = backgroundStore.image(for: colorScheme) {
+                if effectiveWallpaperSyncToPlayer, let image = backgroundStore.image(for: colorScheme) {
                     MoumusicWallpaperView(
                         image: image,
                         blurRadius: backgroundStore.blurRadius,

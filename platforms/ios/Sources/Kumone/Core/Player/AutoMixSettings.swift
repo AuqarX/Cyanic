@@ -1,17 +1,40 @@
 import Foundation
 import Observation
 
-/// AutoMix settings (Coda borrow #9), mirroring the Coda
-/// settings page the user specified: master switch, mix
-/// mode, transition length in bars, early end in bars,
-/// tempo matching with a capped adjustment, quiet-intro
-/// skip, online analysis, minimum confidence, failure
-/// fallback, fade curve, and preparation lead time.
+/// AutoMix settings. The engine underneath is Coda's AutoMix
+/// (ported whole: `TransitionPlanner`, `TransitionAutomation`,
+/// `TrackAnalyzer`, queue-order scoring); this store keeps
+/// Cyanic's settings page — the 13 items the user specified
+/// from the Coda screenshot — and maps them onto Coda's
+/// planner config and execution switches:
 ///
-/// This store replaces the deleted crossfade settings
-/// (`player.crossfade` / `player.crossfadeDuration`): the
-/// playback-page capsule and this page's master switch are
-/// two views of `enabled`.
+/// - `enabled` — Coda `automixEnabled` (the playback-page
+///   capsule is the same switch).
+/// - `mode` — smart runs Coda's planner; fixed skips analysis
+///   and overlaps by bars, as before.
+/// - `transitionBars` — caps the planner's overlap
+///   (`Config.maxOverlap`) at that many bars of the outgoing
+///   track's tempo.
+/// - `earlyEndBars` — pulls the plan's out point that many
+///   bars earlier.
+/// - `tempoMatch` / `maxTempoAdjustPercent` — Coda's tempo
+///   ramp and rate-deviation caps.
+/// - `skipQuietIntro` — off pins the incoming entry to 0.
+/// - `analyzeOnline` — gates downloading audio just to analyze
+///   it (Coda analyzes local files only).
+/// - `minConfidencePercent` — `Config.bpmConfidenceThreshold`.
+/// - `fallback` — no analysis: Coda's plain crossfade, or a
+///   plain cut (gapless).
+/// - `fadeCurve` — remaps the fader law only; Coda's EQ,
+///   delay and rate timing is untouched.
+/// - `prepareLeadSeconds` — the preparation window and the
+///   segment pre-render lead.
+/// - `albumOrderNoTransition` — album-sequential hand-overs
+///   stand down to gapless (Coda's intent stand-down).
+/// - `orderEnabled` — Coda's smart queue order
+///   (`QueueOrderSelector`).
+/// - `loudnessCompensationEnabled` — Coda's per-track
+///   loudness trim (`LoudnessCompensation`).
 @MainActor
 @Observable
 final class AutoMixSettingsStore {
@@ -33,7 +56,7 @@ final class AutoMixSettingsStore {
         var detail: String {
             switch self {
             case .smart:
-                return "在设备上分析整曲的节拍、能量与响度，联合选择前后两首的自然衔接位置。"
+                return "在设备上分析整曲的节拍、调性与响度，按 Coda 的规划器选择自然衔接位置与过渡手法。"
             case .fixed:
                 return "不分析歌曲，按过渡长度与提前结束位置重叠播放前后两首歌曲。"
             }
@@ -88,6 +111,40 @@ final class AutoMixSettingsStore {
                 return "开头和结尾变化更缓和，适合舒缓歌曲。"
             }
         }
+
+        /// Warps a Coda fader value onto this curve by
+        /// remapping the frame's progress, not by inverting
+        /// the fader: staged/dominant-deck frames are not
+        /// sin/cos in the fader, so inversion would distort
+        /// their plateau. The fader is scaled by the ratio
+        /// of shaped to equal-power gain at the warped
+        /// progress, which preserves the frame's own law
+        /// shape while retiming it. Endpoints are exact.
+        func remap(_ fader: Float, incoming: Bool, progress: Float) -> Float {
+            switch self {
+            case .equalPower:
+                return fader
+            case .linear, .smooth:
+                let p = Double(min(max(progress, 0), 1))
+                let base = incoming
+                    ? sin(Double.pi / 2 * p) : cos(Double.pi / 2 * p)
+                let shaped: Double
+                switch self {
+                case .linear:
+                    // The linear law itself, not an identity
+                    // warp of the equal-power law.
+                    shaped = incoming ? p : 1 - p
+                case .smooth:
+                    let warped = p * p * (3 - 2 * p)
+                    shaped = incoming
+                        ? sin(Double.pi / 2 * warped) : cos(Double.pi / 2 * warped)
+                case .equalPower:
+                    shaped = base
+                }
+                guard base > 0.001 else { return fader }
+                return min(max(fader * Float(shaped / base), 0), 1)
+            }
+        }
     }
 
     private enum Key {
@@ -104,6 +161,8 @@ final class AutoMixSettingsStore {
         static let fadeCurve = "automix.fadeCurve"
         static let prepareLeadSeconds = "automix.prepareLeadSeconds"
         static let albumOrderNoTransition = "automix.albumOrderNoTransition"
+        static let orderEnabled = "automix.orderEnabled"
+        static let loudnessCompensationEnabled = "automix.loudnessCompensationEnabled"
     }
 
     static let transitionBarOptions = [4, 8, 12, 16]
@@ -159,6 +218,18 @@ final class AutoMixSettingsStore {
                 albumOrderNoTransition, forKey: Key.albumOrderNoTransition)
         }
     }
+    /// Coda's smart queue order: upcoming tracks are re-picked
+    /// by transition compatibility (`QueueOrderSelector`).
+    var orderEnabled: Bool {
+        didSet { UserDefaults.standard.set(orderEnabled, forKey: Key.orderEnabled) }
+    }
+    /// Coda's per-track loudness trim toward the house level.
+    var loudnessCompensationEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(
+                loudnessCompensationEnabled, forKey: Key.loudnessCompensationEnabled)
+        }
+    }
 
     private init() {
         let defaults = UserDefaults.standard
@@ -185,6 +256,9 @@ final class AutoMixSettingsStore {
             defaults.object(forKey: Key.prepareLeadSeconds) as? Double ?? 90, 30), 180)
         albumOrderNoTransition = defaults.object(
             forKey: Key.albumOrderNoTransition) as? Bool ?? true
+        orderEnabled = defaults.object(forKey: Key.orderEnabled) as? Bool ?? true
+        loudnessCompensationEnabled = defaults.object(
+            forKey: Key.loudnessCompensationEnabled) as? Bool ?? true
     }
 
     private static func clampedBars(_ value: Int, options: [Int], fallback: Int) -> Int {
@@ -205,6 +279,8 @@ final class AutoMixSettingsStore {
         fadeCurve = .equalPower
         prepareLeadSeconds = 90
         albumOrderNoTransition = true
+        orderEnabled = true
+        loudnessCompensationEnabled = true
     }
 
     /// Plain value snapshot for the planner (Sendable, no
@@ -223,6 +299,36 @@ final class AutoMixSettingsStore {
         let fadeCurve: FadeCurve
         let prepareLeadSeconds: Double
         let albumOrderNoTransition: Bool
+        let orderEnabled: Bool
+        let loudnessCompensationEnabled: Bool
+
+        /// Seconds per bar at `bpm` (4/4 assumed, as in Coda's
+        /// planner); falls back to a 120 BPM bar.
+        func barSeconds(bpm: Double?) -> TimeInterval {
+            guard let bpm, bpm > 20, bpm < 400 else { return 2 }
+            return 240 / bpm
+        }
+
+        /// Coda planner config for one hand-over, with this
+        /// page's settings folded in. Everything not named
+        /// here stays at Coda's shipped `Config.standard`.
+        func plannerConfig(outgoingBPM: Double?) -> TransitionPlanner.Config {
+            var config = TransitionPlanner.Config.standard
+            config.bpmConfidenceThreshold = minConfidencePercent / 100
+            if tempoMatch {
+                let cap = maxTempoAdjustPercent / 100
+                config.maxRateDeviation = cap
+                config.rampMaxRateDeviation = cap
+                config.tempoRampEnabled = true
+            } else {
+                config.maxRateDeviation = 0
+                config.rampMaxRateDeviation = 0
+                config.tempoRampEnabled = false
+            }
+            config.maxOverlap = Double(transitionBars) * barSeconds(bpm: outgoingBPM)
+            config.loudnessCompensation = loudnessCompensationEnabled
+            return config
+        }
     }
 
     var values: Values {
@@ -239,7 +345,9 @@ final class AutoMixSettingsStore {
             fallback: fallback,
             fadeCurve: fadeCurve,
             prepareLeadSeconds: prepareLeadSeconds,
-            albumOrderNoTransition: albumOrderNoTransition
+            albumOrderNoTransition: albumOrderNoTransition,
+            orderEnabled: orderEnabled,
+            loudnessCompensationEnabled: loudnessCompensationEnabled
         )
     }
 }
