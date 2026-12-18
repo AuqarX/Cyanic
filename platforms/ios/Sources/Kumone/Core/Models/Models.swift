@@ -765,7 +765,8 @@ extension String {
     /// function of (string, size), so caching cannot change behavior.
     private static let resizedImageURLCache = ResizedImageURLCache()
 
-    /// Applies NetEase's resize query only to NetEase URLs. Other providers
+    /// Applies NetEase's resize query only to NetEase URLs, and upgrades
+    /// QQ's path-encoded size token for large requests. Other providers
     /// either encode the size in the path or ignore the query,
     /// and some of them reject the extra `param` item altogether.
     func resizedImageURL(_ size: Int) -> URL? {
@@ -792,6 +793,21 @@ extension String {
                 )
             } else {
                 s += s.contains("?") ? "&param=\(size)y\(size)" : "?param=\(size)y\(size)"
+            }
+        }
+        if size >= 800, s.contains("y.gtimg.cn/music/photo_new/") {
+            // QQ 封面尺寸编码在路径令牌 R{宽}x{高}M 里（曲目
+            // picUrl 多为 R500x500M、专辑 R300x300M），此前对
+            // QQ 链接不做任何改写，锁屏/播放页按大图请求也
+            // 只拿到 300/500px 源图。QQ 图床最高标准档为
+            // 800：大图请求（≥800）时把令牌升到 R800x800M；
+            // 小图请求保持原样，仍由 ImageCache 解码降采样。
+            if let range = s.range(of: "R[0-9]+x[0-9]+M", options: .regularExpression) {
+                let token = String(s[range])
+                let digits = token.dropFirst().dropLast().split(separator: "x")
+                if let current = digits.first.flatMap({ Int($0) }), current < 800 {
+                    s = s.replacingOccurrences(of: token, with: "R800x800M")
+                }
             }
         }
         return URL(string: s)

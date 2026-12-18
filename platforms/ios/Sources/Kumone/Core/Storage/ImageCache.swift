@@ -359,12 +359,13 @@ actor ImageCache {
         return Int(image.size.width * image.size.height * 16)
     }
 
-    /// 尺寸档：请求像素向上取最近档，封顶 1024（与原
-    /// 解码上限一致，播放页大图清晰度不变）。
+    /// 尺寸档：请求像素向上取最近档。1536 档供锁屏高清
+    /// 喂图（NowPlayingManager 请求 1500px，系统展开态
+    /// 按大图渲染）；其余调用方请求 ≤1024，档位不变。
     nonisolated static func bucket(maxPixelSize: Int?, url: URL) -> Int {
         let requested = maxPixelSize ?? declaredPixelSize(from: url) ?? 1024
-        let tiers = [96, 128, 160, 256, 384, 480, 512, 768, 1024]
-        return tiers.first { $0 >= requested } ?? 1024
+        let tiers = [96, 128, 160, 256, 384, 480, 512, 768, 1024, 1536]
+        return tiers.first { $0 >= requested } ?? 1536
     }
 
     private nonisolated static let declaredSizeMemo = DeclaredSizeMemo()
@@ -453,7 +454,7 @@ actor ImageCache {
         guard let url else { return nil }
         // 归一键后同封面各尺寸同键：只需按档位探查
         // 内存驻留档位，大档优先（zoom 首帧更清晰）。
-        for bucketSize in [1024, 768, 512, 480, 384, 256, 160, 128, 96] {
+        for bucketSize in [1536, 1024, 768, 512, 480, 384, 256, 160, 128, 96] {
             if let hit = cachedImage(for: url, maxPixelSize: bucketSize) {
                 return hit
             }
@@ -476,8 +477,8 @@ actor ImageCache {
     }
 
     /// Decodes image data downsampled to the requested size
-    /// bucket on the long edge (player artwork 1024, list rows
-    /// 96–160). Server-side resizing covers most URLs, but hosts
+    /// bucket on the long edge (lock-screen artwork 1536, player
+    /// artwork 1024, list rows 96–160). Server-side resizing covers most URLs, but hosts
     /// that ignore the size parameter used to hand back
     /// multi-megapixel originals whose full decode — and 30+ MB
     /// bitmap — landed in the memory cache. ImageIO thumbnails

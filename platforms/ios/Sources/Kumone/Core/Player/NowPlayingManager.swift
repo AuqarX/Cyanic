@@ -21,6 +21,11 @@ final class NowPlayingManager {
     /// The full-size cover of the current track, kept so the immersive switch can apply without a download.
     private var fullImage: UIImage?
     private var fullImageKey: String?
+    /// 锁屏喂图像素档：系统卡片展开态在 Pro Max 上约
+    /// 1320px 宽，取平台可得最高清（网易云 param=1500、
+    /// QQ R800 档、ImageCache 1536 解码档）。切歌时取
+    /// 一次并走 ImageCache 高档缓存，不逐帧处理。
+    private static let lockScreenArtworkPixelSize = 1500
 
     private var artworkGeneration = UUID()
     /// Dynamic-cover generation deferred by a background cache
@@ -230,15 +235,11 @@ final class NowPlayingManager {
     /// Lock Screen player is expanded, so this is also the live setting hook.
     /// The switch was flipped: re-apply right now from the cached full-size cover (static cover first, the
     /// animated one follows as soon as it is rendered; turning it off clears the animation immediately).
-    /// 静态底图是否走沉浸大图：沉浸开关与动态开关各管各的——
-    /// 动态开时静态面同样是沉浸大图（动态的静态兜底），静态开
-    /// 时是静态沉浸；都关才退回系统标准小封面。
-    private var wantsImmersiveStaticArtwork: Bool {
-        let settings = SettingsManager.shared
-        return settings.lockScreenImmersiveArtwork
-            || settings.lockScreenAnimatedArtworkAutoPlay
-    }
-
+    /// 静态面恒喂全尺寸高清图：沉浸与否只由 animated
+    /// 键决定（动态开→动态沉浸，动态关+沉浸开→静态
+    /// 沉浸，两关→系统原生卡片），静态图尺寸不参与
+    /// 布局判定；原生卡片展开态同样按大图渲染，此前
+    /// 两关时降到 256 喂图正是原生卡片封面糊的根因。
     func applyImmersiveSettingNow() {
         guard let track = currentTrack else { return }
         guard let image = fullImage, fullImageKey == track.playbackKey else {
@@ -251,8 +252,7 @@ final class NowPlayingManager {
         artworkGeneration = UUID()
         let generation = artworkGeneration
         deliveredArtworkSignature = nil
-        let shown = wantsImmersiveStaticArtwork ? image : Self.downscaled(image, side: 256)
-        info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: shown.size) { _ in shown }
+        info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: Self.artworkBoundsSize(for: image)) { _ in image }
         // Clear the animated keys synchronously on every flip, in
         // both directions: off→on must not keep republishing the
         // frozen static-immersive frame as if it were the dynamic
@@ -269,12 +269,14 @@ final class NowPlayingManager {
         }
     }
 
-    private static func downscaled(_ image: UIImage, side: CGFloat) -> UIImage {
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        return UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
-            image.draw(in: CGRect(x: 0, y: 0, width: side, height: side))
+    /// boundsSize 用原图实际像素尺寸（解码图 scale 恒
+    /// 为 1 时与 image.size 等价，scale 变化时仍报真
+    /// 分辨率），系统据此判定封面清晰度档位。
+    private static func artworkBoundsSize(for image: UIImage) -> CGSize {
+        if let cgImage = image.cgImage, cgImage.width > 0, cgImage.height > 0 {
+            return CGSize(width: CGFloat(cgImage.width), height: CGFloat(cgImage.height))
         }
+        return image.size
     }
 
     func refreshArtworkMode() {
@@ -284,9 +286,10 @@ final class NowPlayingManager {
         backgroundUpgradeTask = nil
         artworkGeneration = UUID()
         let generation = artworkGeneration
-        // Always fetch the large cover: the "off" look is just a downscaled copy, so flipping the
-        // switch never has to wait for a download.
-        let artworkSize = 1024
+        // 恒取高清档：静态面与动态/沉浸面共用同一份全
+        // 尺寸图，开关翻转不重下，系统原生卡片也不再
+        // 喂小图（见 lockScreenArtworkPixelSize）。
+        let artworkSize = Self.lockScreenArtworkPixelSize
         let imageStarted = Date()
         artworkTask = Task { [weak self] in
             let url: URL?
@@ -298,14 +301,18 @@ final class NowPlayingManager {
             // Forced immersive cover: retry a failed download once, then fall back to a
             // generated cover so every track still gets full-size (and animated) artwork.
             var fetched: UIImage?
-            if let url { fetched = await ImageCache.shared.image(for: url) }
+            if let url { fetched = await ImageCache.shared.image(for: url, maxPixelSize: artworkSize) }
             if fetched == nil, url != nil, !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
-                if let url { fetched = await ImageCache.shared.image(for: url) }
+                if let url { fetched = await ImageCache.shared.image(for: url, maxPixelSize: artworkSize) }
             }
             guard !Task.isCancelled, let self, self.artworkGeneration == generation,
                   self.currentTrack?.playbackKey == track.playbackKey else { return }
-            DiagnosticLogStore.shared.append(level: .info, category: "动态封面", message: "封面图片获取完成", detail: "歌曲：\(track.name)\n来源：\(fetched == nil ? "生成占位图" : "图片缓存/下载")\n图片获取耗时：\(String(format: "%.2f", Date().timeIntervalSince(imageStarted)))s", runCategory: .background)
+            let fedText = fetched.map { image in
+                let bounds = Self.artworkBoundsSize(for: image)
+                return "\(Int(bounds.width))×\(Int(bounds.height))"
+            } ?? "生成占位图"
+            DiagnosticLogStore.shared.append(level: .info, category: "动态封面", message: "封面图片获取完成", detail: "歌曲：\(track.name)\n来源：\(fetched == nil ? "生成占位图" : "图片缓存/下载")\n喂图像素：\(fedText)\n图片获取耗时：\(String(format: "%.2f", Date().timeIntervalSince(imageStarted)))s", runCategory: .background)
             let loaded = fetched ?? Self.placeholderArtwork(for: track)
             // Video covers (16:9) are center-cropped so the system player shows a square cover.
             let image: UIImage = {
@@ -319,8 +326,9 @@ final class NowPlayingManager {
             }()
             self.fullImage = image
             self.fullImageKey = track.playbackKey
-            let shown = wantsImmersiveStaticArtwork ? image : Self.downscaled(image, side: 256)
-            let artwork = MPMediaItemArtwork(boundsSize: shown.size) { _ in shown }
+            // 静态面恒喂全尺寸图，boundsSize 报原图实际
+            // 像素；动态/沉浸面随后以同一份图为源渲染。
+            let artwork = MPMediaItemArtwork(boundsSize: Self.artworkBoundsSize(for: image)) { _ in image }
             self.info[MPMediaItemPropertyArtwork] = artwork
             self.publishNowPlayingInfo()
             await self.applyAnimatedArtwork(image: image, track: track, generation: generation)
@@ -798,8 +806,8 @@ final class NowPlayingManager {
             guard let self, !Task.isCancelled,
                   self.artworkGeneration == generation else { return }
             var fetched: UIImage?
-            if let url = next.album.picUrl?.resizedImageURL(1024) {
-                fetched = await ImageCache.shared.image(for: url)
+            if let url = next.album.picUrl?.resizedImageURL(Self.lockScreenArtworkPixelSize) {
+                fetched = await ImageCache.shared.image(for: url, maxPixelSize: Self.lockScreenArtworkPixelSize)
             }
             guard !Task.isCancelled,
                   self.artworkGeneration == generation else { return }
@@ -830,8 +838,9 @@ final class NowPlayingManager {
                                              generation: UUID, keys: [String]) async {
         let settings = SettingsManager.shared
         guard settings.lockScreenImmersiveArtwork else {
-            // 都关：系统标准小封面（静态面已按 256 发布），
-            // animated 键已在 applyAnimatedArtwork 入口清除。
+            // 都关：系统原生卡片（静态面已按全尺寸高清
+            // 发布），animated 键已在 applyAnimatedArtwork
+            // 入口清除。
             publishNowPlayingInfo()
             return
         }
@@ -879,18 +888,14 @@ final class NowPlayingManager {
     }
 
     #if os(iOS)
-    /// 沉浸静态或动态任一开启：high-resolution cover for every track;
-    /// 都关：small standard cover only.
-    private var lockScreenArtworkSize: Int {
-        wantsImmersiveStaticArtwork ? 1024 : 256
-    }
-
     /// A generated square cover (track-tinted gradient with the first letter) for songs
-    /// without a usable picture.
+    /// without a usable picture. Rendered at the lock-screen feed size so
+    /// the generated face is as sharp as a downloaded cover.
     private static func placeholderArtwork(for track: Track) -> UIImage {
         let seed = abs((track.name + track.artistNames).unicodeScalars.reduce(5381) { ($0 &* 33) &+ Int($1.value) })
         let hue = Double(seed % 360) / 360
-        let size = CGSize(width: 1024, height: 1024)
+        let side = CGFloat(lockScreenArtworkPixelSize)
+        let size = CGSize(width: side, height: side)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         return UIGraphicsImageRenderer(size: size, format: format).image { context in
@@ -901,7 +906,7 @@ final class NowPlayingManager {
             }
             let initial = String(track.name.trimmingCharacters(in: .whitespaces).first ?? "♪")
             let attributes: [NSAttributedString.Key: Any] = [
-                .font: AppFont.uiFont(size: 460, weight: .bold),
+                .font: AppFont.uiFont(size: side * 0.45, weight: .bold),
                 .foregroundColor: UIColor.white.withAlphaComponent(0.85)
             ]
             let text = NSAttributedString(string: initial, attributes: attributes)
@@ -909,8 +914,6 @@ final class NowPlayingManager {
             text.draw(at: CGPoint(x: (size.width - textSize.width) / 2, y: (size.height - textSize.height) / 2))
         }
     }
-    #else
-    private var lockScreenArtworkSize: Int { 1024 }
     #endif
 
     #if os(iOS)
