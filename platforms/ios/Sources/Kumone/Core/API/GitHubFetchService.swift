@@ -1,12 +1,13 @@
 #if os(iOS)
 import Foundation
 
-/// Downloads GitHub-hosted LX source scripts through a chain of
-/// channels so users in mainland China can update sources without a
-/// VPN: the link as given, the raw GitHub host, then public GitHub
-/// proxies and the jsDelivr CDN. Every channel is tried in order
-/// with an 8-second timeout; the first 2xx non-empty response wins
-/// and the winning channel is written to the diagnostic log.
+/// Downloads LX source scripts for online import and re-download
+/// through a chain of channels so users in mainland China can
+/// fetch GitHub-hosted scripts without a VPN: the link as given,
+/// the raw GitHub host, then public GitHub proxies and the
+/// jsDelivr CDN. Every channel is tried in order with an 8-second
+/// timeout; the first 2xx non-empty response wins and the winning
+/// channel is written to the diagnostic log.
 enum GitHubFetchService {
     struct FetchError: LocalizedError {
         let summary: String
@@ -18,11 +19,6 @@ enum GitHubFetchService {
         let repo: String
         let branch: String
         let path: String
-    }
-
-    struct FileList {
-        let branch: String
-        let paths: [String]
     }
 
     private struct Channel {
@@ -65,13 +61,6 @@ enum GitHubFetchService {
         return url
     }
 
-    static func canonicalURLString(_ raw: String) -> String {
-        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            return raw
-        }
-        return canonicalize(url).absoluteString
-    }
-
     static func rawRef(from url: URL) -> RawRef? {
         let host = url.host?.lowercased() ?? ""
         let parts = url.pathComponents.filter { $0 != "/" }
@@ -111,10 +100,6 @@ enum GitHubFetchService {
         // Every component is percent-encoded above, so this cannot
         // fail in practice; the fallback keeps it non-crashing.
         return URL(string: string) ?? URL(string: "https://raw.githubusercontent.com/")!
-    }
-
-    static func rawURLString(owner: String, repo: String, branch: String, path: String) -> String {
-        rawURL(RawRef(owner: owner, repo: repo, branch: branch, path: path)).absoluteString
     }
 
     private static func jsDelivrURL(_ ref: RawRef) -> URL {
@@ -200,75 +185,5 @@ enum GitHubFetchService {
             + failures.map { "· \($0)" }.joined(separator: "\n"))
     }
 
-    static func fetchGitHubFile(owner: String, repo: String, branch: String, path: String) async throws -> Data {
-        try await fetch(url: rawURL(RawRef(owner: owner, repo: repo, branch: branch, path: path)))
-    }
-
-    /// Lists every file path in a repository. The GitHub git/trees
-    /// API is tried first (direct, then via gh-proxy.org); the
-    /// jsDelivr data API is the fallback. When the requested branch
-    /// does not exist, the repository's default branch is resolved
-    /// once and used instead (reported back in `FileList.branch`).
-    static func fetchGitHubFileList(owner: String, repo: String, branch: String) async throws -> FileList {
-        do {
-            return FileList(branch: branch, paths: try await fileListViaTrees(owner: owner, repo: repo, branch: branch))
-        } catch {
-            if let resolved = try? await defaultBranch(owner: owner, repo: repo), resolved != branch {
-                if let paths = try? await fileListViaTrees(owner: owner, repo: repo, branch: resolved) {
-                    return FileList(branch: resolved, paths: paths)
-                }
-                if let paths = try? await fileListViaJSdelivr(owner: owner, repo: repo, branch: resolved) {
-                    return FileList(branch: resolved, paths: paths)
-                }
-            }
-            if let paths = try? await fileListViaJSdelivr(owner: owner, repo: repo, branch: branch) {
-                return FileList(branch: branch, paths: paths)
-            }
-            throw error
-        }
-    }
-
-    private static func fileListViaTrees(owner: String, repo: String, branch: String) async throws -> [String] {
-        let encodedBranch = branch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? branch
-        guard let url = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/git/trees/\(encodedBranch)?recursive=1") else {
-            throw FetchError(summary: "仓库地址无效")
-        }
-        let data = try await fetch(url: url)
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tree = object["tree"] as? [[String: Any]] else {
-            throw FetchError(summary: "仓库文件列表解析失败")
-        }
-        return tree.compactMap { entry in
-            guard (entry["type"] as? String) == "blob" else { return nil }
-            return entry["path"] as? String
-        }
-    }
-
-    private static func fileListViaJSdelivr(owner: String, repo: String, branch: String) async throws -> [String] {
-        guard let url = URL(string: "https://data.jsdelivr.com/v1/packages/gh/\(owner)/\(repo)@\(branch)?structure=flat") else {
-            throw FetchError(summary: "仓库地址无效")
-        }
-        let data = try await fetch(url: url)
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let files = object["files"] as? [[String: Any]] else {
-            throw FetchError(summary: "仓库文件列表解析失败")
-        }
-        return files.compactMap { entry in
-            guard let name = entry["name"] as? String else { return nil }
-            return name.hasPrefix("/") ? String(name.dropFirst()) : name
-        }
-    }
-
-    private static func defaultBranch(owner: String, repo: String) async throws -> String {
-        guard let url = URL(string: "https://api.github.com/repos/\(owner)/\(repo)") else {
-            throw FetchError(summary: "仓库地址无效")
-        }
-        let data = try await fetch(url: url)
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let branch = object["default_branch"] as? String, !branch.isEmpty else {
-            throw FetchError(summary: "无法确定仓库默认分支")
-        }
-        return branch
-    }
 }
 #endif

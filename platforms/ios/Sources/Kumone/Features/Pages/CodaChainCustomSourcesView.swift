@@ -1,15 +1,11 @@
 #if os(iOS)
 import SwiftUI
 import UniformTypeIdentifiers
-import UIKit
 
 // Ported from Coda 0.1.7 `CustomSourcesSection.swift`
 // (Wow-CaiCai/Coda, AGPL-3.0): the presentation object, the
 // source-list section and the alert presenter keep Coda's
-// structure and wording. Cyanic-only pieces ride on the same
-// structure and are marked as such: clipboard import/export and
-// the GitHub repository subscription section (Coda has
-// neither), the legal footer, and the empty-state line.
+// structure and wording.
 
 /// Pickers and alerts for the custom-source page, hosted on the
 /// page itself (iOS dismisses presentations hosted on a Section
@@ -98,60 +94,12 @@ final class CodaChainCustomSourcesPresentation: ObservableObject {
         run { try await CodaChainCustomSourceStore.shared.importOnline(address) }
     }
 
-    // MARK: - Cyanic-only: clipboard and re-download
-
-    func importFromClipboard() {
-        guard let text = UIPasteboard.general.string, !text.isEmpty else {
-            importError = "剪贴板里没有音源"
-            return
-        }
-        guard !isImporting else {
-            FeedbackCenter.shared.show("正在导入音源，请稍候", kind: .info)
-            return
-        }
-        isImporting = true
-        Task { @MainActor in
-            defer { isImporting = false }
-            do {
-                let count = try await CodaChainCustomSourceStore.shared.importData(text)
-                FeedbackCenter.shared.show("已从剪贴板导入 \(count) 个音源", kind: .success)
-            } catch {
-                importError = error.localizedDescription
-            }
-        }
-    }
-
-    func exportToClipboard() {
-        do {
-            UIPasteboard.general.string = try CodaChainCustomSourceStore.shared.exportData()
-            FeedbackCenter.shared.show(
-                "已复制 \(CodaChainCustomSourceStore.shared.sources.count) 个音源到剪贴板", kind: .success)
-        } catch {
-            importError = error.localizedDescription
-        }
-    }
+    // MARK: - Re-download
 
     func redownload(_ source: CodaChainCustomSource) {
         run {
             try await CodaChainCustomSourceStore.shared.redownload(source)
             return source
-        }
-    }
-
-    func updateFromSubscription(_ source: CodaChainCustomSource) {
-        guard !isImporting else {
-            FeedbackCenter.shared.show("正在导入音源，请稍候", kind: .info)
-            return
-        }
-        isImporting = true
-        Task { @MainActor in
-            defer { isImporting = false }
-            do {
-                try await LXGitHubSubscriptionStore.shared.updateSingleSource(sourceID: source.id)
-                FeedbackCenter.shared.show("已更新「\(source.name)」", kind: .success)
-            } catch {
-                importError = error.localizedDescription
-            }
         }
     }
 
@@ -183,7 +131,6 @@ final class CodaChainCustomSourcesPresentation: ObservableObject {
 /// kept automatically and cannot be changed by hand.
 struct CodaChainCustomSourcesSection: View {
     @ObservedObject private var store = CodaChainCustomSourceStore.shared
-    @State private var subscriptions = LXGitHubSubscriptionStore.shared
     @ObservedObject var presentation: CodaChainCustomSourcesPresentation
     @EnvironmentObject private var fileImporter: CodaChainFilePicker
     @Environment(\.openURL) private var openURL
@@ -221,18 +168,6 @@ struct CodaChainCustomSourcesSection: View {
                 presentation.showsLinkPrompt = true
             } label: {
                 actionLabel("在线导入", systemImage: "link.badge.plus")
-            }
-            // Cyanic-only: clipboard transfer (Coda has no such path).
-            Button {
-                presentation.exportToClipboard()
-            } label: {
-                actionLabel("导出到剪贴板", systemImage: "square.and.arrow.up")
-            }
-            .disabled(store.sources.isEmpty)
-            Button {
-                presentation.importFromClipboard()
-            } label: {
-                actionLabel("从剪贴板导入", systemImage: "square.and.arrow.down")
             }
             if presentation.isImporting { ProgressView("正在导入音源…") }
         } header: {
@@ -304,8 +239,7 @@ struct CodaChainCustomSourcesSection: View {
         }
     }
 
-    /// The script's own update notice, or a subscription's
-    /// pending update when the script announced none.
+    /// The script's own update notice (Coda's update alert).
     @ViewBuilder
     private func updateNotice(_ source: CodaChainCustomSource) -> some View {
         if let notice = store.updateNotices[source.id] {
@@ -323,16 +257,6 @@ struct CodaChainCustomSourcesSection: View {
                         .font(AppFont.font(.caption))
                         .buttonStyle(.borderless)
                 }
-            }
-        } else if let pending = subscriptions.pendingUpdates[source.id] {
-            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                Text("\(source.name) \(Self.versionText(pending.newVersion) ?? "新版本") 已发布，请到下载页重新下载并导入。")
-                    .font(AppFont.font(.caption))
-                    .foregroundStyle(.orange)
-                    .lineLimit(3)
-                Button("查看更新") { presentation.updateFromSubscription(source) }
-                    .font(AppFont.font(.caption))
-                    .buttonStyle(.borderless)
             }
         }
     }
@@ -515,9 +439,7 @@ struct CodaChainCustomSourcesPresenter: ViewModifier {
 }
 
 /// 设置 → 自定义源管理 (Coda's page, reached directly from
-/// Settings). The source list is Coda's section; the GitHub
-/// subscription section below it is Cyanic's own (Coda has no
-/// repository subscriptions).
+/// Settings): the source list is Coda's section.
 struct CodaChainCustomSourcesView: View {
     /// Sheet presentations keep the 完成 button; the pushed
     /// Settings page relies on the navigation back button.
@@ -525,16 +447,10 @@ struct CodaChainCustomSourcesView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var presentation = CodaChainCustomSourcesPresentation()
     @StateObject private var fileImporter = CodaChainFilePicker()
-    @State private var subscriptions = LXGitHubSubscriptionStore.shared
-
-    @State private var showsAddRepositoryPrompt = false
-    @State private var repositoryText = ""
-    @State private var subscriptionToDelete: LXGitHubSubscriptionStore.Subscription?
 
     var body: some View {
         List {
             CodaChainCustomSourcesSection(presentation: presentation)
-            gitHubSection
         }
         .listStyle(.insetGrouped)
         .navigationTitle("自定义源管理")
@@ -548,148 +464,6 @@ struct CodaChainCustomSourcesView: View {
         }
         .modifier(CodaChainCustomSourcesPresenter(presentation: presentation))
         .codaChainFilePickerHost(fileImporter)
-        .alert("添加 GitHub 仓库", isPresented: $showsAddRepositoryPrompt) {
-            TextField("owner/repo", text: $repositoryText)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("添加") { addRepository(repositoryText) }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("输入 owner/repo，或粘贴 GitHub 仓库链接")
-        }
-        .alert("删除订阅？", isPresented: Binding(
-            get: { subscriptionToDelete != nil },
-            set: { if !$0 { subscriptionToDelete = nil } }
-        ), presenting: subscriptionToDelete) { subscription in
-            Button("删除", role: .destructive) {
-                subscriptions.removeSubscription(subscription.id)
-                FeedbackCenter.shared.show("已删除订阅 \(subscription.displayName)", kind: .success)
-            }
-            Button("取消", role: .cancel) {}
-        } message: { subscription in
-            Text("将停止订阅 \(subscription.displayName)，已导入的音源不会被删除。")
-        }
-        .task { await subscriptions.checkPendingUpdates() }
-    }
-
-    // MARK: - GitHub 音源仓库订阅 (Cyanic-only)
-
-    private var gitHubSection: some View {
-        Section {
-            ForEach(subscriptions.subscriptions) { subscription in
-                HStack {
-                    VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                        Text(subscription.displayName)
-                        if let summary = subscription.lastResultSummary {
-                            Text(summary)
-                                .font(AppFont.font(.caption))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                    }
-                    Spacer(minLength: Theme.Spacing.md)
-                    Toggle("", isOn: Binding(
-                        get: { subscription.isEnabled },
-                        set: { subscriptions.setEnabled(subscription.id, enabled: $0) }
-                    ))
-                    .settingFeedback(of: subscription.isEnabled, name: "订阅「\(subscription.displayName)」")
-                    .labelsHidden()
-                    .tint(Theme.accent)
-                    .accessibilityLabel("订阅 \(subscription.displayName)")
-                }
-                .contextMenu {
-                    Button(role: .destructive) {
-                        subscriptionToDelete = subscription
-                    } label: {
-                        Label("删除订阅", systemImage: "trash")
-                    }
-                }
-                .swipeActions(edge: .trailing) {
-                    Button(role: .destructive) {
-                        subscriptionToDelete = subscription
-                    } label: {
-                        Label("删除", systemImage: "trash")
-                    }
-                }
-            }
-
-            HStack {
-                VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                    Text("定时自动更新音源")
-                    Text(subscriptions.autoUpdateEnabled
-                         ? "已开启：每 24 小时自动检查并应用更新（App 回到前台与后台唤醒时均可触发）"
-                         : "已关闭（仅手动更新）：不自动联网检查，仅点「立即更新音源」时同步")
-                        .font(AppFont.font(.caption))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: Theme.Spacing.md)
-                Toggle("", isOn: $subscriptions.autoUpdateEnabled)
-                    .settingFeedback(of: subscriptions.autoUpdateEnabled, name: "定时自动更新音源")
-                    .labelsHidden()
-                    .tint(Theme.accent)
-                    .accessibilityLabel("定时自动更新音源")
-            }
-
-            Button {
-                repositoryText = ""
-                showsAddRepositoryPrompt = true
-            } label: {
-                Label("添加 GitHub 仓库", systemImage: "plus.circle")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .foregroundStyle(Theme.accent)
-            }
-            Button {
-                syncSubscriptions()
-            } label: {
-                HStack {
-                    Label(subscriptions.isSyncing ? "正在更新音源…" : "立即更新音源",
-                          systemImage: "arrow.triangle.2.circlepath")
-                    Spacer()
-                    if subscriptions.isSyncing {
-                        ProgressView()
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .foregroundStyle(Theme.accent)
-            .disabled(subscriptions.isSyncing)
-            if let status = subscriptions.syncStatusText {
-                Text(status)
-                    .font(AppFont.font(.caption))
-                    .foregroundStyle(.secondary)
-            }
-        } header: {
-            Text("GitHub 音源仓库订阅")
-        } footer: {
-            Text(subscriptions.autoUpdateEnabled
-                 ? "当前为自动模式：App 启动或回到前台时，若距上次检查超过 24 小时会自动同步一次，系统也可能在后台唤醒 App 检查（约每天一次）。新脚本会自动应用并写入运行日志。"
-                 : "当前为手动模式，不会定时后台检查以节省电量与流量；点击「立即更新音源」即可实时同步仓库最新脚本。")
-        }
-    }
-
-    private func addRepository(_ input: String) {
-        if let error = subscriptions.addSubscription(fromInput: input) {
-            presentation.importError = error
-        } else {
-            FeedbackCenter.shared.show("已添加订阅，点「立即更新音源」同步脚本", kind: .success)
-        }
-    }
-
-    private func syncSubscriptions() {
-        guard subscriptions.subscriptions.contains(where: \.isEnabled) else {
-            FeedbackCenter.shared.show("没有已启用的订阅仓库", kind: .failure)
-            return
-        }
-        Task { @MainActor in
-            let summary = await subscriptions.syncNow()
-            if summary.failures.isEmpty {
-                FeedbackCenter.shared.show(summary.toastText, kind: .info)
-            } else {
-                presentation.importError = summary.toastText + "\n" + summary.failures.joined(separator: "\n")
-            }
-        }
     }
 }
 #endif

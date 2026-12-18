@@ -32,7 +32,6 @@
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
         <string>xiaxia.Auqarx.cyanic.provider-refresh</string>
-        <string>xiaxia.Auqarx.cyanic.source-update</string>
     </array>
     <key>UIFileSharingEnabled</key>
     <true/>

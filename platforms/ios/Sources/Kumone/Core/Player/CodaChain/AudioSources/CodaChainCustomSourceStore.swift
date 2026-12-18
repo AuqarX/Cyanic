@@ -14,10 +14,9 @@ import os.log
 // - Online imports fetch through `GitHubFetchService` (Cyanic's
 //   mainland-reachable GitHub channel chain) and store the canonical
 //   URL, where Coda fetches the link as given.
-// - Cyanic-only import routes Coda does not have are kept on top of
-//   the same upsert: LX JSON-export files, clipboard export/import
-//   (`cyanic.lx-sources`, also reads `coda.custom-sources`), and the
-//   GitHub subscription apply path (`LXGitHubSubscriptionStore`).
+// - File import also accepts LX JSON-export files (one or many
+//   scripts, or a descriptor naming a script URL) on top of the
+//   same upsert, the shapes the retired store accepted.
 // - Logging goes to `DiagnosticLogStore` (Cyanic's run log) instead
 //   of Coda's `RunLog`.
 
@@ -366,145 +365,6 @@ final class CodaChainCustomSourceStore: ObservableObject {
             fields[String(key)] = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
         }
         return fields
-    }
-
-    // MARK: - Clipboard export / import (Cyanic)
-
-    private struct ClipboardExport: Codable {
-        struct Item: Codable {
-            let name: String?
-            let script: String
-            let sourceURL: String?
-            let isEnabled: Bool
-        }
-        var format = "cyanic.lx-sources"
-        var version = 1
-        let sources: [Item]
-    }
-
-    /// Every source in list order, with script, origin URL and
-    /// enabled state, as JSON for the clipboard.
-    func exportData() throws -> String {
-        let export = ClipboardExport(sources: sources.map {
-            .init(name: $0.name, script: $0.script, sourceURL: $0.sourceURL, isEnabled: $0.isEnabled)
-        })
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return String(decoding: try encoder.encode(export), as: UTF8.self)
-    }
-
-    /// Imports a clipboard export (`cyanic.lx-sources` or
-    /// `coda.custom-sources`), download links (one per line), or a
-    /// single script/export. Returns how many sources were added or
-    /// replaced. A source exported as disabled stays disabled.
-    func importData(_ text: String) async throws -> Int {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw ImportError.empty }
-        if let data = trimmed.data(using: .utf8),
-           let export = try? JSONDecoder().decode(ClipboardExport.self, from: data),
-           ["cyanic.lx-sources", "coda.custom-sources"].contains(export.format) {
-            var count = 0
-            for item in export.sources {
-                guard item.script.contains("lx") else { continue }
-                let header = Self.header(of: item.script)
-                let name = item.name.flatMap { $0.isEmpty ? nil : $0 }
-                    ?? header["name"].flatMap { $0.isEmpty ? nil : $0 }
-                    ?? String(localized: "剪贴板音源")
-                _ = try insert(
-                    script: item.script, name: name,
-                    summary: header["description"] ?? "",
-                    version: header["version"] ?? "",
-                    author: header["author"] ?? "",
-                    homepage: header["homepage"] ?? "",
-                    sourceURL: item.sourceURL, preserveID: nil,
-                    enabledOverride: item.isEnabled)
-                count += 1
-            }
-            guard count > 0 else { throw ImportError.notScript }
-            return count
-        }
-        let lines = trimmed.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        if !lines.isEmpty, lines.allSatisfy({
-            $0.lowercased().hasPrefix("http://") || $0.lowercased().hasPrefix("https://")
-        }) {
-            var count = 0
-            var lastError: Error?
-            for line in lines {
-                do {
-                    _ = try await importOnline(line)
-                    count += 1
-                } catch {
-                    lastError = error
-                }
-            }
-            if count == 0, let lastError { throw lastError }
-            return count
-        }
-        guard let data = trimmed.data(using: .utf8) else { throw ImportError.notScript }
-        return try await importFileData(data, fileName: String(localized: "剪贴板音源")).count
-    }
-
-    // MARK: - GitHub subscription support (Cyanic)
-
-    enum SubscriptionApplyResult {
-        case added
-        case updated
-        case unchanged
-    }
-
-    /// Header fields of a script, for subscription matching and
-    /// update prompts. Empty strings when the header omits them.
-    func parsedHeader(of script: String) -> (name: String, version: String, author: String) {
-        let header = Self.header(of: script)
-        return (header["name"] ?? "", header["version"] ?? "", header["author"] ?? "")
-    }
-
-    /// Whether a file looks like an LX source at all, for filtering
-    /// repository candidates before an upsert is attempted.
-    func isRecognizedLXScript(_ script: String) -> Bool {
-        Self.isLXScript(script)
-    }
-
-    func source(matchingCanonicalURL canonical: String, name: String) -> CodaChainCustomSource? {
-        sources.first { source in
-            if let existing = source.sourceURL,
-               GitHubFetchService.canonicalURLString(existing) == canonical {
-                return true
-            }
-            return !name.isEmpty
-                && source.name.caseInsensitiveCompare(name) == .orderedSame
-        }
-    }
-
-    /// Applies one script from a subscribed repository: an existing
-    /// source (matched by canonical URL, then by name) is updated in
-    /// place when its script differs; a new script joins enabled.
-    func applySubscriptionScript(script: String, sourceURL: String) throws -> SubscriptionApplyResult {
-        guard Self.isLXScript(script) else { throw ImportError.notScript }
-        let header = Self.header(of: script)
-        let name = header["name"] ?? ""
-        let canonical = GitHubFetchService.canonicalURLString(sourceURL)
-        if let match = source(matchingCanonicalURL: canonical, name: name) {
-            if match.script == script {
-                if match.sourceURL == nil {
-                    try updateScript(id: match.id, script: script, sourceURL: sourceURL)
-                }
-                return .unchanged
-            }
-            try updateScript(id: match.id, script: script, sourceURL: sourceURL)
-            return .updated
-        }
-        _ = try insert(
-            script: script,
-            name: name.isEmpty ? String(localized: "GitHub 音源") : name,
-            summary: header["description"] ?? "",
-            version: header["version"] ?? "",
-            author: header["author"] ?? "",
-            homepage: header["homepage"] ?? "",
-            sourceURL: sourceURL, preserveID: nil, enabledOverride: true)
-        return .added
     }
 
     // MARK: - Editing
