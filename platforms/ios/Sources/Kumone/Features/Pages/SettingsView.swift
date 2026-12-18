@@ -1716,7 +1716,7 @@ struct SettingsView: View {
         var title: String {
             switch self {
             case .playbackAudio: return "播放与音频"
-            case .playerInterface: return "背景与屏幕"
+            case .playerInterface: return "播放器界面"
             case .lyrics: return "歌词"
             case .systemLyrics: return "系统歌词显示"
             case .floatingLyrics: return "悬浮窗歌词"
@@ -1746,7 +1746,7 @@ struct SettingsView: View {
         var summary: String {
             switch self {
             case .playbackAudio: return "播放来源、音质、均衡器与人声分离"
-            case .playerInterface: return "背景与屏幕常亮"
+            case .playerInterface: return "播放器界面背景屏幕常亮"
             case .lyrics: return "外观、内容、交互与动画"
             case .systemLyrics: return "锁屏与控制中心歌词、实时活动与通知"
             case .floatingLyrics: return "画中画悬浮歌词的显示与字号"
