@@ -621,9 +621,11 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
     private var scale: CGFloat {
         if reduceMotion { return 1 }
         if delta > 0 {
-            // 下拉过冲：量测过冲 125pt 时缩放比 1.10
-            // （字母高 117→129pt），斜率约 0.35/图高。
-            return 1 + min(delta / max(height, 1), 0.55) * 0.35
+            // 下拉过冲：越拉越大——放大倍数随过冲量连续
+            // 增长（量测斜率约 0.35/图高：过冲 125pt 时
+            // 约 1.10），过冲达整图高时封顶 1.35；顶边由
+            // offsetY 钉在静止位置，放大只向下生长。
+            return 1 + min(delta / max(height, 1), 1.0) * 0.35
         }
         // 上滑收缩：1 - 0.6·(p/0.5)^1.6，下限 0.40，
         // 对上量测点（15%→0.91、33%→0.69、45%→0.49）。
@@ -631,11 +633,17 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
     }
 
     private var offsetY: CGFloat {
+        if delta > 0 {
+            // 下拉过冲钉顶：布局顶边下移 delta、中心锚
+            // 缩放使顶边上移 (scale-1)·图高/2，位移补偿
+            // 两者之差后顶边恒在静止位置（屏幕顶），
+            // 过冲区不露背景底色。Reduce Motion 时
+            // scale=1，退化为纯钉顶（位置驱动、无缩放）。
+            return -delta + (scale - 1) * height / 2
+        }
         if reduceMotion { return 0 }
-        // 视差补偿 0.35：大图中心以内容 65% 速度移动
-        // （上滑与过冲同口径，量测中心位移比 0.63–0.66），
-        // 上滑补偿封顶 25% 图高。
-        if delta > 0 { return -delta * 0.35 }
+        // 视差补偿 0.35：大图中心以内容 65% 速度移动，
+        // 上滑补偿封顶 25% 图高（#129 定版，不动）。
         guard delta < 0 else { return 0 }
         return min(-delta * 0.35, height * 0.25)
     }
@@ -659,8 +667,8 @@ private struct DetailHeroParallaxModifier<BlurredContent: View>: ViewModifier {
                     // 写入饱和钳制（详情页滑动治理）：变换在
                     // delta ≤ -0.75 图高时全部饱和（溶入
                     // 0.6、位移封顶 0.714、缩放 0.5），
-                    // 过冲侧缩放 0.55 封顶、位移线性段
-                    // 在 1.0 图高内恒等；钳制后大图滚出
+                    // 过冲侧在 1.0 图高封顶（放大 1.35、
+                    // 钉顶位移恒等段）；钳制后大图滚出
                     // 屏幕的整段列表滚动不再逐帧写状态
                     // 失效本子树，视觉数值逐项不变。
                     var storedMinY = frame.minY
