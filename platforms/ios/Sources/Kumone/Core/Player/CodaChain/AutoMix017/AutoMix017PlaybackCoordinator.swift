@@ -55,6 +55,12 @@ final class AutoMix017PlaybackCoordinator {
     var onTransitionProgress: ((Double) -> Void)?
     var onPlaybackHandoff: ((PreparedAutoMix017Context) -> Void)?
     var onTransitionCompleted: ((PreparedAutoMix017Context) -> Void)?
+    /// A begun transition ended without completing (cancelled
+    /// by a skip/pause/seek, or its completion was dropped).
+    /// The host must clear any "transition in progress" UI —
+    /// without this, the quality capsule stayed replaced by
+    /// the mix pill forever after a mid-transition skip.
+    var onTransitionEnded: (() -> Void)?
     /// Item ⑤: dual-deck preparation failed but a plan exists —
     /// the player fades the active deck and advances with the
     /// plan's `incomingStartTime` as the start offset.
@@ -362,6 +368,7 @@ final class AutoMix017PlaybackCoordinator {
     /// incoming song keeps it (the engine retains that deck); the player has
     /// adopted the song's resources by then, so nothing is released here.
     func cancel() {
+        let wasTransitioning = transitionHasBegun
         preparationGeneration += 1
         planningTask?.cancel()
         planningTask = nil
@@ -379,6 +386,12 @@ final class AutoMix017PlaybackCoordinator {
         latestRemainingTime = .infinity
         latestPreloadLeadTime = 0
         engine.cancelAutoMix()
+        // The engine tears the transition down without firing
+        // its completion; tell the host the transition is over
+        // so progress UI (the mix pill) clears.
+        if wasTransitioning {
+            onTransitionEnded?()
+        }
     }
 
     /// Item ⑬: settings changed while a seam is armed — drop the
@@ -556,7 +569,16 @@ final class AutoMix017PlaybackCoordinator {
             self.onPlaybackHandoff?(context)
         }
         engine.onAutoMixTransitionCompleted = { [weak self] identifier in
-            guard let self, let context = self.preparedContext, context.incoming.playbackKey == identifier else { return }
+            guard let self, let context = self.preparedContext, context.incoming.playbackKey == identifier else {
+                // A completion we cannot match (context already
+                // dropped by a cancel) must still clear the
+                // host's transition UI.
+                if let self, self.transitionHasBegun {
+                    self.transitionHasBegun = false
+                    self.onTransitionEnded?()
+                }
+                return
+            }
             self.planningTask = nil
             self.deckPreparationTask = nil
             self.attempt = nil
@@ -573,7 +595,13 @@ final class AutoMix017PlaybackCoordinator {
             guard let self, let context = self.preparedContext, context.incoming.playbackKey == identifier else { return }
             PlaybackJournal.note("automix017 preload \(identifier) failed: \(AutoMix017Failure.describe(error))")
             self.preparedContext = nil
-            self.transitionHasBegun = false
+            // Preparation precedes the transition begin, so this
+            // is normally already false; fire the ended signal
+            // anyway if a begun transition somehow lands here.
+            if self.transitionHasBegun {
+                self.transitionHasBegun = false
+                self.onTransitionEnded?()
+            }
             // Item ②: a decoder-class failure earns one fresh-URL
             // retry — re-resolve and re-prepare under the same
             // plan — before the seam degrades. (Build-144's FLAC

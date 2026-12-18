@@ -32,6 +32,15 @@ final class AudioSpectrum {
     /// fresh store leaves the old tap writing to one nobody reads, which it
     /// keeps alive on its own until it is finalized.
     private var store: SpectrumStore
+
+    /// The store the engine feed writes to. Kept in a box so
+    /// the feed closure installed once at chain setup follows
+    /// the per-track store swaps in `beginPreparing` instead
+    /// of writing to the store it captured — capturing the
+    /// store directly froze the bars after the first track
+    /// change, because every later track's samples landed in
+    /// a store nobody read.
+    private let feedBox = SpectrumFeedBox()
     /// Posted when the effective analysis state flips (foreground ×
     /// bars visibility), so the engine chain can install or remove
     /// its mixer tap to match.
@@ -64,6 +73,7 @@ final class AudioSpectrum {
             fftEnabled: false,
             backdropEnabled: false,
             backdropAnalyzer: backdropAnalyzer)
+        feedBox.set(store)
     }
 
     /// Read-only access to the backdrop spectrum for the player
@@ -191,14 +201,14 @@ final class AudioSpectrum {
             backdropPreparedSampleRate: store.backdropPreparedSampleRate,
             backdropPreparedChannelCount:
                 store.backdropPreparedChannelCount)
+        feedBox.set(store)
     }
 
     /// Engine-chain twin of `makeAudioMix`: hands the AVAudioEngine mixer
-    /// tap a feed closure bound to a fresh store and marks the track
-    /// tapped. The closure captures the store directly (the tap runs on
-    /// the render thread), exactly like the MTAudioProcessingTap's
-    /// retained `clientInfo`; a later `beginPreparing` swaps in a new
-    /// store and the old feed writes to one nobody reads.
+    /// tap a feed closure and marks the track tapped. The closure writes
+    /// through `feedBox`, so it always lands in the current track's
+    /// store even though the chain installs it once at setup and
+    /// `beginPreparing` swaps stores per track.
     func makeEngineTapFeed() -> @Sendable (AVAudioPCMBuffer) -> Void {
         let fresh = SpectrumStore(
             fftEnabled: fftAnalysisEnabled,
@@ -208,8 +218,9 @@ final class AudioSpectrum {
             backdropPreparedChannelCount:
                 store.backdropPreparedChannelCount)
         store = fresh
+        feedBox.set(fresh)
         tapState = .tapped
-        return { buffer in fresh.processEngineBuffer(buffer) }
+        return { [feedBox] buffer in feedBox.process(buffer) }
     }
 
     /// Call once it's settled that this source can't be tapped.
@@ -232,6 +243,28 @@ final class AudioSpectrum {
 }
 
 // MARK: - Lock-free store shared with the audio thread
+
+/// Thread-safe holder for the store the engine feed currently
+/// writes to. The feed runs on the render thread; the lock is
+/// held only long enough to read the reference, and the store
+/// itself stays allocation-free per buffer.
+private final class SpectrumFeedBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: SpectrumStore?
+
+    func set(_ store: SpectrumStore) {
+        lock.lock()
+        current = store
+        lock.unlock()
+    }
+
+    func process(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        let store = current
+        lock.unlock()
+        store?.processEngineBuffer(buffer)
+    }
+}
 
 /// Backing storage for the tap. Held by `AudioSpectrum` on the main actor and by
 /// the tap's `clientInfo` on the audio thread; every field it exposes is a plain

@@ -1213,6 +1213,17 @@ final class PlayerService {
             self?.autoMixTransition.end()
             self?.completeAutoMixHandoff(context)
         }
+        coordinator.onTransitionEnded = { [weak self] in
+            // A begun transition was cancelled (skip/pause/seek)
+            // or its completion was dropped: clear the mix pill
+            // so the quality capsule comes back.
+            guard let self, self.autoMixTransition.isActive else { return }
+            self.autoMixTransition.end()
+            DiagnosticLogStore.shared.append(
+                level: .info, category: "自动过渡",
+                message: "过渡已结束（取消或降级），音质胶囊恢复",
+                detail: "胶囊档位：\(self.currentServedQuality?.displayName ?? "未定")，来源：\(self.servedSourceLabel ?? "未知")")
+        }
         coordinator.onSingleDeckFallback = { [weak self] context in
             guard let self else { return }
             // The deck could not prepare, but the plan's entry
@@ -4272,6 +4283,9 @@ final class PlayerService {
             backendGain = chainRestingGain
         }
         autoMixCoordinator.cancel()
+        // Belt and braces: whatever path tore the transition
+        // down, the mix pill must not outlive it.
+        autoMixTransition.end()
     }
 
     /// Track-start warm-up: resolve + analyze the next seam
@@ -5310,6 +5324,9 @@ final class PlayerService {
         // letting them fall back to the decorative animation for the moment it
         // takes to find out whether this source can be tapped.
         AudioSpectrum.shared.beginPreparing()
+        // A fresh track start means any earlier transition is
+        // over; never let its mix pill linger over the capsule.
+        autoMixTransition.end()
         resolveGeneration += 1
         let generation = resolveGeneration
         orderPickGeneration = -1

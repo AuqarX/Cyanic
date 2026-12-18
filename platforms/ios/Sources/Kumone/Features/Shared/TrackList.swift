@@ -322,6 +322,15 @@ struct TrackRow: View, Equatable {
                 .frame(width: 36)
             } else if !hidesLeadingIndex {
                 leadingIndicator
+            } else {
+                // 无序号行（搜索/紧凑）：声波占行首槽位，
+                // 槽位恒定宽，非当前行留空，行高与对齐不变。
+                ZStack {
+                    if isCurrent {
+                        PlayingIndicator(animating: isPlayingCurrent)
+                    }
+                }
+                .frame(width: 36)
             }
 
             if showsArtwork {
@@ -471,29 +480,12 @@ struct TrackRow: View, Equatable {
         if style == .artist || style == .playlist || style == .search {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false, maxPixelSize: 160)
                 .frame(width: 50, height: 50)
-                // 详情页（歌手/歌单）封面不压正在播放徽标，
-                // 指示只在左侧位置；搜索结果行保持原样。
-                .overlay(alignment: .bottomTrailing) {
-                    if style == .search, isCurrent {
-                        PlayingIndicator(animating: isPlayingCurrent)
-                            .padding(Theme.Spacing.sm)
-                            .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
-                            .padding(Theme.Spacing.xs)
-                    }
-                }
+                // 正在播放指示统一在行首槽位，封面不压徽标。
                 .compositingGroup()
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
         } else if isCompact {
             CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false, maxPixelSize: 160)
                 .frame(width: compactArtworkSize, height: compactArtworkSize)
-                .overlay(alignment: .bottomTrailing) {
-                    if hidesLeadingIndex, isCurrent {
-                        PlayingIndicator(animating: isPlayingCurrent)
-                            .padding(Theme.Spacing.sm)
-                            .cyanStaticSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
-                            .padding(Theme.Spacing.xs)
-                    }
-                }
                 .compositingGroup()
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
         } else {
@@ -805,15 +797,36 @@ final class SpectrumBarsView: PlatformView {
     #if os(iOS)
     private var lifecycleObservers: [NSObjectProtocol] = []
     #endif
+    #if os(macOS)
+    private var motionObservers: [NSObjectProtocol] = []
+    #endif
 
     var animating = false {
-        didSet {
-            guard animating != oldValue else { return }
-            // The FFT only runs while at least one bars view is
-            // animating (see AudioSpectrum.noteBarsAnimating).
-            AudioSpectrum.shared.noteBarsAnimating(animating ? 1 : -1)
-            animating ? start() : stop()
-        }
+        didSet { refreshEffectiveAnimating() }
+    }
+
+    /// Whether the bars are actually moving right now: the row
+    /// wants animation and the system allows motion. The FFT
+    /// gate counts this rather than the raw request, so Reduce
+    /// Motion doesn't keep the analyzer running for static bars.
+    private var effectiveAnimating = false
+
+    private var motionAllowed: Bool {
+        #if os(macOS)
+        !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        #else
+        !UIAccessibility.isReduceMotionEnabled
+        #endif
+    }
+
+    private func refreshEffectiveAnimating() {
+        let target = animating && motionAllowed
+        guard target != effectiveAnimating else { return }
+        effectiveAnimating = target
+        // The FFT only runs while at least one bars view is
+        // animating (see AudioSpectrum.noteBarsAnimating).
+        AudioSpectrum.shared.noteBarsAnimating(target ? 1 : -1)
+        target ? start() : stop()
     }
 
     init() {
@@ -836,9 +849,25 @@ final class SpectrumBarsView: PlatformView {
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.animating else { return }
+                guard let self, self.effectiveAnimating else { return }
                 self.start()
             }
+        })
+        // Reduce Motion toggled while the row is on screen:
+        // settle into (or out of) the static pose immediately.
+        lifecycleObservers.append(center.addObserver(
+            forName: UIAccessibility.reduceMotionStatusDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshEffectiveAnimating() }
+        })
+        #endif
+        #if os(macOS)
+        motionObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshEffectiveAnimating() }
         })
         #endif
     }
@@ -847,7 +876,7 @@ final class SpectrumBarsView: PlatformView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     deinit {
-        if animating {
+        if effectiveAnimating {
             // dismantle normally flips `animating` first; this is
             // the safety net for a view dropped without dismantle.
             if Thread.isMainThread {
@@ -860,6 +889,11 @@ final class SpectrumBarsView: PlatformView {
         #if os(iOS)
         for observer in lifecycleObservers {
             NotificationCenter.default.removeObserver(observer)
+        }
+        #endif
+        #if os(macOS)
+        for observer in motionObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         #endif
     }
@@ -880,7 +914,7 @@ final class SpectrumBarsView: PlatformView {
             host.addSublayer(bar)
             bars.append(bar)
         }
-        apply(scaleForAll: Self.minHeight / Self.maxHeight)
+        applyStaticPose()
     }
 
     #if os(macOS)
@@ -919,7 +953,7 @@ final class SpectrumBarsView: PlatformView {
     private func stop() {
         timer?.invalidate()
         timer = nil
-        apply(scaleForAll: Self.minHeight / Self.maxHeight)
+        applyStaticPose()
     }
 
     @MainActor
@@ -927,20 +961,22 @@ final class SpectrumBarsView: PlatformView {
         let spectrum = AudioSpectrum.shared
         let live: Bool
         switch spectrum.tapState {
-        case .tapped:
+        case .tapped, .preparing:
             // Samples may still be a few hundred milliseconds out while the
-            // source buffers. Hold still through that rather than animating,
-            // which reads as a glitch right as a song starts.
+            // source buffers. Hold the static pose through that rather than
+            // animating, which reads as a glitch right as a song starts.
+            // `.preparing` with live samples means the feed is already
+            // delivering for the new track (the per-track store swap raced
+            // the tap-state flip), so animate on the real levels.
             live = spectrum.isLive
             guard live else {
-                apply(scaleForAll: Self.minHeight / Self.maxHeight)
+                applyStaticPose()
                 return
             }
         case .untappable:
             live = false
-        case .idle, .preparing:
-            // Not yet known whether this source can be tapped.
-            apply(scaleForAll: Self.minHeight / Self.maxHeight)
+        case .idle:
+            applyStaticPose()
             return
         }
 
@@ -961,11 +997,20 @@ final class SpectrumBarsView: PlatformView {
         CATransaction.commit()
     }
 
-    private func apply(scaleForAll scale: CGFloat) {
+    /// Bar heights (as 0...1 levels) for the paused / Reduce
+    /// Motion pose: varied heights so the indicator still reads
+    /// as a waveform instead of four dots, while staying
+    /// clearly distinct from the animated state.
+    private static let staticLevels: [CGFloat] = [0.35, 0.8, 0.55, 0.95]
+
+    private func applyStaticPose() {
+        let span = Self.maxHeight - Self.minHeight
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for bar in bars {
-            bar.transform = CATransform3DMakeScale(1, scale, 1)
+        for (i, bar) in bars.enumerated() {
+            let level = Self.staticLevels[i % Self.staticLevels.count]
+            let height = Self.minHeight + span * level
+            bar.transform = CATransform3DMakeScale(1, height / Self.maxHeight, 1)
         }
         CATransaction.commit()
     }

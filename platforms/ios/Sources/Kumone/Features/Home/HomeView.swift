@@ -2410,6 +2410,14 @@ struct LikedSimilarTrackRow: View, Equatable {
     var body: some View {
         Button(action: action) {
             HStack(spacing: Theme.Spacing.lg) {
+                // 当前行声波占行首槽位（与单曲行同口径），
+                // 槽位恒定宽，非当前行留空。
+                ZStack {
+                    if isCurrent {
+                        PlayingIndicator(animating: isPlayingCurrent)
+                    }
+                }
+                .frame(width: SpectrumBarsView.width)
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160))
                     .frame(width: 52, height: 52)
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
@@ -2424,11 +2432,6 @@ struct LikedSimilarTrackRow: View, Equatable {
                         .lineLimit(1)
                 }
                 Spacer(minLength: Theme.Spacing.none)
-                if isCurrent {
-                    Image(systemName: isPlayingCurrent ? "speaker.wave.2.fill" : "pause.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                }
             }
             .frame(height: 64)
             .contentShape(Rectangle())
@@ -3112,13 +3115,20 @@ struct RankedTrackRow: View, Equatable {
                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
                     // 序号数字用 OPPO Sans 4.0 粗体子集
                     // （build126，与详情页序号同口径），
-                    // 字高约歌名的 0.84 倍。
-                    Text("\(rank)")
-                        .font(RankNumeralFont.font(size: 16))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .frame(width: 28)
+                    // 字高约歌名的 0.84 倍；正在播放时
+                    // 声波替换序号（同槽位）。
+                    ZStack {
+                        if isCurrent {
+                            PlayingIndicator(animating: isPlayingCurrent)
+                        } else {
+                            Text("\(rank)")
+                                .font(RankNumeralFont.font(size: 16))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                    }
+                    .frame(width: 28)
                     VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                         Text(track.name)
                             .font(AppFont.font(size: 16, weight: .medium))
@@ -3136,7 +3146,9 @@ struct RankedTrackRow: View, Equatable {
             .buttonStyle(.plain)
             .accessibilityLabel(Text(verbatim: "播放 \(track.name)"))
             Button(action: action) {
-                Image(systemName: isCurrent ? (isPlayingCurrent ? "speaker.wave.2.fill" : "pause.fill") : "play.fill")
+                // 当前行声波已在名次槽位，行尾键只表达
+                // 播放/暂停态：播放中显示暂停字形。
+                Image(systemName: isCurrent && isPlayingCurrent ? "pause.fill" : "play.fill")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(isCurrent ? Theme.accent : .secondary)
                     .frame(width: 44, height: 44)

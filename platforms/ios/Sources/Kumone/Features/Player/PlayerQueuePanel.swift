@@ -335,6 +335,15 @@ private struct CompactQueueRow: View, Equatable {
             PlayerService.shared.jumpToQueuePosition(position)
         } label: {
             HStack(spacing: 11) {
+                // 当前行声波占行首槽位（与单曲行同口径），
+                // 槽位恒定宽，非当前行留空。
+                ZStack {
+                    if isCurrent {
+                        PlayingIndicator(animating: isPlayingCurrent)
+                    }
+                }
+                .frame(width: SpectrumBarsView.width)
+
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(120), animated: false)
                     .frame(width: 46, height: 46)
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
@@ -356,17 +365,13 @@ private struct CompactQueueRow: View, Equatable {
                 Spacer(minLength: Theme.Spacing.xs)
 
                 // F4-18：已收藏红心，与全软件单曲行
-                // ••• 左红心同口径（红心在尾随簇最左，
-                // 当前行声波在其右）。
+                // ••• 左红心同口径（红心在尾随簇最左；
+                // 当前行声波在行首槽位）。
                 if isFavorite {
                     Image(systemName: "heart.fill")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.red)
                         .accessibilityLabel("已收藏")
-                }
-
-                if isCurrent {
-                    PlayingIndicator(animating: isPlayingCurrent)
                 }
             }
             .padding(.vertical, Theme.Spacing.xs)

@@ -308,6 +308,14 @@ private struct QueueRow: View, Equatable {
             onJump()
         } label: {
             HStack(spacing: Theme.Spacing.lg) {
+                // 当前行声波占行首槽位（与单曲行同口径），
+                // 槽位恒定宽，非当前行留空。
+                ZStack {
+                    if isCurrent {
+                        PlayingIndicator(animating: isPlayingCurrent)
+                    }
+                }
+                .frame(width: SpectrumBarsView.width)
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(96), animated: false, maxPixelSize: 96)
                     .frame(width: 36, height: 36)
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
@@ -326,16 +334,15 @@ private struct QueueRow: View, Equatable {
                 }
                 Spacer(minLength: Theme.Spacing.none)
                 // F4-18：已收藏红心在尾随簇最左，
-                // 与播放页队列、全软件单曲行同口径。
+                // 与播放页队列、全软件单曲行同口径；
+                // 当前行声波在行首槽位。
                 if isFavorite {
                     Image(systemName: "heart.fill")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.red)
                         .accessibilityLabel("已收藏")
                 }
-                if isCurrent {
-                    PlayingIndicator(animating: isPlayingCurrent)
-                } else if isHovering, canRemove {
+                if isHovering, canRemove {
                     Button {
                         onRemove()
                     } label: {
