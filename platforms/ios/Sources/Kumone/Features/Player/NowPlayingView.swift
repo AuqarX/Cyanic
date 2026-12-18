@@ -147,7 +147,8 @@ struct NowPlayingView: View {
                         MeloXPlayerBackgroundView(
                             artworkImage: artworkImage,
                             artworkKey: artworkPlaybackKey,
-                            isBehindLyrics: showLyricsOnMobile
+                            isBehindLyrics: showLyricsOnMobile,
+                            seedColors: colors
                         )
                         .equatable()
                         #else

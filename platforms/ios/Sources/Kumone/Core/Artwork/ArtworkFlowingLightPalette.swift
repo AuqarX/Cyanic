@@ -7,6 +7,63 @@ struct ArtworkFlowingLightPalette: Equatable, Sendable {
         colorsRGB: fallbackColors
     )
 
+    /// 同色相种子调色板（#139 背景两态修复）：异步
+    /// 3×3 提取落地前，以父级已同步提取的主色相
+    /// （ArtworkColors）派生 9 格同色相色板作首帧，
+    /// 替代蓝紫 fallback——提取落地只在同色相内
+    /// 细化，封面态↔歌词态切换与切歌都不跳色相。
+    /// 格值表与 displayColorsRGB 的目标明度/饱和度
+    /// 同口径，种子经 displayColorsRGB 归一后与
+    /// 真实色板同族。
+    nonisolated static func seed(
+        hue: Double,
+        saturation: Double,
+        brightness: Double
+    ) -> Self {
+        let targetValues = [
+            0.34, 0.46, 0.28,
+            0.27, 0.50, 0.36,
+            0.17, 0.30, 0.15,
+        ]
+        let targetSaturations = [
+            0.76, 0.64, 0.82,
+            0.84, 0.66, 0.78,
+            0.90, 0.80, 0.92,
+        ]
+        let hueOffsets = [
+            0.0, 0.03, -0.02,
+            0.05, 0.0, 0.04,
+            -0.03, 0.02, 0.06,
+        ]
+        let baseSaturation = min(max(saturation, 0), 1)
+        let colors: [SIMD3<Double>] = (0..<9).map { index in
+            var cellHue = hue + hueOffsets[index]
+            cellHue -= cellHue.rounded(.down)
+            let cellSaturation = min(
+                max(
+                    targetSaturations[index]
+                        * (0.35 + baseSaturation * 0.65),
+                    0.12
+                ),
+                0.96
+            )
+            let cellValue = min(
+                max(
+                    targetValues[index]
+                        * (0.7 + brightness * 0.6),
+                    0.12
+                ),
+                0.54
+            )
+            return FlowingLightHSV(
+                hue: cellHue,
+                saturation: cellSaturation,
+                value: cellValue
+            ).rgb
+        }
+        return Self(colorsRGB: colors)
+    }
+
     let colorsRGB: [SIMD3<Double>]
 
     nonisolated init(colorsRGB: [SIMD3<Double>]) {

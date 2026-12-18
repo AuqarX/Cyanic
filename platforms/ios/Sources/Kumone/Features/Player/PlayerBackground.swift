@@ -50,7 +50,8 @@ extension NowPlayingView {
                     MeloXPlayerBackgroundView(
                         artworkImage: artworkImage,
                         artworkKey: artworkPlaybackKey,
-                        isBehindLyrics: showLyricsOnMobile
+                        isBehindLyrics: showLyricsOnMobile,
+                        seedColors: colors
                     )
                     .equatable()
                 }
@@ -121,6 +122,14 @@ extension NowPlayingView {
             artworkImage = image
             artworkPlaybackKey = playbackKey
             colors = ArtworkPalette.extract(from: image, cacheKey: urlString)
+            // 预热流动光影色板缓存（#139 背景两态
+            // 修复）：图片落地即后台提取 3×3 色板，
+            // 背景 task 运行时多半已命中缓存，封面态
+            // 与歌词态同源同色、无跳变等待。
+            Task {
+                _ = await FlowingLightPaletteExtractor.shared
+                    .palette(for: image.cgImageRef, key: playbackKey)
+            }
         }
     }
 

@@ -25,6 +25,10 @@ struct MeloXPlayerBackgroundView: View, Equatable {
     let artworkImage: PlatformImage?
     let artworkKey: String?
     let isBehindLyrics: Bool
+    /// 父级已同步提取的主色（#139 背景两态修复）：
+    /// 异步 3×3 色板落地前以同色相种子作首帧，
+    /// 不再闪蓝紫 fallback。
+    let seedColors: ArtworkColors
 
     @State private var flowingLightPalette:
         ArtworkFlowingLightPalette
@@ -33,6 +37,7 @@ struct MeloXPlayerBackgroundView: View, Equatable {
         lhs.artworkKey == rhs.artworkKey
             && lhs.isBehindLyrics == rhs.isBehindLyrics
             && lhs.artworkImageIdentity == rhs.artworkImageIdentity
+            && lhs.seedColors == rhs.seedColors
     }
 
     private var artworkImageIdentity: ObjectIdentifier? {
@@ -42,16 +47,36 @@ struct MeloXPlayerBackgroundView: View, Equatable {
     init(
         artworkImage: PlatformImage?,
         artworkKey: String?,
-        isBehindLyrics: Bool
+        isBehindLyrics: Bool,
+        seedColors: ArtworkColors = .fallback
     ) {
         self.artworkImage = artworkImage
         self.artworkKey = artworkKey
         self.isBehindLyrics = isBehindLyrics
+        self.seedColors = seedColors
         _flowingLightPalette = State(
             initialValue:
                 FlowingLightPaletteExtractor
                     .cachedPalette(forKey: artworkKey)
-                    ?? .fallback
+                    ?? Self.seedPalette(
+                        artworkImage: artworkImage,
+                        seedColors: seedColors
+                    )
+        )
+    }
+
+    /// 同色相种子（#139 背景两态修复）：有图且父级
+    /// 已提取主色时派生同色相色板；无图时回退
+    /// fallback（尚无任何色源）。
+    private static func seedPalette(
+        artworkImage: PlatformImage?,
+        seedColors: ArtworkColors
+    ) -> ArtworkFlowingLightPalette {
+        guard artworkImage != nil else { return .fallback }
+        return .seed(
+            hue: seedColors.hue,
+            saturation: seedColors.saturation,
+            brightness: seedColors.brightness
         )
     }
 
@@ -238,6 +263,25 @@ struct MeloXPlayerBackgroundView: View, Equatable {
         guard settings.playerBackgroundStyle
             == .flowingLight else {
             return
+        }
+        // 切歌/换图后先同步重种子（#139 背景两态
+        // 修复）：缓存命中直接用缓存，未命中先落
+        // 同色相种子再等异步提取，首帧即本曲色相，
+        // 不闪上一首色板或蓝紫 fallback。
+        if let cached =
+            FlowingLightPaletteExtractor
+                .cachedPalette(forKey: artworkKey) {
+            if cached != flowingLightPalette {
+                flowingLightPalette = cached
+            }
+            return
+        }
+        let seed = Self.seedPalette(
+            artworkImage: artworkImage,
+            seedColors: seedColors
+        )
+        if seed != flowingLightPalette {
+            flowingLightPalette = seed
         }
         let palette =
             await FlowingLightPaletteExtractor
